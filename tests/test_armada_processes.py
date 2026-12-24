@@ -8,7 +8,7 @@ import sys
 import time
 
 import pytest
-from armada_support import commit, interpreter, lifetime_task, loaded, written
+from armada_support import ON_SRC, cached, commit, interpreter, lifetime_task, loaded, reusable_now, written
 
 
 @pytest.fixture
@@ -34,10 +34,9 @@ def test_a_tasks_reuse_is_found_before_any_of_its_files_changes_the_checkout(ci,
 
 
 def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(ci, tmp_path, monkeypatch):
-    """A plain task (`task`, no dry prepare's) runs its pytest under `PLAIN_RECYCLE_AT`, so a process holding
+    """A task (`task`) runs its pytest under `PLAIN_RECYCLE_AT`, so a process holding
     more than it after a test ends and the tests left run in a fresh one, its row one and green (row 13063:
-    a group's compiles held 10 GiB of a 10 GiB container in one process, each green alone); but past a dry
-    prepare's time cap (tests/tier_wire.py's `PREPARE_BY`) the tests left skip in its process."""
+    a group's compiles held 10 GiB of a 10 GiB container in one process, each green alone)."""
     monkeypatch.setattr(ci, "PLAIN_RECYCLE_AT", 1)
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
@@ -45,25 +44,43 @@ def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(c
     pids = tmp_path.parent / f"{tmp_path.name}-pids"
     plain = (f"import os\ndef ran():\n    open({str(pids)!r}, 'a').write(f'{{os.getpid()}} ')\n"
              "def test_a():\n    ran()\ndef test_b():\n    ran()\n")
-    written(tmp_path, {"test_plain.py": plain, "conftest.py": "import tier_wire\n",
-                       "tier_wire.py": 'PREPARE_BY = "DEW_TIER_PREPARE_BY"\n'})
+    written(tmp_path, {"test_plain.py": plain})
     commit(tmp_path, "the commit")
     interpreter(tmp_path, "3.12")
     out = tmp_path / "verdict.json"
-    for cap, processes in (("", 2), ("0", 1)):
-        pids.unlink(missing_ok=True)
-        monkeypatch.setenv("DEW_TIER_PREPARE_BY", cap)
-        ci.task("3.12", ["tests/test_plain.py"], "", out, 600.0, "off")
-        [row] = json.loads(out.read_text())["rows"]
-        assert row["exitCode"] == 0, row["output"]
-        assert len(set(pids.read_text().split())) == processes
+    ci.task("3.12", ["tests/test_plain.py"], "", out, 600.0, "off")
+    [row] = json.loads(out.read_text())["rows"]
+    assert row["exitCode"] == 0, row["output"]
+    assert len(set(pids.read_text().split())) == 2
+
+
+def test_a_row_run_past_a_recycle_is_keyed_by_what_each_of_its_processes_ran(ci, tmp_path, monkeypatch,
+                                                                             cache_worker):
+    """A row whose tests ran in two processes is reused, and runs again where code either of them, or a child
+    the first started, ran has changed: such a row kept no key, and the longest prepare ran in every train."""
+    monkeypatch.setattr(ci, "PLAIN_RECYCLE_AT", 1)
+    cached(monkeypatch, cache_worker[0])
+    module = "".join(f"def f{n}():\n    return {n}\n\n\n" for n in range(1, 5))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/m.py").write_text(module)
+    written(tmp_path, {
+        "test_plain.py": ON_SRC + "import subprocess, m\ndef test_a():\n    m.f1()\n"
+                         "    subprocess.run([sys.executable, 'tests/child.py'], check=True)\n"
+                         "def test_b():\n    m.f2()\n",
+        "child.py": ON_SRC + "import m\nm.f3()\n"})
+    commit(tmp_path, "the commit")
+    interpreter(tmp_path, "3.12")
+    ci.task("3.12", ["tests/test_plain.py"], "", tmp_path / "verdict.json", 600.0)
+    assert reusable_now(ci, ["tests/test_plain.py"]) == [True]
+    for ran, held in ((4, True), (1, False), (2, False), (3, False)):
+        (tmp_path / "src/m.py").write_text(module.replace(f"return {ran}", "return 0"))
+        assert reusable_now(ci, ["tests/test_plain.py"]) == [held], ran
 
 
 def test_a_recycled_rows_later_process_runs_on_the_commits_checkout(ci, tmp_path, monkeypatch):
-    """A dry prepare's later process of one row (past its recycle bound) runs on the commit's checkout, not on
+    """A later process of one row (past its recycle bound) runs on the commit's checkout, not on
     what the process before it left: a tracked file it changed checked out again and a file it made removed
-    (`restored`), so the row's green, which publishes its baseline, never ran on a checkout the commit does
-    not hold (row 13000)."""
+    (`restored`), so the row's green never ran on a checkout the commit does not hold (row 13000)."""
     (tmp_path / "data").mkdir()
     (tmp_path / "data/state.txt").write_text("good")
     written(tmp_path, {"test_recycled.py": (

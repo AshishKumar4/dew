@@ -72,7 +72,7 @@ from jaxlib import xla_client
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
-from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory
+from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
 from dew._records import JSON, boolean, record
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
@@ -946,13 +946,14 @@ class BuildTarget:
     def own_devices(self) -> list:
         """This process's devices of the build's platform, which its loaders load onto and check (`held`):
         the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs; else those
-        of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's the process's
-        own, its CUDA backend's where that process's default is Rime's plugin, which holds both."""
+        of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's its CUDA
+        backend's for a CUDA GPU's build (one of a compute capability), whichever backend is the process's
+        default, else the process's own."""
         if self.cpu is not None:
             return jax.devices("cpu")
         if self.compiler == "rime":
             return jax.devices(RIME_PLATFORMS[0])
-        return jax.devices("cuda") if jax.default_backend() in RIME_PLATFORMS else jax.devices()
+        return jax.devices("cuda") if capability(self.generation) is not None else jax.devices()
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` under this process's JAX, XLA flags and host are not
@@ -1301,8 +1302,10 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
     if programs.kept is None:
         raise ValueError(f"{path} holds programs compiled ahead by name, none kept by its program "
                          "(`keeping`)")
-    here = BuildTarget.of(jax.devices())
-    differences = ([] if here.cpu is not None or jax.devices()[0].platform != "cpu"
+    # Its own backend's devices (`own_devices`), which a process holding several runs its programs on.
+    devices = programs.target.own_devices()
+    here = BuildTarget.of(devices)
+    differences = ([] if here.cpu is not None or devices[0].platform != "cpu"
                    else ["this host states no processor"]) + programs.target.differences(here)
     if differences:
         _log.warning("the programs kept at %s were compiled for another target than this process's, and "
@@ -2104,7 +2107,9 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     devices = list(trainer.device_mesh.devices.flat)
     generations = {gpu_target(device.device_kind).generation for device in devices}
     found = frozenset(device.platform for device in devices)
-    if found not in platforms or len(generations) != 1:
+    # GPUs of XLA's backend or of Rime's plugin (`is_gpu`), one compiler's for all (`compiler_of`).
+    kinds = frozenset("gpu" if is_gpu(platform) else platform for platform in found)
+    if kinds not in platforms or len(found) != 1 or len(generations) != 1:
         raise ValueError(f"{what} compiles for the compile-only devices of one generation a trainer's mesh "
                          "is built over (MeshSpec.build(compile_only_gpus(generation, count)), or a TPU "
                          f"topology's, compile_only_tpus(topology)); this mesh holds "
@@ -2155,7 +2160,10 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
-    with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
+    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel
+    # languages.
+    rime = not on_tpus and compiler_of(devices) == "rime"
+    with under_numerics(trainer.numerics), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             resume_shape(trainer, start)

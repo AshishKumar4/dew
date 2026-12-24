@@ -1861,17 +1861,18 @@ def test_a_build_states_the_compiler_that_made_it_and_one_an_earlier_dew_saved_w
     assert earlier.compiler == "xla" and not xla.differences(earlier) and earlier.differences(rime)
 
 
-def test_a_build_loads_onto_the_devices_of_the_backend_that_compiled_it(monkeypatch):
-    """A process holding both CUDA backends, Rime's plugin its default, loads XLA's build onto its CUDA
-    devices and Rime's onto the plugin's (`BuildTarget.own_devices`)."""
+@pytest.mark.parametrize("default", ["rime_cuda", "cpu"])
+def test_a_build_loads_onto_the_devices_of_the_backend_that_compiled_it(monkeypatch, default):
+    """A process holding both CUDA backends, Rime's plugin or the host's CPU its default, loads XLA's build
+    onto its CUDA devices and Rime's onto the plugin's (`BuildTarget.own_devices`)."""
     from dew.nn.kernels.generation import built_target
     from dew.training.ahead import BuildTarget
 
     target = built_target("sm100")
     xla, rime = (BuildTarget.built(target, 1, compiler=compiler) for compiler in ("xla", "rime"))
-    found = {"cuda": ["a CUDA device"], "rime_cuda": ["a device of Rime's plugin"]}
-    monkeypatch.setattr(jax, "devices", lambda backend=None: found[backend or "rime_cuda"])
-    monkeypatch.setattr(jax, "default_backend", lambda: "rime_cuda")
+    found = {"cpu": ["a CPU"], "cuda": ["a CUDA device"], "rime_cuda": ["a device of Rime's plugin"]}
+    monkeypatch.setattr(jax, "devices", lambda backend=None: found[backend or default])
+    monkeypatch.setattr(jax, "default_backend", lambda: default)
     assert (xla.own_devices(), rime.own_devices()) == (found["cuda"], found["rime_cuda"])
 
 

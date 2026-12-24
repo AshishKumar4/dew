@@ -43,6 +43,8 @@ SPAWNS = {"subprocess.Popen", "_posixsubprocess.fork_exec", "os.posix_spawn", "o
 FORK = "os.fork"
 """The audit event of a fork: a followed child's own child goes on in what it ran, and records itself
 (`Log.begun`)."""
+PASSED_ON = "_args_from_interpreter_flags"
+"""subprocess's function that gives this interpreter's flags, which multiprocessing starts a child with."""
 HELPERS = ("multiprocessing.resource_tracker import main", "get_interpreter_info import main")
 """What a start runs beside its child, by its command: the resource tracker of multiprocessing's first spawn,
 and what uv asks an interpreter it runs. Each records itself, and is no start's own child (`gathered`)."""
@@ -571,16 +573,17 @@ def child_start(code: types.CodeType) -> bool:
 
 
 def child_kind(starting: types.FrameType) -> str | None:
-    """How the multiprocessing start in a followed child's frame `starting` counts (`start`): "followed" for a
-    child it spawns, a fresh interpreter in this process's environment that records itself; None for one it
-    forks, which `FORK` counts; else "unfollowed", a spawned one whose interpreter runs no `.pth` (-S, which
-    a start passes on) among them."""
+    """How the multiprocessing start in the frame `starting` counts (`start`): "followed" for a child it
+    spawns, a fresh interpreter in this process's environment that records itself; None for one it forks,
+    which `FORK` counts in a followed child; else "unfollowed", a spawned one whose interpreter runs no
+    `.pth` (-S, where a start passes it on) among them."""
     process = starting.f_locals.get("self")
     method = getattr(type(process), "_start_method", None)
     if method is None and (multiprocessing := sys.modules.get("multiprocessing")) is not None:
         method = multiprocessing.get_start_method(allow_none=True)
-    return None if method == "fork" else "followed" if method == "spawn" and not sys.flags.no_site \
-        else "unfollowed"
+    if method == "fork":
+        return None
+    return "followed" if method == "spawn" and "-S" not in vars(subprocess)[PASSED_ON]() else "unfollowed"
 
 
 def described(root: str, event: str | None = None, args: tuple = (), starting=None) -> str:
@@ -1015,14 +1018,14 @@ def over(pid: int) -> bool:
 
 
 def gathered(directory: Path, expected: dict[str, int], launched: dict[str, int] | None = None,
-             root: int | None = None) -> dict[str, dict]:
+             roots: Collection[int] = ()) -> dict[str, dict]:
     """What each test file's children logged in `directory`, by the file that started them (`""`, every
-    file's, for those started outside a file's tests), given how many children the files' own process `root`
-    started (`expected`) and launched through uv (`launched`) for each: their files and reads, whether every
-    start was followed, each by a log of its own (`unmatched`), and every child's log closed or its child
-    ended, whether every log closed (`closed`), the most GPU memory a child that took the parent's fraction
-    held (`peak`), and the GPU pools they held at once, the parent's share counted apart (`shares`, the
-    children that took its fraction) from the bytes of those that named their own."""
+    file's, for those started outside a file's tests), given how many children the files' own processes
+    `roots` started (`expected`) and launched through uv (`launched`) for each: their files and reads,
+    whether every start was followed, each by a log of its own (`unmatched`), and every child's log closed or
+    its child ended, whether every log closed (`closed`), the most GPU memory a child that took the parent's
+    fraction held (`peak`), and the GPU pools they held at once, the parent's share counted apart (`shares`,
+    the children that took its fraction) from the bytes of those that named their own."""
     records = [logged(path) for path in directory.glob("*.log")] if directory.is_dir() else []
     found: dict[str, dict] = {}
     launched = launched or {}
@@ -1032,7 +1035,7 @@ def gathered(directory: Path, expected: dict[str, int], launched: dict[str, int]
         running = [record for record in own if not record["closed"] and not record["over"]]
         pooled = [record for record in whole if record["pool"]]
         inherited = [record for record in pooled if record["inherited"]]
-        lost = unmatched(own, root, expected.get(name, 0), launched.get(name, 0))
+        lost = unmatched(own, roots, expected.get(name, 0), launched.get(name, 0))
         found[name] = {
             "files": {path for record in own for path in record["files"]},
             "reads": {site for record in own for site in record["reads"]},
@@ -1047,14 +1050,15 @@ def gathered(directory: Path, expected: dict[str, int], launched: dict[str, int]
     return found
 
 
-def unmatched(own: list[dict], root: int | None, expected: int, launched: int) -> list[str]:
+def unmatched(own: list[dict], roots: Collection[int], expected: int, launched: int) -> list[str]:
     """Where the children's logs `own` are not one for each start, by the process that made it: `expected` of
-    `root`'s and each child's own, each start's child a log that names its starter; and one for each launch
-    (uv's run of this interpreter, whose child names uv), `launched` of `root`'s and each child's. A helper's
-    (`HELPERS`) is no start's: counted with the rest, the resource tracker's stood for a child that ran with
-    no recorder."""
-    starts = {root: expected, **{record["pid"]: record["expected"] for record in own}}
-    children = Counter(record["parent"] for record in own if not record["helper"])
+    `roots`' together and each child's own, each start's child a log that names its starter; and one for each
+    launch (uv's run of this interpreter, whose child names uv), `launched` of theirs and each child's. A
+    helper's (`HELPERS`) is no start's: counted with the rest, the resource tracker's stood for a child that
+    ran with no recorder."""
+    starts = {None: expected, **{record["pid"]: record["expected"] for record in own}}
+    children = Counter(None if record["parent"] in roots else record["parent"]
+                       for record in own if not record["helper"])
     launches = launched + sum(record["launched"] for record in own)
     apart = sum(count for parent, count in children.items() if parent not in starts)
     return [f"{children[pid]} child logs for {count} starts of one process" for pid, count in starts.items()
@@ -1101,11 +1105,12 @@ def recorded(path: Path, owners: Mapping[str, Sequence[str]],
     lines = [[name, item] for name, item in log_events(path)
              if name != SHARED or CODE not in item
              or (item not in mirrored and item.partition(CODE)[0] not in mirrored)]
-    closed = [SHARED, CLOSED] in lines
+    # A row run past a recycle (recycle.py) is several processes', one after another, each with its own end.
+    roots = [int(item[len(ROOT):]) for _, item in lines if item.startswith(ROOT)]
+    closed = lines.count([SHARED, CLOSED]) == max(len(roots), 1)
     starts = Counter(name for name, item in lines if item == f"{STARTED}followed")
     launches = Counter(name for name, item in lines if item == f"{STARTED}launched")
-    root = next((int(item[len(ROOT):]) for _, item in lines if item.startswith(ROOT)), None)
-    children = gathered(path.with_name(f"{path.name}.children"), dict(starts), dict(launches), root)
+    children = gathered(path.with_name(f"{path.name}.children"), dict(starts), dict(launches), roots)
     blank = {"files": set(), "reads": set(), "followed": True, "closed": True, "why": [], "peak": None,
              "shares": 0, "pools": 0}
     shared_child = children.get(SHARED, blank)

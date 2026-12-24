@@ -148,7 +148,7 @@ def lane(ci, tmp_path, monkeypatch):
 def test_a_lanes_units_run_in_turn_within_its_tasks_deadline_and_one_left_none_is_stale(ci, tmp_path, lane,
                                                                                         monkeypatch):
     """Each unit is given what its task has left: all of it, then what the first unit left, less what passed
-    before the lane started where the task says when it ends (`DEW_TASK_DEADLINE_AT`), a dry prepare's too. A
+    before the lane started where the task says when it ends (`DEW_TASK_DEADLINE_AT`), a prepare's too. A
     unit the first left nothing never starts, its row stale."""
     ran: list[tuple[str, float]] = []
     seconds: list[float | None] = [1000.0, None]
@@ -189,7 +189,7 @@ def test_a_lane_that_cannot_start_rows_every_planned_test_stale_or_its_fixtures_
         ci, tmp_path, lane, monkeypatch):
     """A lane past its task's end before it starts, or whose GPU does not answer within what is left, writes
     each row its plan names stale and starts nothing more; one whose fixtures did not arrive, or may arrive
-    later (exit 75), a dry prepare's too, writes them `fixture_infra` (row 19221)."""
+    later (exit 75), a prepare's too, writes them `fixture_infra` (row 19221)."""
     def late(command, timeout):
         raise subprocess.TimeoutExpired(command, timeout)
 
@@ -241,7 +241,7 @@ def recording(ci, monkeypatch):
     emulated file."""
     for name, value in (("DEW_XLA_CACHE_TOKEN", "token"), ("DEW_XLA_CACHE_URL", "https://cache.invalid")):
         monkeypatch.setenv(name, value)
-    for name in ("DEW_TASK_DEADLINE_AT", ci.RECORDS, ci.run_keys.BASELINES):
+    for name in ("DEW_TASK_DEADLINE_AT", ci.RECORDS):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ci.run_keys, "digest_table", lambda *rest, **named: lambda: None)
     monkeypatch.setattr(ci.run_keys, "installed", lambda *rest: {})
