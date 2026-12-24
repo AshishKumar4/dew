@@ -111,29 +111,10 @@ def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_othe
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((256,), jnp.int32)
-
-    def fn(a, weight, targets):
-        loss, _, _ = chunked.chunked_cross_entropy(
-            a, OutputTable(weight, vocab_major=True, precision=chunked.BF16), targets, chunks=2,
-            tile=(256, 256), predict=False)
-        return loss
-
     rows = PartitionSpec("data")
     with generation.routes() as routes:
-        lowered = lowered_for(fn, (x, w, t), "sm100", Expected(axes, (rows, None, rows), frozenset()))
-    found = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in routes
-             if route.choice == generation.Choice.LINEAR_CE}
-    calls = kernel_calls(lowered)
-    if len(axes) == 1:
-        assert found == {("rime", None)}, found
-        # Each launch of a vocabulary tile's terms reads one device's 128 rows.
-        assert any(call.name.split("__")[0] == "linear_ce" and (128, 256) in call.operands
-                   for call in calls), calls
-    else:
-        # No Rime launch of a head an axis splits, and none reported: its fused loss refused under `sharding`
-        # where the loss asks it.
-        assert found <= {("xla", "sharding")}, found
-        assert not {call.name.split("__")[0] for call in calls} & LAUNCHES, calls
+        lowered = lowered_for(_bf16_loss, (x, w, t), "sm100", Expected(axes, (rows, None, rows), frozenset()))
+    _assert_each_devices_rows_or_refused(routes, lowered, launched=len(axes) == 1)
 
 
 def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
@@ -160,10 +141,10 @@ def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
 
 @pytest.mark.parametrize("split", ["rows", "vocabulary"])
 def test_an_explicit_meshs_loss_runs_each_devices_rows_on_rime_and_refuses_a_vocabulary_split(split):
-    """The public chunked loss of a bf16 head over an Explicit mesh (row 20076): rows split across its
-    devices run Rime's launches on each device's 128 rows, the head whole on each, as the plan the selector
-    admits says (`linear_ce._head_plan`); a vocabulary split beside whole states, no device's logits a row's
-    whole, is refused under `sharding` and the chunked XLA program runs it, no Rime launch compiled."""
+    """The public chunked loss of a bf16 head over an Explicit mesh, its vocabulary one tile (row 20076): rows
+    split across its devices run Rime's launches on each device's 128 rows, the head whole on each, as the
+    plan the selector admits says (`linear_ce._head_plan`); a vocabulary split beside whole states, no
+    device's logits a row's whole, is refused under `sharding` and the chunked XLA program runs it."""
     from jax.sharding import AxisType, NamedSharding
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,),
@@ -173,19 +154,29 @@ def test_an_explicit_meshs_loss_runs_each_devices_rows_on_rime_and_refuses_a_voc
     given = (jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=NamedSharding(mesh, rows)),
              jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, whole)),
              jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, rows)))
-
-    def fn(a, weight, targets):
-        loss, _, _ = chunked.chunked_cross_entropy(
-            a, OutputTable(weight, vocab_major=True, precision=chunked.BF16), targets, chunks=2,
-            tile=(256, 256), predict=False)
-        return loss
-
     with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
-        lowered = jax.jit(fn).trace(*given).lower(lowering_platforms=("cuda",))
+        lowered = jax.jit(functools.partial(_bf16_loss, tile=(256, 512))).trace(*given).lower(
+            lowering_platforms=("cuda",))
+    _assert_each_devices_rows_or_refused(routes, lowered, launched=split == "rows")
+
+
+def _bf16_loss(a, weight, targets, *, tile=(256, 256)):
+    """The public chunked loss of a bf16 head of `weight` `[vocab, features]` over `a`'s rows in two chunks of
+    `tile` `(rows, vocabulary)`."""
+    loss, _, _ = chunked.chunked_cross_entropy(
+        a, OutputTable(weight, vocab_major=True, precision=chunked.BF16), targets, chunks=2, tile=tile,
+        predict=False)
+    return loss
+
+
+def _assert_each_devices_rows_or_refused(routes, lowered, *, launched: bool) -> None:
+    """Where `launched`, the fused loss's route takes Rime and each launch of a vocabulary tile's terms reads
+    one device's 128 rows; else no Rime launch of the head is compiled and none reported, its fused loss
+    refused under `sharding` where the loss asks it."""
     found = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in routes
              if route.choice == generation.Choice.LINEAR_CE}
     calls = kernel_calls(lowered)
-    if split == "rows":
+    if launched:
         assert found == {("rime", None)}, found
         assert any(call.name.split("__")[0] == "linear_ce" and (128, 256) in call.operands
                    for call in calls), calls
