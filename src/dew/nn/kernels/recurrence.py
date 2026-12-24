@@ -1234,7 +1234,6 @@ def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_o
     given = dict(zip(_staged_names(hooks, active=has_active, outputs=has_output), operands, strict=True))
     if 'log_decay' in given:
         given['log_decay'] = given['log_decay'] * jnp.float32(math.log(2.0))
-        hooks = dataclasses.replace(hooks, write_gate=False)
     if not has_output:
         hooks = dataclasses.replace(hooks, output=None)
     out, held, state = _in_turn(functools.partial(step_reference, hooks), Step(**given), outputs=has_output)
