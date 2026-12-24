@@ -901,6 +901,17 @@ def tied_at_layer() -> Iterator[None]:
         yield
 
 
+def widened_whole(weight: jax.Array | None) -> jax.Array | None:
+    """A weight a shard map reads whole on every shard, widened to at least fp32 before the map: each shard's
+    gradient of it a partial sum over the shard's rows or tokens, which the map's transpose adds over the
+    shards in fp32, the widening's transpose rounding their total once to the weight's own dtype, where a
+    narrow weight's partials each rounded before they added (a bf16 conv's taps and bias, a norm's scale).
+    The kernels in the map widen their loads of it as they would; None stays None."""
+    from dew.nn.precision import at_least_fp32  # it imports this module
+
+    return None if weight is None else weight.astype(at_least_fp32(weight.dtype))
+
+
 def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Sequence[jax.Array | None],
               whole: Collection[int] = (), out_specs=None, gathered: Mapping[int, jax.sharding.PartitionSpec]
               = types.MappingProxyType({}), heads: Mapping[int, int] = types.MappingProxyType({}),

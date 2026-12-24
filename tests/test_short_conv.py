@@ -312,3 +312,34 @@ def test_documents_that_continue_another_convolve_after_their_chain_as_their_own
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 8), jnp.float32))
     assert_forks_as_own_rows(mixer, variables, 8, layout, "short conv",
                              gradient_seeds=FORKED_GRADIENT_SEEDS[layout], rows=FORKED_ROWS)
+
+
+def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
+    """A bf16 conv's (`linear.causal_conv1d`, its taps and bias bf16) output and gradients with its rows split
+    over an Auto data axis of two, each device convolving its own rows (`linear._per_row_shard`), on par
+    (check 1) with the conv unsplit, the float64 conv the truth: the devices' partial sums of the taps' and
+    bias's gradients add in fp32 and round once to bf16 (`sharding.widened_whole`), where each device's
+    rounded to bf16 before they added."""
+    from dew.nn.linear import causal_conv1d
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Auto,), devices=jax.devices()[:2])
+
+    def run(dtype):
+        return with_gradients(lambda x, taps, bias: causal_conv1d(x.astype(dtype), taps.astype(dtype), True,
+                                                                  bias.astype(dtype)))
+
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 20480]))
+        x, cotangent = (jnp.asarray(rng.standard_normal((4, 64, 32)), jnp.bfloat16) for _ in range(2))
+        taps = jnp.asarray(rng.standard_normal((32, 4)) * 0.5, jnp.bfloat16)
+        return x, taps, jnp.asarray(rng.standard_normal(32), jnp.bfloat16), cotangent
+
+    on_rows, alone = jax.jit(run(jnp.bfloat16)), jax.jit(run(jnp.bfloat16))
+
+    def split(*arguments):
+        # Under the mesh its rows split over the data axis, as the rule table places them (`_row_split`).
+        with jax.set_mesh(mesh):
+            return on_rows(*arguments)
+
+    assert_as_exact(split, alone, draw, "a bf16 conv, its rows split over two devices", seeds=16,
+                    truth_fn=jax.jit(run(jnp.float64)))
