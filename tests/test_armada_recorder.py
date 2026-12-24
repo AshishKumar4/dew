@@ -422,7 +422,8 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     token keeps what they left (`left_ran`, `keep`): by what each executed and read, with what only its host
     can tell as that host found it; a red leaves nothing, and one whose inputs beside its code are not this
     checkout's, those every row shares among them, or that does not state what only its host can tell, is
-    not kept."""
+    not kept, nor one planned before a red of it. That red revokes it on every class, as a green of any stands
+    for them all."""
     monkeypatch.delenv("DEW_XLA_CACHE_TOKEN", raising=False)
     monkeypatch.delenv("DEW_RECORDS", raising=False)
     monkeypatch.setenv(ci.run_keys.RAN, str(tmp_path / "ran"))
@@ -438,9 +439,20 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     left, = [json.loads(path.read_text()) for path in (tmp_path / "ran").iterdir()]
     cached(monkeypatch, cache_worker[0])
     assert reusable_now(ci, tests) == [False, False]
-    other = [{**left, "common": "0" * 64}, {**left, "stated": {}}, {**left, "beside": {"dist": "0" * 64}}]
-    assert ci.run_keys.keep(other, ci.shared)["kept"] == 0
-    assert ci.run_keys.keep([left], ci.shared) == {"kept": 1} and reusable_now(ci, tests) == [True, False]
+
+    def keep(each: dict, since: float) -> tuple[list[dict], dict[str, int]]:
+        return ci.run_keys.keep([each], ci.shared, ci.pinned_classes(), since)
+
+    planned_at = time.time()
+    for other in ({"common": "0" * 64}, {"stated": {}}, {"beside": {"dist": "0" * 64}}):
+        assert keep({**left, **other}, planned_at)[1]["kept"] == 0
+    assert keep(left, planned_at) == ([], {"kept": 1}) and reusable_now(ci, tests) == [True, False]
+    # A red of it ends its green's epoch, whatever class either ran on; and no green planned before that red
+    # is kept in the epoch it begins, though one planned after is.
+    red = {"python": "3.12", "row": {"name": left["row"]["name"], "exitCode": 1}}
+    assert keep(red, planned_at) == ([red["row"]], {}) and reusable_now(ci, tests) == [False, False]
+    assert keep(left, planned_at)[1] == {"an epoch begun since its plan": 1}
+    assert keep(left, time.time()) == ([], {"kept": 1}) and reusable_now(ci, tests) == [True, False]
     module = (tmp_path / "src/m.py").read_text()
     for old, new, reused in (("return 2", "return 3", True), ("return 1", "return 0", False)):
         (tmp_path / "src/m.py").write_text(module.replace(old, new))

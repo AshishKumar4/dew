@@ -532,9 +532,11 @@ def main() -> int:
         print(json.dumps(gangs()))
         return 0
     if args.operation == "keep":
-        left = lzma.decompress(base64.b64decode(args.ran.read_text())).decode().splitlines()
+        listed = lzma.decompress(base64.b64decode(args.ran.read_text())).decode().splitlines()
+        left = [json.loads(line) for line in listed]
         with given_mainline(args.main):
-            kept = run_keys.keep([json.loads(line) for line in left], shared)
+            reds, kept = run_keys.keep(left, shared, pinned_classes(), args.since)
+        args.out.write_text(json.dumps({"rows": reds}))
         print("green runs of other hosts:",
               ", ".join(f"{count} {why}" for why, count in kept.most_common()) or "none")
         return 0

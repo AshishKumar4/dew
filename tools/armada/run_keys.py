@@ -746,17 +746,16 @@ def revocation_targets(
 
 def revocation(python: str, row_: Mapping, held: str, classes: Iterable[str]) -> tuple[str, dict[str, str]]:
     """The row whose earlier greens red run `row_` revokes, and the name of the epoch it is to begin there on
-    each class it revokes them on, a fresh one, known before anything begins it: itself on its own class
-    `held`. A check-1 site's red (a map task's, its judge's, its run inline) revokes the site's
-    verdict, its judge's row (`_site_judge`), on every class beside a lookup reads (`classes`), as a judge on
-    any of them pooled draws of its class: a site pooled on one class and failing inline on another stands on
-    neither (2026-12-13). A judge that asks for its later map tasks (`more`) has given no verdict of the
-    site's yet."""
+    each class it revokes them on, a fresh one, known before anything begins it: itself, on its own class
+    `held` and every other a lookup reads (`classes`), as a green of any stands for them all. A check-1 site's
+    red (a map task's, its judge's, its run inline) revokes the site's verdict, its judge's row
+    (`_site_judge`). A judge that asks for its later map tasks (`more`) has given no verdict of the site's
+    yet, and revokes its own class's."""
     name = row_["name"]
     site = invocation.SITE.fullmatch(parsed_row(name)[2])
-    alone = site is None or (site["start"] is None and row_.get("more"))
+    asks = site is not None and site["start"] is None and row_.get("more")
     place = name if site is None or site["start"] is None else _site_judge(python, name)
-    return place, {each: uuid.uuid4().hex for each in ([held] if alone else [held, *classes])}
+    return place, {each: uuid.uuid4().hex for each in ([held] if asks else [held, *classes])}
 
 
 Reds = Mapping[str, tuple[str, dict[str, str]]]
@@ -932,10 +931,12 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
             continue
         stated = {path: reading.part(path).hex() for path in run.ran["depends"] if path.startswith(HOSTS)}
         into.mkdir(parents=True, exist_ok=True)
-        (into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.json").write_text(json.dumps(
+        part = into / f"{hashlib.sha256(row_['name'].encode()).hexdigest()[:16]}.part"
+        part.write_text(json.dumps(
             {"python": python, "common": common, "class": device_class(), "ran": run.ran,
              "row": {field: value for field, value in row_.items() if field not in ("peak", "peak_scope")},
              "stated": stated, "beside": beside_code(file, run.ran["depends"], stated, reading)}))
+        part.replace(part.with_suffix(".json"))
 
 
 HOSTS = ("limit:", followed.LINKER_CACHE, followed.PROBED)
@@ -954,13 +955,29 @@ def beside_code(file: str, depends: list[str], stated: Container[str], reading: 
     return {kind: digest.hexdigest() for kind, digest in found.items()}
 
 
-def keep(left: Sequence[Mapping], shared: Callable[[str], str]) -> collections.Counter[str]:
-    """Record each green run another host left of this commit (`left_ran`) as its own task would have, on that
-    host's class: its inputs digested here, but those only that host could tell. One that shared other inputs
-    than this checkout's rows (`shared`, by Python) or ran on others beside its code, or whose epoch a red has
-    ended or cannot be read, is not. Returns how many were kept, and how many not, by why."""
+def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequence[str],
+         since: float) -> tuple[list[dict], collections.Counter[str]]:
+    """Take what another host's runs of this commit's rows came to, as their own tasks would have. Each red,
+    of which `left` holds the row and its Python alone, ends its row's epoch on every class a lookup reads
+    (`classes`). Each green (`left_ran`) is recorded on that host's class: its inputs digested here, but those
+    only that host could tell. One that shared other inputs than this checkout's rows (`shared`, by Python) or
+    ran on others beside its code is not, nor one whose epoch cannot be read or began after `since`, the time
+    of its plan, as a red of it may have begun that. Returns the reds' rows, with what they ask of trainci's
+    outbox (`requested`), and how many greens were kept, and how many not, by why."""
     token, reading = os.environ["DEW_XLA_CACHE_TOKEN"], Reading()
     commons = {python: shared(python) for python in {each["python"] for each in left}}
+    greens, reds = [], []
+    for each in left:
+        python, row_ = each["python"], each["row"]
+        if row_["exitCode"] == 0:
+            greens.append(each)
+            continue
+        reds.append(row_)
+        place, names = revocation(python, row_, classes[0], classes)
+        if outboxed():
+            requested(python, [row_], {row_["name"]: (place, names)}, commons[python])
+        if UNREAD in revokers(python, row_, place, names, commons[python], token).values():
+            raise Unread(f"no epoch revoked for {row_['name']}: an earlier green of it may stand")
     kept = digest_table(token)
 
     def one(each: Mapping) -> str:
@@ -976,12 +993,14 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str]) -> collections.C
         current = epoch_ran_in(python, row_["name"], each["class"], common, token, None, None)
         if current in (None, UNREAD):
             return "no epoch of its own"
+        if isinstance(current, records.Epoch) and current.at > since:
+            return "an epoch begun since its plan"
         _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None)
         return "kept" if green else "not written"
 
     try:
         with concurrent.futures.ThreadPoolExecutor(16) as pool:
-            return collections.Counter(pool.map(one, left))
+            return reds, collections.Counter(pool.map(one, greens))
     finally:
         kept()
 
