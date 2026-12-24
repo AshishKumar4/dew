@@ -261,8 +261,8 @@ def run(installed=lambda: None) -> None:
     spawns is started without -S too, which it passes on: its site was not made, nor its child recorded."""
     import site
 
-    passed = subprocess._args_from_interpreter_flags
-    subprocess._args_from_interpreter_flags = lambda: [flag for flag in passed() if flag != "-S"]
+    passed = vars(subprocess)[followed.PASSED_ON]
+    vars(subprocess)[followed.PASSED_ON] = lambda: [flag for flag in passed() if flag != "-S"]
     site.main()
     installed()
     module, *arguments = sys.argv[1:]
