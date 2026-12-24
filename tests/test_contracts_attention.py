@@ -377,7 +377,9 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
         return tuple(jax.random.normal(each, (2, tokens, width, 64)).astype(jnp.bfloat16)
                      for each, tokens, width in zip(keys, (1, 32, 32), (heads, 2, 2), strict=True))
 
-    names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+    with generation.routes() as taken:
+        names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+    assert {route.choice for route in taken if route.kernel == "rime"} == {generation.Choice.DECODE}, taken
     assert names and all(name.startswith("rime.attention_decode") for name in names), names
     assert_as_exact(jax.jit(stepped("rime")), jax.jit(stepped("xla")), draw, "rime's decode of a dense step",
                     seeds=FEWEST_SEEDS)
