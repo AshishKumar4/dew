@@ -2211,17 +2211,15 @@ class _Build:
         return self if loading is self.loading else dataclasses.replace(self, loading=loading)
 
     def first_worker(self, pipeline: Pipeline, partition: DataPartition) -> tuple[int, dict[str, float]]:
-        """What a loading worker of this read holds once it has read, and what its mirrors did reading
-        (`workers.first_worker_bytes`): one real worker over this share's batches, which the reader owning the
-        read's pool starts as it opens (`Loading.fitted`)."""
+        """What a loading worker of this read holds once read and what its mirrors did (`first_worker_bytes`):
+        one real worker over this share's batches, which its reader starts as it opens (`Loading.fitted`)."""
         from dew.data.workers import first_worker_bytes
 
         with _closing(self._serial().batched(pipeline, partition)[0]) as rows:
             return first_worker_bytes(rows)
 
     def _serial(self) -> _Build:
-        """This read in the process, no worker, pooled (`pool`) or after its batch, nor thread reading it: a
-        read a loading worker runs starts none of its own (Python's daemonic workers start no children)."""
+        # In the process, no worker (a pool's too) nor thread: a worker's read starts no process of its own.
         return dataclasses.replace(self, loading=dataclasses.replace(self.loading, workers=0, threads=0,
                                                                      read_buffer=0), pool=None)
 
