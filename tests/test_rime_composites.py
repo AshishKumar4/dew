@@ -790,6 +790,36 @@ def test_an_element_program_rounds_each_narrow_operation_as_xla_does():
     np.testing.assert_array_equal(np.asarray(got), side - square * np.float32(3.0))
 
 
+def test_an_epilogue_reads_each_entry_of_a_side_held_whole_where_it_lies():
+    """An epilogue of sides held whole (`templates.axes.WHOLE_AXIS`, an adapter's packed tables: the three
+    entries of a `[3, columns]` table, of a `[3, rows]` weight and of a `[3]` shift): Rime's element program
+    reads each entry as its own part, or slot, of the side laid flat (`hooks.side_operands`), so its value
+    (`hooks.apply`, the kernel's same program) is the hook's of each entry where it lies (row 19967)."""
+    from dew._rime import hooks
+
+    def epilogue(acc, tables, weights, shifts):
+        for table, weight, shift in zip(tables, weights, shifts, strict=True):
+            acc = acc + weight * table + shift
+        return acc
+
+    rows, cols, count = 64, 96, 3
+    rng = np.random.default_rng(19967)
+    acc, tables, weights, shifts = (rng.standard_normal(shape).astype(np.float32)
+                                    for shape in ((rows, cols), (count, cols), (count, rows), (count,)))
+    held = (("whole", "columns"), ("whole", "rows"), ("whole",))
+    entry = (jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32),
+             jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32), jax.ShapeDtypeStruct((), jnp.float32))
+    program = hooks.program(epilogue, 1, [((each,) * count, axes) for each, axes in zip(entry, held)],
+                            ("rows", "columns"), jnp.float32, (jnp.float32,))
+    sides = hooks.side_operands([jnp.asarray(each) for each in (tables, weights, shifts)], held)
+    (got,) = hooks.apply(program, [jnp.asarray(acc)], sides, rows=jnp.arange(rows)[:, None],
+                         cols=jnp.arange(cols)[None, :])
+    want = acc
+    for table, weight, shift in zip(tables, weights, shifts, strict=True):
+        want = want + weight[:, None] * table[None, :] + shift
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+
 
 @COMPILES_ON_CPU
 @NATIVE_RIME

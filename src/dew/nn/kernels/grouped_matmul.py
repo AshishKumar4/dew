@@ -317,6 +317,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     scattered where it lands them (`scatter`); a kernel gradient's each group's rows of `tokens` transposed
     times its rows of the cotangent (`[G, K, N]`), those at its table's rows where it has one
     (`gathered_steps`); every other's at its one matrix."""
+    from dew._rime import hooks as rime_hooks
+
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
@@ -328,6 +330,13 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     hook, prologue_a = case.programs
     epilogue_sides = tuple(args[4]) if hook is not None else ()
     sides = (*epilogue_sides, *(tuple(args[3]) if prologue_a is not None else ()))
+    epilogue_axes = options['hooks'].epilogue_axes if hook is not None else ()
+
+    def laid(sides):
+        # A side held whole read flat, once an entry (`rime_hooks.side_operands`), as its program reads it.
+        held = len(epilogue_axes)
+        return (*rime_hooks.side_operands(sides[:held], epilogue_axes), *sides[held:])
+
     several = bool(options['hooks'].out_dtypes)
 
     def as_stated(made):
@@ -338,7 +347,7 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
         def dense(tokens, other, sides):
-            return as_stated(plan(tokens, other[0], *sides, output_dtype=out_dtype, b_layout=b_layout,
+            return as_stated(plan(tokens, other[0], *laid(sides), output_dtype=out_dtype, b_layout=b_layout,
                                   hook=hook, prologue_a=prologue_a))
 
         return dense, (tokens, other, sides)
@@ -368,8 +377,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         # left them, summed after it as XLA's program sums them (`grouped_rows.scattered`); a permutation the
         # launch stores each row at.
         summed = isinstance(scatter, Combined)
-        made = plan(tokens, other, offsets, *gathered, *sides, output_dtype=out_dtype, b_layout=b_layout,
-                    gather_mode='gathered_rows' if gathered else 'none', first=first,
+        made = plan(tokens, other, offsets, *gathered, *laid(sides), output_dtype=out_dtype,
+                    b_layout=b_layout, gather_mode='gathered_rows' if gathered else 'none', first=first,
                     scatter=None if summed else scatter, hook=hook, prologue_a=prologue_a)
         return as_stated(scattered(made, scatter) if summed else made)
 
