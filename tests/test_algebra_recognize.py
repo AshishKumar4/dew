@@ -488,12 +488,14 @@ def test_a_plain_programs_masked_attention_compiles_under_a_sequence_axis():
                                                                            "dtype": jnp.float32})])
 def test_only_attention_written_out_is_rewritten_as_dews(variant, options):
     """Attention scaled after its product or by dividing queries by sqrt(D), filled with -inf or a
-    finite constant, runs Dew's kernel on an H100; any other step keeps it XLA's."""
+    finite constant, runs Dew's kernel on an H100; any other step keeps it XLA's. Its fp32 products are
+    TF32's, as Rime's attention multiplies them (`attention_kernels.TF32_PRODUCTS`, the suite's run
+    declaring IEEE fp32's)."""
     import dew
 
     options = dict(options)
     shapes = (jax.ShapeDtypeStruct((1, 16, 16, 32), options.pop("dtype", jnp.bfloat16)),) * 3
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), jax.default_matmul_precision("tensorfloat32"):
         routes = _routes("attention", lambda: dew.jit(written_out(**options)).trace(*shapes))
     assert bool(routes) == (variant in ("attention", "finite fill", "attention by a root")), routes
 
