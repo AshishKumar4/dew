@@ -44,7 +44,12 @@ def flattened(program: jcore.Jaxpr, operands: Sequence, consts: Sequence = ()) -
 
 def _purely_run(equation: jcore.JaxprEqn) -> tuple | None:
     """`flattened`'s opening: a call that does nothing but run its program (`purely_called`) and places
-    nothing (no sharding among its `in_shardings` or `out_shardings`), its program's constants its own."""
+    nothing (no sharding among its `in_shardings` or `out_shardings`), its program's constants its own; a Rime
+    composite (`programs.is_rime_composite`) by its decomposition, the value it stands for, so a stack's
+    composite (batched over its layers, `jax.vmap`) reads row by row as its layer's does."""
+    if programs.is_rime_composite(equation):
+        closed = equation.params["call_jaxpr"]
+        return closed, tuple(closed.consts), list(equation.invars), None
     body = purely_called(equation)
     placing = any(isinstance(sharding, jax.sharding.Sharding) for key in ("in_shardings", "out_shardings")
                   for sharding in equation.params.get(key, ()))
