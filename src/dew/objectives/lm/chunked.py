@@ -73,7 +73,6 @@ from dew.nn.precision import (
     float32_einsum,
     fp32_sum,
     paired_sum,
-    rounded_operand,
     rounds_to_bf16,
     running_sum,
     running_total,
@@ -743,9 +742,8 @@ def _accumulate_vocab_tile_bwd(
     cross entropy's over the logits recomputed in `work`."""
     d_states, d_table, d_cap, d_columns = gradients
     tile_vocab, features = stored.shape
-    matrix = rounded_operand(stored.astype(work), operands)
-    # Cast once per vocabulary tile rather than once per token tile.
-    product_matrix = stored.astype(jnp.bfloat16) if precision is BF16 else matrix
+    # Cast once per vocabulary tile rather than once per token tile, a bf16 head's held as bf16 (row 18904).
+    matrix = stored.astype(operands)
 
     def tokens(start, carry, size):
         def active(inner):
@@ -762,20 +760,19 @@ def _accumulate_vocab_tile_bwd(
                 from dew.nn.kernels import linear_ce
 
                 states_tile, matrix_tile = linear_ce.head_tile_gradients(
-                    h_slice.astype(operands), product_matrix, tile_labels - first_col,
+                    h_slice.astype(operands), matrix, tile_labels - first_col,
                     token_peak, token_mass, token_rest, token_loss, token_partition,
                     beside=None if beside is None else beside(start, size))
                 cap_tile, terms_tile = None, _Columns(None, None)
             else:
-                states = rounded_operand(h_slice.astype(work), operands)
-                logits, pullback = _capped(_tile_logits(states, matrix, precision), softcap, columns_tile,
-                                           temperature)
+                logits, pullback = _capped(_tile_logits(h_slice.astype(operands), matrix, precision), softcap,
+                                           columns_tile, temperature)
                 cotangent = _softmax_cotangent(logits, first_col, excluded, token_peak, token_mass,
                                                token_rest, tile_labels, token_loss, token_partition, picked)
                 if extra_cotangent is not None:
                     cotangent = cotangent + extra_cotangent(start, size, logits, token_peak, token_mass)
                 states_tile, matrix_tile, cap_tile, terms_tile = _head_backward(
-                    pullback, cotangent, product_matrix, h_slice.astype(operands), precision, work)
+                    pullback, cotangent, matrix, h_slice.astype(operands), precision, work)
             d_tile = jax.tree.map(added_to, d_tile, terms_tile)
             prior = tuple(jax.lax.dynamic_slice_in_dim(form, start, size) for form in d_st)
             d_st = tuple(jax.lax.dynamic_update_slice_in_dim(form, added, start, axis=0)
@@ -1282,9 +1279,9 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     count, features = hidden.shape
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
-    # Once, not per chunk: every chunk multiplies the same rounded table.
-    matrix = rounded_operand(table.astype(work), operands)
-    product_matrix = table.astype(jnp.bfloat16) if precision is BF16 else matrix
+    # Once, not per chunk: every chunk multiplies the same rounded table, a bf16 head's held as bf16, never
+    # widened to fp32 beside it (row 18904).
+    matrix = table.astype(operands)
     # A plain bf16 head's chunk may take the template, which each chunk's launch selects on its own operands.
     templated = gradients and _plain_bf16_head(precision, cap, excluded, temperature, columns)
 
@@ -1297,7 +1294,7 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             from dew.nn.kernels import linear_ce
 
             # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
-            stored = linear_ce.head_terms(given, product_matrix, targets, best=predict)
+            stored = linear_ce.head_terms(given, matrix, targets, best=predict)
         if stored is not None:
             loss, peaks, masses, rests, first, held = stored
             log_z = peaks + jnp.log(masses)
@@ -1308,17 +1305,17 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             # Its cotangent formed once from the stored logits and read by XLA's products: a prologue forming
             # it in each product forms it again for every tile of the product's columns.
             logits, pullback = _capped(_widened(held), None, columns, 1.0)
-            backward = functools.partial(_chunk_gradients, logits, pullback, None, targets, product_matrix,
-                                         sliced, operands, precision, work)
+            backward = functools.partial(_chunk_gradients, logits, pullback, None, targets, matrix, sliced,
+                                         operands, precision, work)
         else:
-            logits, pullback = _capped(_tile_logits(rounded_operand(sliced.astype(work), operands), matrix,
-                                                    precision), cap, columns, temperature)
+            logits, pullback = _capped(_tile_logits(sliced.astype(operands), matrix, precision), cap, columns,
+                                       temperature)
             # One masked row for the partition and the target: a target at the excluded column scores
             # +inf, as the chunked heads score it, and its gradient moves no logit.
             loss, log_z, top, (peaks, masses, rests) = _row_terms(_without(logits, 0, excluded), predict,
                                                                   targets)
-            backward = functools.partial(_chunk_gradients, logits, pullback, excluded, targets,
-                                         product_matrix, sliced, operands, precision, work)
+            backward = functools.partial(_chunk_gradients, logits, pullback, excluded, targets, matrix,
+                                         sliced, operands, precision, work)
         values = [loss, log_z]
         if predict:
             assert top is not None
