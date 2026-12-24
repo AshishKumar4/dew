@@ -5,7 +5,8 @@ XLA forms the agreements `[B, S, H, T]` (`index_agreements`) as one product, wri
 for their relu and head sum, the scores `H` times smaller (row 17199: a QSA layer's 8.59 GB of fp32 at 32768
 queries over 8192 windows and 8 heads, 240.5 GB of a 28-layer step). A program here takes a block of queries
 and of keys: each head's 16-bit product on the tensor cores, summed in fp32, its relu added to the block's
-scores, which alone it writes (DeepGEMM's `fp8_mqa_logits`, a V3.2 indexer's, holds its heads alike)."""
+scores, which alone it writes (DeepGEMM's `fp8_mqa_logits`, a V3.2 indexer's, holds its heads alike). It takes
+its heads in a loop, so the memory it holds is the same at any count of them."""
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -77,14 +78,20 @@ def indexer_scores(query, keys: jax.Array | PagedEntries, scale: float, *, live:
                 page = triton.load(table_ref.at[row, column], mask=within, other=0)
                 where = (page[:, None], in_page[:, None])
             taken = triton.load(keys_ref.at[(*where, lanes[None, :])], mask=within[:, None] & used, other=0)
-            asking = held[:, None] & used
-            summed = jnp.zeros((tile, KEYS), jnp.float32)
-            for head in range(heads):
-                # Its head a traced index, as its row is: an interpreted load reads no Python int's shape.
-                asked = triton.load(query_ref.at[row, at[:, None], jnp.int32(head), lanes[None, :]],
+            # Turned outside the loop: Triton stages a product's operand where its value is made, so the keys
+            # turned within it would be written to shared memory again for every head.
+            asking, turned = held[:, None] & used, taken.T
+
+            def add_head(head, summed):
+                asked = triton.load(query_ref.at[row, at[:, None], head, lanes[None, :]],
                                     mask=asking, other=0)
-                summed += jnp.maximum(jnp.dot(asked, taken.T, preferred_element_type=jnp.float32), 0.0)
-            return summed * scale
+                return summed + jnp.maximum(jnp.dot(asked, turned, preferred_element_type=jnp.float32), 0.0)
+
+            # A loop, never unrolled: a Blackwell product accumulates in tensor memory, a tile's in 64 of
+            # its 512 columns, and unrolled heads each held their own, so 16 of them asked for 1024 and XLA
+            # refused the kernel. The loop reuses one head's, or two heads' where Triton pipelines it, a
+            # head's queries staged while the head before multiplies.
+            return jax.lax.fori_loop(0, heads, add_head, jnp.zeros((tile, KEYS), jnp.float32)) * scale
 
         scores = scored() if live_ref is None else jax.lax.cond(
             base < live_ref[row], scored, lambda: jnp.zeros((tile, KEYS), jnp.float32))
