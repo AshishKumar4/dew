@@ -107,31 +107,44 @@ def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_lay
         assert_same_generation(loaded(prompt, budget, key=index), host(prompt, budget, key=index))
 
 
-@pytest.mark.parametrize("room", ["for a stack", "once the layers left", "in no gap"])
+@pytest.mark.parametrize("room", ["for a stack", "once the layers left", "of the last stacks' bytes"])
 def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them(monkeypatch, room):
     """A load's layers stacked on a device whose allocator states its largest free block. Where one holds a
     stack at any time, each stack goes back before the next leaves, so the host holds one, not the model's
     weights (row 19958). Where none does until every layer has left, as on a device its weights nearly fill,
-    every stack waits. Where the stacks placed first leave none for the rest, the latest of them comes back,
-    and as that leaves one, no other does. The weights are the same bits each way."""
+    every stack waits. Where those placed first leave the rest one block of just their bytes, which the
+    allocator hands whole to the largest of them (row 19971), the latest of those placed comes back, and as
+    that leaves room, no other does. The weights are the same bits each way."""
+    from dew.distributed.placement import allocated_bytes
     from dew.nn.projections import packed_owned, staged_owned
 
-    bound = hybrid_task(periodic_hybrid_model)
+    bound = hybrid_task(lambda: decoder().clone(vocab_size=VOCAB, num_layers=4, max_seq_len=64))
     packed = packed_owned(bound.model, jax.tree.map(jnp.array, bound.variables))
     layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(packed)
               if "layers_" in jax.tree_util.keystr(path)]
     expected = staged_owned(bound.model, jax.tree.map(jnp.array, packed))
+    sizes = sorted((allocated_bytes(leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(expected)
+                    if "stages" in jax.tree_util.keystr(path)), reverse=True)
+    # A BFC pool splits a block this small for a request of half of it at most, else hands it over whole.
+    early = next(at for at in range(1, len(sizes) - 1) if 2 * sizes[at] > sum(sizes[at:]))
     banks, left, put = [], [], jax.device_put
 
-    def placed(*args, **kwargs):
+    def placed(part, *args, **kwargs):
+        assert part.nbytes <= block(), "the device has no block for the stack"
         left.append(sum(leaf.is_deleted() for leaf in layers))
-        banks.append(put(*args, **kwargs))
+        banks.append(put(part, *args, **kwargs))
         return banks[-1]
 
     def block() -> int:
-        return {"for a stack": 1 << 30, "once the layers left": (1 << 30) * all(
-            leaf.is_deleted() for leaf in layers), "in no gap": (1 << 30) * (
-                len(banks) < 2 or banks[1].is_deleted())}[room]
+        emptied = all(leaf.is_deleted() for leaf in layers)
+        if room != "of the last stacks' bytes" or len(banks) < early or banks[early - 1].is_deleted():
+            return (1 << 30) * (room != "once the layers left" or emptied)
+        free = sum(sizes[early:]) * emptied
+        for bank in banks[early:]:
+            if not bank.is_deleted():
+                size = allocated_bytes(bank)
+                free = free - size if 2 * size <= free else 0
+        return free
 
     with monkeypatch.context() as patched:
         patched.setattr(jax, "device_put", placed)
@@ -147,8 +160,6 @@ def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_hol
     elif room == "once the layers left":
         assert set(left) == {len(layers)}, left
     else:
-        # The first two went early, and the second again, once all have left, with the rest.
-        assert left[1] < left[2] == left[-1], left
-        assert [bank.is_deleted() for bank in banks[:3]] == [False, True, False]
-
-
+        # The last of the early ones went again, once all have left, with the rest.
+        assert left[early - 1] < left[early] == left[-1] == len(layers), left
+        assert [bank.is_deleted() for bank in banks[:early]] == [False] * (early - 1) + [True]

@@ -306,20 +306,22 @@ class _OnHost:
             for device, part in self.shards.items()], dtype=self.dtype)
 
 
-def _in_one_block(leaves: Iterable[_OnHost]) -> bool:
-    """Whether each device `leaves` go to has one free block for its shards of them all now
-    (`dew.telemetry.room.placeable`); True of a device that states no memory, and of one they go to beside its
-    default memory."""
+def _placeable(leaves: Iterable[_OnHost]) -> bool:
+    """Whether each device `leaves` go to has room now for its shards of them, placed a leaf at a time in
+    their order (`dew.telemetry.room.placeable_in_turn`); True of a device that states no memory, and of one
+    they go to beside its default memory."""
     from dew._devices import device_memory
-    from dew.telemetry.room import placeable, unclaimed
+    from dew.distributed.placement import charged
+    from dew.telemetry.room import placeable_in_turn, unclaimed
 
-    needs: collections.Counter[Device] = collections.Counter()
+    asked: dict[Device, list[int]] = collections.defaultdict(list)
     for leaf in leaves:
         for device, shard in leaf.shards.items():
             if leaf.sharding.memory_kind in (None, device.default_memory().kind):
-                needs[device] += shard.nbytes
-    return all(not (memory := device_memory(device)) or need <= placeable(memory, unclaimed(device, memory))
-               for device, need in needs.items())
+                asked[device].append(charged(shard.nbytes))
+    return all(not (memory := device_memory(device))
+               or placeable_in_turn(memory, unclaimed(device, memory), requests)
+               for device, requests in asked.items())
 
 
 def _to_host(leaves: Sequence[jax.Array], joined: Callable[[list[np.ndarray]], np.ndarray],
@@ -383,11 +385,11 @@ def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
 
 def _banked(leaves: list) -> None:
     """Each `_Bank` among `leaves` stacked in its place through the host, the largest first. One goes to its
-    devices as soon as they have a block for it (`_in_one_block`), so the host holds one at a time where they
+    devices as soon as they have a block for it (`_placeable`), so the host holds one at a time where they
     have room, and where the weights nearly fill them those that wait for more rows to leave: a run's rows
     lie between other layers', and freed they leave gaps a layer wide, which hold no bank until those beside
     them go too. Where a bank waits still once every row has left, for those placed lie among the gaps, the
-    latest of them come back, no more than it takes to leave one block for all the host then holds."""
+    latest of them come back, no more than it takes to leave room for each the host then holds, as they go."""
     waiting: collections.deque[tuple[int, _OnHost]] = collections.deque()
     settled: list[int] = []
 
@@ -398,7 +400,7 @@ def _banked(leaves: list) -> None:
                      key=lambda at: leaves[at].nbytes, reverse=True):
         waiting.append((at, leaves[at].staged()))
         leaves[at] = None
-        while waiting and _in_one_block([waiting[0][1]]):
+        while waiting and _placeable([waiting[0][1]]):
             # Named nowhere once placed, so the host holds no second stack as the next is staged.
             settled.append(waiting[0][0])
             place(*waiting.popleft())
@@ -407,9 +409,12 @@ def _banked(leaves: list) -> None:
         leaf = leaves[at]
         return at, _to_host([leaf], lambda parts: parts[0].copy(), leaf.shape, leaf.sharding)
 
-    while settled and not _in_one_block(held for _, held in waiting):
+    def largest_first() -> list[tuple[int, _OnHost]]:
+        return sorted(waiting, key=lambda each: each[1].nbytes, reverse=True)
+
+    while settled and not _placeable(held for _, held in largest_first()):
         waiting.append(taken_back(settled.pop()))
-    last = collections.deque(sorted(waiting, key=lambda each: each[1].nbytes, reverse=True))
+    last = collections.deque(largest_first())
     waiting.clear()
     while last:
         place(*last.popleft())
