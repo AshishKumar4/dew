@@ -33,6 +33,7 @@ from dew.nn.protocols import (
     head_table,
     label_logits,
 )
+from dew.nn.scoped import read_over
 
 __all__ = [
     "DecoderHooks",
@@ -171,10 +172,17 @@ class DecoderWrapper(DecoderHooks):
         return self._decoder.shifted_logits
 
     def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
-        return nested_sites(self.wraps, self._decoder.bank_sites(part(store, self.wraps)))
+        """The decoder's, asked where the wrapper runs it (`read_over`): an adapter of the wrapper names its
+        targets from there, and splits a run where they differ."""
+        held = part(store, self.wraps)
+        return nested_sites(self.wraps, read_over(
+            self, store, lambda bound: getattr(bound, self.wraps).bank_sites(held)))
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
-        return nested_sites(self.wraps, self._decoder.stage_sites(part(store, self.wraps), stages))
+        """The decoder's, asked where the wrapper runs it, as its banks are (`bank_sites`)."""
+        held = part(store, self.wraps)
+        return nested_sites(self.wraps, read_over(
+            self, store, lambda bound: getattr(bound, self.wraps).stage_sites(held, stages)))
 
     @property
     def keeps_triton_gemm(self) -> bool:

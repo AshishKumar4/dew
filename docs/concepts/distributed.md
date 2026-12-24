@@ -233,9 +233,11 @@ Cached autoregressive generation decodes whole sequences: a task's call and a se
 
 ## Layer scan and pipeline
 
-By default every decoder layer compiles as its own code. `dew.kernels.use(layer_scan="scanned")` compiles a repeated group of layers once and loops over it. The group can be one layer or a repeating pattern, such as Qwen3.5's three delta nets and an attention layer. The variables keep one entry per layer either way.
+In training, every decoder layer compiles as its own code by default. `dew.kernels.use(layer_scan="scanned")` compiles a repeated group of layers once and loops over it. The group can be one layer or a repeating pattern, such as Qwen3.5's three delta nets and an attention layer. The variables keep one entry per layer either way.
 
-Scanning compiles faster but can run slower and use more memory. On a 4B decision model over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA copies each saved activation into the loop's stack and out again. Measure both on your model and hardware.
+Generation and serving scan by default, because a server compiles a step for every shape it runs and a decode saves no activations. This applies to weights that `dew.pipeline` or `from_run` loads, and to weights you pass as host arrays. Weights you pass already on a device, such as a training state's, run layer by layer, because stacking them would hold them twice. `dew.kernels.use(layer_scan="plain")` compiles every layer on its own there too.
+
+In a training step, scanning compiles faster but can run slower and use more memory. On a 4B decision model over two H100s it ran 3.8% slower and held 4.3 GiB more, because XLA copies each saved activation into the loop's stack and out again. Measure both on your model and hardware.
 
 A task that loads its own weights, from `dew.pipeline` or `from_run`, stores scanned layers stacked, under `stages`. `dew.nn.backbones.layer_names.stored_layers` reads either form layer by layer.
 

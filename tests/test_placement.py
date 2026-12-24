@@ -625,8 +625,8 @@ SPLITS = {
 def test_a_convolution_over_a_split_mesh_is_the_whole_ones(kind, split):
     """Each of `dew.nn.linear`'s causal convolutions, its operands split over an Explicit mesh, gives the
     unsplit outputs and gradients, split as its input is, and exchanges nothing where its rows alone are over
-    an Explicit mesh (but the one that enters histories, which gathers them); beside an Auto axis a row's
-    convolution is split over that axis too."""
+    an Explicit mesh, the one that enters histories reading each row's where it lies (row 19664); beside an
+    Auto axis a row's convolution is split over that axis too."""
     axes, over, reduced = SPLITS[split]
     mesh = explicit(**axes)
     if "Auto" in split:
@@ -680,7 +680,7 @@ def test_a_convolution_over_a_split_mesh_is_the_whole_ones(kind, split):
     assert spec_of(got[0][0]) == P(*(over.get(ranged) for ranged in FIELDS["x"]))
     moved = {instruction.op for instruction in hlo_instructions(forward).values()} & {
         "all-gather", "all-reduce", "collective-permute", "all-to-all"}
-    assert set(over) != {"row"} or kind == "entered" or "Auto" in split or not moved, moved
+    assert set(over) != {"row"} or "Auto" in split or not moved, moved
 
 
 @pytest.mark.mesh(devices=4)

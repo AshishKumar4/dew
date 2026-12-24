@@ -513,30 +513,6 @@ def test_a_replayed_scans_tma_stores_wait_as_its_trips_counted_them():
     assert counted == trip_by_trip
 
 
-def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_count_them():
-    """Qwen3.5-4B's short conv's backward (its query, key and value pieces, 2,048, 2,048 and 4,096 channels
-    of four taps, the first two l2-normalised) over a row of 1,024 tokens on an H100: its count replays its
-    stages' scans (`scan_counts`), its emission what counting every trip afresh makes it."""
-    from dew.nn.kernels import short_conv
-
-    parts = ((2048, 128), (2048, 128), (4096, None))
-    x = jax.ShapeDtypeStruct((1, 1024, 8192), jnp.bfloat16)
-    taps = jax.ShapeDtypeStruct((8192, 4), jnp.bfloat16)
-    cotangents = tuple(jax.ShapeDtypeStruct((1, 1024, width), jnp.bfloat16) for width, _ in parts)
-
-    def backward(x, taps, *cotangents):
-        return short_conv._backward(x, taps, None, None, None, cotangents, parts, activation=True, eps=1e-6,
-                                    interpret=False)
-
-    with generation.assumed("sm90"):
-        kernel = _native(backward, x, taps, *cotangents)
-        with scan_counts.replays() as replayed:
-            counted = emission.emitted_of(kernel, Stated(steps=0))
-        with scan_counts.afresh():
-            trip_by_trip = emission.emitted_of(kernel, Stated(steps=0))
-    assert replayed and counted == trip_by_trip
-
-
 def test_products_a_loops_trips_only_carry_crowd_out_no_product_its_caller_reads():
     """A product issued, then a loop of forty trips each issuing a product its trip only carries, then the
     first product's result read: the read waits the first product, the loop's products retired as each

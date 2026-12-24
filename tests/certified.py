@@ -1682,6 +1682,8 @@ CONTRACTS = {
     jax.lax.ne_p: _compared(lambda params, a, b: np.not_equal(a, b)),
     jax.lax.lt_p: _compared(lambda params, a, b: np.less(a, b)),
     jax.lax.le_p: _compared(lambda params, a, b: np.less_equal(a, b)),
+    jax.lax.lt_to_p: _moved(lambda params, a, b: np.less(_ordered(a), _ordered(b))),
+    jax.lax.le_to_p: _moved(lambda params, a, b: np.less_equal(_ordered(a), _ordered(b))),
     jax.lax.gt_p: _compared(lambda params, a, b: np.greater(a, b)),
     jax.lax.ge_p: _compared(lambda params, a, b: np.greater_equal(a, b)),
     jax.lax.and_p: _moved(lambda params, a, b: np.bitwise_and(a, b)),

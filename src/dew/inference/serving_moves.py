@@ -55,16 +55,47 @@ def local_groups(rows: NamedSharding | None, slots: int, groups: int) -> tuple[i
     return tuple(sorted(group for group, held in owners.items() if held == {jax.process_index()}))
 
 
+class HostCopy(NamedTuple):
+    """An array read on the host by the process whose rows it holds: a step's draws, and the pages and row
+    states copied off the devices. Its shape and dtype, and the parts of it this process's devices hold, each
+    once as an array of its own with where it lies, the whole of it at `()`. An array over several processes
+    says when it is computed; its parts alone say when their copies have landed."""
+
+    shape: tuple[int, ...]
+    dtype: np.dtype
+    parts: list[tuple[tuple[slice, ...], jax.Array]]
+
+    @property
+    def landed(self) -> bool:
+        """Whether every part is there, so reading it waits for nothing."""
+        return all(isinstance(part, Settled) and part.is_ready() for _, part in self.parts)
+
+    def read(self) -> np.ndarray:
+        """The array on the host, zeros where another process holds it."""
+        (index, part), *_ = self.parts
+        if not index:
+            return np.asarray(jax.device_get(part))
+        held = np.zeros(self.shape, self.dtype)
+        for index, part in self.parts:
+            held[index] = np.asarray(part)
+        return held
+
+
+def homeward(leaves: Sequence[jax.Array], home: Callable[[list[jax.Array]], list[jax.Array]]
+             ) -> list[HostCopy]:
+    """`leaves` on their way to the host, the parts this process's devices hold sent together (`home`)."""
+    held = [[((), leaf)] if leaf.is_fully_addressable else list(
+        {str(shard.index): (shard.index, shard.data) for shard in leaf.addressable_shards}.values())
+        for leaf in leaves]
+    sent = iter(home([part for parts in held for _, part in parts]))
+    return [HostCopy(leaf.shape, leaf.dtype, [(index, next(sent)) for index, _ in parts])
+            for leaf, parts in zip(leaves, held, strict=True)]
+
+
 def held_here(leaf: jax.Array) -> np.ndarray:
-    """`leaf` on the host, the parts this process's devices hold filled in where its mesh spans several
-    processes: a step's draws, and the pages and row states it copies off the devices, are read by the
-    process whose rows they are."""
-    if leaf.is_fully_addressable:
-        return np.asarray(jax.device_get(leaf))
-    held = np.zeros(leaf.shape, leaf.dtype)
-    for shard in leaf.addressable_shards:
-        held[shard.index] = np.asarray(shard.data)
-    return held
+    """`leaf` on the host, zeros where another process holds it (`HostCopy`)."""
+    (copy,) = homeward([leaf], list)
+    return copy.read()
 
 
 def row_groups(mesh: Mesh | None) -> int:
@@ -159,7 +190,7 @@ class _Leaving(NamedTuple):
     process keeps, its group and index in them, the host slots it goes to and what the prefix store names it,
     None where the store wants none of it."""
 
-    leaves: list[jax.Array]
+    leaves: list[HostCopy]
     kept: list[tuple[int, int, list[int], bytes | None]]
 
     @property
@@ -170,7 +201,7 @@ class _Leaving(NamedTuple):
     @property
     def home(self) -> bool:
         """Whether every leaf has come home, so taking it waits for nothing."""
-        return all(isinstance(leaf, Settled) and leaf.is_ready() for leaf in self.leaves)
+        return all(leaf.landed for leaf in self.leaves)
 
 
 class Places:
@@ -233,7 +264,7 @@ class Places:
                 yield indices, taken
 
         for indices, taken in calls(out):
-            self._leaving.append(_Leaving(home(jax.tree.leaves(read(indices))), [
+            self._leaving.append(_Leaving(homeward(jax.tree.leaves(read(indices)), home), [
                 (group, index, slots.get((group, place), []), digests.get((group, place)))
                 for group in self.local for index, place in enumerate(taken[group])]))
         # The tier names a place's slot as its copy out is booked, so a copy back may read one an earlier
@@ -271,7 +302,7 @@ class Places:
             for earlier in still:
                 for group, _, slots, _ in earlier.kept:
                     slots[:] = [slot for slot in slots if (group, slot) not in fills]
-            arrays = [held_here(leaf) for leaf in call.leaves]
+            arrays = [leaf.read() for leaf in call.leaves]
             for group, index, slots, digest in call.kept:
                 held = [leaf[group, index].copy() for leaf in arrays]
                 for slot in slots:
