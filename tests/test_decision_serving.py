@@ -502,7 +502,6 @@ def test_requests_over_one_state_run_in_one_window_unless_each_row_stops_alone()
     assert served(task.scoring(confidence_exit=ConfidenceExit(1.0)))[0] == len(bodies)
 
 
-@attending("xla")
 def asked_one(server, state: str, name: str) -> tuple[dict, float | None]:
     """`server`'s response to one request over `state` asking `name`, served alone, and how many parts it
     has computed (`KeptParts.metrics`)."""
@@ -511,6 +510,7 @@ def asked_one(server, state: str, name: str) -> tuple[dict, float | None]:
     return future.result(), server.metrics().get("served/kept_parts/computed")
 
 
+@attending("xla")
 def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_weights():
     """A server keeping one state's cache computes it for the first request over it alone, again once another
     state took its place, and again under reloaded weights, whose answers a fresh server of those weights
@@ -538,7 +538,7 @@ def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_w
 
 @pytest.mark.parametrize("peer", ["holds no part", "continues none"])
 def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
-    """A server keeping parts over a pool's weights (`KeptParts.pooled`) runs each pass as every process
+    """A server keeping parts over a pool's weights runs each pass as every process
     does (`KeptParts.votes`, a peer's vote beside its own): a peer whose part is not held has it compute
     its own again in that pass's fill, though it holds it; a peer whose pass continues no part has it score
     its rows whole. Each answers as a server keeping none does (row 19871: a pool's server kept none)."""

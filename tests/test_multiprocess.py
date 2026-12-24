@@ -412,7 +412,8 @@ def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_togethe
                        script=Path(__file__).with_name("serving_pool_worker.py"))
     for report in reports:
         assert report["computed"] == [1, 2, 3], report
-        assert_rows_near(np.asarray(report["numbers"]), np.asarray(report["alone"]), "kept", scaled=1e-5)
+        for numbers, alone in zip(report["numbers"], report["alone"], strict=True):
+            assert_rows_near(np.asarray(numbers), np.asarray(alone), "kept", scaled=1e-5)
 
 
 @pytest.mark.distributed
