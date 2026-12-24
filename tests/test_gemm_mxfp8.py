@@ -355,7 +355,9 @@ def test_an_mxfp8_banks_product_runs_the_grouped_kernel_and_precision_its_call_a
     sizes = jnp.asarray([24, 40], jnp.int32)
     precision = jax.lax.Precision.HIGHEST if asked == "highest" else None
     named = generation.chosen(grouped_matmul="xla") if asked == "xla" else contextlib.nullcontext()
-    with generation.assumed("sm100"), named, generation.routes() as routes:
+    # A served call's default precision (`jax_default_matmul_precision`), its fp32 sums none promoted.
+    with (generation.assumed("sm100"), named, jax.default_matmul_precision("default"),
+          generation.routes() as routes):
         out = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32, precision=precision)
     grouped = {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL}
     assert grouped == ({"rime"} if asked == "unnamed" else {"xla"}), routes

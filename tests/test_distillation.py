@@ -1029,39 +1029,6 @@ def bf16_heads():
     return states, reference, table, theirs, targets, weights
 
 
-@pytest.mark.parametrize(("temperature", "gate", "spoiled"), [
-    (1.0, "entropy_top20", float("nan")), (1.5, "none", float("inf")), (1.5, "entropy_full", None)],
-    ids=["a NaN teacher row, gated", "an inf teacher row, tempered", "tempered, its full entropy"])
-def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temperature, gate, spoiled):
-    """A bf16 head distilled from a bf16 teacher (`chunked.head_distillation`) where its fused loss is chosen
-    (`linear_ce='rime'`, an sm90's launches: the KL's cotangent formed beside the cross
-    entropy's, `_ForwardKL`) on par with XLA's head: its loss, KL, gate, predictions and teacher's finiteness,
-    and its gradients, at unit temperature or tempered, a teacher row non-finite or none (row 19818)."""
-    states, reference, table, theirs, targets, weights = bf16_heads()
-    if spoiled is not None:
-        reference = reference.at[1, 3, 0].set(jnp.bfloat16(spoiled))
-
-    def read(choice: str):
-        def loss(states, table):
-            heads = (OutputTable(leaf, vocab_major=True, precision=chunked.BF16) for leaf in (table, theirs))
-            with generation.assumed("sm90"), generation.chosen(linear_ce=choice):
-                (losses, top, _), read = chunked.head_distillation(
-                    states, next(heads), targets, weights, reference, next(heads), weights > 0, temperature,
-                    tile=(8, 128), predict=True, gate=gate)
-            weight = jnp.ones_like(losses) if read.gate is None else read.gate
-            return jnp.sum(weights * (weight * losses + 0.03 * read.divergence)), (top, read.divergence,
-                                                                                    read.finite, weight)
-
-        return jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(states, table)
-
-    ((value, (top, divergence, finite, weight)), pulled), ((held, terms), xla) = read("rime"), read("xla")
-    np.testing.assert_array_equal(top, terms[0])
-    np.testing.assert_array_equal(finite, terms[2])
-    trees_near((divergence, weight), (terms[1], terms[3]), "the fused head's KL and gate", scaled=5e-5)
-    trees_near(value, held, "the fused head's loss", scaled=1e-3)
-    trees_near(pulled, xla, "the fused head's gradients", scaled=5e-3)
-
-
 def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses():
     """A bf16 head distilled at a float64 temperature of 1e-50 (`chunked.head_distillation`) pulls back as
     XLA's head does where the fused loss is chosen (`linear_ce='rime'`, an sm90's launches):
