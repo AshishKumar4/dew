@@ -86,9 +86,11 @@ def first_worker_bytes(records: pygrain.IterDataset) -> int:
     module tables, its guarded imports), measured past its first record, `records` and the corpus or tables
     they carry unpickled and read (row 19891: a worker's start holds none of them yet), then closed. What
     automatic loading sizes a read by where nothing states a worker's bytes (`Loading.resolved`)."""
-    from dew.data.concurrent import started_worker
+    from dew.data.concurrent import absl_flags_parsed, started_worker
     from dew.data.dataset import closed
 
+    # Grain's workers read Abseil's flags as they start, as a read's do (`dew.data.lowering`'s Workers).
+    absl_flags_parsed()
     one = pygrain.MultiprocessingOptions(num_workers=1, per_worker_buffer_size=1)
     reading = iter(_FirstHeld(records).mp_prefetch(one, worker_init_fn=started_worker))
     try:
