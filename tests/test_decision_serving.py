@@ -403,8 +403,9 @@ def _asking(dtype="float32", **fields) -> DecisionObjective:
 
 
 @functools.cache
-def _drawn(seed: int, **fields):
-    """`_hybrid`'s weights moved off their initialization, where its reads of earlier passes add nothing."""
+def _mover(**fields):
+    """`_hybrid`'s weights drawn and moved off their initialization, one program for every seed: a program
+    built a draw was traced and lowered again each draw (157 of a check's 243 s)."""
     @jax.jit
     def moved(key):
         variables = _asking(**fields).init(key)
@@ -414,7 +415,13 @@ def _drawn(seed: int, **fields):
             leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
             if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf
             for leaf, key in zip(leaves, keys, strict=True)])
-    return moved(jax.random.key(seed))
+    return moved
+
+
+@functools.cache
+def _drawn(seed: int, **fields):
+    """`_hybrid`'s weights moved off their initialization, where its reads of earlier passes add nothing."""
+    return _mover(**fields)(jax.random.key(seed))
 
 
 def _numbers(responses) -> list[list[float]]:
