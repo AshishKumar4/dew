@@ -291,17 +291,19 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
 @pytest.mark.parametrize("budget", [4, 64])
 @pytest.mark.parametrize("named", ["reference", None])
 def test_a_qsa_decode_step_takes_the_attention_its_caller_names(named, budget):
-    """A bf16 QSA decoder over 32 slots, windows of two, past its budget of four (its decode step reading its
-    kept keys alone, `_kept_read`) or within a budget of 64 (its ordinary cached step, its route planned ahead
-    of its launch, `step_route`), the step carrying its row's coordinates as a generation's step does,
-    traced for an H100: under `dew.kernels.use(attention="reference")` the step's attention the named
-    reference; unnamed, the decode route's template, where the kept keys' call took the decode route whatever
-    its caller named, or the mask's own route (XLA's) once the mask was gone."""
+    """A bf16 QSA decoder of 16-wide heads over 32 slots, windows of two, past its budget of four (its decode
+    step reading its kept keys alone, `_kept_read`) or within a budget of 64 (its ordinary cached step, its
+    route planned ahead of its launch, `step_route`), the step carrying its row's coordinates as a
+    generation's step does, traced for an H100: under `dew.kernels.use(attention="reference")` the step's
+    attention the named reference; unnamed, the decode route's kernel (Rime's decode), where the kept keys'
+    call took the decode route whatever its caller named, or the mask's own route (XLA's) once the mask was
+    gone."""
     from dew import kernels
     from dew.nn.kernels import generation
 
     fields = {**QSA_FIELDS, "indexer_budget": budget}
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, dtype=jnp.bfloat16)
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, dtype=jnp.bfloat16,
+                    num_heads=2)
     ids = jnp.zeros((1, 10), jnp.int32)
     params = model.init(jax.random.key(0), ids[:, :1])
     laid = coordinates(segments=jnp.ones((1, 1), jnp.int32), valid=jnp.ones((1, 1), bool), max_segments=1)
