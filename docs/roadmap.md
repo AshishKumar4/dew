@@ -13,6 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19912, 19915, 19926, 19927, 19928]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19786, 19787, 19788, 19790, 19791, 19792, 19914]
 - P0 findings. [16706]
 - The full November-December audit's findings, each fixed at its cause. [19715, 19716, 19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733, 19734]
@@ -76,7 +77,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19910, 19911, 19912, 19913, 19915]
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
