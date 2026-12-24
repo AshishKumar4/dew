@@ -645,7 +645,8 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
     return fused_gemm.priced(region, target)[2]
 
 
-GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)), priced)
+GATED_MLP: Op[GatedCase] = Op(
+    Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True, portable=True)), priced)
 """The fused MLP's selector: fused where its price wins (`priced`) and its requirements hold, the wide form
 where the paired one hands the call on, else the projections apart; a call naming one runs it."""
 

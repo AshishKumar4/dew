@@ -689,15 +689,12 @@ def device_generation() -> str:
 
 
 def _generation(device) -> str:
-    """`device`'s own generation: a CUDA device's by its compute capability, a TPU's by its kind, another
-    platform's its name, Rime's PJRT plugin's among them: what a generation's facts choose are XLA's kernel
-    languages (Pallas's Mosaic GPU and Triton, cuDNN), which do not lower there; its composites plan by its
-    device's compute capability (`rime_capability`)."""
+    """`device`'s own generation: a CUDA device's by its compute capability, whichever compiler its programs
+    take (XLA's CUDA backend or Rime's PJRT plugin, whose kernels XLA's languages are not: `xla_lowers`), a
+    TPU's by its kind, another platform's its name."""
     from dew._devices import _lowering_target
 
     platform, cc = _lowering_target(device)
-    if platform in RIME_PLATFORMS:
-        return platform
     if cc is not None:
         return 'sm' + cc.replace('.', '')
     if platform == 'tpu':
@@ -1433,6 +1430,17 @@ def backend() -> str:
     if generation in TARGETS and tpu(TARGETS[generation]):
         return 'tpu'
     return generation
+
+
+def xla_lowers() -> bool:
+    """Whether XLA compiles the programs a call traces into, and so lowers its kernel languages (Pallas's
+    Mosaic GPU, Triton and TPU, cuDNN, CUTLASS): every backend's but Rime's PJRT plugin's (`RIME_PLATFORMS`),
+    which compiles StableHLO itself and runs Rime's composites, within a non-interpreted `assumed` the
+    assumed target's, which XLA compiles for. A selector refuses a kernel of those languages where it does
+    not (`selection.Kernel`)."""
+    if (found := assumption()) is not None and not found.interpreted:
+        return True
+    return placed_platform() not in RIME_PLATFORMS
 
 
 def lowering_capability() -> tuple[int, int] | None:

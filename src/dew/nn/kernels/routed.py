@@ -119,7 +119,7 @@ RIME_ROUTED = _rime_rows.rime_kernel(
 ROUTED: Op[RoutedCase] = Op(
     generation.Choice.ROUTED_SUM,
     (RIME_ROUTED, Kernel('pallas', ROUTED_SUPPORTS),
-     Kernel('xla', (), generic=True)),
+     Kernel('xla', (), generic=True, portable=True)),
     _preferred)
 
 

@@ -570,8 +570,9 @@ def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Vari
 
 def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
     """`variables`, a tree its caller owns and gives up, with each run `model`'s decode scans on one stage
-    (`decoder_stages.decoding`: every run of like layers, unless the run names separate calls) stacked by
-    stage as that scan reads it in place (`layer_names.scanned_store`), through the host (`_banked`), so
+    (`decoder_stages.decoding`: a looped decoder's runs of like layers, or any's where the run names the
+    scan) stacked by stage as that scan reads it in place (`layer_names.scanned_store`), through the host
+    (`_banked`), so
     the devices hold one copy of the weights at most, the host what they have no room for yet, and no call
     stacks a run again (row 14219: a decode over a store held a layer at a time stacked every run into its
     bank each step). A bank's rows read as they are read (`StoredRow`), which a quantization leaves as stored,
@@ -591,7 +592,7 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
         borrows = any(id(row) in kept for row in rows)
         return stacked_rows(rows, shape) if borrows else _handed_rows(rows, shape)
 
-    with decoding():
+    with decoding(model):
         stored = scanned_store(model, variables, stack=stack)
     leaves, structure = jax.tree.flatten(stored)
     del stored
