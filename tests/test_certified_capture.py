@@ -1,11 +1,11 @@
-"""Compare an attention gradient's inline and deferred certification in independent CPU processes."""
+"""Certification's capture of a program's Mosaic launches: the lowering events a trace and its lowering
+read (`lowering_events`), a launch traced inside a lowering, and a program launching no kernel."""
 
 import contextlib
 import threading
 
 import jax
-import pytest
-from process_support import fresh, keeping_picks
+from process_support import fresh
 
 
 @contextlib.contextmanager
@@ -34,85 +34,6 @@ def lowering_events():
     finally:
         jax.monitoring.unregister_event_duration_listener(seen)
         jax.monitoring.unregister_event_listener(seen)
-
-
-GRADIENT = """
-import contextlib
-from collections import Counter
-import json
-import sys
-
-import jax
-import jax.numpy as jnp
-from jax.experimental.mosaic.gpu import core as mgpu_core
-from jax.sharding import NamedSharding, PartitionSpec
-from test_certified_capture import lowering_events
-
-from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels.generation import gpu_target
-from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.options import owned_program
-from dew.nn.kernels.templates import refusals, report
-from dew.nn.rope import rotation_prologue
-from dew.training.ahead import lowering_for
-
-def loss(query, key, value, cos, sin):
-    # Rotated, the forward's derivation weighs its launch without the prologue, a launch no trace calls.
-    prologue = rotation_prologue(cos, sin, 64, 512) if sys.argv[2] == "rotated" else None
-    attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template",
-                                            query_prologue=prologue)
-    return attended.astype(jnp.float32).sum()
-
-step = owned_program(jax.value_and_grad(loss, argnums=(0, 1, 2)))
-mode = refusals.certifying_aside() if sys.argv[1] == "captured" else contextlib.nullcontext()
-with (lowering_for("sm90"), mgpu_core.artificial_shared_memory_limit(gpu_target("sm90").shared_limit),
-      lowering_events() as (_, _, events)):
-    placed = NamedSharding(jax.sharding.get_mesh(), PartitionSpec())
-    heads = [jax.ShapeDtypeStruct((1, 512, count, 64), jnp.bfloat16, sharding=placed) for count in (4, 2, 2)]
-    shapes = [*heads, *(jax.ShapeDtypeStruct((512, 32), jnp.float32, sharding=placed),) * 2]
-    with mode:
-        traced = step.trace(*shapes)
-    replayed = Counter(events)
-    lowered = traced.lower()
-    assert not refusals.refused_in(lowered), refusals.refused_launches()
-    found = sorted([each.op, each.pulled, sorted((name, b.registers, b.frame, b.threads, b.spills, b.refused)
-                                                 for name, (_, b) in each.kernels.items())]
-                   for each in report.certifications())
-calls = [[c.kind, c.name, c.config, str(c.signature)] for c in kernel_calls(lowered)]
-print(json.dumps({"program": calls, "certified": found, "uncertified": list(report.uncertified().values()),
-                  "replayed": replayed, "lowered": Counter(events) - replayed}))
-"""
-
-
-@pytest.fixture(scope="module")
-def captured(tmp_path_factory):
-    """One cold standalone prepare, including the refused rungs its trace stepped past."""
-    return fresh(GRADIENT, "captured", "plain", platforms="cpu",
-                 cache_dir=tmp_path_factory.mktemp("captured"), flags=keeping_picks())
-
-
-@pytest.mark.parametrize("prologue", ["plain", "rotated"])
-def test_a_templates_gradient_certified_aside_lowers_as_certified_in_turn_and_certifies_its_kernels(
-        prologue, captured, tmp_path):
-    """The settled program and all certifications, including refused rungs and the launches its derivation
-    weighed that no trace called (a rotated query's forward without its prologue), must match: a warm start
-    reads every verdict a cold one's derivation read (row 6593)."""
-    (tmp_path / "captured").mkdir()
-    (tmp_path / "inline").mkdir()
-    if prologue != "plain":
-        captured = fresh(GRADIENT, "captured", prologue, platforms="cpu", cache_dir=tmp_path / "captured",
-                         flags=keeping_picks())
-    inline = fresh(GRADIENT, "certified", prologue, platforms="cpu", cache_dir=tmp_path / "inline",
-                   flags=keeping_picks())
-    assert captured["program"] == inline["program"]
-    assert captured["certified"] and captured["certified"] == inline["certified"]
-    assert not captured["uncertified"] and not inline["uncertified"], (captured, inline)
-
-
-def test_a_programs_kernels_certified_aside_are_lowered_once(captured):
-    """The program must reuse its own certification lowerings before a training runtime starts."""
-    assert captured["replayed"].get("miss"), captured
-    assert captured["lowered"].get("hit") and not captured["lowered"].get("miss"), captured
 
 
 def test_a_launchs_trace_reads_the_gpu_it_lowers_for_inside_a_lowering():

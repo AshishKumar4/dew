@@ -3,7 +3,6 @@ weights, and which stored picks and refusals they take."""
 
 import contextlib
 import dataclasses
-import functools
 import itertools
 import math
 
@@ -84,22 +83,26 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     return compiled
 
 
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
-def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
-    """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
-    16-key pages, compiled for `target`: its forward reads the pool through its table, each key tile whole
-    pages its cp.async row copies gather, on a B200's or B300's 64-row tcgen05 tiles at the swizzle their
-    products' halves read (row 19742: at the widest, Mosaic's layout inference found none)."""
-    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
-                         admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
-    # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
-    (module,) = hlo.compiled_modules(step_compiled(server, target))
+def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
+    """Whether a Rime launch of `compiled` takes the pool's table, XLA's S32 (`PrimitiveType` 4) of
+    `rows_pages` (its rows and each row's pages), as an operand."""
+    (module,) = hlo.compiled_modules(compiled)
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
              for each in ops}
-    table = (4, (5, 1024))  # XLA's S32 (`PrimitiveType`) of five rows' 1024 slots
-    launches = [call for call in ops if (call.custom_call_target or "").startswith("mosaic_gpu")]
-    assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
+    launches = [call for call in ops if call.custom_call_target == "__rime$kernel"]
+    return any((4, rows_pages) in [shape[call.computation, at] for at in call.operands] for call in launches)
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
+    """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
+    16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's launch over
+    each row's pages where they lie, none gathered out of the pool (row 19742's step)."""
+    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
+                         admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
+    # The launch reading the pool through its table takes each row's pages, 1024 slots of 16 a row of five.
+    assert _reads_its_table(step_compiled(server, target), (5, 1024 // 16)), target
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
@@ -132,6 +135,36 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
     kept = [each.name for each in hlo.instructions(module)
             if each.opcode == "copy" and tuple(each.proto.shape.dimensions) in pools]
     assert pools and not kept, (pools, kept)
+
+
+@pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
+def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on_rimes_launch(admitting):
+    """A four-layer server drafting and verifying blocks of four over FP8 pages of 64 keys
+    (`quantized="float8_e4m3fn"`), its step compiled for a B300 (sm103), admitting a prompt piece or not: its
+    attention reads the pool's codes through its rows' table on Rime's launch (row 20064: the Mosaic
+    template's load of a 32-key tile of codes in a 64-row layout crashed this step's compile)."""
+    from dew.sampling import Speculative
+
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_layers=4,
+                           num_nextn_predict_layers=1)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          initialized(decoder, jnp.ones((1, 4), jnp.int32)))
+    policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))
+    server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
+                              cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
+                                            prefix_cache=False))
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm103", admitting=admitting))
+    ops = list(hlo.instructions(module))
+    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
+             for each in ops}
+    # Each launch's operands: a table of 1024 // 64 pages a row (XLA's S32, `PrimitiveType` 4) beside a pool
+    # of FP8 codes (F8E4M3FN, 20).
+    read = [[shape[call.computation, at] for at in call.operands] for call in ops
+            if call.custom_call_target == "__rime$kernel"]
+    tabled = [operands for operands in read if any(kind == 4 and dims[-1:] == (1024 // 64,)
+                                                   for kind, dims in operands)
+              and any(kind == 20 for kind, _ in operands)]
+    assert tabled, read
 
 
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
@@ -198,11 +231,12 @@ def test_a_servers_step_holds_a_prediction_depths_program_once_however_many_dept
 def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting, depths):
     """A server over weights loaded on the host, whose runs of like layers its steps scan, and its like
     prediction depths a block drafts through, compiled for an H100: no launch writes one layer's keys or
-    values whole, which each kernel reads in the run's bank at the loop's own counter. By an index fetched
-    from an array each layer's page pool was copied out every step, however few tokens the step drew (row
-    19928). Nor does the loop over its layers write their cursors or page tables, one for them all, which
-    each layer sliced out and wrote back, or what it reads of them: how many slots each row reads, clamped
-    again for each layer in its kernel's call (row 19915)."""
+    values whole, which each kernel reads in the run's bank at the loop's own counter (Rime's launches apart
+    until row 19991, `_read_by_rime_alone`). By an index fetched from an array each layer's page pool was
+    copied out every step, however few tokens the step drew (row 19928). Nor does the loop over its layers
+    write their cursors or page tables, one for them all, which each layer sliced out and wrote back, or what
+    it reads of them: how many slots each row reads, clamped again for each layer in its kernel's call (row
+    19915)."""
     server = loaded_server(depths)
     banks = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
              if leaf_name(path) in ("cached_key", "cached_value")}
@@ -214,7 +248,7 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
               and each.opcode in ("copy", "dynamic-slice", "fusion")
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-              if math.prod(part.dimensions) in layers]
+              if math.prod(part.dimensions) in layers and not _read_by_rime_alone(each, every)]
     assert not copied, copied
     if not depths:  # Each depth keeps a cursor and a table of its own.
         alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
@@ -226,6 +260,27 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
                    for part in each.proto.shape.tuple_shapes or [each.proto.shape]
                    if tuple(part.dimensions) in alike]
         assert not written, written
+
+
+_PASSED_ON = ("async-start", "async-done", "bitcast", "get-tuple-element")
+"""The instructions that hand a value on as it is: its readers through them are its own."""
+
+
+def _read_by_rime_alone(made, every) -> bool:
+    """Row 19991: whether the value `made` makes is read by Rime's launches alone (`__rime$kernel`), through
+    the async start and done that run it and the views of their result. XLA reads a slice of a scan's bank
+    in place for an FFI call (`DynamicSliceFusionRewriterV2`), not yet for Rime's, so each layer's pools are
+    copied into its launch until the fork admits them, which restores this check whole."""
+    roots = {each.computation for each in every if each.name == made.name and each.root}
+    frontier = {made.name} | {each.name for each in every if each.opcode == "async-start"
+                              and roots & set(each.called)}
+    readers, seen = [], set()
+    while frontier:
+        seen |= frontier
+        step = [each for each in every if frontier & set(each.operands) and each.name not in seen]
+        frontier = {each.name for each in step if each.opcode in _PASSED_ON}
+        readers += [each for each in step if each.opcode not in _PASSED_ON]
+    return bool(readers) and all(each.custom_call_target == "__rime$kernel" for each in readers)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -244,16 +299,26 @@ def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100
 
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
-    """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its forward's
-    derivation passes over a key tile deeper than a page that two consumers would walk, whose rows mma.sync's
-    gathered walk copies by one consumer's alone (`Family.gathers_for`), and launches one it holds (a paged
-    server's start raised pricing such a candidate)."""
+    """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its attention
+    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 a row of two (a paged
+    server's start raised pricing a key tile deeper than a page)."""
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    (module,) = hlo.compiled_modules(step_compiled(server, "sm80"))
-    assert any((each.custom_call_target or "").startswith("mosaic_gpu")
-               for each in hlo.instructions(module))
+    assert _reads_its_table(step_compiled(server, "sm80"), (2, 1024 // 64))
+
+
+@pytest.mark.parametrize("target", ["sm80", "sm90", "sm100"])
+@pytest.mark.parametrize("heads, kv_heads", [(8, 2), (16, 4)])
+def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_pool_through_its_table(
+        target, heads, kv_heads):
+    """A server of 64-wide heads, grouped over fewer key heads, over 16-key pages: its admitting step compiled
+    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 a row
+    of five (a Hopper's template copy of a 64-wide head's 16-row page raised its tile count)."""
+    decoder = wide_decoder(num_heads=heads, num_kv_heads=kv_heads, head_dim=64, max_seq_len=1024)
+    server = bf16_server(decoder, 4, capacity=1024, admission=1,
+                         cache=PagedKV(page_size=16, prefix_cache=False))
+    assert _reads_its_table(step_compiled(server, target), (5, 1024 // 16)), target
 
 
 @pytest.mark.skipif(not composites.rime_composites_supported(),
@@ -294,12 +359,11 @@ def test_a_server_named_on_rimes_gemms_starts_and_admits_over_its_weights_as_sto
     ("bfloat16", PagedKV(page_size=16, pages=4))], ids=["bf16", "fp32, paged", "bf16, paged"])
 def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, layout):
     """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
-    server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, which only
-    the template's paged decode would choose its walk by; an fp32 paged one kept one too, though the template
-    takes no fp32 pages), and normed query and key heads cost it no more than one launch a layer. A bf16 paged
-    step takes the template, named here."""
+    server's cache holds, so no step writes one for nothing (its values' bound, which no decode reads), and
+    normed query and key heads cost it no more than one launch a layer. A bf16 paged step takes Rime's paged
+    decode, named here."""
     layers, (mesh, _, placed) = 2, on_gpus("sm103")
-    paged = {"paged_decode": "template"} if isinstance(layout, PagedKV) and dtype == "bfloat16" else {}
+    paged = {"paged_decode": "rime"} if isinstance(layout, PagedKV) and dtype == "bfloat16" else {}
 
     def compiled(qk_norm):
         model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=layers, num_heads=4,
@@ -439,53 +503,6 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
             read = [compiled(read_picks=True, pooled=pooled) for pooled in (False, True)]
             assert compiled() == own != pinned
     assert read == [pinned, pinned]
-
-
-def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_split_decode(monkeypatch):
-    """A server's first compile (`resident_formats`), of eight rows of 32768 slots on a B200, whose attention
-    runs each head's keys in several launched parts: a config stored for that split launch changes what it
-    launches there and no other kernel of the step (row 18968: the pick was read by a lowering that the
-    compile dropped, and a pick of a launch in parts is keyed apart from a whole one's)."""
-    compile_, compiled = jax.stages.Lowered.compile, []
-
-    def kept(lowered, *arguments, **named):
-        compiled.append(compile_(lowered, *arguments, **named))
-        return compiled[-1]
-
-    monkeypatch.setattr(jax.stages.Lowered, "compile", kept)
-    slots, capacity = 8, 32768
-    model = wide_decoder(emb_features=256, num_heads=32, num_kv_heads=8, mlp_features=256,
-                         max_seq_len=capacity)
-    server = bf16_server(model.with_cache_capacity(64), slots, capacity=64, cache=DenseKV())
-    mesh, _, placed = on_gpus("sm100")
-    variables, placement, rest = placed(server.variables), server.rows.placement, step_rest(server)
-    shapes = placed(jax.eval_shape(functools.partial(
-        serving_kernel.opened, model, pad_id=server.pad_id, slots=slots, capacity=capacity,
-        plan=placement.plan, impl=server.prng, types=server.programs.types), variables))
-
-    def laid() -> tuple[serving_kernel.Formats, set[tuple[str, str | None]]]:
-        """The formats the step that chooses them leaves, and what its executable carries, none where it
-        compiled nothing."""
-        compiled.clear()
-        formats, _ = serving_kernel.resident_formats(
-            model, variables, server.pad_id, placement, 1, shapes,
-            serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        return formats, set().union(*map(carried, compiled[-1:]))
-
-    with compiling_for("sm100", mesh), generation.chosen(decode="template"):
-        formats, own = laid()
-        program, _ = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        with tuning.seen() as found:
-            program.lower(model, variables, server.pad_id, placement, 1,
-                          *serving_kernel.split_donated(shapes), None, *rest)
-        launch = [each for each in found if getattr(each.op, "splits", 1) > 1][-1]
-        # A pick's tile is fitted to the walk before it launches, where it may be the server's own again.
-        for pick in itertools.islice(usable_picks(launch), 4):
-            with stored_pick(launch, pick):
-                read = laid()[1]
-            if read != own:
-                break
-    assert {kernel for kernel, _ in read ^ own} == {"attention_forward_split"}, (own, read)
 
 
 def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):

@@ -26,7 +26,7 @@ class Residual(enum.StrEnum):
     attention call's result (`scaled_dot_product_attention`'s, local
     attention's), which a remat policy saves rather than replay the kernel
     (`dew.nn.dit`), `attention_kept` what the attention rule's backward reads of its forward (its
-    residuals' tuple, `dew.nn.kernels.templates.attention_route`), which a rung keeping it spares the
+    residuals' tuple, `attention_rime.attend`'s), which a rung keeping it spares the
     forward's replay in the backward, `context`
     a mixer's output before `o_proj`, the attention kernel's or a recurrence's,
     `scan` a recurrence's (an SSM's or a delta rule's) alone, which a backward

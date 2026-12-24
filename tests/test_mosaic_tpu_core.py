@@ -200,39 +200,6 @@ def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
             assert priced(target) < priced(target, exponentials=int(0.5 * computed * at.special)), name
 
 
-def test_a_tpu_walk_waits_its_first_blocks_and_its_stores_and_hides_each_block_a_step_ahead():
-    """A TPU core's program waits out the copies nothing runs beside (`emission`'s count of a DMA's wait,
-    `Chain.exposed`): an attention forward's walk on a v5e its query tile's, its first key and value blocks'
-    and its output's, none of the blocks it copies a step ahead. So its walk over twice the keys waits as
-    long, and one over twice the key block waits that block's added bytes the longer, at its core's HBM
-    rate."""
-    from dew._rime import facts as cost
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template, attention_mosaic
-    from dew.nn.kernels.templates.attention_mosaic_derivation import forward_price_work
-
-    def exposed(tokens: int, block_k: int) -> float:
-        # The forward's launch as its derivation counts it at the tile (its emission's work).
-        query = jax.ShapeDtypeStruct((1, tokens, 4, 128), jnp.bfloat16)
-        spans = template.spans(tokens, tokens, 1)
-        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        family = op._named(target.generation, query.dtype, tokens)["mxu"]
-        tiles = next(config for config in op.offered(ba, family, target)
-                     if (config.block_q, config.block_k, config.columns) == (256, block_k, None))
-        (entry,) = forward_price_work(*op._price_inputs(ba), tiles, target)
-        return max(chain.exposed for chain in entry.emitted.work.chains)
-
-    with generation.assumed("v5e"):
-        target = generation.gpu_target()
-        rate = cost.core_rates(target).device
-        short, long, wider = exposed(2048, 512), exposed(4096, 512), exposed(2048, 1024)
-    assert short == long > 0
-    # The key and value blocks' added bytes, read back from their wait at the core's HBM rate.
-    assert round((wider - short) * rate) == 2 * 512 * 128 * 2
-
-
 def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_path():
     """A TPU kernel's copy started before a walk of one static trip (a scan, counted trip by trip, its slot by
     value) and waited in it, then a store a branch on its data makes at once: its program waits out both
@@ -273,30 +240,6 @@ def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_
     waited = max(chain.exposed for chain in role.fixed.chains)
     # The copy's bytes and the store's, read back from their waits at the core's HBM rate.
     assert round(waited * rate) == 2 * 8 * 128 * 4
-
-
-def test_a_v5e_prices_an_attention_forwards_tiles_in_the_order_it_runs_them():
-    """A v5e's attention forward (B1 S8192 32/8 heads d128) at tiles within its default VMEM, priced as it
-    runs them: a deep query tile rereading its keys and values less first, ahead of the shallow one of the
-    widest key block the longest of its units took, and that one ahead of a shallower one; its copies' waits
-    at each program's start and end (`Chain.exposed`) part what the longest unit alone priced alike."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template, attention_mosaic
-
-    tokens = 8192
-    query = jax.ShapeDtypeStruct((1, tokens, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, 8, 128), jnp.bfloat16)
-    with generation.assumed("v5e"):
-        target = generation.gpu_target()
-        op, args = attention_mosaic._forward_call(query, key, key, template.spans(tokens, tokens, 1), None,
-                                                  scale=None, natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        family = op._named(target.generation, query.dtype, tokens)["mxu"]
-        offered = {(config.block_q, config.block_k): config for config in op.offered(ba, family, target)
-                   if config.columns is None}
-        tiles = ((512, 1024), (256, 2048), (128, 2048))
-        prices = [op.price_config(ba, offered[tile], target) for tile in tiles]
-    assert prices == sorted(prices), prices
 
 
 def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():

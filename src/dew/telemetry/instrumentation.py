@@ -734,7 +734,7 @@ whose target names no launch (`lowered.KernelCall.launched`)."""
 
 MODEL_FLOPS = "dew_model_flops"
 """The frontend attribute a kernel's launch declares the model's share of the work it states by (`declared`):
-the rest its own recomputation (attention's scores, `attention_mosaic_program.stated`)."""
+the rest its own recomputation (attention's scores)."""
 
 BOUNDED = "dew_bounded"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
@@ -1457,7 +1457,7 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
     instructions', each computation it calls times the calls (`_call_counts`, a loop's body its trips), and
     of each conditional's branches the one of the most hardware FLOPs, the most a run of it takes: a
     conditional runs one branch, where every branch summed counted a rare walk's kernel beside the common
-    one's (the scaled attention forward's, `attention_algebra.may_scale`)."""
+    one's (a scaled walk's)."""
     if name in memo:
         return memo[name]
     computation = computations[name]

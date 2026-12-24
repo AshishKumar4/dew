@@ -111,7 +111,7 @@ Autodiff and plain code produce correct math, but not always cheap math. The spe
 
 When one of Dew's layers calls an operation, a selector decides which kernel runs, while the program traces, from static facts alone: each operation is an `Op`, a list of kernels in order, and a kernel takes a call only if all of its requirements hold. Nothing is timed or ranked at runtime. An op's order can hold Dew's template, a Rime kernel, a vendor's kernel and XLA. Where Rime has a kernel for an op, its planner says from the call's shape and dtypes whether it takes the call, and the op's template or XLA takes the rest. Which kernel takes which call, on which device, and what each route is held to are [kernel-templates.md](kernel-templates.md)'s to say, with its coverage tables (Appendices A to C); this page keeps no list of them.
 
-*Where it lives: `dew.nn.kernels.selection` (`Op`, `Kernel`, `select`), `dew.nn.kernels.generation` (`architecture`, `route`, `chosen`), `dew.nn.attention_kernels` (`ATTENTION`, `DECLARED`), `templates/attention_route.py`, `grouped_matmul.GROUPED`, `recurrence_chunk` (`GATED_DELTA`, `SCAN`, `SELECTIVE`), `norm_swiglu`.*
+*Where it lives: `dew.nn.kernels.selection` (`Op`, `Kernel`, `select`), `dew.nn.kernels.generation` (`architecture`, `route`, `chosen`), `dew.nn.attention_kernels` (`ATTENTION`, `DECLARED`), `dew.nn.attention_rime`, `grouped_matmul.GROUPED`, `recurrence_chunk` (`GATED_DELTA`, `SCAN`, `SELECTIVE`), `norm_swiglu`.*
 
 ## The template engine
 
@@ -129,13 +129,13 @@ The math of a template lives once, as named pure functions on tile values. For a
 
 Everything that differs by GPU architecture lives once, in the shared Mosaic toolkit, as one `Family` per instruction family. A family is an `Issuer` composed with a `Transport`. The issuer owns the matrix instructions, their waits, where accumulators live and the register facts. The transport owns loading and the pipeline: the roles and their register budgets, the walk that streams each operand's blocks through rings, persistent loops, loads, stores and the fix-up of split tiles. A mainloop holds only the order of its bundle's steps around the algebra. A template has one mainloop for every family whose overlap structure is the same, and a separate thin one only where it differs.
 
-The bundles are `templates/bundles.py`'s, each naming the roles, the loads and the accumulator home it composes for one family and overlap structure. Which families a template's program runs on is read from their capabilities (attention's Mosaic program takes every family that issues its products in its consumers, `Family.issues_in_consumers`, mma.sync and the TPU's among them), never from a list kept here; the one-template, thin-mainloop rule they serve is [kernel-templates.md](kernel-templates.md)'s.
+The bundles are `templates/bundles.py`'s, each naming the roles, the loads and the accumulator home it composes for one family and overlap structure. Which families a template's program runs on is read from their capabilities, never from a list kept here; the one-template, thin-mainloop rule they serve is [kernel-templates.md](kernel-templates.md)'s.
 
 ### Configs from device facts
 
 Each template is a `Template`, Dew's launch protocol: its `derived(call, target)` returns the one config for the call from the device's facts, or None, and None refuses the call with its reason. What is legal, where the facts come from and how a compiled kernel is held to its derived config are [kernel-templates.md](kernel-templates.md)'s.
 
-*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `dew._rime.facts`, `attention_algebra.py`, `attention_mosaic.py`, `templates/recurrence/`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
+*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `dew._rime.facts`, `templates/recurrence/`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
 
 ## Derived forms
 
@@ -143,7 +143,7 @@ A template's algebra is derived from a declaration of what the operation compute
 
 *Where it lives: `dew.algebra.derive` (`Reduction`, `derive`), `dew.algebra.scan` (`Scan`, `derive_scan`),
 `dew.algebra.carry`, `dew.algebra.forms` (`Derived`, `derived`), `dew.algebra.cost` (`work`, `fused`,
-`walk`), `dew._rime.facts` (`Work`, `walked`), `attention_algebra` (`declaration`, `plain_step`),
+`walk`), `dew._rime.facts` (`Work`, `walked`),
 `recurrence_chunk.xla_mainloop`.*
 
 ## Lowering to machine code

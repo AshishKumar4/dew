@@ -723,9 +723,9 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
     # it takes one.
     paged = {name for choice, name in owned if choice is Choice.PAGED_DECODE}
     assert paged == generic if step == "decode" else paged <= generic, owned
-    # So are they where a run names it for its paged steps, whose work list reads the pages through the
-    # template (row 19957: the mixed step ran it whatever was named).
-    with generation.chosen(paged_decode="gathered", attention="template"):
+    # So are they where a run names it for its paged steps, whose work list reads the pages through Rime's
+    # attention (row 19957: the mixed step ran it whatever was named).
+    with generation.chosen(paged_decode="gathered", attention="rime"):
         named = taken(*routes_of(model))
     reads = {name for choice, name in named if choice is Choice.PAGED_DECODE}
     assert "work list" not in {choice for choice, _ in named}, named

@@ -170,7 +170,7 @@ def decoded_against_full(model, prompt: int, label: str, seeds: int, length=SEQ,
 
 @pytest.mark.parametrize("stack_scan", ["plain", "scanned"], indirect=True)
 def test_a_cached_prompt_reads_its_cache_under_a_chosen_template(stack_scan):
-    """A prompt prefilled into the cache under `chosen(attention='template')` builds no mask, so the mask's
+    """A prompt prefilled into the cache under `chosen(attention='rime')` builds no mask, so the mask's
     kernel is never decided and the template takes the call (row 2662: decided eagerly, the template's
     refusal of a mask raised), in a scanned stack too, whose residual dtype's abstract layer opens only
     the call's collections (row 4101: opened beyond them, its attention sowed QK-Clip maxima over a mask
@@ -180,7 +180,7 @@ def test_a_cached_prompt_reads_its_cache_under_a_chosen_template(stack_scan):
     made, step = decode_steps(model)
 
     def prefilled(params, prompt):
-        with chosen(attention='template'):
+        with chosen(attention='rime'):
             return step(params, made(params, prompt.shape[0]), prompt)[0]
 
     assert_as_exact(prefilled, attending('xla')(applied(model)), drawn(model, length=6),

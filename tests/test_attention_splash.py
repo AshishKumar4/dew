@@ -11,7 +11,7 @@ from attention_oracle import float64_weights, kept, packed_ids, qkv, value_and_g
 from gpu_flow import cells_of, run_cells
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 
-from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.attention import SeparableBias, dense_bias, scaled_dot_product_attention
 from dew.nn.documents import document_mask
 
 on_tpu = pytest.mark.tpu(reason="needs a TPU; the interpreter covers the rest here")
@@ -32,7 +32,7 @@ ORACLE_CASES = {
 }
 
 
-def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: bool = False, bias=None):
+def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: bool | str = False, bias=None):
     structure = dict(structure)
     live = structure.pop("live", None)
     softcap = structure.pop("softcap", None)
@@ -42,7 +42,9 @@ def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: b
     def draw(seed):
         query, _, _ = qkv(q_shape, dtype, seed=10 * seed)
         _, key, value = qkv(kv_shape or q_shape, dtype, seed=10 * seed + 1)
-        sinks = 2.0 + jax.random.normal(jax.random.PRNGKey(10 * seed + 2), (q_shape[2],), jnp.float32)
+        # A head's sinks, or a query's own (`sunk` "query").
+        sunk_shape = q_shape[:3] if sunk == "query" else (q_shape[2],)
+        sinks = 2.0 + jax.random.normal(jax.random.PRNGKey(10 * seed + 2), sunk_shape, jnp.float32)
         cotangent = jax.random.normal(jax.random.PRNGKey(10 * seed + 3), q_shape, dtype)
         return tuple(np.asarray(x) for x in (query, key, value, *((sinks,) if sunk else ()), cotangent))
 
@@ -61,7 +63,8 @@ def _on_par_on_a_tpu(q_shape, kv_shape, dtype, structure, label: str, *, sunk: b
     def truth(*inputs):
         host = jax.devices("cpu")[0]
         with jax.enable_x64(new_val=True), jax.default_device(host):
-            wide_bias = None if bias is None else jnp.asarray(np.asarray(bias, np.float64))
+            wide_bias = None if bias is None else jnp.asarray(
+                np.asarray(dense_bias(bias, (kv_shape or q_shape)[1]), np.float64))
 
             def exact(query, key, value, *sinks):
                 weights, _ = float64_weights(query, key, keep, sinks[0] if sinks else None, softcap,
@@ -93,12 +96,28 @@ def test_the_mosaic_kernel_is_on_par_at_a_length_only_a_tpu_affords(dtype, call)
 
 @on_tpu
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dtype):
-    """Biased `'tpu'` call falls back to flash while respecting packed `segment_ids`."""
-    bias = 0.5 * jax.random.normal(jax.random.PRNGKey(5), (1, 4, 1024, 1024), jnp.float32)
-    segment_ids = packed_ids((300, 500, 100), (1000,), length=1024)
-    structure = {"causal": True, "segment_ids": segment_ids, "live": segment_ids != 0}
-    _on_par_on_a_tpu((2, 1024, 4, 128), None, dtype, structure, "the flash fallback", bias=bias.astype(dtype))
+@pytest.mark.parametrize("call", ["documents", "separable", "key validity", "query sinks"])
+def test_the_flash_fallback_keeps_packed_documents_apart_by_their_segment_ids(dtype, call):
+    """A `'tpu'` call splash's descriptor cannot take, on flash (`pallas_flash_attention`): a T5 bias over
+    packed documents kept apart by their `segment_ids`; and at a length off flash's blocks, which it pads,
+    the three the attention template took on a TPU before its deletion: a separable bias written out (FoX's),
+    the keys' own validity as the call's mask, and a query's own sinks, one more key of no value, under
+    causality and packed documents folded into the mask."""
+    length = 1024 if call == "documents" else 1000
+    draw = jax.random.split(jax.random.PRNGKey(5), 3)
+    segment_ids = packed_ids((300, 500, 100), (900,), length=length)
+    structure: dict = {"causal": True, "segment_ids": segment_ids, "live": segment_ids != 0}
+    bias = None
+    if call == "documents":
+        bias = (0.5 * jax.random.normal(draw[0], (1, 4, length, length), jnp.float32)).astype(dtype)
+    elif call == "separable":
+        bias = SeparableBias(*(0.5 * jax.random.normal(each, (2, 4, length), jnp.float32)
+                               for each in draw[:2]))
+    elif call == "key validity":
+        valid = np.asarray(jax.random.bernoulli(draw[2], 0.8, (2, length)))
+        structure = {"causal": True, "key_valid": valid, "live": np.cumsum(valid, axis=1) > 0}
+    _on_par_on_a_tpu((2, length, 4, 128), None, dtype, structure, f"the flash fallback, {call}", bias=bias,
+                     sunk="query" if call == "query sinks" else False)
 
 
 def oracle_layout(case: str) -> tuple[tuple, tuple | None, dict, bool]:

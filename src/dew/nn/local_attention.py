@@ -129,8 +129,8 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
         implementation, query, key, dtype=dtype, precision=precision,
         force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
         causal=True, sliding_window=window, segment_ids=segment_ids, max_segments=max_segments).kernel
-    if resolved == 'template':
-        # The template walks only the key tiles its spans reach, in memory linear in the sequence, so it
+    if resolved == 'rime':
+        # Rime's launch walks only the key tiles its spans reach, in memory linear in the sequence, so it
         # takes the whole call: the window, or each query's run of its chunk's keys (`chunk_runs`), with
         # the documents, the valid keys, the sinks and the softcap as they are, no band and no mask.
         runs = (None if chunk is None
@@ -143,7 +143,7 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
         # (flash_attention.py:113-128, 1707-1715), so it would raise there.
         on_splash = resolved == 'tpu' and length % SPLASH_LANES == 0
         # A split kernel's arms both take the window: its inference's (FlashAttention's, cuDNN's) and its
-        # training's, the template's.
+        # training's, Rime's.
         windowed = (resolved in ('flash', 'flash_inference')
                     or (resolved in ('cudnn', 'cudnn_inference', 'tpu') and sinks is None))
         # Flash takes packed documents as its varlen sequences where their cap is declared.
@@ -204,13 +204,13 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
 
 
 def chunk_runs(places, segment_ids, valid, rows: int, length: int, chunk: int) -> jax.Array:
-    """Each query's run of keys `[lo, hi)` `[B, S, 1, 2]` (`template.spans`' `runs`): its own chunk's keys
-    of `chunk` places at or before it within its document, chunked attention's, as the template's spans
-    take a chunk (`template.spans`' `chunk`, the one algorithm), one interval a query, which every
-    mainloop walks. `places` `[S]` or `[B, S]`, None for the row index. The keys `valid` `[B, S]` does not
+    """Each query's run of keys `[lo, hi)` `[B, S, 1, 2]` (`attention_masks.spans`' `runs`): its own chunk's
+    keys of `chunk` places at or before it within its document, chunked attention's, as the spans take a
+    chunk (`attention_masks.spans`' `chunk`, the one algorithm), one interval a query, which every walk
+    reads. `places` `[S]` or `[B, S]`, None for the row index. The keys `valid` `[B, S]` does not
     mark are no document's (id 0, padding): a compacted row's padding sits after its tokens at places
     that restart (`compacted`), which the search along a document's places would read as its own."""
-    from .kernels.templates import attention as template
+    from .attention_masks import spans as spanned
 
     positions = None
     if places is not None:
@@ -218,8 +218,8 @@ def chunk_runs(places, segment_ids, valid, rows: int, length: int, chunk: int) -
         positions = place, place
     if valid is not None:
         segment_ids = jnp.where(valid, 1 if segment_ids is None else segment_ids, 0)
-    spans = template.spans(length, length, rows, causal=True, chunk=chunk, positions=positions,
-                           segment_ids=segment_ids)
+    spans = spanned(length, length, rows, causal=True, chunk=chunk, positions=positions,
+                    segment_ids=segment_ids)
     return jnp.stack([spans.start, spans.end], axis=-1)[:, :, None, :]
 
 

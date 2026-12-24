@@ -709,7 +709,8 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
     target, named, rows, document, padded = FUSED[case]
     loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="token", exit_threshold=0.5)
     length = 128 + (PADDING if padded else 0)
-    looped = tiny(num_layers=4, dtype="bfloat16", loop=loop, max_seq_len=length)
+    # Heads 16 wide (64 over four), a width each fused route plans (Rime's in steps of 16).
+    looped = tiny(num_layers=4, dtype="bfloat16", loop=loop, max_seq_len=length, emb_features=64)
     ids = jnp.zeros((rows, length), jnp.int32)
     slots = jnp.arange(length)
     segments = jnp.broadcast_to(jnp.minimum(slots, 127) // document + 1, ids.shape)
@@ -729,10 +730,8 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
             return "flash"
         if found.primitive in cudnn_fwd:
             return "cudnn"
-        if programs.opaque(found):
-            op_name = str(found.params.get("name") or found.params.get("name_and_src_info"))
-            if op_name.startswith("attention_"):
-                return "template"
+        if found.primitive.name == "composite" and found.params["name"] == "rime.attention":
+            return "rime"
         return None
 
     def attention_launches(jaxpr) -> list[str]:
@@ -772,7 +771,7 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
     ((kernel, refusal),) = set(whole_routes)
     assert refusal is None and kernel != "xla" and kernel == (named or kernel), (
         whole_routes, compacted_routes)
-    expected = kernel if kernel in ("flash", "cudnn") else "template"
+    expected = kernel if kernel in ("flash", "cudnn") else "rime"
     assert not whole_switches, whole_switches
     assert switches, (case, compacted_routes)
     for switch in switches:
