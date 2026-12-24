@@ -18,8 +18,8 @@ of its own, run through it in one process (`gpu_flow`), each cell its own file's
   sm80 or later (test_kv_cache).
 - A VAE encoder and its VJP, and a strided convolution's every linearization, compiled for the GPU are on
   par with its host's (test_models: a device whose compiler is not the host's, which a CPU lane is not).
-- The MoE router's fused kernel chooses and weighs on par with XLA's router, its gradients too, every cell
-  of the GPU's generation (router_matrix).
+- The MoE router's launch (Rime's) chooses and weighs on par with XLA's router, its gradients too, every
+  cell of the GPU's generation (router_matrix).
 - The MoE routed sums on the rows' launches gather and combine a token's routes on par with XLA's, their
   gradients too, every cell of the GPU's generation (routed_sum_matrix).
 - A gathered loop's experts train over NCCL, each step on par with one GPU's (test_loop): over FSDP on two
@@ -142,7 +142,7 @@ train's wall (row 15254)."""
 @pytest.mark.generations("sm80", "sm90")
 @in_parts(ROUTER_PARTS)
 def test_the_router_matrix_holds_on_this_gpu(part):
-    """The fused router's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
+    """The router launch's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
     a decode step's choice and weights and their derivatives on the kernel on par with XLA's router; and its
     derivative contract at every order, its rematerialized ones among them, which the interpreter's ordered
     callbacks take on no CPU (`contract_support.INTERPRETED_REMAT`), a part of its cells each

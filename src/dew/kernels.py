@@ -71,14 +71,14 @@ class Kernels:
     qkv: Literal['apart', 'joined'] | None = None
     rms_norm: Literal['pallas', 'rime', 'xla'] | None = None
     routed_sum: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    router: Literal['fused', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    router: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selected_bits: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['mosaic_gpu', 'rime', 'xla'] | None = None
-    sinkhorn: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['template', 'xla'] | None = None
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
-    swiglu: Literal['pallas', 'rime', 'xla'] | None = None
+    swiglu: Literal['rime', 'xla'] | None = None
     top_k: Literal['mosaic', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['mosaic_gpu', 'xla'] | None = None
     # End of the kernel choices.

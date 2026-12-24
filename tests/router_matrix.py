@@ -1,14 +1,14 @@
 """The MoE router's check-1 matrix (tests/kernel_matrix.py): a softmax router's choice and weights over a
-decode step's tokens on the fused kernel on par with XLA's router.
+decode step's tokens on Rime's launch on par with XLA's router.
 
 Its cells run generation.CHOICES' `router` (`kernels.router.ROUTER`): `moe.Router` as an MoE layer calls it,
-its kernel named (`generation.chosen`, 'fused'), its chosen experts weighed by their logits' softmax or by
+its kernel named (`generation.chosen`, 'rime'), its chosen experts weighed by their logits' softmax or by
 their scores as they are, scaled. The gates its tokens' experts take (each chosen expert's weight at its place
 among the experts, zero elsewhere: what the layer combines its experts by), every expert's score (the
 router's sown statistics, which a balance loss reads), the gradients of the router's kernel and its input
 and the kernel's gradient's derivative are held to the same router on XLA's ('xla', check 1), the router in
-float64 the truth. Interpreted off a GPU, as the case's GPU. What it serves is its selector's (`ROUTER`, as
-the router asks it).
+float64 the truth. Off a GPU its composite runs its own arithmetic, as the case's GPU's would. What it
+serves is its selector's (`ROUTER`, as the router asks it).
 """
 
 import contextlib
@@ -23,6 +23,7 @@ from kernel_matrix import AXES, matrix_cell
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from scipy.special import softmax
 
+from dew._rime import composites
 from dew.nn.kernels import generation
 from dew.nn.kernels.router import ROUTER
 from dew.nn.kernels.selection import KernelRefused
@@ -33,11 +34,11 @@ CHOICES = frozenset({ROUTER.choice})
 
 KERNELS = {ROUTER.choice: frozenset(kernel.name for kernel in ROUTER.kernels if not kernel.generic)}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: the fused router."""
+one each is held to: Rime's router."""
 
-KERNEL = "fused"
+KERNEL = "rime"
 assert KERNEL in KERNELS[ROUTER.choice]
-"""The router's template kernel each cell holds to XLA's (`kernels.router.routed`)."""
+"""The router's launch each cell holds to XLA's (`kernels.router.routed`)."""
 
 FEATURES = 64
 """The width of the tokens a cell routes."""
@@ -49,7 +50,7 @@ SCALING = 2.5
 """The routed scaling factor the chosen weights are multiplied by (DeepSeek's `routed_scaling_factor`)."""
 
 INTERPRETED = generation_support.interprets()
-"""The kernel interprets off a GPU, as the case's GPU."""
+"""Off a GPU the launch's composite runs its own arithmetic, as the case's GPU's would."""
 
 
 def _router(case: dict[str, str]) -> Router:
@@ -59,16 +60,16 @@ def _router(case: dict[str, str]) -> Router:
 
 
 def _step(case: dict[str, str], kernel: str):
-    """`case`'s router on `kernel` (interpreted off a GPU as the case's GPU): the gates its tokens' experts
+    """`case`'s router on `kernel` (off a GPU, the case's GPU assumed): the gates its tokens' experts
     take, every expert's score, the gradients of its kernel and its input along the gates' and the scores'
     cotangents, and the kernel's gradient's derivative along `direction`."""
     module = _router(case)
     experts = int(case["experts"])
 
     def routed(weight, x):
-        # Natively the target in effect stays, a GPU tier part's prepare's among them.
-        assumed = (generation.assumed(case["generation"], interpreted=True) if INTERPRETED
-                   else contextlib.nullcontext())
+        # Natively the target in effect stays, a GPU tier part's prepare's among them; off a GPU the case's
+        # GPU's, for which the launch's composite lowers its own arithmetic.
+        assumed = generation.assumed(case["generation"]) if INTERPRETED else contextlib.nullcontext()
         with assumed, generation.chosen(router=kernel):
             (weights, indices), sown = module.apply({"params": {"kernel": weight}}, x,
                                                     mutable=[ROUTER_COLLECTION])
@@ -134,6 +135,7 @@ def supported(case: dict[str, str]) -> bool:
     return _taken(tuple(case.items()))
 
 
+# None where this jaxlib lowers no Rime composite, the launch under test (an aarch64 host's).
 CASES = (
     ('sm90', '60', '2', 'normalized'),
     ('sm80', '60', '8', 'scored'),
@@ -141,7 +143,10 @@ CASES = (
     ('sm90', '128', '8', 'normalized'),
     ('sm90', '512', '2', 'scored'),
     ('sm80', '512', '8', 'normalized'),
-)
+    # 8192 experts, a width only Rime's router launch takes (row 19671).
+    ('sm90', '8192', '8', 'normalized'),
+    ('sm80', '8192', '2', 'scored'),
+) if composites.rime_composites_supported() else ()
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
 (`kernel_matrix.covering("router")`, regenerated where the axes or the selector's support change)."""
 
@@ -161,12 +166,15 @@ def on_par(case: tuple[str, ...]) -> None:
     """`case`'s router over a decode step's tokens on the kernel, on par with XLA's router (check 1, the
     router in float64 the truth): the gates its tokens' experts take, every expert's score, the gradients
     of its kernel and its input, and a second order of the kernel's; its routes, read from one draw's trace,
-    the kernel's at the router."""
+    the kernel's at the router, and its step lowered to Rime's router launch."""
+    from dew.nn.kernels.lowered import kernel_calls
+
     named = dict(zip(AXES["router"], case, strict=True))
     draw = _drawn(named)
     with generation.routes() as found:
-        jax.eval_shape(_step(named, KERNEL), *draw(0))
+        lowered = jax.jit(_step(named, KERNEL)).lower(*draw(0))
     assert {route.kernel for route in found if route.choice == ROUTER.choice} == {KERNEL}, found
     label = "-".join(case)
+    assert "router" in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}, label
     assert_as_exact(_step(named, KERNEL), _step(named, "xla"), draw, label,
                     seeds=SEEDS.get(label, FEWEST_SEEDS))

@@ -460,11 +460,12 @@ def test_routes_sum_in_fp32_and_store_the_token_dtype_directly():
     expected = jnp.broadcast_to(jnp.array([0.5, 258.], jnp.bfloat16)[:, None], got.shape)
     np.testing.assert_array_equal(got, expected, strict=True)
 
-    # A nearly full first wave on the B200, then many waves on the B300.
+    # The template's waves, a nearly full first one on the B200, then many on the B300 (an f32 sum stored
+    # as bf16 is Rime's launch by default, its planner admitting an output of another dtype).
     for chip, tokens in (("sm100", 144), ("sm103", 8192)):
         specs = (jax.ShapeDtypeStruct((tokens * 8, 2048), jnp.float32),
                  jax.ShapeDtypeStruct((tokens, 8), jnp.int32))
-        with generation.routes() as choices:
+        with generation.routes() as choices, generation.chosen(routed_sum="pallas"):
             executable = lowered_for(pull, specs, chip).compile()
         assert [r.kernel for r in choices if r.choice == generation.Choice.ROUTED_SUM] == ["pallas"]
         assert executable.memory_analysis().temp_size_in_bytes == 0

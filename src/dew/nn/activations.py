@@ -271,9 +271,7 @@ def _gate_function(activation: str, implementation: str) -> Callable[[jax.Array]
     """The gate's activation `activation` names, refusing an unknown name or implementation."""
     from .kernels import norm_swiglu
 
-    if implementation not in norm_swiglu.IMPLEMENTATIONS:
-        raise ValueError(f"implementation must be one of {norm_swiglu.IMPLEMENTATIONS}, "
-                         f"got {implementation!r}")
+    norm_swiglu.named(norm_swiglu.SWIGLU, implementation)
     gates = {"swiglu": silu, "geglu": gelu_tanh, "geglu_exact": exact_gelu}
     if activation not in gates:
         raise ValueError(f"mlp must be 'swiglu', 'geglu', 'geglu_exact' or a Situ, got {activation!r}")
@@ -384,9 +382,10 @@ def gated_product(activation: GatedActivation, *, implementation: str = 'auto',
     (`rounded_to`), the inputs' included: left to XLA, a third of Qwen3-0.6B's
     bf16 products differed from transformers' by up to 2 ulp. fp32 and wider
     round nowhere. A `Situ` computes its own product. SwiGLU's
-    `implementation` defaults to the generation's measured kernel; off a GPU,
-    'pallas' too runs XLA's product. GeGLU and SiTU remain XLA products. `axes`,
-    the operands' logical axes, place the kernel on a mesh. The kernels are imported where a product is
+    `implementation` defaults to the generation's measured kernel, Rime's
+    launch where its planner takes the call; off a GPU, 'rime' too runs
+    XLA's product. GeGLU and SiTU remain XLA products. `axes`, the
+    operands' logical axes, place the kernel on a mesh. The kernels are imported where a product is
     asked, not with this module, which every activation's user imports (row 6740's cache warmth)."""
     from .kernels import norm_swiglu
 

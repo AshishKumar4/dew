@@ -1545,7 +1545,8 @@ values where it sorts pairs, then its scratch."""
 def _custom(instruction, operands, shape):
     """A custom call's provenance: as its `output_dims` frontend attribute states it (one list an output, one
     entry a dimension, each a list of [operand, axis] pairs, empty for a size descending from none, null for
-    one unknown; `dew.nn.kernels.templates.outputs`), an output it updates in place its operand's, as its
+    one unknown; `dew.nn.kernels.templates.outputs`, a Rime launch's its kernel contract's), one it updates
+    in place among them; an output it updates in place and states none of, its operand's, as its
     `operand_dims` attribute states that operand where it does (a buffer a launch fills, whose own provenance
     is a constant's: `outputs.OPERAND_DIMS`); a cuBLAS call's from its dot's dimension numbers, its
     workspace's from none; a CUB sort's as a sort's (`_SORTS`); else unknown."""
@@ -1561,13 +1562,15 @@ def _custom(instruction, operands, shape):
         fills = json.loads(filled) if filled else []
         outputs = []
         for index, element in enumerate(elements):
-            if (index,) in aliased:
+            if index < len(given) and given[index] is not None:
+                # As the launch states it, one it updates in place among them: an accumulator's sums of what
+                # it adds (a Rime launch's dQ into the zeros it is handed), whatever buffer they start from.
+                outputs.append(_stated_dims(given[index], operands))
+            elif (index,) in aliased:
                 # An operand updated in place (a ref a kernel adds into): its own, as its fill states it.
                 operand = aliased[(index,)]
                 fill = fills[operand] if operand < len(fills) else None
                 outputs.append(operands[operand] if fill is None else _stated_dims(fill, operands))
-            elif index < len(given) and given[index] is not None:
-                outputs.append(_stated_dims(given[index], operands))
             else:
                 # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
                 outputs.append(_filled(element, None))

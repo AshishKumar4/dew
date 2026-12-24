@@ -36,7 +36,7 @@ its slot).
 arm, each against XLA's or the projections apart (the receipts norm_swiglu's `RECEIVED` and joined's
 `_join` state): the RMS norm's residual seam
 (`form` "seam") or the linear attention's gated norm (`form` "gated", `heads` of their width), "pallas"
-or "xla"; the SiLU product of the MLP's gate and up outputs, "pallas" or "xla"; the dense MLP's gate and
+or "xla"; the SiLU product of the MLP's gate and up outputs, "rime" or "xla"; the dense MLP's gate and
 up projections (`join` "gate_up", its MLP apart) or a gated delta net's b and a gates (`join`
 "delta_gates", `heads` each), "joined" or "apart". Each its forward (`kind` "forward") or its output and
 its operands' gradients (`train`), one seeded draw per arm; the arm must take its route. These and `gated`
@@ -283,7 +283,7 @@ def normed(cell: dict, implementation: str) -> tuple:
 
 def swiglu(cell: dict, implementation: str) -> tuple:
     """`cell["model"]`'s SiLU product of its MLP's gate and up outputs (the cell's rows, `_rows`, of its
-    hidden width, bf16) through its selector named `implementation` ("pallas", the fused kernel; "xla")."""
+    hidden width, bf16) through its selector named `implementation` ("rime", the fused launch; "xla")."""
     from dew.nn import activations
 
     hidden = DENSE[f"{cell['model']} down"][0]

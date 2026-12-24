@@ -9,6 +9,7 @@ and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `sparse_select
 from __future__ import annotations
 
 import collections
+import contextlib
 import functools
 import math
 
@@ -61,9 +62,8 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
             gate_form="gate_after", gate_activation="silu", eps=1e-6)
         return y, stream, dx, dgate, jnp.sum(dw, axis=0)
 
-    y, _stream, dx, dgate, dw = _assert_emits_rime(
+    y, *_ = _assert_emits_rime(
         run_norm, x, w, branch, gate, dy, expected_names={"row_norm_fwd", "row_norm_bwd"})
-    assert y.shape == (16, 64) and dx.shape == (16, 64) and dgate.shape == (16, 64) and dw.shape == (64,)
     ref_s = np.asarray((x.astype(jnp.float32) + branch.astype(jnp.float32)).astype(jnp.bfloat16), np.float64)
     w64, g64 = np.asarray(w, np.float64), np.asarray(gate, np.float64)
     ref_y = ref_s / np.sqrt(np.mean(ref_s * ref_s, axis=-1, keepdims=True) + 1e-6) * w64
@@ -84,6 +84,24 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
     np.testing.assert_array_equal(
         np.asarray(jnp.concatenate([dga, dua], axis=-1), np.float32), np.asarray(dgp, np.float32))
 
+    # A gate and up of two dtypes, either way round: their product in fp32, each gradient in its operand's
+    # dtype, the up's coefficient SiLU rounded to the gate's dtype (identity for an fp32 gate).
+    for gate, up in ((x.astype(jnp.float32), branch), (x, branch.astype(jnp.float32))):
+        cotangent = dy.astype(jnp.float32)
+        y, dg, du = _assert_emits_rime(
+            lambda g, u, d: (composites.swiglu(g, u, layout="apart", backward=False),
+                             *composites.swiglu(g, u, d, layout="apart", backward=True)),
+            gate, up, cotangent, expected_names={"swiglu"})
+        assert (y.dtype, dg.dtype, du.dtype) == (jnp.float32, gate.dtype, up.dtype)
+        g64, u64, d64 = (np.asarray(each, np.float64) for each in (gate, up, cotangent))
+        logistic = 1.0 / (1.0 + np.exp(-g64))
+        coefficient = np.asarray(jnp.asarray(g64 * logistic, jnp.float32).astype(gate.dtype), np.float64)
+        slope = logistic * (1.0 + g64 * (1.0 - logistic))
+        for found, expected, label in ((y, coefficient * u64, "y"), (dg, d64 * u64 * slope, "dgate"),
+                                       (du, d64 * coefficient, "dup")):
+            assert_rows_near(np.asarray(found, np.float32), expected.astype(np.float32),
+                             f"swiglu {gate.dtype}x{up.dtype} {label}", scaled=2e-2)
+
     st = jnp.asarray(rng.standard_normal((8, 4 * 32)), jnp.bfloat16)
     pre = jnp.asarray(rng.uniform(0.1, 0.5, (8, 4)), jnp.float32)
     mix = jnp.asarray(rng.uniform(0.1, 0.5, (8, 16)), jnp.float32)
@@ -101,13 +119,92 @@ def _check_rows_norms_and_mhc(rng: np.random.Generator) -> None:
         dsm, dbr = composites.mhc_stream_mix(sm, m, r, kind="mhc_residual_mix", streams=4, backward=True)
         sh = composites.sinkhorn(lg, dim=4, iters=6, backward=False, eps=1e-6)
         dsh = composites.sinkhorn(lg, sh, dim=4, iters=6, backward=True, eps=1e-6)
-        ms = composites.mixed_sources(s, q, st0, kind="mixture", sources=4, scaled=True, eps=1e-6)
+        ms = composites.mixed_sources(s, q, st0, sources=4, scaled=True, eps=1e-6)
         return yc, dst, dpr, dwc, sm, dsm, dbr, sh, dsh, ms
 
-    outs = _assert_emits_rime(
+    _assert_emits_rime(
         run_mhc, st, pre, mix, rate, br32, w32, sk_logits, q32, starts,
         expected_names={"mhc_collapsed_norm", "mhc_stream_mix", "sinkhorn", "mixed_sources"})
-    assert all(jnp.all(jnp.isfinite(o)) for o in outs)
+
+
+def _departed_f64(values, query, starts, *, sources: int, eps: float, bias=None, known=None, valid=None,
+                  state=None) -> np.ndarray:
+    """`rime.mixed_sources`' scaled read in float64, as Dew's depth read states it: each source's score its
+    RMS-normed rows' product with the query over `sqrt(D)` plus its known score, an invalid source's none,
+    its share their softmax (the valid sources' count times it, anchored), the read `sum (share (start +
+    bias) - start) v`, plus a shifted read's state."""
+    rows = values.shape[0]
+    v = np.asarray(values, np.float64).reshape(rows, sources, -1)
+    scores = np.einsum("rsd,rd->rs", v, np.asarray(query, np.float64)) / np.sqrt(
+        np.mean(v * v, axis=-1) + eps) / math.sqrt(v.shape[-1])
+    scores = scores + (0.0 if known is None else np.asarray(known, np.float64))
+    if valid is not None:
+        scores = np.where(np.asarray(valid) > 0, scores, -np.inf)
+    shares = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    shares = shares / shares.sum(axis=-1, keepdims=True)
+    start = np.asarray(starts, np.float64)[None, :, None]
+    if bias is None:
+        weighed = shares[..., None] - start
+    else:
+        count = sources if valid is None else int(np.sum(np.asarray(valid) > 0))
+        weighed = count * shares[..., None] * (start + np.asarray(bias, np.float64)) - start
+    departed = np.sum(weighed * v, axis=1)
+    return departed if state is None else departed + np.asarray(state, np.float64)
+
+
+@pytest.mark.parametrize("anchored", [False, True], ids=["mixture", "anchored"])
+def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(anchored, monkeypatch):
+    """`rime.mixed_sources` read as Dew's depth read states it, against float64 (`_departed_f64`): nonzero
+    starts each source departs from, known scores added, an invalid source weighing none, and anchored, its
+    bias and a shifted read's state; and two sources of equal scores starting at 1 and 0, whose read of
+    values 1 and 3 is exactly 1. Its operands as the call lays them are a launch Rime's B200 plan admits:
+    traced for one, its plan (`common.composite_plan`) admits it."""
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common
+
+    rng = np.random.default_rng(19700)
+    rows, sources, width = 8, 4, 32
+    values = jnp.asarray(rng.standard_normal((rows, sources * width)), jnp.bfloat16)
+    query = jnp.asarray(rng.standard_normal((rows, width)), jnp.float32)
+    starts = jnp.asarray([1.0, 0.0, 0.5, -0.25], jnp.float32)
+    known = jnp.asarray(rng.standard_normal((rows, sources)), jnp.float32)
+    valid = jnp.asarray([1.0, 1.0, 0.0, 1.0], jnp.float32)
+    extra = () if not anchored else (
+        jnp.asarray(0.1 * rng.standard_normal((rows, sources, width)), jnp.float32),
+        jnp.asarray(rng.standard_normal((rows, width)), jnp.bfloat16))
+
+    def read(v, q, s, k, ok, *anchoring):
+        bias, state = anchoring or (None, None)
+        return (composites.mixed_sources(v, q, s, sources=sources, bias=bias, known=k, valid=ok, state=state,
+                                         scaled=True),)
+
+    (found,) = _assert_emits_rime(read, values, query, starts, known, valid, *extra,
+                                  expected_names={"mixed_sources"})
+    planned, plan = [], common.composite_plan
+
+    def spied(*arguments):
+        found = plan(*arguments)
+        planned.append((arguments[1], found["admitted"]))
+        return found
+
+    with monkeypatch.context() as patched:
+        patched.setattr(rows_dispatch, "target_sm", lambda: "sm_100a")
+        patched.setattr(common, "composite_plan", spied)
+        # A function of its own, so its trace is the B200's, not the CPU's above.
+        jax.jit(lambda *operands: read(*operands)).lower(values, query, starts, known, valid, *extra)
+    assert planned == [("rime.mixed_sources", True)], planned
+    assert found.dtype == (jnp.bfloat16 if anchored else jnp.float32)
+    expected = _departed_f64(values, query, starts, sources=sources, eps=1e-6, known=known, valid=valid,
+                             bias=extra[0] if anchored else None, state=extra[1] if anchored else None)
+    form = "anchored" if anchored else "mixture"
+    assert_rows_near(np.asarray(found, np.float32), expected.astype(np.float32), f"mixed_sources_{form}",
+                     scaled=1e-2 if anchored else 1e-4)
+    if not anchored:
+        (two,) = _assert_emits_rime(
+            lambda v, q, s: (composites.mixed_sources(v, q, s, sources=2),),
+            jnp.asarray([[1.0, 3.0]], jnp.float32), jnp.zeros((1, 1), jnp.float32),
+            jnp.asarray([1.0, 0.0], jnp.float32), expected_names={"mixed_sources"})
+        assert_rows_near(np.asarray(two), np.ones((1, 1)), "mixed_sources_two", scaled=1e-6)
 
 
 def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
@@ -147,6 +244,16 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
             "chunked_prefix_scan", "row_chain", "reduction",
         })
     assert misc_outs[0].dtype == jnp.float8_e4m3fn and misc_outs[2].dtype == jnp.uint8
+    # A routed sum of bf16 rows from an f32 initial into f32: its terms summed in f32 and rounded once.
+    initial = jnp.asarray(rng.standard_normal((8, 64)), jnp.float32)
+    (wide,) = _assert_emits_rime(
+        lambda xi, t, w_, i0: (composites.gather_row(xi, t, kind="gather_sum", weights=w_, initial=i0,
+                                                     dtype=jnp.float32),),
+        x, tbl, rw, initial, expected_names={"gather_row"})
+    assert wide.dtype == jnp.float32
+    summed = np.asarray(initial, np.float64) + np.einsum(
+        "tk,tkd->td", np.asarray(rw, np.float64), np.asarray(x, np.float64)[np.asarray(tbl)])
+    assert_rows_near(np.asarray(wide), summed.astype(np.float32), "gather_sum_bf16_to_f32", scaled=1e-5)
     assert misc_outs[7].shape == (16,) and int(jnp.sum(misc_outs[7])) == 4
     neg_sub = jnp.full((1, 32), jnp.float32(-1e-45), dtype=jnp.float32)
     neg_codes, neg_scales = jax.jit(lambda a: composites.block_quantize(a, format="mxfp8"))(neg_sub)
@@ -166,7 +273,12 @@ def _check_rows_quant_and_chain(rng: np.random.Generator) -> None:
 
 
 def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
-    """Rows/pointwise family (13 composites + generic reduction): StableHLO emission & f64 parity."""
+    """Rows/pointwise family (13 composites + generic reduction): each emitted as StableHLO, the forward
+    values held to float64 where stated (the gated norm, quantization, GEMM; a SwiGLU of two dtypes, its
+    gradients and their dtypes too). The backward's parity with a
+    drawn cotangent is the public check-1 flows': tests/norm_swiglu_matrix.py's norms (the gated and the
+    collapsed hyper-connection read among them) on one device and sharded, tests/sinkhorn_matrix.py, and the
+    memory blend's Rime launch against XLA's mix (`_check_recurrence_step_and_blend`)."""
     rng = np.random.default_rng(19300)
     _check_rows_norms_and_mhc(rng)
     _check_rows_quant_and_chain(rng)
@@ -429,7 +541,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import generation, norm_swiglu, routed, router, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, routed, router, selection, short_conv
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
         assert composites.rime_composites_supported()
@@ -461,7 +573,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         with generation.assumed("sm100"):
             y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
         y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
-        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True, kernel="rime")
+        rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True)
         yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
@@ -474,33 +586,42 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
             })
         assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
 
-    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime), and mixed-dtype
-    # CrossPassMemory (`lanes` bf16 + `total` fp32) / wider `initial` in `routed_sum` stay on Pallas.
+    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime); a CrossPassMemory's fp32 `total`
+    # beside bf16 `lanes` takes Rime's launch, whose planner admits a total of its own dtype, and a routed
+    # sum from a wider `initial` into its rows' dtype stays on Pallas.
     with generation.assumed("sm100"):
-        assert norm_swiglu.swiglu_kernel("pallas", g, u) == "pallas"
         assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
-        assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32)) == "pallas"
+        mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
+        assert mixed == ("rime" if composites.rime_composites_supported() else "pallas"), mixed
         with generation.chosen(routed_sum="pallas"):
             assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
         if composites.rime_composites_supported():
             with generation.chosen(routed_sum="rime"):
                 assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
-        with generation.chosen(swiglu="pallas", rms_norm="pallas", routed_sum="pallas",
-                               memory_blend="pallas", router="fused", short_conv="mosaic_gpu"):
-            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
+        with generation.chosen(rms_norm="pallas", routed_sum="pallas", memory_blend="pallas",
+                               short_conv="mosaic_gpu"):
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
             assert routed.routed_kernel(x, tbl) == "pallas"
             assert short_conv.CONV.kernel("mosaic_gpu") is not None
 
-    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic/Fused without Rime.
+    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic without Rime, and XLA
+    # where Rime alone launches the family (SwiGLU, Sinkhorn).
     with monkeypatch.context() as mp:
         mp.setattr(composites, "rime_composites_supported", lambda: False)
-        with generation.assumed("sm100"):
+        with generation.assumed("sm100"), generation.routes() as fallen:
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
-            assert norm_swiglu.swiglu_kernel("auto", g, u) == "pallas"
-            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "pallas"
+            assert norm_swiglu.swiglu_kernel("auto", g, u) == "xla"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "xla"
+            plain = router.RouterCase(whole=True, plain=True, experts=8, top_k=2, dtype=np.dtype(np.float32))
+            assert selection.select(router.ROUTER, plain).kernel == "xla"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
+        # Never silent: each route Rime alone launches states its refusal, this jaxlib's.
+        alone = [route for route in fallen if route.choice in (generation.Choice.SWIGLU,
+                                                               generation.Choice.SINKHORN,
+                                                               generation.Choice.ROUTER)]
+        assert len(alone) == 3 and all(route.preferred == "rime" and route.refusal is not None
+                                       and route.refusal.code == "rime_runtime" for route in alone), alone
         with generation.assumed("sm100", interpreted=True):
             fb_lowered = jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc)
             fb_calls = kernel_calls(fb_lowered)
@@ -1039,14 +1160,14 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
     x_spec = jax.ShapeDtypeStruct((4, 64), jnp.bfloat16)
     w_spec = jax.ShapeDtypeStruct((64,), jnp.bfloat16)
     with generation.assumed("sm103"):
-        expected = "rime" if supported else "pallas"
         assert norm_swiglu.rms_kernel(
-            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == expected
-        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == expected
+            "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == ("rime" if supported else "pallas")
+        assert norm_swiglu.swiglu_kernel("auto", x_spec, x_spec) == ("rime" if supported else "xla")
 
 
 def _check_gdn64_model_decode(supported: bool) -> None:
-    """Verify FP32 64-wide GatedDeltaNet decode selects Rime and matches XLA."""
+    """An FP32 64-wide GatedDeltaNet decode on Rime's step, named, against XLA's; a Mamba-2 step against
+    XLA's."""
     from dew.nn import linear
     from dew.nn.inputs import MixerCall
     from dew.nn.kernels import generation
@@ -1059,7 +1180,8 @@ def _check_gdn64_model_decode(supported: bool) -> None:
     _, gdn_cache = gdn64.apply(gdn_vars, x_tok, MixerCall(decode=True), mutable=["cache"])
     gdn_stateful = {**gdn_vars, **gdn_cache}
     mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
-    with jax.set_mesh(mesh), generation.assumed("sm103"), generation.routes() as gdn_routes:
+    named = generation.chosen(delta_decode="rime") if supported else contextlib.nullcontext()
+    with jax.set_mesh(mesh), generation.assumed("sm103"), named:
         gdn_lowered = jax.jit(
             lambda v, xi: gdn64.apply(v, xi, MixerCall(decode=True), mutable=["cache"]),
         ).lower(gdn_stateful, x_tok)
@@ -1069,8 +1191,6 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         ref_out, ref_after = gdn64.apply(
             gdn_stateful, x_tok, MixerCall(decode=True), mutable=["cache"])
     if supported:
-        chosen = {(r.choice, r.kernel) for r in gdn_routes}
-        assert (generation.Choice.DELTA_DECODE, "rime") in chosen, gdn_routes
         assert "recurrence_step" in {call.name for call in kernel_calls(gdn_lowered)}
     assert_rows_near(
         np.asarray(gdn_out, np.float32), np.asarray(ref_out, np.float32), "gdn64_out", scaled=2e-2)
@@ -1090,7 +1210,6 @@ def _check_gdn64_model_decode(supported: bool) -> None:
     ssd_d = jnp.full((2,), 0.4, jnp.float32)
     ssd_h = jax.random.normal(jax.random.fold_in(prng, 3), (2, 2, 16, 16), jnp.float32) * 0.1
     with jax.set_mesh(mesh), generation.assumed("sm103"):
-        assert linear.decode_kernel(ssd_h, groups=1, fuses=False, hooks=mamba2.SSD) != "rime"
         got_ssd, got_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
     with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(delta_decode="xla"):
         ref_ssd, ref_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
@@ -1200,33 +1319,40 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     mixing = jax.nn.softmax(
         jax.random.normal(jax.random.fold_in(prng, 7), (2, 8, 4, 4), jnp.float32), axis=-1)
     rate = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 8), (2, 8, 4), jnp.float32))
-    total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), jnp.bfloat16)
     cotangent = jax.random.normal(jax.random.fold_in(prng, 10), lanes.shape, jnp.bfloat16)
-    out_r, pull_r = jax.vjp(
-        lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
-            lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
-        lanes, mixing, rate, total)
-    out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
-    assert_rows_near(np.asarray(out_r, np.float32), np.asarray(out_x, np.float32), "blend_out", scaled=2e-2)
-    for idx, (got, want) in enumerate(zip(pull_r(cotangent), pull_x(cotangent), strict=True)):
-        assert_rows_near(
-            np.asarray(got, np.float32), np.asarray(want, np.float32), f"blend_grad_{idx}", scaled=3e-2)
+    # The total in the lanes' dtype, and in f32 beside bf16 lanes: each gradient in its operand's dtype.
+    for total_dtype in (jnp.bfloat16, jnp.float32):
+        total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), total_dtype)
+        out_r, pull_r = jax.vjp(
+            lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
+                lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
+            lanes, mixing, rate, total)
+        out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
+        name = jnp.dtype(total_dtype).name
+        assert_rows_near(np.asarray(out_r, np.float32), np.asarray(out_x, np.float32), f"blend_out_{name}",
+                         scaled=2e-2)
+        pulled = pull_r(cotangent)
+        assert [each.dtype for each in pulled] == [each.dtype for each in (lanes, mixing, rate, total)]
+        for idx, (got, want) in enumerate(zip(pulled, pull_x(cotangent), strict=True)):
+            assert_rows_near(np.asarray(got, np.float32), np.asarray(want, np.float32),
+                             f"blend_grad_{idx}_{name}", scaled=3e-2)
 
 
 def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
-    """Verify supplied-total consumer contract (including pinned rms_norm='rime' through
-    squared_product), native planner capability across selectors (Sinkhorn hc_mult=12, 8192-expert
-    router, 24-ch short_conv, 12-lane memory_blend, sm90/sm103 routed sums), FP32 64-wide GDN model
-    decode routing, post31 decode fallback, and shared memory-blend backward parity."""
+    """The supplied-total consumer contract (a pinned rms_norm='rime' through squared_product), each family's
+    Rime launch named at its geometries taking the call (a [4, 4] Sinkhorn, a 12-lane memory blend, sm90/sm103
+    routed sums, an FP32 64-wide GDN decode against XLA's), decode on XLA where the host has no Rime
+    composites, and shared memory-blend backward parity. The 8192-expert router and the 24-channel conv are
+    their public flows' (router_matrix's cells, test_short_conv's narrow conv on Rime). Which kernel a call
+    takes unnamed is its selector's measured choice, not this test's."""
     from dew.nn import linear
-    from dew.nn.kernels import generation, norm_swiglu, projections, routed, router, selection, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed
     from dew.nn.norms import RMSNorm
 
     supported = composites.rime_composites_supported()
     with generation.assumed("sm103"):
         x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
         w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
-        assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
         assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
         assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
         sand_rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
@@ -1254,13 +1380,8 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
                 assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
                 assert norm_swiglu.rms_kernel(
                     "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
-            col_x = jax.ShapeDtypeStruct((8, 4, 128), jnp.bfloat16)
-            col_pre = jax.ShapeDtypeStruct((8, 4), jnp.float32)
-            assert norm_swiglu.collapsed_rms_kernel(
-                "auto", col_x, col_pre, w_spec, jnp.bfloat16, fp32_statistics=True,
-                weight_first=True) != "rime"
             assert norm_swiglu.gated_rms_kernel(
-                "auto", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
+                "rime", x_spec, x_spec, w_spec, jnp.bfloat16, "silu",
                 form="gate first, rounded") == "rime"
 
         sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
@@ -1268,31 +1389,25 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
         sk_bad = jax.ShapeDtypeStruct((8, 4, 8), jnp.float32)
         assert norm_swiglu.sinkhorn_kernel("auto", sk_bad, 4) != "rime"
         if supported:
-            assert norm_swiglu.sinkhorn_kernel("auto", sk4, 4) == "rime"
+            assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4) == "rime"
             assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) == "rime"
-            big_router = router.RouterCase(
-                whole=True, plain=True, experts=8192, top_k=8, dtype=np.dtype(np.float32))
-            assert selection.select(router.ROUTER, big_router).kernel == "rime"
-            narrow_conv = short_conv.ConvCase(
-                placed=False, whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16),
-                out=np.dtype(jnp.bfloat16), taps=4, parts=((24, None),), packed=False, rime_fits=True)
-            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
             lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
             mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
             rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
             tot12 = jax.ShapeDtypeStruct((8, 64), jnp.bfloat16)
-            assert norm_swiglu.blend_kernel("auto", lanes12, mix12, rate12, tot12) == "rime"
+            assert norm_swiglu.blend_kernel("rime", lanes12, mix12, rate12, tot12) == "rime"
             bf16_rows = jax.ShapeDtypeStruct((4096 * 8, 96), jnp.bfloat16)
             bf16_tbl = jax.ShapeDtypeStruct((4096, 8), jnp.int32)
-            assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
-            with generation.assumed("sm90"):
+            with generation.chosen(routed_sum="rime"):
                 assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
+                with generation.assumed("sm90"):
+                    assert routed.routed_kernel(bf16_rows, bf16_tbl, output=jnp.bfloat16) == "rime"
 
         state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
         if supported:
-            assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
-            assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
-            assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) != "rime"
+            with generation.chosen(delta_decode="rime"):
+                assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
+                assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
         else:
             assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
 

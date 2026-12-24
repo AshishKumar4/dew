@@ -24,7 +24,7 @@ from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_do
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import decode_attention, generation, router
+from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups
@@ -224,10 +224,18 @@ class TopKCase:
     wide: bool
 
 
+def _placed() -> bool:
+    """Whether a Mosaic GPU bundle claims the device the top-k mask's kernel runs on
+    (`mainloop.family_of`)."""
+    from .kernels.templates.recurrence import mainloop
+
+    return mainloop.family_of(jnp.float32) is not None
+
+
 TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
-    Requirement('capability', lambda case: router.placed(),
-                "no GPU a Mosaic GPU bundle claims (`router.placed`): off one the kernel interprets, as the "
-                "CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
+    Requirement('capability', lambda case: _placed(),
+                "no GPU a Mosaic GPU bundle claims (`mainloop.family_of`): off one the kernel interprets, as "
+                "the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
     Requirement('keys', lambda case: not case.wide,
                 "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
 )
