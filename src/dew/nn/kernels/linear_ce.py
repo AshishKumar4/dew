@@ -154,7 +154,9 @@ def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array
     gradients' own products reporting what runs."""
     if precision is not BF16_HEAD:
         return False
-    x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype) for operand in (states, table))
+    # The head's operands in `dtype` where they lie: the forward's route at the same placement (row 20060).
+    x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype, sharding=jax.typeof(operand).sharding)
+                 for operand in (states, table))
     return _route(x, weight, targets, None, precision=precision, logits=False, best=False).kernel == "rime"
 
 
