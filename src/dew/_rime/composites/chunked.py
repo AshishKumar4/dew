@@ -25,6 +25,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from dew.nn.sharding import varying_like
+
 from .common import _emit, _take_optional
 
 CHUNK = 64
@@ -234,7 +236,9 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
     starts = (table[..., 2] != 0) & (tokens > 0)
     loads, stores = _forks(forks, batch, table.shape[1])
     xs = tuple(jnp.moveaxis(x, 1, 0) for x in (kc, wc, uc, gc, bc, fall, starts, tokens, loads, stores))
-    (final, stored), (entering, rows) = lax.scan(step, (h, stored), xs)
+    # The carries vary over every manual axis the chunks and memories they read do (a checked map's rows).
+    read = (*xs, *(() if given is None else (given,)))
+    (final, stored), (entering, rows) = lax.scan(step, tuple(varying_like(c, *read) for c in (h, stored)), xs)
     states = jnp.moveaxis(entering, 0, 2)
     corrected = (_tokened(jnp.moveaxis(rows, 0, 1), at, held, length, u.dtype),) if delta_rule else ()
     return (states, *corrected, *((final,) if has_state_out else ()), *((stored,) if slots_held else ()))
@@ -380,7 +384,9 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
     loads, stores = _forks(forks, batch, table.shape[1])
     xs = tuple(jnp.moveaxis(x, 1, 0)
                for x in (scores, kept, seen, doc, wc, fall, starts, tokens, loads, stores))
-    (dh0, dslots), (exits, dcorrected) = lax.scan(back, (carry0, dslots), xs, reverse=True)
+    # The carries vary over every manual axis the chunks they read do (a checked map's rows).
+    carry = tuple(varying_like(c, *xs) for c in (carry0, dslots))
+    (dh0, dslots), (exits, dcorrected) = lax.scan(back, carry, xs, reverse=True)
     dcorrected = _tokened(jnp.moveaxis(dcorrected, 0, 1), at, held, length, dout.dtype)
     if forks is None:
         return jnp.moveaxis(exits, 0, 2), dh0, dcorrected

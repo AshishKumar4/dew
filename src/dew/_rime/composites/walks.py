@@ -10,6 +10,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from dew.nn.sharding import varying_like
+
 from .common import _emit
 
 
@@ -29,7 +31,8 @@ def _diagonal_meaning(x: jax.Array, g: jax.Array, state: jax.Array, starts: jax.
     tokens = jnp.swapaxes(x.astype(jnp.float32), 0, 1), jnp.swapaxes(decays, 0, 1)
     firsts = (jnp.zeros((x.shape[1], x.shape[0], 1), bool) if starts is None
               else jnp.swapaxes(starts != 0, 0, 1)[..., None])
-    held = state.astype(jnp.float32)
+    # The carry varies over every manual axis the tokens it reads do (a checked map's rows).
+    held = varying_like(state.astype(jnp.float32), *tokens, firsts)
     final, states = jax.lax.scan(step, held, (*tokens, firsts))
     states = jnp.swapaxes(states, 0, 1)
     spans = -(-x.shape[1] // span_tokens)

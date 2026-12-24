@@ -9,6 +9,8 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from dew.nn.sharding import varying_like
+
 from .common import AttrInput, CompositeOut, _emit, _take_optional
 
 
@@ -116,8 +118,9 @@ def _recurrence_decomp(*operands: jax.Array, stage: str, decay: str, delta_rule:
             h_next = h * d_c + u_c
             return h_next, h_next
 
-        _, states = lax.scan(step_h, jnp.zeros((bh, dk, bv), jnp.float32),
-                             (c_decay.swapaxes(0, 1), upd.swapaxes(0, 1)))
+        # The carry varies over every manual axis the chunks it reads do (a checked map's rows).
+        entering = varying_like(jnp.zeros((bh, dk, bv), jnp.float32), c_decay, upd)
+        _, states = lax.scan(step_h, entering, (c_decay.swapaxes(0, 1), upd.swapaxes(0, 1)))
         return states.swapaxes(0, 1)
     # chunk_output: op0 = Q [BH, T, Dk], op1 = H_in [BH, NC*Dk, Bv] -> [BH, NC, C, Bv]
     h_in = op1.astype(jnp.float32).reshape(bh, nchunks, dk, bv)
