@@ -30,12 +30,14 @@ def _shape(var) -> tuple[int, ...]:
 
 def _relaid(var, jaxpr):
     """The input of `jaxpr` whose entries `var` holds laid out again, through operations that only move
-    entries (`programs.rearranges`) and the calls XLA inlines (`programs.called`), else None."""
+    entries (`programs.rearranges`: an operation of a result an operand, a barrier's, each its own operand's;
+    any other, a split's, its first's) and the calls XLA inlines (`programs.called`), else None."""
     made = {out: eqn for eqn in jaxpr.eqns for out in eqn.outvars}
     while programs.computed(var) and var in made:
         eqn = made[var]
         if programs.rearranges(eqn.primitive):
-            var = eqn.invars[0]
+            paired = len(eqn.outvars) == len(eqn.invars)
+            var = eqn.invars[eqn.outvars.index(var) if paired else 0]
             continue
         body = programs.called(eqn)
         inner = None if body is None else _relaid(body.outvars[eqn.outvars.index(var)], body)
@@ -78,8 +80,11 @@ def _decoder_gradient(**overrides):
     model = models.build("causal_transformer", **fields, dtype="bfloat16")
     tokens = jnp.zeros((2, length), jnp.int32)
     # Its attention XLA's, whose launch would plan and certify a Mosaic walk the products' scan never reads
-    # (a third of the trace's CPU): the weights a scan stacks are the projections'.
-    with generation.chosen(layer_scan="scanned", attention="xla"), nn.logical_axis_rules(DEFAULT_RULES):
+    # (a third of the trace's CPU), and its short conv XLA's, whose launch's pullback reads the taps the layer
+    # slices from its stored [D, 1, K] weight (a D x K residual a layer, apart from the products): the weights
+    # a scan stacks are the projections'.
+    with (generation.chosen(layer_scan="scanned", attention="xla", short_conv="xla"),
+          nn.logical_axis_rules(DEFAULT_RULES)):
         def staged(key):
             params = nn.unbox(model.init(key, tokens))["params"]
             params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16) if leaf.ndim >= 2 else leaf, params)

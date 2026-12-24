@@ -746,3 +746,17 @@ def test_a_server_that_closes_as_another_thread_submits_cancels_every_draw_it_to
     assert not any(thread.is_alive() or raised for thread, raised in runs), runs
     assert token_route.left.get(timeout=30) == b""
     assert not wait(taken, timeout=30).not_done and all(draw.cancelled() for draw in taken)
+
+
+@pytest.mark.distributed
+def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_path):
+    """Two processes that load their remote rollout server at one version, as two threads of each may meet in
+    opposite orders, at two: neither is pushed, every process is told (`PoolDiffers`), and the version served
+    before goes on until they load one again. Process 0 pushed its own, and the other stamped draws with
+    the version it had asked for."""
+    from process_support import run_pool
+
+    pool = run_pool("crossed_loads", tmp_path, 2, script=Path(__file__).with_name("serving_worker.py"),
+                    devices=1, timeout=150)
+    crossed = {"pushed": [1, 4], "raised": "PoolDiffers", "served": [1, 4]}
+    assert pool == [{"server": crossed, "publication": crossed}] * 2

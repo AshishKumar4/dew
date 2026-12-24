@@ -1,15 +1,19 @@
-"""A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of
-layers a scanned stack reads stacked there as its one-stage scan reads it, stacked by stage, before it is
-placed, and one a task owns on the devices (a load's) at its load, through the host, and the cache its
-holders open so, which each step reads and writes where they lie (row 14219), drawing what the stack run
-unrolled draws over the same store; a store a task borrows on the devices a layer at a time has its runs
-stacked once beside the caller's arrays (row 14305), as a host-memory layout's and a training split's are
-not; the weights a released server's reload borrows are read where they lie where laid out as it holds
+"""A decode's resident store (`dew.inference.tasks.resident`): a store held on the host has each run of like
+layers stacked there as its one-stage scan reads it, stacked by stage, before it is placed, and one a task
+owns on the devices (a load's) at its load, through the host, and the cache its holders open so, which each
+step reads and writes where they lie (row 14219), one body a run in the step's program, drawing what the
+stack run unrolled draws over the same store; a store a task borrows on the devices a layer at a time is
+read where the caller's arrays lie, its layers unrolled, as a host-memory layout's and a training split's
+are; the weights a released server's reload borrows are read where they lie where laid out as it holds
 them."""
+
+import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from model_support import decoder
 from serving_support import (
     BUDGETS,
     DELTA_NET,
@@ -22,21 +26,29 @@ from serving_support import (
 )
 
 from dew.inference import TextGeneration
+from dew.inference.tasks import resident
+from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.backbones.layer_names import stacked_by_stage
+from dew.nn.kernels import generation
 
-pytestmark = pytest.mark.usefixtures("scanned_stacks")
-"""A task's resident store holds its runs as the scan reads them, which a stack under
-`layer_scan="scanned"` does (`scanned_stacks`), every layer unrolled the default (row 4074)."""
 
-
-def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16) -> CausalTransformer:
-    """`LM_HYBRID`'s pattern at toy size, two periods of three gated delta nets to an attention layer, which
-    a scanned stack runs as one periodic run (`decoder_stages.one_stage_runs`)."""
+def periodic_hybrid_model(vocab_size: int = VOCAB, width: int = 16, periods: int = 2) -> CausalTransformer:
+    """`LM_HYBRID`'s pattern at toy size, `periods` of three gated delta nets to an attention layer, which a
+    scanned stack runs as one periodic run (`decoder_stages.one_stage_runs`)."""
     return CausalTransformer(
-        vocab_size=vocab_size, emb_features=width, num_layers=8, num_heads=2, num_kv_heads=2, head_dim=8,
-        mlp_features=2 * width, max_seq_len=64, dtype="float32",
-        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 2,
+        vocab_size=vocab_size, emb_features=width, num_layers=4 * periods, num_heads=2, num_kv_heads=2,
+        head_dim=8, mlp_features=2 * width, max_seq_len=64, dtype="float32",
+        layer_types=(("linear_attention",) * 3 + ("full_attention",)) * periods,
         kinds={"linear_attention": {"mixer": {"class": "gated_delta_net", "fields": DELTA_NET}}})
+
+
+def looped_model(periods: int) -> CausalTransformer:
+    """As many like layers, all but the first and last run twice a token (`Loop`)."""
+    layers = 4 * periods
+    return decoder().clone(vocab_size=VOCAB, num_layers=layers, max_seq_len=64,
+                           loop=Loop(2, layers=(1, layers - 1)))
 
 
 def host_task(stack=hybrid_model) -> TextGeneration:
@@ -46,24 +58,108 @@ def host_task(stack=hybrid_model) -> TextGeneration:
     return bound.bind(jax.device_get(bound.variables))
 
 
+def step_products(model: CausalTransformer, held) -> int:
+    """The matrix products in the program of one decode step of `model` over `held`, a scanned body's once."""
+    cache = model.apply(held, 2, method="init_cache", mutable=["cache"])[1]["cache"]
+    traced = jax.make_jaxpr(lambda held, cache: model.apply(
+        {**held, "cache": cache}, jnp.ones((2, 1), jnp.int32), decode=True, mutable=["cache"]))(held, cache)
+    return sum(each.primitive.name == "dot_general" for each in programs.equations(traced.jaxpr))
+
+
+@pytest.mark.parametrize("stack", [periodic_hybrid_model, looped_model], ids=["periodic", "looped"])
+def test_a_decode_step_holds_one_body_a_run_whatever_its_depth(stack):
+    """A decode over a store held on the host, its run naming no layer scan, holds each run of like layers
+    once: a stack twice as deep steps through as many products, and draws the tokens its layers draw
+    unrolled. A store borrowed on the devices stacks none: it steps through its layers one by one, each leaf
+    its caller holds read where it lies but the projections a call packs."""
+    shallow, deep = (functools.partial(stack, periods=periods) for periods in (2, 4))
+    host = host_task(shallow), host_task(deep)
+    products = [step_products(task.model, resident(task.model, task.variables)) for task in host]
+    assert products[0] == products[1] > 0
+    drawn = host[1](PROMPTS[0], BUDGETS[1], key=0).host()
+    with generation.chosen(layer_scan="plain"):
+        unrolled = host_task(deep)(PROMPTS[0], BUDGETS[1], key=0).host()
+    np.testing.assert_array_equal(drawn.tokens, unrolled.tokens)
+
+    given = hybrid_task(deep)
+    borrowed = resident(given.model, given.variables)
+    assert step_products(given.model, borrowed) > products[1]
+    lent = dict(jax.tree_util.tree_leaves_with_path(given.variables))
+    read = [(leaf, lent[path]) for path, leaf in jax.tree_util.tree_leaves_with_path(borrowed)
+            if path in lent]
+    assert not stacked_by_stage(borrowed["params"]) and read
+    assert all(leaf.unsafe_buffer_pointer() == own.unsafe_buffer_pointer() for leaf, own in read)
+
+
 def test_a_store_a_task_owns_on_the_devices_stacks_each_run_once_handing_its_layers_over():
     """A store a task owns on the devices (a load's, `projections.staged_owned`) has each run its scan reads
-    stacked by stage through the host, each layer's arrays given up as its run's bank is placed, so the
-    devices hold one copy of the weights; no decode step stacks a run of its weights or states again (row
-    14219, where every step stacked a load's runs into their banks), and it draws what the same weights
-    held on the host draw (`tasks.resident`'s stacking)."""
-    from dew.nn.backbones.layer_names import stacked_by_stage
+    stacked by stage through the host; no decode step stacks a run of its weights or states again (row 14219,
+    where every step stacked a load's runs into their banks), and it draws what the same weights held on the
+    host draw (`tasks.resident`'s stacking)."""
     from dew.nn.projections import packed_owned, staged_owned
 
     bound = hybrid_task(periodic_hybrid_model)
-    given = jax.tree.map(jnp.array, bound.variables)
-    layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(given)
-              if "layers_" in jax.tree_util.keystr(path)]
-    owned = staged_owned(bound.model, packed_owned(bound.model, given))
-    assert stacked_by_stage(owned["params"]) and all(leaf.is_deleted() for leaf in layers)
+    owned = staged_owned(bound.model, packed_owned(bound.model, jax.tree.map(jnp.array, bound.variables)))
+    assert stacked_by_stage(owned["params"])
     assert not (stacked := stacked_runs(bound.model, bound.variables, 4, held=owned)), stacked
     loaded, host = bound.bind(owned), host_task(periodic_hybrid_model)
     for index, (prompt, budget) in enumerate(zip(PROMPTS, BUDGETS, strict=True)):
         assert_same_generation(loaded(prompt, budget, key=index), host(prompt, budget, key=index))
 
 
+@pytest.mark.parametrize("room", ["for a stack", "once the layers left", "of the last stacks' bytes"])
+def test_a_loads_stacks_wait_on_the_host_only_for_a_block_of_the_device_that_holds_them(monkeypatch, room):
+    """A load's layers stacked on a device whose allocator states its largest free block. Where one holds a
+    stack at any time, each stack goes back before the next leaves, so the host holds one, not the model's
+    weights (row 19958). Where none does until every layer has left, as on a device its weights nearly fill,
+    every stack waits. Where those placed first leave the rest one block of just their bytes, which the
+    allocator hands whole to the largest of them (row 19971), the latest of those placed comes back, and as
+    that leaves room, no other does. The weights are the same bits each way."""
+    from dew.distributed.placement import allocated_bytes
+    from dew.nn.projections import packed_owned, staged_owned
+
+    bound = hybrid_task(lambda: decoder().clone(vocab_size=VOCAB, num_layers=4, max_seq_len=64))
+    packed = packed_owned(bound.model, jax.tree.map(jnp.array, bound.variables))
+    layers = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(packed)
+              if "layers_" in jax.tree_util.keystr(path)]
+    expected = staged_owned(bound.model, jax.tree.map(jnp.array, packed))
+    sizes = sorted((allocated_bytes(leaf) for path, leaf in jax.tree_util.tree_leaves_with_path(expected)
+                    if "stages" in jax.tree_util.keystr(path)), reverse=True)
+    # A BFC pool splits a block this small for a request of half of it at most, else hands it over whole.
+    early = next(at for at in range(1, len(sizes) - 1) if 2 * sizes[at] > sum(sizes[at:]))
+    banks, left, put = [], [], jax.device_put
+
+    def placed(part, *args, **kwargs):
+        assert part.nbytes <= block(), "the device has no block for the stack"
+        left.append(sum(leaf.is_deleted() for leaf in layers))
+        banks.append(put(part, *args, **kwargs))
+        return banks[-1]
+
+    def block() -> int:
+        emptied = all(leaf.is_deleted() for leaf in layers)
+        if room != "of the last stacks' bytes" or len(banks) < early or banks[early - 1].is_deleted():
+            return (1 << 30) * (room != "once the layers left" or emptied)
+        free = sum(sizes[early:]) * emptied
+        for bank in banks[early:]:
+            if not bank.is_deleted():
+                size = allocated_bytes(bank)
+                free = free - size if 2 * size <= free else 0
+        return free
+
+    with monkeypatch.context() as patched:
+        patched.setattr(jax, "device_put", placed)
+        patched.setattr(jax.Device, "memory_stats", lambda _: {
+            "bytes_limit": 1 << 40, "bytes_in_use": 0, "pool_bytes": 1 << 40,
+            "largest_free_block_bytes": block()})
+        owned = staged_owned(bound.model, packed)
+    jax.tree.map(np.testing.assert_array_equal, owned, expected)
+    stacks = len(set(left))
+    if room == "for a stack":
+        # A stack is placed each time another's rows have left.
+        assert left == sorted(left) and stacks == len(left) > 2, left
+    elif room == "once the layers left":
+        assert set(left) == {len(layers)}, left
+    else:
+        # The last of the early ones went again, once all have left, with the rest.
+        assert left[early - 1] < left[early] == left[-1] == len(layers), left
+        assert [bank.is_deleted() for bank in banks[:early]] == [False] * (early - 1) + [True]

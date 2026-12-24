@@ -332,9 +332,10 @@ def test_a_policy_saved_beside_its_critic_loads_where_a_direct_read_places_it(ax
     read = dict(jax.tree_util.tree_leaves_with_path(direct.placed))
     assert any(not leaf.sharding.is_fully_replicated for leaf in read.values())
     if axis == "fsdp":
-        # The base whole on every device, its factors (which train) split.
-        factor = {path: "lora_" in jax.tree_util.keystr(path)
-                  for path, leaf in read.items() if leaf.ndim == 2}
+        # The base whole on every device, its factors (which train) split: matrices, a decode's runs of
+        # layers stacked by stage before them.
+        factor = {path: "lora_" in jax.tree_util.keystr(path) for path, leaf in read.items()
+                  if leaf.ndim - 2 * ("stages" in jax.tree_util.keystr(path)) == 2}
         assert all(read[path].sharding.is_fully_replicated for path, lora in factor.items() if not lora)
         assert any(not read[path].sharding.is_fully_replicated for path, lora in factor.items() if lora)
     assert_placed_as(task.placed, direct.placed, "the load's copy")

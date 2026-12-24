@@ -3,7 +3,7 @@ with XLA's conv.
 
 Its cells run generation.CHOICES' `short_conv`: `linear.causal_conv1d` as a gated delta net's layer calls it,
 bf16 projections into the bf16 pieces fla's rule takes and fp32 into fp32, whole rows or packed ones, its
-kernel named (`generation.chosen`, 'pallas'). Its pieces and the gradients of the projection and the taps are
+kernel named (`generation.chosen`, 'rime'). Its pieces and the gradients of the projection and the taps are
 held to the same call on XLA's conv ('xla', check 1), the float64 conv a row at a time the truth
 (test_short_conv's `row_truth`). What it serves is its selector's (`short_conv.CONV`, as the call asks it).
 """
@@ -27,11 +27,11 @@ CHOICES = frozenset({short_conv.CONV.choice})
 KERNELS = {short_conv.CONV.choice: frozenset(kernel.name for kernel in short_conv.CONV.kernels
                                              if not kernel.generic)}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: the recurrence template's conv."""
+one each is held to: Rime's conv."""
 
-KERNEL = "mosaic_gpu"
+KERNEL = "rime"
 assert KERNEL in KERNELS[short_conv.CONV.choice]
-"""The conv's template kernel each cell holds to XLA's (`short_conv.conv`)."""
+"""The conv's kernel each cell holds to XLA's (`short_conv.conv`)."""
 
 TRAINING_SEEDS = {(model, dtype, packed): 8 for model in CONV_SHAPES for dtype in ("bfloat16", "float32")
                   for packed in (False, True)}
