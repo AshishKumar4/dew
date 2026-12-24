@@ -66,9 +66,9 @@ def _attention_on_par(name, attend, arguments, keepers, *, heads, draw, **oracle
                                    None if arguments is None else jax.jit(own), shapes, keepers=keepers)
         if heads != 4:
             assert expected
-            with generation.chosen(attention="template"):
-                assert "template" in _routes("attention", lambda: recognized.trace(*shapes))
-    with generation.chosen(attention="template"):
+            with generation.chosen(attention="rime"):
+                assert "rime" in _routes("attention", lambda: recognized.trace(*shapes))
+    with generation.chosen(attention="rime"):
         attention_on_par(recognized, attend, draw, f"dew.jit {name}", **oracle)
 
 
@@ -165,7 +165,7 @@ FORMS = {
     "a bias of its inputs": (
         lambda q, k, v: jax.nn.dot_product_attention(q, k, v, bias=input_bias(q, k), implementation="xla"),
         lambda q, k, v: {"bias": input_bias(q, k)}, jax_nn_written(bias=input_bias),
-        frozenset({"template", "inference"})),
+        frozenset({"rime"})),
     "twice the default scale": (
         lambda q, k, v: jax.nn.dot_product_attention(q, k, v, scale=2 * q.shape[-1] ** -0.5,
                                                      implementation="xla"),
@@ -238,11 +238,11 @@ def test_a_plain_programs_row_of_no_mass_reads_as_written_under_the_pass():
     import dew
 
     shapes = (jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16),) * 3
-    with generation.assumed("sm90"), generation.chosen(attention="template"):
-        assert "template" in _routes("attention", lambda: dew.jit(biased_without_mass).trace(*shapes))
+    with generation.assumed("sm90"), generation.chosen(attention="rime"):
+        assert "rime" in _routes("attention", lambda: dew.jit(biased_without_mass).trace(*shapes))
     q, k, v = normal_drawn(43, *((2, 64, 4, 32),) * 3, dtype=jnp.bfloat16)(0)
     written = np.isnan(np.asarray(biased_without_mass(q, k, v), np.float32))
-    with generation.chosen(attention="template"):
+    with generation.chosen(attention="rime"):
         rewritten = np.isnan(np.asarray(dew.jit(biased_without_mass)(q, k, v), np.float32))
     assert written[:, 0].all() and not written[:, 1:].any()
     np.testing.assert_array_equal(rewritten, written)
@@ -271,19 +271,19 @@ def test_a_window_over_more_queries_than_keys_runs_the_template_where_every_row_
     shapes = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in (q_shape, kv_shape, kv_shape))
     recognized = dew.jit(windowed_without_fill)
     (gpu,) = generation.compile_only_gpus("sm90", 1)
-    with jax.default_device(gpu), generation.chosen(attention="template"):
+    with jax.default_device(gpu), generation.chosen(attention="rime"):
         routes = _routes("attention", lambda: recognized.trace(*shapes))
-    assert ("template" in routes) == taken
+    assert ("rime" in routes) == taken
     if taken:
         draw = normal_drawn(47, q_shape, kv_shape, kv_shape, q_shape, dtype=jnp.bfloat16)
-        with generation.chosen(attention="template"):
+        with generation.chosen(attention="rime"):
             attention_on_par(recognized, windowed_without_fill, draw,
                              f"dew.jit {queries} queries' window", keep=kept(queries, keys, causal=True,
                                                                               sliding_window=WINDOW))
         return
     q, k, v = normal_drawn(47, q_shape, kv_shape, kv_shape, dtype=jnp.bfloat16)(0)
     written = np.isnan(np.asarray(windowed_without_fill(q, k, v), np.float32))
-    with generation.chosen(attention="template"):
+    with generation.chosen(attention="rime"):
         rewritten = np.isnan(np.asarray(recognized(q, k, v), np.float32))
     assert written[:, keys + WINDOW - 1:].all() and not written[:, :keys + WINDOW - 1].any()
     np.testing.assert_array_equal(rewritten, written)
@@ -498,7 +498,7 @@ def test_only_attention_written_out_is_rewritten_as_dews(variant, options):
     assert bool(routes) == (variant in ("attention", "finite fill", "attention by a root")), routes
 
 
-@pytest.mark.parametrize("order", [("xla", "template"), ("template", "xla")],
+@pytest.mark.parametrize("order", [("xla", "rime"), ("rime", "xla")],
                          ids=["xla first", "template first"])
 def test_a_bodys_attention_takes_each_scopes_kernel_choice(order):
     """Attention in a scanned body of a held jaxpr takes each trace's own kernel choice, in either order."""
@@ -519,7 +519,7 @@ def test_a_bodys_attention_takes_each_scopes_kernel_choice(order):
         for choice in order:
             with dew.kernels.use(attention=choice):
                 routes = _routes("attention", lambda: dew.jit(held).trace(*shapes))
-            assert bool(routes) == (choice == "template"), (choice, routes)
+            assert bool(routes) == (choice == "rime"), (choice, routes)
 
 
 def flax_rms(x, w):

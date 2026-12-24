@@ -241,9 +241,9 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     (`_top_k_tiled`), its quota past half a tile and its ties across tiles, staged in shared memory or, past
     it, reread; and a window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs
     (`selected_runs`) and each query's own run do."""
+    from dew.nn import attention_masks
     from dew.nn.attention_masks import KeyBits
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template
     from dew.nn.sparse_selection import selected_bits, selected_runs, top_k_keys
 
     rng = np.random.default_rng(16707)
@@ -289,8 +289,10 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     runs = selected_runs(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks),
                          jnp.asarray(bounds.astype(np.int32)), own=own, causal=False)
     assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32 + 1, queries)
-    np.testing.assert_array_equal(np.asarray(template.dense(template.spans(queries, keys, rows, runs=bits))),
-                                  np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
+    def kept(within):
+        return np.asarray(attention_masks.dense(attention_masks.spans(queries, keys, rows, runs=within)))
+
+    np.testing.assert_array_equal(kept(bits), kept(runs))
 
 
 @pytest.mark.parametrize("kernel", ["xla", "mosaic"])
@@ -976,9 +978,10 @@ def _check_sm103_chunked_qsa_compile():
     from kernel_compile import lowered_for
 
     from dew.nn import programs
+    from dew.nn.attention_masks import bits_words
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls, operations
-    from dew.nn.kernels.templates import assembled, attention as attn_template, compiling
+    from dew.nn.kernels.templates import assembled, compiling
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots, piece_bits
 
@@ -1027,7 +1030,7 @@ def _check_sm103_chunked_qsa_compile():
     assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
     v_pack = [c for c in v_calls if c.name.startswith("packed_slot_bits")]
     assert v_pack, [c.name for c in v_calls]
-    expected_words = attn_template.bits_words(16384)
+    expected_words = bits_words(16384)
     assert all(out_shape == (1, expected_words, 32)
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
     pack_grids = [e.params["grid_mapping"].grid for e in programs.equations(piece_traced.jaxpr)
@@ -1039,7 +1042,7 @@ def _check_sm103_chunked_qsa_compile():
     from dew.nn.kernels.packed_bits import packed_bits
 
     def _compile_packed(length: int):
-        words = attn_template.bits_words(length)
+        words = bits_words(length)
         chosen_s = jax.ShapeDtypeStruct((1, length, length // 4), jnp.int8)
         entry_s = jax.ShapeDtypeStruct((1, 32 * words), jnp.int32)
         q_doc = jax.ShapeDtypeStruct((1, length), jnp.int32)
@@ -1052,10 +1055,10 @@ def _check_sm103_chunked_qsa_compile():
         return low, grids
 
     low_8k, grids_8k = _compile_packed(8192)
-    assert grids_8k == [(1, (attn_template.bits_words(8192) + 7) // 8, 128)], grids_8k
+    assert grids_8k == [(1, (bits_words(8192) + 7) // 8, 128)], grids_8k
     low_32k, grids_32k = _compile_packed(32768)
     assert len(grids_32k) == 1 and grids_32k[0][0] == 1 and grids_32k[0][2] == 512, grids_32k
-    assert 1 < grids_32k[0][1] < (attn_template.bits_words(32768) + 7) // 8, grids_32k
+    assert 1 < grids_32k[0][1] < (bits_words(32768) + 7) // 8, grids_32k
     for mod, names in (
         (lowered, ("indexer_scores",)),
         (lowered_p, ("indexer_scores", "packed_slot_bits")),

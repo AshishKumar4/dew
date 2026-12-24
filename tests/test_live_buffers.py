@@ -446,20 +446,19 @@ def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[i
 
 
 def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed():
-    """Each buffer a Mosaic GPU launch makes states whether it scales with the step's rows (row 16716): an
-    attention step's, those it takes in place (its gradients' zeros, a fill its launch adds into, stated by
-    `launches.filled`'s rows; its rewalk's outputs, each its first walk's) beside those it states; a Muon
-    Gram's, of its matrix's axes; a scattered projection's, its stored rows those it scatters. None unknown,
-    which a fit search reads as a microbatch's rows scaling it."""
+    """Each buffer a Mosaic GPU or Rime launch makes states whether it scales with the step's rows (row
+    16716): a causal attention step's on Rime's launches (its forward's, its delta's and its backward's, as
+    its decomposition makes them); a Muon Gram's, of its matrix's axes; a scattered projection's, its stored
+    rows those it scatters. None unknown, which a fit search reads as a microbatch's rows scaling it."""
+    from dew.nn import attention
     from dew.nn.kernels import gemm
     from dew.nn.kernels.symmetric import symmetric_gram
-    from dew.nn.kernels.templates import attention as template, attention_route
 
     spec = jax.ShapeDtypeStruct((2, 256, 4, 128), jnp.bfloat16)
-    spans = template.spans(256, 256, 2, causal=True)
 
     def attended(q, k, v, cotangent):
-        out, pull = jax.vjp(lambda q, k, v: attention_route.attend(q, k, v, spans), q, k, v)
+        out, pull = jax.vjp(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, implementation="rime", causal=True), q, k, v)
         return out, pull(cotangent)
 
     rows = frozenset({(0, 0), (1, 0), (2, 0), (3, 0)})

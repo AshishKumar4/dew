@@ -417,8 +417,7 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
 
 
 RUNS = 72
-"""Runs a query past what a GPU walk holds in registers (`attention_mosaic_program.streamed_runs`): a QSA
-query's 71 windows and its own run."""
+"""Runs a query past what a GPU walk holds in registers: a QSA query's 71 windows and its own run."""
 
 
 def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_their_keys_bits():
@@ -507,7 +506,7 @@ def explicit_cases() -> dict[str, dict]:
         cases[f"experts {dispatch}"] = {"model": {"mixture": Mixture(experts=4, top_k=2, dispatch=dispatch)},
                                         "mesh": {"expert": 2, "fsdp": 2}}
     # cuDNN's arm lowers only where a cuDNN library loads, which a CPU's tier does not.
-    for arm in ("template", "xla", "reference"):
+    for arm in ("rime", "xla", "reference"):
         cases[f"attention {arm}"] = {"model": {"dtype": "bfloat16"}, "chosen": {"attention": arm}}
     cases["frontier"] = {"frontier": True}
     return cases

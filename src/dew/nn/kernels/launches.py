@@ -408,16 +408,6 @@ def filled(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, 
     return buffer
 
 
-def filled_ref(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, fill: float = 0.0,
-               rows: int | None = None):
-    """`filled`'s buffer as the ref a launch adds into (`jax.new_ref`), its `rows` stated as `filled` states
-    them, for the launch taking the ref to declare."""
-    ref = jax.new_ref(filled(shape, dtype, anchor, *anchors, fill=fill))
-    if rows is not None:
-        outputs.fill_stated(ref, _filled_rows(shape, dtype, anchor, rows))
-    return ref
-
-
 def _filled_rows(shape: Sequence[int], dtype, anchor: jax.Array, rows: int) -> outputs.Output:
     """A fill of `shape` whose axis `rows` is `anchor`'s first, its others opaque (`outputs.opaque`)."""
     if shape[rows] != anchor.shape[0]:

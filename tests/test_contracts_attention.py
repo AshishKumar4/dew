@@ -1,33 +1,22 @@
 """Float-range and nested-derivative contracts of attention seams (harness: `tests/contract_support.py`)."""
 
-import functools
 
 import jax
 import jax.numpy as jnp
 import pytest
 from arm_arithmetic import ahead_on_the_host
-from attention_oracle import plain_merged
 from contract_support import (
     INTERPRETED_REMAT,
     ORDER_SETS,
     REVERSE_ONLY,
     SCALES,
-    assert_contract,
     assert_drawn_contract,
     normal_draw,
 )
 from reference_error import FEWEST_SEEDS
 
-from dew.nn import attention, kv_cache
+from dew.nn import attention, attention_masks, attention_quantized, kv_cache
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_algebra as algebra,
-    attention_parallax,
-    attention_quantized,
-    merged,
-)
-from dew.nn.kernels.templates.narrowing import narrowing_settled
 from dew.nn.sharding import manual_map
 
 
@@ -52,10 +41,10 @@ _SPARSE_ORDERS = tuple(
 
 
 @pytest.mark.parametrize(("implementation", "taken_group"),
-                         [("tpu", None), *(("template", group) for group in _ORDER_QUADS)],
-                         ids=["tpu", *(f"template-{'+'.join(group)}" for group in _ORDER_QUADS)])
+                         [("tpu", None), *(("rime", group) for group in _ORDER_QUADS)],
+                         ids=["tpu", *(f"rime-{'+'.join(group)}" for group in _ORDER_QUADS)])
 def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group):
-    """Template route and splash attention hold every derivative order."""
+    """Rime's attention and splash attention hold every derivative order."""
     def fused(query, key, value):
         return attention.scaled_dot_product_attention(query, key, value, implementation=implementation)
 
@@ -67,9 +56,10 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group)
                           plain_fn=plain_attention, seeds=seeds, taking=taking)
 
 
-def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kernel: str = "gpu_paged"):
-    """`kv_cache.gpu_paged` (CPU) and `kv_cache.template_paged` (GPU cell) hold every derivative order."""
-    page = 16 if kernel == "gpu_paged" else 64
+def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):
+    """`kv_cache.rime_paged` holds every derivative order, over 16-key pages in fp32 (CPU) and 64-key pages
+    in bf16 (a GPU's cell)."""
+    page = 64 if bf16 else 16
     with ahead_on_the_host(wherever=True):
         table = jnp.asarray([[2, 0], [0, 3]], jnp.int32)
         lengths = jnp.asarray([page + 5, 2 * page], jnp.int32)
@@ -79,7 +69,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
         primals = normal_draw([2660, seed], *shapes, scale=scale)
         direction = normal_draw([2661, seed], *shapes, scale=scale)
         (cotangent,) = normal_draw([2662, seed], shapes[0])
-        if kernel == "template_paged":
+        if bf16:
             with ahead_on_the_host(wherever=True):
                 primals, direction = ((*(x.astype(jnp.bfloat16) for x in drawn[:3]), drawn[3])
                                       for drawn in (primals, direction))
@@ -88,7 +78,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
 
     def paged(query, key, value, sinks):
         def local(q_in, k_in, v_in, lens_in, tab_in, sinks_in):
-            return getattr(kv_cache, kernel)(None)(q_in, k_in, v_in, tab_in, lens_in, None, sinks_in)
+            return kv_cache.rime_paged(None)(q_in, k_in, v_in, tab_in, lens_in, None, sinks_in)
 
         specs, out = kv_cache.decode_specs(query.shape, paged=True, sinks=True)
         return manual_map(local, specs, out)(query, key, value, lengths, table, sinks)
@@ -104,33 +94,12 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
 
     for edge_name in (("normal",) if edge is None else (edge,)):
         assert_drawn_contract(paged, inputs, SCALES[edge_name],
-                              f"the paged decode kernel {edge_name} {kernel}",
+                              f"the paged decode kernel {edge_name} {'bf16' if bf16 else 'fp32'}",
                               truth_fn=plain, plain_fn=plain, seeds=8)
 
 
-@pytest.mark.parametrize("taken_group", _ORDER_QUADS, ids=["+".join(group) for group in _ORDER_QUADS])
-def test_a_padded_merges_derivatives_are_the_laws(taken_group):
-    """`merged.merged_padded` custom JVP holds every derivative order against `plain_merged`."""
-    spec = algebra.finished_form(algebra.Forward("full", 3, ids=False, scale=1.0, natural=True))
-
-    def inputs(seed: int, scale: float) -> tuple:
-        padded, maxima, totals = normal_draw([7124, seed], (1, 2, 3, 1, 12), (1, 1, 2, 3), (1, 1, 2, 3),
-                                             scale=scale)
-        direction = normal_draw([7125, seed], (1, 2, 3, 1, 12), (1, 2, 1, 2, 3), scale=scale)
-        (cotangent,) = normal_draw([7126, seed], (1, 2, 1, 8))
-        return (padded, jnp.stack([maxima, jnp.abs(totals)], axis=1)), direction, cotangent
-
-    def merge(padded, stacked):
-        return merged.merged_padded(spec, padded, stacked, queries=2, width=8).acc
-
-    plain = functools.partial(plain_merged, rate=1.0, queries=2, width=8)
-    taking = tuple(order for taken in taken_group for order in ORDER_SETS[taken])
-    assert_drawn_contract(merge, inputs, 1.0, f"a padded merge ({'+'.join(taken_group)})",
-                          truth_fn=plain, plain_fn=plain, seeds=FEWEST_SEEDS, taking=taking)
-
-
 def test_the_sparse_latent_kernel_holds_every_order():
-    """`sparse_selection.templated_context` holds every non-interpreted-remat derivative order."""
+    """`sparse_selection.rime_context` holds every non-interpreted-remat derivative order."""
     from dew.nn import sparse_selection
 
     shapes = ((1, 3, 2, 32), (1, 3, 2, 32), (1, 3, 32), (1, 3, 32))
@@ -145,7 +114,7 @@ def test_the_sparse_latent_kernel_holds_every_order():
         return primals, direction, cotangent.astype(jnp.bfloat16)
 
     def sparse(absorbed, query_rot, latent, rot):
-        return sparse_selection.templated_context(scale, None, 4)(absorbed, query_rot, latent, rot, selected)
+        return sparse_selection.rime_context(scale, None, 4)(absorbed, query_rot, latent, rot, selected)
 
     def plain(absorbed, query_rot, latent, rot):
         at = jnp.maximum(selected, 0)
@@ -160,40 +129,13 @@ def test_the_sparse_latent_kernel_holds_every_order():
                               truth_fn=plain, plain_fn=plain, seeds=8, taking=_SPARSE_ORDERS)
 
 
-def test_parallax_holds_every_order():
-    """Parallax attention holds every derivative order, its keys over two walked tiles
-    (`attention_parallax.KEY_TILE`), the second partial."""
-    queries, keys = 16, attention_parallax.KEY_TILE + 32
-    shape, keyed = (1, queries, 2, 16), (1, keys, 2, 16)
-    shapes = (shape, shape, keyed, keyed, keyed)
-    spans = template.spans(queries, keys, 1)
-
-    def plain_parallax(query, second, key, second_key, value):
-        logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
-        weights = jax.nn.softmax(logits, axis=-1)
-        seconds = jnp.einsum("bqhd,bkhd->bhqk", second, second_key)
-        mean = jnp.sum(weights * seconds, axis=-1, keepdims=True)
-        return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
-
-    def p_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([13690, seed], *shapes, scale=scale),
-                normal_draw([13691, seed], *shapes, scale=scale),
-                normal_draw([13692, seed], shape)[0])
-
-    def parallax(query, second, key, second_key, value):
-        return attention_parallax.attend(query, second, key, second_key, value, spans)
-
-    assert_drawn_contract(parallax, p_inputs, 1.0, "parallax",
-                          truth_fn=plain_parallax, plain_fn=plain_parallax, seeds=FEWEST_SEEDS)
-
-
 def test_a_fused_attention_call_in_forward_mode_holds_every_order():
     """`attention.forward_differentiable` holds every derivative order."""
     shape = (1, 16, 2, 16)
 
     def fwd_diff(query, key, value):
         return attention.forward_differentiable(
-            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="template"),
+            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="rime"),
             lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="reference"),
             query, key, value)
 
@@ -203,9 +145,10 @@ def test_a_fused_attention_call_in_forward_mode_holds_every_order():
 
 
 def test_a_quantized_attention_holds_its_reverse_orders():
-    """Reverse-only `attention_quantized.attend` holds contract reverse orders."""
+    """Reverse-only `attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through
+    backward) holds contract reverse orders."""
     shape = (1, 16, 2, 16)
-    causal_spans = template.spans(16, 16, 1, causal=True)
+    causal_spans = attention_masks.spans(16, 16, 1, causal=True)
 
     def plain_causal(query, key, value):
         causal = jnp.tril(jnp.ones((16, 16), bool))
@@ -214,46 +157,65 @@ def test_a_quantized_attention_holds_its_reverse_orders():
                           value)
 
     def quantized(query, key, value):
-        return attention_quantized.attend(query, key, value, causal_spans, template.Hooks())
+        return attention_quantized.attend(query, key, value, causal_spans)
 
     assert_drawn_contract(quantized, attention_inputs(4858, shape), 1.0, "quantized attention",
                           truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
 
 
-def test_the_narrowing_settle_holds_every_order():
-    """`narrowing_settled`, `template.sinks`, and `attention_terms.clipped` hold every derivative order."""
-    from dew.nn.attention_terms import clipped
-
-    def sink_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([4524, seed], (3,), scale=scale),
-                normal_draw([4525, seed], (3,), scale=scale),
-                normal_draw([4526, seed], (2, 3, 5))[0])
-
-    def sinks(values):
-        return template.sinks(values, 2, 5, 4).m
-
-    def plain_sinks(values):
-        return jnp.broadcast_to(values[None, :, None], (2, 3, 5))
-
-    divisor = jnp.full((9,), 1.5, jnp.float32)
-
-    def settled(out):
-        return narrowing_settled(out, out * divisor, divisor, jnp.float16)
-
-    def settle_inputs(seed, scale):
-        out, along, cotangent = normal_draw(seed, (9,), (9,), (9,), scale=scale)
-        return (out,), (along,), cotangent
-
-    def clip(x):
-        return clipped(x, 8.0, 1e-6)
-
-    def plain_clip(x):
-        return x * jnp.minimum(8.0 / (jnp.sqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True)) + 1e-6), 1)
-
-    cx, cdir, ccot = normal_draw(13137, (4, 8), (4, 8), (4, 8))
-    assert_drawn_contract(sinks, sink_inputs, 1.0, "sinks", plain_fn=plain_sinks)
-    assert_drawn_contract(settled, settle_inputs, 1.0, "narrowing settle",
-                          truth_fn=lambda out: out, plain_fn=lambda out: out)
-    assert_contract(clip, (cx,), (cdir,), ccot, "head clip", plain_fn=plain_clip)
 
 
+@pytest.mark.parametrize("dropping", [False, True], ids=["plain", "dropping"])
+def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_launch(dropping):
+    """A model's gated attention, its queries and keys RMS-normed then rotated (`rotation_prologue`, the
+    mixer's `_gated_hook`), on Rime's launch: one `rime.attention` forward stating its gate and its queries'
+    norm and rotation, a delta stating the gate (a dropping call's taken apart from its dropping `D`'s, which
+    states no gate), and a backward rotating the queries' and keys' gradients back; its output and the
+    gradients of the queries, keys, values, gate and both norms' weights on par with XLA's path (check 1), a
+    dropping call's with the reference path's, which draws its keys as Rime's launch does."""
+    from reference_error import assert_as_exact, with_gradients
+
+    from dew.nn.kernels.templates.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+    from dew.nn.norms import RowNorm
+    from dew.nn.programs import equations
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    tokens, heads, width = 64, 4, 64
+    cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
+    dropped = ({"dropout_rate": 0.25, "dropout_rng": jax.random.key(3), "deterministic": False} if dropping
+               else {})
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
+
+    def gated(implementation):
+        def call(query, key, value, gate, query_weight, key_weight):
+            prologues = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=query_weight),
+                         rotation_prologue(cos, sin, width, tokens, norm=norm, weight=key_weight))
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, causal=True, query_prologue=prologues[0],
+                key_prologue=prologues[1], output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)),
+                **dropped)
+        return with_gradients(call)
+
+    def draw(seed):
+        shape = (1, tokens, heads, width)
+        keys = jax.random.split(jax.random.key(seed), 7)
+        operands = [jax.random.normal(each, shape).astype(jnp.bfloat16) for each in keys[:4]]
+        weights = [1.0 + 0.1 * jax.random.normal(each, (width,)) for each in keys[4:6]]
+        return (*operands, *weights, jax.random.normal(keys[6], shape).astype(jnp.bfloat16))
+
+    program = jax.make_jaxpr(gated("rime"))(*draw(0))
+    stated = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
+              for each in equations(program.jaxpr) if each.primitive.name == "composite"
+              and each.params["name"] == "rime.attention"]
+    by_direction = {each["direction"]: each for each in stated}
+    assert {"forward", "delta", "backward"} <= set(by_direction), stated
+    forward, backward = by_direction["forward"], by_direction["backward"]
+    deltas = sorted((each.get("gate") or "", each.get("dropout") is not None) for each in stated
+                    if each["direction"] == "delta")
+    assert (forward["gate"], forward["query_norm"], forward["query_rope"]) == ("sigmoid", True, True), forward
+    assert deltas == ([("", True), ("sigmoid", False)] if dropping else [("sigmoid", False)]), deltas
+    assert (backward["query_rope"], backward["key_rope"]) == (True, True), backward
+    assert_as_exact(jax.jit(gated("rime")), jax.jit(gated("reference" if dropping else "xla")), draw,
+                    f"gated, normed and rotated rime, {'dropping' if dropping else 'plain'}",
+                    seeds=FEWEST_SEEDS)

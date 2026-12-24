@@ -50,18 +50,6 @@ Joined = tuple[tuple[Role, int], ...]
 apart, a warpgroup launched beside no body runs nothing and its hand-offs wait)."""
 
 
-DQ_READER = Role("dq_reader", weight=0.25)
-"""A fused placed walk's dQ reader: a warpgroup (its four warps the tensor memory's four lane quarters)
-reading each step's dQ from tensor memory once its products are done, freeing the step's turn for the
-issuer's next products and staging it for its role's reducer, so no compute warpgroup waits on dQ's
-products (`attention_mosaic_dkv._PlacedDq.read`); its registers a quarter of a compute warpgroup's share."""
-
-REDUCER = Role("reducer", warp=True, weight=0)
-"""A launch's reducers: a warp of its last warpgroup a compute role, each issuing the TMA adds its role stages
-into a ring for it (`Family.scheduled`'s `reducer`), so no compute role waits on its own adds' reads, nor on
-another role's."""
-
-
 @dataclasses.dataclass(frozen=True)
 class HandOff:
     """A buffer between a program's roles (`Schedule`): `shape`, an allocation that states its barriers'

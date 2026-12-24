@@ -161,6 +161,18 @@ their tangents declared, where a kernel's body takes their arithmetic (`precisio
 whose derivative JAX's autodiff makes no number where `e^-x` overflows."""
 
 
+@dataclasses.dataclass(frozen=True)
+class Gated:
+    """An attention output gate's hook function: the output times its gate's activation
+    (`GATE_ACTIVATIONS[activation]`) in the output's dtype, entrywise at every extent, so a kernel applies it
+    in its epilogue, Rime's launch as its `gate` attribute (`dew.nn.attention_rime`)."""
+
+    activation: str
+
+    def __call__(self, output: jax.Array, gate: jax.Array) -> jax.Array:
+        return output * GATE_ACTIVATIONS[self.activation](gate).astype(output.dtype)
+
+
 def activation(name: str) -> Activation:
     """The activation Hugging Face's `hidden_act` `name` computes (`HIDDEN_ACT`)."""
     return HIDDEN_ACT[name]

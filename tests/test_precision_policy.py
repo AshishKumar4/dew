@@ -111,15 +111,14 @@ LAYERS = {
 }
 
 
-@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("template", None), ("tpu", None)])
+@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("tpu", None)])
 def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implementation, target):
     """An fp32 call stating precision='highest' in a run at the default precision multiplies every fp32
     product of its gradient, forward and backward, at HIGHEST on each fused route that takes it
     (`precision.at_precision`, which holds the call's precision over the backward a custom derivative traces
     after the call): jax.nn's xla attention, fp32's declared cell on an H100 and an A100, traced as an H100
-    runs it; the template, whose portable mainloop (an A100's, a call Mosaic and Triton decline) multiplies at
-    the configuration its products read (`templates.attention.interpreted_dot`); and splash's route, its
-    Pallas kernels interpreted off a TPU. Never at the run's default."""
+    runs it, and splash's route, its Pallas kernels interpreted off a TPU. Never at the run's default; Rime's
+    attention, whose fp32 products are TF32's, takes no such call (`attention_kernels.TF32_PRODUCTS`)."""
     def loss(q, k, v):
         return jnp.sum(scaled_dot_product_attention(q, k, v, implementation=implementation,
                                                     precision="highest", causal=True) ** 2)
@@ -987,7 +986,7 @@ NUMERICS = {"default": Numerics(), "accurate": ACCURATE}
 @pytest.mark.parametrize("policy", sorted(NUMERICS))
 def test_a_runs_precision_policy_sets_every_product_that_states_none(policy):
     """Under a run's ACCURATE numerics (`generation.run_precision`, ledger 2500) every product of a float32
-    decoder multiplies at HIGHEST, IEEE float32, and the attention template takes its accurate form;
+    decoder multiplies at HIGHEST, IEEE float32, and attention takes its accurate form;
     under the default each takes JAX's default but the vocabulary head's, which states HIGH
     (`dew.nn.precision.exact_float32`)."""
     model = LAYERS["packed"](dtype=jnp.float32)
@@ -1201,7 +1200,8 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     where a call states none (`dew.nn.precision_values.effective_precision`): attention hands a call to the
     reference path, which honours it, where whole products of its dtype do not compute the run's
     (`exact_products`: an algorithm narrowing them; a 16-bit or fp32 query at 'highest' keeps the fused
-    routes, which multiply whole); a native recurrence keeps an
+    routes, which multiply whole, but Rime's attention, whose fp32 products are TF32's); a native recurrence
+    keeps an
     fp32 product whole at 'highest' whatever the forms (`rounds_products`), the ports, whose fp32 products
     are TF32 where Triton runs them, take no fp32 call there (off a GPU they interpret, exact under any
     declaration), and the template takes none under an algorithm that narrows its
@@ -1212,8 +1212,8 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     update by a zero norm) and in the compute dtype otherwise, float32 under 32-true and float64 under a
     float64 run."""
     from dew.newton_schulz import ns_operands
-    from dew.nn import precision, precision_values
-    from dew.nn.attention import reference_only
+    from dew.nn import attention_kernels, precision, precision_values
+    from dew.nn.attention import attention_case, reference_only
     from dew.nn.kernels import recurrence_chunk, recurrence_selective
     from dew.nn.numerics import Dtypes, Numerics
 
@@ -1226,11 +1226,15 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     # The suite's lanes configure 'highest' (lane_environment); the run here declares the default.
     with generation.run_precision(Numerics("32-true")), jax.default_matmul_precision("default"):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
+        assert attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
         assert precision.rounds_products() and recurrence_chunk.fast_rounding(jnp.float32)
         assert all(admits(supports, np.float32) for supports in (*ports, recurrence_chunk.TEMPLATE_SUPPORTS))
     with generation.run_precision(Numerics("32-true", matmul="highest")):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
         assert not reference_only(query.astype(jnp.bfloat16), None, None, force_fp32_for_softmax=True)
+        # Rime's attention multiplies fp32 operands in TF32: the run's IEEE fp32 products take XLA's.
+        assert not attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
+        assert attention_kernels.TF32_PRODUCTS.holds(attention_case(*(query.astype(jnp.bfloat16),) * 2))
         assert precision_values.effective_precision(None) == "highest"
         assert not precision.rounds_products() and not recurrence_chunk.fast_rounding(jnp.float32)
         # A 16-bit call's rounded numbers are its intermediates', mamba_ssm's and fla's, its products whole

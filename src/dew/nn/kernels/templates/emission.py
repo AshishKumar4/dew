@@ -2206,7 +2206,7 @@ def launch_work(kernel, stated: Stated) -> Work:
     the steps that issue (`Stated.issued`); compulsory bytes its device's (those it states, else each buffer
     it touches once), the bytes its copies read past each buffer's whole its L2's (`Work.l2_bytes`); span the
     steps its longest program walks (`Stated.longest`, else their mean); one kernel. Its cost estimate's
-    (`_estimate`) and a step's price (`work_of`, `attention_decode.priced_step`) alike."""
+    (`_estimate`) and a step's price (`work_of`) alike."""
     return _counted_once(kernel, stated)[0]
 
 

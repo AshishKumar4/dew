@@ -129,12 +129,22 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
             model, placed(variables), pad_id, placement, slots, placed(admission), progress, None))
 
 
+def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
+    """Whether a Rime launch of `compiled` takes the pool's table, XLA's S32 (`PrimitiveType` 4) of
+    `rows_pages` (its rows and each row's pages), as an operand."""
+    (module,) = hlo.compiled_modules(compiled)
+    ops = list(hlo.instructions(module))
+    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
+             for each in ops}
+    launches = [call for call in ops if call.custom_call_target == "__rime$kernel"]
+    return any((4, rows_pages) in [shape[call.computation, at] for at in call.operands] for call in launches)
+
+
 @pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
     """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
-    16-key pages, compiled for `target`: its forward reads the pool through its table, each key tile whole
-    pages its cp.async row copies gather, on a B200's or B300's 64-row tcgen05 tiles at the swizzle their
-    products' halves read (row 19742: at the widest, Mosaic's layout inference found none)."""
+    16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's launch over
+    each row's pages where they lie, none gathered out of the pool (row 19742's step)."""
     server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
                          admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
     mesh, _, placed = on_gpus(target)
@@ -150,21 +160,14 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
         compiled, _ = serving_kernel.settled_executable(admitting.executable, (
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
-    # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
-    (module,) = hlo.compiled_modules(compiled)
-    ops = list(hlo.instructions(module))
-    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
-             for each in ops}
-    table = (4, (5, 1024))  # XLA's S32 (`PrimitiveType`) of five rows' 1024 slots
-    launches = [call for call in ops if (call.custom_call_target or "").startswith("mosaic_gpu")]
-    assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
+    # The launch reading the pool through its table takes each row's pages, 1024 slots of 16 a row of five.
+    assert _reads_its_table(compiled, (5, 1024 // 16)), target
 
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
-    """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its forward's
-    derivation passes over a key tile deeper than a page that two consumers would walk, whose rows mma.sync's
-    gathered walk copies by one consumer's alone (`Family.gathers_for`), and launches one it holds (a paged
-    server's start raised pricing such a candidate)."""
+    """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its attention
+    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 a row of two (a paged
+    server's start raised pricing a key tile deeper than a page)."""
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
@@ -181,9 +184,7 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
         compiled, _ = serving_kernel.settled_executable(admitting.executable, (
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
-    (module,) = hlo.compiled_modules(compiled)
-    assert any((each.custom_call_target or "").startswith("mosaic_gpu")
-               for each in hlo.instructions(module))
+    assert _reads_its_table(compiled, (2, 1024 // 64))
 
 
 @pytest.mark.parametrize("dtype, layout", [
@@ -191,12 +192,11 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     ("bfloat16", PagedKV(page_size=16, pages=4))], ids=["bf16", "fp32, paged", "bf16, paged"])
 def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_launch(dtype, layout):
     """A one-row server's decode step compiled for a B300: its next token's logits read every leaf the
-    server's cache holds, so no step writes one for nothing (a bf16 step wrote its values' bound, which only
-    the template's paged decode would choose its walk by; an fp32 paged one kept one too, though the template
-    takes no fp32 pages), and normed query and key heads cost it no more than one launch a layer. A bf16 paged
-    step takes the template, named here."""
+    server's cache holds, so no step writes one for nothing (its values' bound, which no decode reads), and
+    normed query and key heads cost it no more than one launch a layer. A bf16 paged step takes Rime's paged
+    decode, named here."""
     layers, (mesh, _, placed) = 2, on_gpus("sm103")
-    paged = {"paged_decode": "template"} if isinstance(layout, PagedKV) and dtype == "bfloat16" else {}
+    paged = {"paged_decode": "rime"} if isinstance(layout, PagedKV) and dtype == "bfloat16" else {}
 
     def compiled(qk_norm):
         model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=layers, num_heads=4,
@@ -428,53 +428,6 @@ def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
             read = [compiled(read_picks=True, pooled=pooled) for pooled in (False, True)]
             assert compiled() == own != pinned
     assert read == [pinned, pinned]
-
-
-def test_the_step_that_lays_a_servers_state_launches_the_pick_stored_for_its_split_decode(monkeypatch):
-    """A server's first compile (`resident_formats`), of eight rows of 32768 slots on a B200, whose attention
-    runs each head's keys in several launched parts: a config stored for that split launch changes what it
-    launches there and no other kernel of the step (row 18968: the pick was read by a lowering that the
-    compile dropped, and a pick of a launch in parts is keyed apart from a whole one's)."""
-    compile_, compiled = jax.stages.Lowered.compile, []
-
-    def kept(lowered, *arguments, **named):
-        compiled.append(compile_(lowered, *arguments, **named))
-        return compiled[-1]
-
-    monkeypatch.setattr(jax.stages.Lowered, "compile", kept)
-    slots, capacity = 8, 32768
-    model = wide_decoder(emb_features=256, num_heads=32, num_kv_heads=8, mlp_features=256,
-                         max_seq_len=capacity)
-    server = bf16_server(model.with_cache_capacity(64), slots, capacity=64, cache=DenseKV())
-    mesh, _, placed = on_gpus("sm100")
-    variables, placement, rest = placed(server.variables), server.rows.placement, step_rest(server)
-    shapes = placed(jax.eval_shape(functools.partial(
-        serving_kernel.opened, model, pad_id=server.pad_id, slots=slots, capacity=capacity,
-        plan=placement.plan, impl=server.prng, types=server.programs.types), variables))
-
-    def laid() -> tuple[serving_kernel.Formats, set[tuple[str, str | None]]]:
-        """The formats the step that chooses them leaves, and what its executable carries, none where it
-        compiled nothing."""
-        compiled.clear()
-        formats, _ = serving_kernel.resident_formats(
-            model, variables, server.pad_id, placement, 1, shapes,
-            serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        return formats, set().union(*map(carried, compiled[-1:]))
-
-    with compiling_for("sm100", mesh), generation.chosen(decode="template"):
-        formats, own = laid()
-        program, _ = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        with tuning.seen() as found:
-            program.lower(model, variables, server.pad_id, placement, 1,
-                          *serving_kernel.split_donated(shapes), None, *rest)
-        launch = [each for each in found if getattr(each.op, "splits", 1) > 1][-1]
-        # A pick's tile is fitted to the walk before it launches, where it may be the server's own again.
-        for pick in itertools.islice(usable_picks(launch), 4):
-            with stored_pick(launch, pick):
-                read = laid()[1]
-            if read != own:
-                break
-    assert {kernel for kernel, _ in read ^ own} == {"attention_forward_split"}, (own, read)
 
 
 def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):

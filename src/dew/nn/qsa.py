@@ -261,7 +261,7 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     take them with no pad copy: integers no derivative reads, so a backward replays none of the indexer; past
     them (a long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and
     forms them again."""
-    from .kernels.templates.attention import key_words
+    from .attention_masks import key_words
 
     batch, length = query.shape[:2]
     docs = (jnp.ones_like(query[..., 0, 0], dtype=jnp.int32) if documents is None

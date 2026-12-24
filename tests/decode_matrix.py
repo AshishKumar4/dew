@@ -19,9 +19,9 @@ from dew.nn.kv_cache import PAGED, KVCache, KVSpec, KVStore, PagedCase
 
 ROWS, CAPACITY, PAGE = 4, 512, 16
 LENGTHS = (1, 63, 300, 512)
-CHOICES = frozenset({"decode", "paged_decode", "attention_mainloop", "merge"})
-KERNELS = {"decode": frozenset({"cudnn", "template"}),
-           "paged_decode": frozenset({"triton", "template", "tpu"})}
+CHOICES = frozenset({"decode", "paged_decode"})
+KERNELS = {"decode": frozenset({"cudnn", "rime"}),
+           "paged_decode": frozenset({"rime", "tpu"})}
 CAP = 30.0
 SEEDS = 8
 HEADS = {"gqa-16-8": (16, 8), "mha-8": (8, 8)}
@@ -142,19 +142,19 @@ def _drawn(case: dict[str, str]):
 
 
 CASES = (
-    ('sm90', 'dense', 'mha-8', 'plain', 'float32', '64', 'template'),
-    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'float32', '128', 'template'),
-    ('sm90', 'paged', 'gqa-16-8', 'sinks', 'bfloat16', '64', 'triton'),
-    ('sm80', 'paged', 'mha-8', 'sinks', 'float16', '64', 'template'),
-    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float16', '128', 'template'),
+    ('sm90', 'dense', 'mha-8', 'plain', 'float32', '64', 'rime'),
+    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'float32', '128', 'rime'),
+    ('sm90', 'paged', 'gqa-16-8', 'sinks', 'bfloat16', '64', 'rime'),
+    ('sm80', 'paged', 'mha-8', 'sinks', 'float16', '64', 'rime'),
+    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float16', '128', 'rime'),
     ('sm80', 'dense', 'mha-8', 'plain', 'bfloat16', '64', 'cudnn'),
-    ('sm90', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'triton'),
+    ('sm90', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'rime'),
     ('sm90', 'dense', 'mha-8', 'plain', 'float16', '128', 'cudnn'),
-    ('sm90', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'template'),
-    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'bfloat16', '64', 'template'),
-    ('sm80', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'triton'),
-    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float32', '64', 'template'),
-    ('sm90', 'dense', 'gqa-16-8', 'softcap', 'float16', '64', 'template'),
+    ('sm90', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'rime'),
+    ('sm80', 'dense', 'gqa-16-8', 'softcap', 'bfloat16', '64', 'rime'),
+    ('sm80', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '64', 'rime'),
+    ('sm90', 'dense', 'gqa-16-8', 'sinks', 'float32', '64', 'rime'),
+    ('sm90', 'dense', 'gqa-16-8', 'softcap', 'float16', '64', 'rime'),
     ('v5e', 'paged', 'gqa-16-8', 'plain', 'bfloat16', '128', 'tpu'),
     ('v5e', 'paged', 'mha-8', 'softcap', 'bfloat16', '128', 'tpu'),
 )

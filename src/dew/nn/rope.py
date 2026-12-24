@@ -405,8 +405,8 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
 
 def _turned(first, second, cos, sin, *, kernel: bool) -> tuple[jax.Array, jax.Array]:
     """A pair's halves turned: `first cos - second sin` and `second cos + first sin` (`rotate`), the cosine's
-    products formed before the sine is read, so a kernel's prologue holds fewer tiles at once
-    (`attention_mosaic_registers.prologue_registers`). Outside a kernel's body (`kernel`) each product and
+    products formed before the sine is read, so a kernel's prologue holds fewer tiles at once.
+    Outside a kernel's body (`kernel`) each product and
     sum rounds on its own where a CPU traces it (`precision.rounding_alone`): no fusion contracts a product
     into its sum, so every program rotating the same channels rounds them alike."""
     def written():
@@ -424,7 +424,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
                       span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None,
                       after: float | None = None):
     """An attention call's query or key prologue (`dew.nn.attention.scaled_dot_product_attention`'s
-    `query_prologue`, `key_prologue`: `templates.attention.Hooks.query`'s, `key`'s) of heads `width` wide:
+    `query_prologue`, `key_prologue`: a call's query and key prologues) of heads `width` wide:
     each row normed by `norm` (`dew.nn.norms.RowNorm`, `weight` its stored weight `[width]` beside it, a
     `Kind.WIDTH` side) where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
     inside the rotation), then times `after` in the operand's dtype where given (a latent attention's
@@ -433,8 +433,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
     the angles at their own `P` columns, which a kernel holds beside its row tile, not padded to the head's
     width; a row's every head reading its own row's). Plain jnp, so a kernel taking it where it loads its
     operand runs it as written and JAX differentiates it."""
-    from .kernels.templates.attention import Kind
-    from .kernels.templates.hooks import Hook, Side
+    from .kernels.templates.hooks import Hook, Kind, Side
 
     count = cos.shape[-1]
 
@@ -505,24 +504,40 @@ def rotary_pullback(hook: "Hook", *, angles_live: bool = False) -> RotaryPullbac
     return RotaryPullback(fn.count, fn.span, scale, cos, sin)
 
 
-def pullback_without_rotation(operand: jax.Array, hook: "Hook", cotangent: jax.Array
-                              ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """Pull back only the optional pre-rotation `RowNorm` of a `_RotatedRows` `hook` after an attention
-    backward store has already applied the inverse rotation and scale to `cotangent`."""
-    fn = hook.fn
-    assert isinstance(fn, _RotatedRows)
-    dy = cotangent.astype(operand.dtype)
-    if fn.norm is None:
-        return dy, ()
-    weight_vals = tuple(side.value for side in hook.sides[:-2])
-    norm = fn.norm
+def rime_prologues(query_hook: "Hook", key_hook: "Hook", key: jax.Array, width: int) -> tuple:
+    """A call's query and key prologues (`rotation_prologue`'s) as Rime's launch takes them
+    (`attention_rime.attend`): the queries' `composites.Prologue` (their norm's weight, ones `[width]` for a
+    norm of none, Gemma's offset added to it, its epsilon, their angles; None where they have neither), `key`
+    normed as its model norms it, the keys' angles (None without a rotation) and their pairing and span, and
+    the factor the prologues' scales multiply the logits by. A hook of another function raises: Rime's
+    launch takes no other."""
+    from dew._rime import composites
 
-    def normed(x, *weights):
-        return norm.whole(x, *(w[0] for w in weights)).astype(operand.dtype)
+    query_fn, key_fn = query_hook.fn, key_hook.fn
+    if not isinstance(query_fn, _RotatedRows) or not isinstance(key_fn, _RotatedRows):
+        raise ValueError(f"Rime's attention takes its prologues as rotation_prologue states them, not "
+                         f"{query_fn!r} and {key_fn!r}")
 
-    _, pull = jax.vjp(normed, operand, *weight_vals)
-    dx, *d_weights = pull(dy)
-    return dx, tuple(d_weights)
+    def weight(fn: _RotatedRows, hook: "Hook") -> jax.Array | None:
+        return hook.sides[0].value[0] if fn.norm is not None and fn.weighted else None
+
+    def angles(fn: _RotatedRows, hook: "Hook") -> tuple[jax.Array, jax.Array] | None:
+        if fn.count <= 0:
+            return None
+        return tuple(side.value[:, :, 0, :fn.count].astype(jnp.float32) for side in hook.sides[-2:])
+
+    prologue = None
+    if query_fn.norm is not None or query_fn.count > 0:
+        stated = weight(query_fn, query_hook)
+        norm = None
+        if query_fn.norm is not None:
+            norm = jnp.ones((width,), jnp.float32) if stated is None else stated.astype(jnp.float32)
+            norm = norm + 1.0 if query_fn.norm.scale_offset else norm
+        prologue = composites.Prologue(norm, 1e-6 if query_fn.norm is None else query_fn.norm.epsilon,
+                                       angles(query_fn, query_hook), "half", query_fn.span)
+    normed = key if key_fn.norm is None else key_fn.norm.whole(key, weight(key_fn, key_hook))
+    factor = math.prod(each for fn in (query_fn, key_fn) for each in (fn.scale, fn.after) if each is not None)
+    return prologue, normed, angles(key_fn, key_hook), ("half", key_fn.span), factor
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,

@@ -284,17 +284,6 @@ def ahead_streams(products: Sequence[Product]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(product.right for product in products if product.ahead))
 
 
-def declared_into(products: Sequence[Product], into: str) -> Product | None:
-    """The product of `products` into the accumulator `into`, or None."""
-    return next((product for product in products if product.into == into), None)
-
-
-def ahead_stages(products: Sequence[Product]) -> int:
-    """The least slots a walk's rings take where it issues `products` (`Family.walk`): the next step's slot
-    held beside the step's own, two where it issues any ahead, one otherwise."""
-    return 2 if ahead_streams(products) else 1
-
-
 def selected(predicate, taken, other):
     """`taken` where `predicate` holds, else `other`, leaf by leaf: a splat predicate's select, which keeps
     each leaf in its own layout (an implicit broadcast lowers in no warpgroup semantics)."""

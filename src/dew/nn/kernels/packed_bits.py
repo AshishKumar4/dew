@@ -200,7 +200,7 @@ def packed_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Ar
     19335, 19417) across a parallel `(rows, ceil(words / WORDS), ceil(queries / tile))` CTA grid: each CTA
     binary-searches its `WORDS * 32` key window in `slots`, accumulates all `WORDS` words in registers, and
     emits one coalesced store with zero zero-init kernel and zero global read-modify-writes."""
-    from dew.nn.kernels.templates.attention import bits_words
+    from dew.nn.attention_masks import bits_words
 
     rows, queries, kept = slots.shape
     words = bits_words(keys)

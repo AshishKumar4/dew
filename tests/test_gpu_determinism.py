@@ -8,7 +8,6 @@ giving the same bits (`gpu_flow.repeats_bit_for_bit`) under the lane's determini
 - a dense product's contraction split in three (`Tiles.splits`), its partials chosen so their sums in two
   orders differ (`cancelling`), and a kernel gradient's, dense and grouped with an empty group among the
   groups, its fp32 partials summed in order;
-- a decode step's merge of eight slices' states by their masses (`merged.merged_padded`);
 - a fused RMS norm's weight gradient, each program's partial row summed after it.
 
 Each cell's programs run on its GPU, its bits its property: no check-1 site, so its part's prepare passes it
@@ -25,11 +24,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from gpu_flow import Cell, repeats_bit_for_bit, run_cells
-from test_merged import SPECS, WIDTH, _drawn
 from test_norm_swiglu import fused_seam
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
-from dew.nn.kernels.templates import merged
 
 pytestmark = pytest.mark.gpu(reason="each ordered schedule's kernels: their partials' order on the GPU")
 
@@ -98,15 +95,6 @@ def a_split_products_partials_repeat_bit_for_bit(sizes: tuple[int, ...], *, grad
     assert tile in {observed.config for observed in launches if isinstance(observed.op, type(launch))}, tile
 
 
-def a_decode_merge_of_eight_slices_repeats_bit_for_bit() -> None:
-    """A decode step's merge of eight slices' states (`merged.merged_padded`, the fold a split step selects),
-    one of them of no mass: its sums over the slices the same bits each run."""
-    padded, stacked = _drawn(0)[:2]
-    merge = jax.jit(lambda padded, stacked: merged.merged_padded(SPECS["fold"], padded, stacked, queries=4,
-                                                                 width=WIDTH))
-    repeats_bit_for_bit(merge, padded, stacked, runs=RUNS)
-
-
 def a_norms_weight_gradient_repeats_bit_for_bit() -> None:
     """A fused RMS norm's gradient over 4099 rows of 256 (`fused_seam`): its weight's, each program's partial
     row summed after it, and its input's, the same bits each run."""
@@ -136,8 +124,6 @@ def test_every_ordered_schedule_repeats_bit_for_bit_on_this_gpu():
         Cell("a grouped kernel gradient's split contraction repeats bit for bit",
              functools.partial(a_split_products_partials_repeat_bit_for_bit, (200, 0, 568), gradient=True),
              at_run=BITWISE),
-        Cell("a decode merge of eight slices repeats bit for bit",
-             a_decode_merge_of_eight_slices_repeats_bit_for_bit, at_run=BITWISE),
         Cell("a norm's weight gradient repeats bit for bit", a_norms_weight_gradient_repeats_bit_for_bit,
              at_run=BITWISE),
     ])

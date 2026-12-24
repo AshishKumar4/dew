@@ -17,13 +17,13 @@ Three templates, attention, linear recurrence and GEMM, replace every hand kerne
 
 - **Today's gaps first**. A template first closes its gaps on the cells today's models use: every missing form there (forward, backward, decode) and every measured time or memory gap against the route it would replace, built together and measured together. New variants from its coverage table (Appendices A to C) follow. Speed comes on a covered cell, never instead of one. Progress is measured as a coverage matrix (rows: variants and consumers; columns: architecture families; each cell: supported, passing the gate, and its time and memory against the route it replaces), not as one shape's number.
 - **One algebra, one toolkit, thin mainloops.** The math lives once in each template's algebra. Variants are hooks traced into the kernel, never per-model kernels. Everything that differs by architecture lives once in the shared Mosaic toolkit, as one Family bundle per architecture (operand loader, matrix-instruction issuer, accumulator home, barriers and roles), used by all three templates. A mainloop holds no math and no pipeline machinery, only the order of its bundle's steps around the algebra. One mainloop skeleton per template serves every architecture, its overlap structure the placement the bundle's roles and execution policy give the same steps. A separate mainloop is an open problem, never a permission: attention's FA4-style tcgen05 prototype, which no route ran, was deleted, and row 5368 places that schedule on the one mainloop.
-- **Backends: Mosaic by default, Pallas-Triton maintained**. Each template has backends that share its algebra, its hooks and one resource derivation: Mosaic GPU, the default on every NVIDIA family (mma.sync, wgmma, tcgen05); Mosaic on TPU; and Pallas-Triton, a maintained backend for the NVIDIA cells where Mosaic isn't ahead and the path to other GPU vendors. A backend holds only its schedule and its resource model, its tile derived from the device's facts and stepped down where its compile spills (`compiling.compiled`), as every Mosaic launch's is (`attention_triton.TritonForward.derived`). On the pinned JAX, portable Pallas programs lower to Triton IR for ROCm `gfx` targets, but Dew ships no matching ROCm plugin/PJRT pair and has not qualified native AMD execution. oneAPI has no Pallas GPU lowering in this pin. Neither target inherits a CUDA kernel's resource model.
+- **Backends: Mosaic by default, Pallas-Triton maintained**. Each template has backends that share its algebra, its hooks and one resource derivation: Mosaic GPU, the default on every NVIDIA family (mma.sync, wgmma, tcgen05); Mosaic on TPU; and Pallas-Triton, a maintained backend for the NVIDIA cells where Mosaic isn't ahead and the path to other GPU vendors. A backend holds only its schedule and its resource model, its tile derived from the device's facts and stepped down where its compile spills (`compiling.compiled`), as every Mosaic launch's is. On the pinned JAX, portable Pallas programs lower to Triton IR for ROCm `gfx` targets, but Dew ships no matching ROCm plugin/PJRT pair and has not qualified native AMD execution. oneAPI has no Pallas GPU lowering in this pin. Neither target inherits a CUDA kernel's resource model.
 - **One kernel from the device's facts.** Device attributes are read at runtime, and architecture facts follow the instruction family. Legality states the hard constraints (shared memory, registers held without spilling, TMEM, layout and instruction rules); the derivation builds the one kernel that meets them for the call's shape, or none, and then the launch refuses the call with its reason. A template claims instruction families, not devices, so a GPU nobody has measured (a B300, a future part of a known family) compiles a kernel derived from its own facts by default. A GPU outside every claimed family runs XLA; on a claimed family's GPU, the calls a reference runs until the template beats it are §7's default route.
 - **New hardware is the maintainers' work, never the user's**: what a bundle and a device state, and a new generation's bring-up, are §6's.
 - **The template is the default; vendored kernels and XLA are references until it beats them** (§7 states the routes).
 - **Optional tuning.** The derived kernel remains the fast default. The separate tuner (`TrainerAdvanced(tune_kernels=True)`, `tools/kernel_picks.py`) uses one opt-in switch, off by default, with low overhead and no budget or search options. §7 defines its tested legal neighbors and stored picks. Fix a tuner win in the derivation for the whole family. Keep XLA's default autotuning enabled. An explicitly named config must be legal.
 - **Comparison.** CONTRIBUTING.md defines the two optimization measures. §1 defines template comparisons at the derived kernel, on operator rows and the model step.
-- **Fast by default, accurate one option away.** The default is the fastest form that passes the gate on ordinary inputs and stays finite at adversarial ones within FlashAttention's range (a 16-bit call's sums past fp32's range or folded logits past the fold's reach, `FOLD_REACH`, are its accurate form's alone, as FlashAttention rescues neither): attention's base-2 fold and its fast backward (FlashAttention's arithmetic, its D FlashAttention's from the rounded output where a 16-bit call has no initial state or dropout, an output hook taken past the fp32 output the call keeps, else about each query's anchor key; an inference call applies its output hook in its Mosaic or decode epilogue where the hook's function is declared entrywise at every extent of its tiles (`attention_route.epilogue_hook`, the gates' among them), its sides are whole, its program lowers and its registers cost the walk no tiles the derivation prices faster, a model's gate among them (`scaled_dot_product_attention`'s `output_hook`, handed to the template where no derivative is taken of the call and applied past a differentiated call's output); §1's backward forms). The accurate forms hold the gate at adversarial inputs too ([testing](testing.md#numerical-accuracy)'s fast and accurate forms): a run records its choice in its numerics (`trainer.precision`, whose `ACCURATE` also runs float32 throughout and multiplies every product that states no precision at "highest"), and code takes it in a block (`generation.run_precision(ACCURATE)`, or the forms alone, `generation.run_precision(Numerics(forms='accurate'))`). Deterministic mode is one flag away.
+- **Fast by default, accurate one option away.** The default is the fastest form that passes the gate on ordinary inputs and stays finite at adversarial ones within FlashAttention's range; attention has that one form, Rime's launch (§1's backward), its query prologue and output gate in the launch. The accurate forms hold the gate at adversarial inputs too ([testing](testing.md#numerical-accuracy)'s fast and accurate forms): a run records its choice in its numerics (`trainer.precision`, whose `ACCURATE` also runs float32 throughout and multiplies every product that states no precision at "highest"), and code takes it in a block (`generation.run_precision(ACCURATE)`, or the forms alone, `generation.run_precision(Numerics(forms='accurate'))`). Deterministic mode is one flag away.
 - **Fusion is the payoff.** A template pulls its neighbouring operations into its kernel through its hooks (§4): norms, activations, gating, routing weights, biases, LoRA's low-rank product. That is what makes a template more than XLA or a fixed vendored kernel can be.
 - **Every accelerator, built in parallel.** Each template targets every supported NVIDIA and TPU family, built at once through the shared interfaces rather than one generation after another, with one scoreboard GPU per family. The maintainers' operating rules set landing and qualification timing. Hardware availability does not block writing or landing kernel work.
 
@@ -39,7 +39,7 @@ There are three templates: attention, linear recurrence and GEMM. Each one meets
 4. **There is no duplication:** every hand kernel and external route it replaces is deleted once its scoreboard row is met. One owner exists per math (§9).
 5. **It meets the gate, both checks, as `tests/reference_error.py` states them ([Numerical accuracy](testing.md#numerical-accuracy)):** check 1 (parity against independent float64 truth) and check 2 (every element within its certified bound), for every form, hook and gradient on every target. Check 2 is required wherever the zero-element certificate covers the operations, and its coverage grows with the template rather than waiting. The reference is never changed to match an implementation ([testing](testing.md#numerical-accuracy)'s ban).
 
-**The attention backward's forms.** FlashAttention's backward computes D = rowsum(dO·O), which fails check 1 on peaked rows (5–50× in fp32, up to 1,400× in bf16), and its score cotangents without the anchor test fail it at a query of one key. So the default is the fast form: FlashAttention's arithmetic wherever it passes the gate (one 16-bit product for each score cotangent's product with the keys and queries; on Mosaic one launch, dQ and dK/dV at the first pass's D, the two-launch schedules' dK/dV at the refined D), with D FlashAttention's, rowsum(dO·O) of the rounded output, where a 16-bit call has no initial state or dropout (`attention.takes_output_residuals`; rows 2437 and 2456; an output hook's call keeps its fp32 output before the hook, the hook pulled back from it first), which check 1, judging a term at a time, holds there, and about each query's anchor key from the forward's split sums for dQ in every other call, the score cotangents about that anchor from the normalized weights the launch forms (FlashAttention's order, one product fewer an entry, no anchor test). The accurate form's score cotangents take the reference's order with the anchor test (§3; `ACCURATE`). The accurate form, one option away (`natural=True, accurate=True`), takes the cotangents' products to fp32's accuracy and dQ at the refined D, and holds check 1 on every stability family. Both pass check 1 on ordinary draws. The FA2/FA3 routes stay until the template's default beats them at the gate, in time and in memory (§9).
+**The attention backward.** Rime's launch has one form, FlashAttention's arithmetic: the forward's online softmax in base 2 with a lazy rescale, and D = rowsum(dO·O) formed by the backward's own dP product over the output rounded as V is (the delta pre-pass, `attention_surface_delta`), a dropping call's from its keys' own weights (Σ P·z·dP), so a peaked row's score cotangents cancel as the truth's do; a float16 call's score-cotangent products are two scaled float16 products, which loss-scaled float16 training's cancelling cotangents do not overflow. It holds check 1 on ordinary draws and on the stability families (`tests/test_attention_stability.py`: peaked rows in bf16 and fp32, under dropout, rows that see no key, a sink beside one key, loss-scaled float16 cotangents). There is no accurate form. The template's headroom (a scaled walk for sums past fp32's range) and its fold's reach (a walk again in natural units past a folded logit of 2^16) are gone with it: no public model's call reaches either, as Rime's lazy rescale bounds a row's total by its keys times 2^8, so its sums pass fp32's range only at values near fp32's largest, and a folded logit of 2^16 takes queries and keys far past what a softcap, a QK-norm or a trained model's activations give. The FA2/FA3 routes stay until Rime's launch beats them at the gate, in time and in memory (§9).
 
 ## 2. Boundaries
 
@@ -55,10 +55,6 @@ There are three templates: attention, linear recurrence and GEMM. Each one meets
 ```
 
 The rule: a lower layer contains no decision an upper one owns. A mainloop never masks, applies a hook, narrows a dtype or does softmax or recurrence math. The algebra never issues a product or knows its GPU.
-
-A structurally query-only pullback (for instance, a cached cross-attention read) requests the existing standalone Mosaic dQ walk. Its configuration and certificate are separate from the full backward. A live key-prologue side still needs the key cotangent even if the keys themselves are frozen. A full backward pin remains binding; if the query-only program cannot be admitted, selection can still take the ordinary full backward.
-
-On the attention template path, requesting a mainloop only probes candidates reached by selection. A forced portable forward or pullback does not bind Mosaic operands or probe decode; an ordinary selected Mosaic launch uses the same call-local binding for admission, certification and execution.
 
 **Why a mainloop per template and not one schedule.** The three bodies share a carried state but little else. GEMM has one product a step. Attention has two dependent ones, and the first's accumulator becomes the second's register operand. Recurrence has five or more with a triangular solve, and fla and FlashQLA split it over launches. CUTLASS and FA3 draw this exact line: the pipeline, tile scheduler and warp roles are shared, and the collective mainloop is per kind. jax's own default Hopper attention is hand-scheduled beside its pipeline-emitter version. FlexAttention's one generic body reached about 60% of FA3. Nothing is duplicated as long as the toolkit is shared and the mainloops carry no math.
 
@@ -77,58 +73,13 @@ Coordinates and row vectors come from the toolkit, because Mosaic GPU iotas need
 
 ### Attention
 
-**Forward.**
-- Products: S = Q·Kᵀ and O += P·V. Absorbed MLA declares two score products, content and rope, summed.
-- Functions:
-  - `modify(s, coords, params)`: the score hooks plus the partial-block mask;
-  - `peak(m, s) -> (m', alpha[, rescale?])`: FA4's lazy rescale is an option of `peak`;
-  - `weights(s, m') -> p`, in base 2 with log2(e) folded into the scale by default, or natural (see "The exponent's forms" below); a logit at its row's maximum weighs 1 exactly, however a compiler contracts its scaling into the subtraction;
-  - a weights hook between `weights` and `narrow`, for scales along P·V's contraction (a quantized V's per-token scales), which no output or product scale can apply;
-  - `narrow(p) -> p16`, or `(p8, scale)` for FP8;
-  - `total(l, alpha, p)`;
-  - `rescale(acc, alpha)`;
-  - `finish(acc, l, m) -> (out, lse)`, with the output hooks and sinks.
-- Q and K prologues are hooks: RoPE and QK-norm. MLA's q·W_uk is a declared product, not a hook.
-- **Partial state:** an unhooked `Partial(acc, m, l)`, wide enough for its role (fp32), with an empty identity and an ordered, associative `merge`. Split-KV decode, ring and context parallelism, chunked prefill and resumed state all produce and merge Partials. Sinks and the resumed state enter exactly once (today's `_first_slice_sink` rule). `finish(partial) -> (out, lse)` and the output hooks run once, after the final merge, because a pointwise output hook doesn't distribute over a merge. The Partial has its own residuals and VJP, separate from the finished output.
-- Every function stays valid on value-width slices, for MLA's Dv 512 and d256 split across consumer warpgroups.
-- **Headroom** (`SCALED_WALK`): the weighted values can pass fp32's largest only where the values are near it. Each row keeps a bound beside its sums: each weight times its key's largest value, summed, and taken by each rescale as the denominator is. It holds both sums at a power-of-two scale `2^-e`, where `e` is the number of binades the bound passes `2^127` by: 0 below it, and never decreasing. A tile's weights enter at `2^-e`. A weight the scale takes below fp32's least normal enters a second product, formed raised by `2^63` from its exponent (bf16's as three exact parts) and lowered after it, so it keeps every bit (the two-tier product, `at_scale`).
-  - A row that can't overflow keeps `e = 0`: FlashAttention's unnormalized weights and sums, bit for bit the unscaled walk's.
-  - The output is the sums' ratio, which the scale leaves. The residual denominator is taken back to natural units, and the training forward's split sums carry `e` as their shift.
-  - One walk on ordinary inputs: no pre-launch overflow check and no second launch. On register-family Mosaic inference calls whose config holds the scaled walk's registers (`MosaicForward.decided`, `after_walk.Decided`, row 5274 / row 8802), consumers stream K/V from global memory once on ordinary inputs while reading staged V from shared memory to track each row's bound (`algebra.bound_sum`, `algebra.bound_initial`), publishing a per-program verdict (at a barrier on producer-fed launches, or directly on producerless launches); only when some row overflows or its bound crosses `2^126` (`algebra.bound_exceeds`) does the launch replay the K/V walk scaled inside the same kernel (no host branch). Elsewhere the fold's natural rewalk (below) is the only rewalk.
-  - Exactness: an unnormalized weight is never below the reference's normalized one, and the two-tier product keeps every weight the scale pushes under fp32's least normal. The one limit is a normal weight times a value so small that their product falls below fp32's least normal at the scale. That product is at most two binades below the reference's own (`2^e < 4l`), and only in a row whose sums would otherwise overflow.
-  - The plain-JAX mainloop and the Pallas-Triton decode branch a tile at a time, taking the scaled arithmetic only where some row of the block is scaled. A Mosaic cached walk whose family or config does not decide (`MosaicForward.decided` false) takes the scaled arithmetic every tile: a pass over the values before it would cost the step's bandwidth.
-  - Every other non-deciding call of the Pallas-Triton or Mosaic forward compiles two kernels: its common one, which holds no scale, and a scaled one with its own tiles, derived from its own registers and shared memory (`scaled`). It launches the scaled one only where the sum over a row's keys of each key's largest value magnitude can pass `2^126` (`may_scale`, one pass over the values). The tcgen05 forward gives such a call to the Mosaic template's scaled kernel.
-  - Dew's FLOP count takes a conditional's largest branch (`instrumentation.hlo_flops`), so the rare kernel isn't counted beside the common one.
-  - A call whose values can't overflow (fp16) holds no scale.
-
-**The exponent's forms.** The default folds log2(e) into the scale (exp2 of `s·c − m`, which a compiler contracts to `fma(s, c, −m)`), FA2's and jax's mha arithmetic, and is the fast form; `natural=True` is the accurate form:
-- its logits stay raw products, each exponent their difference scaled after it is taken, `exp2((s − m)·c)` (`Forward.raw`): the largest logit's weight is 1 exactly and no multiply precedes the subtraction to contract into it. Under a score hook or an initial state its logits are scaled, the largest's weight held to 1 by a select;
-- the backward recomputes its weights in the forward's units from its raw maximum (`Recompute`);
-- its sums carry the headroom (above).
-
-The default holds the headroom (above) wherever its values can overflow the sums (bf16 and fp32). It also carries a guard of its own in the shared algebra (`walked`), so every mainloop composing it walks under it by construction: the fold's reach. A program one of whose rows' maximum passes `FOLD_REACH` (a folded logit of 2^16) walks again in the natural form, its logits scaled (`unfolded`), so the backward recomputes those rows as the fold's. Ordinary inputs take the one walk alone. The Mosaic forward's fast form over 16-bit operands rescues nothing past fp32's range or the fold's reach, FlashAttention's way, and its fused backward takes the folded form at every reach (FlashAttention's `exp2(s k - L)`); the accurate forms and fp32 operands keep both rescues (`attention_mosaic.rescues`), and the accurate backward never folds.
-
-The contract is finite inputs. A non-finite K or V at a key a query does not see (an uninitialized or garbage cache slot) acts as FlashAttention 2's does, by tile (row 6145). In a key tile the query sees none of, which every mainloop skips as FlashAttention 2 does, it reaches nothing of the query, forward or backward. In a key tile the query partly sees, a non-finite K leaves the forward finite (its logit masked) and makes the query's dQ non-finite (the key's score cotangent, 0, times the key); a non-finite V makes its output non-finite (the key's weight, 0, times the value) and so its backward, whose D is formed from the output. JAX's reference poisons in both cases whatever the tiling (its masked weight is an exact 0). The one exception is a column dO is exactly 0 in, which D reads nothing of (`attention_gradient.read`). Making values inert in every tile, so the result does not depend on the tiling, is row 5327: its GPU cost is unmeasured; a CPU estimate puts it at 0.22% of a 4B attention call's training step at 12288 tokens and 1.25% at 2048.
-
-Both forms pass check 1 on drawn inputs. The stability suite (tests/test_attention_stability.py) holds the accurate form to check 1 on every family; the default, on the mainloops that compose the guards (the plain-JAX one in its programs, the Mosaic ones and the Pallas-Triton one over their launches, `algebra.walked_launches`), to finiteness wherever the reference is finite and to its exact-zero claims on every family, its ties there documented in docs/design/testing.md; and the template decode's default (`attention_decode`), which scales its rows' sums in either form and subtracts its raw products before it scales them (`algebra.Forward.subtracted`: two products a ulp apart near 2^30 keep their weights apart and the largest logit's weight is 1, row 1955) but walks without the fold's reach, to the same on all but the fold's divergences at extreme inputs past the first two below. The fold's divergences at extreme inputs are:
-- logits a ulp apart near 2^30, at scales below 1: the fold rounds each logit at log2(e) times its size, so two the reference keeps apart can tie, and a large cotangent then overflows the backward;
-- logits near fp32's largest: the contracted exponent of the largest logit is its product's rounding, up to an ulp of the logit, so its weight is 0 or infinite (with one key, its weight is 1 within an ulp of that exponent);
-- in fp32, a row whose output one weight carries over values near fp32's largest (a weight of e^-12 to e^-26 on values of 2^120 to 2^126): the fold's extra rounding of that weight's logit is the row's error, 2.04 times the reference's; bf16 hides it in the weight's rounding to 16 bits;
-- a maximum that jumps far within a row (logits 50 above the keys before them): every earlier weight shares the one rounded exponent of the rescale, which doesn't average out over them as the reference's per-key exponents do, 9.8 times the reference's error over 32 keys; the accurate form compensates that exponent (TwoSum, and TwoProduct for the raw scale; `carried`), 0.28 times the reference's;
-- logits near 1e30 and beyond: the backward takes the base-2 maximum back to natural units, which moves the anchor's own weight away from 1.
-
-Measured on an H100 at qwen3-8b and gpt-oss-20b shapes, 4k and 32k tokens, the accurate form's raw arithmetic costs 1–5% of the forward; the training step's backward is within 2%. The fold needs `scale·log2(e) < 1` in fp32, so every folded logit is an ulp of fp32's largest below it, and an initial maximum (a sink) past fp32's largest in base 2 saturates exactly (`base2_maximum`).
-
-**Backward.**
-- Products: dP = dO·Vᵀ, dV += Pᵀ·dO, dK += dSᵀ·Q, dQ += dS·K, plus whatever D's form needs.
-- Two forms (`ACCURATE`). The accurate form, a call with an initial state or dropout, and an fp32 call take D about each query's anchor key from the forward's split sums (`split_delta`), not FlashAttention's rowsum(dO·O), and give dK/dV, the hook parameters' gradients and the initial state's at that D refined once from the dQ scan's own sums (`refinement`); the Mosaic one launch (§8) gives a fast-form call's dK/dV at that D unrefined, an initial state's and a dropping call's among them. A 16-bit call in the fast form with none of them takes D as FlashAttention does, the rounded output's rowsum(dO·O): its training forward is the inference walk keeping its output (`takes_output_residuals`), since the anchor's peak pass, split-sum walk and D's reductions took 1.07 of the template's 3.81 ms Qwen3-8B causal step (ET-KFPROF2-h100), and check 1 holds it a term at a time (row 2437).
-  - The default, the fast form: FlashAttention's arithmetic for dQ and dK, each bf16 score cotangent narrowed for one product, and dQ at the first D. fp16 keeps the accurate form's two scaled products in both forms: one fp16 product of cotangents that cancel against equal keys near fp16's largest leaves a gradient past fp16's largest where the reference's is finite. It holds check 1 on drawn inputs, and the stability suite holds it to finiteness, its ties at extreme inputs documented.
-  - The accurate form, one option away (`natural=True, accurate=True`: natural logits in the forward, whose residuals the backward reads, and the accurate products): the cotangents' products to fp32's accuracy (bf16's three bf16 products, fp16's two scaled ones) and dQ at the refined D, less the refinement times the weights' product with the keys (`keyed`). `accurate=True` alone takes the accurate products over the fold. It holds check 1 on drawn inputs and on every stability family. On an H100 at llama-d128, causal bf16, 2 × 4096, its pieces cost 2.24 ms of a 5.15 ms backward against the fast form's 2.91 (dQ's refinement 0.64, dQ's product 0.57, dK's 0.75).
-- Functions:
-  - `delta`, in the form §8 chooses;
-  - `grad_scores(p, dp, D) -> ds`, through the hook's VJP;
-  - the per-kind hook-parameter reductions, **each contribution owned by exactly one scan**. Both scans recompute the same score tiles, so a contribution taken in both is counted twice. Score-hook parameters of kinds QUERY and HEAD are owned by the dQ scan; KEY and TILE by the dK/dV scan; output-hook parameters by `finish`'s backward; the sinks' gradient by the dQ scan, which holds each row's softmax. The other scan computes only what its own dQ or dK/dV needs. The fused ticket form and the split form implement the same ownership, GQA included, and every parameter gradient is held to the independent reference;
-  - the Partial's and resumed state's gradients.
+Attention's arithmetic is Rime's launch's (`rime.attention`; `dew._rime.composites.attention`'s decompositions state it in XLA, the meaning a launch holds to and what a host lowering no composite runs):
+- Products: S = Q·Kᵀ and O += P·V. Absorbed MLA's values are the keys' leading columns (`values="key"`).
+- The online softmax in base 2: logits scaled in fp32 before the row's maximum is subtracted, the maximum and total carried from key tile to key tile with a lazy rescale, the statistics in base 2 (a natural log-sum-exp is Dew's division by log2(e)).
+- A call's score modifications are attributes, not traced hooks: a softcap, a bias in one of its forms, a hidden key's fill. Sinks and a carried state enter once, before the first key; split-KV partials merge by their base-2 log-sum-exps, an empty split the merge's identity.
+- The query prologue (QK-norm, then RoPE, or the reverse) runs before the scores and the output gate after the final normalization, in the launch (App. A, #20 and #29a).
+- Backward: products dP = dO·Vᵀ, dV += Pᵀ·dO, dK += dSᵀ·Q and dQ += dS·K, D from the delta pre-pass (§1); a key tile's program sums its group's dK and dV, and dQ is summed in a fixed order under the deterministic flag.
+- The contract is finite inputs: a non-finite K or V at a key a query does not see reaches the query no further than FlashAttention 2's does.
 
 ### Recurrence
 
@@ -242,7 +193,7 @@ Where Splash runs (TPU), its MaskInfo runs as is, built by its own builder from 
 - They are built from a mask: a concrete one on the host (`_process_mask`), or a dense `[heads, Q, K]` device array whose entire mask its `partial_mask_blocks` hold (`_process_dynamic_mask`). At 131072 tokens that is 2³⁴ entries a head.
 - A row's document ids are data on device, which neither builder reads.
 
-A call of spans therefore keeps one `BlockMap` (`templates/attention.py`'s `block_map`). It holds the classes as runs: a query block's full tiles are `[full_lo, full_hi)`, its partial tiles the rest of what it visits, and its empty tiles everything else. It visits `[lo, hi)`, or its `ranges` where its queries hold several runs. Its next list is the walk over them (`ranges_walk`), and its transpose is `q_lo` and `q_hi`. Built on device from `KeySpans` (row 5742): forward run storage is O(query blocks × runs) a row, transpose storage (`q_lo`, `q_hi`) is O(key blocks) a row, and segment-tree transpose construction (`_readers`) is O((query blocks × runs + key blocks) log key blocks) work a row. The indexed form's lists take MaskInfo's shape restricted to the selected blocks: a block index and its class per entry.
+On a GPU a call's visibility is Rime's spans (`rime.attention`'s per-query runs, document ids and packed key bits, which `attention_rime.rime_spans` forms from `KeySpans`), which its launch walks tile by tile, no dense map built.
 
 - **One representation per call.** The static form picks it:
   - full and causal store nothing; they derive their ranges from indices;
@@ -335,7 +286,6 @@ scatter use Pallas Triton where Mosaic GPU cannot express the accesses.
 - **Launch and allocation description** (row 6131). Each launch's planner and its emitter read one description of its allocations by lifetime, built once by the template: GEMM's `Allocations`, attention's `(scoped, streams, after)`, recurrence's `shared_allocation`, the selective scan's `forward_allocations` and `backward_scratch`. The planner sizes it as a `resources.Scope` (through `resources.plan` where a `resources.Launch` carries it, e.g. GEMM's; the selective backward's `staged_bytes`), and the emitter allocates it (through `Family.scoped`, e.g. attention's and recurrence's; the selective backward's `scratch=`). An extent rounded up to whole blocks is `axes.whole`, the partition vocabulary's one round-up.
 
 *The mainloops by overlap structure.*
-- **Attention: sm80, sm90 and TPU share one** (`attention_mosaic.py`). Their compute role issues its own products, holds the output accumulator where the algebra's step updates it (registers, VMEM), and takes P from registers or a staged tile: a step is `product(Q, Kᵀ)`, the algebra, then `issue(O, P, V)`; whether loads come from a producer warpgroup's TMA ring or a cp.async pipeline is the walk's. **sm100's forward runs the same one on tcgen05's chunks**, its consumers issuing their products; FlashAttention 4's schedule, one MMA warp issuing for them, is row 5368's placement on it, whose separate prototype no route ran and was deleted. What that schedule differs in: one thread of an MMA warp issues every tcgen05 product into tensor memory a step ahead of the softmax, which never issues one; the output accumulator lives in tensor memory, where the algebra's step does not rescale it, so a correction role rescales it between products; the compute role reads S and writes P through tensor memory and signals the MMA warp. Row 5368 places the one mainloop's steps so, by the tcgen05 bundle's roles and policy.
 - **GEMM: one for every family** (`gemm/mosaic_gpu.py`): stream A and B, issue into the accumulator's home, finish into the epilogue; sm100's MMA-warp issue is the bundle's roles and issuer, its tensor-memory accumulator the bundle's home, the epilogue reading it back through the bundle.
 - **Recurrence: one** (`recurrence/mainloop.py`): its chunk's product DAG through `issue`, the carried state in the bundle's home. Its training pass's launches are `recurrence/mainloop_backward.py`'s, on the same launch machinery; the plan of a call's launches, forward and backward, from which the template derives its tiles and decides what it takes, is the template's (`recurrence/template.py`: `planned`, `holds`, `backward_holds`).
 - The duplicate gates run on every mainloop and bundle: no mainloop repeats toolkit code.
@@ -414,7 +364,7 @@ The same holds for a launch that joins several products' contractions end to end
    - sm80: jax mha, then FA2;
    - sm90: Tokamax Mosaic, then FA3.
 
-   A variant's scoreboard row also names the best kernel for that variant: FlagAttention's Triton kernels for SageAttention, piecewise attention, MiniMax M3's sparse attention, parallel NSA, split-KV and paged decode (they run on NVIDIA, AMD, Intel and several other vendors' accelerators); SageAttention's own kernels; FlashMLA for MLA and DSA.
+   A variant's scoreboard row also names the best kernel for that variant: FlagAttention's Triton kernels for MiniMax M3's sparse attention, parallel NSA, split-KV and paged decode (they run on NVIDIA, AMD, Intel and several other vendors' accelerators); FlashMLA for MLA and DSA.
 
    Today's A100 forward meets this at the best configuration (template 1.730 ms vs jax 1.709 ms, causal). It misses at some configurations: V loaded early stays live through the softmax, and the fix is being measured.
 
@@ -464,19 +414,15 @@ The same holds for a launch that joins several products' contractions end to end
 
 ## 8. Determinism, D and the backward
 
-- **The attention backward takes FlashAttention-3's structure:** 5 products, dQ summed across key tiles by atomic adds where that is faster (FA3's TMA reduce-add), the default. Deterministic mode, one flag away, sums dQ in a fixed order: the fused, ticket-ordered launch under its proof and GPU gate (P5), or split programs (7 products: dK/dV and dQ) where those are faster, in one launch or two. A launch's in-place operands are refs of distinct values: two equal zeros are one value to XLA, which a dynamic-slice fusion wrapping the launch passes once for both (row 3180: the one launch's dK and dV, and two hook gradients of one shape, stacked into one ref).
+- **The attention backward is Rime's launch's** (§3): dQ summed across key tiles by atomic adds by default, in a fixed order under the deterministic flag, each key tile's program summing its group's dK and dV.
 - **The default is the fastest form that passes both checks, atomic where that is faster**. Deterministic mode is one flag away and gets the same accuracy and speed gates. The fused ticket form, once proven, makes deterministic mode cost what FA's 5 products cost. The scoreboard measures both modes.
-- **D** is chosen by measurement among passing forms:
-  - (a) the anchored pre-pass;
-  - (b) the forward's off-peak accumulator;
-  - (b′) a masked-column P·V plus the peak row kept in fp32, a row gather instead of a product.
-  - Form (a) is written once in the algebra (`attention_gradient.OffAnchor`, `off_anchor_delta`) and run by the Pallas-Triton and the plain-JAX mainloops where a caller asks for it (`split=False`); every route call that keeps the anchor (`takes_output_residuals` false: the accurate form, an initial state, dropout, fp32) takes (b) from the forward's split sums (`split_delta`), and a 16-bit fast-form call FlashAttention's rowsum(dO·O) of its rounded output (§3's two forms). (a) stays the candidate the measurement weighs. The Mosaic one-launch schedule takes dK/dV at (b) unrefined, with the forward's denominator. That is a different D from the two launches' refined one; it is the derived default of a fast-form call, hookless or under a score hook of no parameters (a custom VJP, a row-indexed hook), from an initial state and under dropout too: check 1 holds it on drawn inputs, and it is finite over every stability family it takes (FUSEDSTAB-h100), from a sink or a resumed state too, and under dropout wherever the two launches at the refined D are (row 5740: of the families each holds undropped, the one launch fails under dropout a subset of the two launches', dropout's extremes on both row 8652). The accurate form, a hook with parameters and deterministic mode take two launches. A launch's in-place operands are refs of distinct values: two equal zeros are one value to XLA, which a dynamic-slice fusion wrapping the launch passes once for both, so a launch's refs of one shape are one stacked ref (`mosaic.stacked_zeros`; row 3180: the one launch's dK and dV, and two hook gradients of one shape), and a launch that adds into two refs of one shape and dtype is refused at its trace (`mosaic.checked`).
+- **D** is the delta pre-pass (§1).
 - **Every reduction in §3** (hook parameters, dbias, norm weight, split-K, split-KV) takes the fastest merge that passes both checks by default, atomic where faster; deterministic mode takes a fixed-order merge.
 - **FP8 products** promote as §3's product declaration states (`product.eight`, `Product.promoted`), held to testing.md's FP8 product contract.
 
 ## 9. One owner per math, and the deletions
 
-- **The portable CPU and TPU path is the algebra, run by a plain-JAX reference mainloop,** not a second implementation. Each template exposes it as one public `xla_mainloop(config)`, held to check 1 as every mainloop is (§6). Check 2 holds the native kernels as built: a GEMM's output element by element within its exact products, summed as the tensor cores sum them and rounded once into the output (`tests/native_certificates.py`), and the recurrence template's launches record by record against its step (`tests/recurrence_witness.py`); and attention's bf16 Mosaic forward state by state against its step, its maxima, denominators, sums and output, through the production `attention_mosaic.certified` entry, full, causal, windowed, over packed documents and under Gemma 2's cap, and its backward's gradients against their enclosures from the forward's stored residuals, the fast form's and the accurate form's through its certify entry `attention_mosaic.backward_certified`, which returns the rows of D its two launches took (its cotangents about the D its dQ pass refines, fp32 at their products as three bf16 parts), full, causal, windowed, over packed documents and capped (`tests/attention_witness.py`; `tests/test_native_certificates.py` on sm80 and sm90, its faults refused there too; rows 2084, 6130). Attention's plain-JAX mainloop is certified one primitive at a time by check 2's contracts (tests/certified.py), its forward with residuals and its backward, causal, full, windowed and over packed documents, plain and under Gemma 2's cap, in fp32 and bf16 (`tests/test_attention_algebra.py`). Tests hold every template to independent oracles:
+- **The portable CPU and TPU path is the algebra, run by a plain-JAX reference mainloop,** not a second implementation. Each template exposes it as one public `xla_mainloop(config)`, held to check 1 as every mainloop is (§6). Check 2 holds the native kernels as built: a GEMM's output element by element within its exact products, summed as the tensor cores sum them and rounded once into the output (`tests/native_certificates.py`), and the recurrence template's launches record by record against its step (`tests/recurrence_witness.py`); attention's are Rime's own gates. Tests hold every template to independent oracles:
   - naive softmax attention;
   - the token-by-token recurrence update;
   - `jnp.dot` at float64;
@@ -485,7 +431,7 @@ The same holds for a launch that joins several products' contractions end to end
   So no check compares the algebra with itself. `chosen(reference)` keeps meaning the naive oracle, never the algebra's plain-JAX mainloop.
 - **One hook system** (`templates.hooks`, §4): attention's hooks, a GEMM's and the fuser's stages are each a `Hook(fn, sides)`, one identity tracer's and one lowering check's. A recurrence's `Hooks` are its transition's static forms (§12's transition values), algebra rather than hooks.
 - **Deleted when each one's scoreboard row is met:**
-  - `decode_attention.py`'s dense kernel: deleted, the decode mainloop its GPU default; its paged arm with the paged arms below;
+  - `decode_attention.py`: deleted with the attention templates, Rime's decode the GPU default;
   - the hand Triton attention and the paged arms;
   - `fla_gdn.py`, `fla_kda.py`, `mamba_ssd.py`, `ssd.py`, and the portable chunk math as a separate algebra;
   - `ragged_dot.py` and the grouped Triton launches: deleted, XLA's ragged dot the grouped product's fallback;
@@ -537,191 +483,174 @@ Each entry also names the deletion it enables.
 
 ## Appendix A. Coverage: attention
 
-**Source.** Rows are the attention variants the template must cover, plus the features `AttentionCase` (`nn/attention_kernels.py:89-123`) and `PagedCase` (`nn/kv_cache.py:526-550`) carry today.
+**Source.** Rows are the attention variants Dew serves, and the features `AttentionCase` (`nn/attention_kernels.py`) and `PagedCase` (`nn/kv_cache.py`) carry. Each runs on Rime's launches, `rime.attention` (forward, its `delta` and its backward) and `rime.attention_decode_direct`, `_split_kv` and `_merge`, as `dew._rime.composites.attention` binds their attributes and `dew.nn.attention_rime` calls them, or as Dew's composition over them; a refusal is a typed requirement (`RIME_SUPPORTS`, `TF32_PRODUCTS`, `RIME_PAGED`) that takes the call to a reference.
 
-**Signatures used** are the design's:
-- Algebra: `modify(s, coords, params)`, `peak`, `weights`, `narrow`, `total`, `rescale`, `finish(acc, l, m) -> (out, lse)`, `Partial(acc, m, l)` with `merge`, and the backward's `delta` and `grad_scores(p, dp, D)`.
-- Hook kinds: HEAD, QUERY, KEY, TILE, ROW, OUTPUT.
-- Structure forms: full, causal, spans, indexed.
-- Mainloop parameters: consumers, cooperative/ping-pong, cluster, stages, Dv split, epilogue overlap.
-
-**⚑ marks a row the design's signatures can't express as written.** The fix it needs is in the row; the two that serve several rows are collected at the end.
-
-### Table 1: variants → design element
+### Table 1: variants → Rime's attributes
 
 #### Masks and spans
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 1 | full | structure | `form='full'` | Nothing stored. A tile past the last key is masked from indices only when keys % block_k ≠ 0, statically. |
-| 2 | causal, Q ≠ K | structure | `form='causal', align ∈ {first, last}` | Splash aligns causality to the first key; FA and cache calls (`AttentionCase.aligned`) to the last: §5's causal form carries the alignment. |
-| 3 | sliding window, one- and two-sided | structure | `form='spans'`, per-query `[lo, hi)`; partial/full/partial runs | |
-| 4 | chunked (Llama 4) | structure | spans | |
-| 5 | packed documents | structure + runtime plan | spans from the document starts; ids compared in `modify` on partial blocks only | The plan is built on device per tile config (§5). `max_segments` stops being a refusal: FLASH_SUPPORTS' `document_bound`/`packed_documents` go. |
-| 6 | cross documents (another sequence's ids, aligned) | structure | spans + ids, query permutation (`query_order`) for the transpose | Intervals aren't monotone in the query (§5's case). |
-| 7 | key lengths and starts (varlen, ragged) | structure | spans per batch row: `[starts[b], lengths[b])` | |
-| 8 | compositions of 2–7 | structure | intersection of spans | `KeySpans` composes today. Block groups (images and blocks a causal query reads whole, `block_groups`) widen a causal query's end to its block's end within its document: a block is a contiguous run holding the query's key, so the keys stay one interval. |
-| 9 | arbitrary dense mask (`AttentionCase.mask`) | hook | TILE-kind bool param in `modify`, every block partial | Expressible but nothing is skipped. Kept for correctness, not speed: today only xla/reference take it. |
-| 10 | speculative tree masks | structure + hook | spans for the prefix, plus a TILE-kind mask param over the tree's own tail block | §5's spans plus a tail TILE mask. The tail is ≤ 64 keys, so one partial block. |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 1 | full | `mask="full"` | |
+| 2 | causal, Q ≠ K | `mask="causal"`, or each query's span (`spans`) | A cache call's causality aligns to its last key through its spans (`KeySpans`). |
+| 3 | sliding window, one- and two-sided | `mask="sliding_window"` with `window_size`, or spans | |
+| 4 | chunked (Llama 4) | spans | |
+| 5 | packed documents | spans and `ids` (`query_ids`, `key_ids`) | `max_segments` refuses nothing. |
+| 6 | cross documents (another sequence's ids, aligned) | spans and `ids` | |
+| 7 | key lengths and starts (varlen, ragged) | spans per batch row | |
+| 8 | compositions of 2–7 | the intersection of spans, `runs` per query | `KeySpans` composes them; block groups widen a causal query's end to its block's end within its document. |
+| 9 | arbitrary dense mask (`AttentionCase.mask`) | none: XLA's or the reference's | `RIME_SUPPORTS`' `mask` refuses it; a mask of packed words is `bits` (#10). |
+| 10 | speculative tree masks | spans for the prefix, `bits` for the tree | |
 
-#### Score hooks
+#### Score modifications
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 11 | softcap (Gemma 2/3) | score hook | `modify`: `c·tanh(s/c)`, static c | Base 2 is off when a hook reads natural logits (today's rule). |
-| 12 | ALiBi | score hook | HEAD slopes × `coords` | |
-| 13 | additive bias by key, query, tile or head | score hook | KEY / QUERY / TILE / HEAD params | |
-| 14 | temperature | score hook | HEAD or QUERY param | |
-| 15 | any pointwise score hook | score hook | traced callable + typed params (`hooks.Hook`) | Identity is its traced-program fingerprint (§4). |
-| 16 | custom_vjp hooks | hook backward | `jax.vjp` of the callable in the backward kernel | Honours the hook's own custom_vjp. |
-| 16a | Piecewise attention: two Q/K pairs selected by token distance, `s = q1·k1` where `|i − j| ≤ w`, else `q2·k2`, one V | structure: products selected by bands of distance | `attention_products.Banded((w,))`: one call of the template over the keys once a product side by side, product p's copy holding its own columns of the keys' width (`[0 | k_p | 0]`) beside the queries side by side (`[q1 | q2]`), each query's spans its band's keys of each copy: a walk steps a copy's tiles where its band reaches them, both where a band's edge cuts a tile (the full and partial classes, #3), one softmax across them, every form and mainloop the template's own; the backward's copies' gradients sum back (dq1, dk1 from the near entries, dq2, dk2 from the far ones, dV both). Bands increase, so the products' keys are disjoint and cover every key; a score hook reads each key's own index (a copy's taken back, `k % K`); a band parameter and the prologues are refused | Built (`templates/attention_products.py`). Its cost against one walk holding every product's operands: a visited tile's logits at the products' summed width (P times one product's FLOPs at equal widths: with two, about 1.5 times an attention's forward), the keys stored P times at the summed width (P² times one product's key bytes) and the value P times, each copy materialized before the call. The one walk (a query tile and a key ring a product resident, a dQ and dK accumulator a product in the backward: three at width 128 past a 64 x 64 tile on two consumers' registers) is the lever once the row takes a scoreboard cell. Under the finite-input contract (§3) every zero column multiplies a finite value exactly; a non-finite query of one product reaches the other products' entries of its row through them (`inf · 0`), where the reference's own product leaves them apart. Comparator: FlagAttention's `piecewise_attention`, forward and backward. |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 11 | softcap (Gemma 2/3) | `softcap` | |
+| 12 | ALiBi | `bias` "key" over the keys' logical places | |
+| 13 | additive bias by key, query, tile or head | `bias` "key", "dense", "separable", "band" | Each term's gradient beside the backward's (`bias_grads`). |
+| 14 | temperature | the queries' scale, folded into `scale` | Llama 4's temperature tuning after the rotation scales the queries in XLA before the launch. |
 
 #### Softmax state
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 17 | sinks (gpt-oss) | algebra | HEAD param entering `Partial`'s denominator once (`_first_slice_sink`) | Gradient: −Σ_q p_sink·D_q, a HEAD reduction over the residuals (lse, D), owned by the dQ scan (§3). |
-| 18 | resumed state (`Initial`) | algebra | `Partial` merged once before the first tile | |
-| 19 | split-KV decode, ring/CP, chunked prefill | algebra + scheduler | `merge(Partial, Partial)`, ordered and associative; scheduler split-KV list | |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 17 | sinks (gpt-oss) | `sinks` "head" or "query" | Gradient: `initial_gradients`, from D and the statistics. |
+| 18 | resumed state | `initial` "carried" or "carried_values" (m, l, acc) | |
+| 19 | split-KV decode, ring/CP, chunked prefill | `_split_kv` and `_merge`; a carried state | |
 
-#### Output hooks
+#### Output gate
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 20 | output gate (Qwen3.5) | output hook | OUTPUT param `[bq, Dv]`, after the final merge | |
-| 21 | output scale | output hook | HEAD or OUTPUT param | |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 20 | output gate (Qwen3.5, the 9B, Laguna, K2 Horizon) | `gate` "sigmoid", "silu", "softplus", "softplus2" over `[B, S, Hq, Dv]` or one a head `[B, S, Hq, 1]` | `activations.Gated`; the delta returns the gate's gradient and the cotangent through it (`dO_eff`). A paged decode gates after its launch. |
+| 21 | output scale | `output_scale` | |
 
-#### Layouts
+#### Layouts and prologues
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 22 | MHA / GQA / MQA | structure | GQA packing: tile rows are (query, head-in-group) | One builder for prefill and decode (today's `grouped_query`). |
-| 23 | head widths 32–256 | mainloop + rule | Dv split across consumers; widths that aren't a power of two tiled (80 = 64 + 16) on Triton | |
-| 24 | Dv ≠ Dk (MLA prefill 192/128) | algebra | the products' shapes | |
-| 25 | absorbed MLA (Dk 576 = 512 + 64, Dv 512) | algebra + mainloop | two score products (content + rope) summed; K = V latent shared, loaded once; Dv split 2 × 256 | MLA's q·W_uk is a declared product, not a hook (§3). |
-| 26 | [B, S, H, D] | toolkit | the BlockSpec index maps | |
-| 27 | paged caches | structure | page table as the K/V tile map; page size a multiple or divisor of block_k | On sm90, TMA only when page ≥ tile; otherwise cp.async (a load contract). |
-| 28 | quantized caches: int8 / fp8 e4m3, per-token-per-head scales, int8 keys Hadamard-rotated | hooks | K scales: KEY param in `modify` (s·scale_k). Rotation: Q prologue `q·H`, applied once outside the kernel or as a prologue product. **V scales:** §3's weights hook (p·scale_v, KEY kind) | V's scales lie along P·V's contraction axis, so neither an output hook nor a product's output scale can apply them; V stays int8/fp8 in the product. |
-| 29 | ragged batches (cu_seqlens) | structure | a varlen work list (query block → batch row, its spans) | |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 22 | MHA / GQA / MQA | the query and key heads, GQA packed in a tile (`gqa_packed_q`) | |
+| 23 | head widths | multiples of 16 up to 256, forward and backward | |
+| 24 | Dv ≠ Dk (MLA prefill 192/128) | `value_dim` | |
+| 25 | absorbed MLA (Dk 576 = 512 + 64, Dv 512) | `values="key"`, `value_dim` | The values the keys' leading columns, loaded once. |
+| 26 | [B, S, H, D] | `layout="bshd"` | |
+| 27 | paged caches | the decode's page table: TMA boxes where a page is a multiple of 8 rows, cp.async row gathers below | |
+| 28 | quantized caches: int8 / fp8 e4m3, per-token-per-head or block-32 scales, int8 keys Hadamard-rotated | the decode's `kv_scales` "token" or "block32" over its codes | The rotation the queries take in XLA. |
+| 29 | ragged batches (cu_seqlens) | spans per batch row | |
+| 29a | QK-norm and RoPE | the queries' `query_norm` (`[D]`, `query_norm_eps`) and `query_rope` (`rope` "half" or "interleaved", `rotary_dim`, `rope_span`, `prologue_order`) in the launch; the keys normed in XLA and rotated before it, the backward rotating both gradients back (`key_rope`) | `rope.rime_prologues` reads `rotation_prologue`'s hooks; the norms' pullbacks run in XLA. |
 
 #### Decode
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 30 | dense and paged decode | mainloop | the decode mainloop: a query tile of grouped heads (≤ 16 rows) over key slices; `Partial` + `merge` | |
-| 31 | split-KV with a combine | scheduler | slices opened until programs ≥ resident × SMs (DSPLIT), fixed-order merge | |
-| 32 | speculative / multi-token | structure | GQA packing with T > 1 rows; tree masks as #10 | |
-| 33 | serving's mixed call (decode rows and prefill pieces, one batch) | structure | work items each carrying their cache row (or page table) and spans | §5's work items carry their own K/V source. |
-| 34 | sinks and softcap in decode | hooks | as #11 and #17 | |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 30 | dense and paged decode | `attention_decode_direct` | fp32 decode multiplies in IEEE fp32 FMAs. |
+| 31 | split-KV with a combine | `_split_kv` at the plan's count (`requested_splits=0`), then `_merge` | |
+| 32 | speculative / multi-token | T > 1 queries a row; tree masks as #10 | |
+| 33 | serving's mixed call (decode rows and prefill pieces, one batch) | a row per work item over its cache row (`sources`) or table, each query its spans | Queries that each have their own table bind as rows of one query. |
+| 34 | sinks and softcap in decode | as #11 and #17 | |
 
 #### Sparse
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 35 | DSA top-k (2048 keys a query, a query's own selection) | structure + load contract | indexed at (query, key) granularity: a query tile is one query × its heads (MLA's 128 heads over one latent), and its keys are gathered by index (FlashMLA sparse) | §5's token-granular indexed form: DSA selects tokens per query, its K/V tile gathered by the load (TMA gather4 on sm100, cp.async on sm90). |
-| 36 | NSA (compressed + selected + sliding, gated) | three calls + pointwise | compressed: plain attention on the compressed K/V; selected: indexed blocks per (query, group); sliding: spans. The gate combine runs in XLA. | Selection is per query, like #35. A one-kernel fused combine is open to measurement against the three calls and XLA's combine. |
-| 37 | MoBA | structure | indexed blocks per query plus causal in its own block | Per-query granularity, like #35. |
-| 37a | MiniMax M3 sparse attention (128-token page scoring, top-k pages, sparse prefill and decode) | structure + a scoring pass | the scoring pass is a product (each query block or decode query against a summary per 128-token page) and a top-k, run as the GEMM template plus XLA's `top_k`; attention then runs the indexed form over the selected pages, block-granular at page size 128, and over a paged cache in decode (#27, #30) | Page-granular, so the design's indexed block lists hold it directly, unlike DSA's token granularity (#35). Comparator: FlagAttention's `minimax_m3_*`, inference only. |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 35 | DSA top-k (2048 keys a query, a query's own selection) | a decode row per query over its selected keys as one-key pages | `sparse_selection`. |
+| 36 | NSA (compressed + selected + sliding, gated) | three calls; the gate combine in XLA | |
+| 37 | MoBA | spans (`bits` or `runs`) per query | |
+| 37a | MiniMax M3 sparse attention | the scoring pass on the GEMM's launch and XLA's `top_k`, then spans over the selected pages, or the decode's table | |
 
 #### Backward
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 38 | dQ, dK, dV | algebra | products dP, dV, dK, dQ; `grad_scores` | |
-| 39 | hook-parameter gradients | algebra | per-kind reductions, each owned by one scan (the design) | |
-| 40 | initial state's gradients | algebra | `Partial`'s VJP | |
-| 41 | accurate D | algebra | `delta` ∈ {(a), (b), (b′)} | |
-| 42 | dV form by dtype (FA form for bf16, the reference's order for fp16/fp32) | algebra | a rounding point | |
-| 43 | atomic default / deterministic option | mainloop | atomic dQ by default; fused ticket or split under the deterministic flag | |
-| 44 | GQA reductions | mainloop | the one launch (fused, shared keys) adds each query head's dK and dV into its key head's by atomic TMA reduce-adds across programs; two launches (deterministic mode's form, and a hooked or accurate call's) write each query head's and sum its group in XLA, in a fixed order | |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 38 | dQ, dK, dV | the backward, its D from the `delta` direction | |
+| 39 | parameter gradients | bias terms (`bias_grads`), sinks, the gate (`dgate`); the norms' weights in XLA | |
+| 40 | initial state's gradients | `initial_gradients` | |
+| 41 | accurate D | `accurate`; a dropping call's D from its keys' weights | |
+| 42 | dV's form by dtype (FlashAttention's for bf16, the reference's order for fp16 and fp32) | the backward's rounding points | |
+| 43 | deterministic option | `deterministic`: dQ summed in a fixed order over counters | |
+| 44 | GQA reductions | each key tile's program sums its group's dK and dV, no atomics | |
 
-#### FP8
+#### FP8 and quantized products
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 45 | FA3 e4m3 Q/K/V with block scales; P quantized | product declaration + algebra | scales in `mma`; `narrow(p)` to e4m3 | §3's `narrow(p) -> (p8, scale)`, which the P·V declaration consumes. V transposed for an fp8 wgmma is a mainloop matter. |
-| 46 | fp8 KV cache | hooks | as #28 | |
-| 46a | SageAttention: per-block INT8 Q and K with fp32 block scales, K smoothed by its mean over tokens; P·V in 16-bit or FP8 | product declaration + a K pre-pass | the Q·Kᵀ product declared INT8 with per-block scales (`Product.scales`, the mechanism FP8 block scales use), the scales applied to a tile's products before `modify`; smoothing K by its token mean shifts each query's logits by one constant, which the softmax drops, so it is a pre-pass that changes no output | ⚑ `Product` names FP8 and 16-bit operands; INT8 (mma.sync s8 on sm80+, wgmma s8 on sm90) must join it. The token mean is a cross-tile reduction, so it is an algebra pre-pass, not a hook. Comparators: FlagAttention's `sage_attention` (forward only) and SageAttention's own kernels. |
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 45 | e4m3 Q/K/V with block scales; P quantized | `query_scales`, `key_scales` and `rounds` (A3) | `attention_quantized`. |
+| 46 | fp8 KV cache | as #28 | |
 
 #### Training features
 
-| # | Variant | Maps to | Notes |
+| # | Variant | Rime's launch | Notes |
 |---|---|---|---|
-| 47 | probability dropout | weights hook | `Hooks.drop` (`templates.attention.Dropout`): each weight `p` at a query and key is kept where its `Draw` keeps it (`Draw.keep`) and multiplied by `z = 1/(1 - rate)`; the denominator takes the undropped `p`, so the output is the softmax over `z v`. The draw's words and places are `templates.attention.Draw`'s and `DropPlaces`'; each pass's arithmetic is the algebra's and the backward's own (`attention_gradient.dropout_centre`). Which mainloops draw it, and so where 'auto' takes the template, is `templates.attention.drops` (`DROPS_NOT`); the Mosaic mainloop reads a draw at a slice's global places a tile at a time beside its spans (`attention_mosaic_program.placed_draws`, `algebra.Coords.drop_at`). Supported, not a non-goal. Check 1: the reference arm draws the same keep bits from the same words, and the float64 truth replays them, each scaling a kept weight by `1 / (1 - rate)` in its own dtype (the kernels in fp32). |
-| 48 | `precision` / `force_fp32_for_softmax` / `arithmetic` (`reference_only`) | product declaration | Honoured through the declaration, or the call routes to the reference as today. |
-| 49 | sequence-parallel wrappers (stripe, exchanged heads, gathered keys) | sharding (§10) | Unchanged; they wrap any kernel per shard. Ring = `merge`. |
+| 47 | probability dropout | `dropout` with its seed and the call's global places (rows, heads, queries, keys) | The denominator takes the undropped weights. |
+| 48 | `precision` / `force_fp32_for_softmax` / `arithmetic` | none where Rime does not compute the declaration: XLA's or the reference's | `TF32_PRODUCTS`: Rime multiplies fp32 operands in TF32. |
+| 49 | sequence-parallel wrappers (stripe, exchanged heads, gathered keys) | per shard | `RIME_SUPPORTS`' `shards` refuses an automatic sequence split. |
 
 #### Determinism and accuracy
 
-| # | Variant | Maps to |
+| # | Variant | Holds |
 |---|---|---|
-| 50 | check 1 and check 2 for every form and hook, bf16 included | gate |
-| 51 | bitwise reproducible runs in deterministic mode | the same-schedule reproducibility test |
+| 50 | check 1 for every form, bf16 included | the attention matrices (`tests/attention_kernels_matrix.py`, decode's, sparse's); check 2 Rime's own gates |
+| 51 | bitwise reproducible runs in deterministic mode | `deterministic` |
 
 #### Survey additions (FlagAttention, fla and tokamax)
 
-Variants these libraries ship that rows 1–51 did not name, each against the design's signatures. Sources: FlagAttention's `conf/operators.yaml`, fla's `fla/layers` and `fla/ops`, and tokamax's `docs/supported_ops.md`.
+| # | Variant | Rime's launch | Notes |
+|---|---|---|---|
+| 52 | Forgetting Transformer (FoX) | `bias` "separable": `G_q` and `−G_k` | The prefix sum in XLA, its cotangent transposed there. |
+| 53 | Differential attention | two calls over one value, combined in XLA (`dew.nn.differential_attention`) | |
+| 58 | relative-position logits by offset | `bias` "band" beside its origins (`BandBias`) | |
+| 59 | MiniMax Sparse Attention (MSA) | as #37a | |
+| 60 | InfLLM-V2 | as #37a; dense below 8192 keys | |
+| 61 | Compress and Attend (CAT) | two calls, merged by a carried state (#18) | |
+| 63 | MLA over a sliding window of a paged latent cache, returning partials | #25, #3 and #27, the partials of `_split_kv` | |
+| 64 | block-mask sparse prefill with FP8 operands | `bits` and #45 | |
+| 65 | KV sharing across layers | a decode over another layer's cache (`DecodeCache`), read only | |
 
-| # | Variant | Maps to | Signature | Notes |
-|---|---|---|---|---|
-| 52 | Forgetting Transformer (FoX): a per-head forget gate `f = sigmoid(W·x)`, logits `+ G_i − G_j` with `G = cumsum(log f)` | score hook | QUERY param `G_q`, KEY param `G_k` (the prefix sum taken in XLA before the call), `modify`: `s + G_q − G_k` | The prefix sum is a cross-token reduction, so it stays outside the kernel; the backward's QUERY and KEY gradients (rows 13, 39) are the prefix sum's cotangents, which XLA transposes. Comparators: fla `forgetting_attn`, FlagAttention `forgetting_attention` (its ACP pruning threshold is a block-skip on `G`, a structure question). arXiv 2503.02130. |
-| 53 | Differential attention: `softmax(Q1K1ᵀ)V − λ·softmax(Q2K2ᵀ)V`, `λ` a head's scalar | composition: two template calls | `dew.nn.differential_attention`: two calls of the template (`scaled_dot_product_attention`), each its own softmax state, maximum and denominator, over one value `[B, S, Hk, Dv]`, combined in XLA as `o1 − λ·o2` with `λ` `[H]`; `[B, S, H, Dv]` out, differentiable in every input, each call's backward its own and their dV summed by XLA | Built as the composition. Not built: one walk holding both states over one V stream (the walk's state declared as a list), which would save V's second load, the two outputs' round trip through memory before XLA combines them, and the combine's launch; the keys differ (K1, K2), so they load twice either way, and the products are the same two score and two value products. A lever for a call those loads and launches dominate (a decode step), to be decided by a receipt there with the saving read from the kernels' own load counts (row 6097). Not in the three libraries; from arXiv 2410.05258. |
-| 54 | Parallax: a second, unscaled query `r`, `p2 = p1 ∘ (r·kᵀ)`, `out = O1/d1·(1 + d2/d1) − O2/d1` | algebra: one softmax state, two accumulators | two score products a step (`q·kᵀ` for the weights, `r·kᵀ` for the second sums), one maximum and denominator, two weighted-value accumulators and two denominators, combined in `finish` | ⚑ As row 16a, a step's score products declared as a list; here the second feeds an accumulator, not the logits. Comparators: fla `parallax`, FlagAttention `parallel_parallax` and its decode forms. arXiv 2605.29157. |
-| 55 | Wall attention: a learned per-channel decay inside the product, `s_ij = scale·Σ_n q_in·k_jn·2^(P_in − P_jn)`, `P = cumsum(g)`, `g ≤ 0` | Q and K prologues | `q̃ = q·2^(P_i − P_ref)`, `k̃ = k·2^(P_ref − P_j)` with `P_ref` a reference per (query block, key block) tile, so neither factor leaves fp32's range; then a plain product | ⚑ A per-tile reference makes the prologue a function of the tile pair, not of one operand: a product declaration with per-tile row and column scales (the mechanism of row 46a's block scales, per channel). Optional sink (row 17) and a head's output gate (row 21). Comparators: fla `wall_attn`, FlagAttention `parallel_wall_attn`. |
-| 56 | PaTH attention: positions as cumulative Householder products, `s_ij = q_iᵀ·(Π_{t=j+1..i} (I − β_t w_t w_tᵀ))·k_j` | structure: a carried key transform | the walk goes from the diagonal backward over key blocks, carrying the product of the Householder updates between the key block and the query block and applying it to each key tile before its score product; within the diagonal tile, the triangular part by the UT transform | ⚑ Not a hook: the transform depends on the (query, key) pair. It needs a key-tile prologue whose operator the walk carries (a low-rank update per block, the recurrence template's transition, §App. B). Optional FoX gate (row 52). Comparator: fla `path_attn`. arXiv 2505.16381. |
-| 57 | Stick-breaking attention: no softmax, `β_ij = sigmoid(s_ij)`, `A_ij = β_ij·Π_{j<k≤i} (1 − β_ik)`, `o = Σ A·v` | algebra: a state other than softmax's | the walk goes from the diagonal backward, its state the row's log remainder `Σ log(1 − β)` and the weighted values; `merge` of a nearer slice before a farther one scales the farther by the nearer's remainder (ordered, associative) | ⚑ A second state type beside `Partial`, and a reverse walk order. Comparator: fla `stickbreaking_attn` (fp16/bf16, no decode). arXiv 2410.17980. |
-| 58 | Relative-position logits by offset (FlagAttention's Inkling FA4 `rel_logits [q, H, extent]`; Inkling 2's input-conditioned relative bias) | score hook, a band parameter | `dew.nn.attention.BandBias`: `[B, H, Q, band_width(E)]`, query `q`'s column `c` key `band_origins(offset, Q, E)[q] + c` (origins whole `BAND_ALIGN`s, one a `BAND_GROUP` of queries, so a (query tile, key tile) pair reads one rectangle, a TMA box), keys outside the band biased by nothing; `attention_terms.relative_band` forms it a query group at a time, `Q·band_width` a head where the written-out bias is `Q·K` | ✓ The template reads it natively (row 13138): a `Kind.BAND` side, its origins the QUERY side after it, read a tile at a time at `k − origin` of its query tile's group (`band.band_column`: a key tile lies wholly within the band or wholly past it, zeros there) on the portable, Pallas Triton and Mosaic mainloops, its gradient `[B, H, Q, Kb]` written at the same columns (dK/dV's), no `[B, H, Q, K]` array on the template's routes. Every other route writes it out (`BandBias.dense`). On Mosaic the forward's and the dQ launch's key streams carry its tiles (TMA, a program's query tile's origin once); the dK/dV walk along the queries reads them from global memory where each step reads one, each step's origin its own. An offset-indexed RELATIVE kind needs per-row sheared loads no TMA box expresses. Paged varlen, causal or window, split-KV: rows 3, 27, 29, 31. |
-| 59 | MiniMax Sparse Attention (MSA): a learned token indexer max-pooled to blocks, top-k blocks per GQA group plus a forced local block | structure + a scoring pass | as row 37a: the indexer pass (the GEMM template and XLA's `top_k`), then the indexed form over the selected blocks per group | Group-granular selection, so the design's block lists hold it (unlike DSA's tokens, row 35). Source: fla `ops/dsa` README. arXiv 2606.13392. |
-| 60 | InfLLM-V2: keys pooled by two sliding windows into block scores, 64 blocks per query in all, the first and local blocks forced among them; dense below 8192 keys | structure + a scoring pass | as row 59, the pooling and scoring in XLA, then the indexed form (`top_k` the total, its forced blocks counted; a block no reached window covers no candidate); the dense path is the plain call | Selection takes no gradient. Comparator: FlagAttention `infllmv2_attention`. |
-| 61 | Compress and Attend (CAT): causal within a query's local block plus the compressed positions (`kv % block == 0`) | structure: two key sources | the local part as spans (row 3), the compressed keys as a second call over the compressed K/V, the two states merged (`merge`, row 19) | A strided key set is not spans; two sources merged keep each one plain. Comparator: fla `models/cat` (FlexAttention block masks). arXiv 2511.05313. |
-| 62 | Total attention: `Σ_q P[q, k]`, the probability each key receives over the queries, returned beside the output | a key-major pass | the dK/dV program's walk (keys resident, query tiles streamed) over the forward's maxima and denominators, summing the normalized weights per key | The forward can't form it: each weight needs its row's final denominator. Comparator: FlagAttention `return_total_attention`. |
-| 63 | MLA over a sliding window of a paged latent cache, returning partial accumulators (tokamax `mla_swa`) | composition | rows 25, 3, 27, and the partial state out (row 19) for the merge with the sparse part | |
-| 64 | Block-mask sparse prefill with FP8 operands (FlagAttention's Hy3) | structure + product declaration | a caller's block mask as the indexed block lists, rows 45 and 46 for the operands | The mask's density buckets are the scheduler's. |
-| 65 | KV sharing across layers: YOCO's cross-decoder layers, Gemma 3n/4's shared caches | consumer contract | a layer attends over another layer's cache, read only: the K/V source is a cache it does not write (prefill and decode, rows 27 and 30), its spans that cache's | No new math; the contract is that a call's K/V may be a cache another layer owns, which the work list's per-item K/V source (row 33) already allows. Comparator: fla `yoco`. arXiv 2405.05254. |
-
-Not attention variants, so in other templates: BitAttention changes the projections (the GEMM template's 1.58-bit weights), not attention; tokamax's DeepSeek-V4 compressor writes the cache. DeltaFormer and log-linear attention are Appendix B's (§App. B, C-class).
+Not attention variants, so in other templates: BitAttention changes the projections (the GEMM's 1.58-bit weights), not attention; tokamax's DeepSeek-V4 compressor writes the cache. DeltaFormer and log-linear attention are Appendix B's (§App. B, C-class).
 
 ### Table 2: consumer → op map
 
-The template enters each Op as one `Kernel('template', TEMPLATE_SUPPORTS)`. Its refusals are typed Requirements with rows; nothing raises untyped.
+Attention runs on Rime's launches: `rime.attention` (forward, backward and its `delta`) and `rime.attention_decode_direct`, `_split_kv` and `_merge`, bound by `dew.nn.attention_rime` over `dew._rime.composites.attention`. Rime enters each Op as one `Kernel('rime', ...)`, the GPU default (`_attention_preferred`, `_decode_preferred`, `kv_cache._paged_preferred`), its refusals typed Requirements with rows (`RIME_SUPPORTS`, `TF32_PRODUCTS`, decode's `PRODUCTS`, `RIME_PAGED`); nothing raises untyped. A reference stays where a declared receipt measures it ahead (`DECLARED`), until Rime's launch beats it at the gate, in time and in memory (§1), when it and its supports are deleted.
 
-#### `ATTENTION` (`attention_kernels.py:368`)
+#### `ATTENTION` (`attention_kernels.ATTENTION`)
 
-| Kernel today | Replaced by | Deletion it enables (when its scoreboard row is met) |
+| Kernel | Role | Deletion once Rime's row is met |
 |---|---|---|
-| `flash` (FA2/FA3 wheel) | template | `flash_attention`, `FLASH_SUPPORTS`, `flash_architectures`/`flash_built_for`, `FLASH_PACKED_SEGMENTS`, the dew_flash_attn wheel and its build. Per §1, these go once the template's default beats them at the gate, in time and in memory. |
-| `triton` (tokamax Triton) | template | `triton_attention`, `TRITON_SUPPORTS`. |
-| `cudnn` | template | `cudnn_attention`, `CUDNN_SUPPORTS`, `mask_kernel`, `kernel_for_materialized_mask`, `widen_value_heads`, `cudnn_max_head_dim`. |
-| `tpu` (Splash, Pallas flash interpreted) | template's TPU mainloop (Splash's MaskInfo adopted) | `splash_attention`, `splash_mask_descriptor`, `splash_dense_mask`, `splash.block_sizes`, `pallas_flash_attention`, `TPU_SUPPORTS`. |
-| `xla` (jax.nn) | template's plain-JAX mainloop on CPU | `_xla_kernel_narrows`, `_xla_kernel_chains`, `XLA_SUPPORTS`' handoffs. |
-| `reference` | stays: the independent oracle (naive softmax) | Never deleted: `chosen(attention='reference')` and `reference_only` calls keep the naive `reference_attention`, never the algebra's plain-JAX mainloop (§9). |
+| `rime` | the GPU default | — |
+| `flash` (FA2/FA3 wheel), `flash_inference` (its forward beside Rime's backward) | reference; declared receipt cells | `flash_attention`, `FLASH_SUPPORTS`, `flash_architectures`/`flash_built_for`, `FLASH_PACKED_SEGMENTS`, the dew_flash_attn wheel and its build. |
+| `triton` (tokamax Triton, reverse only) | reference | `triton_attention`, `TRITON_SUPPORTS`. |
+| `cudnn`, `cudnn_inference` (its forward beside Rime's backward) | reference; declared receipt cells | `cudnn_attention`, `CUDNN_SUPPORTS`, `mask_kernel`, `kernel_for_materialized_mask`, `widen_value_heads`, `cudnn_max_head_dim`. |
+| `tpu` (Splash, Pallas flash) | a TPU's kernel; Rime claims no TPU | — |
+| `xla` (jax.nn) | the CPU's, fp32's declared GPU cells, and a call Rime's requirements refuse, its refusal on its route | — |
+| `reference` | the independent oracle (naive softmax) | Never deleted: `chosen(attention='reference')` and `reference_only` calls keep the naive `reference_attention` (§9). |
 
-#### `DECODE` (`attention_kernels.py:389`)
+#### `DECODE` (`attention_kernels.DECODE`)
 
-| Kernel today | Replaced by | Deletion it enables |
-|---|---|---|
-| `cudnn` | template decode mainloop | Shared with ATTENTION's cudnn. |
-| `decode` (`decode_attention.attend`) | template decode mainloop | Retired: the template's decode is the GPU default (`_decode_preferred`), its receipts at parity with the hand kernel or ahead on an A100 and an RTX PRO 6000 and within 15% on an H100; `decode_attention.attend`, its `SUPPORTS` and `decode_launch.DECODE` are deleted. |
-| `xla` (`folded_attention`) | plain-JAX mainloop | `decode_geometry.folds`, `folded_attention`. |
-| `reference` | stays | |
+| Kernel | Role |
+|---|---|
+| `rime` | the GPU default: direct where Rime's plan takes the keys in one split, else split and merged (`attention_rime.decode_splits`) |
+| `cudnn` | reference, reverse only |
+| `xla` (`folded_attention`) | the CPU's, and fp32's declared cells on an A100 and an H100 |
+| `reference` | stays |
 
-#### `PAGED` (`kv_cache.py:616`)
+#### `PAGED_DECODE` (`kv_cache.PAGED`)
 
-| Kernel today | Replaced by | Deletion it enables |
-|---|---|---|
-| `triton` (Dew's paged kernel) | decode mainloop over the page-table structure | `TRITON_PAGED_SUPPORTS` and the paged arm of decode_attention. |
-| `tpu` (jax paged attention) | TPU mainloop | `TPU_PAGED_SUPPORTS`. |
-| `gathered` | page table as tile map | `gather_pages` on the GPU path. |
+| Kernel | Role |
+|---|---|
+| `rime` | the GPU's: Rime's decode reads the pages through their table (`DecodeCache`), a page a multiple of 8 rows by TMA boxes, a shorter one by cp.async row gathers |
+| `tpu` (jax paged attention) | a TPU's |
+| `gathered` | the gathered rows through the layer's own kernel, where the layer names another |
 
 #### Contracts every replacement keeps
 
 1. **Route / SUPPORTS.**
-   - `generation.route` reports 'template' with its refusals.
+   - `generation.route` reports 'rime' with its refusals.
    - `decodes(case)` keeps deciding the op.
    - An inherent limit carries `inherent`; a gap carries its ledger row.
 2. **`generation.chosen(...)`.**
    - Naming a kernel forces it, and it raises (typed) where it doesn't take the call.
-   - `chosen(attention='template')` exists from day one.
+   - `chosen(attention='rime')`, `chosen(decode='rime')` and `chosen(paged_decode='rime')` force Rime's launch.
    - `chosen(decode='xla')` keeps the folded path while it exists.
    - 'reference' is the oracle (above).
 3. **Cached-state dtype and rounding.**
@@ -730,22 +659,17 @@ The template enters each Op as one `Kernel('template', TEMPLATE_SUPPORTS)`. Its 
    - Writes stay `write_tokens` (DROPPED, mapped paged writes; ledger 951).
 4. **Paused rows.**
    - A decode row with no new token writes nothing (position −1 → DROPPED) and reads with its held length.
-   - A query that sees no key outputs exactly 0, with lse 0 and a zero cotangent (`_read_nothing`, `visible_rows`). The template's guarded form does this today; it must hold in every mainloop and every merge, where an empty `Partial` is the identity.
+   - A query that sees no key outputs exactly 0, with lse 0 and a zero cotangent (`_read_nothing`, `visible_rows`), in Rime's walk and in its decode merge, where an empty split is the identity.
 5. **Packed resets.**
    - Documents restart visibility (spans and ids) and positions (`coordinates`).
    - A mixed serving call's prefill pieces restart at their row's cursor (#33).
 6. **jit, vmap and JVP.**
    - `jax.jit`: static forms and hooks key the compile.
-   - `vmap`: through pallas_call's batching rule (one more grid axis), tested once per mainloop.
-   - Forward mode and higher orders: `forward_differentiable` (`attention.py:1518`) gives the template's value with the reference's JVP. Reverse mode of order ≥ 2 differentiates that JVP, as the cuDNN and TPU kernels do today (`forward_mode_attention`).
+   - `vmap`: through `lax.composite`'s batching, on every JAX build that lowers Rime's composites (`rime_composites_supported`).
+   - Forward mode and higher orders: `forward_differentiable` gives the fused kernel's value (Rime's launch's among them) with the reference's JVP. Reverse mode of order ≥ 2 differentiates that JVP, as the cuDNN and TPU kernels do today (`forward_mode_attention`).
    - A flash-style JVP mainloop (for sCM/rCM) is a later rung, not a contract.
 7. **Sharding.** It runs per shard inside `shard_map`, with `tests/sharded.py`'s contract: no operand moved and no boundary copy.
-8. **Determinism flag.** Under `--xla_gpu_deterministic_ops` the template runs its deterministic form. It never refuses on that flag, which removes FLASH/CUDNN's `deterministic` refusals.
-
-### ⚑ Signature additions still open (attention)
-
-- INT8 operands with per-block scales in the product declaration, and a K pre-pass for SageAttention's smoothing (#46a). Open.
-- A step's score products as a declared list with their combine (`attention_products`): a sum (absorbed MLA, #25), the products side by side along their width (`SUM`); a selection by bands of distance (piecewise attention, #16a, `Banded`), the keys once a product side by side along the keys, each copy its product's columns. Built. A second product feeding its own accumulator (Parallax, #54): open.
+8. **Determinism flag.** Under `--xla_gpu_deterministic_ops` Rime's launch runs its deterministic form, its dQ and GQA sums in a fixed order. It never refuses on that flag, which removes FLASH/CUDNN's `deterministic` refusals.
 
 ## Appendix B. Coverage: linear recurrence
 

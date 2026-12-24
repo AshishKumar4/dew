@@ -13,7 +13,7 @@ EXPERTS = 4
 
 
 def attention(q, k, v):
-    return scaled_dot_product_attention(q, k, v, implementation="template", causal=True)
+    return scaled_dot_product_attention(q, k, v, implementation="rime", causal=True)
 
 
 def cutlass_projection(x, kernel):

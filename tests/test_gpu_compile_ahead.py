@@ -624,8 +624,10 @@ import sys
 import jax
 import jax.numpy as jnp
 
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
-from dew.nn.kernels.templates import attention as template, attention_mosaic, compiling, refusals, report
+from dew.nn.kernels.symmetric import symmetric_gram
+from dew.nn.kernels.templates import compiling, refusals, report
 
 stated = []
 compile_ = jax.stages.Lowered.compile
@@ -641,13 +643,11 @@ def recorded(lowered, compiler_options=None, *args, **kwargs):
 
 jax.stages.Lowered.compile = recorded
 device = jax.devices("gpu")[0] if sys.argv[1] == "here" else compile_only_gpus(device_generation())[0]
-tokens, heads, kv_heads, width = 640, 4, 2, 128
-spans = template.spans(tokens, tokens, 1, causal=True)
 placed = jax.sharding.NamedSharding(jax.sharding.Mesh([device], ("x",)), jax.sharding.PartitionSpec())
-query = jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16, sharding=placed)
-key = jax.ShapeDtypeStruct((1, tokens, kv_heads, width), jnp.bfloat16, sharding=placed)
-with refusals.certifying(device):
-    jax.jit(lambda q, k, v: attention_mosaic.forward(q, k, v, spans, None)).lower(query, key, key)
+operand = jax.ShapeDtypeStruct((4, 150, 200), jnp.bfloat16, sharding=placed)
+# A Mosaic launch's certification: the symmetric product's (`syrk`), named so it launches.
+with refusals.certifying(device), generation.chosen(syrk="mosaic"):
+    jax.jit(symmetric_gram).lower(operand)
 # Each distinct set of options a certification compiled under.
 print(json.dumps(sorted({json.dumps(each, sort_keys=True) for each in stated})))
 """

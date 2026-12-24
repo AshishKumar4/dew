@@ -144,12 +144,12 @@ def test_packed_documents_restart_their_windows_and_chunks():
             pl = counted_places(segment_ids, jnp.asarray(valid))
             return {impl: _on_rows(local_attention(q, k, v, **span, places=pl, segment_ids=segment_ids,
                                                    valid=jnp.asarray(valid), implementation=impl), real)
-                    for impl in ("xla", "template")}
+                    for impl in ("xla", "rime")}
 
         ref_fn = _masked(keep, real)
         assert_as_exact(
             jax.jit(ours),
-            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "template"), r(q, k, v))),
+            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "rime"), r(q, k, v))),
                         draw_packed, f"packed {span}", seeds=SEEDS)
 
 
@@ -171,14 +171,14 @@ def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first():
                              else jnp.zeros((length,), jnp.int32))
                 pl = counted_places(positions=positions)
             return {impl: local_attention(q, k, v, chunk=chunk, places=pl, implementation=impl)
-                    for impl in ("xla", "template")}
+                    for impl in ("xla", "rime")}
 
         def draw_len(seed, length=length):
             return _inputs(length, seed=seed)
 
         with jax.enable_x64(given == "wide"):
             assert_as_exact(jax.jit(ours),
-                            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "template"), r(q, k, v))),
+                            jax.jit(lambda q, k, v, r=ref_fn: dict.fromkeys(("xla", "rime"), r(q, k, v))),
                             draw_len, f"{given} places over {length}", seeds=SEEDS)
 
 
@@ -199,7 +199,7 @@ def test_gradients_match_the_dense_masked_kernel():
             keep &= rows[:, None] // span["chunk"] == rows[None, :] // span["chunk"]
         ref_g = with_gradients(_masked(np.broadcast_to(keep, (2, length, length))))
         arms = {impl: with_gradients(lambda q, k, v, sp=span, impl=impl: local_attention(
-            q, k, v, **sp, implementation=impl)) for impl in ("xla", "template")}
+            q, k, v, **sp, implementation=impl)) for impl in ("xla", "rime")}
         assert_as_exact(jax.jit(lambda *xs, arms=arms: {impl: fn(*xs) for impl, fn in arms.items()}),
-                        jax.jit(lambda *xs, r=ref_g: dict.fromkeys(("xla", "template"), r(*xs))),
+                        jax.jit(lambda *xs, r=ref_g: dict.fromkeys(("xla", "rime"), r(*xs))),
                         draw, f"local gradients {span}", seeds=SEEDS)

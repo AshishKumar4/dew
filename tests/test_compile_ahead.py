@@ -1600,7 +1600,7 @@ model = models.build(
 mesh = MeshSpec(fsdp=2).build(compile_only_gpus(sys.argv[1], 2, 2**36))
 trainer = Trainer(LMObjective(model, 512), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
                   advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
-with routes() as taken, chosen(attention="template"):
+with routes() as taken, chosen(attention="rime"):
     ahead = compile_ahead(trainer, token_rows(1024, 8, 513))
 print(json.dumps({"kernels": sorted({(route.choice, route.kernel) for route in taken})}))
 """
@@ -1624,7 +1624,7 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
-    assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu"),
+    assert {("attention", "rime"), ("gated_delta_rule", "mosaic_gpu"),
             ("grouped_matmul", "mosaic")} <= kernels, kernels
 
 
@@ -1648,8 +1648,8 @@ def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_r
             compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
         return {route.kernel for route in taken if route.choice == "attention"}
 
-    if attention() != {"template"}:
-        assert attention("template") == {"template"}
+    if attention() != {"rime"}:
+        assert attention("rime") == {"rime"}
 
 
 @pytest.mark.usefixtures("libtpu_shared")

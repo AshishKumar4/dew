@@ -4,18 +4,21 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 import dataclasses
 import functools
 import itertools
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
+from jax._src.interpreters import partial_eval
 from jax.ad_checkpoint import checkpoint_name
+from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
-from dew.nn.programs import held_bytes, on_first_read
+from dew.nn.programs import branches, called, flattened, held_bytes, live, on_first_read
 
 
 def formation_pairs(counts: tuple[int, int]):
@@ -693,7 +696,7 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
 def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
     """The registers a consumer thread's epilogue program holds at once in fp32 (or wider floats) past its
     accumulators, as Mosaic emits it (each operation over the whole chunk in turn): its traced chunk's
-    (`traced_epilogue`) live tiles at their widest point (`attention_mosaic_registers.peak_hook_tiles`), its
+    (`traced_epilogue`) live tiles at their widest point (`peak_hook_tiles`), its
     accumulators' fp32 chunks taken off (the mainloop's model holds them). Its narrower and integer tiles are
     not counted: a quantizer's bit chains (seven int32 tiles live in an NVFP4 epilogue's trace, which ptxas
     held in 186 registers) live an element at a time, where a pullback's fp32 values (a gate's sigmoid, read
@@ -703,7 +706,6 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
     its stated tiles' model alone."""
     from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import resources
-    from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
     from dew.nn.kernels.templates.gemm import pricing
 
     if not family.tensor_columns(pricing.tile_columns(tile, family), 1):
@@ -782,3 +784,77 @@ def hooks_lower(ba, dtype, target) -> bool:
     return (lower('prologue', 'prologue_operands', 1, dtype, epilogue=False)
             and (handed or lower('epilogue', 'epilogue_operands', hooks.accumulators, jnp.float32,
                                  epilogue=True)))
+
+
+def tile_values(values, tile):
+    rows, columns = tile
+    return {v for v in values if not isinstance(v, jax_core.Literal)
+            and isinstance(v.aval, ShapedArray) and v.aval.ndim == 2 and v.aval.shape[0] == rows
+            and (columns is None or v.aval.shape[1] == columns)}
+
+
+def tile_lifetimes(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], late: Iterable = ()):
+    """A live equation, its tile operands still needed before it runs, its unrelated tiles that survive it,
+    and the tiles held as its result is made. Walk backwards so last uses need no separate index. An input
+    in `late` (a prologue's parameter its consumer loads where the program first reads it) is held from
+    that first read, not from the program's start."""
+    eqns = live(jaxpr.eqns, jaxpr.outvars)
+    late = set(late)
+    first = {}
+    for index, eqn in enumerate(eqns):
+        for v in eqn.invars:
+            if isinstance(v, jax_core.Var) and v in late:
+                first.setdefault(v, index)
+    needed = tile_values(jaxpr.outvars, tile)
+    for index in reversed(range(len(eqns))):
+        eqn = eqns[index]
+        made = tile_values(eqn.outvars, tile)
+        across = needed - made
+        needed = across | tile_values(eqn.invars, tile)
+        yield eqn, needed, across, needed | made
+        needed = needed - {v for v, at in first.items() if at == index}
+
+
+def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chunk: int | None = None,
+                    late: tuple[int, ...] = (), in_place: bool = False):
+    """The heaviest simultaneous two-dimensional values: output-hook tiles at their replayed chunk
+    width, or query prologue tiles of the candidate's rows and each value's own width; the inputs at the
+    positions `late` held from where the program first reads them (`tile_lifetimes`)."""
+    best = ()
+    peak_bits = 0
+
+    def take(values):
+        nonlocal best, peak_bits
+        tiles = tuple((tile[0], chunk or v.aval.shape[1], v.aval.dtype) for v in values)
+        bits = sum(rows * width * jax.dtypes.itemsize_bits(dtype) for rows, width, dtype in tiles)
+        if bits > peak_bits:
+            best, peak_bits = tiles, bits
+
+    def opened(eq):
+        if eq.primitive is lax.cond_p and isinstance(eq.invars[0], jax_core.Literal):
+            # on_tile runs the selected branch of a literal index, not the more expensive alternative.
+            branch = branches(eq)[int(np.asarray(eq.invars[0].val))]
+            return branch, tuple(branch.consts), eq.invars[1:], None
+        body = called(eq)
+        return None if body is None else (body, tuple(body.consts), eq.invars, None)
+
+    def visit(body, held, aliases, loaded=()):
+        def together(values):
+            return held | {outer for v in values if isinstance(outer := aliases.get(v, v), jax_core.Var)}
+        body, _, _ = flattened(body, opened)
+        # A conditional may return several values of which its caller reads just one. Let JAX prune
+        # the unused branch results and their producers before pricing the surviving program.
+        body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
+        take(together(tile_values(body.outvars, tile)))
+        for eq, before, across, during in tile_lifetimes(body, tile, [body.invars[i] for i in loaded]):
+            if eq.primitive is lax.cond_p:
+                take(together(before))
+                for branch in branches(eq):
+                    mapped = {v: aliases.get(arg, arg) if isinstance(arg, jax_core.Var) else arg
+                              for v, arg in zip(branch.invars, eq.invars[1:], strict=True)}
+                    visit(branch, together(across), mapped)
+            else:
+                take(together(before if in_place else during))
+
+    visit(jaxpr, set(), {}, late)
+    return best

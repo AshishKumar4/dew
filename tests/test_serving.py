@@ -112,9 +112,10 @@ FLOWS = {
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
     "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
     "tensor": Flow("sampled", (APART, ((SHORT[2]),)), {"cache": PAGES, "chunk": 3}, mesh="tensor", slots=8),
-    # Each prompt's chunk and cache whole on its positions' axis, over which the template maps (row 17061).
+    # Each prompt's chunk and cache whole on its positions' axis, over which Rime's attention maps
+    # (row 17061).
     "sequence": Flow("sampled", (APART,), {"cache": PAGES, "chunk": 4}, mesh="sequence", slots=8,
-                     chosen={"attention": "template"}),
+                     chosen={"attention": "rime"}),
     "experts": Flow("experts", (APART,), {"decode_steps": 4}, mesh="experts", slots=8, admission=8),
     # Pools their rows outgrow, and fill to the last page.
     "tight": Flow("guided", (OUTGROWING,), {"cache": PagedKV(page_size=4, pages=8), "decode_steps": 2},

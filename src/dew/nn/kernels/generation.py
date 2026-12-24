@@ -136,7 +136,6 @@ class Choice(enum.StrEnum):
     object, never by its name."""
 
     ATTENTION = 'attention'
-    ATTENTION_MAINLOOP = 'attention_mainloop'
     BLOCKWISE_FP8 = 'blockwise_fp8'
     DECODE = 'decode'
     DELTA_DECODE = 'delta_decode'
@@ -166,9 +165,6 @@ class Choice(enum.StrEnum):
     (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
     one (`dew.nn.kernels.recurrence_inner`) and on its general path otherwise; "form" on its form, refusing a
     call the form cannot take; "general" on its general path."""
-    MERGE = 'merge'
-    """How a split walk's slices merge (`dew.nn.kernels.templates.merged`), decided without a selector:
-    "mosaic", Mosaic GPU's launch, or "triton", Pallas Triton's (the default `merged._uses_mosaic` states)."""
     MX_QUANTIZE = 'mx_quantize'
     MXFP8 = 'mxfp8'
     NARROW_COPIES = 'narrow_copies'
@@ -212,7 +208,6 @@ read as a whole (`grouped_cells.Scoreboard.winner`)."""
 
 SITE_KERNELS: dict[Choice, frozenset[str]] = {Choice.NARROW_COPIES: frozenset({'on', 'off'}),
                                                Choice.LAYER_SCAN: frozenset({'plain', 'scanned'}),
-                                               Choice.MERGE: frozenset({'mosaic', 'triton'}),
                                                Choice.MEMORY_FORM: frozenset({'derived', 'form', 'general'})}
 """The kernels of each choice a site decides without a selector (`chosen_kernel`), which `chosen` names
 among: a selector's are its op's own, which its selection refuses a name outside of (`selection.select`);
@@ -292,7 +287,7 @@ def run_precision(policy: Numerics) -> Iterator[None]:
     """Within the block, programs trace under a run's numerics' products and forms
     (`dew.nn.numerics.Numerics`): every product that states no precision at `policy.matmul`
     (`jax.default_matmul_precision` through `configured_precision`; "default" leaves JAX's configuration
-    as it stands), and each op's accurate form where its forms are "accurate", the attention template's
+    as it stands), and each op's accurate form where its forms are "accurate", Rime's attention
     among them, which reads them here (`numerics`, the one seam of a run's forms). The dtypes are the
     model's and the optimizer's own fields, which the run sets from the numerics: a bf16 operand has
     lost its bits before any product reads it, whatever its precision. A low-precision recipe the projections

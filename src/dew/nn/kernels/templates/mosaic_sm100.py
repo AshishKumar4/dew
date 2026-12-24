@@ -127,10 +127,6 @@ PRODUCT_COLUMNS = 256
 each CTA's shared memory holds half of the right operand's columns and its tensor memory all of them for its
 own rows."""
 
-PAIRED_COLUMNS = 16
-"""The columns a CTA's half of a pair's product's right operand steps by (Mosaic GPU's 2-CTA `tcgen05.mma`:
-each CTA's N a multiple of 16)."""
-
 
 def swizzled(dtype, contraction: int) -> tuple:
     """A stage's transforms for an operand block of `dtype` contracting `contraction` elements a step: 8-row
@@ -399,7 +395,7 @@ class PairedRing(CommittedRing):
         """A step's tile's source and its copy's partition over the pair: the pair's block, each CTA its half
         (`Topology.copied`); a block of no pair's indices each CTA's whole, its own load into its own slot at
         its own load barrier, which its own readers wait on (a keys-first walk's rows' statistics, which each
-        CTA's compute warpgroups read whole: `attention_mosaic_dkv.streamed_statistics`)."""
+        CTA's compute warpgroups read whole)."""
         if not isinstance(tile, rings.Split):
             return tile, {}
         return tile.ref, self.topology.copied(tile.along)

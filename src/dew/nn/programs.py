@@ -1870,7 +1870,7 @@ def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[C
     """`jaxpr` evaluated as `jax.core.eval_jaxpr` evaluates it on its leading inputs `given`, each further
     input made by its `loads` entry where an equation first reads it: a kernel's program that holds a
     parameter from its first use, not from the program's start (an attention prologue's rotation angles,
-    loaded after its norm, `attention_mosaic_forward._prologued`)."""
+    loaded after its norm)."""
     return interpreted(jaxpr, consts, given, bound, loads=loads)
 
 
@@ -1962,7 +1962,6 @@ def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> l
     parameter that is the logical shape the tile's, and a program a parameter holds (a jit's, a custom
     derivative's primal) retraced at the tile's shapes, the equation kept. Its values alone: a caller states
     the derivative (`dew.nn.kernels.norm_swiglu`'s `_Logical`, a row kernel's epilogue on a tile of a row's
-    columns; `attention_mosaic_program.BlockPlan.sliced`, an output hook's program on a block of its tile's
     columns)."""
     def shaped(value):
         return tuple(tile) if isinstance(value, tuple) and tuple(value) == logical else value

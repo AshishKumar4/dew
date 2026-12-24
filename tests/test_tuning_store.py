@@ -22,8 +22,7 @@ from tuned import recorded
 
 from dew import _cache
 from dew.nn.kernels import generation, launches, norm_swiglu, pick_store, tuning, tuning_run
-from dew.nn.kernels.templates import attention, launch_names, refusals
-from dew.nn.numerics import Numerics
+from dew.nn.kernels.templates import launch_names, refusals
 from dew.telemetry import compiles
 
 
@@ -341,7 +340,6 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
     assert before == same and first != second
 
 
-
 def _traced(block: compiles.Compiles) -> int:
     """The programs JAX traced while `block` was open (its trace events): what an identity's analysis cost."""
     return sum(program.kind == "traced" for program in block.programs)
@@ -400,60 +398,6 @@ def test_a_hook_is_traced_once_while_it_lives_under_one_configuration():
         partitionable = op.identified("prologue", drawing)
     with jax.threefry_partitionable(new_val=False):
         assert op.identified("prologue", drawing) != partitionable
-
-
-@pytest.mark.parametrize("biased", (False, True))
-def test_rebuilt_softcap_and_bias_hooks_share_their_analysis(biased):
-    from dew.nn.kernels.templates.attention_mosaic import MosaicForward
-
-    def cap():
-        hook = attention.Capped(2.0)
-        return attention.Biased(hook) if biased else hook
-
-    @dataclasses.dataclass(frozen=True)
-    class Scored(MosaicForward):
-        score_kinds: tuple[attention.Kind, ...] = (attention.Kind.KEY,) if biased else ()
-        score_dtypes: tuple[str, ...] = ("float32",) if biased else ()
-
-    op = Scored()
-    first = op.identified("score_mod", cap())
-    with compiles.Compiles(None) as again:
-        keys = [op.identified("score_mod", cap()) for _ in range(2)]
-    assert keys == [first, first] and _traced(again) == 0
-    changed = attention.Capped(3.0)
-    changed = attention.Biased(changed) if biased else changed
-    assert op.identified("score_mod", changed) != first
-
-
-@pytest.mark.parametrize("forms", (("fast", "accurate"), ("accurate", "fast")))
-def test_a_retained_score_hook_keys_each_run_precisions_program(forms):
-    from dew.nn.kernels.templates.attention_mosaic import MosaicForward, Tiles
-
-    def contextual(scores, queries, keys):
-        del queries, keys
-        return scores * (2.0 if generation.numerics().forms == "accurate" else 3.0)
-
-    op = MosaicForward(score_mod=contextual)
-    q = jax.ShapeDtypeStruct((1, 16, 1, 16), jnp.bfloat16)
-    starts = jax.ShapeDtypeStruct((1, 16), jnp.int32)
-    bound = op.bind(q, q, q, starts, starts, None, None, (), (), None,
-                    residuals=attention.Kept.NONE, interpret=True)
-    identities, programs, names = [], [], []
-    for form in forms:
-        with generation.run_precision(Numerics(forms=form)):
-            direct = op.traced("score_mod", contextual)
-            held = op.identified("score_mod", contextual)
-            assert held == direct
-            programs.append(held)
-            identities.append(refusals._identity(op, bound, generation.gpu_target()))
-            with launch_names.launching(op, bound, Tiles(16, 16, 2, 1, family="wgmma")):
-                names.append(launch_names.named("attention"))
-            value = contextual(jnp.ones((1, 1)), None, None)
-            expected = np.full((1, 1), 2.0 if form == "accurate" else 3.0)
-            assert_computes_the_oracle(value, expected, form, roundings=0)
-    assert programs[0] != programs[1]
-    assert identities[0] != identities[1]
-    assert names[0] != names[1]
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

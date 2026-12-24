@@ -63,12 +63,11 @@ class MmaProduced(mosaic_sm80.MmaIssuer, ring_family.RingFamily):
     """mma.sync's issuer and register home (`mosaic_sm80.MmaIssuer`) on TMA rings a producer warpgroup fills
     (`ring_family.RingFamily`), on every device that moves its blocks by TMA (`legal`), composed from the two
     and no template's: the layout a launch that streams through a producer takes on a device whose mma.sync
-    has no other (an attention backward's dQ launch, `attention_mosaic_program.runs_backward`, on consumer
-    Blackwell, whose cp.async Mosaic lowers no wait for). One consumer a program; after the fed layout
-    among mma.sync's compositions, so a launch deriving on it keeps it; taken only by a launch stating it
-    streams through a producer (`Launch.produced`): a decode step, whose rows prefer mma.sync's 16
-    (`layouts`), would otherwise leave its own issuer's walk for this one on a Hopper or a B200 unmeasured,
-    its fp32 parts past its model."""
+    has no other (a backward's dQ launch on consumer Blackwell, whose cp.async Mosaic lowers no wait for). One
+    consumer a program; after the fed layout among mma.sync's compositions, so a launch deriving on it keeps
+    it; taken only by a launch stating it streams through a producer (`Launch.produced`): a decode step, whose
+    rows prefer mma.sync's 16 (`layouts`), would otherwise leave its own issuer's walk for this one on a
+    Hopper or a B200 unmeasured, its fp32 parts past its model."""
 
     name = "mma.sync.produced"
     consumers = 1

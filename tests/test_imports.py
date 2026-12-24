@@ -122,21 +122,16 @@ FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.templates.assembled",)
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
 FOREIGN |= {"dew.nn.activations": ("dew.nn.kernels",)}
-# Attention routing and linear layers load no GPU template mainloop or ring machinery on import: the
-# mainloops import inside the functions that derive or launch them (FS-IMPORT-CHAIN).
+# Attention routing and its caches load no GPU template mainloop or ring machinery on import: Rime's
+# attention is a composite, and the toolkit loads where a template derives or launches (FS-IMPORT-CHAIN).
 _ATTENTION_MAINLOOPS = (
     "dew.nn.kernels.templates.mosaic",
     "dew.nn.kernels.templates.bundles",
     "dew.nn.kernels.templates.rings",
     "dew.nn.kernels.templates.bodies",
-    "dew.nn.kernels.templates.attention_mosaic",
-    "dew.nn.kernels.templates.attention_decode",
-    "dew.nn.kernels.templates.attention_triton",
-    "dew.nn.kernels.templates.attention_portable",
 )
 FOREIGN |= dict.fromkeys(
-    ("dew.nn.attention", "dew.nn.attention_kernels", "dew.nn.kernels.templates.attention_route",
-     "dew.nn.kv_cache"),
+    ("dew.nn.attention", "dew.nn.attention_kernels", "dew.nn.attention_rime", "dew.nn.kv_cache"),
     _ATTENTION_MAINLOOPS,
 )
 

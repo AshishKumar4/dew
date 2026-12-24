@@ -157,7 +157,7 @@ def io_dtype_tag(dtype: DTypeLike) -> str | None:
     return _IO_DTYPE_TAGS.get(jnp.dtype(dtype))
 
 
-def _accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> bool:
+def accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> bool:
     """Whether native Rime planner/emitter `fn` admits `(args, kwargs)` without a plan/spec error."""
     try:
         fn(*args, **kwargs)
@@ -166,11 +166,11 @@ def _accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> b
     return True
 
 
-def _accepts_dir[R](fn: Callable[..., R], sm: str, io_dtype: str, **kwargs: bool | int | str) -> bool:
+def accepts_both[R](fn: Callable[..., R], sm: str, io_dtype: str, **kwargs: bool | int | str) -> bool:
     """Whether a native row emitter admits both `backward=False` and `backward=True`."""
     return (
-        _accepts(fn, sm, io_dtype=io_dtype, backward=False, **kwargs)
-        and _accepts(fn, sm, io_dtype=io_dtype, backward=True, **kwargs)
+        accepts(fn, sm, io_dtype=io_dtype, backward=False, **kwargs)
+        and accepts(fn, sm, io_dtype=io_dtype, backward=True, **kwargs)
     )
 
 
@@ -178,11 +178,11 @@ def _accepts_dir[R](fn: Callable[..., R], sm: str, io_dtype: str, **kwargs: bool
 def row_norm_planned(sm: str, desc: RowNormDesc) -> bool:
     """Whether Rime's native `row_norm` planner admits both forward and backward for `desc`."""
     return (
-        _accepts(
+        accepts(
             _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=False,
             has_weight=desc.has_weight, **desc.row_norm_attrs(backward=False),
         )
-        and _accepts(
+        and accepts(
             _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=True,
             has_weight=desc.has_weight, has_stream_cotangent=desc.residual != "none",
             **desc.row_norm_attrs(backward=True),
@@ -198,9 +198,9 @@ def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
         return False
     attrs = desc.collapsed_attrs()
     return (
-        _accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
+        accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
                  backward=False, **attrs)
-        and _accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
+        and accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
                      backward=True, has_read_cotangent=True, **attrs)
     )
 
@@ -209,27 +209,27 @@ def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
 def swiglu_planned(sm: str, io_dtype: str, up_dtype: str, packed: bool) -> bool:
     """Whether Rime's native `swiglu` planner admits forward and backward for a gate of `io_dtype` and an up
     of `up_dtype` (the gate's where packed), apart or `packed`."""
-    return _accepts_dir(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, up_dtype=up_dtype, packed=packed)
+    return accepts_both(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, up_dtype=up_dtype, packed=packed)
 
 
 @functools.lru_cache(maxsize=512)
 def sinkhorn_planned(sm: str, io_dtype: str, dim: int, iters: int) -> bool:
     """Whether Rime's native `sinkhorn` planner admits forward and backward for `(dim, iters)`."""
-    return _accepts_dir(_rime.codegen_emit_sinkhorn_ptx, sm, io_dtype, dim=dim, iters=iters)
+    return accepts_both(_rime.codegen_emit_sinkhorn_ptx, sm, io_dtype, dim=dim, iters=iters)
 
 
 @functools.lru_cache(maxsize=512)
 def memory_blend_planned(sm: str, io_dtype: str, streams: int, branch_dtype: str) -> bool:
     """Whether Rime's native `mhc_stream_mix` planner admits `memory_blend` forward and backward over lanes
     of `io_dtype` beside a total of `branch_dtype`."""
-    return _accepts_dir(_rime.codegen_emit_mhc_stream_mix_ptx, sm, io_dtype, kind="memory_blend",
+    return accepts_both(_rime.codegen_emit_mhc_stream_mix_ptx, sm, io_dtype, kind="memory_blend",
                         streams=streams, branch_dtype=branch_dtype)
 
 
 @functools.lru_cache(maxsize=256)
 def router_planned(sm: str, top_k: int) -> bool:
     """Whether Rime's native `router` planner admits `top_k` on `sm`."""
-    return _accepts(_rime.codegen_emit_router_ptx, sm, top_k=top_k)
+    return accepts(_rime.codegen_emit_router_ptx, sm, top_k=top_k)
 
 
 @functools.lru_cache(maxsize=512)
@@ -237,7 +237,7 @@ def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
                        has_weights: bool, has_initial: bool, out_dtype: str) -> bool:
     """Whether Rime's native `gather_row` planner admits `(kind, routes, has_weights, has_initial)` over
     rows of `io_dtype` into `out_dtype`."""
-    return _accepts(
+    return accepts(
         _rime.codegen_emit_gather_row_ptx, sm, io_dtype=io_dtype, kind=kind,
         routes=routes, has_weights=has_weights, has_initial=has_initial, out_dtype=out_dtype)
 
@@ -246,9 +246,9 @@ def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
 def conv1d_planned(sm: str, batch: int, seq_len: int, channels: int, taps: int, io_dtype: str) -> bool:
     """Whether Rime's native recurrence planner admits `depthwise_conv1d` forward and backward."""
     return (
-        _accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
+        accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
                  kind="conv1d_fwd", dtype=io_dtype, conv_width=taps)
-        and _accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
+        and accepts(_rime.codegen_plan_recurrence_launch, sm, batch, seq_len, 1, 1, channels,
                      kind="conv1d_bwd", dtype=io_dtype, conv_width=taps)
     )
 
@@ -258,7 +258,7 @@ def recurrence_step_planned(sm: str, batch: int, heads: int, key_dim: int, value
                             io_dtype: str, *, decay: str = "per_head", delta_rule: bool = True,
                             has_skip: bool = False) -> bool:
     """Whether Rime's native recurrence planner admits `recurrence_step` on `sm`."""
-    return _accepts(
+    return accepts(
         _rime.codegen_plan_recurrence_launch, sm, batch, 1, heads, key_dim, value_dim,
         kind="step", dtype=io_dtype, decay=decay, delta_rule=delta_rule,
         has_skip=has_skip, has_state_in=True, has_state_out=True)
@@ -330,7 +330,7 @@ def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int,
                                    step: StagedStep) -> bool:
     """Whether Rime's native emitter admits `rime.recurrence_step_staged` of a call's `tokens` on `sm` in its
     form `step`; a history's dtype its tokens' where it has no conv."""
-    return _accepts(
+    return accepts(
         _rime.codegen_emit_recurrence_step_staged_ptx, sm, batch, tokens, heads, key_dim, value_dim,
         io_dtype=step.io_dtype, state_dtype=step.state_dtype,
         hist_dtype=step.io_dtype if step.hist_dtype is None else step.hist_dtype, taps_dtype=step.taps_dtype,
