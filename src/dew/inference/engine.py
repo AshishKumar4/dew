@@ -405,9 +405,11 @@ def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) 
                                 zip(jax.tree.leaves(incoming), leaves, strict=True)])
 
 
-TURN = 1e-4
+TURN = 1e-5
 """Seconds a thread that serves waits for Python's lock while programs compile behind it (`_yielding`), in
-place of the interpreter's own 5 ms (`sys.getswitchinterval`)."""
+place of the interpreter's own 5 ms (`sys.getswitchinterval`). Beside a thread that never waits, 64 rows on an
+H100 took 4.2 to 5.7 ms a step by it, 5.6 to 7.8 by a tenth of a millisecond and 78 to 113 by the
+interpreter's own, against 3.6 alone."""
 
 _compiling_behind: list[float] = []
 """The interpreter's own switch interval, once for each compile behind a server's steps now running."""

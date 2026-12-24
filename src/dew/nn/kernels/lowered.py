@@ -157,9 +157,8 @@ class _Functions:
     def _visit(self, op: ir.Operation, steps: list, count: float) -> float:
         name = op.name
         callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call" else None
-        is_rime = (name == "stablehlo.composite" and "name" in op.attributes
-                   and ir.StringAttr(op.attributes["name"]).value.startswith("rime."))
-        if not self.calls_only or callee is not None or name == "stablehlo.custom_call" or is_rime:
+        if (not self.calls_only or callee is not None or name == "stablehlo.custom_call"
+                or rime_launch(op) is not None):
             steps.append((op, count, callee))
         if len(op.regions) == 0:
             if not self.weighted or self.every_branch:
@@ -284,13 +283,19 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
     def call(operation: ir.Operation) -> T | None:
         if operation.name == "stablehlo.custom_call":
             return read(ir.StringAttr(operation.attributes["call_target_name"]).value, operation)
-        if operation.name == "stablehlo.composite" and "name" in operation.attributes:
-            comp_name = ir.StringAttr(operation.attributes["name"]).value
-            if comp_name.startswith("rime."):
-                return read(comp_name, operation)
-        return None
+        launch = rime_launch(operation)
+        return None if launch is None else read(launch, operation)
 
     return _read(lowered, call, unrun=unrun, every_branch=every_branch, weighted=weighted, calls_only=True)
+
+
+def rime_launch(operation: ir.Operation) -> str | None:
+    """The name of the Rime launch `operation` is (a `rime.*` `stablehlo.composite`, which `librime_xla`
+    lowers to its kernel's custom call), None for any other operation."""
+    if operation.name != "stablehlo.composite":
+        return None
+    name = ir.StringAttr(operation.attributes["name"]).value
+    return name if name.startswith("rime.") else None
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
@@ -354,7 +359,7 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     """The `KernelCall` of a custom call or `rime.*` composite `operation` to `target`, None for one that
     runs no matmul (`instrumentation.custom_call_kind`): `kernel_calls`' each, and each a compile compiles
     alone (`compiled_alone`)."""
-    if operation.name == "stablehlo.composite" and target.startswith("rime."):
+    if rime_launch(operation) is not None:
         attrs = (str(operation.attributes["composite_attributes"])
                  if "composite_attributes" in operation.attributes else "{}")
         return KernelCall(

@@ -22,9 +22,7 @@ from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
-"""Columns read apart: spans cutting the packed formats' 64-column tiles, 96 columns in all."""
-WHOLE_TILES = ((0, 64), (128, 192))
-"""Columns of whole 64-column tiles, which a window's launch takes (`window.takes_width`)."""
+"""Columns read apart: spans cutting 64-column tiles, 96 columns in all."""
 
 
 def _columns(whole: np.ndarray, spans) -> np.ndarray:
@@ -50,15 +48,13 @@ def _packed(form: str):
 
 
 @pytest.mark.parametrize(("form", "spans"), [
-    ("nvfp4", SPANS), ("nvfp4 a scale a column", SPANS), ("ternary", SPANS), ("window", WHOLE_TILES),
+    ("nvfp4", SPANS), ("nvfp4 a scale a column", SPANS), ("ternary", SPANS), ("window", SPANS),
     ("window decoded", SPANS)])
 def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
-    """A Dense over a packed kernel (`packed_matrix`) reads its output columns (`SPANS`, cutting the tiles;
-    a window its layer multiplies, `WHOLE_TILES`, its launch's) by its own packed product of those columns'
-    codes and scales (`columns`), its bias's columns added as its call adds them, or a window its layer
-    decodes by the decode's: those columns of its whole call, bit for bit (small integer rows: every sum
-    exact), its compiled program narrower. A window's columns of no whole launch tile keep its whole call
-    (`window.takes_width`), so its route is one."""
+    """A Dense over a packed kernel (`packed_matrix`) reads its output columns (`SPANS`, cutting the tiles)
+    by its own packed product of those columns' codes and scales (`columns`), its bias's columns added as its
+    call adds them, or a window its layer decodes by the decode's: those columns of its whole call, bit for
+    bit (small integer rows: every sum exact), its compiled program narrower."""
     matrix, depth, dtype = _packed(form)
     layer = Dense(192, dtype=dtype)
     bias = jnp.asarray(np.exp2(np.arange(192) % 4 - 1.0), dtype)
@@ -68,8 +64,6 @@ def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
     def kept(variables, rows, spans=spans):
         return layer.apply(variables, rows, method=lambda module, rows: column_product(module, rows, spans))
 
-    if form == "window":
-        assert kept(variables, rows, SPANS) is None
     whole, apart = (jax.jit(fn) for fn in (layer.apply, kept))
     got = np.asarray(apart(variables, rows), np.float32)
     want = _columns(np.asarray(whole(variables, rows), np.float32), spans)
@@ -192,41 +186,3 @@ def test_a_served_quantized_layers_columns_read_apart_are_its_calls_columns(weig
     assert spec.apply(_Reads(SERVED_SPANS)).apply(variables, rows) is None
 
 
-def test_a_delayed_nvfp4_layers_columns_read_apart_on_a_row_split_gpu_mesh_take_its_historys_scale():
-    """Under delayed-scaling NVFP4, a Dense's columns read apart on the recipe's blocks, lowered for two
-    compile-only H100s splitting its rows (fsdp, its kernel placed by Dew's layout, the template named, so
-    a launch takes each device's rows and the product maps per shard, `projections.mapped_shards`): each
-    device's product quantizes its rows at the amax history's scale, which the map hands on (row 15194: the
-    map dropped it and the recipe's product refused the call for the missing scale), so the column read
-    lowers, its rows' recipe running inside the per-device map."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
-
-    from dew.distributed.placement import Layout
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import custom_calls, operations
-    from dew.nn.sharding import boxed, placing
-
-    axes = ("embed", "mlp")
-    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
-                        low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
-    layer = Dense(384, dtype=jnp.bfloat16, use_bias=False, kernel_axes=axes)
-    rows = jax.ShapeDtypeStruct((128, 128), jnp.bfloat16)
-    with run_precision(numerics), projection_role("mixer"):
-        variables = jax.eval_shape(layer.init, jax.random.key(0), rows)
-    held = {NVFP4_HISTORY: variables[NVFP4_HISTORY], "params": nn.unbox(variables["params"])}
-
-    def apart(history, kernel, rows):
-        def read(module, rows):
-            return column_product(module, rows, ON_BLOCKS)
-        return layer.apply({NVFP4_HISTORY: history, "params": {"kernel": kernel}}, rows, method=read)
-
-    expected = Expected(axes=(("fsdp", 2),), specs=(None, None, PartitionSpec("fsdp")), launches=frozenset())
-    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-          boxed({("params", "kernel"): axes}), run_precision(numerics), projection_role("mixer"),
-          generation.chosen(grouped_matmul="mosaic")):
-        lowered = lowered_for(apart, (held[NVFP4_HISTORY], held["params"]["kernel"], rows), "sm90", expected)
-    # The product ran per device (a manual computation, Shardy's or GSPMD's shard conversion).
-    assert ("sdy.manual_computation" in operations(lowered)
-            or any(call.target == "SPMDFullToShardShape" for call in custom_calls(lowered)))

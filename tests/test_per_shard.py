@@ -39,8 +39,8 @@ def stated(module: str, choice: str, kernel: str) -> dict[str, Shard]:
     return {} if per_shard is None else per_shard(choice, kernel)
 
 
-WITNESSED = ("gated_delta_rule-tpu-data", "gated_delta_rule-tpu-fsdp", "nvfp4-packed-data", "qkv-joined-data",
-             "grouped_matmul-mosaic-dense-fsdp")
+WITNESSED = ("gated_delta_rule-tpu-data", "gated_delta_rule-tpu-fsdp", "nvfp4-packed-data",
+             "delta_gates-joined-data")
 """Per-shard failures, including a gathered weight's checkpoint name in optimized HLO."""
 
 

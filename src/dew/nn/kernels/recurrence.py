@@ -884,8 +884,10 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
     (`templates.recurrence.step.steps`), the state read once whatever `S` and, with `last`, written once,
     else a launch a token, each token's bits `step`'s either way; without `outputs` (a fold, `last`), the
     output None, which the launch neither norms nor stores. Rime's staged step takes them first where it
-    admits them, unless the template is named (`kernel` 'step', as `step` names it). Bound as `step` is, its
-    meaning `step_reference` a token at a time."""
+    admits them, unless the template is named (`kernel` 'step', as `step` names it); with Rime's decode named
+    (`kernel` 'rime') a call its staged step does not take steps a token at a time on Rime's plain step, the
+    form its selector admitted (a width-one verify's), not the template. Bound as `step` is, its meaning
+    `step_reference` a token at a time."""
     if hooks.ranks > 1:
         raise NotImplementedError(f"decode tokens of {hooks.ranks} ranks: a token's step takes one op token, "
                                   "its ranks the caller's (Mamba-3's `step_mamba3`)")
@@ -919,14 +921,17 @@ def steps(hooks: Hooks, operands: Step, *, dtype=None, last: bool = False, outpu
 def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool, outputs: bool,
                     kernel: str | None) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launches of `given`: one over every token where Rime's staged step takes them
-    (`_rime_staged`, unless the template is named, `kernel` 'step') or a program's shared memory holds its
-    block of the state (`_held_whole`), else a launch a token (`_in_turn`) on the named kernel."""
+    (`_rime_staged`, unless the template is named, `kernel` 'step') or, Rime's decode not named, a program's
+    shared memory holds its block of the state (`_held_whole`), else a launch a token (`_in_turn`) on the
+    named kernel."""
     staged = None if kernel == 'step' else _rime_staged(hooks, _staged_call(hooks, given), dtype, last=last,
                                                          outputs=outputs)
-    if staged is not None or _held_whole(hooks, given):
+    if staged is not None or (kernel != 'rime' and _held_whole(hooks, given)):
         return _launched(hooks, given, dtype=dtype, tokens=True, last=last, outputs=outputs, staged=staged)
-    return _in_turn(functools.partial(_launched, hooks, dtype=dtype, outputs=outputs, kernel=kernel), given,
-                    last=last, outputs=outputs)
+    # A token at a time on the named kernel: Rime's plain step writes its token's output whatever the call
+    # reads of it (a fold reads none).
+    one = functools.partial(_launched, hooks, dtype=dtype, outputs=outputs or kernel == 'rime', kernel=kernel)
+    return _in_turn(one, given, last=last, outputs=outputs)
 
 
 def _in_turn(stepped, operands: Step, *, last: bool = False,

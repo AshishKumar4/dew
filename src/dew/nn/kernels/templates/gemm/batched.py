@@ -65,8 +65,8 @@ def _folded_hook(hook: Callable | None, arrays: tuple, axes_of: tuple, batched: 
 def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, args: tuple, *,
                    element_fn: Callable | None = None, named: bool = False, dense: bool = True):
     """Execute an unfoldable vmapped GEMM preserving named dispatch:
-    - Named `cutlass` / `xla` run through `dispatch_fn` so CUTLASS FFI sequential batching (row 4389) and
-      route selection stay active (raising `KernelRefused` when the named route refuses the call).
+    - Named `xla` runs through `dispatch_fn` so route selection stays active (raising `KernelRefused` when
+      the named route refuses the call).
     - Non-batchable forced kernels (`mosaic`) run the named kernel once a batch
       element (`lax.map` of `element_fn`, the batched call itself where given, so an enclosing vmap batches
       each element's call by this rule again: a nested vmap over a side alone), as the unmapped calls run,
@@ -78,7 +78,7 @@ def _unfolded_vmap(dispatch_fn: Callable, portable_fn: Callable, in_batched, arg
 
     in_axes = jax.tree.map(lambda batched: 0 if batched else None, tuple(in_batched))
     chosen = selection.forced(generation.Choice.GROUPED_MATMUL)
-    batchable = dense and not named and chosen in ('cutlass', 'xla')
+    batchable = dense and not named and chosen == 'xla'
     if batchable:
         mapped = jax.vmap(dispatch_fn, in_axes=in_axes)(*args)
     elif chosen is not None or named or not dense:
@@ -147,21 +147,21 @@ def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callab
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                   joined, beside, chained):
+                   beside):
         return dispatch_fn(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
-                           scatter, joined, beside, chained)
+                           scatter, beside)
 
     @dispatched.def_vmap
     def vmap_rule(axis_size: int, in_batched, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
-                  paired, first, gather, scatter, joined, beside, chained):
+                  paired, first, gather, scatter, beside):
         args = (lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                joined, beside, chained)
+                beside)
         if not any(jax.tree.leaves(in_batched)):
             plain_out = dispatch_fn(*args)
             return plain_out, jax.tree.map(lambda _: False, plain_out)
         lhs_b, rhs_b, sizes_b, pro_b, epi_b, *_ = in_batched
         if (dense and not sizes_b and not named and paired is None and first is None and gather is None
-                and scatter is None and joined is None and not beside and not chained):
+                and scatter is None and not beside):
             rows_each = lhs.shape[1] if lhs_b else lhs.shape[0]
             fold = functools.partial(_folded_hook, axis_size=axis_size, rows_each=rows_each)
             before = fold(prologue, prologue_arrays, prologue_axes, tuple(pro_b))

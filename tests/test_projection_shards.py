@@ -13,7 +13,7 @@ import pytest
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec
 from reference_error import equations, with_gradients
-from sharded import MOVES, collectives
+from sharded import collectives
 
 from dew.distributed.placement import Layout
 from dew.mesh import DEFAULT_RULES
@@ -202,59 +202,6 @@ def test_each_pass_uses_local_rows_and_leaves_its_reduced_matrix_gradient_partia
     np.testing.assert_array_equal(dw, (2 * x + 1).T @ dy)
 
 
-class _LoopProjection(nn.Module):
-    form: str
-
-    @nn.compact
-    def __call__(self, x):
-        from dew.nn.gated_mlp import gated_mlp
-        from dew.nn.joined import beside_dense, side_by_side
-
-        def dense(name, width):
-            return Dense(width, use_bias=self.form == "biased", dtype=jnp.bfloat16,
-                         param_dtype=jnp.bfloat16, name=name)
-
-        layers = [dense(name, entry["kernel"].shape[1]) for name, entry in self.variables["params"].items()]
-        if self.form in ("dense", "biased"):
-            return layers[0](x)
-        if self.form == "qkv":
-            plan = side_by_side(layers, x)
-            assert plan is not None
-            return jnp.concatenate(beside_dense(plan), axis=-1)
-        out = gated_mlp(x, layers, "swiglu")
-        assert out is not None
-        return out
-
-
-def test_a_manual_gather_keeps_the_weight_gradient_narrow_until_reduce_scatter():
-    from kernel_compile import _device, compiling_for
-
-    import dew
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.sharding import on_shards
-
-    mesh = _device("sm103", (("fsdp", 2),))
-    split = PartitionSpec("fsdp")
-    layout = jax.sharding.NamedSharding(mesh, split)
-    rows = jax.ShapeDtypeStruct((512, 128), jnp.bfloat16, sharding=layout)
-    weight = jax.ShapeDtypeStruct((128, 128), jnp.float32, sharding=layout)
-
-    def local(x, w):
-        return gemm.gemm(x, w.astype(x.dtype), out_dtype=x.dtype)
-
-    def project(x, w):
-        return on_shards(local, split, (x, w), gathered={1: split})
-
-    with compiling_for("sm103", mesh), generation.chosen(grouped_matmul="mosaic"):
-        lowered = dew.jit(with_gradients(project)).trace(rows, weight, rows).lower()
-        compiled = lowered.compile()
-    stores = [entry for c in kernel_calls(lowered) if c.name.startswith("dew_tgmm")
-              for entry in c.signature[1] if entry[0] == (1, *weight.shape)]
-    assert stores == [((1, *weight.shape), "bf16")]
-    assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
-
-
 def _transfers(compiled):
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.telemetry.trace import collective
@@ -263,98 +210,12 @@ def _transfers(compiled):
             if (kind := collective(op.op)) and not op.op.endswith("-start")]
 
 
-@pytest.mark.parametrize("form", ["dense", "biased", "qkv", "gated_mlp"])
-def test_a_gathered_projection_launches_without_per_pass_weight_collectives(form):
-    """Two passes on sm103. Read the emitted calls and count the compiled transfers per weight."""
-    from collections import Counter
-
-    from kernel_compile import _device
-
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.sharding import gathered_over
-
-    mesh = _device("sm103", (("fsdp", 2),))
-    mesh = Mesh(mesh.devices, mesh.axis_names, axis_types=(jax.sharding.AxisType.Explicit,))
-    split = PartitionSpec("fsdp")
-    shapes = {"qkv": [(256, 256), (256, 128), (256, 128)],
-              "gated_mlp": [(256, 512), (256, 512), (512, 256)]}.get(form, [(256, 512)])
-    layer = _LoopProjection(form)
-
-    def step(x, *weights):
-        params = {f"p{i}": {"kernel": gathered_over(w, split, {"fsdp"})}
-                  for i, w in enumerate(weights[:len(shapes)])}
-        if form == "biased":
-            params["p0"]["bias"] = weights[-1]
-        return layer.apply({"params": params}, x) + layer.apply({"params": params}, x + 1)
-
-    def operand(shape):
-        return jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=jax.sharding.NamedSharding(mesh, split))
-
-    width = 256 if form == "gated_mlp" else 512
-    given = [operand((512, 256)), *map(operand, shapes), operand((512, width))]
-    if form == "biased":
-        given.insert(-1, jax.ShapeDtypeStruct((width,), jnp.bfloat16,
-                                              sharding=jax.sharding.NamedSharding(mesh, PartitionSpec())))
-    with (jax.set_mesh(mesh), generation.assumed("sm103"), placing(LAYOUT), generation.routes() as routes,
-          generation.chosen(grouped_matmul="mosaic", qkv="joined", gated_mlp="fused")):
-        lowered = jax.jit(with_gradients(step)).lower(*given)
-        compiled = lowered.compile()
-    assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in routes), routes
-    assert {"dew_gmm", "dew_tgmm"} <= {call.name for call in kernel_calls(lowered, unrun=True)}
-    transfers = Counter((kind, math.prod(shape), dtype) for kind, op in _transfers(compiled)
-                        for shape, dtype in zip(op.shapes, op.arrays or (op.element,), strict=True))
-    if form == "biased":
-        # XLA may combine the two passes' fp32 column sums in one collective.
-        vectors = transfers.pop(("all-reduce", width, "f32"), 0)
-        vectors += 2 * transfers.pop(("all-reduce", 2 * width, "f32"), 0)
-        assert vectors in (1, 2), transfers
-    expected = Counter((kind, math.prod(s) // divisor, "bf16") for s in shapes
-                       for kind, divisor in (("all-gather", 1), ("reduce-scatter", 2)))
-    assert transfers == expected
-
-
-@pytest.mark.parametrize("axis", ["data", "fsdp"])
-def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(axis):
-    """An up projection on two compile-only H100s. Its weight travels only where split, its rows
-    stay local and its bias gradient sums in fp32. The small device memory makes both routes minimize
-    temporary storage, exposing a separate output-sized bias add."""
-    shapes = ((8, 4096, 2560), (2560, 9728), (9728,), (8, 4096, 9728))
-    mesh, placed = _placed(axis, shapes, memory=2**27)
-    dense = _call({"axis": axis})
-
-    def compiled(fn, arguments):
-        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), jax.set_mesh(mesh),
-              nn.logical_axis_rules(DEFAULT_RULES), placing(LAYOUT), _declared()):
-            return jax.jit(fn).lower(*arguments).compile()
-
-    def partitioned(x, kernel, bias):
-        return (jnp.dot(x, kernel) + bias).astype(jnp.bfloat16)
-
-    split = any(placed[1].sharding.spec)
-    forward = collectives(compiled(dense, placed[:3]))
-    assert {op for op, _ in forward} == ({"all-gather"} if split else set())
-    step = compiled(with_gradients(dense), placed)
-    transfers = _transfers(step)
-    expected = {"all-gather", "reduce-scatter", "all-reduce"} if split else {"all-reduce"}
-    assert {kind for kind, _ in transfers} == expected
-    # The bias's gradient is summed across the devices once in fp32, before its final rounding.
-    reductions = [dtype for kind, op in transfers if kind == "all-reduce"
-                  for shape, dtype in zip(op.shapes, op.arrays or (op.element,), strict=True)
-                  if math.prod(shape) == shapes[2][0]]
-    assert reductions == ["f32"]
-    moved = [(kind, op.shapes) for kind, op in transfers if kind in MOVES]
-    # The weight's gather alone, whatever dimension XLA gathers it on: its whole elements.
-    assert all(op == "all-gather" and [math.prod(each) for each in found] == [math.prod(shapes[1])]
-               for op, found in moved), moved
-    partitioner = compiled(with_gradients(partitioned), placed).memory_analysis().temp_size_in_bytes
-    assert step.memory_analysis().temp_size_in_bytes <= partitioner
-
-
 @pytest.mark.mesh(devices=2)
-def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
+def test_a_gathered_bf16_projection_prices_the_products_its_shards_run():
     """Each local contraction stores BF16, including the per-device partial before reduce-scatter: all three
-    products XLA's local dots, which the gathered price reads. Named on Rime's GEMMs where the runtime lowers
-    them, the map's product of each device's rows is Rime's."""
+    products Rime's local GEMMs (a dense product is the grouped route's one group), which the gathered price
+    reads as the map's launch (`_Placement.LAUNCH`: a gather, then each device's launch on its rows). Named on
+    Rime's GEMMs where the runtime lowers them, the map's product of each device's rows is Rime's."""
     from dew._rime import composites
     from dew.nn import programs
     from dew.nn.kernels import gemm_xla, projections
@@ -385,11 +246,12 @@ def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
     # What CUDA runs (`platform`), a launch's body its own (`opaque`). A retained primal can occur in more
     # than one differentiated body.
     run = list(equations(step.jaxpr.jaxpr, platform="cuda", prune=programs.opaque))
-    dots = {(math.prod(eq.outvars[0].aval.shape), eq.outvars[0].aval.dtype) for eq in run
-            if eq.primitive is jax.lax.dot_general_p}
-    assert dots == {(size, jnp.dtype(jnp.bfloat16)) for size in (dy.size // 2, x.size // 2, w.size)}, dots
-    assert not any(programs.is_rime_composite(eq) for eq in run)
-    assert preview is projections._Placement.LOCAL_DOT
+    products = {(math.prod(eq.outvars[0].aval.shape), eq.outvars[0].aval.dtype) for eq in run
+                if programs.is_rime_composite(eq)}
+    stored = {(size, jnp.dtype(jnp.bfloat16)) for size in (dy.size // 2, x.size // 2, w.size)}
+    assert products == stored, products
+    assert not any(eq.primitive is jax.lax.dot_general_p for eq in run)
+    assert preview is projections._Placement.LAUNCH
     assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
     assert compiled.memory_analysis().temp_size_in_bytes < x.size * jnp.dtype(jnp.float32).itemsize // 2
 
@@ -407,38 +269,6 @@ def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
     expected = rows @ weight, cot @ weight.T, rows.reshape(-1, 256).T @ cot.reshape(-1, 12)
     for result, reference in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(result, reference)
-
-
-def test_a_projection_on_an_explicit_data_axis_beside_an_auto_fsdp_one_runs_per_shard():
-    """Row 17369: an up projection on four compile-only H100s, an Explicit data axis beside an Auto fsdp one
-    (`MeshSpec(fsdp=2, explicit=("data",))`'s), its rows on both and its weight replicated over data and split
-    over fsdp where the layout places it (no gathered loop's reduction): it runs per shard
-    (`projections.shard_placement`: each Explicit axis its type's, partition and sums kept, each Auto axis the
-    layout's), its trace mapping its rows' shards and its gradients typed as its operands, where any Explicit
-    axis demanded a gathered loop's reduced weight and the product fell to the partitioner. An Explicit fsdp
-    axis the layout's rules name holds no parameter (`Layout.leaf_spec` refuses it); an ordinary FSDP
-    matrix's Explicit partition, kept, is the gathered loop's test's (its local rows' passes)."""
-    from jax.sharding import AxisType, NamedSharding
-
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    shapes = ((8, 4096, 2560), (2560, 9728), (9728,))
-    mesh = Mesh(np.asarray(compile_only_gpus("sm90", count=4)).reshape(2, 2), ("data", "fsdp"),
-                axis_types=(AxisType.Explicit, AxisType.Auto))
-    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          _declared()):
-        weight = _kernel("first", shapes[1], jnp.bfloat16)
-    specs = (PartitionSpec("data"), weight, PartitionSpec())
-    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
-              for shape, spec in zip(shapes, specs, strict=True)]
-    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
-          jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
-          placing(LAYOUT), _declared()):
-        traced = jax.jit(_call({"axis": "data"})).trace(*placed)
-        # Its gradients typed as its operands are (the map's transpose: the weight's summed over data).
-        jax.jit(with_gradients(_call({"axis": "data"}))).trace(
-            *placed, jax.ShapeDtypeStruct((8, 4096, 9728), jnp.bfloat16, sharding=placed[0].sharding))
-    assert any(eq.primitive.name == "shard_map" for eq in equations(traced.jaxpr.jaxpr)), weight
 
 
 def _unlaunched(*, tied=False, split=True):

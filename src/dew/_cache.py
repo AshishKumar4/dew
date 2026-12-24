@@ -745,8 +745,7 @@ regions, a discovery's fusible products), each beside how it collects (`Collecti
 from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects, never on
 its collection (`collecting_as_stated`), and collects apart (`collected_apart`), each entry's receipt
 collected again wherever its held trace is taken (`collect_again`, `dew.algebra.fusion.Recorded.replay`),
-its first time too: no held trace keeps another trace's values (a block reading a trace's own, a weighing's
-bound calls, `KERNEL_BOUND`, keys on its collection's identity, and so traces afresh)."""
+its first time too: no held trace keeps another trace's values."""
 
 COLLECTS = "collecting"
 """What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
@@ -817,73 +816,11 @@ def collectors_key() -> tuple:
     return tuple(context for context in COLLECTING if _held_by(context) is not None)
 
 
-def binding() -> bool:
-    """Whether a block around this trace collects the calls its traces bind (`KERNEL_BOUND`'s live bindings,
-    values of the trace that makes them, which no held trace replays): each of `collectors_key`'s held
-    traces is then made afresh, held by none, so every call of it binds where it is made."""
-    return _held_by(KERNEL_BOUND) is not None
-
-
 def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:
     """What a held trace collected apart (`collected_apart`) collected into each context collecting here."""
     for context, made in collected:
         if (held := _held_by(context)) is not None:
             _listed(context, held).extend(made)
-
-
-KERNEL_WEIGHED = _context(None)
-"""The collection a `dew.nn.kernels.grouped_matmul` weighing block records the calls a dispatch selects for
-into, as data (`grouped_matmul.Weighed`): JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s,
-so a product traced before (a fusion pass's bare product, weighed for its residency) traces, and records,
-again, and a trace in another thread records into it too (`carried`); a held trace keys on whether one
-collects, and collects its facts again (`collecting`)."""
-
-KERNEL_BARE = _context(None)
-"""The collection a `dew.nn.kernels.grouped_matmul.bare_facts` block records each call's Mosaic binding's
-tile into, whatever launch the call selects (`grouped_matmul.Weighed`): what a hooked launch's residency is
-judged against (`fused_gemm.hooked_resident`'s bare product), a held trace keying on whether one collects
-and collecting its facts again (`collecting`), as `KERNEL_WEIGHED`'s."""
-
-KERNEL_BOUND = _context(None)
-"""The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
-into as they are bound (their templates' bindings, hooks and closures, values of the trace that made them),
-its list its `found`: no held trace keeps them, so a held trace is made afresh where a block reads them
-(`binding`), its calls bound apart and into the block only where its trace is accepted (`bound_apart`)."""
-
-
-@contextlib.contextmanager
-def bound_into(collection) -> Iterator[list]:
-    """A block whose traces bind into `collection` (`KERNEL_BOUND`, its list its `found`), yielding that list:
-    the collection, which JAX's trace caches key on and so keep past the block, holds none of its calls after
-    it, its list detached on every exit, the yielded list still the block's to read (a weighing's,
-    `dew.nn.kernels.grouped_matmul.weighed`; a trace's apart, `bound_apart`)."""
-    try:
-        with KERNEL_BOUND(collection):
-            yield collection.found
-    finally:
-        collection.found = []
-
-
-@contextlib.contextmanager
-def bound_apart() -> Iterator[list]:
-    """A block whose traces bind apart from a block around it reading the calls its traces bind
-    (`KERNEL_BOUND`): a fresh collection of its type in it (`bound_into`), the calls it bound the yielded
-    list's after it, bound into the block around only where its trace is accepted (`bind_again`,
-    `dew.algebra.fusion.Recorded.replay`: a probe of a region's types binds nothing a program emits)."""
-    found: list = []
-    if (held := _held_by(KERNEL_BOUND)) is None:
-        yield found
-        return
-    with bound_into(type(held)()) as calls:
-        yield found
-    found.extend(calls)
-
-
-def bind_again(bound: tuple) -> None:
-    """The calls a trace accepted where a program is written bound apart (`bound_apart`), bound into the block
-    reading the calls its traces bind here."""
-    if (held := _held_by(KERNEL_BOUND)) is not None:
-        held.found.extend(bound)
 
 
 READ_AS_FACTS: set[contextvars.ContextVar] = set()
@@ -925,11 +862,7 @@ def unrecorded() -> Iterator[None]:
     whose launches and routes are its caller's to record (a portable walk under its dispatch's receipt) keys
     alike under every receipt around it, so one cached trace serves them all, where each receipt's identity
     traced it again (row 6740). A trace that records launches or routes of its own is not one to run here: its
-    records would be dropped. A weighing's collection (`KERNEL_WEIGHED`) stays, in the trace's key too
-    (`dew.nn.kernels.options.trace_context`): a product traced outside a weighing traces again within it,
-    where a key without it reused the trace and weighed none of its calls (a fused epilogue's neighbours
-    priced as costing its launch nothing); a trace held apart keys on whether one collects and collects its
-    calls again where taken (`collecting`)."""
+    records would be dropped."""
     with KERNEL_SEEN(None), KERNEL_ROUTES(()):
         yield
 
@@ -959,10 +892,8 @@ def trial() -> Iterator[None]:
     `certified`): a pass weighing a region's forms (`dew.algebra.fusion`'s `weighed`), a recognizer's probe
     of a call, a route asking whether a launch keeps its tile; their launches certify nothing, a program
     tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
-    never takes a trial's trace and its launches uncertified; no price's or kernel's name's. Its calls bind
-    nothing a block reading a program's bindings reads (`KERNEL_BOUND`): a trial's launch is no program's,
-    the program's own trace binding each it emits."""
-    with KERNEL_TRIAL("trial"), KERNEL_BOUND(None):
+    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
+    with KERNEL_TRIAL("trial"):
         yield
 
 
@@ -1288,8 +1219,8 @@ OFFLOADED = _context((), priced=False)
 as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
 shift."""
 
-RECORDING = (KERNEL_SEEN, KERNEL_ROUTES, KERNEL_WEIGHED, KERNEL_BARE, KERNEL_BOUND)
-"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`, the weighings): JAX
+RECORDING = (KERNEL_SEEN, KERNEL_ROUTES)
+"""The contexts a trace records into (`KERNEL_SEEN`, `KERNEL_ROUTES`): JAX
 keys its trace caches on their values' identities so a cached trace records again, and the program is the
 same under any of them, as the persistent cache's key reads none."""
 

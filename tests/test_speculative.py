@@ -280,6 +280,34 @@ def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(
 
 
 @attending("reference")
+def test_a_width_one_verify_with_rimes_decode_named_steps_on_the_step_its_selector_admitted():
+    """A staged verify one token wide (`Speculative.schedule` choosing a block of one at two rows) of a gated
+    delta net whose fp32 state's values are 512 wide, Rime's decode named on an H100: its token steps on
+    Rime's plain step (`rime.recurrence_step`), the form its decode selector admitted
+    (`linear._rime_decode_plan`), once a layer, and on no template step (`recurrence.steps`' kernel carried
+    into its launch)."""
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
+
+    mixer = GatedDeltaNetMixer(linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+                               linear_value_head_dim=512, linear_conv_kernel_dim=4)
+    model, rows = predictor(mixer=mixer), 2
+    prompts = jnp.ones((rows, 3), jnp.int32)
+    with generation.assumed("sm90"), generation.chosen(delta_decode="rime", gated_delta_rule="xla"):
+        params = jax.eval_shape(model.init, jax.random.key(0), prompts)
+        state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(prompts),
+                                                            decode_ops(model, params, 0, None))[0], params)
+        states = {leaf.dtype for leaf in jax.tree.leaves(state.cache) if leaf.ndim == 4}
+        assert states == {jnp.dtype("float32")}, states
+        lowered = jax.jit(functools.partial(staged_verify, model)).trace(
+            params, state, jnp.zeros((rows, 1), jnp.int32)).lower(lowering_platforms=("cuda",))
+    steps = [(call.kind, call.name, times) for call, times in kernel_launches(lowered)
+             if call.name.startswith("recurrence_step") and call.kind in ("rime", "mosaic_gpu")]
+    assert {(kind, name) for kind, name, _ in steps} == {("rime", "recurrence_step")}, steps
+    assert sum(times for *_, times in steps) == model.num_layers, steps
+
+
+@attending("reference")
 def test_a_block_across_a_longrope_change_answers_each_token_as_the_walk_does():
     """A stretch verified from before LongRoPE's change to past it answers each of its tokens as the walk a
     token at a time does: the one that reaches the change at the short table over the cache as it stands,
@@ -753,15 +781,22 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    # Every other launch a decode token runs, the verify runs: the same kernel over the same arrays, but a
-    # launch over the call's token rows (a layer's SiLU product on Rime), which reads its `block` tokens a
-    # row where the token read one, the same kernel.
+    # Every other launch a decode token runs, the verify runs: the same kernel over the same arrays, a launch
+    # reading the call's token rows (a layer's SiLU product on Rime) over its `block` tokens a row where the
+    # token's read one, each of the token's launches matched by its own one of the verify's.
+    def per_call(call):
+        name, ir, (reads, writes) = call
+
+        def tokens_of(arrays):
+            return tuple(((rows * block, *shape[1:]) if shape[:1] == (rows,) else shape, dtype)
+                         for shape, dtype in arrays)
+
+        return name, ir, (tokens_of(reads), tokens_of(writes))
+
     others = token - collections.Counter(reading(token, states | histories | filters))
-    rowed = collections.Counter(call for call in others.elements()
-                                if any(shape[0] == rows for shape, _ in call[2][0]))
-    assert staged >= others - rowed, listed
-    assert (collections.Counter(name for name, _, _ in staged.elements())
-            >= collections.Counter(name for name, _, _ in rowed.elements())), listed
+    expected = collections.Counter(per_call(call) if any(shape[:1] == (rows,) for shape, _ in call[2][0])
+                                   else call for call in others.elements())
+    assert staged >= expected, listed
 
 
 @pytest.mark.parametrize("valid, segments", [

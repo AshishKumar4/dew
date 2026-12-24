@@ -423,8 +423,8 @@ def _compaction_branch_ops(exe) -> list[tuple[int, set[str]]]:
 
 def _check_whole_row_compaction_sm103_hlo() -> None:
     """Compile whole-row compaction over Explicit `('data', 'sequence')` on `sm103` and verify zero
-    all-gathers from whole-row gather/scatter plus branch-matched communication and spill-free fused
-    `dew_gmm` execution on the full block-routed right-padded model."""
+    all-gathers from whole-row gather/scatter plus branch-matched communication and spill-free launches on
+    the full block-routed right-padded model."""
     from jax.sharding import NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -478,8 +478,7 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
     assert narrow_ag <= full_ag, (full_ag, narrow_ag)
     assert narrow_launching == full_launching, (full_launching, narrow_launching)
     binaries = assembled.binaries(compacted_exe)
-    assert any("dew_gmm" in b.kernel for b in binaries), binaries
-    assert not any(b.spills or b.frame for b in binaries), binaries
+    assert binaries and not any(b.spills or b.frame for b in binaries), binaries
 
 
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():

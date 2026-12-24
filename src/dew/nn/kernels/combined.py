@@ -149,9 +149,8 @@ def slot_gradients(product, operand, scales, weights_dtype):
 
 def routed_weights(per_slot: jax.Array, combined: Combined) -> jax.Array:
     """Each route's weight's cotangent (`[tokens, top_k]`) from its slot's (`per_slot`, `[slots]` in the
-    product's row order: its row of the input gradient's product against the operand's, summed at the
-    working width), at its token's place (`Combined.table`), rounded once to the weights' dtype: `pulled`'s,
-    and an input gradient's epilogue's summed by its blocks (`gemm_route.combined_pulled`)."""
+    product's row order: its row of the input gradient's product against the operand's, summed at the working
+    width), at its token's place (`Combined.table`), rounded once to the weights' dtype: `pulled`'s."""
     return per_slot[combined.table.ravel()].reshape(combined.table.shape).astype(combined.weights.dtype)
 
 

@@ -12,7 +12,7 @@ from attention_oracle import attention_terms, kept, traced_attention_terms
 from flax import linen as nn
 from generation_support import here
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import FEWEST_SEEDS, assert_as_exact, assert_within_roundings, equations, with_gradients
+from reference_error import FEWEST_SEEDS, assert_as_exact, assert_rows_near, equations, with_gradients
 from sharded import MOVES, assert_runs_per_shard
 from test_attention_template import DTYPES, KEYS, QUERIES, ROWS, SEEDS, SOFTCAP, arguments, geometry
 
@@ -1123,7 +1123,8 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
     axis of two, under SGD or SGD clipped by QK-Clip (`scale_by_qk_clip`, which asks the step for its
     attention logits' maxima, `max_attention_logits`): its maxima's probe reads every query's keys whole along
     the sequence, so the step trains the variables the same devices' mesh of Auto axes trains (bit for bit on
-    the data axis; within a few fp32 roundings over the sequence axis, whose exchange sums in its own order),
+    the data axis; within a few fp32 roundings of each leaf's scale over the sequence axis, whose exchange
+    sums in its own order),
     where the probe's product of queries and keys each typed on the sequence axis placed its scores there
     twice and the step refused to trace."""
     import optax
@@ -1150,7 +1151,9 @@ def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes
     explicit, auto = trained(MeshSpec(**axes, explicit=MESH_AXES)), trained(MeshSpec(**axes))
     for each, other in zip(explicit, auto, strict=True):
         if axes:
-            assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
+            # The exchange's sums round at the leaf's own scale: 16 fp32 roundings of its largest entry.
+            assert_rows_near(np.reshape(each, (1, -1)), np.reshape(other, (1, -1)),
+                             "a leaf over the sequence axis", scaled=16 * float(np.finfo(np.float32).eps) / 2)
         else:
             np.testing.assert_array_equal(each, other)
 
