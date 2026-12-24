@@ -181,6 +181,20 @@ def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused
         assert not found, (bank, found)
 
 
+def test_a_grouped_product_takes_rimes_gemm_where_x64_is_on():
+    """A bf16 grouped product traced where x64 is on (an fp64 run's mixture beside it) takes Rime's GEMM on a
+    Blackwell, its group bounds int32 as its launch reads them (`grouped_rows.group_offsets`), where x64
+    refused every native product of the call."""
+    rows = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
+    bank = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
+    with (jax.enable_x64(new_val=True), generation.assumed("sm100"), jax.default_matmul_precision("default"),
+          generation.routes() as routes):
+        jax.jit(lambda r, w, s: gemm.gemm(r, w, s, out_dtype=jnp.bfloat16)).trace(rows, bank, sizes).lower()
+    grouped = {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL}
+    assert grouped == {"rime"}, routes
+
+
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     """`gemm.gemm`'s `xla` arm: where a precision level on 16-bit operands is the default product, a stated
     algorithm reaches XLA as stated, not as the default product: `F16_F16_F16` over rows whose sum a float16
