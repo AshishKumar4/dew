@@ -339,7 +339,7 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     """Row 1705: a grouped product's consumers fused into its epilogue (`fuser.fuse` over
     `fused_gemm.product` in fp32: a SiLU of the scaled product plus a residual, cast to bf16), lowered for the
     GPU, write only their bf16 result: the one launch's result is the consumers' bf16 `[rows, N]` output, no
-    operation of the program reads or writes an fp32 `[rows, N]` value (the product's accumulator or
+    operation the program runs reads or writes an fp32 `[rows, N]` value (the product's accumulator or
     anything the consumers compute from it), and compiled for the GPU its temporaries hold less than one
     such value, so none is ever stored to global memory."""
     import kernel_compile
@@ -347,7 +347,7 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     from jax.sharding import AbstractMesh, AxisType
 
     from dew.nn.kernels import fused_gemm
-    from dew.telemetry.instrumentation import custom_call_kind
+    from dew.nn.kernels.lowered import kernel_calls
 
     rows, depth, width = 384, 128, 256
 
@@ -361,14 +361,10 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
     mesh = gpu_mesh(AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,)), generation)
     with assumed(generation), jax.sharding.use_abstract_mesh(mesh):
         lowered = jax.jit(fuser.fuse(fused)).trace(*args).lower(lowering_platforms=("cuda",))
-    calls = custom_calls(lowered)
-    launches = [call for call in calls if custom_call_kind(call.target) in ("triton", "mosaic_gpu")]
-    assert len(launches) == 1, [call.target for call in calls]
-    operations = _operations(lowered)
-    results = [results for _, target, _, results in operations if target == launches[0].target]
-    assert results == [(((rows, width), "bf16"),)], results
+    (launch,) = kernel_calls(lowered)
+    assert launch.signature[1] == (((rows, width), "bf16"),), launch
     wide = ((rows, width), "f32")
-    assert not any(wide in operands + results for _, _, operands, results in operations)
+    assert not any(wide in operands + results for _, _, operands, results in _operations(lowered))
     memory = kernel_compile.lowered_for(fuser.fuse(fused), args, generation).compile().memory_analysis()
     assert memory is not None and memory.temp_size_in_bytes < rows * width * 4, memory
 
@@ -482,13 +478,15 @@ Operation = tuple[str, str, tuple, tuple]
 
 
 def _operations(lowered: jax.stages.Lowered) -> list[Operation]:
-    """Every operation of a lowered program in program order (its StableHLO module's walk, as
-    `dew.nn.kernels.lowered.triton_calls` reads it)."""
+    """Every operation a lowered program runs: its StableHLO entry's walk and each function it calls, once,
+    as `dew.nn.kernels.lowered.kernel_calls` reads them, a Rime launch one operation (its composite: never
+    the decomposition its kernel replaces)."""
     from jax.extend.mlir import ir
 
     from dew.nn.kernels.lowered import typed
 
     found: list[Operation] = []
+    pending = ["main"]
 
     def visit(operation: ir.Operation) -> ir.WalkResult:
         attributes = operation.attributes
@@ -497,13 +495,20 @@ def _operations(lowered: jax.stages.Lowered) -> list[Operation]:
             target = ir.StringAttr(attributes["call_target_name"]).value
         elif "callee" in attributes:
             target = attributes["callee"].value
+            pending.append(target)
         found.append((operation.name, target, typed(operation.operands), typed(operation.results)))
         return ir.WalkResult.ADVANCE
 
     module = lowered.compiler_ir(dialect="stablehlo")
     assert module is not None
     with module.context:
-        module.operation.walk(visit, ir.WalkOrder.PRE_ORDER)
+        functions = {ir.StringAttr(op.attributes["sym_name"]).value: op for op in module.body.operations
+                     if op.operation.name == "func.func"}
+        walked: set[str] = set()
+        while pending:
+            if (name := pending.pop(0)) not in walked:
+                walked.add(name)
+                functions[name].operation.walk(visit, ir.WalkOrder.PRE_ORDER)
     return found
 
 
