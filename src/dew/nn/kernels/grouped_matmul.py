@@ -398,16 +398,17 @@ def product_cases(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_
     return forward, gradient, kernel
 
 
-def _preferred_grouped(case: GroupedCase) -> str | None:
+def _preferred_grouped(case: GroupedCase) -> str:
     """A paired call's products apart (`APART`), a draw's decode rows XLA's product (`_decode_dot`, which
-    beats a launch there); every other call Rime's GEMMs (`RIME`) where they take it, else no preference:
-    XLA's program takes it as the selector's last kernel, never as a preferred one, which a projection reads
-    as a local dot winning its price (`projections._launched_once`) and maps onto each device's rows."""
+    beats a launch there); every other call Rime's GEMMs (`RIME`), whose refusal, where they refuse it, the
+    route states as it takes XLA's program, the selector's last kernel: never XLA preferred, which a
+    projection reads as a local dot winning its price (`projections._launched_once`) and maps onto each
+    device's rows."""
     if case.paired:
         return APART.name
     if _decode_dot(case):
         return XLA.name
-    return RIME.name if RIME.refused(case) is None else None
+    return RIME.name
 
 
 class Apart:
