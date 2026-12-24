@@ -698,14 +698,19 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
 (`projection_requirements`), what its columns share, and, last, a launch that takes it (head review of
 4d6c7a69c F4: the launch asked before the structural refusals), or the run's recipe that takes them alike."""
 
+JOINED = Kernel[BesideCase]('joined', BESIDE_SUPPORTS)
+"""The projections side by side: one recipe product of them, or one launch of their product."""
+
+
 def _preferred_beside(case: BesideCase) -> str:
-    """The projections side by side (`joined`) where something takes their product so, the run's recipe or a
-    launch (`BesideCase.route`), else each its own call (`apart`): no launch takes a pair today."""
-    return 'joined' if case.found.recipe or case.route is not None else 'apart'
+    """The projections side by side (`JOINED`) where it takes them (the run's recipe, or a launch,
+    `BesideCase.route`, asked last after what its columns share), else each its own call (`apart`): no
+    launch takes a pair today."""
+    return JOINED.name if JOINED.refused(case) is None else 'apart'
 
 
-BESIDES = {choice: Op(choice, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS),
-                               Kernel[BesideCase]('apart', (), generic=True)), preferred=_preferred_beside)
+BESIDES = {choice: Op(choice, (JOINED, Kernel[BesideCase]('apart', (), generic=True)),
+                      preferred=_preferred_beside)
            for choice in (Choice.QKV, Choice.GATE_UP)}
 """The side-by-side product's selector of each choice a layer runs projections side by side for (an attention
 layer's query, key and value; a gated MLP's gate and up): the projections side by side where every
