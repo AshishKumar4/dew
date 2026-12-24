@@ -1283,19 +1283,10 @@ class ScaledCase:
 
 def _rime_declined(launch: Callable, *operands) -> Callable[[], str | None]:
     """Why Rime's GEMMs do not take `launch` at `operands` (abstract, `_abstract`), asked when called
-    (`ScaledCase.declined`): the active JAX lowering no Rime composite, no target naming Rime's GPU, or the
-    planner's verdicts on the composites `launch` makes (`composites.declined`); None where they take it."""
+    (`ScaledCase.declined`, `composites.declined_here`); None where they take it."""
+    from dew._rime import composites as rime
 
-    def declined() -> str | None:
-        from dew._rime import composites as rime, rows_dispatch
-
-        if not rime.rime_composites_supported():
-            return "the active JAX build does not lower Rime composites"
-        if (sm := rows_dispatch.target_sm()) is None:
-            return "no target names Rime's GPU"
-        return rime.declined(sm, launch, *operands)
-
-    return declined
+    return functools.partial(rime.declined_here, launch, *operands)
 
 
 def _rime_takes(product: str, kind: str = 'capability') -> selection.Requirement[ScaledCase]:
