@@ -1354,10 +1354,26 @@ class Decide(SavedRunTask, InItsForm):
                                                                               inputs)
 
     @traced_in_its_form
+    def _part_empty(self, variables: Variables, shared: SharedPart, length: int) -> Variables:
+        """An empty decode cache of the shapes and placement `_part_cached` leaves of `shared`, computed by no
+        call: what a padding pass continues where no process of its pool fills a part."""
+        plan, given = self._part_given(variables, shared, length)
+        shapes = jax.eval_shape(functools.partial(type(self.model).part_cached, self.model), variables,
+                                *given)
+        return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype, device=leaf.sharding),
+                            rows_placed(shapes, plan))
+
     def _part_cached(self, variables: Variables, shared: SharedPart, length: int) -> Variables:
         """The decode cache rows over `shared` continue, computed in a call of `length` tokens
         (`DecisionModel.part_cached`), a copy a device its passes' windows split over, each row's placed
         with them."""
+        plan, given = self._part_given(variables, shared, length)
+        cache = program(type(self.model).part_cached, static_argnums=(0,))(self.model, variables, *given)
+        return rows_placed(cache, plan)
+
+    def _part_given(self, variables: Variables, shared: SharedPart, length: int) -> tuple[RowPlan, tuple]:
+        """The row plan a part's call over `variables` runs on and its inputs, `shared`'s tokens and blocks
+        padded to `length` and placed (`_part_cached`)."""
         from dew.decision.walking import staged
 
         real, plan = len(shared.tokens), RowPlan.over(mesh_of(variables), 1)
@@ -1367,9 +1383,7 @@ class Decide(SavedRunTask, InItsForm):
 
         given = (padded(shared.tokens, self.specials.pad), np.arange(length)[None] < real,
                  None if shared.blocks is None else padded(shared.blocks, -1))
-        cache = program(type(self.model).part_cached, static_argnums=(0,))(
-            self.model, variables, *plan.place(staged(plan.pad(given))))
-        return rows_placed(cache, plan)
+        return plan, tuple(plan.place(staged(plan.pad(given))))
 
     @traced_in_its_form
     def _forward(self, variables: Variables, inputs: DecisionInputs, *, media: ModelInputs | None = None,
@@ -1837,7 +1851,9 @@ class _ContinuedPlan:
     it (`_WirePlan`)."""
 
     def __init__(self, kept: KeptParts, whole: _WirePlan):
-        self.own = kept.decide.planned()
+        # Rows continuing a part read it from the cache, none joined over another (row 19902: a question's own
+        # document read as a second shared part).
+        self.own = kept.decide.planned(joins=False)
         self.whole = whole
         self.shared: SharedPart | None = None
         self.room = kept.decide.layout.max_len
@@ -1900,24 +1916,35 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
             return self.decide._seen_pass(planned, variables, counted=self.passes,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
         shared = None if self.kept is None else shared_part(planned.rows[0].encoded)
-        if self.kept is not None and self.kept.continues(shared):
-            assert shared is not None
+        continued, whole = (False, True) if self.kept is None else self.kept.continues(shared)
+        scores: list[RowScores] = []
+        if continued:
+            assert self.kept is not None
+            # Every process continues its own part's cache at the pool's shape, or, where its rows continue
+            # none beside a pool's that do, pads that pass (`KeptParts.continues`, `agreed`).
             cache = self.kept.read(variables, shared, counted=self.passes)
-            return self.kept.decide._pass(planned.over([continuing(row.encoded) for row in planned.rows]),
-                                          variables, counted=self.passes, cache=cache)
-        # Rows over a part whose pool's other passes continue none run whole, as a server keeping none runs
-        # them (`KeptParts.continues`).
-        encoded = [row.encoded for row in planned.rows]
-        text = (planned.over(encoded) if shared is None else
-                self.decide._planned(encoded, joins=self.confidence_exit is None))
+            over = (None if shared is None else
+                    planned.over([continuing(row.encoded) for row in planned.rows]))
+            continuation = self.kept.decide._pass(self.kept.agreed(over), variables, counted=self.passes,
+                                                  cache=cache)
+            scores = continuation if shared is not None else scores
+        if not whole:
+            return scores
+        # The rows over no part run whole, as a server keeping none runs them; a pool keeping parts runs that
+        # pass at the shape every process's takes, rows over a part padding it, their answers the
+        # continuation's (row 19931).
+        encoded = planned.over([row.encoded for row in planned.rows])
+        joins = self.confidence_exit is None
+        text = (encoded if self.kept is None else
+                self.kept.agreed(None if shared is not None else encoded, self.decide, joins=joins))
         (width,), _ = self._admitted(variables, [text])
         found = {}
         for indices, windows in text.parts(width):
-            scores = self.decide._pass(windows, variables, counted=self.passes,
-                                       confidence_exit=self.confidence_exit, depths=self.depths)
+            part = self.decide._pass(windows, variables, counted=self.passes,
+                                     confidence_exit=self.confidence_exit, depths=self.depths)
             if indices:
-                found.update(zip(indices, scores, strict=True))
-        return [found[i] for i in range(len(text))]
+                found.update(zip(indices, part, strict=True))
+        return scores if shared is not None else [found[i] for i in range(len(text))]
 
     def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]
                   ) -> tuple[list[int], Collection[PassShape]]:

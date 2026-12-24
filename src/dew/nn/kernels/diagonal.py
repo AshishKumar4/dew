@@ -78,7 +78,8 @@ def _rime_diagonal_plan(case: DiagonalCase, sm: str) -> bool:
 RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_plan,
                                        "rime.diagonal_scan's planner refuses the walk on this target")
 
-DIAGONAL_SCAN: Op[DiagonalCase] = Op(Choice.DIAGONAL_SCAN, (RIME_DIAGONAL, Kernel('xla', (), generic=True)))
+DIAGONAL_SCAN: Op[DiagonalCase] = Op(
+    Choice.DIAGONAL_SCAN, (RIME_DIAGONAL, Kernel('xla', (), generic=True, portable=True)))
 
 
 def _case(x, g, *operands, starts=None) -> DiagonalCase:

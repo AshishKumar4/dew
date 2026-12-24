@@ -39,13 +39,14 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post42,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "jax>=0.12.2.post43,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jax>=0.12.2.post31,<0.12.3; sys_platform != 'linux' or platform_machine != 'x86_64'",
-    # jax 0.12.2.post42 (pure-Python over 0.12.2.post36's Linux x86_64 natives) preserves check-free
+    # jax 0.12.2.post43 (pure-Python over 0.12.2.post36's Linux x86_64 natives) preserves check-free
     # `stablehlo.composite` and `shard_map` calls under `checkify` (reducing explicitly sharded batched
     # errors via metadata-preserving `pjit.reshard`), votes before raising on persistent cache failures
-    # with round-tagged binary sharing and atomic `LRUCache.replace`, and enables buffer donation on
-    # `rime_cuda`; its post36 natives read a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
+    # with round-tagged binary sharing and atomic `LRUCache.replace`, and enables persistent compilation
+    # caching (with device-assignment-invariant cache keys) and buffer donation on `rime_cuda` and
+    # `rime_host`; its post36 natives read a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
     # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
     # functions in a native pass, states what ptxas makes of a Mosaic GPU kernel
     # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record),
@@ -56,14 +57,14 @@ dependencies = [
     # `XLA_RENDEZVOUS_STALL_FD`, surfaces `jax.profiler.ProfilerBusyError`, hoists nested and summed
     # commuting loop all-reduces, and caches prevalidated `const_args` XLA layouts in `pjit.cc` to eliminate
     # per-dispatch Python layout overhead.
-    # Its jax is 0.12.2.post42 and jaxlib is 0.12.2.post36 on Linux x86_64, and 0.12.2.post31 on every
+    # Its jax is 0.12.2.post43 and jaxlib is 0.12.2.post36 on Linux x86_64, and 0.12.2.post31 on every
     # other machine (docs/installation.md).
     "jaxlib==0.12.2.post36; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jaxlib==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64, macOS arm64 and Windows amd64 by
     # Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.8,<0.3",
+    "rime>=0.2.10,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -168,14 +169,12 @@ cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post36; platform_machine == 'x86
           "jax-cuda12-pjrt==0.12.2.post36; platform_machine == 'x86_64'",
           "jax-cuda12-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64'",
           "jax-cuda12-pjrt==0.12.2.post31; platform_machine != 'x86_64'",
-          "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-          "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
+          "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
 cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post36; platform_machine == 'x86_64'",
           "jax-cuda13-pjrt==0.12.2.post36; platform_machine == 'x86_64'",
           "jax-cuda13-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64'",
           "jax-cuda13-pjrt==0.12.2.post31; platform_machine != 'x86_64'",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-          "dew-cutlass-cu13~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           # The SASS rules' disassembler (`templates.sass.disassembler`) on a GPU host installed from the extra
           # alone, as on one the locks build (the `ci` extra's): a host's older toolkit on the PATH, CUDA 12.8's
           # on a B300, decodes no sm_103 cubin, and leaves its kernels' rules unread.
@@ -344,9 +343,8 @@ torchax = ["torch>=2.14,<2.15", "torchax==0.0.14.dev20260922", "accelerate>=1.15
 # compiler the GPU runs, XLA's CUDA backend of Dew's PJRT plugin (jax-cuda12-pjrt) for a compile-only device
 # (the Triton it builds, CUDA's libdevice and ptxas from the nvcc wheel). The gate checks both nvcc tools
 # against their deployment locks and the loaded plugin's actual Mosaic provider (tests/kernel_compile.py).
-# The same environment compiles Mosaic TPU kernels with libtpu and contains Dew's kernel wheels
-# so their FFI targets are available during GPU lowering on a host without an accelerator
-# (dew-cutlass's .so links the CUDA runtime alone, so it loads with no GPU): locks/cpu.txt takes this extra,
+# The same environment compiles Mosaic TPU kernels with libtpu and contains Dew's FlashAttention wheel
+# so its FFI targets are available during GPU lowering on a host without an accelerator: locks/cpu.txt takes this extra,
 # and a GPU host's lock has its own CUDA plugin already (tools/lock_environment.sh). Its nvJitLink is the
 # cuda12 lock's, through which the plugin's XLA links a Pallas-Triton kernel as the GPU's does: without it,
 # ptxas alone assembled SwigluBackward's (4096, 4) kernel at 80 registers and an 8-byte frame where the GPUs'
@@ -358,7 +356,6 @@ kernel-compile = ["jax-cuda12-plugin==0.12.2.post36; sys_platform == 'linux' and
                   "nvidia-cuda-nvcc==13.4.92; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "libtpu==0.0.53.*; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-runtime-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # The test suite's one environment: every package a test file imports, so no test skips for want
 # of one. CI's jobs, armada's (tools/armada/install.sh), and the GPU fleet's jobs install

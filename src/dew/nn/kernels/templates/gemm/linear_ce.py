@@ -695,7 +695,7 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "launch", lambda case: case.tile is not None,
             "no legal Mosaic linear-CE tile holds this shape/dtype on the target", generation.INHERENT),
     )),
-    selection.Kernel("xla", (), generic=True),
+    selection.Kernel("xla", (), generic=True, portable=True),
 ))
 """The LM loss's fused linear cross-entropy selector, its own choice (`linear_ce`, row 12457): naming the
 grouped products' kernel (`grouped_matmul`) leaves the loss on its chunked XLA program, and only `linear_ce`

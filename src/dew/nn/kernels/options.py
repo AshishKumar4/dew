@@ -1909,7 +1909,6 @@ def kernel_context() -> PriceContext | None:
           _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
-          _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BARE(None), _cache.KERNEL_BOUND(None),
           _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):

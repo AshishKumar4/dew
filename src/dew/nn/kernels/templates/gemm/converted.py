@@ -1,146 +1,44 @@
-"""FP8 codes' product on a GPU whose tensor cores multiply no FP8 (sm80, sm86; row 8548): the template's
-mainloop streams the matrix's codes, a byte each, and converts each stage exactly into bfloat16 before its
-products read it (`packed.Decoding`, `mosaic.Family.converted`), so a frozen FP8 site's weights move one
-byte a parameter where XLA widens them into a bfloat16 copy first; its rows, the codes of a step's tokens,
-widen in XLA. The products are the codes' exact bfloat16 values summed in fp32, XLA's arm's arithmetic
-(`xla_products.as_multiplied`), so check 1 holds the same reference. Off until a receipt finds it faster
-(`FP8_CODES`)."""
+"""FP8 codes' product on a GPU whose tensor cores multiply no FP8 (sm80, sm86; row 8548): Rime's GEMM reads
+the matrix's codes where they lie, a byte each, each its exact bfloat16 value as its products read it
+(`FP8_READ`), so a frozen FP8 site's weights move one byte a parameter where XLA widens them into a bfloat16
+copy first; its rows, the codes of a step's tokens, widen in XLA. The products are the codes' exact bfloat16
+values summed in fp32, XLA's arm's arithmetic (`xla_products.as_multiplied`), so check 1 holds the same
+reference."""
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 
 import jax
 import jax.numpy as jnp
 
 from dew.nn.derivatives import contracted, surrogate
-from dew.nn.kernels import gemm, gemm_words, generation, grouped_mosaic, selection, targets, xla_products
-from dew.nn.kernels.templates import axes, mosaic, resources
-from dew.nn.kernels.templates.gemm import launched_whole, tiling
+from dew.nn.kernels import gemm, gemm_words, generation, selection, targets, xla_products
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import exact_float32
 
 FP8_CODES_ROW = "ledger 8548"
 
-STEP = 64
-"""The depth and width an FP8 codes product's operands are padded to whole multiples of (zero codes, zero
-products): a 64-column tile's and a bfloat16 step's least (`MosaicConvertedGmm.candidate`)."""
+_CODES = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
+"""The FP8 codes Rime's GEMM reads as its elements (`hooks::Dtype`'s)."""
 
 
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class Codes:
-    """A matrix of FP8 codes as the converting launch binds it (`MosaicConvertedGmm`, `trans_rhs`): `codes`
-    K-major, `[groups, width, depth]`, its shape theirs and its dtype the bfloat16 they widen to exactly, the
-    products', as a packed matrix states its decoded one (`grouped_quantized._PackedMatrix`)."""
+@functools.cache
+def _widened(*, grouped: bool) -> str:
+    """The program Rime's GEMM reads FP8 codes through: each code (its lane, widened exactly) its value, in
+    bfloat16, exact."""
+    from dew._rime import hooks as rime_hooks
 
-    codes: jax.Array | jax.ShapeDtypeStruct
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return self.codes.shape
-
-    @property
-    def dtype(self) -> jnp.dtype:
-        return jnp.dtype(jnp.bfloat16)
+    del grouped
+    return rime_hooks.program(lambda code: code, 1, [], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,))
 
 
-@dataclasses.dataclass(frozen=True)
-class MosaicConvertedGmm(grouped_mosaic.MosaicGmm):
-    """`MosaicGmm` of a matrix of FP8 codes (`Codes`) beside bfloat16 rows on a family of no FP8
-    products: its codes streamed as they lie, K-major, a byte each, each stage converted exactly into the
-    consumers' bfloat16 buffers (`packed.CODES`), at the family's own steps. A decode-sized call runs
-    swapped where the family swaps a bfloat16 call (mma.sync's: `MosaicGmm._swaps_on`): the codes the
-    products' rows, each consumer converting its own rows' stage (`packed.ROW_CODES`), the call's rows the
-    columns (row 5387)."""
+FP8_READ = gemm_words.RimeRead(None, _widened)
+"""How Rime's GEMM reads a matrix of FP8 codes where it lies: its own elements, each widened."""
 
-    @property
-    def _scaled(self) -> bool:
-        # Its codes' layout is the caller's, whole steps and tiles (`STEP`): the call is not padded.
-        return True
-
-    def _streamed_matrix(self, kernel, trans_rhs: bool) -> tuple:
-        del trans_rhs
-        assert isinstance(kernel, Codes), "a converting launch streams a matrix of codes"
-        return kernel.codes, True, {}
-
-    def _matrix_transposed(self, ba) -> bool:
-        # Its codes K-major, or a swapped call's rows read transposed (`_swapped`), whatever the binding.
-        del ba
-        return True
-
-    def _legal(self, ba, config: tiling.Tiles, target) -> bool:
-        return config.splits == 1 and super()._legal(ba, config, target)
-
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family):
-        from dew.nn.kernels.templates.gemm import allocations
-
-        rows, matrix = (_stored_dtype(ba.arguments[name]) for name in ('tokens', 'kernel'))
-        return allocations.gmm_allocations(
-            config, family, dtype=rows, rhs_dtype=matrix, transpose_rhs=True, prologue_axes=(),
-            prologue_dtypes=(), epilogue_axes=(), epilogue_dtypes=(), dtypes=(ba.arguments['out_dtype'],),
-            whole=self._whole(ba, config, family))
-
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        # A matrix's stage converts whole 64-column fragments (`Family.converted`'s layout, the products'
-        # accumulator's); a swapped call's rows of codes convert at any width, so its narrow columns (a
-        # decode's rows) take a tile.
-        whole = isinstance(ba.arguments['tokens'], Codes) or config.block_n % 64 == 0
-        return (config.cluster == 1 and config.splits == 1 and not config.swapped and whole
-                and super().candidate(ba, config, target))
-
-    def _swapped(self, ba, target):
-        # The bfloat16 call's swapped binding (`MosaicGmm._swapped`), its rows the matrix's codes.
-        swapped = super()._swapped(ba, target)
-        if swapped is None:
-            return None
-        codes = ba.arguments['kernel'].codes
-        return type(swapped)(swapped.op, {**swapped.arguments, 'tokens': Codes(jax.ShapeDtypeStruct(
-            swapped.arguments['tokens'].shape, codes.dtype))})
-
-    def _launched_call(self, tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first,
-                       gather, scatter, joined=None, *, out_dtype: str, trans_rhs: bool, interpret: bool,
-                       hooks, exact_sums: bool, dense: bool, config: tiling.Tiles, formats: dict, target):
-        if not config.swapped:
-            return super()._launched_call(
-                tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first, gather, scatter,
-                joined, out_dtype=out_dtype, trans_rhs=trans_rhs, interpret=interpret, hooks=hooks,
-                exact_sums=exact_sums, dense=dense, config=config, formats=formats, target=target)
-        # The codes the products' rows (`_swapped`), each consumer's converted in its stage (`ROW_CODES`).
-        return self._swapped_launch(kernel.codes[0], tokens, sizes, out_dtype=out_dtype, interpret=interpret,
-                                    exact_sums=exact_sums, config=config, target=target, **formats)
-
-    def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
-        # Its rows' bytes and its codes' one, each stage of codes converted into bfloat16 buffers: the
-        # matrix's its consumers share or each holds (`packed.shared_decode`); a swapped call's rows each
-        # consumer converts its own share of, one stage's whole between them (`Decoding.converts_rows`).
-        from dew.nn.kernels.templates.gemm import packed
-
-        rows = jnp.dtype(ba.arguments['tokens'].dtype).itemsize
-        if tile.swapped:
-            return (1.0, rows), ((rows, 1), None)
-        copies = 1 if packed.shared_decode(tile, interpret=False) else tile.warpgroups
-        return (rows, 1.0), (None, (rows, copies))
-
-    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
-        # Beside the plain product's live set, a conversion's chunk of a consumer's share of its stage of
-        # codes, the matrix's columns or a swapped call's rows (`mosaic.Family.converted`: a widened code
-        # and its fp32 value an entry).
-        share = (config.block_m if isinstance(ba.arguments['tokens'], Codes) else config.block_n)
-        converted = 2 * share // config.warpgroups * min(config.block_k, 128)
-        return grouped_mosaic._beside(super()._registers(ba, config, merging=merging, target=target),
-                                      converted // resources.THREADS)
-
-
-def _stored_dtype(operand) -> jnp.dtype:
-    """An operand's dtype as its stream stores it: a matrix of codes' (`Codes`), else its own."""
-    return jnp.dtype(operand.codes.dtype if isinstance(operand, Codes) else operand.dtype)
-
-
-FP8_CODES = gemm_words.word_packed_op("the template's FP8-converting stages", "XLA's widened product",
-                                FP8_CODES_ROW)
-"""An FP8 codes product's selector on a GPU of no FP8 products (`fp8_codes_product`): the template's
-converting launch wherever its tile holds, else XLA's widened product."""
+FP8_CODES = gemm_words.word_packed_op("XLA's widened product", FP8_CODES_ROW)
+"""An FP8 codes product's selector on a GPU of no FP8 products (`fp8_codes_product`): Rime's read of the
+codes where it takes the call, else XLA's widened product."""
 
 
 def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, *, out_dtype, interpret_on_cpu: bool = False
@@ -183,42 +81,29 @@ def _tangent(primals, tangents, value, *, dtype, out_dtype) -> jax.Array:
 
 
 def _converted(lhs: jax.Array, rhs: jax.Array, interpret: bool) -> jax.Array | None:
-    """The converting launch's fp32 sums of `lhs @ rhs.T` where the target is a CUDA GPU of no FP8 products
-    and the selector takes it (`FP8_CODES`), each operand padded with zero codes to whole `STEP`s and the
-    sums sliced back; None elsewhere."""
+    """Rime's fp32 sums of `lhs @ rhs.T`, the codes read where they lie (`FP8_READ`), where the target is a
+    CUDA GPU of no FP8 products and the selector takes it (`FP8_CODES`); None elsewhere."""
     target = generation.gpu_target().generation
     if (targets.capability(target) is None or generation.fp8_tensor_cores(target)
-            or lhs.dtype != rhs.dtype or not mosaic.converts(rhs.dtype)):
+            or lhs.dtype != rhs.dtype or jnp.dtype(rhs.dtype) not in _CODES):
         return None
-    (rows, depth), width = lhs.shape, rhs.shape[0]
-    padded_depth, padded_width = axes.whole(depth, STEP), axes.whole(width, STEP)
-    launch = MosaicConvertedGmm()
-
-    def bound(rows_of, codes, sizes):
-        return launch.bind(rows_of, Codes(codes), sizes, (), (), None, None, None, out_dtype="float32",
-                           trans_rhs=True, interpret=interpret, dense=True, exact_sums=False)
-
-    planned = bound(jax.ShapeDtypeStruct((rows, padded_depth), jnp.bfloat16),
-                    jax.ShapeDtypeStruct((1, padded_width, padded_depth), rhs.dtype),
-                    jax.ShapeDtypeStruct((1,), jnp.int32))
+    rows = lhs.shape[0]
+    widened, sizes = lhs.astype(jnp.bfloat16), jnp.asarray([rows], jnp.int32)
+    operands = (jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, *rhs.shape), rhs.dtype), jax.ShapeDtypeStruct((1,), jnp.int32))
     with xla_products.interpreted_context(interpret):
-        case = gemm_words.WordPackedCase(functools.partial(gemm._planned, launch, planned),
-                                   launched_whole(lhs, rhs))
-        if selection.select(FP8_CODES, case).kernel != "mosaic":
+        case = gemm_words.WordPackedCase(FP8_READ, operands, dense=True, whole=launched_whole(lhs, rhs))
+        if selection.select(FP8_CODES, case).kernel != 'rime':
             return None
 
     def kernel(rows_of, codes, sizes, *, interpret: bool):
-        return launch(rows_of, Codes(codes), sizes, (), (), None, None, None, out_dtype='float32',
-                      trans_rhs=True, interpret=interpret, dense=True, exact_sums=False)
+        del interpret  # Rime's composite lowers its decomposition where no GPU takes it
+        return gemm_words.rime_read(rows_of, codes, sizes, read=FP8_READ, dense=True)
 
     def portable(rows_of, codes, sizes):
         del sizes
-        return jax.lax.dot_general(rows_of, codes[0].astype(jnp.bfloat16), (((1,), (1,)), ((), ())),
+        return jax.lax.dot_general(rows_of, codes.astype(jnp.bfloat16), (((1,), (1,)), ((), ())),
                                    preferred_element_type=jnp.float32)
 
-    codes = jnp.pad(rhs, ((0, padded_width - width), (0, padded_depth - depth)))[None]
-    widened = jnp.pad(lhs.astype(jnp.bfloat16), ((0, 0), (0, padded_depth - depth)))
     with xla_products.interpreted_context(interpret):
-        summed = xla_products.dispatched(kernel, portable, interpret, widened, codes,
-                                         jnp.asarray([rows], jnp.int32))
-    return summed[:, :width]
+        return xla_products.dispatched(kernel, portable, interpret, widened, rhs, sizes)

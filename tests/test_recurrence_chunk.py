@@ -541,10 +541,11 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
                                 value=sixteen(updates.value), beta=updates.beta)
     query, g, *_ = recurrence_chunk._substeps_laid(2, given.query, given.log_decay, None, None, None)
     laid = dataclasses.replace(given, query=query, log_decay=g)
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with generation.assumed("sm90" if interprets() else None):
         out, final = chunk_on('rime', hooks, given, chunk_size=CHUNK)
         every, last = chunk_on('rime', dataclasses.replace(hooks, substeps=1), laid, chunk_size=CHUNK)
-    assert out.shape == given.query.shape[:3] + given.value.shape[-1:]
+    assert out.shape == given.query.shape[:2] + given.value.shape[2:]
     np.testing.assert_array_equal(np.asarray(out), np.asarray(every[:, 1::2]))
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
@@ -775,11 +776,12 @@ DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 """Each row's packed documents' first tokens under `draw`'s `packed`."""
 
 
-def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
-    """`draw`'s packed operands of `length` tokens over a table of `GIVEN` memories a row, with `entries` an
-    entry write a document (`Chunk.entry_key`: two terms a document, a weight a value head), and cotangents
-    of the output and the row's last memory."""
-    (operands,) = draw(hooks, packed=True, seed=seed, length=length)
+def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH,
+                 value_width: int | None = None):
+    """`draw`'s packed operands of `length` tokens (values `value_width` wide where given) over a table of
+    `GIVEN` memories a row, with `entries` an entry write a document (`Chunk.entry_key`: two terms a document,
+    a weight a value head), and cotangents of the output and the row's last memory."""
+    (operands,) = draw(hooks, packed=True, seed=seed, length=length, value_width=value_width)
     keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 9), 6)
     given = 0.3 * jax.random.normal(keys[0], (ROWS, GIVEN, *operands.state.shape[1:]))
     out = jax.random.normal(keys[1], operands.value.shape)
@@ -997,8 +999,10 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
     check 1)."""
     from generation_support import interprets
 
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
-        drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries))
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
+    # the narrowest its launches lay.
+    with generation.assumed("sm90" if interprets() else None):
+        drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, entries=entries, value_width=16))
         site = f"rime {hooks} a forked call's documents{' with entry writes' * entries} on its route"
         assert_forked_on_par('rime', hooks, drawn, site, seeds=8, alone=True)
 
@@ -1025,11 +1029,11 @@ def _bf16(operands, *extra):
                                             if getattr(operands, name) is not None})
 
 
-def narrowed_draw(hooks, seed: int, entries: bool = False):
-    """`entered_draw`'s operands (its entry writes where `entries`) with their queries, keys, values and write
-    gate in bf16, a 16-bit call as the recurrence template's fast backward trains it
-    (`mainloop_backward.fast_backward_form`)."""
-    operands, seeded = entered_draw(hooks, seed, entries=entries)
+def narrowed_draw(hooks, seed: int, entries: bool = False, value_width: int | None = None):
+    """`entered_draw`'s operands (its entry writes where `entries`, values `value_width` wide where given) with
+    their queries, keys, values and write gate in bf16, a 16-bit call as the recurrence template's fast
+    backward trains it (`mainloop_backward.fast_backward_form`)."""
+    operands, seeded = entered_draw(hooks, seed, entries=entries, value_width=value_width)
     return _bf16(operands, 'beta'), seeded
 
 

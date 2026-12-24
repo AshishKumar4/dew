@@ -35,10 +35,11 @@ from .common import (
     DEFAULT_SCAN_THREADS,
     SCAN_TILE_ELEMS,
     CompositeOut,
+    declined,
     planned,
     rime_composites_supported,
 )
-from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, splitk_gemv, splitk_gemv_merge
+from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, packing, splitk_gemv
 from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
@@ -77,6 +78,7 @@ __all__ = [
     "attention_decode_split_kv",
     "block_quantize",
     "chunked_prefix_scan",
+    "declined",
     "depthwise_conv1d_bwd",
     "depthwise_conv1d_fwd",
     "diagonal_scan",
@@ -90,6 +92,7 @@ __all__ = [
     "mhc_collapsed_norm",
     "mhc_stream_mix",
     "mixed_sources",
+    "packing",
     "planned",
     "qsa_attention_bwd",
     "qsa_attention_fwd",
@@ -110,7 +113,6 @@ __all__ = [
     "row_norm_fwd",
     "sinkhorn",
     "splitk_gemv",
-    "splitk_gemv_merge",
     "swiglu",
     "top_k_mask",
 ]
