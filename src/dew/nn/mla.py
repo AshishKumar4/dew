@@ -943,16 +943,19 @@ class MultiHeadLatentAttention(LinearProducts):
         the groups read."""
         own = None if metadata is None else call_visibility(
             metadata, positions, batch=batch, queries=length, keys=length, key_places=places,
-            sliding_window=self.sliding_window)
+            sliding_window=self.sliding_window, groups=self._group_fields())
         groups = {name: jnp.asarray(getattr(metadata, name), jnp.int32) for name in self._group_fields()
                   if metadata is not None and getattr(metadata, name) is not None}
         window = self.sliding_window if causal or self.bidirectional_window else None
         if own is None and not (groups or window is not None or self.attention_chunk is not None):
             return None, False
         if own is not None:
-            # The call's own visibility replaces the layer's, its keys' validity with it (`CallVisibility`).
+            # The call's own visibility replaces the layer's, its keys' validity with it (`CallVisibility`);
+            # its forks' runs reach each token's block's end, which is read whole past a window too.
             mask, runs, window, key_places = own.mask, own.runs, own.window, own.key_places
-            causal, segment_ids, groups, valid, places = False, None, {}, own.valid, key_places
+            causal, segment_ids, valid, places = False, None, own.valid, key_places
+            groups = {name: held for name, held in groups.items()
+                      if name == "block_groups" and metadata is not None and metadata.forks is not None}
         else:
             mask = runs = None
             key_places = places
@@ -1083,9 +1086,11 @@ class MultiHeadLatentAttention(LinearProducts):
         slots = jnp.broadcast_to(jnp.arange(total), (batch, total))
         written = jnp.asarray(written, jnp.int32).reshape(batch, length)
         first = jnp.min(jnp.where(written >= 0, written, total), axis=-1)
+        # Its groups too, as the dense call's: a forked call's runs reach each token's block's end
+        # (`fork_runs`), so a document continuing a kept part reads its own block whole.
         own = call_visibility(metadata, turned, batch=batch, queries=length, keys=total, key_places=slots,
                               sliding_window=self.sliding_window, cached=True,
-                              anchor=(first, jnp.zeros_like(first)))
+                              anchor=(first, jnp.zeros_like(first)), groups=self._group_fields())
         if own is None:
             return None
         # The runs index the cache's slots; the queries' and keys' places count a window and a chunk.

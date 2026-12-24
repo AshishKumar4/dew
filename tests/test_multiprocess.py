@@ -140,6 +140,21 @@ def test_a_field_no_step_reads_stays_on_the_host_across_processes(tmp_path):
         assert report["sum"] == 3 * MESH_DEVICES
 
 
+def test_a_frozen_model_a_pool_placed_is_stacked_into_its_bank_where_its_rows_lie(tmp_path):
+    """A teacher whose layers a pool's FSDP fit placed holds global arrays, each process its own shards
+    alone; a run's start stacks them into its bank on the devices, each process's shards of the bank its
+    layers' rows at the bank's placement, the bank the start's own, wherever the two lie
+    (`multiprocess_worker.POOL_PLACED_ROWS`): on the bank's mesh (row 19755: read on the host, a process
+    fetched shards it does not hold), on its devices in another order or shape, and on other devices of one
+    shape or another, a region another host holds among them (rows 19761, 19766: one program over two
+    meshes; a placement of other devices and shape, which the companion transfer refused)."""
+    for report in run_pool("placed_bank", tmp_path / "out", 2):
+        assert set(report) == set(worker.POOL_PLACED_ROWS)
+        for name, case in report.items():
+            assert case["shards"] and all(case["shards"]), (name, case)
+            assert (case["rows_addressable"], case["placed"], case["stacked"]) == (False, True, True), name
+
+
 def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_every_rank(tmp_path):
     """A two-process fit whose held-out split holds a token past its model's 64-row table in one rank's
     share (multiprocess_worker.VOCAB) refuses on every rank, the rank holding it naming the token
@@ -401,6 +416,22 @@ def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_
 
 
 @pytest.mark.distributed
+def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_together(tmp_path):
+    """A decision server over weights two processes hold keeps one shared part a process (`kept_parts`),
+    each process asking over its states in its own order, so the second and third passes find one process's
+    part held and the other's not: both fill together, every pass computing each process's own part, and
+    each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    from reference_error import assert_rows_near
+
+    reports = run_pool("served_kept_parts", tmp_path, 2, timeout=300,
+                       script=Path(__file__).with_name("serving_pool_worker.py"))
+    for report in reports:
+        assert report["computed"] == [1, 2, 3], report
+        for numbers, alone in zip(report["numbers"], report["alone"], strict=True):
+            assert_rows_near(np.asarray(numbers), np.asarray(alone), "kept", scaled=1e-5)
+
+
+@pytest.mark.distributed
 def test_a_pool_draws_its_rollouts_ahead_from_one_server_it_steps_together(tmp_path):
     """A GRPO run over two processes whose rollouts are served (`RolloutScheduler.served`) draws them from
     one server over both processes' devices, which every process steps together on its run's own thread
@@ -597,6 +628,18 @@ def test_a_metric_reads_the_host_fields_of_every_process_share(tmp_path):
     seen = [tuple(read) for read in reports[0]["seen"]]
     assert sorted(seen, key=lambda read: read[2]) == [(f"record {index}", index % 3 + 1, index)
                                                       for index in range(RECORDS)]
+
+
+@pytest.mark.distributed
+def test_a_depth_one_processs_evaluate_reports_alone_is_finalized_by_every_process(tmp_path):
+    """`tests/test_whole_validation.py`'s pass whose host `evaluate` reports a depth on the last of a pool of
+    two alone, with its loss, each process scoring its own devices' batch: both meet the depth's finalizing
+    agreements and its loss's read home and end the pass, the root scoring its own rows and loss (rows 19827,
+    19918: the last process alone walked into them)."""
+    reports = run_pool("host_depths", tmp_path / "out", 2)
+    scores = reports[0]["scores"]
+    assert "val/rows" in scores and "val/loss" in scores, reports
+    assert not any("pass_3" in name for name in scores), reports
 
 
 # --------------------------------------------------------------------------
@@ -2009,7 +2052,8 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
     stream (one Dew does not know endless) runs out a step before its peers',
     where its batch lacks a field, where its share fails to open, as a run handed
     a state inside an update starts reading on or, at its cap already, saves its
-    stream's start (row 19780), or where its listing has not yet seen the
+    stream's start (row 19780), or as a cooldown branch opens it again (row 19842), or where its listing has
+    not yet seen the
     newest checkpoint a resume reads, every process refuses with the cause,
     rather than one raising alone while its peers enter a step or a restore
     it never joins. Streams that run out at the same step on every process
@@ -2033,7 +2077,8 @@ def test_a_pool_refuses_what_its_processes_do_not_share_before_any_trains(tmp_pa
         failed = {"type": "PeerFailure", "phase": "training read", "named": 1}
         own = {"type": "ValueError", "phase": None, "named": None}
         assert report["first_read"]["refused"] == (failed if rank == 0 else own), report
-        for case, phase in (("handed", "handed stream start"), ("handed_on", "training stream open")):
+        for case, phase in (("handed", "handed stream start"), ("handed_on", "training stream open"),
+                            ("cooled", "training stream reopen")):
             opening = {"type": "PeerFailure", "phase": phase, "named": 1}
             assert report[case]["refused"] == (opening if rank == 0 else own), (case, report)
         assert report["layout"]["refused"] == {"type": "PoolDiffers", "phase": "training batch layout",

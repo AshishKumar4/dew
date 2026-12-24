@@ -117,32 +117,27 @@ def main_module(tmp_path, monkeypatch):
     workers.worker_start.cache_clear()
 
 
-def test_a_loading_workers_start_is_measured_prepared_as_a_workers_its_main_module_never_run(
+def test_a_loading_workers_start_makes_its_main_modules_imports_and_runs_none_of_its_statements(
         main_module, tmp_path, monkeypatch):
     """A loading worker's start is measured in an interpreter prepared as a spawned worker is
     (`multiprocessing.spawn.prepare`: this process's import path among it, an entry it added at runtime as a
-    notebook or a checkout adds one) with its main module left out (`workers.MAIN_KEYS`): a script of no main
-    guard marks no run, its bytes measured (rows 19851, 19852: the measure ran the script again, and the
-    import-only measure beside it took no import path, refusing a run whose path a notebook set)."""
-    import base64
-    import pickle
-
-    ran, added = tmp_path / "ran", tmp_path / "added"
+    notebook or a checkout adds one), its main module's top-level imports made as a worker running a guarded
+    script makes them and none of its statements run (`workers.WORKER`): a module importable only through
+    that entry is imported there and its 512 MiB counted, and the script's own statement, an unguarded
+    training's, never runs (rows 19851, 19852, 19856, 19857)."""
+    ran, imported, added = tmp_path / "ran", tmp_path / "imported", tmp_path / "added"
     added.mkdir()
+    (added / "dew_held_at_import.py").write_text(
+        f"open({str(imported)!r}, 'a').write('imported\\n')\nheld = bytearray(b'\\x01') * (512 * 2**20)\n")
     monkeypatch.syspath_prepend(str(added))
-    main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
-    prepared = []
-    real = workers.subprocess.run
-
-    def run(arguments, **options):
-        prepared.append(pickle.loads(base64.b64decode(arguments[-1])))
-        return real(arguments, **options)
-
-    monkeypatch.setattr(workers.subprocess, "run", run)
-    started, held = workers.worker_start()
-    assert 0 < started < float("inf") and held > 0 and not ran.exists()
-    [data] = prepared
-    assert data["sys_path"] == sys.path and not workers.MAIN_KEYS & set(data)
+    run = f"open({str(ran)!r}, 'a').write('ran\\n')\n"
+    main_module(run)
+    _, light = workers.worker_start()
+    main_module("import dew_held_at_import\n" + run)
+    started, heavy = workers.worker_start()
+    # Most of the module's 512 MiB, its own pages, beside what its interpreter shares or gives back.
+    assert started < float("inf") and heavy - light >= 384 * 2**20
+    assert imported.read_text() == "imported\n" and not ran.exists()
 
 
 @pytest.mark.parametrize(("memory", "batches"), [(2 * 2**30, 10), (2**20, 10**9)],
@@ -329,3 +324,71 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     fitted(unnamed, relaxed, kept)
     assert not [value for _, value in relaxed.artifacts if isinstance(value, ReadTimed)]
     assert dict(kept.values)[1] - held[1] == 3, (dict(kept.values), held)
+
+
+
+def test_automatic_loading_keeps_its_workers_to_its_first_real_workers_bytes(main_module):
+    """A read that would start workers keeps them to the bytes its first real worker holds once it has read
+    (`dew.data.workers.first_worker_bytes`, `Loading.fitted`): its main module run as Grain runs it, here a
+    module table of 192 MiB (row 19872), and the corpus its records carry, 64 MiB read from memory (row
+    19891), as many as the memory holds; none where it holds none though it holds the least a worker holds
+    (row 19892). Sizing alone starts no worker (row 19916)."""
+    import grain.python as pygrain
+    import numpy as np
+
+    from dew.data import Loading
+    from dew.data.workers import first_worker_bytes
+
+    main_module("held = bytearray(b'\\x01') * (192 * 2**20)\n")
+    records = pygrain.MapDataset.source(np.ones((64, 2**18), np.float32)).to_iter_dataset()
+    host = Host(8, 64 * 2**30, worker_start=1e-6)
+    before = len(psutil.Process().children(recursive=True))
+    sized = Loading(workers="auto", host=host, ram_budget_mb=1024).resolved(records, reads=1, batches=10**6)
+    assert len(psutil.Process().children(recursive=True)) == before
+    assert sized.worker_count > 0 and sized.sized is not None and not sized.sized.stated
+    held, _ = first_worker_bytes(records)
+    assert held >= (192 + 48) * 2**20, held
+    spread = sized.fitted(held)
+    assert spread.sized is not None and spread.sized.stated and spread.sized.worker_bytes == held
+    assert 0 < spread.worker_count == spread.sized.budget // (held + spread.sized.buffers), held
+    assert spread.worker_count < sized.worker_count, (spread.worker_count, sized.worker_count)
+    # Room for the least a worker holds, which imports alone, and none for the first real one.
+    tight = dataclasses.replace(sized, sized=dataclasses.replace(
+        sized.sized, budget=held + sized.sized.buffers - 96 * 2**20))
+    assert tight.fitted(held).worker_count == 0
+
+
+MODULE_SCOPE_READ = """
+import jax
+import numpy as np
+import optax
+from affine_run import Regression
+
+from dew.data import Loading, Memory
+from dew.data.compile import compile
+from dew.data.dataset import Host
+from dew.data.pipeline import Pipeline
+from dew.training import Trainer
+
+x = np.ones((256, 3), np.float32)
+read = compile(Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).shuffle(0).repeat().batch(16),
+               loading=Loading(workers="auto", host=Host(4, 8 * 2**30, worker_start=1e-6)), steps=4)
+
+if __name__ == "__main__":
+    Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0)).fit(read, steps=4, log_every=4)
+"""
+"""A training script that compiles its automatic read at module scope and fits under its main guard, as a
+notebook's exported script does."""
+
+
+def test_a_script_compiling_its_read_at_module_scope_fits_in_its_workers(tmp_path):
+    """`MODULE_SCOPE_READ` run as a script fits: its read compiles at module scope, which its loading workers
+    run again as Grain spawns them, and no worker starts until the guarded fit's reader opens (row 19916:
+    sizing started one, whose module scope compiled the read again during its bootstrap, where Python
+    refuses a nested start)."""
+    from process_support import fresh_environment
+
+    (tmp_path / "train.py").write_text(MODULE_SCOPE_READ)
+    done = subprocess.run([sys.executable, "train.py"], cwd=tmp_path, env=fresh_environment(),
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-3000:]

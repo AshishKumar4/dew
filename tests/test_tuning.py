@@ -582,7 +582,9 @@ def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(fi
 def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
     """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
     run (`sharding.scanned_run`), across serving cache reach/staged/held contexts (`kv_cache.reaching`,
-    `kv_cache.staged`, `kv_cache.holding`), or outside any of them (`_cache.OUTSIDE_LAUNCH`)."""
+    `kv_cache.staged`, `kv_cache.holding`), or outside any of them (`_cache.OUTSIDE_LAUNCH`), and
+    within a checkpoint's read of padded tables (`HeldRows.reading`)."""
+    from dew.distributed.held_rows import HeldRows
     from dew.nn import kv_cache
 
     traced = []
@@ -600,6 +602,7 @@ def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside
         kv_cache.reaching(128),
         kv_cache.staged(stages=True),
         kv_cache.holding(jnp.zeros((2,), jnp.bool_)),
+        HeldRows(((("embedding",), 0, 6, 8),)).reading(),
     )
     for ctx in contexts:
         with ctx:

@@ -1,0 +1,193 @@
+"""The shared parts a scoring server keeps between its passes (`Decide.scoring`'s `kept_parts`).
+
+A row over one state writes what precedes its questions once (`dew.decision.shared_state`), and nothing
+there reads a question: a causal layer reads no later token, and a layer reading blocks whole reads the
+part's blocks, each of which ends within it. So the backbone's decode cache after that part (every attention
+layer's keys and values, a recurrent layer's state, and in a looped backbone each pass's own of both) is the
+same whatever is asked. A server keeping parts computes a request's in a call of its own, holds the cache it
+leaves on the weights' devices, and scores the questions as documents continuing it (`dew.layout.Forks`, a
+cached call over forks, which leaves the cache as it was). The next request over that part runs its
+questions alone.
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import dataclasses
+import weakref
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
+
+import jax
+import numpy as np
+
+from dew._coordination import from_every_process
+from dew.batch import Variables
+from dew.decision.layout import per_question
+from dew.decision.shared_state import SharedPart, continuing, shared_part
+from dew.nn.inputs import RowPlan, mesh_of, request_axes
+from dew.nn.kernels.options import compiled_together
+from dew.nn.kv_cache import row_axis, unpaged
+from dew.nn.protocols import Decoding, Layered, Looped, Serving
+
+if TYPE_CHECKING:
+    from dew.decision.passes import PassShape, PassTokens, PlannedPass
+    from dew.decision.task import Decide
+
+
+type _Leaf = jax.Array | np.ndarray | bool | int | float | None
+"""A weights leaf as `KeptParts` reads it back: an array, a scalar, or None for an array gone."""
+
+_Weights = tuple[jax.tree_util.PyTreeDef, tuple[Callable[[], _Leaf], ...]]
+"""The weights `KeptParts`' caches were computed under: their structure and each leaf held (`_held`)."""
+
+
+def keeping_refusal(decide: Decide) -> str | None:
+    """Why a server of `decide` keeps no shared part, or None: rows that share none, a backbone whose cached
+    calls would not compute a row split after its part as they compute it whole
+    (`Serving.split_prefill_refusal`), or one that reads beside the row's tokens what its cache keeps no part
+    of (a context through cross-attention), chooses each token's pass from a call of its whole row (an exit
+    threshold) or loops several blocks, whose passes keep no cache."""
+    if not (per_question(decide.layout) and decide.layout.shares):
+        return ("its rows ask no questions over one state: its layout, backbone and head share one "
+                "where each question reads as its own row (SegmentLayout.shared_state)")
+    backbone = decide.model.backbone
+    if not (isinstance(backbone, Decoding) and isinstance(backbone, Serving)):
+        return f"a {type(backbone).__name__} keeps no decode cache"
+    if decide.model.context_length is not None:
+        return "its rows read a context through cross-attention, which no kept part holds"
+    loop = backbone.loop if isinstance(backbone, Looped) else None
+    if loop is not None and loop.exit_threshold is not None:
+        return "its loop's exit threshold chooses each token's pass from a call of its whole row"
+    if loop is not None and loop.blocks is not None:
+        return "a loop of several blocks (Loop.blocks) keeps no decode cache"
+    return backbone.split_prefill_refusal()
+
+
+@dataclasses.dataclass
+class KeptParts:
+    """At most `most` shared parts' decode caches on the devices, by the part itself, the least lately read
+    giving way, all under the weights that computed them: a pass of other weights (a server's reload) keeps
+    none of them. The weights are held by weak references to their arrays alone (`weights`), so weights a
+    reload let go are freed with it, not held until the next pass, and no other weights' arrays are taken
+    for theirs. `decide` is the task over a cache as wide as its layout's window, one window a pass.
+
+    Over weights a mesh spreads over several processes, each process keeps the parts of its own requests, a
+    cache's rows on its devices its own part's (`rows_placed`, the shared row plan): the processes agree, by
+    their `votes` (`from_every_process`; a server of one process's alone), whether a pass continues parts
+    (`continues`) and, where any process's part is not held, fill together, each computing its own in the one
+    call (`read`)."""
+
+    decide: Decide
+    most: int
+    votes: Callable[[bool], Sequence[bool]] = dataclasses.field(default=lambda own: [own], repr=False)
+    caches: collections.OrderedDict[SharedPart, Variables] = dataclasses.field(
+        default_factory=collections.OrderedDict)
+    weights: _Weights | None = None
+    reads: int = 0
+    computed: int = 0
+
+    @classmethod
+    def of(cls, decide: Decide, most: int, mesh: jax.sharding.Mesh | None) -> KeptParts:
+        """The parts a server of `decide` keeps, none yet, its weights on `mesh`, voting with every process
+        where that spans several (`votes`); refused where it can keep none (`keeping_refusal`)."""
+        from dew.inference.tasks import cache_sized
+
+        if most < 1:
+            raise ValueError(f"a server keeps one shared part or more, not {most}")
+        refusal = keeping_refusal(decide)
+        if refusal is not None:
+            raise ValueError(f"a server of this task keeps no shared parts (kept_parts): {refusal}")
+        model = decide.model
+        backbone = cache_sized(model.backbone, decide.layout.max_len)
+        if isinstance(backbone, Layered):
+            backbone = backbone.with_kv_cache(unpaged(backbone.kv_cache))
+        kept = dataclasses.replace(decide, model=dataclasses.replace(model, backbone=backbone),
+                                   budget=dataclasses.replace(decide.budget, rows=1))
+        if mesh is not None and not jax.sharding.NamedSharding(
+                mesh, jax.sharding.PartitionSpec()).is_fully_addressable:
+            return cls(kept, most, votes=from_every_process)
+        return cls(kept, most)
+
+    def continues(self, shared: SharedPart | None) -> bool:
+        """Whether a pass continues a part, this process's first row's `shared`: where every process's pass
+        has one (`votes`), the processes running the one kind of pass together."""
+        return all(self.votes(shared is not None))
+
+    def read(self, variables: Variables, shared: SharedPart, *, counted: PassTokens) -> Variables:
+        """The cache after `shared` under `variables`: the one held, or computed now, in a call of the
+        shortest pass length that holds it, `counted` as a pass."""
+        leaves, structure = jax.tree.flatten(variables)
+        if self.weights is None or self.weights[0] != structure or len(self.weights[1]) != len(leaves) or any(
+                held() is not leaf for held, leaf in zip(self.weights[1], leaves, strict=True)):
+            self.caches.clear()
+            self.weights = (structure, tuple(map(_held, leaves)))
+        self.reads += 1
+        cache = self.caches.pop(shared, None)
+        # A pool fills together: each process computes its own part's rows in the one call, held or not.
+        if any(self.votes(cache is None)):
+            cache = None
+        if cache is None:
+            while len(self.caches) >= self.most:
+                self.caches.popitem(last=False)
+            shape = self._shape(len(shared.tokens))
+            cache = self.decide._part_cached(variables, shared, shape.length)
+            counted.add(shape, RowPlan.over(mesh_of(variables), 1).count, (shared,))
+            self.computed += 1
+        self.caches[shared] = cache
+        return cache
+
+    def _shape(self, tokens: int) -> PassShape:
+        """The pass of the shortest length holding `tokens`."""
+        return next(shape for shape in self.decide.pass_shapes if shape.length >= tokens)
+
+    def compiled(self, variables: Variables,
+                 passes: Sequence[tuple[SharedPart, PlannedPass]] | None = None) -> tuple[PassShape, ...]:
+        """Compile the programs each of `passes` runs, a part's and its questions' over its cache, or, where
+        None, those of every length a pass takes at the options the budget declares (none where it declares
+        none, `Decide._probes`); returns the questions' shapes."""
+        decide = self.decide
+        if passes is None:
+            passes = [(shared, decide._planned([continuing(row)], shape))
+                      for row in decide._probe if decide.budget.options is not None
+                      and (shared := shared_part(row)) is not None
+                      for shape in decide.pass_shapes if shape.length >= len(row.tokens)]
+            lengths = [planned.shape.length for _, planned in passes]
+        else:
+            lengths = [self._shape(len(shared.tokens)).length for shared, _ in passes]
+        mesh = mesh_of(variables)
+        with contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), compiled_together():
+            for (shared, planned), length in zip(passes, lengths, strict=True):
+                decide._forwarded(planned, variables, cache=decide._part_cached(variables, shared, length))
+        return tuple(dict.fromkeys(planned.program() for _, planned in passes))
+
+    def metrics(self) -> dict[str, float]:
+        """How many passes read a part, and how many computed it, none before a pass."""
+        if not self.reads:
+            return {}
+        return {"served/kept_parts/reads": float(self.reads),
+                "served/kept_parts/computed": float(self.computed)}
+
+
+def _held(leaf: _Leaf) -> Callable[[], _Leaf]:
+    """A weights leaf as `KeptParts` holds it: an array weakly, another leaf (a scalar) as it is."""
+    return weakref.ref(leaf) if isinstance(leaf, (jax.Array, np.ndarray)) else lambda: leaf
+
+
+def rows_placed(cache: Variables, plan: RowPlan) -> Variables:
+    """`cache` with each leaf's rows split over the devices `plan` splits a pass's windows over
+    (`kv_cache.row_axis`), as the call that reads it was compiled for: a compiled part's own output layout is
+    chosen only as it compiles. A shape a block compiling at once states (`compiled_together`) is typed so;
+    off a mesh, as it is."""
+    mesh = plan.mesh
+    if mesh is None:
+        return cache
+
+    def placed(path: tuple[jax.tree_util.KeyEntry, ...], leaf):
+        sharding = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(*(None,) * row_axis(path), request_axes(mesh)))
+        return (leaf.update(sharding=sharding) if isinstance(leaf, jax.ShapeDtypeStruct)
+                else jax.device_put(leaf, sharding))
+
+    return jax.tree_util.tree_map_with_path(placed, cache)

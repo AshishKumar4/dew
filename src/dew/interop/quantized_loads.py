@@ -111,6 +111,15 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
+def refuse_unrounded(banks: Mapping[str, NvFp4], dtype: DTypeLike) -> None:
+    """Refuse a load serving `banks` packed (`packed_banks`) that computes in another `dtype` than bfloat16:
+    every packed product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products
+    alike), which a load computing in float32 would not; a load packing none computes as it asks."""
+    if banks and np.dtype(dtype) != np.dtype(jnp.bfloat16):
+        raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
+                         f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
+
+
 def rounds_inputs(quantization: SourceQuantization, dtype: DTypeLike) -> bool:
     """Whether a packed load computing in `dtype` may round an input its source quantized twice
     (`refuse_rounded_inputs`), which its tensors tell."""
@@ -179,21 +188,17 @@ def _kernel_of(layout: WeightLayout, bank: NvFp4) -> bool:
             and layout.paths[0][-1] == "kernel")
 
 
-def _strided_columns(bank: NvFp4, start: int, step: int) -> NvFp4:
-    """Slice strided output columns `start::step` along `bank`'s width axis (`-2` of `words`/`scales`),
-    using `jax.eval_shape` for abstract `ShapeDtypeStruct` banks (`weights=False`)."""
-    def slice_concrete(words, scales, scale):
-        w_out, s_out = words[..., start::step, :], scales[..., start::step, :]
-        if isinstance(w_out, np.ndarray):
-            w_out = np.ascontiguousarray(w_out)
-        if isinstance(s_out, np.ndarray):
-            s_out = np.ascontiguousarray(s_out)
-        sc_out = scale[..., start::step] if bank.columned else scale
-        return NvFp4(w_out, s_out, sc_out, form=bank.form, depth=bank.depth)
+def _selected_columns(bank: NvFp4, columns: np.ndarray) -> NvFp4:
+    """`bank`'s output columns `columns` (indices along its width, `-2` of `words`/`scales`), every other
+    field as it is; of a bank of shapes alone (`weights=False`), its shapes (`jax.eval_shape`)."""
+    def selected(words, scales, scale):
+        picked = (words[..., columns, :], scales[..., columns, :],
+                  scale[..., columns] if bank.columned else scale)
+        return NvFp4(*picked, form=bank.form, depth=bank.depth)
 
     if isinstance(bank.words, jax.ShapeDtypeStruct):
-        return jax.eval_shape(slice_concrete, bank.words, bank.scales, bank.scale)
-    return slice_concrete(bank.words, bank.scales, bank.scale)
+        return jax.eval_shape(lambda w, s, c: selected(w, s, c), bank.words, bank.scales, bank.scale)
+    return selected(bank.words, bank.scales, bank.scale)
 
 
 def _stacked_target(parts: Sequence[str], bound: Mapping[str, WeightLayout],
@@ -220,29 +225,32 @@ def _stacked_target(parts: Sequence[str], bound: Mapping[str, WeightLayout],
 
 def _bind_stacked_bank(name: str, bank: NvFp4, stack: decoder_parts.Stacked,
                        bound: Mapping[str, WeightLayout], params: dict, held: dict) -> bool:
-    """Bind a packed `[experts, in, out]` `NvFp4` bank whose release tensor was unstacked by `Restacked`
-    into per-expert `WeightLayout`s (either plain `[E, D, I]` -> one path, or interleaved `[E, 2I, D]` ->
-    two paths split along output columns without dequantizing)."""
+    """Bind a packed `[experts, in, out]` `NvFp4` bank whose release tensor its family's `Restacked` unstacks
+    (`stack`) into per-expert layouts: each kernel those layouts bind takes the bank's output columns the
+    stack's own view gives its parts (`Stacked.split` of the rows' indices: an interleaved gate and up's even
+    and odd rows, a plain stack's every row), so the dense load, this binding and the export read one
+    mapping; no value dequantized."""
     experts, depth, width = bank.shape
-    if not stack.view:
-        path = _stacked_target(stack.parts, bound, experts, depth, width)
-        if path is None or path not in params:
+    rows = stack.split(np.broadcast_to(np.arange(width)[None, :, None], (experts, width, 1)))
+    targets: dict[tuple[str, ...], list[str]] = {}
+    for part in stack.parts:
+        layout = bound.get(part)
+        if layout is None or not layout.paths:
             return False
+        targets.setdefault(layout.paths[0][1:], []).append(part)
+    columns: dict[tuple[str, ...], np.ndarray] = {}
+    for path, parts in targets.items():
+        read = {tuple(np.asarray(rows[part]).reshape(-1).tolist()) for part in parts}
+        if len(read) != 1 or path not in params:
+            return False
+        columns[path] = np.asarray(next(iter(read)), np.int64)
+        if _stacked_target(parts, bound, experts, depth, len(columns[path])) != path:
+            return False
+    for path, picked in columns.items():
         del params[path]
-        held[path] = bank
-        return True
-    interleaved = (decoder_parts.Split(1, 2), decoder_parts.Transposed((0, 2, 1, 3)))
-    if stack.view == interleaved and stack.grid == (experts, 2) and width % 2 == 0:
-        half = width // 2
-        first = _stacked_target(stack.parts[0::2], bound, experts, depth, half)
-        second = _stacked_target(stack.parts[1::2], bound, experts, depth, half)
-        if first is None or second is None or first == second or first not in params or second not in params:
-            return False
-        del params[first], params[second]
-        held[first] = _strided_columns(bank, 0, 2)
-        held[second] = _strided_columns(bank, 1, 2)
-        return True
-    return False
+        whole = len(picked) == width and np.array_equal(picked, np.arange(width))
+        held[path] = bank if whole else _selected_columns(bank, picked)
+    return True
 
 
 def with_banks(variables: Variables, layouts: tuple[WeightLayout, ...], banks: Mapping[str, NvFp4], *,

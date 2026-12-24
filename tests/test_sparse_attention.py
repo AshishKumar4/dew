@@ -598,14 +598,12 @@ def test_a_gpus_indexer_scores_read_a_paged_caches_own_live_windows_alone():
     assert_as_exact(scored, written, draw, label, seeds=SEEDS[label])
 
 
-@COMPILES_ON_CPU
-def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
-    """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
-    the Triton launch took 64 query rows a head, 63 of them masked), compiled by XLA for an A100 and a B200
-    (`kernel_compile.compile_kernels`): its one launch stages the shared bytes the launch of 16 queries does
-    (an mma.sync tile's rows), fewer than the launch of 64 queries, and as many over a paged cache's windows,
-    read through each row's table to its live ones; its scores on par with the written ones
-    (`test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted`, one query)."""
+def _indexer_scores_staged(target: str, queries: int, *, heads: int = 8, width: int = 128,
+                           windows: int = 1024, paged: bool = False) -> int:
+    """The shared bytes the one `indexer_scores` launch of two rows of `queries` queries, `heads` heads of
+    `width` each, over `windows` windows stages, compiled by XLA for the CUDA generation `target`
+    (`kernel_compile.compile_kernels`): the windows whole, or `paged`, a cache's of 16 a page, read through
+    each row's table to its live ones."""
     import types
 
     import kernel_compile
@@ -614,24 +612,50 @@ def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
     from dew.nn.sparse_selection import summed_agreements
 
     def scored(query, keys, live=None):
-        return summed_agreements(query, keys, 128 ** -0.5, live=live)
+        return summed_agreements(query, keys, width ** -0.5, live=live)
 
-    def staged(target: str, queries: int, *, paged: bool = False) -> int:
-        query = jax.ShapeDtypeStruct((2, queries, 8, 128), jnp.bfloat16)
-        keys = (PagedEntries(jax.ShapeDtypeStruct((160, 16, 128), jnp.bfloat16),
-                             jax.ShapeDtypeStruct((2, 64), jnp.int32), 4, 64),
-                jax.ShapeDtypeStruct((2,), jnp.int32)) if paged else (
-            jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16),)
-        args = (query, *keys)
-        case = types.SimpleNamespace(name=f"{queries} queries", call=lambda: (scored, args))
-        (record,) = kernel_compile.compile_kernels([case], target)
-        assert "error" not in record and record["launches"].get("indexer_scores") == 1, record
-        return record["shared"]
+    query = jax.ShapeDtypeStruct((2, queries, heads, width), jnp.bfloat16)
+    keys = (PagedEntries(jax.ShapeDtypeStruct((160, 16, width), jnp.bfloat16),
+                         jax.ShapeDtypeStruct((2, windows // 16), jnp.int32), 4, 64),
+            jax.ShapeDtypeStruct((2,), jnp.int32)) if paged else (
+        jax.ShapeDtypeStruct((2, windows, width), jnp.bfloat16),)
+    case = types.SimpleNamespace(name=f"{queries} queries of {heads} heads of {width}",
+                                 call=lambda: (scored, (query, *keys)))
+    (record,) = kernel_compile.compile_kernels([case], target)
+    # A program XLA refused states the resources it asked past a block (`asked`), launching nothing.
+    assert "asked" not in record and "error" not in record, record
+    assert record["launches"].get("indexer_scores") == 1, record
+    return record["shared"]
 
+
+@COMPILES_ON_CPU
+def test_a_single_querys_indexer_scores_launch_is_a_tiles_alone():
+    """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
+    the Triton launch took 64 query rows a head, 63 of them masked), compiled by XLA for an A100 and a B200
+    (`kernel_compile.compile_kernels`): its one launch stages the shared bytes the launch of 16 queries does
+    (an mma.sync tile's rows), fewer than the launch of 64 queries, and as many over a paged cache's windows,
+    read through each row's table to its live ones; its scores on par with the written ones
+    (`test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted`, one query)."""
     for target in ("sm80", "sm100"):
-        one, tile, whole = (staged(target, queries) for queries in (1, 16, 64))
+        one, tile, whole = (_indexer_scores_staged(target, queries) for queries in (1, 16, 64))
         assert one == tile < whole, (target, one, tile, whole)
-        assert staged(target, 1, paged=True) == one, target
+        assert _indexer_scores_staged(target, 1, paged=True) == one, target
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+def test_an_indexers_scores_compile_within_one_memory_at_any_count_of_heads(target):
+    """An indexer's scores compile for an H100, a B200 and a B300 whatever the heads its model gives it: 16
+    of 16 over 32 windows (which XLA refused a B300, the launch's unrolled heads asking 1024 of its 512 tensor
+    memory columns, row 19869), over a paged cache's live windows too, and a long context's 32768 queries
+    over 8192 windows at 4 heads of 64 and at 8, 16 and 64 of 128 (a V3.2 indexer's). A launch's program
+    holds its loop over the heads, so it stages as many shared bytes at 64 heads as at 8."""
+    assert _indexer_scores_staged(target, 64, heads=16, width=16, windows=32)
+    assert _indexer_scores_staged(target, 64, heads=16, width=16, paged=True)
+    assert _indexer_scores_staged(target, 32768, heads=4, width=64, windows=8192)
+    staged = {heads: _indexer_scores_staged(target, 32768, heads=heads, windows=8192)
+              for heads in (8, 16, 64)}
+    assert len(set(staged.values())) == 1, staged
 
 
 def test_a_qsa_models_draw_of_its_variables_stages_no_launch():

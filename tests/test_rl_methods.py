@@ -14,13 +14,15 @@ from concurrent.futures import Future
 import jax
 import numpy as np
 import optax
+import pytest
+from reference_error import assert_rows_near
 from rl_support import TinyHead, completion_length
 
 from dew.config import ObjectiveConfig
 from dew.config.lm import PromptRollout
 from dew.objectives.rl import RolloutScheduler, Synchronous
 from dew.objectives.rl.grpo import GRPOObjective
-from dew.objectives.rl.sessions import Call, Session, Status
+from dew.objectives.rl.sessions import Call, Session, Status, Task
 from dew.training import Trainer, TrainerAdvanced
 
 
@@ -133,10 +135,11 @@ def test_a_run_drawing_further_batches_resumes_after_the_last_it_drew(tmp_path):
 class Served:
     """An asynchronous scheduler's session source and the weights it serves (`Asynchronous`): each task
     answered at once with its scripted sessions, each call stamped with the served version, each
-    submission's task and its count of a looped model's passes (`loop_passes`) recorded."""
+    submission's task and its count of a looped model's passes (`loop_passes`) recorded. `began` holds the
+    version each unfinished session's first call was drawn under."""
 
-    def __init__(self, sessions):
-        self.sessions, self.submitted, self.version = sessions, [], -1
+    def __init__(self, sessions, began=None):
+        self.sessions, self.submitted, self.version, self.began = sessions, [], -1, began or {}
 
     def load(self, variables, updates):
         del variables
@@ -155,6 +158,9 @@ class Served:
 
     def cancel(self, futures):
         del futures
+
+    def oldest_version(self, future):
+        return self.began.get(future)
 
 
 def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_its_steps_count():
@@ -209,6 +215,163 @@ def test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_i
     for step, counts in packed:
         assert counts is not None, step
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
+
+
+def test_a_running_rollout_goes_stale_by_the_weights_that_began_it():
+    """Three rollouts submitted under version 0, two updates of lag allowed: at the third update the one
+    drawing since version 0 is stale, and neither the one that waited for version 2 to begin nor the one
+    still waiting is. A source that says no version its sessions draw by, or a server that says none of its
+    draws', has them count from the one they were submitted under (row 19922)."""
+    from dew.data.prompts import PromptRecord
+    from dew.objectives.rl.scheduler import Asynchronous, _Sample
+    from dew.objectives.rl.sources import PromptSource
+
+    class Undated:
+        """A session source, or a rollout server, of the methods its protocol asks for alone."""
+
+        def submit(self, task, samples, **named):
+            del task, samples, named
+            return Future()
+
+        def cancel(self, futures):
+            del futures
+
+    began = {Future(): 0, Future(): 2, Future(): None}
+    served = Served({}, began)
+    objective, _ = composed("dapo", TinyHead(vocab_size=VOCAB), 15, behavior_importance=2.0)
+    acquisition = Asynchronous(served, served, objective, width=16, rows=4, max_lag=2)
+    samples = [_Sample(index, 0, 0, future) for index, future in enumerate(began)]
+    assert [acquisition.stale(sample, 3) for sample in samples] == [True, False, False]
+
+    acquisition = Asynchronous(Undated(), served, objective, width=16, rows=4, max_lag=2)
+    assert [acquisition.stale(_Sample(0, 0, version, Future()), 3) for version in (0, 1)] == [True, False]
+    prompts = PromptSource(Undated(), lambda text, record: 0.0, decode=str, max_new_tokens=4)
+    (rollout,) = prompts.submit(Task("prompt", {"prompt": (1, 3), "record": PromptRecord()}), 1, version=1,
+                                key=jax.random.key(0))
+    assert prompts.oldest_version(rollout) == 1
+    prompts.close()
+
+
+SPLIT_STEPS = 3
+"""The steps of the runs whose packed rows are read whole and in microbatches."""
+
+UNEVEN = {"0": [session(0, 0, 0.0, (14,)), session(0, 1, 1.0, (8,))],
+          "1": [session(1, 0, 1.0, (7,)), session(1, 1, 0.0, (2,))]}
+"""Two tasks' sessions of 31 sampled ids in all, an odd count no split into two microbatches halves."""
+
+
+def split_run(fields: dict, sampled, key, *, split: int, rescore_chunk: int | None):
+    """A GRPO run of a looped policy over two devices, its objective's `fields` stated, its pass count drawn
+    by the law `sampled` under `key`, its rollouts asked two batches ahead: `UNEVEN`'s two tasks a batch,
+    packed into four rows, each step read in `split` microbatches and each call scoring `rescore_chunk`
+    rows at a time. Its first and last parameters as one row each, each call's packed rows and what its
+    source was asked for."""
+    from jax.flatten_util import ravel_pytree
+    from model_support import TINY_DECODER
+
+    from dew.data.dataset import Loader, replayed
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.rl.scheduler import Asynchronous
+    from dew.training import Layout, MeshSpec
+
+    model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    trained = GRPOObjective(model, 15, behavior_importance=2.0, **fields)
+    served, packed = Served(UNEVEN), []
+
+    class Recorded(RolloutScheduler):
+        def __call__(self, state, batch, key, further=None, *, objective):
+            packed.append(super().__call__(state, batch, key, further, objective=objective))
+            return packed[-1]
+
+    acquisition = Asynchronous(served, served, trained, width=16, rows=4, ahead=2, max_lag=2)
+    scheduler = Recorded(acquisition, groups=2, scorer=trained, rescore_chunk=rescore_chunk)
+    tasks = [{"task_id": np.arange(2, dtype=np.int32)} for _ in range(SPLIT_STEPS + 3)]
+    stream = scheduler.tasks(Loader(train=replayed(lambda partition: iter(tasks)), val=None, records=None,
+                                    batch=2))
+    trainer = Trainer(trained, optax.sgd(1.0), key=key, split=split,
+                      mesh=MeshSpec().build(jax.devices()[:2]),
+                      advanced=TrainerAdvanced(rollout=scheduler, sampled_passes=sampled,
+                                               layout=Layout(min_shard=1, tolerance=1.0)))
+    try:
+        state = trainer.fit(stream, steps=SPLIT_STEPS, log_every=SPLIT_STEPS)
+    finally:
+        scheduler.close()
+    start, end = (np.asarray(ravel_pytree(jax.device_get(held.variables["params"]))[0])[None]
+                  for held in (trainer.initial_state(), state))
+    return start, end, packed, served.submitted
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("fields", [{}, {"reward_kl": 0.1}], ids=["rescored", "penalized"])
+def test_a_rollout_run_read_in_microbatches_trains_as_it_trains_whole(fields):
+    """A run whose steps read their packed rows in two microbatches, and whose calls score them two at a time
+    (the proximal rescoring and the reward's reference penalty), lands at the weights the run reading and
+    scoring them whole does: the loss is one mean over the batch's trained ids, which the microbatches hold
+    unevenly, so a mean of their means would part from it. The step cuts the four rows its rollout packed of
+    the two tasks its loader read. Every microbatch trains at the one pass count its batch was drawn at, in a
+    run whose own draws a microbatch are other counts, and each batch, asked two steps ahead, is asked for
+    once, at the count of the step it trains at."""
+    from dew.batch import LOOP_PASSES
+    from dew.objectives.rl.sessions import OLD_LOG_PROBS_KEY, RESPONSE_MASK_KEY
+    from dew.training.phase_passes import SampledPasses
+
+    sampled = SampledPasses(law="discrete", cap=3, choices=(1, 3), weights=(0.5, 0.5))
+
+    def count(key, position):
+        words = tuple(int(word) for word in np.asarray(jax.random.key_data(key)).ravel())
+        return sampled.count(words, position)
+
+    key = next(key for key in map(jax.random.key, range(64)) if any(
+        count(key, 2 * step + part) != count(key, step) for step in range(SPLIT_STEPS) for part in range(2)))
+    start, whole, whole_rows, _ = split_run(fields, sampled, key, split=1, rescore_chunk=None)
+    _, split, split_rows, asked = split_run(fields, sampled, key, split=2, rescore_chunk=2)
+    assert_rows_near(split, whole, "the weights of a run read in microbatches", scaled=1e-4)
+    with pytest.raises(AssertionError):
+        assert_rows_near(split, start, "the weights the run started from", scaled=1e-4)
+    assert len(split_rows) == SPLIT_STEPS and len(asked) >= 2 * SPLIT_STEPS
+    assert asked == [(str(place % 2), count(key, place // 2)) for place in range(len(asked))]
+    for step, (rows, once) in enumerate(zip(split_rows, whole_rows, strict=True)):
+        kept = np.asarray(rows[RESPONSE_MASK_KEY]).sum(axis=1)
+        assert kept[0::2].sum() != kept[1::2].sum()
+        np.testing.assert_array_equal(rows[LOOP_PASSES], np.full(4, count(key, step)))
+        assert_rows_near(rows[OLD_LOG_PROBS_KEY], once[OLD_LOG_PROBS_KEY], f"step {step}'s rescoring",
+                         scaled=1e-4)
+
+
+def test_a_rollout_stating_no_row_split_is_read_whole():
+    """A trainer reads the batches of a rollout in microbatches only where the rollout states a step may split
+    them by row (`dew.training.rollout.RowSplit`), as the RL scheduler does: one that states nothing, or that
+    it may not, is refused a split as its trainer is built and trains read whole. A chunk of rescored rows is
+    a positive count, refused otherwise wherever a run states it: the scheduler, its prompt factories and a
+    prompt rollout's config (row 19894: the factories took none)."""
+    objective, _ = composed("dapo", TinyHead(vocab_size=VOCAB), 15)
+
+    def unstated(state, batch, key, *, objective):
+        return batch
+
+    class Unsplit:
+        splits_rows = False
+
+        def __call__(self, state, batch, key, *, objective):
+            return batch
+
+    def built(rollout, split):
+        return Trainer(objective, optax.sgd(0.1), split=split, advanced=TrainerAdvanced(rollout=rollout))
+
+    for rollout in (unstated, Unsplit()):
+        built(rollout, 1)
+        with pytest.raises(ValueError):
+            built(rollout, 2)
+    built(RolloutScheduler(Synchronous(Scripted({})), groups=2), 2)
+    for refused in (0, 2.0):
+        with pytest.raises(ValueError):
+            RolloutScheduler(Synchronous(Scripted({})), groups=2, rescore_chunk=refused)
+        with pytest.raises(ValueError):
+            RolloutScheduler.sampled(objective, completion_length, rescore_chunk=refused)
+        with pytest.raises(ValueError):
+            PromptRollout(completion_length, rescore_chunk=refused)
 
 
 def test_a_run_drawing_further_batches_past_its_orders_end_trains_the_groups_it_admitted():
