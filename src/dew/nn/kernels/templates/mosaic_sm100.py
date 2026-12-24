@@ -449,24 +449,40 @@ def _in_tile_order(split: jax.Array, lead: int) -> jax.Array:
     return jnp.transpose(split, (*range(lead), *(lead + axis for axis in _TILE_ORDER)))
 
 
-def scales_tiled(scales: jax.Array) -> jax.Array:
+def scales_tiled(scales: jax.Array, placed: jax.sharding.NamedSharding | None = None) -> jax.Array:
     """Block scales `[..., rows, scales]` laid out in their tiles (`scale_tiles`): row `i`'s scale `j` at
     `[i // 128, j // 4, i % 32, (i // 32) % 4 * 4 + j % 4]` (`scale_tile_place`), as
-    `async_copy_scales_to_tmem` documents their preparation."""
+    `async_copy_scales_to_tmem` documents their preparation. `placed`, the scales' Explicit placement
+    (`sharding.explicit_spec`) where an axis splits them, each device's share whole tiles: its rows' split
+    the tiles' rows', its scales' the tiles' columns'."""
     *lead, rows, columns = scales.shape
     lanes = SCALE_TILE[0]
+    *lead_p, rows_p, columns_p = (None,) * scales.ndim if placed is None else placed.spec
     split = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
-                           SCALES_A_ROW)
-    return _in_tile_order(split, len(lead)).reshape(*lead, *scale_tiles(rows, columns))
+                           SCALES_A_ROW,
+                           out_sharding=_placed(placed, *lead_p, rows_p, None, None, columns_p, None))
+    return _in_tile_order(split, len(lead)).reshape(
+        *lead, *scale_tiles(rows, columns),
+        out_sharding=_placed(placed, *lead_p, rows_p, columns_p, None, None))
 
 
-def scales_untiled(tiled: jax.Array) -> jax.Array:
+def scales_untiled(tiled: jax.Array, placed: jax.sharding.NamedSharding | None = None) -> jax.Array:
     """Block scales laid out in their tiles (`scales_tiled`'s `[..., rows // 128, scales // 4, 32, 16]`)
-    back in their rows, `[..., rows, scales]`: the same order undone."""
+    back in their rows, `[..., rows, scales]`: the same order undone. `placed`, the tiles' Explicit
+    placement where an axis splits them (`scales_tiled`'s)."""
     *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
-    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW)
+    *lead_p, rows_p, columns_p, _, _ = (None,) * tiled.ndim if placed is None else placed.spec
+    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW,
+                          out_sharding=_placed(placed, *lead_p, rows_p, columns_p, None, None, None))
     rows = _in_tile_order(split, len(lead))
-    return rows.reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
+    return rows.reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW,
+                        out_sharding=_placed(placed, *lead_p, rows_p, columns_p))
+
+
+def _placed(placed: jax.sharding.NamedSharding | None, *partitions) -> jax.sharding.NamedSharding | None:
+    """`partitions` on `placed`'s mesh, None where nothing is placed."""
+    return None if placed is None else jax.sharding.NamedSharding(placed.mesh,
+                                                                  jax.sharding.PartitionSpec(*partitions))
 
 
 def scale_tile_place(row, scale, scales: int):

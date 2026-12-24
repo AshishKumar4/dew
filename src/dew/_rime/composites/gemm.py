@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import lax
 
 from .common import (
@@ -103,9 +102,8 @@ def _untile_scales_32x4(scales: jax.Array, rows: int, k_blocks: int) -> jax.Arra
 
 def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
     """Dequantize a block-scaled or step-scaled GEMM operand (`[M, K]` or `[G, N, K]`) to FP32: E8M0 scales as
-    `bits.e8m0_decoded` reads them, E2M1 codes from `fake_quant.E2M1`'s table."""
+    `bits.e8m0_decoded` reads them, E2M1 codes as `bits.decoded` forms them."""
     from dew.algebra import bits
-    from dew.nn import fake_quant
 
     if scale_mode in ("step_scales", "step_scales_1x128", "step128"):
         # A scale each row's 128-deep step, laid `[..., K / 128, rows]` as the kernels read them.
@@ -120,11 +118,11 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
         sf = bits.e8m0_decoded(sb)
         return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
     if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
-        raw = lax.bitcast_convert_type(x, jnp.uint8)
-        lut = jnp.asarray(fake_quant.E2M1, dtype=jnp.float32)
-        lo = lut[raw & jnp.uint8(0x0F)]
-        hi = lut[(raw >> jnp.uint8(4)) & jnp.uint8(0x0F)]
-        xf = jnp.stack([lo, hi], axis=-1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
+        raw = lax.bitcast_convert_type(x, jnp.uint8).astype(jnp.uint32)
+        # Each byte's two codes by integer arithmetic (`bits.decoded`): a table of their values would be a
+        # constant the composite takes as an operand ahead of its own.
+        codes = jnp.stack([raw & jnp.uint32(0x0F), raw >> jnp.uint32(4)], axis=-1)
+        xf = bits.decoded(codes, bits.E2M1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
         rows, cols = xf.shape[-2], xf.shape[-1]
         sb = _untile_scales_32x4(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 16)
         sf = lax.bitcast_convert_type(sb, jnp.float8_e4m3fn).astype(jnp.float32)
@@ -184,19 +182,24 @@ def packing(group: int, words: int, *planes: tuple[int, int, int]) -> str:
 
 def _unpacked(words: jax.Array, packed: str) -> list[jax.Array]:
     """Each stream's code at each depth of `words` (`[..., rows, groups * words]` uint32, packed as `packed`
-    states, `packing`'s): `[..., rows, groups * group]` uint32 each, as Rime's kernels stage them."""
+    states, `packing`'s): `[..., rows, groups * group]` uint32 each, as Rime's kernels stage them. A block of
+    a stream's `held` words holds its depths `held * code + word` (`packing`), so each code is a shift of its
+    word laid where its depth is, by reshapes and broadcasts: no table of words or shifts, which the
+    composite would take as operands ahead of its own."""
     fields = packed.split(" ")
     group, per_group = int(fields[0][1:]), int(fields[1][1:])
-    depth = words.shape[-1] // per_group * group
-    at = np.arange(depth)
+    *lead, rows, width = words.shape
+    grouped = words.reshape(*lead, rows, width // per_group, per_group)
     lanes = []
     for field in fields[2:]:
         bits, held, offset = (int(part) for part in field[1:].split("."))
-        block = held * (32 // bits)
-        within = at % group
-        word = at // group * per_group + offset + within // block * held + within % block % held
-        shift = jnp.asarray(within % block // held * bits, jnp.uint32)
-        lanes.append((jnp.take(words, jnp.asarray(word), axis=-1) >> shift) & jnp.uint32((1 << bits) - 1))
+        codes = 32 // bits
+        blocks = group // (held * codes)
+        stream = lax.slice_in_dim(grouped, offset, offset + blocks * held, axis=-1)
+        stream = stream.reshape(*lead, rows, width // per_group, blocks, 1, held)
+        shifts = (jnp.arange(codes, dtype=jnp.uint32) * jnp.uint32(bits)).reshape(codes, 1)
+        lane = (stream >> shifts) & jnp.uint32((1 << bits) - 1)
+        lanes.append(lane.reshape(*lead, rows, width // per_group * group))
     return lanes
 
 
@@ -530,6 +533,26 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
         epilogue=epilogue, routed=routed, accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
+
+
+def _syrk_decomp(*operands: jax.Array, accumulate: bool, uses_pdl: bool, requested_tile: int = 0,
+                 output_dtype: str | None = None) -> jax.Array:
+    del uses_pdl, requested_tile
+    a = operands[0]
+    out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
+    c = lax.dot_general(a, a, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+    if accumulate:
+        c = c + operands[1].astype(jnp.float32)
+    return c.astype(out_dt)
+
+
+def syrk(a: jax.Array, *extra: jax.Array, accumulate: bool = False, uses_pdl: bool = False,
+         output_dtype: jnp.dtype | None = None) -> jax.Array:
+    """Emit `rime.syrk`: the symmetric `C[M, M] = A[M, K] @ A[M, K]^T`, its fp32 sums (plus the accumulator
+    `extra[0]` where `accumulate`) rounded once to `output_dtype` (`a`'s by default). Rime's kernel forms each
+    tile on and below the diagonal once and stores its mirror too, so `C` is whole."""
+    return _emit("rime.syrk", _syrk_decomp, a, *extra, accumulate=accumulate, uses_pdl=uses_pdl,
+                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 
 def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, emit_best: bool,

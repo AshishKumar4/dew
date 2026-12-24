@@ -25,7 +25,7 @@ from dew._rime.op_work import eight
 from . import generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
-from .grouped_rows import gather_rows
+from .grouped_rows import gather_rows, scattered
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import Product
 
@@ -205,7 +205,9 @@ def _rime_epilogue(case: GroupedCase) -> str | None:
     from dew._rime import hooks as rime_hooks
 
     args, options = case.stated
-    if options['hooks'].epilogue is not None and case.kind.made is Made.KERNEL_GRADIENT:
+    if options['hooks'].epilogue is None:
+        return None
+    if case.kind.made is Made.KERNEL_GRADIENT:
         raise rime_hooks.Untranslatable("a kernel gradient's epilogue")
     return epilogue_program(options['hooks'], args[4], options['out_dtype'])
 
@@ -356,12 +358,18 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
+        from .combined import Combined
+
         gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
         offsets = offsets_of(sizes)
+        # Rows weighed and summed into their tokens (`combined.Combined`) are the launch's rows as the sort
+        # left them, summed after it as XLA's program sums them (`grouped_rows.scattered`); a permutation the
+        # launch stores each row at.
+        summed = isinstance(scatter, Combined)
         made = plan(tokens, other, offsets, *gathered, *sides, output_dtype=out_dtype, b_layout=b_layout,
-                    gather_mode='gathered_rows' if gathered else 'none', first=first, scatter=scatter,
-                    hook=hook, prologue_a=prologue_a)
-        return as_stated(made)
+                    gather_mode='gathered_rows' if gathered else 'none', first=first,
+                    scatter=None if summed else scatter, hook=hook, prologue_a=prologue_a)
+        return as_stated(scattered(made, scatter) if summed else made)
 
     return grouped, (tokens, other, args[2], gather, sides, first, scatter)
 

@@ -1289,8 +1289,10 @@ def _offsets(sizes) -> jax.Array:
 
 
 def _abstract(*arrays) -> tuple:
-    """Each of `arrays` as its shape and dtype, as a planner traces a launch at them (`_rime_declined`)."""
-    return tuple(jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays)
+    """Each of `arrays` (None for none) as its shape and dtype, as a planner traces a launch at them
+    (`_rime_declined`)."""
+    return tuple(None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
+                 for array in arrays)
 
 
 def _scaled_run(route: generation.Route, launch: Callable, portable: Callable, *operands):
@@ -1530,8 +1532,8 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
             from dew._rime import composites as rime
 
             summed = rime.grouped_tgmm(lhs_codes, rhs_codes, _offsets(group_blocks * SCALE_DEPTH),
-                                       _in_tiles(lhs, lhs_scales), _in_tiles(rhs, rhs_scales),
-                                       scale_mode=mode, output_dtype=summed_dtype)
+                                       *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), scale_mode=mode,
+                                       output_dtype=summed_dtype)
             return finished(summed, values)
 
         return launch
@@ -1558,11 +1560,14 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
     return ScaledPlan(route, (lhs, rhs, group_blocks, *sides), run)
 
 
-def _in_tiles(operand, scales):
-    """An operand's block scales as Rime's block-scaled launch reads them: in their block-scale tiles
-    (`formats.scales_in_tiles`, the tcgen05 layout Rime takes rank-4 scales as) whether or not the operand
-    lays them so (`MxFp8.tiled`)."""
-    return scales if operand.tiled else formats.scales_in_tiles(scales)
+def _laid_alike(lhs, lhs_scales, rhs, rhs_scales) -> tuple:
+    """Two block-scaled operands' scales as Rime's block-scaled launch reads them, alike: in their tiles
+    (the tcgen05 layout Rime takes rank-4 scales as) where both lay them so (`MxFp8.tiled`), else both in
+    rows (`formats.scales_in_rows`), which it reads as well."""
+    if lhs.tiled and rhs.tiled:
+        return lhs_scales, rhs_scales
+    return tuple(formats.scales_in_rows(scales, formats.scale_extents(operand)) if operand.tiled else scales
+                 for operand, scales in ((lhs, lhs_scales), (rhs, rhs_scales)))
 
 
 class ScaledPlan(NamedTuple):
@@ -1575,8 +1580,8 @@ class ScaledPlan(NamedTuple):
 
     @property
     def tiled(self) -> bool:
-        """Whether the plan's launch is Rime's, which reads its operands' block scales in their tiles
-        (`_in_tiles`): its quantizations lay them so as they form them."""
+        """Whether the plan's launch is Rime's, which reads its operands' block scales in their tiles where
+        they lie so (`_laid_alike`): its quantizations lay them so as they form them (`formats.laid`)."""
         return self.route.kernel == STEP_SCALED.name
 
     def __call__(self, *values):
@@ -1625,8 +1630,9 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
 
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
             made = rime.grouped_gmm(
-                lhs_codes, mat_codes, _offsets(group_blocks * SCALE_DEPTH), _in_tiles(lhs, lhs_scales),
-                _in_tiles(matrices, mat_scales), *gather_arg, *(side_args if program is not None else ()),
+                lhs_codes, mat_codes, _offsets(group_blocks * SCALE_DEPTH),
+                *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg,
+                *(side_args if program is not None else ()),
                 scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none', output_dtype=stored,
                 hook=program)
             return _scaled_outputs(made, side_args, finish, program, dtypes, out_forms)

@@ -27,7 +27,7 @@ from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection
-from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, scales_in_tiles
+from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, laid
 from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
     MXFP8,
@@ -254,7 +254,7 @@ def _mx_rows_operand(x: jax.Array | MxFp8, *, tiled: bool) -> MxFp8:
     if not isinstance(x, MxFp8):
         return MxFp8.quantized(x, tiled=tiled)
     if tiled and not x.tiled:
-        return MxFp8(x.codes, scales_in_tiles(x.scales), tiled=True)
+        return MxFp8(x.codes, *laid(x.scales, True))
     if not tiled and x.tiled:
         return MxFp8(x.codes, _row_scales(x))
     return x
@@ -644,7 +644,7 @@ def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1, *, tiled: bool = Fa
     recipe's FP8 products run there (`mxfp8_product`, `block_scaled_gradient`) where Hopper's step-scaled
     walk is warpgroup MMA's alone."""
     stored = jax.lax.bitcast_convert_type(_mx_scale_bytes(scales, per), MX_BLOCKS.scale)
-    return MxFp8(codes, scales_in_tiles(stored) if tiled else stored, tiled)
+    return MxFp8(codes, *laid(stored, tiled))
 
 
 def _mx_scale_bytes(scales, per):
