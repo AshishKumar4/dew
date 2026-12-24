@@ -39,13 +39,14 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post42,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "jax>=0.12.2.post43,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jax>=0.12.2.post31,<0.12.3; sys_platform != 'linux' or platform_machine != 'x86_64'",
-    # jax 0.12.2.post42 (pure-Python over 0.12.2.post36's Linux x86_64 natives) preserves check-free
+    # jax 0.12.2.post43 (pure-Python over 0.12.2.post36's Linux x86_64 natives) preserves check-free
     # `stablehlo.composite` and `shard_map` calls under `checkify` (reducing explicitly sharded batched
     # errors via metadata-preserving `pjit.reshard`), votes before raising on persistent cache failures
-    # with round-tagged binary sharing and atomic `LRUCache.replace`, and enables buffer donation on
-    # `rime_cuda`; its post36 natives read a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
+    # with round-tagged binary sharing and atomic `LRUCache.replace`, and enables persistent compilation
+    # caching (with device-assignment-invariant cache keys) and buffer donation on `rime_cuda` and
+    # `rime_host`; its post36 natives read a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
     # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
     # functions in a native pass, states what ptxas makes of a Mosaic GPU kernel
     # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record),
@@ -56,14 +57,14 @@ dependencies = [
     # `XLA_RENDEZVOUS_STALL_FD`, surfaces `jax.profiler.ProfilerBusyError`, hoists nested and summed
     # commuting loop all-reduces, and caches prevalidated `const_args` XLA layouts in `pjit.cc` to eliminate
     # per-dispatch Python layout overhead.
-    # Its jax is 0.12.2.post42 and jaxlib is 0.12.2.post36 on Linux x86_64, and 0.12.2.post31 on every
+    # Its jax is 0.12.2.post43 and jaxlib is 0.12.2.post36 on Linux x86_64, and 0.12.2.post31 on every
     # other machine (docs/installation.md).
     "jaxlib==0.12.2.post36; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jaxlib==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64, macOS arm64 and Windows amd64 by
     # Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.8,<0.3",
+    "rime>=0.2.10,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",

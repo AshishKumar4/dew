@@ -215,7 +215,7 @@ def _read_through(matrix: jax.Array, program: str | None, sides: tuple[jax.Array
     lead = (1,) * (lanes[0].ndim - 2)
     rows = jnp.arange(lanes[0].shape[-2], dtype=jnp.int32).reshape(*lead, -1, 1)
     cols = jnp.arange(lanes[0].shape[-1], dtype=jnp.int32).reshape(*lead, 1, -1)
-    if lanes[0].ndim == 3:
+    if lanes[0].ndim == 3 and groups is None:
         groups = jnp.arange(lanes[0].shape[0], dtype=jnp.int32)[:, None, None]
     (made,) = hooks.apply(program, lanes, sides, rows=rows, cols=cols, groups=groups)
     return made.astype(_program_type(program))
@@ -360,8 +360,11 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     group_ids, routed = _row_groups(offsets, a_eff.shape[0])
     a_eff = _read_through(a_eff, prologue_a, a_sides, group_ids[:, None])
     # Each group's matrix as `[N, K]` rows, as a program reads them (`_read_through`), whichever way it lies.
+    # Grouped `prologue_b` sides are laid over the full bank (`W`'s dim 0) and indexed at `first + g`.
+    b_groups = (None if bank_first is None
+                else (bank_first[0] + jnp.arange(groups, dtype=jnp.int32))[:, None, None])
     w = _read_through(jnp.swapaxes(w, 1, 2) if b_layout == "kn" else w, prologue_b, b_sides,
-                      packed=prologue_b_packing)
+                      groups=b_groups, packed=prologue_b_packing)
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
     acc = lax.ragged_dot(

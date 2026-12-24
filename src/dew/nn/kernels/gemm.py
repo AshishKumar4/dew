@@ -993,8 +993,7 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
               dense: bool, gather: jax.Array | None = None, first: jax.Array | None = None) -> jax.Array:
     """`rows` (bfloat16, or as `read.rows` reads them; `gather`'s rows of them where given) times each group's
     matrix read from its words where they lie on Rime's GEMM (`RimeRead`), a stack's layer's from `first`
-    where given, in fp32, frozen. Rime reads a bank's words from `first` and its read's `sides` by the call's
-    groups, so the sides are the call's groups' alone."""
+    where given, in fp32, frozen. Rime reads a bank's words and its read's `sides` from `first` in place."""
     from dew._rime import composites as rime
 
     rows = rows if read.rows is not None else rows.astype(jnp.bfloat16)
@@ -1005,8 +1004,6 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
         made = rime.gemm(rows, words[0], *(side[0] for side in held), output_dtype=jnp.dtype(jnp.float32),
                          **reads)
     else:
-        if first is not None:
-            held = [jax.lax.dynamic_slice_in_dim(side, first, sizes.shape[0]) for side in held]
         tables = () if gather is None else (gather.astype(jnp.int32),)
         made = rime.grouped_gmm(rows, words, group_offsets(sizes), *tables, *held,
                                 output_dtype=jnp.dtype(jnp.float32),
