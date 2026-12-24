@@ -345,6 +345,19 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
     assert_as_exact(jax.jit(stepped("rime")), jax.jit(stepped("xla")), draw, "rime's decode of a dense step",
                     seeds=FEWEST_SEEDS)
 
+    # A fill weighs each hidden key, which no decode kernel weighs: the step is the attention selector's, and
+    # the route it reports is the launch it runs, Rime's attention weighing the fill.
+    def filled(query, key, value):
+        with generation.assumed("sm90"), generation.chosen(decode="rime", attention="rime"):
+            return attention.scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths,
+                                                          mask_fill=-1e4)
+
+    with generation.routes() as routes:
+        program = jax.make_jaxpr(filled)(*draw(0))
+    choices = {route.choice for route in routes if route.kernel == "rime"}
+    assert choices == {generation.Choice.ATTENTION}, routes
+    assert {each["name"] for each in _composites(program)} == {"rime.attention"}, _composites(program)
+
 
 MIXER_TOKENS = 64
 

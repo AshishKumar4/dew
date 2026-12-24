@@ -130,6 +130,9 @@ class AttentionCase:
     form: str = "fast"
     rows: int = 1
     launch: tuple[int, int, int] | None = None
+    filled: bool = False
+    """Whether the call weighs each key it hides at a logit of its own (`mask_fill`), which no decode kernel
+    weighs: such a call is no decode step (`decodes`)."""
 
     @property
     def launched(self) -> tuple[int, int, int]:
@@ -875,7 +878,7 @@ def reverse_only(kernel: str) -> bool:
 
 def decodes(case: AttentionCase) -> bool:
     """Whether `case` routes through the `DECODE` selector (few query positions over key lengths)."""
-    if case.dropout or not (case.lengths and case.queries <= DECODE_QUERIES
+    if case.dropout or case.filled or not (case.lengths and case.queries <= DECODE_QUERIES
             and not (case.mask or case.spans_only or case.bias or case.causal) and case.window is None
             and case.documents is None):
         return False

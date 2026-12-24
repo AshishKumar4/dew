@@ -1475,7 +1475,7 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                                  places=places, query_slots=query_slots, dropout_rate=dropout_rate,
                                  dropout_seed=dropout_seed, dropout_places=dropout_places, bias=bias,
                                  fill=mask_fill, in_key=in_key, prologues=prologues, output=output,
-                                 decoding=decoding and mask_fill is None)
+                                 decoding=decoding)
     else:  # 'tpu'
         if key_value_seq_lengths is not None:
             mask = with_key_lengths(mask, key_value_seq_lengths, key.shape[-3])
@@ -1570,7 +1570,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "key_value_seq_lengths": lengths, "key_value_seq_starts": starts, "block_groups": block_groups,
              "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
              "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
-             "value": value}
+             "value": value, "filled": mask_fill is not None}
     if route is None:
         route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
     elif deciding is None:
@@ -1999,7 +1999,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
                    max_segments=None, key_value_seq_lengths=None, key_value_seq_starts=None,
                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
                    query_slots=None, dropout: bool = False, wide_logits: bool = False,
-                   named: str = 'auto') -> AttentionCase:
+                   named: str = 'auto', filled: bool = False) -> AttentionCase:
     """The `AttentionCase` of a call `scaled_dot_product_attention` takes under the `named`
     `AttentionImpl`, which decides whether splash might run it; its values `value`'s width, a key's where
     the call names none (values as wide as keys)."""
@@ -2039,7 +2039,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
             query.dtype == jnp.bfloat16 and generation.backend() == 'gpu' and not bf16_dot_runs())),
         folds=folds(query, key, bias, mask, causal, sliding_window),
         splash_mask=False, shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
-        quantized=quantized_rule(sinks is not None, dropout),
+        quantized=quantized_rule(sinks is not None, dropout), filled=filled,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
     # Splash's descriptor reads a concrete mask on the host, so it is built only where splash may run,
@@ -2057,7 +2057,8 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
                            max_segments=None,
                            key_value_seq_lengths=None, key_value_seq_starts=None, block_groups=None,
                            image_groups=None, key_valid=None, key_runs=None, places=None, query_slots=None,
-                           dropout: bool = False, wide_logits: bool = False, published: bool = True) -> Route:
+                           dropout: bool = False, wide_logits: bool = False, filled: bool = False,
+                           published: bool = True) -> Route:
     """The route an `AttentionImpl` takes for this call (`Route.kernel`, `Route.forced` what forced it),
     as the attention selector
     reports it (`select`, over `attention_case`): 'auto' takes the kernel the target's row measured
@@ -2077,7 +2078,7 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
                           key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                           query_slots=query_slots, dropout=dropout, wide_logits=wide_logits,
-                          named=implementation)
+                          named=implementation, filled=filled)
     chosen = select if published else decided
     if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
