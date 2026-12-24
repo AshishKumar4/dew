@@ -70,15 +70,20 @@ def scanned(decoder: CausalTransformer | None = None) -> bool:
     return 'stages' in held and stage_count(held) == 1
 
 
-def decoding() -> contextlib.AbstractContextManager[None]:
-    """Within the block a store is laid out as a decode reads it (`layer_names.scanned_store`): each run of
-    like layers stacked for its scan (`scanned`), unless the run names separate calls. A decode keeps no
-    residual for a scan to copy, the cost a training step's separate calls spare it. Unrolled, a server's
-    every step traced, lowered and compiled each of its layers, each pass of a looped block again."""
+def decoding(model: nn.Module) -> contextlib.AbstractContextManager[None]:
+    """Within the block a store is laid out as a decode of `model` reads it (`layer_names.scanned_store`): a
+    looped decoder's runs of like layers stacked for the scan each pass of its block makes of them
+    (`scanned`), which else stacked them in every step, and any other's layers apart, unless the run names a
+    scan. A scan compiles a run's body once, but XLA hands a loop's slice of a stack where it lies only to a
+    call it has an FFI handler for, and copies it out for a Triton kernel or Rime's: by default a server's
+    step copied every layer's matrices wherever it admitted a prompt or drew more rows than XLA's product
+    takes (`grouped_matmul._decode_dot`, row 19991)."""
     from dew.nn.kernels import generation
+    from dew.nn.protocols import Looped
 
     named = generation.kernel_named(generation.Choice.LAYER_SCAN)
-    return contextlib.nullcontext() if named is not None else generation.chosen(layer_scan="scanned")
+    looped = isinstance(model, Looped) and model.loop is not None
+    return generation.chosen(layer_scan="scanned") if named is None and looped else contextlib.nullcontext()
 
 
 def _explicit_stackable(decoder: CausalTransformer, view: StackView) -> bool:

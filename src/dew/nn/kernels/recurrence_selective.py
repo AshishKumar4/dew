@@ -121,7 +121,7 @@ many as its derivation fits a thread's registers and a block's shared memory. Of
 outruns the portable scan in every cell, forward and training, but a B200's short calls a receipt timed
 (`PORTABLE_CELLS`)."""
 
-PORTABLE: Kernel[SelectiveCase] = Kernel('xla', (), generic=True)
+PORTABLE: Kernel[SelectiveCase] = Kernel('xla', (), generic=True, portable=True)
 """The portable math's selective scan (`dew.nn.mixers.mamba.selective_scan`), the selector's fallback."""
 
 DECODE_RECEIPT = "on a B200, by device time (REC-selective-decode-b200-r2), Mamba-1 2.8B's scan"

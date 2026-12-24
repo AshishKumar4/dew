@@ -77,12 +77,12 @@ def test_a_speculating_server_over_an_adapter_set_reseeds_its_depths_under_each_
 @pytest.mark.parametrize("media", [False, True], ids=["a decoder", "a media model"])
 def test_a_decode_stacks_no_layers_an_adapter_set_scales_apart(media):
     """A model of two layers, a decoder or a media model around one, under a set of two adapters at one rank,
-    each adapting one layer: laid out for a decode, its logits are to the bit what it computes over its layers
-    held apart, under each row's adapter. A media model's decoder was asked apart from the adapter, which
-    names it from the whole model: it stacked the two, which its forward then ran apart."""
+    each adapting one layer: laid out for a scanned decode, its logits are to the bit what it computes over
+    its layers held apart, under each row's adapter. A media model's decoder was asked apart from the
+    adapter, which names it from the whole model: it stacked the two, which its forward then ran apart."""
     from dew.lora import AdapterSet
-    from dew.nn.backbones.decoder_stages import decoding
     from dew.nn.backbones.layer_names import scanned_store
+    from dew.nn.kernels import generation
     from dew.nn.multimodal import MultimodalTransformer
 
     text = decoder().clone(max_seq_len=32, num_layers=2)
@@ -91,7 +91,7 @@ def test_a_decode_stacks_no_layers_an_adapter_set_scales_apart(media):
     params = nn.unbox(jax.jit(model.init)(jax.random.key(0), tokens[:1]))
     adapters = AdapterSet.of({name: drawn_adapter(model, params, f"layers_{key}.self_attn.q_proj", key + 1)
                               for key, name in enumerate("ab")})
-    with decoding():
+    with generation.chosen(layer_scan="scanned"):
         served = scanned_store(adapters.model, adapters.variables)
     ours, theirs = (adapters.model.apply(held, tokens, adapters=jnp.asarray([0, 1]))
                     for held in (served, adapters.variables))
