@@ -24,10 +24,8 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
-from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
-from dew.training import MeshSpec
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
 
@@ -83,55 +81,6 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
     return compiled
-
-
-def assert_reads_settled_weights(program, arguments) -> None:
-    """`program`, a server's own, at `arguments`: its launches read their matrices ahead of their waits
-    (`compiling.SETTLED`), none of them written by it first, and compiled unstated none does."""
-    from dew.nn.kernels.templates import compiling
-
-    def settled_launches(compiled) -> int:
-        compiling.settled_reads(compiled)
-        return sum(bool(dict(each.proto.frontend_attributes.map).get(compiling.SETTLED))
-                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
-                   if each.opcode == "custom-call")
-
-    compiled, settled = serving_kernel.settled_executable(program.executable, arguments)
-    assert settled and settled_launches(compiled) > 0
-    unstated = (*arguments, False)
-    assert settled_launches(program.executable(*unstated)) == 0
-
-
-def test_a_servers_step_reads_its_weights_ahead_of_its_waits():
-    """A server's decode step through its own compilation (`resident_formats`, then `decode_programs` with the
-    layouts and donation it settles): its projections' launches read their matrices ahead of their waits (row
-    17550)."""
-    server = bf16_server(wide_decoder(), 2, capacity=64)
-    mesh, _, placed = on_gpus("sm90")
-    variables, resident, carried = map(placed, (server.variables, server._resident, server._carried))
-    shapes = serving_kernel.joined(resident, carried)
-    model, rows, rest = server.model, server.rows.placement, step_rest(server)
-    with compiling_for("sm90", mesh):
-        formats, _ = serving_kernel.resident_formats(
-            model, variables, server.pad_id, rows, 1, shapes, serving_kernel.state_shardings(mesh, shapes),
-            None, *rest)
-        program, _ = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        assert_reads_settled_weights(
-            program, (model, variables, server.pad_id, rows, 1, resident, carried, None, *rest))
-
-
-def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
-    """The prefill a server runs on a mesh of its own, compiled for an H100 as the server compiles it, at a
-    width of one cluster: its projections' launches read their matrices ahead of their waits (row 17550)."""
-    server = bf16_server(wide_decoder(), 2, capacity=256, prefill_mesh=MeshSpec().build(jax.devices()[:1]))
-    mesh, _, placed = on_gpus("sm90")
-    assert server.programs.apart is not None
-    model, variables, pad_id, placement, slots, admission, progress, _ = server.programs.apart._arguments(
-        server.model, server.pad_id, server.rows.placement, serving_kernel.Piece(64, 64),
-        server.programs.blank(1, 64, ()), server.progress, None, shapes=True)
-    with compiling_for("sm90", mesh), whole(), placing(FORWARD):
-        assert_reads_settled_weights(serving_kernel.apart_program(), (
-            model, placed(variables), pad_id, placement, slots, placed(admission), progress, None))
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
@@ -190,7 +139,8 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
     loop's own counter. By an index fetched from an array each layer's page pool was copied out every step,
     however few tokens the step drew (row 19928). Nor does the loop over its layers write their cursors or
-    page tables, one for them all, which each layer sliced out and wrote back."""
+    page tables, one for them all, which each layer sliced out and wrote back, or what it reads of them: how
+    many slots each row reads, clamped again for each layer in its kernel's call (row 19915)."""
     decoder = wide_decoder(num_layers=3, max_seq_len=1024)
     loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
     server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,
@@ -207,8 +157,8 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
               if math.prod(part.dimensions) in layers]
     assert not copied, copied
-    alike = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
-             if leaf_name(path) in (CURSOR, TABLE)}
+    alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])}
     bodies = {name for each in every if each.opcode == "while" for name in each.called
               if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
     assert bodies and alike

@@ -137,63 +137,6 @@ seams: "port-cells": {
 	}
 }
 
-seams: "grouped-cells": {
-	kind:    "declared-set"
-	purpose: "the 4B's projections a receipt timed over grouped_cells.FOUR_B_TIMED's rows, each a cell where its winner is not its kind's route (grouped_matmul.DECLARED, derived with the scoreboards' kinds and parity cells, grouped_cells.SCOREBOARDS); a cell leaves once the template catches up"
-	paths:   ["src/dew/nn/kernels/grouped_cells.py"]
-	entries: "FOUR_B_CELLS"
-	declared: {
-		"(sm90, Made.FORWARD, (2560, 9216))": "the template's forward of the 4B's 2560 x 9216 (M-EM-36-gh200)"
-		"(sm90, Made.FORWARD, (9216, 2560))": "XLA's forward of the 4B's 9216 x 2560 (M-EM-36-gh200)"
-		"(sm90, Made.FORWARD, (2560, 1024))": "the template's forward of the 4B's 2560 x 1024 (M-EM-36-gh200)"
-		"(sm90, Made.FORWARD, (2560, 64))": "XLA's forward of the 4B's 2560 x 64 (M-EM-36-gh200)"
-		"(sm90, Made.INPUT_GRADIENT, (2560, 9216))": "the template's input gradient of the 4B's 2560 x 9216 (M-EM-36-gh200)"
-		"(sm90, Made.INPUT_GRADIENT, (9216, 2560))": "the template's input gradient of the 4B's 9216 x 2560 (M-EM-36-gh200)"
-		"(sm90, Made.INPUT_GRADIENT, (2560, 1024))": "the template's input gradient of the 4B's 2560 x 1024 (M-EM-36-gh200)"
-		"(sm90, Made.INPUT_GRADIENT, (2560, 64))": "the template's input gradient of the 4B's 2560 x 64 (M-EM-36-gh200)"
-		"(sm90, Made.KERNEL_GRADIENT, (2560, 9216))": "XLA's kernel gradient of the 4B's 2560 x 9216 (M-EM-52-gh200)"
-		"(sm90, Made.KERNEL_GRADIENT, (9216, 2560))": "the template's kernel gradient of the 4B's 9216 x 2560 (M-EM-52-gh200)"
-		"(sm90, Made.KERNEL_GRADIENT, (2560, 1024))": "the template's kernel gradient of the 4B's 2560 x 1024 (M-EM-52-gh200)"
-		"(sm90, Made.KERNEL_GRADIENT, (2560, 64))": "the template's kernel gradient of the 4B's 2560 x 64 (M-EM-52-gh200)"
-		"(sm100, Made.FORWARD, (2560, 64))": "XLA's forward of the 4B's 2560 x 64 (the B200 grid)"
-		"(sm100, Made.INPUT_GRADIENT, (2560, 9216))": "XLA's input gradient of the 4B's 2560 x 9216 (em35d)"
-		"(sm100, Made.KERNEL_GRADIENT, (2560, 9216))": "XLA's kernel gradient of the 4B's 2560 x 9216 (the B200 grid)"
-		"(sm100, Made.KERNEL_GRADIENT, (2560, 1024))": "XLA's kernel gradient of the 4B's 2560 x 1024 (the B200 grid)"
-	}
-}
-
-seams: "grouped-kinds": {
-	kind:    "declared-set"
-	purpose: "the generations whose dense kinds stay XLA's by kind alone, their receipts' cells too noisy to part (grouped_matmul.DECLARED)"
-	paths:   ["src/dew/nn/kernels/grouped_cells.py"]
-	entries: "M_FS_34"
-	declared: {
-		"sm86": "an A10's dense kinds on XLA (M-FS-34, 1.28x / 1.58x / 1.49x)"
-		"sm89": "an L4's dense kinds on XLA (M-FS-34, 1.21x / 1.45x / 1.21x)"
-	}
-}
-
-seams: "grouped-step-held": {
-	kind:    "declared-set"
-	purpose: "the dense kinds at parity per product whose trainer step holds more with the template (tests/step_memory.py), kept on XLA's dot (grouped_matmul.DECLARED)"
-	paths:   ["src/dew/nn/kernels/grouped_cells.py"]
-	entries: "STEP_HELD"
-	declared: {
-		"(sm90, Made.INPUT_GRADIENT)": "the GH200's dense input gradient on XLA: the template's holds layers' cotangents past their layer in a trainer step (tests/step_memory.py)"
-	}
-}
-
-seams: "nvfp4-cells": {
-	kind:    "declared-set"
-	purpose: "each cell runs an NVFP4 product's packed kernel on a receipt that shows it faster than decoding the matrix once a call"
-	paths:   ["src/dew/nn/kernels/grouped_cells.py"]
-	entries: "NVFP4_CELLS"
-	declared: {
-		"(sm80, PackedRows.DECODE)": "the packed kernel at 1-64 rows on an A100 (PACKED_FASTER, W13-a100-4-M-NS-8b-a100)"
-		"(sm90, PackedRows.DECODE)": "the packed kernel at 1-64 rows on a GH200 (PACKED_FASTER_SM90, W7-gh200-8-M-NS-8-h100)"
-	}
-}
-
 seams: "kernel-choices": {
 	kind:    "declared-set"
 	purpose: "each choice is a kernel a dispatch reports and a run may pin, a name users' configs hold"

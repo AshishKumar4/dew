@@ -1,7 +1,5 @@
-"""The template's grouped products of quantized formats (`grouped_mosaic.MosaicGmm`'s and `MosaicTgmm`'s
-specializations): an NVFP4 matrix's packed words and a word-packed one's decoded in the walk
-(`MosaicPackedGmm`, `MosaicWordPackedGmm`), and a product whose rows' and matrix's scales its walk applies a
-step at a time
+"""The template's grouped products of scaled formats (`grouped_mosaic.MosaicGmm`'s and `MosaicTgmm`'s
+specializations): a product whose rows' and matrix's scales its walk applies a step at a time
 (`MosaicStepScaledGmm`, `MosaicStepScaledTgmm`: DeepSeek-V3's blockwise FP8) or a block at a time
 (`MosaicMxGmm`: MXFP8)."""
 
@@ -9,227 +7,21 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
 
 from . import generation, targets
-from .formats import Bf16Window, TernaryWeights
-from .grouped_mosaic import MosaicGmm, _beside, _Mosaic, _stored_dtypes
+from .grouped_mosaic import MosaicGmm, _beside, _Mosaic
 from .grouped_mosaic_tgmm import MosaicTgmm
-from .templates.gemm import packed, tiling
+from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
-from .templates.product import NVFP4, SCALE_DEPTH
+from .templates.product import SCALE_DEPTH
 
 if TYPE_CHECKING:
-    from dew._rime import facts as unit_cost
 
     from .templates import mosaic
-    from .templates.gemm import allocations
-
-
-class _PackedMatrix(Protocol):
-    """A packed matrix's fields as the packed launch streams them (`formats.NvFp4`'s)."""
-
-    words: jax.Array
-    scales: jax.Array
-
-
-@dataclasses.dataclass(frozen=True)
-class MosaicPackedGmm(MosaicGmm):
-    """`MosaicGmm` of an NVFP4 matrix (`gemm.nvfp4_product`'s packed kernel, row 3621): bfloat16 rows times
-    its `kernel`, the bank as Dew stores it (`formats.NvFp4`: its words and block scales, K-major, its shape
-    and dtype the bfloat16 matrix it decodes to, `[groups, depth, width]`), streamed as its words and block
-    scales and each stage decoded in place into the consumer's buffers (`mosaic_gpu.gmm`'s `scales`), so its
-    tile takes `packed.NVFP4_STEP`-deep steps, whole 64-column tiles, the decode's shared memory and
-    registers, and no cluster, split, prologue or pair; its epilogue the finished accumulator's, as any
-    launch's (its tensor scale's, row 13743). A decode-sized dense call runs swapped (`_swapped`, row 5387):
-    the matrix the products' rows, each stage of it decoded in registers into their left operand, the call's
-    rows the columns."""
-
-    HANDED_EPILOGUE: ClassVar[bool] = False  # its launch is emitted as selected, no handoff
-
-    STEPS: ClassVar[tuple[int, ...] | None] = (packed.NVFP4_STEP,)
-
-    def _fwd(self, tokens: jax.Array, kernel: jax.Array, sizes: jax.Array,
-             prologue_operands: tuple = (), epilogue_operands: tuple = (), paired: jax.Array | None = None,
-             first: jax.Array | None = None, gather: jax.Array | None = None,
-             scatter: jax.Array | None = None, joined: jax.Array | None = None, beside: tuple = (),
-             chained: tuple = (), *, out_dtype: str,
-             trans_rhs: bool, interpret: bool,
-             hooks: Hooks = NO_HOOKS, exact_sums: bool = False, dense: bool = False,
-             config: tiling.Tiles, return_residuals: bool = False, packed_rows: bool = False):
-        # `packed_rows` states the swapped call's orientation (`_swapped`), which its derivation reads: the
-        # call itself runs as `config` says (`_launched_call`).
-        del packed_rows, chained
-        return super()._fwd(tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first,
-                            gather, scatter, joined, out_dtype=out_dtype, trans_rhs=trans_rhs,
-                            interpret=interpret,
-                            hooks=hooks, exact_sums=exact_sums, dense=dense, config=config,
-                            return_residuals=return_residuals)
-
-    def _streamed_matrix(self, kernel: _PackedMatrix, trans_rhs: bool) -> tuple:
-        # Its words, K-major whatever orientation its decoded shape states, and its block scales, which each
-        # stage decodes (`mosaic_gpu.gmm`'s `scales`).
-        del trans_rhs
-        return kernel.words, True, {'scales': kernel.scales}
-
-    def _matrix_transposed(self, ba) -> bool:
-        # Its words K-major, or a swapped call's rows read transposed (`_swapped`): its matrix streams
-        # transposed either way, whatever the binding holds (an abstract matrix where a derivation binds it).
-        del ba
-        return True
-
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
-        from .templates.gemm import allocations
-
-        dtype = ba.arguments['tokens'].dtype
-        rows = ba.arguments['packed_rows']
-        # An epilogue's side operands staged as any launch's (the tensor scale its finish reads, row 13743).
-        return allocations.gmm_allocations(
-            config, family, dtype=dtype, rhs_dtype=dtype if rows else jnp.uint32, transpose_rhs=True,
-            prologue_axes=(), prologue_dtypes=(), epilogue_axes=ba.arguments['hooks'].epilogue_axes,
-            epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
-            dtypes=_stored_dtypes(ba), packed_rows=rows, whole=self._whole(ba, config, family),
-            read=self._read(ba, config, family), **self._packed_form(ba))
-
-    def _packed_form(self, ba) -> dict:
-        """`allocations.gmm_allocations`' keyword naming its packed matrix's format: NVFP4's words and block
-        scales."""
-        del ba
-        return {'packed': True}
-
-    def _legal(self, ba, config: tiling.Tiles, target) -> bool:
-        return config.splits == 1 and super()._legal(ba, config, target)
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        # A swapped call's consumers each decode 64 rows of the matrix, its fragment's; the matrix's columns
-        # take whole 64-column fragments otherwise (`packed.rows_taken`, `packed.taken`).
-        whole = (config.block_m // config.warpgroups == 64 if ba.arguments['packed_rows']
-                 else config.block_n % 64 == 0)
-        return (config.cluster == 1 and config.splits == 1 and not config.swapped and whole
-                and super().candidate(ba, config, target))
-
-    SWAPPED_OPTIONS: ClassVar[dict] = {'packed_rows': True}
-
-    def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
-        # Its matrix moves its words and block scales (`formats.NvFp4`): decoded into the stage the products
-        # read (`gmm`'s `scales`, its decoded dtype's: one its consumers share or each one's own,
-        # `packed.decoding`), or swapped, in registers into them, each consumer its rows (`packed_rows`).
-        from .templates.gemm import pricing
-
-        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
-        stored, work = self._stored_value(ba)
-        rows, stage = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize
-        if tile.swapped:
-            return (stored, rows), (pricing.Decoded(0, 1, work), None)
-        copies = 1 if packed.shared_decode(tile, interpret=False) else tile.warpgroups
-        return (rows, stored), (None, pricing.Decoded(stage, copies, work))
-
-    def _stored_value(self, ba) -> tuple[float, unit_cost.Work | None]:
-        """A matrix value's stored bytes and its decode's work (`pricing.Decoded`'s, None unpriced): NVFP4's
-        code's half byte and its sixteen depths' one E4M3 scale (the format's geometry, whatever the bank's
-        size, an empty one's too), its decode priced on the pipes its bit forms issue on (row 14106)."""
-        scales = ba.arguments['kernel'].scales
-        return 0.5 + jnp.dtype(scales.dtype).itemsize / NVFP4.depth, packed.nvfp4_decode_work()
-
-    def _swaps_on(self, family: mosaic.Family, dtype) -> bool:
-        # Swapped, its matrix's stages decode in registers into the products' left operand
-        # (`mosaic_gpu.gmm`'s `packed_rows`, row 5387), so no decoded stage passes through shared memory:
-        # on a family whose products take a left operand from registers in the decode's layout
-        # (`packed.rows_taken`: the warpgroup MMA's fragment).
-        from .templates.gemm import packed
-        del dtype
-        return packed.rows_supported(family)
-
-    def _launched_call(self, tokens, kernel, sizes, prologue_operands, epilogue_operands, paired, first,
-                       gather, scatter, joined=None, *, out_dtype: str, trans_rhs: bool, interpret: bool,
-                       hooks: Hooks, exact_sums: bool, dense: bool, config: tiling.Tiles, formats: dict,
-                       target):
-        if not config.swapped:
-            return super()._launched_call(tokens, kernel, sizes, prologue_operands, epilogue_operands,
-                                          paired, first, gather, scatter, joined, out_dtype=out_dtype,
-                                          trans_rhs=trans_rhs, interpret=interpret, hooks=hooks,
-                                          exact_sums=exact_sums, dense=dense, config=config, formats=formats,
-                                          target=target)
-        # The matrix's words (and block scales when NVFP4) as rows, decoded in registers (`_swaps_on`).
-        return self._swapped_launch(kernel.words[0], tokens, sizes, out_dtype=out_dtype, interpret=interpret,
-                                    exact_sums=exact_sums, config=config, target=target,
-                                    packed_rows=True, **self._swapped_extra(kernel, formats))
-
-    def _swapped_extra(self, kernel, formats: dict) -> dict:
-        return {'scales': kernel.scales[0], **formats}
-    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
-        # Beside the plain product's live set, a step's decode holds a 128-depth group's words, the code
-        # being decoded and the stage's block scales, each a `[columns, 16]` register tile over a role's
-        # threads (`packed.lanes`, its columns the tile's, or a consumer's rows where the call runs swapped),
-        # and a word's decode in flight, its form's live registers (`bits.BitForm.live`); swapped, the
-        # decoded stage too, the products' left operand (`packed.rows_decoded`, bfloat16 a half register).
-        from ...algebra import bits
-        from .templates import resources
-
-        if ba.arguments['packed_rows']:
-            share = config.block_m // config.warpgroups
-            decoded = 3 * share * 16 + share * config.block_k // 2
-        else:
-            decoded = 3 * config.block_n * 16
-        return _beside(super()._registers(ba, config, merging=merging, target=target),
-                       decoded // resources.THREADS + bits.NVFP4_BFLOAT16_FORM.live)
-
-
-@dataclasses.dataclass(frozen=True)
-class MosaicWordPackedGmm(MosaicPackedGmm):
-    """`MosaicPackedGmm` of inline-decoded scale-free word-packed weights (`TernaryWeights`, `Bf16Window`;
-    rows 1464, 5387), driven by `packed.PackedWeightFormat`: a format whose decode reads its columns' meta
-    halves (a window's bases and escapes) streams them as `gmm`'s `scales`, and runs no swapped call."""
-    DEFAULT_FMT: ClassVar[str] = 'ternary'
-
-    @property
-    def _scaled(self) -> bool:
-        return True
-
-    def _step_sizes(self, ba) -> tuple[int, ...] | None:
-        return self._desc(ba).steps
-
-    def _desc(self, ba) -> packed.PackedWeightFormat:
-        kernel = ba.arguments['kernel']
-        return packed.weight_format(
-            kernel.fmt if isinstance(kernel, (TernaryWeights, Bf16Window)) else self.DEFAULT_FMT)
-
-    def _streamed_matrix(self, kernel, trans_rhs: bool) -> tuple:
-        del trans_rhs
-        assert isinstance(kernel, (TernaryWeights, Bf16Window)), type(kernel)
-        return kernel.words, True, self._formats(kernel)
-
-    def _formats(self, kernel: TernaryWeights | Bf16Window) -> dict:
-        """`gmm`'s keywords for its packed matrix: its format's name, and a window's meta halves."""
-        meta = {'scales': kernel.meta_halves} if isinstance(kernel, Bf16Window) else {}
-        return {'packed_format': kernel.fmt, **meta}
-
-    def _swaps_on(self, family: mosaic.Family, dtype) -> bool:
-        # A format reading its columns' meta halves decodes a staged matrix alone (`packed.word_taken`).
-        return packed.weight_format(self.DEFAULT_FMT).meta is False and super()._swaps_on(family, dtype)
-
-    def _swapped_extra(self, kernel, formats: dict) -> dict:
-        assert isinstance(kernel, (TernaryWeights, Bf16Window)), type(kernel)
-        return {**self._formats(kernel), **formats}
-    def _packed_form(self, ba) -> dict:
-        return {'packed_format': self._desc(ba).name}
-
-    def _stored_value(self, ba) -> tuple[float, unit_cost.Work | None]:
-        # Its format's bytes a value, its decode unpriced.
-        return self._desc(ba).weight_bytes, None
-
-    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
-        from .templates import resources
-        share = config.block_m // config.warpgroups
-        desc = self._desc(ba)
-        # A group's blocks and the lane being decoded, a `[columns, 16]` tile each, and a step's meta halves
-        # beside them (`PackedWeightFormat.meta_columns`).
-        decoded = (2 * share * 16 + share * config.block_k // 2 if ba.arguments['packed_rows']
-                   else config.block_n * (16 * (desc.blocks + 1) + desc.meta_columns(config.block_k)))
-        return _beside(MosaicGmm._registers(self, ba, config, merging=merging, target=target),
-                       decoded // resources.THREADS + desc.decode_live)
 
 
 @dataclasses.dataclass(frozen=True)

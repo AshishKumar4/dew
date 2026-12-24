@@ -42,7 +42,7 @@ import test_schedulers as schedulers_tests
 import test_view_buffers as view_buffers
 from gpu_flow import Cell, covering, isolated, run_cells, when
 
-from dew.nn.kernels import grouped_matmul, norm_swiglu
+from dew.nn.kernels import norm_swiglu
 from dew.nn.kernels.generation import triton_runs
 from tools.weighting_reference import TABLES
 
@@ -139,13 +139,6 @@ def norm_cells(_) -> list[Cell]:
 def grouped_cells(_) -> list[Cell]:
     """Every tile of the grouped matmuls, and a projection on a GPU host's CPU without their kernels."""
     return [
-        *(Cell(f"every tile of {kernel.__name__} holds the float64 gate",
-               when(triton_runs(), PALLAS, functools.partial(
-                   moe_precision.every_tile_of_the_grouped_kernels_holds_the_float64_gate,
-                   kernel, width, features)),
-               generation, native={"kernel": kernel.__name__})
-          for kernel, width, features, generation in (
-              (grouped_matmul.MosaicGmm, 768, 768, "sm90"), (grouped_matmul.MosaicTgmm, 768, 768, "sm90"))),
         *projection_cells(),
     ]
 
