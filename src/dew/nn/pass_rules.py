@@ -947,7 +947,8 @@ class ResidualReads:
         if not self.shortcut:
             return weights
         if isinstance(weights, ActiveRows):
-            return ActiveRows(_pairs_summed(weights.whole), _pairs_summed(weights.weights), weights.start // 2)
+            whole, run = _pairs_summed(weights.whole), _pairs_summed(weights.weights)
+            return ActiveRows(whole, run, weights.start // 2)
         return _pairs_summed(weights)
 
     def row_weights(self, *, index=None, tau=None, step=None) -> jax.Array:

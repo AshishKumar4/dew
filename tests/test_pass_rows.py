@@ -73,14 +73,11 @@ def test_a_times_derivative_at_a_knot_reaches_both_knots_beside_it(read_at, step
             np.testing.assert_array_equal(cut, every, err_msg=f"knot {knot}, part {part}")
 
 
-@pytest.mark.parametrize("rule", [
-    ResidualReads(1, TimeReads(5), adapter_rank=2),
-    ResidualReads(1, TimeReads(5, shortcut=True), memory_lanes=2),
-], ids=["adapted reads", "a shortcut's memory"])
-def test_a_refined_querys_time_derivative_outside_training_is_trainings(rule):
-    """The public refined query outside training, its reads and memory update cut to their run, has
-    training's derivative in its time at a knot (τ = 0.5 of five knots), where JAX's weights' derivative
-    reaches both knots beside it."""
+def test_a_refined_querys_time_derivative_outside_training_is_trainings():
+    """The public refined query outside training, its reads cut to their run, has training's derivative in
+    its time at a knot (τ = 0.5 of five knots), where JAX's weights' derivative reaches both knots beside
+    it; the memory update's derivative is the knot witness's (`test_a_times_derivative_at_a_knot_...`)."""
+    rule = ResidualReads(1, TimeReads(5), adapter_rank=2)
     from dew.nn.backbones.looping import refined_point
     from dew.nn.protocols import REFINEMENT
 
