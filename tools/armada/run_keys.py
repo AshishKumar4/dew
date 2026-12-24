@@ -421,8 +421,8 @@ prepare unchanged since main (`has_prepare_baseline`), as one that publishes non
 def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str, *,
                          until: float | None = None, mains: bool = False) -> bool:
     """Whether the cells a reused prepare's `row` left unprepared are this commit's baseline, or with `mains`,
-    main's (`mainline`), which the controller then publishes for this commit from main's own, checked again
-    (`HELD_TO_MAIN`): a reused prepare establishes none itself."""
+    where it has none, main's (`mainline`), which the controller then publishes for this commit from main's
+    own, checked again (`HELD_TO_MAIN`): a reused prepare establishes none itself."""
     commit = head_commit()
     if commit is None:  # no commit baseline is required outside a checkout
         return True
@@ -434,10 +434,10 @@ def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: s
         try:
             baseline = recorded(baseline_key(each, python, place, held), token, until=until)
         except ValueError:  # a malformed baseline establishes no cells
-            continue
-        if (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
-                and baseline.get("unprepared_cells") == row.get("unprepared_cells")):
-            return True
+            return False
+        if baseline is not None:
+            return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
+                    and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
     return False
 
 
