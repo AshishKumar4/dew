@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import dataclasses
 import functools
+import itertools
 import math
 
 import jax
@@ -21,7 +23,7 @@ from generation_support import COMPILES_ON_CPU
 from reference_error import assert_computes_the_oracle, assert_rows_near
 
 from dew._rime import composites
-from dew.nn.kernels.lowered import kernel_calls
+from dew.nn.kernels.lowered import kernel_calls, kernel_launches
 from dew.telemetry import hlo
 
 NATIVE_RIME = pytest.mark.skipif(not composites.rime_composites_supported(),
@@ -366,57 +368,18 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
 
 
 def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
-    qr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
-    kr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
-    vr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
-    gr = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 16)), jnp.float32)
-    br = jnp.asarray(rng.uniform(0.1, 0.5, (2, 16)), jnp.float32)
-    qs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
-    ks = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
-    vs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
-    hs = jnp.zeros((2, 2, 16, 16), jnp.float32)
-    pool = jnp.zeros((4, 2, 16, 16), jnp.float32)
-    slots = jnp.asarray([0, 2], jnp.int32)
-    gs = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 2)), jnp.float32)
-    bs = jnp.asarray(rng.uniform(0.1, 0.5, (2, 2)), jnp.float32)
-    h_tape = jnp.zeros((2, 16, 256), jnp.float32)
     xc = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
     wc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
     bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
 
-    def run_rec(qri, kri, vri, gri, bri, grc, brc, qsi, ksi, vsi, hsi, pli, sl, gsi, bsi, ht, xci, wci, bci):
-        hc = composites.recurrence(kri, vri, grc, brc, stage="inter_chunk_state", decay="per_head",
-                                   delta_rule=True, chunk_size=8)
-        co = composites.recurrence(qri, hc.reshape(2, 32, 16).astype(qri.dtype), grc, brc,
-                                   stage="chunk_output", decay="per_head", delta_rule=True, chunk_size=8)
-        ys, hs_out = composites.recurrence_step(
-            qsi, ksi, vsi, hsi, gsi, bsi, decay="per_head", delta_rule=True)
-        yp, pl_out = composites.recurrence_step_pool(
-            qsi, ksi, vsi, pli, sl, sl, gsi, bsi, decay="per_head", delta_rule=True)
-        dq_r, dk_r, dv_r, dg_r, db_r = composites.recurrence_bwd(
-            qri, kri, vri, vri, ht, gri, bri, decay="per_head", delta_rule=True)
-        dhc, dh0, dvc = composites.recurrence_chunk_bwd_dq_dh(
-            qri, kri, vri, kri, gri, decay="per_head", delta_rule=True, requested_chunk_size=8)
-        dq_w, dk_w, dw_w, dg_w = composites.recurrence_chunk_bwd_wy_key(
-            qri, kri, vri, vri, hc, dhc, dvc, gri, decay="per_head", delta_rule=True,
-            requested_chunk_size=8)
+    def run_conv(xci, wci, bci):
         yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
         dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
-        return (
-            hc, co, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r,
-            dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc,
-        )
+        return yc, dxc, dwc, dbc
 
-    rec_outs = _assert_emits_rime(
-        run_rec, qr, kr, vr, gr, br, gr.reshape(2, 2, 8), br.reshape(2, 2, 8),
-        qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
-        expected_names={
-            "recurrence", "recurrence_step", "recurrence_step_pool", "recurrence_bwd",
-            "recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key",
-            "depthwise_conv1d_fwd", "depthwise_conv1d_bwd",
-        })
-    assert all(jnp.all(jnp.isfinite(o)) for o in rec_outs)
-    np.testing.assert_array_equal(np.asarray(rec_outs[2], np.float32), np.asarray(rec_outs[4], np.float32))
+    conv_outs = _assert_emits_rime(run_conv, xc, wc, bc,
+                                   expected_names={"depthwise_conv1d_fwd", "depthwise_conv1d_bwd"})
+    assert all(jnp.all(jnp.isfinite(o)) for o in conv_outs)
 
     xb = jnp.asarray(rng.standard_normal((2, 128, 128)), jnp.float32)
     live, tscale = jnp.asarray([97], jnp.int32), jnp.asarray([0.2], jnp.float32)
@@ -487,7 +450,7 @@ def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
 
 
 def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
-    """GEMM/GEMV/Linear-CE (7), Attention (6), and Recurrence/Conv1D (8) composites emit & execute."""
+    """GEMM/GEMV/Linear-CE (7), Attention (6), and Conv1D (2) composites emit & execute."""
     rng = np.random.default_rng(19301)
     _check_gemm_and_attention_composites(rng)
     _check_recurrence_and_extended_composites(rng)
@@ -541,7 +504,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     import sys
 
     from dew.nn import activations, hyper_connections, linear, norms
-    from dew.nn.kernels import generation, norm_swiglu, routed, router, selection, short_conv
+    from dew.nn.kernels import generation, norm_swiglu, routed, router, selection
 
     if sys.platform == "linux" and platform.machine() == "x86_64":
         assert composites.rime_composites_supported()
@@ -598,12 +561,10 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         if composites.rime_composites_supported():
             with generation.chosen(routed_sum="rime"):
                 assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
-        with generation.chosen(rms_norm="pallas", routed_sum="pallas", memory_blend="pallas",
-                               short_conv="mosaic_gpu"):
+        with generation.chosen(rms_norm="pallas", routed_sum="pallas", memory_blend="pallas"):
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
             assert routed.routed_kernel(x, tbl) == "pallas"
-            assert short_conv.CONV.kernel("mosaic_gpu") is not None
 
     # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic without Rime, and XLA
     # where Rime alone launches the family (SwiGLU, Sinkhorn).
@@ -1166,8 +1127,8 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
 
 def _check_gdn64_model_decode(supported: bool) -> None:
-    """An FP32 64-wide GatedDeltaNet decode on Rime's step, named, against XLA's; a Mamba-2 step against
-    XLA's."""
+    """An FP32 64-wide GatedDeltaNet decode on Rime's staged step, named, against XLA's; a Mamba-2 step
+    against XLA's."""
     from dew.nn import linear
     from dew.nn.inputs import MixerCall
     from dew.nn.kernels import generation
@@ -1191,7 +1152,7 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         ref_out, ref_after = gdn64.apply(
             gdn_stateful, x_tok, MixerCall(decode=True), mutable=["cache"])
     if supported:
-        assert "recurrence_step" in {call.name for call in kernel_calls(gdn_lowered)}
+        assert "recurrence_step_staged" in {call.name for call in kernel_calls(gdn_lowered)}
     assert_rows_near(
         np.asarray(gdn_out, np.float32), np.asarray(ref_out, np.float32), "gdn64_out", scaled=2e-2)
     assert_rows_near(
@@ -1221,6 +1182,37 @@ def _check_gdn64_model_decode(supported: bool) -> None:
         np.asarray(ref_ssd_h, np.float32).reshape(-1, 16), "mamba2_ssd_state", scaled=1e-4)
 
 
+def _check_plain_rime_step() -> None:
+    """A state past the staged step's plan (fp32, keys of 128 and values of 512 on an H100) takes the plain
+    `rime.recurrence_step`, its meaning given the composite's attributes as every decomposition is, against
+    `step_reference`."""
+    from dew.nn import linear
+    from dew.nn.kernels import generation, recurrence
+
+    batch_size, heads = 2, 2
+    prng = jax.random.key(42)
+    log_g = -jnp.abs(jax.random.normal(jax.random.fold_in(prng, 4), (batch_size, heads), jnp.float32)) * 0.2
+    beta = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 5), (batch_size, heads), jnp.float32))
+    draw = functools.partial(jax.random.fold_in, prng)
+    wide_state = jax.random.normal(draw(21), (batch_size, heads, 128, 512), jnp.float32) * 0.1
+    wide_q, wide_k = (jax.random.normal(draw(at), (batch_size, heads, 128), jnp.bfloat16) * 0.2
+                      for at in (22, 23))
+    wide_v = jax.random.normal(draw(24), (batch_size, heads, 512), jnp.bfloat16)
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(delta_decode="rime"):
+        plain = functools.partial(linear.decode_step, linear.STEP, active=None)
+        lowered = jax.jit(plain).lower(wide_state, wide_q, wide_k, wide_v, log_g, beta)
+        assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+        got_out, got_state = plain(wide_state, wide_q, wide_k, wide_v, log_g, beta)
+    ref_out, _, ref_state = recurrence.step_reference(linear.STEP, recurrence.Step(
+        wide_state, query=wide_q, key=wide_k, value=wide_v, log_decay=log_g, beta=beta))
+    assert_rows_near(np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                     "plain_out", scaled=2e-2)
+    assert_rows_near(np.asarray(got_state, np.float32).reshape(-1, 512),
+                     np.asarray(ref_state, np.float32).reshape(-1, 512), "plain_state",
+                     scaled=2e-2)
+
+
 def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     from dew.nn import linear, pass_rules
     from dew.nn.kernels import generation, norm_swiglu, recurrence
@@ -1237,32 +1229,34 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
     beta = jax.nn.sigmoid(jax.random.normal(jax.random.fold_in(prng, 5), (batch_size, heads), jnp.float32))
     mask = jnp.asarray([True, False], dtype=jnp.bool_)
     mesh = jax.sharding.Mesh(np.asarray(jax.devices("cpu")[:1]), ("data",))
+    named = generation.chosen(delta_decode="rime") if supported else contextlib.nullcontext()
+    # A linear memory's write-gated step (`memory.py`'s on a dot objective) beside the delta rule's: its
+    # staged meaning reads its write gate as the launch does.
+    write_gated = recurrence.Hooks(decay='scalar', delta=False, write_gate=True)
     with jax.set_mesh(mesh):
         with generation.assumed("sm103"):
-            for active in (None, mask):
-                lowered = jax.jit(
-                    lambda state_in, query_in, key_in, val_in, decay_in, write_in, act=active: (
-                        linear.decode_step(
-                            hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
-                ).lower(state, query, key_t, value, log_g, beta)
-                if supported:
-                    assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
-                got_out, got_state = linear.decode_step(
-                    hooks, state, query, key_t, value, log_g, beta, active)
-                ref_out, _, ref_state = recurrence.step_reference(
-                    hooks,
-                    recurrence.Step(
-                        state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
-                        active=active))
-                assert_rows_near(
-                    np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
-                    "stepped_out", scaled=2e-2)
-                assert_rows_near(
-                    np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
-                    "stepped_state", scaled=2e-2)
-                if active is not None:
-                    np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
-                    np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
+            with named:
+                for form, active in itertools.product((linear.STEP, write_gated), (None, mask)):
+                    stepped = functools.partial(linear.decode_step, form, active=active)
+                    lowered = jax.jit(stepped).lower(state, query, key_t, value, log_g, beta)
+                    if supported:
+                        assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
+                    got_out, got_state = linear.decode_step(
+                        form, state, query, key_t, value, log_g, beta, active)
+                    ref_out, _, ref_state = recurrence.step_reference(
+                        form,
+                        recurrence.Step(
+                            state, query=query, key=key_t, value=value, log_decay=log_g, beta=beta,
+                            active=active))
+                    assert_rows_near(
+                        np.asarray(got_out, np.float32), np.asarray(ref_out, np.float32),
+                        "stepped_out", scaled=2e-2)
+                    assert_rows_near(
+                        np.asarray(got_state, np.float32), np.asarray(ref_state, np.float32),
+                        "stepped_state", scaled=2e-2)
+                    if active is not None:
+                        np.testing.assert_array_equal(np.asarray(got_out[1]), 0.0)
+                        np.testing.assert_array_equal(np.asarray(got_state[1]), np.asarray(state[1]))
 
             # Post31 / non-Rime fallback: narrow 16x16 GDN decode routes cleanly to step_reference
             # through `decode_step` instead of attempting Mosaic with 2 heads.
@@ -1299,8 +1293,9 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
             ).trace(state_only).lower(lowering_platforms=("cuda",))
             fold_calls = kernel_calls(lowered_fold)
             fold_names = {call.name for call in fold_calls}
-            assert "recurrence_steps_state" in fold_names, fold_calls
-            assert "recurrence_step" not in fold_names, fold_calls
+            # A fold writes the last state alone and no output, in Rime's staged step (rows 19786, 19792).
+            assert "recurrence_step_staged" in fold_names, fold_calls
+            assert not [call for call in fold_calls if call.kind == "mosaic_gpu"], fold_calls
             fold_out_leaves = jax.tree.leaves(lowered_fold.out_info)
             assert len(fold_out_leaves) == 1 and fold_out_leaves[0].shape == fold_h.shape, fold_out_leaves
 
@@ -1346,7 +1341,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
     their public flows' (router_matrix's cells, test_short_conv's narrow conv on Rime). Which kernel a call
     takes unnamed is its selector's measured choice, not this test's."""
     from dew.nn import linear
-    from dew.nn.kernels import generation, norm_swiglu, projections, routed
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed, selection, short_conv
     from dew.nn.norms import RMSNorm
 
     supported = composites.rime_composites_supported()
@@ -1391,6 +1386,10 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
         if supported:
             assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4) == "rime"
             assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) == "rime"
+            narrow_conv = short_conv.ConvCase(
+                whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
+                taps=4, taps_dtype=np.dtype(jnp.float32), parts=((24, None),))
+            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
             lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
             mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
             rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)
@@ -1408,18 +1407,23 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
             with generation.chosen(delta_decode="rime"):
                 assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
                 assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
+                # A verify's tokens step in Rime's staged launch, its last state kept (`rime_token_plan`).
+                assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) == "rime"
         else:
             assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
 
     _check_gdn64_model_decode(supported)
     _check_recurrence_step_and_blend(supported, monkeypatch)
+    if supported:
+        _check_plain_rime_step()
 
 
 @COMPILES_ON_CPU
 def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     """Two-device compile-only CUDA witness for `delta_decode_matrix.per_shard('delta_decode', 'rime')`:
-    verifies shard-local rows (`SHARDED_ROWS // 2`), zero cross-device collectives, and zero-spill native
-    `rime.recurrence_step` cubins."""
+    each of its `DECODED` tokens one launch of `rime.recurrence_step_staged` (one lowering, `kernel_launches`)
+    over shard-local rows (`SHARDED_ROWS // 2`), zero cross-device collectives, and zero-spill native
+    cubins."""
     if not composites.rime_composites_supported():
         pytest.skip("rime composites require post34+ runtime")
 
@@ -1439,11 +1443,10 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
         frozenset(),
     )
     lowered = lowered_for(shard.call, args, shard.target, placed)
-    rime_steps = [
-        call for call in kernel_calls(lowered)
-        if call.kind == "rime" and call.name == "recurrence_step"
-    ]
-    assert len(rime_steps) == delta_decode_matrix.DECODED, kernel_calls(lowered)
+    launches = [(call, times) for call, times in kernel_launches(lowered)
+                if call.kind == "rime" and call.name == "recurrence_step_staged"]
+    assert sum(times for _, times in launches) == delta_decode_matrix.DECODED, kernel_launches(lowered)
+    rime_steps = [call for call, _ in launches]
     expected_rows = delta_decode_matrix.SHARDED_ROWS // 2
     for call in rime_steps:
         in_types, out_types = call.signature
@@ -1453,7 +1456,7 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     compiled = lowered.compile()
     mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus(shard.target, 2)), ("data",))
     assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
-    bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]
+    bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_staged" in b.kernel]
     assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)
 
 
@@ -1899,13 +1902,16 @@ def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_low
 
 @NATIVE_RIME
 @COMPILES_ON_CPU
-def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_its_last_the_template():
+def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_and_a_fold():
     """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
-    `rime.recurrence_step_staged` launch of that token, its conv, update and gated norm in it, its state
-    written once, as a staged call keeping each token's state steps its three (`recurrence._rime_staged`),
-    each compiled to Rime's native kernel, unspilled; a staged call keeping its last state alone (a verify's
-    and a commit's, `last`) steps its tokens in the template's one launch (`recurrence_steps`), as Rime's
-    staged step writes the state after each token where that call writes it once (row 19341)."""
+    `rime.recurrence_step_staged` launch of that token, its gates, conv, update and gated norm in it, its
+    state written once (a token's last its only), as a staged call keeping each token's state steps its
+    three (`recurrence._rime_staged`), each compiled to
+    Rime's native kernel, unspilled, and to no other GPU launch: its gates formed from their pre-activations
+    in it (row 19765: formed before it, they took launches of their own). A staged call keeping its last
+    state alone (a verify's, `last`) steps its tokens in Rime's launch too, its state and history written
+    once (`last_only`), and a commit's fold of them writes no output (`has_output`), each to no other GPU
+    launch (rows 19786, 19792)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence
@@ -1915,40 +1921,76 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
         return [call.signature for call in calls
                 if call.kind == "rime" and call.name == "recurrence_step_staged"]
 
+    def launches(compiled) -> list[str]:
+        """Each GPU launch the compiled program's entry makes: every instruction of its entry computation but
+        those that run nothing (its parameters, constants, tuples and their elements, bitcasts)."""
+        quiet = {"parameter", "constant", "tuple", "get-tuple-element", "bitcast"}
+        return [f"{each.opcode} {each.name}" for module in hlo.compiled_modules(compiled)
+                for each in hlo.instructions(module) if each.entry and each.opcode not in quiet]
+
     hooks, token = _fused_decode_operands(None)
     _, call = _fused_decode_operands(3)
     rows, channels = token.token.shape
-    held = token.state.shape
-    for stepped, operands, count, left in (
-            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1, held),
-            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3, (3, *held))):
+    for stepped, operands, count, state in (
+            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1, token.state.shape),
+            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3, (3, *token.state.shape))):
         lowered = lowered_for(stepped, (operands,), "sm103")
         calls = kernel_calls(lowered)
         ((reads, writes),) = staged(calls)
         assert ((rows, count, channels), "bf16") in reads, reads
-        assert left in {shape for shape, _ in writes}, writes
+        assert state in {shape for shape, _ in writes}, writes
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
-        native = [each for each in assembled.binaries(lowered.compile())
+        compiled = lowered.compile()
+        native = [each for each in assembled.binaries(compiled)
                   if each.kind == "rime" and "rec_staged" in each.kernel]
         assert native and all(each.spills == 0 for each in native), native
+        assert len(launched := launches(compiled)) == 1, launched
 
-    kept = kernel_calls(lowered_for(lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True),
-                                    (call,), "sm103"))
-    assert not staged(kept), kept
-    templated = {each.name.split("__l")[0] for each in kept if each.kind == "mosaic_gpu"}
-    assert "recurrence_steps" in templated, kept
+    for outputs in (True, False):
+        def kept(o, outputs=outputs):
+            return recurrence.steps(hooks, o, dtype=jnp.bfloat16, last=True, outputs=outputs)
+
+        lowered = lowered_for(kept, (call,), "sm103")
+        calls = kernel_calls(lowered)
+        ((reads, writes),) = staged(calls)
+        assert token.state.shape in {shape for shape, _ in writes}, writes
+        assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
+        assert len(launched := launches(lowered.compile())) == 1, launched
+
+    # Mamba-2's fused token (`mixers.mamba2.FUSED` with its gates): its conv of x, B and C with their bias,
+    # its step `dt` in fp32 through the softplus to an open upper limit, the step its write gate without the
+    # delta rule (`Hooks.gated_write`), the skip: the one staged launch and no other.
+    from dew.nn.mixers.mamba2 import FUSED
+
+    mamba2 = dataclasses.replace(FUSED, gates=recurrence.Gates(write='step', limit=(0.0, float('inf'))))
+    rows, heads, head_dim, size = 2, 4, 64, 128
+    channels = heads * head_dim + 2 * size
+
+    def shaped(shape, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype)
+
+    token = recurrence.Step(
+        shaped((rows, heads, size, head_dim), jnp.float32), token=shaped((rows, channels)),
+        held=shaped((rows, 3, channels)), taps=shaped((channels, 4), jnp.float32),
+        conv_bias=shaped((channels,), jnp.float32), gate=shaped((rows, heads), jnp.float32),
+        log_a=shaped((heads,), jnp.float32), bias=shaped((heads,), jnp.float32),
+        skip=shaped((heads,), jnp.float32))
+    lowered = lowered_for(lambda o: recurrence.step(mamba2, o, dtype=jnp.bfloat16), (token,), "sm103")
+    assert staged(kernel_calls(lowered)), kernel_calls(lowered)
+    assert len(launched := launches(lowered.compile())) == 1, launched
 
 
 @NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_its_states_dtype():
     """A gated delta net's decode token between its own conv and norm (`linear.decode_step` under `STEP`),
-    lowered for an sm103 over two rows of two value heads 128 wide: an fp32 state's in
-    `rime.recurrence_step`, a bf16 state's, which that step does not hold, in Rime's staged step of the one
-    token (`recurrence.rime_token_plan`), compiled to its native kernel; neither in the template's step
-    (`templates.recurrence.step`). Mixed streams step in the value's and state's working dtype, fp32, the
-    output in the value's dtype: bf16 queries and keys beside fp32 values, which the selector priced from the
-    values alone and the staged step then refused, and fp32 queries and keys beside bf16 values."""
+    lowered for an sm103 over two rows of two value heads 128 wide: in Rime's staged step of the one token
+    (`recurrence.rime_token_plan`), its gates formed in its launch, whatever its state's dtype (row 19765:
+    `rime.recurrence_step` took an fp32 state's gates formed in launches of their own), compiled to its
+    native kernel; never in the template's step (`templates.recurrence.step`). Mixed streams step in the
+    value's and state's working dtype, fp32, the output in the value's dtype: bf16 queries and keys beside
+    fp32 values, which the selector priced from the values alone and the staged step then refused, and fp32
+    queries and keys beside bf16 values."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import assembled
@@ -1960,10 +2002,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         return jax.ShapeDtypeStruct(shape, dtype)
 
     f32, bf16 = jnp.float32, jnp.bfloat16
-    for held, keyed, valued, name in ((f32, f32, f32, "recurrence_step"),
-                                      (bf16, f32, f32, "recurrence_step_staged"),
-                                      (bf16, bf16, f32, "recurrence_step_staged"),
-                                      (bf16, f32, bf16, "recurrence_step_staged")):
+    for held, keyed, valued in ((f32, f32, f32), (bf16, f32, f32), (bf16, bf16, f32), (bf16, f32, bf16)):
         def token(state, query, key, value, g, beta):
             return decode_step(STEP, state, query, key, value, g, beta, None)
 
@@ -1973,7 +2012,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         lowered = lowered_for(token, operands, "sm103")
         assert lowered.out_info[0].dtype == valued, lowered.out_info
         calls = kernel_calls(lowered)
-        assert [each.name for each in calls if each.kind == "rime"] == [name], calls
+        assert [each.name for each in calls if each.kind == "rime"] == ["recurrence_step_staged"], calls
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
         assert native and all(each.spills == 0 for each in native), native

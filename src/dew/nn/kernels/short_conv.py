@@ -1,23 +1,26 @@
-"""The short causal conv of the recurrent mixers on the recurrence template's Mosaic GPU kernels.
+"""The short causal conv of the recurrent mixers on Rime's kernels (`rime.depthwise_conv1d_fwd` and `_bwd`).
 
 `linear.causal_conv1d` is the depthwise causal conv over a `[B, T, C]` projection with `[C, K]` taps
 (K a few tokens), its bias and silu, which the gated delta net, Kimi's delta attention and Mamba run
 before their scans; the delta rules then l2-normalise each query and key head. As XLA computes it, the
 backward reads and writes the `[B, T, C]` activation once for each of the norm's, silu's and the conv's
-transposes, several of them in fp32. Here a piece's forward reads the projection once and writes its output
-once, and its backward reads the projection and its cotangent once and writes its input's gradient once,
-everything between in fp32 registers (`templates.recurrence.conv`: a thread a channel walking its tokens,
-the backward carrying the K-1 later tokens' pre-activation gradients, as causal-conv1d's channel-last backward
-does, Dao-AILab/causal-conv1d csrc/causal_conv1d_bwd.cu). Neither saves anything but the projection.
+transposes, several of them in fp32. Rime's forward reads the projection once and writes each piece once,
+in its own dtype, a normalised piece's heads summed across a head's threads; its backward reads the
+projection and each piece's cotangent once and writes the input's gradient once, its tap and bias gradients
+summed program by program, as causal-conv1d's channel-last backward does (Dao-AILab/causal-conv1d
+csrc/causal_conv1d_bwd.cu). Neither saves anything but the projection; packed documents and a valid mask
+ride the same launches.
 
-The conv selector (`CONV`) runs them where their requirements hold and XLA's conv elsewhere, reported as
-the call's route ('short_conv'). The arithmetic is `causal_conv1d`'s in fp32, each output rounded once to its
-dtype: the conv's products summed tap by tap from the oldest (`preactivation`), the sigmoid's quotient and
-the norm's root and inverse each rounded once. Every output and gradient is within the float64 gate of XLA's
-conv (tests/test_short_conv.py).
+The conv selector (`CONV`) runs them where Rime's planner admits the conv on the device's target and XLA's
+conv elsewhere, reported as the call's route ('short_conv'). The arithmetic is `causal_conv1d`'s in fp32, each
+output rounded once to its dtype: the conv's products summed tap by tap from the oldest (`preactivation`), the
+sigmoid's quotient and the norm's root and inverse each rounded once (the composites' decompositions state it,
+`dew._rime.composites.recurrence`). Every output and gradient is within the float64 gate of XLA's conv
+(tests/test_short_conv.py).
 """
 
 import dataclasses
+import functools
 from collections.abc import Sequence
 
 import jax
@@ -27,7 +30,7 @@ import numpy as np
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.activations import silu
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
-from dew.nn.precision import at_least_fp32, broadcast_summed, l2_normed
+from dew.nn.precision import L2NORM_EPS, at_least_fp32, broadcast_summed, l2_normed
 
 from . import generation
 from .generation import INHERENT, Choice
@@ -38,25 +41,25 @@ DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16
 
 @dataclasses.dataclass(frozen=True)
 class ConvCase:
-    """A conv as the conv selector reads it (`CONV`): whether the kernels run here (`placed`), whether no
-    mesh axis splits its operand (`whole`), the operand's `shape`
-    and `dtype`, the dtype it is written in (`out`), its `taps` and its pieces (`parts`, `(width, head)`
-    each), whether it reads packed documents (`packed`, whose scalars the backward walk's registers hold)."""
+    """A conv as the conv selector reads it (`CONV`): whether no mesh axis splits its operand (`whole`), the
+    operand's `shape` and `dtype`, the dtype it is written in (`out`), its `taps` and their dtype
+    (`taps_dtype`), its pieces (`parts`, `(width, head)` each), its bias's dtype (None: no bias), and whether
+    it has an activation, a valid mask and packed documents."""
 
-    placed: bool
     whole: bool
     shape: tuple[int, ...]
     dtype: np.dtype
     out: np.dtype
     taps: int
+    taps_dtype: np.dtype
     parts: tuple[tuple[int, int | None], ...]
-    packed: bool
-    rime_fits: bool = False
+    bias: np.dtype | None = None
+    activation: bool = True
+    valid: bool = False
+    documents: bool = False
 
 
 SUPPORTS: tuple[Requirement[ConvCase], ...] = (
-    Requirement('capability', lambda case: case.placed,
-                "the kernels need a GPU a Mosaic GPU bundle claims (`mainloop.family_of`)", row=INHERENT),
     Requirement('placement', lambda case: case.whole,
                 "a mesh axis splits the conv's operands, and the kernels see whole arrays",
                 row='ledger 1306'),
@@ -67,53 +70,53 @@ SUPPORTS: tuple[Requirement[ConvCase], ...] = (
                              "bfloat16 or float16, summing in float32", row=INHERENT),
     Requirement('pieces', lambda case: sum(width for width, _ in case.parts) == case.shape[-1],
                 lambda case: f"pieces {case.parts} of {case.shape[-1]} channels", row=INHERENT),
-    Requirement('blocks', lambda case: _laid(case, None),
-                lambda case: f"pieces {case.parts}: each whole warpgroups of channels at a vector a thread, "
-                             "a normalised piece's head summed in a power-of-two group of a warp's threads "
-                             "at most or across the warpgroup at a channel a thread", row=INHERENT),
-    Requirement('taps', lambda case: case.taps >= 2 and _laid(case, case.taps),
-                lambda case: f"{case.taps} taps; the kernels take two or more, a backward walk carrying a "
-                             "token's window, its later tokens' gradients and the taps' sums in a thread's "
-                             "registers at some program layout", row=INHERENT),
 )
-"""What the kernels need of a conv: a GPU they compile for, reverse mode, an operand no mesh axis splits,
-and the shapes, dtypes and taps they take."""
+"""What the kernels need of a conv: an operand no mesh axis splits, and the shapes, dtypes and pieces they
+take; Rime's planner admits the rest on the device's target (`RIME_CONV`)."""
 
-def _laid(case: ConvCase, taps: int | None) -> bool:
-    """Whether a program layout takes the conv's pieces (`templates.recurrence.conv.takes`), its backward
-    walking `taps` a token a turn within a thread's registers on the device its launches issue for, where
-    given: each tap a register its walk carries a channel, with the token's window and its later tokens'
-    gradients, so a narrower vector a thread holds a longer conv. Pieces no layout takes are the 'blocks'
-    requirement's refusal, read past a forced one's."""
-    from .templates.recurrence import conv
 
-    laid = conv.takes(case.parts, case.dtype, packed=case.packed)
-    if taps is None or not laid:
-        return laid if taps is None else True
-    return conv.takes(case.parts, case.dtype, taps, packed=case.packed)
+def conv_pieces_form(parts: Sequence[tuple[int, int | None]], dtype) -> tuple[tuple[int, int, str], ...]:
+    """A conv's pieces as Rime's composites name them (`composites.recurrence.ConvPieces`): each piece's
+    width, its heads' width (zero: not normalised) and its output's dtype."""
+    name = jnp.dtype(dtype).name
+    return tuple((width, head or 0, name) for width, head in parts)
 
 
 def _rime_conv_plan(case: ConvCase, sm: str) -> bool:
-    if not case.rime_fits or case.dtype != case.out:
-        return False
-    tag = _rime_rows.io_dtype_tag(case.dtype)
-    if tag is None or len(case.shape) != 3:
-        return False
+    """Whether Rime's own planner takes the conv's forward and backward launches at its operands
+    (`composites.planned`, as XLA's pass plans them), under the run's numerics."""
+    return _rime_conv_planned(case, sm, generation.numerics().forms == "accurate")
+
+
+@functools.lru_cache(maxsize=512)
+def _rime_conv_planned(case: ConvCase, sm: str, accurate: bool) -> bool:
+    """`_rime_conv_plan` under `accurate` forms (the launches read the run's numerics themselves)."""
+    del accurate
     batch, seq_len, channels = case.shape
-    return _rime_rows.conv1d_planned(sm, batch, seq_len, channels, case.taps, tag)
+    masks = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32)
+    operands = (jax.ShapeDtypeStruct(case.shape, case.dtype),
+                jax.ShapeDtypeStruct((channels, case.taps), case.taps_dtype),
+                None if case.bias is None else jax.ShapeDtypeStruct((channels,), case.bias),
+                masks if case.valid else None, masks if case.documents else None)
+
+    def launches(x, taps, bias, valid, documents):
+        out = _forward(x, taps, bias, valid, documents, case.parts, case.activation, L2NORM_EPS, case.out)
+        return _backward(x, taps, bias, valid, documents, out, case.parts, case.activation, L2NORM_EPS,
+                         case.out)
+
+    with _rime_composites.planned(sm) as verdicts:
+        jax.eval_shape(launches, *operands)
+    return bool(verdicts) and all(reason is None for _, reason in verdicts)
 
 
-RIME_CONV = _rime_rows.rime_kernel(
-    SUPPORTS, _rime_conv_plan,
-    "rime.depthwise_conv1d requires unmasked, unnormalized matching-dtype convs admitted natively",
-    skip=("capability", "blocks", "taps"))
+RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_plan,
+                                   "rime.depthwise_conv1d's planner refuses the conv on this target")
 
 CONV: Op[ConvCase] = Op(
     Choice.SHORT_CONV,
-    (RIME_CONV, Kernel('mosaic_gpu', SUPPORTS), Kernel('xla', (), generic=True)),
-    lambda case: ('rime' if _rime_rows.rime_planned(case, _rime_conv_plan)
-                  else 'mosaic_gpu') if generation.backend() == 'gpu' else 'xla')
-"""The conv selector: `rime` or `mosaic_gpu` on a GPU where its requirements hold, else XLA's conv."""
+    (RIME_CONV, Kernel('xla', (), generic=True)),
+    lambda case: 'rime' if generation.backend() == 'gpu' and RIME_CONV.refused(case) is None else 'xla')
+"""The conv selector: Rime's kernels on a GPU where its requirements hold, else XLA's conv."""
 
 
 def preactivation(window, taps, bias):
@@ -145,81 +148,39 @@ def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
     """A conv's bias `[C]` added at every row and token of `leading` `[B, S]` through Dew's one broadcast
     (`precision.broadcast_summed`, as `spread_taps`' taps), its gradient the wide pre-activation cotangent's
     plain fp32 sum over them, as torch's and causal-conv1d's: the one rule of a conv's bias, XLA's conv's
-    (`xla_conv1d`), a decode step's (`recurrence`) and the kernels' forward (`templates.recurrence.conv`),
-    whose backward sums it as it sums the taps' (`conv._backward_walk`)."""
+    (`xla_conv1d`), a decode step's (`recurrence`) and Rime's composites' decompositions
+    (`dew._rime.composites.recurrence`), Rime's backward summing it as it sums the taps'."""
     return broadcast_summed(bias, (*leading, bias.shape[0]), (len(leading),))
 
 
-def _launched(interpret: bool):
-    """The family the kernels issue by, whether they interpret (`mainloop.issued`), and whether they compile
-    with `approx_math`: under the run's fast forms (`generation.numerics`), as causal_conv1d builds with
-    `--use_fast_math`, their sigmoid the hardware's approximate forms (`conv._activated`); an interpreted
-    launch compiles nothing."""
-    from .templates.recurrence import mainloop
-
-    family, interpreted = mainloop.issued(jnp.float32)
-    interpret = interpret or interpreted
-    return {"family": family, "interpret": interpret,
-            "approx_math": not interpret and generation.numerics().forms == "fast"}
+def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype):
+    """Each piece's output (`rime.depthwise_conv1d_fwd`)."""
+    out = _rime_composites.depthwise_conv1d_fwd(
+        x, taps, bias=bias, valid=valid,
+        documents=documents, pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps,
+        accurate=generation.numerics().forms == "accurate")
+    return (out,) if isinstance(out, jax.Array) else tuple(out)
 
 
-def _rime_conv_eligible(x, valid, documents, parts, dtype) -> bool:
-    """Whether `short_conv` maps directly onto `rime.depthwise_conv1d_{fwd,bwd}`."""
-    return (valid is None and documents is None and all(head is None for _, head in parts)
-            and x.dtype in DTYPES and jnp.dtype(dtype) == x.dtype)
-
-
-def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype, interpret: bool,
-             kernel: str = 'mosaic_gpu'):
-    """Each piece's output, via `rime.depthwise_conv1d_fwd` (`kernel='rime'`) else Mosaic GPU."""
-    if kernel == 'rime' and _rime_conv_eligible(x, valid, documents, parts, dtype):
-        y = _rime_composites.depthwise_conv1d_fwd(
-            x, taps.astype(jnp.float32),
-            bias=None if bias is None else bias.astype(jnp.float32),
-            has_silu=activation, accurate=generation.numerics().forms == "accurate")
-        assert isinstance(y, jax.Array)
-        if len(parts) == 1:
-            return (y,)
-        pieces, offset = [], 0
-        for width, _ in parts:
-            pieces.append(y[..., offset:offset + width])
-            offset += width
-        return tuple(pieces)
-    from .templates.recurrence import conv
-
-    return conv.forward(x, taps, bias, valid, documents, parts=tuple(parts), activation=activation, eps=eps,
-                        dtype=dtype, **_launched(interpret))
-
-
-def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float,
-              interpret: bool, dtype=None, kernel: str = 'mosaic_gpu'):
-    """Every piece's gradients, via `rime.depthwise_conv1d_bwd` (`kernel='rime'`) else Mosaic GPU."""
-    out_dtype = x.dtype if dtype is None else dtype
-    if kernel == 'rime' and _rime_conv_eligible(x, valid, documents, parts, out_dtype):
-        dy = cotangents[0] if len(cotangents) == 1 else jnp.concatenate(cotangents, axis=-1)
-        dx, dw, *rest = _rime_composites.depthwise_conv1d_bwd(
-            x, taps.astype(jnp.float32), dy.astype(x.dtype),
-            bias=None if bias is None else bias.astype(jnp.float32),
-            has_silu=activation, accurate=generation.numerics().forms == "accurate")
-        dx_out, (d_taps, d_bias) = with_gradients_formed(
-            dx.astype(x.dtype), (dw.astype(taps.dtype), None if bias is None else rest[0].astype(bias.dtype)))
-        return dx_out, d_taps, d_bias
-    from .templates.recurrence import conv
-
-    dx, dw, db = conv.backward(x, taps, bias, valid, documents, tuple(cotangents), parts=tuple(parts),
-                               activation=activation, eps=eps, **_launched(interpret))
-    # The taps' and bias's gradients formed in their dtypes before the input's cotangent leaves (row 6027).
-    dx, (d_taps, d_bias) = with_gradients_formed(
-        dx, (dw.T.astype(taps.dtype), None if bias is None else db.astype(bias.dtype)))
+def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bool, eps: float, dtype):
+    """Every gradient (`rime.depthwise_conv1d_bwd`): the input's, the taps' and the bias's."""
+    dx, dw, *rest = _rime_composites.depthwise_conv1d_bwd(
+        x, taps, [jnp.asarray(cotangent, dtype) for cotangent in cotangents],
+        bias=bias, valid=valid, documents=documents,
+        pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps,
+        accurate=generation.numerics().forms == "accurate")
+    # The taps' and bias's gradients, written in their own dtypes, formed before the input's cotangent leaves
+    # (row 6027).
+    summed = (dw, None if bias is None else rest[0])
+    dx, (d_taps, d_bias) = with_gradients_formed(dx, summed)
     return dx, d_taps, d_bias
 
 
-def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float, dtype, interpret: bool,
-         kernel: str = 'mosaic_gpu'):
-    """`linear.causal_conv1d` on `kernel` (`'rime'` or `'mosaic_gpu'`)."""
+def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float, dtype):
+    """`linear.causal_conv1d` on Rime's kernels: `valid` and `documents` `[B, T]` int32 or None."""
 
     def value(x, taps, bias, valid, documents):
-        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype, interpret, kernel)
+        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype)
 
     def forward(*operands):
         return value(*operands), ()
@@ -230,13 +191,12 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
         del saved
         x, taps, bias, valid, documents = operands
         formed = jax.tree.leaves(
-            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, interpret,
-                      dtype, kernel))
+            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, dtype))
         return tuple(formed[index] for index in live)
 
     def portable(x, taps, bias, valid, documents):
         return xla_conv1d(x, taps, activation, bias, valid=valid, segments=documents, parts=parts,
-                          dtype=dtype)
+                          dtype=dtype, eps=eps)
 
     convolved = bind(Statement("test_the_short_conv_holds_every_order", meaning=portable),
                      Realization(value, launch=True, forward=forward, pulled=pulled, primal=value))
@@ -285,9 +245,10 @@ def with_whole_sequence(x, seq_operands: tuple, body):
 
 
 def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
-               parts: Sequence[tuple[int, int | None]] | None = None,
-               dtype=None) -> jax.Array | tuple[jax.Array, ...]:
-    """`causal_conv1d`'s arithmetic in XLA: a CPU's and a TPU's, and the oracle of the GPU's kernels."""
+               parts: Sequence[tuple[int, int | None]] | None = None, dtype=None,
+               eps: float = L2NORM_EPS) -> jax.Array | tuple[jax.Array, ...]:
+    """`causal_conv1d`'s arithmetic in XLA: a CPU's and a TPU's, and the oracle of the GPU's kernels, a
+    normalised piece's heads at `eps`."""
     def run(x_in, valid_in, segments_in):
         out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
         _, taps_width = kernel.shape
@@ -311,15 +272,16 @@ def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, seg
             windows = silu(windows)
         if valid_in is not None:
             windows = jnp.where(valid_in[:, :, None], windows, 0)
-        return conv_pieces(windows, parts, out_dtype)
+        return conv_pieces(windows, parts, out_dtype, eps)
 
     return with_whole_sequence(x, (valid, segments), run)
 
 
-def conv_pieces(convolved, parts, dtype):
+def conv_pieces(convolved, parts, dtype, eps: float = L2NORM_EPS):
     """`convolved` `[B, S, D]` as `causal_conv1d` returns it for `parts` (the whole, where None), in `dtype`:
-    each piece split off in order and the `head`-wide groups of a normalised one l2-normalised, rounded once
-    to `dtype` (`l2_normed`, its tangent free of cancellation under a checkpointed scanned backward)."""
+    each piece split off in order and the `head`-wide groups of a normalised one l2-normalised at `eps`,
+    rounded once to `dtype` (`l2_normed`, its tangent free of cancellation under a checkpointed scanned
+    backward)."""
     if parts is None:
         return convolved.astype(dtype)
     pieces, first = [], 0
@@ -327,6 +289,6 @@ def conv_pieces(convolved, parts, dtype):
         piece = convolved[..., first:first + width]
         first += width
         if head is not None:
-            piece = l2_normed(piece.reshape(*piece.shape[:-1], -1, head), dtype).reshape(piece.shape)
+            piece = l2_normed(piece.reshape(*piece.shape[:-1], -1, head), dtype, eps).reshape(piece.shape)
         pieces.append(piece.astype(dtype))
     return tuple(pieces)
