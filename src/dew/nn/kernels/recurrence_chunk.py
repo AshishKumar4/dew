@@ -554,13 +554,14 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                                        decay_bound=decay_bound, erase=(erase_left, correction),
                                        delta=hooks.delta, state_read=_read_state(hooks))
 
-            def launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
+            def ported_launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
                 del skip  # Added after, as the ports' launches take none.
                 return ported(q, k, v, decay, write, memory, starts, firsts, forked=table)
 
             # A turned call's documents each in its own frame (`_turned_or_plain`), Rime's launches unturned.
-            out, final = _turned_or_plain(launch, query, key, own, g, beta, state, None, turn, starts=starts,
-                                          firsts=firsts, forked=carried, scale=scale, group=hooks.group)
+            out, final = _turned_or_plain(ported_launch, query, key, own, g, beta, state, None, turn,
+                                          starts=starts, firsts=firsts, forked=carried, scale=scale,
+                                          group=hooks.group)
             if own_weight is not None:
                 # Rime's launches read the state before the update; its own write's weight is added after,
                 # `((q own beta k) . 1) v`, each value head's queries and keys its key head's.
