@@ -328,19 +328,21 @@ ATTENTION_KERNEL_HOLDERS = (
 (`Diagnostics.kernels`, `generation.chosen(attention=...)`), never a model's."""
 
 RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
-    "generated": None, "syrk": None, "router": frozenset({"fused"}), "sinkhorn": frozenset({"pallas"}),
-    "swiglu": frozenset({"pallas"}), "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}),
-    "blockwise_fp8": frozenset({"mosaic"}), "mxfp8": frozenset({"mosaic"}),
-    "nvfp4_block": frozenset({"mosaic"})}
+    "blockwise_fp8": frozenset({"mosaic"}), "diagonal_scan": frozenset({"mosaic_gpu"}), "generated": None,
+    "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "mxfp8": frozenset({"mosaic"}),
+    "nvfp4_block": frozenset({"mosaic"}), "router": frozenset({"fused"}),
+    "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
+    "swiglu": frozenset({"pallas"}), "syrk": None}
 """The kernels Dew retired since records were saved pinning them, by choice: a choice retired whole (None):
-`generated`, which ran the algebra's checked twins of a template's written math where a call's exact case
-was declared (rows 3272, 6109: on measurement the twins run in no program), and `syrk`, the Mosaic
-symmetric product's (row 19961); and a choice's kernels it no longer offers: the Mosaic router and the
-Pallas Sinkhorn and SwiGLU, whose calls Rime's launches take since the rows switch where they plan them,
-and the grouped and scaled products' CUTLASS, Mosaic and routed-vector launches, whose calls Rime's GEMMs
-take since the GEMM switch (rows 19960, 19961). A saved record's pin of a retired kernel reads as no pin
-(`DECODED_REMOVED`, a release's and a saved run's step's pins `retired_kernels`): its choice selects as an
-unpinned run's does, stating any refusal on its route; a live choice naming one is refused."""
+`generated`, which ran the algebra's checked twins of a template's written math where a call's exact case was
+declared (rows 3272, 6109: on measurement the twins run in no program), and `syrk`, the Mosaic symmetric
+product's (row 19961); and a choice's kernels it no longer offers: the Mosaic router and the Pallas Sinkhorn
+and SwiGLU, whose calls Rime's launches take since the rows switch where they plan them, the Mosaic short conv
+and diagonal walk, Rime's since the recurrence switch, and the grouped and scaled products' CUTLASS, Mosaic
+and routed-vector launches, whose calls Rime's GEMMs take since the GEMM switch (rows 19960, 19961). A saved
+record's pin of a retired kernel reads as no pin (`DECODED_REMOVED`, a release's and a saved run's step's pins
+`retired_kernels`): its choice selects as an unpinned run's does, stating any refusal on its route; a live
+choice naming one is refused."""
 
 
 def retired[V](choice: str, kernel: V, retiring: Mapping[str, frozenset[str] | None] = RETIRED_KERNELS,

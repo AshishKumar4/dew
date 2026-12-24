@@ -408,14 +408,13 @@ def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
 
 
 def test_the_short_conv_holds_every_order():
-    """The short conv on its kernels (`short_conv.conv`, bound as a launch of XLA's conv by
-    `derivatives.bind`; interpreted off a GPU) as a layer reaches them (`linear.causal_conv1d`, the
-    kernels named, on an interpreted H100), with its bias and silu: every order finite wherever float64 is a
-    normal float32 and the causal depthwise conv as its definition sums it is, at inputs and taps whose
-    products near float32's ends. Two rows, which a mesh's data axis splits as the layer launches the kernels
-    per shard of its rows (`linear._per_row_shard`)."""
+    """The short conv on Rime's route (`short_conv.conv`, bound as a launch of XLA's conv by
+    `derivatives.bind`; its composites' decompositions off a GPU) as a layer reaches them
+    (`linear.causal_conv1d`, the route named, on an interpreted H100), with its bias and silu: every order
+    finite wherever float64 is a normal float32 and the causal depthwise conv as its definition sums it is,
+    at inputs and taps whose products near float32's ends. Two rows, which a mesh's data axis splits as the
+    layer launches the kernels per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        # A warpgroup's channels, the kernels' block (`templates.recurrence.conv.takes`).
         x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)
@@ -428,11 +427,10 @@ def test_the_short_conv_holds_every_order():
 
 
 def _short_conv_kernel(x, taps, bias):
-    """The short conv on its kernels, interpreted off a GPU at an H100's facts (`generation.assumed`'s
-    `interpreted`): a module function, so the order programs `contract_support` makes once a function
-    (`_mesh_program`) serve every edge."""
-    with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-          generation.chosen(short_conv="mosaic_gpu")):
+    """The short conv on Rime's route, lowered for an H100 off a GPU (`generation.assumed`), its composites
+    their decompositions there: a module function, so the order programs `contract_support` makes once a
+    function (`_mesh_program`) serve every edge."""
+    with generation.assumed("sm90" if INTERPRETED else None), generation.chosen(short_conv="rime"):
         return causal_conv1d(x, taps, activation=True, bias=bias)
 
 
@@ -447,15 +445,16 @@ def _short_conv_plain(x, taps, bias):
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_diagonal_scan_holds_its_orders(taken):
-    """Two spans of HGRN, with each token and the final state checked against a token walk."""
+    """Two spans of HGRN, each log decay serving a group of 32 channels (a preconditioned key head's), with
+    each token and the final state checked against a token walk."""
     def draw(seed, scale):
-        x, g, state = normal_draw(1453 + 4096 * seed, (2, 70, 128), (2, 70, 128), (2, 128))
+        x, g, state = normal_draw(1453 + 4096 * seed, (2, 70, 128), (2, 70, 4), (2, 128))
         primals = (x * scale, -jax.nn.softplus(-(g + 2.0)), state * scale)
         drawn = normal_draw(1454 + 4096 * seed, x.shape, g.shape, state.shape)
         direction = (drawn[0] * scale, drawn[1], drawn[2] * scale)
         return primals, direction, normal_draw(1455 + 4096 * seed, (2, 71, 128))[0]
 
-    kernel, plain = _channel_arms(diagonal.diagonal_scan, diagonal.DIAGONAL_SCAN.choice)
+    kernel, plain = _channel_arms(diagonal.diagonal_scan, diagonal.DIAGONAL_SCAN.choice, "rime")
     assert_drawn_contract(kernel, draw, 1.0, "the diagonal scan", truth_fn=plain,
                           plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
@@ -483,7 +482,7 @@ def test_the_wkv4_scan_holds_its_orders(taken, forms, request):
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    kernel, plain = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice)
+    kernel, plain = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "mosaic_gpu")
     assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=plain,
                           plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
@@ -497,23 +496,27 @@ def test_the_wkv4_scans_pullback_sums_as_its_primals_forms():
     decay, bonus, key, value, numerator, beta, top = normal_draw(
         1455, (128,), (128,), (2, 64, 128), (2, 64, 128), (2, 128), (2, 128), (2, 128))
     state = jnp.stack([numerator, jnp.exp(beta), top], axis=1)
-    kernel, _ = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice)
+    kernel, _ = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "mosaic_gpu")
     cotangent = normal_draw(1457, (2, 67, 128))[0]
     assert_pulled_as_formed(pulled_across_forms(kernel, (decay, bonus, 2.0 * key, value, state), cotangent))
 
 @functools.cache
-def _channel_arms(scan_fn, choice):
-    """The channel walks share the native matrix's token oracles. Include each final state
-    in the same loss as the outputs, one token per field of the carry."""
+def _channel_arms(scan_fn, choice, named: str):
+    """The channel walks share the native matrix's token oracles, each walk its `named` kernel (Rime's
+    diagonal walk, planned for an sm90 and lowered to its composites' meaning off a GPU; the template's WKV
+    walk, interpreted). Include each final state in the same loss as the outputs, one token per field of
+    the carry."""
     from walk_matrix import TRUTHS
+
+    interpreted = INTERPRETED and named != "rime"
 
     def joined(out, final):
         carry = final.reshape(out.shape[0], -1, out.shape[-1]).astype(out.dtype)
         return jnp.concatenate([out, carry], axis=1)
 
     def kernel(*operands):
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
-              generation.chosen(**{choice: "mosaic_gpu"})):
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=interpreted),
+              generation.chosen(**{choice: named})):
             return joined(*scan_fn(*operands))
 
     def plain(*operands):

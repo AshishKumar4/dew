@@ -24,7 +24,6 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
-from dew.nn.sharding import whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
 
