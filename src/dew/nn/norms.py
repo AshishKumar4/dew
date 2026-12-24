@@ -47,6 +47,7 @@ from .sharding import (
     sums_first,
     whole_along,
 )
+from .weighed_rows import rows_weighed_first
 
 
 class NormSite(enum.StrEnum):
@@ -151,7 +152,7 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
                                  weight_first=weight_first)[1]
 
 
-@sums_first
+@rows_weighed_first
 def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset: bool,
                           scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
                           axes=None, activation=None, weight_first: bool = False):
@@ -216,7 +217,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                 Realization(portable, launch=True))(*operands)
 
 
-@sums_first
+@rows_weighed_first
 def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_offset: bool,
                              scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
                              axes=None, activation=None, weight_first: bool = False):
@@ -266,7 +267,7 @@ class Injected(NamedTuple):
     injection: jax.Array
 
 
-@sums_first
+@rows_weighed_first
 def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str, *,
                          implementation: str = 'auto', axes=None, form: str = 'gate after'):
     """Qwen3-Next's gated norm (`Qwen3NextRMSNormGated`,
