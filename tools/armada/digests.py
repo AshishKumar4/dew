@@ -184,6 +184,34 @@ def distribution(name: str) -> bytes:
     return hashlib.sha256("\n\n".join(held).encode()).digest() if held else MISSING
 
 
+def rime_part(name: str) -> bytes:
+    """What a run that took public name `name` of the installed `rime`, or read the library `name` of it,
+    takes of it (followed.py's `RIME`), in every environment here: the one digest where they agree, as those
+    of one lock do, and else each environment's own, since the name does not say whose interpreter ran."""
+    held = {venv.name: _rime_of(venv, name) for venv in sorted(Path(".").glob(".venv-*"))}
+    if len(set(held.values())) > 1:
+        return hashlib.sha256(repr(held).encode()).digest()
+    return next(iter(held.values()), distribution("rime"))
+
+
+def _rime_of(venv: Path, name: str) -> bytes:
+    """`rime_part` of environment `venv`: the digest of the sources `name` rests on, which its wheel carries
+    (`rime/parts.json`), or `MISSING` where it has none of that name. All of the package, its pins
+    (`distribution`), for no name and for a wheel that carries no table."""
+    table = next(venv.glob("lib/python3*/site-packages/rime/parts.json"), None)
+    if not name or table is None:
+        return distribution("rime")
+    held = _parts(str(table), table.stat().st_mtime_ns).get(name)
+    return MISSING if held is None else held.encode()
+
+
+@functools.lru_cache(maxsize=16)
+def _parts(path: str, stamp: int) -> dict[str, str]:
+    """The digests in the table at `path`, read once while its modification time is `stamp`."""
+    table = json.loads(Path(path).read_text())
+    return table["names"] | table["files"]
+
+
 @functools.lru_cache(maxsize=16)
 def _locked(path: str, stamp: int) -> dict[str, str]:
     """The pins of the lock at `path` (`pins`), read once while its modification time is `stamp`."""
@@ -365,7 +393,9 @@ def contents(name: str) -> bytes:
     `PROBED`: "probe:" and the path) is what a probe answers of it (`probed`), never its bytes, which no probe
     reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
     finds there (`looked_up`). An installed distribution a run imported a module of (followed.py's `DIST`)
-    is its pins in the locks (`distribution`)."""
+    is its pins in the locks (`distribution`), and a name it took of rime (`RIME`), that name's part of the
+    wheel (`rime_part`), but for the library XLA calls (`RIME_LIBRARY`) where the environment names another
+    file for JAX's loader to take in its place (`jax._src.lib.rime_xla`): that file's bytes."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
     if name.startswith(followed.LINKER_CACHE):
@@ -376,6 +406,10 @@ def contents(name: str) -> bytes:
         return looked_up(Path(name.removeprefix(followed.LOOKUP)))
     if name.startswith(followed.DIST):
         return distribution(name.removeprefix(followed.DIST))
+    if name == followed.RIME_LIBRARY and (library := os.environ.get("RIME_XLA_LIB_PATH")):
+        return contents(os.path.abspath(library))
+    if name.startswith(followed.RIME):
+        return rime_part(name.removeprefix(followed.RIME))
     if followed.CODE in name:
         path, _, executed = name.partition(followed.CODE)
         if not Path(path).is_file():
