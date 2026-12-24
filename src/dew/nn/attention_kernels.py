@@ -49,9 +49,16 @@ def cudnn_takes(dtype) -> bool:
     return _cudnn_takes(jnp.dtype(dtype))
 
 
+def chosen_for() -> str:
+    """The generation a call's kernels are chosen for: the GPU it lowers for
+    (`generation.lowering_generation`, a compile-only one a CPU process places it on among them), else the
+    devices it is placed on (`device_generation`: an assumption's, a TPU's, a host's)."""
+    return generation.lowering_generation() or device_generation()
+
+
 def cudnn_max_head_dim() -> int:
     """Max bf16/fp16 head width for cuDNN fused attention (256 on sm90+, 128 earlier)."""
-    named = capability(device_generation())
+    named = capability(chosen_for())
     return 256 if named is not None and named >= (9, 0) else 128
 
 
@@ -157,8 +164,8 @@ class AttentionCase:
     def cell(self) -> tuple[str | None, "CallKind"]:
         """Declared receipt cell `(generation, CallKind)`; `measured=False` outside timed shapes."""
         if decodes(self):
-            return device_generation(), CallKind.of(self.dtype, decode=True)
-        where, kind = device_generation(), CallKind.of(self.dtype)
+            return chosen_for(), CallKind.of(self.dtype, decode=True)
+        where, kind = chosen_for(), CallKind.of(self.dtype)
         parts = MEASURED.get((where, kind))
         if parts is None:
             return where, kind
@@ -184,7 +191,7 @@ _Need = Requirement[AttentionCase]
 
 
 def _flash_widest() -> int:
-    named = capability(device_generation())
+    named = capability(chosen_for())
     return (FLASH_MAX_BACKWARD_HEAD_DIM if named is not None and named[0] == 8 and named[1] > 0
             else FLASH_MAX_HEAD_DIM)
 
@@ -265,7 +272,7 @@ FLASH_SUPPORTS = (
 )
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
     """Whether cuDNN runs packed documents natively (own bounded documents, no mask/bias, sm90+)."""
-    named = capability(device_generation())
+    named = capability(chosen_for())
     return own and bounded and not hidden and named is not None and named >= (9, 0)
 
 

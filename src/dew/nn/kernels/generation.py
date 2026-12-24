@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, deviceless, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
     Architecture,
@@ -672,19 +672,22 @@ def device_generation() -> str:
 
     The generation is 'sm89' for a GPU of compute capability 8.9, 'v6e' for a
     TPU v6e, and the platform's name otherwise; within `assumed`, the one it
-    names. A call placed off the process's default backend (`placed_platform`)
-    on another platform than a GPU's, as a host-layout run's on a GPU host's
-    CPU, takes its platform's name, so every choice keyed on the target follows
-    it there; one placed on a GPU its GPU's own, whatever the default: a GPU
-    the process runs on (XLA's CUDA backend or Rime's plugin, which one process
-    may hold both of), a compile-only one (`deviceless`: a step compiled ahead
-    on a CPU host) or an abstract mesh's.
+    names. A call placed off the process's default backend (`placed_platform`),
+    as a host-layout run's on a GPU host's CPU, takes its platform's name, so
+    every choice keyed on the target follows it there; one placed on a GPU its
+    GPU's own, where the default backend is a GPU's too (XLA's CUDA backend or
+    Rime's plugin, which one process may hold both of), the GPU is Rime's
+    plugin's or one the process runs on (not `deviceless`), or an abstract mesh
+    states it.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
-    platform = placed_platform()
-    if platform != jax.default_backend() and not is_gpu(platform):
+    platform, default = placed_platform(), jax.default_backend()
+    on_its_gpu = is_gpu(platform) and (is_gpu(default) or platform in RIME_PLATFORMS
+                                       or jax.sharding.get_abstract_mesh().abstract_device is not None
+                                       or not deviceless(placed_device()))
+    if platform != default and not on_its_gpu:
         return platform
     return _generation(placed_device())
 

@@ -315,7 +315,7 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
     `kv_splits`, the count left to it), raising where it admits no launch. A split's sinks join at its merge
     (`attention_decode_merge`, `decode`), so its parts are planned without them; one split is the direct
     launch, which takes them itself, as its own plan admits."""
-    def planned(kind: str, has_sinks: bool) -> dict:
+    def planned(kind: str, has_sinks: bool):
         return _rime.codegen_plan_attention_launch(
             sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind=kind, dtype=dtype,
             page_size=page_size, mask="full", softcap=softcap, has_sinks=has_sinks, has_doc_ids=ids,

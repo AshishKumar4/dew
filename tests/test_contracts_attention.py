@@ -20,7 +20,7 @@ from flax import linen as nn
 from reference_error import FEWEST_SEEDS, assert_as_exact, assert_within_roundings, dew_path, with_gradients
 
 from dew.mesh import DEFAULT_RULES
-from dew.nn import attention, attention_masks, attention_quantized, kv_cache
+from dew.nn import attention, attention_kernels, attention_masks, attention_quantized, kv_cache
 from dew.nn.inspection import QK
 from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext
@@ -230,16 +230,17 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
                     seeds=FEWEST_SEEDS)
 
 
-def test_a_call_placed_on_a_compile_only_gpu_reads_that_gpus_generation():
+def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     """A call a CPU process places on a compile-only GPU (`jax.default_device`: a step compiled ahead on a CPU
-    host) reads that GPU's generation (`generation.device_generation`), the one it lowers for
-    (`lowering_generation`), its attention's declared cell (`AttentionCase.cell`) among its readers."""
+    host) chooses its attention's kernels for that GPU, the one it lowers for (`attention_kernels.chosen_for`,
+    `generation.lowering_generation`): its declared cell (`AttentionCase.cell`) and cuDNN's widest head."""
     from dew.nn.attention import attention_case
 
     query = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]):
-        assert generation.device_generation() == generation.lowering_generation() == "sm90"
+        assert attention_kernels.chosen_for() == generation.lowering_generation() == "sm90"
         assert attention_case(query, query).cell[0] == "sm90"
+        assert attention_kernels.cudnn_max_head_dim() == 256
 
 
 def _scaled_output(out, scale):

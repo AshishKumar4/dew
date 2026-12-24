@@ -1517,6 +1517,23 @@ def _named_context(out, route: Route, output_hook, dropout_seed, mask_fill, quan
     return out if coalesced else checkpoint_name(out, Residual.CONTEXT)
 
 
+def _regrouped(query, key, route: Route | None, implementation: str, facts: dict) -> bool:
+    """Whether a one-token step of grouped query heads takes its heads as query positions (`grouped_query`):
+    its keys' lengths alone hide its keys, and its route is another kernel's (cuDNN's, XLA's) than Rime's
+    decode, which packs a grouped query's heads itself, routed as the call holds them."""
+    hidden = ("mask", "bias", "sinks", "segment_ids", "key_valid", "key_runs", "block_groups", "image_groups",
+              "places")
+    if (facts["key_value_seq_lengths"] is None or query.shape[-3] != 1 or facts["causal"]
+            or facts["sliding_window"] is not None or query.shape[-2] <= key.shape[-2]
+            or query.shape[-2] % key.shape[-2] or facts["dropout"]
+            or any(facts[name] is not None for name in hidden)):
+        return False
+    if route is not None:
+        return route.kernel != 'rime'
+    return implementation not in ('auto', 'rime') or resolve_implementation(
+        implementation, query, key, published=False, **facts).kernel != 'rime'
+
+
 def attention_kernel(query, key, value, dtype=None, precision=None,
                      force_fp32_for_softmax=True, implementation: AttentionImpl = 'auto',
                      causal=False, sliding_window=None, mask=None, bias=None, sinks=None,
@@ -1556,16 +1573,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
              "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
              "value": value, "filled": mask_fill is not None}
-    # A one-token step of grouped query heads, which Rime's decode packs itself: routed as the call holds
-    # its heads, and only another kernel's (cuDNN's, XLA's) takes its heads as query positions
-    # (`grouped_query`).
-    if (key_value_seq_lengths is not None and query.shape[-3] == 1 and not causal and sliding_window is None
-            and query.shape[-2] > key.shape[-2] and query.shape[-2] % key.shape[-2] == 0
-            and all(x is None for x in (mask, bias, sinks, segment_ids, dropout_seed, key_valid, key_runs,
-                                        block_groups, image_groups, places))
-            and not (route.kernel == 'rime' if route is not None else implementation in ('auto', 'rime')
-                     and resolve_implementation(implementation, query, key, published=False,
-                                                **facts).kernel == 'rime')):
+    if _regrouped(query, key, route, implementation, facts):
         query, key, prologues, in_key = _prologues_kept(query, key, prologues, keep=False, in_key=in_key)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
         # (key validity, runs, block or image groups, counted places) takes the whole path.
