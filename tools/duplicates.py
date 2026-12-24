@@ -402,12 +402,18 @@ def stripped(file: Path) -> tuple["LineSet", set[int]]:
     """`file`'s lines as the text reading compares them (`SIMILARITY`), and the hashes of their windows of one
     line past `min_lines`, as pylint hashes a window (`hash_lineset`), read in a process of its own (a fork,
     which hashes text as its parent does). pylint reports a run of lines two files share only past
-    `min_lines` lines, so the two share such a window."""
+    `min_lines` lines, so the two share such a window. It takes of the file's tree where its imports and
+    signatures stand, so it is given the tree as built: its own parse goes on to infer what names are, through
+    every module the file imports, 1,361 of the 1,381 CPU seconds the 2,209 files took."""
+    import astroid
+    from astroid.builder import AstroidBuilder
     from pylint.checkers.symilar import Symilar, hash_lineset
 
     reading = Symilar(**SIMILARITY)
+    tree, _ = AstroidBuilder(astroid.MANAGER, apply_transforms=False)._data_build(
+        file.read_text(encoding="utf-8"), "", None)
     with file.open(encoding="utf-8") as stream:
-        reading.append_stream(str(file), stream)
+        reading.append_stream(str(file), stream, tree=tree)
     [lineset] = reading.get_map_data()
     windows, _ = hash_lineset(lineset, SIMILARITY["min_lines"] + 1)
     return lineset, {hash(window) for window in windows}
