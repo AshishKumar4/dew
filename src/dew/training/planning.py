@@ -1499,6 +1499,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         def parted(rung: Rung, first: int = 0, *, once: bool = False) -> int | None:
             return self.parted(rung, parting, named, ask, first, once=once)
 
+        # A start whose miss peaks in its update (`peaks_in_update`) moves with the update alone: XLA's effort
+        # and recomputation schedule the forward and the backward, and a jump's dropped copies are the step's
+        # reads, none of the update's values. Its stacks parted, as many joined at a time as cover the miss
+        # (`Parting.after`), are its second compile, its narrow copies and XLA effort kept (row 19914: a
+        # looped MoE step on 2 x H100 compiled at XLA's default effort, then a jump without its copies, then
+        # parted).
+        if parting.estimate and self.peaks_in_update(named[0]) and (split := parted(start)) is not None:
+            return split
         # Try the most promising place first. Every split left untried remains available below.
         split, jumped = self.jumps(start, narrow, group, candidates, named, ask, parted)
         if split is not None:
@@ -2194,6 +2202,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if joined.temp is not None:
             held = joined.temp if held is None else min(held, joined.temp)
         return self.shortfall_at(rung, joined.split), held
+
+    def peaks_in_update(self, rung: str) -> bool:
+        """Whether `rung`'s last miss peaks in its optimizer's update on every process: the values its update
+        made that its peak holds (`LiveSet.updating`, none of a peak within the forward or the backward)
+        cover what it fell short by there; False where any process stated no live set at that miss."""
+        probe = self.last_probe(rung)
+        live = None if probe is None else self.live.get((rung, probe.split))
+        short = None if probe is None else self.shortfall_at(rung, probe.split)
+        return all(self.gather(live is not None and short is not None and live.updating() >= short))
 
     def shortfall_at(self, rung: str, split: int) -> int | None:
         """What the search fell short by at `rung` at `split`, None where it measured no miss there."""

@@ -60,9 +60,17 @@ def tight_plan(monkeypatch, joined, lighter):
 
 
 def test_a_muon_step_that_fits_only_with_its_stacks_parted_parts_them_before_recomputing(monkeypatch):
+    """A start whose miss peaks in its joined Newton-Schulz asks its stacks parted on its second compile, as
+    many joined at a time as cover its miss, before any jump, place of least memory or recomputation, its
+    narrow copies and XLA effort kept (`FitSearch.peaks_in_update`, row 19914), and fits there."""
     parted = muon_lm(ns_group=1)
     plan = tight_plan(monkeypatch, muon_lm, parted)
     assert plan["ns_group"] is not None and plan["remat"] == parted.plan["remat"], plan
+    first, second = plan["probes"][:2]
+    assert (first["ns_group"], first["fits"]) == (None, False), plan["probes"]
+    assert second["ns_group"] is not None and second["fits"], plan["probes"]
+    kept = ("remat", "head_tile", "narrow", "xla_defaults")
+    assert [second[name] for name in kept] == [first[name] for name in kept], plan["probes"]
 
 
 def test_a_muon_step_whose_miss_a_join_of_four_covers_joins_more_than_one_stack_at_a_time(monkeypatch):
