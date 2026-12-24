@@ -27,9 +27,7 @@ from token_support import token_rows
 
 from dew._records import listed, record
 from dew.data.pipeline import DeviceStep
-from dew.nn.kernels import targets
 from dew.nn.kernels.generation import chosen as attended
-from dew.nn.kernels.templates import bundles
 from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.objective import Samples
@@ -161,6 +159,28 @@ def test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for()
 
     previewed, plain = programs(preview=True), programs(preview=False)
     assert previewed > plain, (sorted(previewed - plain), sorted(plain - previewed))
+
+
+def test_a_fit_planned_ahead_with_no_tracker_reads_a_validation_its_previews_alone_consume():
+    """A fit planned ahead (`ahead.fit_plan`) by a trainer holding no tracker, as a run's configuration
+    plans one (`RunConfig.compiled_ahead`), over a validation its previews alone consume (an objective of no
+    validation loss, no metric: Flow-GRPO's), plans the previews' programs and draws none (row 19829: the
+    validation was refused as read by nothing before the plan asked for them)."""
+    from dew.data.sources.memory import Memory
+    from dew.training.ahead import fit_plan
+
+    class PreviewedAlone(LMObjective):
+        @property
+        def validation_loss_refusal(self) -> str | None:
+            return "its validation previews alone"
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+    trainer = Trainer(PreviewedAlone(model, SEQ_LEN, samples=PREVIEW), optax.adam(1e-3),
+                      key=jax.random.key(0), mesh=MeshSpec().build(gpus("sm80")))
+    validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
+    plan = fit_plan(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1),
+                    {"steps": 8, "log_every": 2, "eval_every": 3, "validation": validation, "preview": True})
+    assert (plan.preview_programs, plan.preview) == (True, False)
 
 
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):
@@ -1611,24 +1631,19 @@ generation, in a process of its own (`process_support.fresh`): the generation is
 every kernel its routes took."""
 
 
-ISSUING = tuple(next(name for name in targets.TARGETS
-                    if (found := targets.architecture(name)) and found.issuers[:1] == (issuer,))
-                for issuer in bundles.COMPOSITIONS if issuer not in ("tpu", "wgmma"))
-"""A GPU generation leading each matrix issuer (sm100 and sm80) but WGMMA's, whose H100 test_step_memory
-compiles a gated delta net's and a routed experts' steps for, two devices of it."""
-
-
-@pytest.mark.parametrize("generation", ISSUING)
+@pytest.mark.parametrize("generation", gate_generations(by_facts=True))
 def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus(generation):
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed
     experts' feed-forward under RMS norms and SwiGLU, its dense feed-forward wide enough that a kernel
     gradient's last wave balances (`tail.balanced`), compiled ahead for two compile-only GPUs of
     `generation` over an FSDP mesh: every template it runs (the attention template's mainloop, the gated
     delta rule's Mosaic GPU recurrence, the grouped matmul's Mosaic GPU mainloop) derives, lowers and
-    compiles there, one generation a matrix issuer: every generation's launches are the kernels' own gates' to
-    compile. A derivation, a selector or a rewrite that computes a constant eagerly under the step's mesh
-    places it on devices that run nothing here and fails the compile ("'Executable' has no 'local_devices'":
-    the balanced tail's walk, 6be12fce5b1; the algebra's masks, b520fda9c59)."""
+    compiles there, one generation of those whose launches take the same bundles at the same shared memory
+    (`gate_generations`' `by_facts`), whose templates compile alike: no kernel's own gate composes them under
+    an FSDP mesh in the memory each leaves the others. A derivation, a selector or a rewrite that computes a
+    constant eagerly under the step's mesh places it on devices that run nothing here and fails the compile
+    ("'Executable' has no 'local_devices'": the balanced tail's walk, 6be12fce5b1; the algebra's masks,
+    b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
     assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu"),

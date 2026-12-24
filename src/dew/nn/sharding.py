@@ -734,8 +734,12 @@ def placed_back[T](spec: jax.sharding.PartitionSpec, x: T) -> T:
     """`x` placed as `spec` places it over the mesh's Explicit axes (`resharded_as`, its part off the Auto
     axes, as `placed_for_map` splits it), then over its Auto ones (`constrained`, its Auto part), a mixed
     mesh's both, the Auto constraint last so the reshard's own placement of them does not undo it: a map's
-    output returned as its caller lies."""
-    auto = frozenset(jax.sharding.get_abstract_mesh().auto_axes)
+    output returned as its caller lies. With no mesh in context, no spec names its axes: `x` lies as its type
+    places it (a scan's carry on an Explicit mesh its arrays alone state)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if not mesh.axis_names:
+        return x
+    auto = frozenset(mesh.auto_axes)
     return constrained(resharded_as(kept_axes(spec, lambda axis: axis not in auto), x), spec)
 
 

@@ -16,7 +16,9 @@ from selection_margins import MARGIN, top_margin
 from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
 
 from dew.batch import FROZEN, at_path, freeze, leaves_by_path
+from dew.checkpoints import Checkpoints
 from dew.distributed.host import companion_mesh
+from dew.inference.banks import holds_banks, spread
 from dew.lora import LoRA
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -27,11 +29,11 @@ from dew.nn.host_memory import BankRow
 from dew.nn.kernels import generation
 from dew.nn.sharding import drop_leading
 from dew.objectives import DistillationObjective
-from dew.objectives.base import TEACHER
+from dew.objectives.base import TEACHER, Step
 from dew.objectives.lm import LMObjective
 from dew.sampling.text import Sampling, generate
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
-from dew.training.execution import HostExecution, stack_sites
+from dew.training.execution import HostExecution, host_bank, stack_sites
 
 MODEL = CausalTransformer(vocab_size=32, num_layers=2, emb_features=16, num_heads=2, num_kv_heads=2,
                           head_dim=8, mlp_features=32, max_seq_len=16, dtype="float32")
@@ -70,13 +72,18 @@ def trainer(objective, **options) -> Trainer:
 @pytest.mark.parametrize(("sharing", "teaching"), [
     *((sharing, MODEL) for sharing in SHARING), ("a run's row", LOOPED), ("a run's rows whole", LOOPED),
 ], ids=[*SHARING, "a run's row, its teacher looped", "a run's rows whole, its teacher looped"])
-def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sharing, teaching, monkeypatch):
+def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sharing, teaching, monkeypatch,
+                                                                            tmp_path):
     """A run whose CPU owns its variables over scanned stacks, its student sharing its frozen rows with its
     teacher, a loop passing messages among them, steps as the run sharing none, each shared row read where
     the student's state holds it: a run's rows whole its bank itself, a run's row the bank's row in place
     (`BankRow`), rows each its own bank those banks, no second bank of them made. The objectives it placed
     keep their layers' shapes, are checked reading none of the rows their placed banks hold, and draw and
-    seed another run the rows those banks hold."""
+    seed another run the rows those banks hold: on two devices, where it names no layer scan, its teacher's
+    runs banked as the hosted run banked them, each bank its start made taken over, no copy of it; stepping
+    as a run naming plain layers, whose teacher keeps its layers; its loss over its banks to rounding its
+    loss over their layers; and a run resuming the plain run's checkpoint, its teacher stored on its layers,
+    reads them into its banks (row 19635)."""
     trainable, model = SHARING[sharing]
     shared = tuple(sorted(leaves_by_path(freeze(drawn(), trainable)[FROZEN])))
     student = LMObjective(model, 8, ema_decay=None, variables=freeze(drawn(), trainable))
@@ -124,10 +131,69 @@ def test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie(sha
         trainer(objective, advanced=HOSTED).validate()
     seeded = trainer(objective).place()[0].variables
     for got, want in ((seeded[FROZEN], freeze(drawn(), trainable)[FROZEN]),
-                      (seeded[TEACHER]["params"], drawn(teaching)["params"])):
+                      (spread(seeded[TEACHER]["params"], read_rows), drawn(teaching)["params"])):
         want = leaves_by_path(want)
         for path, held in leaves_by_path(got).items():
             np.testing.assert_array_equal(np.asarray(held), want[path])
+    _banked_on_two_devices(student, teacher, shared, state, drawn(teaching), monkeypatch, tmp_path)
+
+
+def _banked_on_two_devices(student, teacher, shared, hosted, held, monkeypatch, tmp_path) -> None:
+    """`test_a_hosted_distillation_reads_its_students_banked_rows_where_they_lie`'s runs on two devices, the
+    `hosted` run's state beside them, `held` the teacher's own parameters."""
+    def placed(sharing=shared, **options) -> Trainer:
+        return Trainer(DistillationObjective(student, teacher, alpha=0.25, shared_frozen=sharing),
+                       optax.sgd(1.0), key=jax.random.key(7), mesh=MeshSpec(fsdp=2).build(jax.devices()[:2]),
+                       **options)
+
+    # The plain run's step saved persistently, its teacher in the frozen store, and locally, its teacher in
+    # the step's own tree (`Checkpoints.save_local`), each resumed into banks (rows 19635, 19826).
+    tiers = {"run": {}, "held": {"local_directory": str(tmp_path / "local"), "local_every": 1}}
+    with generation.chosen(layer_scan="plain"):
+        plain, _ = (placed(checkpoints=Checkpoints(str(tmp_path / name), **tier)).fit(
+            BATCH, steps=1, checkpoint_every=1, log_every=100) for name, tier in tiers.items())
+    again = placed()
+    seeded = again.fit(BATCH, steps=1, log_every=100)
+    resumed = [placed(checkpoints=Checkpoints(str(tmp_path / name), **tier)).fit(
+        BATCH, steps=2, resume="require", log_every=100) for name, tier in tiers.items()]
+    assert int(seeded.step) == 1 and not holds_banks(plain.variables[TEACHER])
+    assert [int(state.step) for state in resumed] == [2, 2]
+    assert {jax.tree.structure(state.variables[TEACHER]) for state in (seeded, *resumed, hosted)} == {
+        jax.tree.structure(hosted.variables[TEACHER])}
+    for state in (seeded, *resumed):
+        for path, leaf in leaves_by_path(spread(state.variables[TEACHER]["params"], read_rows)).items():
+            np.testing.assert_array_equal(np.asarray(leaf), leaves_by_path(held["params"])[path])
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(seeded.variables["params"]),
+                                 jax.tree.leaves(plain.variables["params"]), strict=True):
+        assert_rows_near(np.asarray(got), np.asarray(want), jax.tree_util.keystr(path), scaled=STEP_ROUNDING)
+    # Its loss over its banks its loss over their layers, each scanned, to two programs' rounding (a looped
+    # teacher's passes fuse apart).
+    layered = {**seeded.variables, TEACHER: {**seeded.variables[TEACHER], "params": spread(
+        seeded.variables[TEACHER]["params"], read_rows)}}
+    step = Step(jnp.zeros((), jnp.int32), jax.random.key(6), None)
+    with jax.set_mesh(again.device_mesh):
+        (banked_loss, _), (layered_loss, _) = (jax.jit(again.objective.loss)(variables, BATCH, step)
+                                               for variables in (seeded.variables, layered))
+    for got, want in zip(jax.tree.leaves(banked_loss), jax.tree.leaves(layered_loss), strict=True):
+        assert_rows_near(np.atleast_2d(got), np.atleast_2d(want), "loss", scaled=STEP_ROUNDING)
+    # Each bank its start stacked on the host taken over by the state, no copy of it made: every one donated
+    # (a teacher sharing none, whose runs bank whole); one its held rows are the rows of, placed perhaps on
+    # its own buffers, copied, the teacher's to read again (each run above).
+    made: list[tuple[jax.Array, set[int]]] = []
+    with monkeypatch.context() as patched:
+        patched.setattr("dew.training.execution.host_bank", lambda rows, target, stacked: made.append(
+            (host_bank(rows, target, stacked), stacked)) or made[-1][0])
+        whole = placed(()).fit(BATCH, steps=1, log_every=100)
+    banks = [bank for keys, bank in flatten_dict(whole.variables[TEACHER]["params"]).items()
+             if any(len(group_layers(name) or ()) > 1 for name in keys)]
+    assert len(made) == len(banks) and all(bank.is_deleted() == (id(bank) in stacked)
+                                           for bank, stacked in made), len(made)
+    assert banks or teacher.model.loop is not None
+
+
+def read_rows(bank: jax.Array, count: int) -> tuple[jax.Array, ...]:
+    """A bank's rows read where it lies, the bank kept (`spread`'s `rows`; `banks.placed_rows` deletes it)."""
+    return tuple(bank[index] for index in range(count))
 
 
 def on_par(run, reference, plain, variables, tokens, label: str) -> None:
@@ -163,6 +229,40 @@ def as_rows(store, run: str, *paths):
     kept = {name: tree for name, tree in store["params"].items() if name != run}
     return {**store, "params": {**kept, **({run: unflatten_dict(held)} if held else {})},
             LAYER_ROWS: {run: {"params": rows}}}
+
+
+PLACED_ROWS = {
+    "the bank's mesh": ((0, 1), (0, 1)), "another device": ((0,), (1,)),
+    "its devices reversed": ((1, 0), (0, 1)), "its devices, another shape": ((0, 1), ((0, 1),)),
+    "a split onto one device": ((0, 1), (1,)), "one device onto a split": ((1,), (0, 1))}
+"""Where a run placed a frozen model's rows and where the bank a start holds them in lies, by the devices'
+places (`test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them`): a mesh's
+devices, or its rows of devices for a two-axis mesh; a pool's, two processes', in
+`multiprocess_worker.mode_placed_bank`."""
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("placed", list(PLACED_ROWS))
+def test_a_frozen_models_placed_rows_stack_into_its_bank_wherever_a_run_placed_them(placed):
+    """A frozen model's layers a run placed stack into the bank a start holds them in (`execution.host_bank`),
+    at the bank's placement with its rows' values, wherever the two lie (`PLACED_ROWS`): on the bank's own
+    mesh where they lie, and from another mesh, of other devices or its own in another order or shape,
+    through the one placement every array takes (rows 19761, 19766)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    def mesh(at):
+        if isinstance(at[0], tuple):
+            return Mesh(np.asarray([[jax.devices()[index] for index in row] for row in at]), ("r", "fsdp"))
+        return Mesh(np.asarray([jax.devices()[index] for index in at]), ("fsdp",))
+
+    rows_on, bank_on = PLACED_ROWS[placed]
+    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
+    rows = [jax.device_put(layer, NamedSharding(mesh(rows_on), P("fsdp"))) for layer in layers]
+    target = NamedSharding(mesh(bank_on), P(None, "fsdp"))
+    stacked: set[int] = set()
+    bank = host_bank(rows, target, stacked)
+    assert (bank.sharding, id(bank) in stacked) == (target, True)
+    np.testing.assert_array_equal(np.asarray(bank), np.stack(layers))
 
 
 @pytest.mark.usefixtures("scanned_stacks")

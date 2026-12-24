@@ -468,7 +468,8 @@ def place_leaf(value, target: Sharding | Format) -> jax.Array:
 
 
 def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) -> TreeT:
-    """Move only concrete local shards, retaining the global shape and indices.
+    """Move each leaf to its placement, retaining its global shape: within one process by JAX, onto other
+    devices over several processes by its parts (`dew.distributed.regions.moved`).
 
     `placement` is the tree's own placement, or the single sharding that is
     one array's whole placement.
@@ -494,29 +495,18 @@ def transfer[TreeT](tree: TreeT, placement: Placement[TreeT] | NamedSharding) ->
             if not target.is_fully_addressable:
                 return jax.make_array_from_process_local_data(target, value, global_shape=value.shape)
             return jax.device_put(value, target)
-        if source.mesh.shape != target.mesh.shape:
-            if source.device_set == target.device_set:
-                return jax.device_put(value, target)
-            if value.is_fully_addressable:
-                return jax.device_put(value, target)
-            raise ValueError(
-                f"{jax.tree_util.keystr(path)} requires identical logical shard indices for transport")
-        source_indices = source.devices_indices_map(value.shape)
-        target_indices = target.devices_indices_map(value.shape)
-        if not isinstance(source.mesh, Mesh):
-            raise ValueError("transport requires a concrete source device mesh")
-        partners = dict(zip(source.mesh.devices.flat, target.mesh.devices.flat, strict=True))
-        arrays = {}
-        for shard in value.addressable_shards:
-            device = partners[shard.device]
-            if source_indices[shard.device] != target_indices[device]:
-                raise ValueError(
-                    f"{jax.tree_util.keystr(path)} shard index mismatch at {shard.device}: "
-                    f"{source_indices[shard.device]} "
-                    f"versus companion {device}: {target_indices[device]}")
-            arrays[device] = jax.device_put(
-                shard.data, make_single_device_sharding(device, memory_kind=target.memory_kind))
-        return jax.make_array_from_single_device_arrays(
-            value.shape, target,
-            [arrays[d] for d in target.addressable_devices_indices_map(value.shape)], dtype=value.dtype)
+        if value.is_fully_addressable and target.is_fully_addressable:
+            return jax.device_put(value, target)
+        # Onto other devices over several processes, by its parts: each process's shards made of the parts
+        # its devices hold, the rest sent device to device, whatever the two meshes (row 19766); a key array
+        # as its data, its bits a trailing axis.
+        from dew.distributed.regions import moved
+
+        phase = f"placing {jax.tree_util.keystr(path)}"
+        if not jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+            return moved(value, target, phase=phase)
+        words = jax.random.key_data(value)
+        bits = P(*target.spec, *(None,) * (words.ndim - len(target.spec)))
+        placed = moved(words, NamedSharding(target.mesh, bits, memory_kind=target.memory_kind), phase=phase)
+        return jax.random.wrap_key_data(placed, impl=jax.random.key_impl(value))
     return jax.tree_util.tree_map_with_path(leaf, tree, placement)

@@ -544,7 +544,7 @@ class Loading:
         the read, times the `batches` the run reads (its planned steps), over a worker's start there
         (`Host.started`), at most as many as the CPUs and the memory hold. A short run, one whose batches
         take no Python to speak of, or one whose length nothing states (None), which no measure shows they
-        pay for, reads in the process.
+        pay for, reads in the process. No sizing runs the main module again (`worker_start`).
 
         Each worker holds as many batches ahead (`worker_buffer`, where none is asked) as its slowest
         sampled batch takes mean ones to make (`_ahead`), within the memory its share of the budget

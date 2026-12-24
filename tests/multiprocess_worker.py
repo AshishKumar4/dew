@@ -404,6 +404,57 @@ def mode_reads(args) -> dict:
             "sum": float(compiled(jnp.zeros(()), jnp.zeros(()), placed))}
 
 
+POOL_PLACED_ROWS = {
+    "the bank's mesh": ("every", "every"), "its devices reversed": ("every", "reversed"),
+    "its devices, another shape": ("every", "rows of four"),
+    "other devices, one shape": ("first a host", "second a host"),
+    "two a host onto four a host": ("two a host", "every"),
+    "four a host onto two a host": ("every", "last two"),
+    "two a host onto the other host's": ("two a host", "the other host's last two")}
+"""Where a pool's fit placed a frozen model's rows and where the bank a start holds them in lies, by the
+meshes `mode_placed_bank` names over two processes of four devices each: on one mesh, on the same devices in
+another order or shape, on other devices of one shape, and of others (the new fit's four a host reading the
+old fit's two, the reverse, and rows whose region another host holds)."""
+
+
+def mode_placed_bank(args) -> dict:
+    """A frozen model's layers a pool's fit placed, global arrays each process holds its own shards of,
+    stacked into the bank a run's start holds them in (`execution.host_bank`), wherever the two lie
+    (`POOL_PLACED_ROWS`): every process's shards of the bank its layers' rows, in order, at the bank's
+    placement (rows 19755, 19761, 19766)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.training.execution import host_bank
+
+    held = [[device for device in jax.devices() if device.process_index == index]
+            for index in range(jax.process_count())]
+    every = [device for devices in held for device in devices]
+    meshes = {
+        "every": Mesh(np.asarray(every), ("fsdp",)), "reversed": Mesh(np.asarray(every[::-1]), ("fsdp",)),
+        "rows of four": Mesh(np.asarray(every).reshape(4, -1), ("fsdp", "r")),
+        "first a host": Mesh(np.asarray([devices[0] for devices in held]), ("fsdp",)),
+        "second a host": Mesh(np.asarray([devices[1] for devices in held]), ("fsdp",)),
+        "two a host": Mesh(np.asarray([device for devices in held for device in devices[:2]]), ("fsdp",)),
+        "last two": Mesh(np.asarray([device for devices in held for device in devices[2:]]), ("fsdp",)),
+        "the other host's last two": Mesh(np.asarray([device for devices in held[::-1]
+                                                      for device in devices[2:]]), ("fsdp",))}
+    layers = [np.arange(8 * 4, dtype=np.float32).reshape(8, 4) + 100 * layer for layer in range(3)]
+    whole = np.stack(layers)
+    report = {}
+    for name, (rows_on, bank_on) in POOL_PLACED_ROWS.items():
+        placed = NamedSharding(meshes[rows_on], PartitionSpec("fsdp"))
+        rows = [jax.make_array_from_callback(layer.shape, placed, lambda index, layer=layer: layer[index])
+                for layer in layers]
+        target = NamedSharding(meshes[bank_on], PartitionSpec(None, "fsdp"))
+        stacked: set[int] = set()
+        bank = host_bank(rows, target, stacked)
+        report[name] = {"rows_addressable": rows[0].is_fully_addressable, "placed": bank.sharding == target,
+                        "stacked": id(bank) in stacked,
+                        "shards": [bool(np.array_equal(np.asarray(shard.data), whole[shard.index]))
+                                   for shard in bank.addressable_shards]}
+    return report
+
+
 def mode_packed_fit(args) -> dict:
     """Record packed windows beside the weights they trained. Their cursor is a global count."""
     trainer = token_trainer(args.name, args.run_dir, args.fsdp_size, args.seq_len)
@@ -748,6 +799,38 @@ def mode_legacy_clocks(args) -> dict:
         np.array_equal(left, right) for left, right in zip(written, read, strict=True))}
 
 
+def cooled_refusal(fail: bool) -> dict:
+    """`mode_pool_refusals`' cooldown case: a branch at step 1 opens the run's stream again for its own step,
+    where this share, if it `fail`s, opens once and then fails (row 19842)."""
+    from affine_run import FEATURES, Regression
+
+    from dew.data import Memory
+    from dew.data.compile import compile
+    from dew.data.pipeline import Pipeline
+    from dew.training import Cooldowns
+
+    x = np.repeat(np.arange(64, dtype=np.float32)[:, None], FEATURES, axis=1)
+    records = Memory({"x": x, "y": 2 * x[:, :2]})
+    compiled = compile(Pipeline(records).shuffle(0).repeat().batch(BATCH),
+                       validation=Pipeline(records).batch(BATCH), seed=0, loading=Loading(workers=0))
+    opens = [0]
+
+    def opened(partition):
+        opens[0] += 1
+        if fail and opens[0] > 1:
+            raise ValueError("this process's share cannot open again")
+        return compiled.train(partition)
+
+    trainer = Trainer(Regression(), optax.inject_hyperparams(optax.sgd)(learning_rate=1e-2),
+                      key=jax.random.key(0), mesh=MeshSpec())
+    try:
+        trainer.fit(dataclasses.replace(compiled, train=opened), steps=3, log_every=1, eval_every=100,
+                    cooldowns=Cooldowns(at=(1,), length=1))
+        return {"refused": None}
+    except (ValueError, RuntimeError) as error:
+        return {"refused": refusal(error)}
+
+
 def mode_pool_refusals(args) -> dict:
     """Report inconsistent data shards on every process before training starts."""
     from affine_run import FEATURES, Regression
@@ -844,6 +927,7 @@ def mode_pool_refusals(args) -> dict:
         "handed": handed(fail=other, steps=3),
         "handed_on": handed(fail=other, steps=4),
         "inferred": inferred(),
+        "cooled": cooled_refusal(fail=other),
     }
     outcomes["latest"] = Checkpoints(str(Path(args.run_dir) / "saved")).latest
     _coordination.agreed("the saved run's listing", lambda: True)
@@ -1980,6 +2064,13 @@ def mode_whole_validation(args) -> dict:
             "compiled_while_scoring": scored}
 
 
+def mode_host_depths(args) -> dict:
+    """The scores `depth_reports` names on this pool, each process's pass over its own devices."""
+    from test_whole_validation import depth_reports
+
+    return {"scores": depth_reports(MeshSpec().build(jax.local_devices()))}
+
+
 def mode_host_fields(args) -> dict:
     """The names a validation pass's metric read on this pool, as `named_records` reads them on one
     process: each process reads its share of the split, and the names, which no device holds, meet
@@ -2126,9 +2217,10 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
          "overfull_straddled": mode_overfull_straddled,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
+         "host_depths": mode_host_depths,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,
-         "packed_fit": mode_packed_fit, "reads": mode_reads,
+         "packed_fit": mode_packed_fit, "reads": mode_reads, "placed_bank": mode_placed_bank,
          "inference_pipeline": mode_inference_pipeline,
          "continuations": mode_continuations,
          "decoding_components": mode_decoding_components,

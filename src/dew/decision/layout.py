@@ -214,9 +214,10 @@ class Encoded:
     (`Schema.stream`), rather than in the row."""
     blocks: tuple[int, ...] | None = None
     """Each token's block (`SegmentLayout.blocks`): 0 on the row before its question, 1 from the
-    question to the row's end, or a packed joint row's each question its own from 1 on
-    (`SegmentLayout.split`'s `each`), which a backbone that reads blocks attends to whole within each
-    (`AttentionMetadata.block_groups`); None for a row read in order."""
+    question to the row's end, or each question its own from 1 on in a packed joint row
+    (`SegmentLayout.split`'s `each`) or a row of questions over one state (`forked`), which a backbone that
+    reads blocks attends to whole within each (`AttentionMetadata.block_groups`); None for a row read in
+    order."""
     streams: tuple[int, ...] | None = None
     """Each token's stream, its index in the layout's (`stream_names`), which its reads say what each
     token attends to (`Reads`, `Layout.attention`); None for a row read in order."""
@@ -763,7 +764,8 @@ class SegmentLayout(Layout):
     release's prefix and suffix (serve.patch `block_ids`); a question-first row's question, and its
     state from the state's first token to the row's end (the `Text` between them keeps to the part it
     follows). A backbone that reads blocks attends to each whole, and the second to the first in
-    order. Off, every row is read in order."""
+    order; over one state (`shared_state`) each question's part is a block of its own after the state's.
+    Off, every row is read in order."""
 
     split: SplitAt | None = dataclasses.field(default=None,
                                                                           metadata={QUESTION_ROW: True})
