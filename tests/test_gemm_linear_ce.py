@@ -30,10 +30,10 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
     """`LINEAR_CE_OP`'s one gate on a head's form (`chunked._rime_form`; rows 12136, 12457, 20126): a head's
     predictions take Rime's fused loss (its launch's `best`, each row's first column at its maximum), its
     loss, log partitions and predictions the chunked XLA program's for a head of exact logits; an excluded
-    column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, keeps the XLA
-    program unnamed and refuses a `linear_ce='rime'` pin under `terms` in the tiled loss, the default whole
-    head's gradient (`chunked._whole_head_terms`) and the fused head loss (`chunked._fused_terms`) alike, as
-    an fp32 head does under `dtype`."""
+    column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, prefers the XLA
+    program unnamed (`linear_ce._preferred`) and refuses a `linear_ce='rime'` pin under `terms` in the tiled
+    loss, the default whole head's gradient (`chunked._whole_head_terms`) and the fused head loss
+    (`chunked._fused_terms`) alike, as an fp32 head does under `dtype`."""
     x, w, t = _drawn_head(12136, 64, 64, 128)
     scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
     head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
@@ -64,9 +64,9 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
     ]:
         with generation.assumed("sm90"), generation.routes() as unnamed:
             jax.eval_shape(functools.partial(loss, terms, predict=False, **kwargs))
-        found = {(route.kernel, route.refusal.code) for route in unnamed
+        found = {(route.kernel, route.preferred) for route in unnamed
                  if route.choice == generation.Choice.LINEAR_CE}
-        assert found == {("xla", "terms")}, (name, found)
+        assert found == {("xla", "xla")}, (name, found)
         for way in (loss, whole_gradient, fused):
             with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
                   pytest.raises(selection.KernelRefused) as refused):

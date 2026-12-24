@@ -48,6 +48,14 @@ class LinearCECase:
         return None if self.local is None else self.declined(*self.local)
 
 
+def _preferred(case: LinearCECase) -> str | None:
+    """XLA's chunked program for a head Rime's fused loss inherently takes none of (`LINEAR_CE_OP`'s inherent
+    requirements: its operands' dtype, its products' precision, its terms beyond the loss), as an fp32 decode
+    prefers XLA's attention; else the op's order, Rime's launches first. A pin of Rime still refuses such a
+    head."""
+    return None if case.dtype_ok and case.exact and not case.beyond else "xla"
+
+
 LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR_CE, (
     selection.Kernel("rime", (
         selection.Requirement(
@@ -69,9 +77,10 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             lambda case: f"Rime's fused loss does not take this head: {case.refusal}", generation.INHERENT),
     ), rime=True),
     selection.Kernel("xla", (), generic=True, portable=True),
-))
+), _preferred)
 """The LM loss's fused linear cross-entropy selector, its own choice (`linear_ce`, row 12457): Rime's
-launches where they take the head, else the loss's chunked XLA program."""
+launches where they take the head, else the loss's chunked XLA program, which a head Rime inherently takes
+none of prefers (`_preferred`)."""
 
 
 def _launch(x, weight, targets, bias, *, round_logits: bool, logits: bool, best: bool) -> tuple:
