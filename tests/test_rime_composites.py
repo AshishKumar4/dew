@@ -334,11 +334,11 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
     sinks = jnp.zeros((4,), jnp.float32)
 
     def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, qq, docs, snk):
-        o3, lse3 = composites.attention(
+        o3, lse3, lse_tail3 = composites.attention(
             q3i, k3i, v3i, direction="forward", mask="causal", scale=0.125, softcap=30.0)
         d3 = jnp.sum(o3 * o3, axis=-1)
         dq3, dk3, dv3 = composites.attention(
-            q3i, k3i, v3i, o3.astype(q3i.dtype), lse3, d3, jnp.zeros_like(o3),
+            q3i, k3i, v3i, o3.astype(q3i.dtype), lse3, lse_tail3, d3, jnp.zeros_like(o3),
             direction="backward", mask="causal", scale=0.125, softcap=30.0)
         od, lsed = composites.attention_decode_direct(
             q4i, k4i, v4i, lens, sinks=snk, scale=0.125, softcap=50.0)
@@ -1083,7 +1083,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
     their public flows' (router_matrix's cells, test_short_conv's narrow conv on Rime). Which kernel a call
     takes unnamed is its selector's measured choice, not this test's."""
     from dew.nn import linear
-    from dew.nn.kernels import generation, norm_swiglu, projections, routed
+    from dew.nn.kernels import generation, norm_swiglu, projections, routed, selection, short_conv
     from dew.nn.norms import RMSNorm, Squared
 
     supported = composites.rime_composites_supported()
@@ -1126,6 +1126,10 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
         if supported:
             assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4) == "rime"
             assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) == "rime"
+            narrow_conv = short_conv.ConvCase(
+                whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
+                taps=4, taps_dtype=np.dtype(jnp.float32), parts=((24, None),))
+            assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
             lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
             mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
             rate12 = jax.ShapeDtypeStruct((8, 12), jnp.float32)

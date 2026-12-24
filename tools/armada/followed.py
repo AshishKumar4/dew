@@ -82,6 +82,9 @@ jaxlib 0.11.2 announces no backend's opening in public: jax.monitoring records n
 jax.extend.backend's `backends()` and `get_backend()` open every backend they report, so asking them
 would itself take a pool. This private function's name and its `platform` argument are the one private
 use of another library in tools/armada; the pool is then read through `jax.devices()`."""
+COMPILE_ONLY = {"make_pjrt_topology": OPENED[1],
+                "deserialize": os.path.join("jax", "experimental", "topologies.py")}
+"""Where jax makes a GPU's topology, or reads one back, whose devices hold no pool and compile alone."""
 FRACTION = "XLA_PYTHON_CLIENT_MEM_FRACTION"
 SHARED = ""
 """The owner of what runs for every file: before the first test, around them, and after the last."""
@@ -248,6 +251,10 @@ def read(event: str, args: tuple, root: str) -> str | None:
     return f"{BOTH}{place}" if both and place is not None else place
 
 
+PLUGIN_SEARCH = os.path.join("site-packages", "jax", "_src", "numpy", "array_constructors.py")
+"""JAX's module that looks for its ROCm plugin (`naming`)."""
+STANDARD = os.path.dirname(os.__file__) + os.sep + "importlib", pathlib.__file__.removesuffix("__init__.py")
+"""What the files of the standard library that open an installed distribution's metadata start with."""
 PYTEST_CONFIG = f"{os.sep}_pytest{os.sep}config{os.sep}"
 """Where pytest reads its configuration (`configuring`)."""
 
@@ -259,13 +266,25 @@ def metadata_of(name: str) -> str | None:
     (2026-12-13: a read of `version('einops')` keyed no pin of it)."""
     # Its folder is the name, escaped (no "-" in it), then "-" and the version, if any (PEP 427, 376).
     folder, _, file = name.rpartition(os.sep)
-    if file not in ("METADATA", "PKG-INFO") or "site-packages" not in folder:
+    if file not in ("METADATA", "PKG-INFO") or "site-packages" not in folder or naming():
         return None
     held = os.path.basename(folder)
     for suffix in (".dist-info", ".egg-info"):
         if held.endswith(suffix):
             return DIST + normalized(held.removesuffix(suffix).partition("-")[0])
     return None
+
+
+def naming() -> bool:
+    """Whether the open the audit hook reports (`metadata_of`, four frames up) is JAX's, looking as it is
+    imported for a ROCm plugin among every installed distribution by the name in its metadata
+    (`PLUGIN_SEARCH`): every key holds the names of all its lock installs (digests.py's `shared_part`). Read
+    as inputs, they keyed each row that imports JAX by every pin of the lock, so any bump ran the suite cold
+    (row 19743)."""
+    frame = sys._getframe(4)
+    while frame is not None and frame.f_code.co_filename.startswith(STANDARD):
+        frame = frame.f_back
+    return frame is not None and frame.f_code.co_filename.endswith(PLUGIN_SEARCH)
 
 
 def configuring() -> bool:
@@ -348,9 +367,64 @@ def distributions(items: Collection[str], owners: Mapping[str, Sequence[str]]) -
     (importlib.metadata's `packages_distributions`, read by its own interpreter: the supervisor runs
     another): what a run imported of a distribution, its native extensions too, goes through an import of
     its top-level module, and a module a test reached without importing it was imported earlier in the
-    process, whose record is every later file's."""
-    imported = {item.removeprefix(SHADOWED) for item in items if item.startswith(SHADOWED)}
+    process, whose record is every later file's. Rime's names stand for its import (`RIME`)."""
+    imported = {item.removeprefix(SHADOWED) for item in items if item.startswith(SHADOWED)} - {"rime"}
     return {DIST + normalized(owner) for top in imported for owner in owners.get(top, ())}
+
+
+RIME = "rime:"
+"""What a run took of the `rime` package is recorded under (`watched`): each public name, whose sources its
+wheel digests (digests.py's `rime_part`), so a release reruns the runs that took a name it changed and no
+other (row 19743: a pin of rime ran the whole suite again); and no name, which is all of it, where the run
+listed the module (`WHOLE_RIME`) or took a private one."""
+WHOLE_RIME = ("__dict__", "__all__", "__version__")
+"""The module's own names that show what it holds: its `vars` or `dir`, a star import's, its release. The rest
+(`__spec__`, `__file__`) are the import system's and say nothing of it."""
+
+
+RIME_LIBRARY = f"{RIME}librime_xla.so"
+"""The library of Rime's that XLA's GPU compiler calls, taken by a run that gives a process that compiler
+(`gpu`): JAX's CUDA plugin loads it into every process that lists its backends, a CPU's among them, where
+nothing calls it."""
+
+
+def gpu(code: types.CodeType, platform: object) -> str | None:
+    """What jax's function `code`, entered with `platform`, gives its process of a GPU: "pool" where it opens
+    one, "compiler" where it makes a topology's devices (`COMPILE_ONLY`), "" where it opens another platform's
+    backend; None where `code` is no such function."""
+    if code.co_name == OPENED[0] and code.co_filename.endswith(OPENED[1]):
+        return "pool" if platform in GPUS else ""
+    made = COMPILE_ONLY.get(code.co_name)
+    return "compiler" if made is not None and code.co_filename.endswith(made) else None
+
+
+def watched(write: Callable[[str], None], path) -> importlib.machinery.ModuleSpec | None:
+    """The spec `rime` is imported by from `path`, whose loader, once it has run it, gives the package and its
+    extension a class that passes each name taken of either to `write` (`RIME`): the modules a run holds are
+    the ones it would, whichever way it reaches a name (an attribute, `from`, `getattr`, a pickle's)."""
+
+    class Watched(type(sys)):
+        def __getattribute__(self, name):
+            if not name.startswith("_"):
+                write(f"{RIME}{name}")
+            elif name in WHOLE_RIME or (not name.startswith("__") and name != "_rime"):
+                write(RIME)
+            return super().__getattribute__(name)
+
+    spec = importlib.machinery.PathFinder.find_spec("rime", path)
+    if spec is None or spec.loader is None:
+        return spec
+    loader = spec.loader
+    run = loader.exec_module
+
+    def executed(module):
+        del loader.exec_module
+        run(module)
+        for each in (module, sys.modules["rime._rime"]):
+            each.__class__ = Watched
+
+    loader.exec_module = executed
+    return spec
 
 
 def shadowing(name: str) -> str:
@@ -663,12 +737,13 @@ def closed_imports(seen: set[str], root: str):
 def imports(write: Callable[[str], None]):
     """The import system's first finder that passes each module imported by name, a statement's or
     `importlib.import_module`'s, to `write` as the lookup a helper under tests/ would shadow it at
-    (`shadowing`); it finds nothing itself."""
+    (`shadowing`); it finds `rime` alone (`watched`)."""
 
     class Imports:
         @staticmethod
         def find_spec(name, path=None, target=None):
             write(shadowing(name))
+            return watched(write, path) if name == "rime" else None
 
     return Imports
 
@@ -727,9 +802,11 @@ def follow() -> None:
         write("file", shadowing(name))
 
     def started(code, offset):
-        if code.co_name == OPENED[0] and code.co_filename.endswith(OPENED[1]):
-            # Registered after jax's own clean-up, so it reads the pool before the backend closes.
-            if sys._getframe(1).f_locals.get("platform") in GPUS:
+        if (given := gpu(code, sys._getframe(1).f_locals.get("platform"))) is not None:
+            if given:
+                write("file", RIME_LIBRARY)
+            if given == "pool":
+                # Registered after jax's own clean-up, so it reads the pool before the backend closes.
                 atexit.register(held)
             return None
         name = code.co_filename
