@@ -183,7 +183,7 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
 def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_derivative():
     """A decode step's expert layer on a B300 runs its active routes' products on Rime's grouped GEMM and its
     gated activation's launch, and its derivative the grouped kernel gradient; serving under the run's
-    stage mesh executes the whole stack in XLA, Rime taking no launch of a stage mesh's whole stack yet."""
+    stage mesh, the whole stack on each device, runs its products on Rime's grouped GEMM too."""
     from kernel_compile import compiling_for
 
     import dew
@@ -212,13 +212,13 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     assert {c.name for c, _ in kernel_launches(lowered)} == names
     assert any(c.name == 'grouped_tgmm' for c, _ in kernel_launches(grad))
 
-    # Serving retains the run's mesh but executes the whole stack, which Rime's GEMMs take no launch of yet.
+    # Serving retains the run's mesh but executes the whole stack, its products each device's own.
     stages = jax.sharding.Mesh(generation.compile_only_gpus('sm103', 2), (STAGE_AXIS,))
     replicated = jax.sharding.NamedSharding(stages, jax.sharding.PartitionSpec())
     args = jax.tree.map(lambda a: a.update(sharding=replicated), (p, x, w, ids))
     with compiling_for('sm103', stages), sharding.whole():
         served = dew.jit(step).trace(*args).lower()
-    assert not kernel_launches(served)
+    assert any(c.name == 'grouped_gmm' for c, _ in kernel_launches(served))
 
 
 def _check_mxfp8_ep_and_sm103(rng, gate_bank, up_bank, down_bank, experts: int, depth: int) -> None:
