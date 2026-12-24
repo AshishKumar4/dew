@@ -922,8 +922,8 @@ def _stepped_tokens(hooks: Hooks, given: Step, *, dtype, last: bool, outputs: bo
                     kernel: str | None) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launches of `given`: one over every token where Rime's staged step takes them
     (`_rime_staged`, unless the template is named, `kernel` 'step') or, Rime's decode not named, a program's
-    shared memory holds its block of the state (`_held_whole`), else a launch a token (`_in_turn`) on the named
-    kernel."""
+    shared memory holds its block of the state (`_held_whole`), else a launch a token (`_in_turn`) on the
+    named kernel."""
     staged = None if kernel == 'step' else _rime_staged(hooks, _staged_call(hooks, given), dtype, last=last,
                                                          outputs=outputs)
     if staged is not None or (kernel != 'rime' and _held_whole(hooks, given)):

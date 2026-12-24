@@ -282,9 +282,10 @@ def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(
 @attending("reference")
 def test_a_width_one_verify_with_rimes_decode_named_steps_on_the_step_its_selector_admitted():
     """A staged verify one token wide (`Speculative.schedule` choosing a block of one at two rows) of a gated
-    delta net whose fp32 state's values are 512 wide, Rime's decode named on an H100: its token steps on Rime's
-    plain step (`rime.recurrence_step`), the form its decode selector admitted (`linear._rime_decode_plan`),
-    once a layer, and on no template step (`recurrence.steps`' kernel carried into its launch)."""
+    delta net whose fp32 state's values are 512 wide, Rime's decode named on an H100: its token steps on
+    Rime's plain step (`rime.recurrence_step`), the form its decode selector admitted
+    (`linear._rime_decode_plan`), once a layer, and on no template step (`recurrence.steps`' kernel carried
+    into its launch)."""
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 
@@ -296,7 +297,8 @@ def test_a_width_one_verify_with_rimes_decode_named_steps_on_the_step_its_select
         params = jax.eval_shape(model.init, jax.random.key(0), prompts)
         state = jax.eval_shape(lambda params: prefill_state(model, params, ModelInputs(prompts),
                                                             decode_ops(model, params, 0, None))[0], params)
-        assert {leaf.dtype for leaf in jax.tree.leaves(state.cache) if leaf.ndim == 4} == {jnp.dtype("float32")}
+        states = {leaf.dtype for leaf in jax.tree.leaves(state.cache) if leaf.ndim == 4}
+        assert states == {jnp.dtype("float32")}, states
         lowered = jax.jit(functools.partial(staged_verify, model)).trace(
             params, state, jnp.zeros((rows, 1), jnp.int32)).lower(lowering_platforms=("cuda",))
     steps = [(call.kind, call.name, times) for call, times in kernel_launches(lowered)
