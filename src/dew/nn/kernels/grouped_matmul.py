@@ -17,7 +17,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from dew import _cache
 from dew._rime import composites as _rime_composites, rows_dispatch
@@ -208,12 +207,6 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     return None
 
 
-def _groups_cover_rows(case: GroupedCase) -> bool:
-    """Whether `case`'s groups, their sizes known on the host, hold every row its product walks: none past
-    them for `_rime_launch` to hold its epilogue's value of a zero sum at."""
-    sizes = case.stated[0][2]
-    return isinstance(sizes, np.ndarray) and int(sizes.sum()) == case.extents[0]
-
 def _rime_epilogue(case: GroupedCase) -> str | None:
     """`case`'s epilogue hook as Rime's element program (`dew._rime.hooks.program`: its accumulators the
     lanes, its side operands the call's epilogue operands over the output's rows and columns, its outputs the
@@ -365,18 +358,12 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
-    # Rows past the groups hold the epilogue of a zero sum, which Rime's kernel writes as zeros: held where
-    # the groups may not cover every row (`_rime_composites.unrouted_rows`).
-    tail = None if _groups_cover_rows(case) else hook
-
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
         gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
         offsets = offsets_of(sizes)
         made = plan(tokens, other, offsets, *gathered, *sides, output_dtype=out_dtype, b_layout=b_layout,
                     gather_mode='gathered_rows' if gathered else 'none', first=first, scatter=scatter,
                     hook=hook, prologue_a=prologue_a)
-        if tail is not None:
-            made = _rime_composites.unrouted_rows(made, offsets, tail, sides[:len(epilogue_sides)], scatter)
         return as_stated(made)
 
     return grouped, (tokens, other, args[2], gather, sides, first, scatter)

@@ -334,14 +334,9 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         out_sharding=ragged_placement(((a_eff, 0), (w, 1)), sizes),
     )
     if hook is not None:
+        # A row outside every group runs the program at a zero sum (the product's rows there), its sides the
+        # nearest group's (`_row_groups`), as the kernel runs it.
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum, group_ids[:, None])
-        # A row outside every group runs no program: its output is the one it accumulates into, or zero, and
-        # each further output zero, as the kernel writes them.
-        outside = [jnp.zeros((), value.dtype) for value in made]
-        if accum is not None:
-            outside[0] = accum.astype(made[0].dtype)
-        pairs = zip(made, outside, strict=True)
-        made = tuple(jnp.where(routed[:, None], value, rest) for value, rest in pairs)
         made = _scattered(made, rows_at)
         return made[0] if len(made) == 1 else made
     if bias is not None:
@@ -361,23 +356,6 @@ def _scattered(outputs: tuple[jax.Array, ...], rows_at: jax.Array | None) -> tup
     if rows_at is None:
         return outputs
     return tuple(jnp.zeros_like(value).at[rows_at].set(value, unique_indices=True) for value in outputs)
-
-
-def unrouted_rows(made, group_offsets: jax.Array, hook: str, sides: tuple[jax.Array, ...],
-                  scatter: jax.Array | None = None):
-    """`grouped_gmm`'s outputs `made` (one array or a tuple) through its epilogue program `hook` over `sides`,
-    each row no group holds (past the last bound: a capacity's dropped rows) its program of a zero sum, at the
-    last group's place, as XLA's program of the same call has it (`templates.axes.at_rows`), where the kernel
-    writes zero there; at the output's row it lands at where `scatter` places the product's rows."""
-    outputs = made if isinstance(made, tuple) else (made,)
-    rows, width = outputs[0].shape
-    group_ids, routed = _row_groups(group_offsets, rows)
-    zeros = jnp.zeros((rows, width), jnp.float32)
-    tails = _epilogue_through(zeros, "plain", hook, sides, None, group_ids[:, None])
-    (routed,), tails = _scattered((routed,), scatter), _scattered(tails, scatter)
-    held = tuple(jnp.where(routed[:, None], value, tail.astype(value.dtype))
-                 for value, tail in zip(outputs, tails, strict=True))
-    return held if isinstance(made, tuple) else held[0]
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
