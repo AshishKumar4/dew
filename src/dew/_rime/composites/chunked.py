@@ -76,7 +76,7 @@ def _grouped(x, heads: int):
     return jnp.repeat(x, heads // x.shape[-2], axis=-2)
 
 
-def _decays(gc, per_key: bool):
+def _decays(gc, *, per_key: bool):
     """`2^(g_i - g_j)` of a chunk's rows `j <= i`, `[B, NC, Hv, C, C]` (`[..., C, C, Dk]` a key dimension's),
     zero above the diagonal; `gc` `[B, NC, C, Hv(, Dk)]`, the cumulative exponents a chunk's."""
     g = jnp.moveaxis(gc, 2, 3)
@@ -89,9 +89,10 @@ def _decays(gc, per_key: bool):
 def _scores(a, b, gc, per_key: bool):
     """`sum_d a_i,d b_j,d 2^(g_i - g_j)` of a chunk's rows `j <= i`, `[B, NC, Hv, C, C]`: `a`, `b` `[B, NC, C,
     Hv, D]`."""
+    decays = _decays(gc, per_key=per_key)
     if per_key:
-        return jnp.einsum("bnihd,bnjhd,bnhijd->bnhij", a, b, _decays(gc, True))
-    return jnp.einsum("bnihd,bnjhd->bnhij", a, b) * _decays(gc, False)
+        return jnp.einsum("bnihd,bnjhd,bnhijd->bnhij", a, b, decays)
+    return jnp.einsum("bnihd,bnjhd->bnhij", a, b) * decays
 
 
 def _fall(gc, last, per_key: bool):
@@ -321,7 +322,7 @@ def _wy_key_decomp(*operands, decay: str, delta_rule: bool, has_chunks: bool = F
     gc = _chunked(g, at) if g is not None else jnp.zeros(vc.shape[:4], jnp.float32)
     entering, dh = _wide(states), _wide(exits)
     fall = _fall(gc, last, per_key)
-    decays = _decays(gc, per_key)
+    decays = _decays(gc, per_key=per_key)
     ds = jnp.einsum("bnihv,bnjhv->bnhij", doc, vc)
     if per_key:
         intra_q = jnp.einsum("bnhij,bnjhd,bnhijd->bnihd", ds, kc, decays)
