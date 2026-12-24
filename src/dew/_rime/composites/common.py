@@ -155,8 +155,12 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
 
     def launched(*operands: jax.Array) -> T:
-        with contextlib.nullcontext() if dims is None else set_xla_metadata(**{OUTPUT_DIMS: dims}):
-            return composite(*operands, **clean)
+        # Its results' own operation states them, the composite alone: a scope would state them on every
+        # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
+        made = composite(*operands, **clean)
+        if dims is None:
+            return made
+        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **{OUTPUT_DIMS: dims}), made)
 
     def tangent(primals, tangents):
         # The value the declared function's own, so a derivative of this rule meets the rule again.
