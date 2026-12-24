@@ -107,9 +107,10 @@ def _splits(block: int, request: int) -> bool:
 
 def _in_blocks(memory: Mapping[str, int]) -> bool:
     """Whether an allocator's free bytes lie in blocks, as XLA's BFC pool's do, which states its size and its
-    largest free block. Any other gives its free bytes as one allocation: one that states no pool (a TPU's,
-    cuda_async), or its pool and no block of it (CUDA's own pool under Rime's plugin, which maps what it holds
-    free wherever an allocation takes it)."""
+    largest free block. Of any other its free bytes are all there is to read: one that states no pool (a
+    TPU's, cuda_async), or its pool and no block of it (CUDA's own pool under Rime's plugin, whose driver
+    remaps what it holds free, and may still refuse an allocation they would hold: a refusal the caller
+    meets)."""
     return 'pool_bytes' in memory and 'largest_free_block_bytes' in memory
 
 
