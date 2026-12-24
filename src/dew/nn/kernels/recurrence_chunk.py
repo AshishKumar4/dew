@@ -2469,7 +2469,9 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
               else forked_tables(state.shape[1], forked.held, forked.entry, product))
     _, shard_key, shard_value, *_ = shards
     shard = (*shard_value.shape[:2], key.shape[-1], (shard_key.shape[-2], *shard_value.shape[-2:]))
-    segments = None if starts is None else value.shape[1] if max_segments is None else max_segments
+    # A forked call packs its rows by its documents' firsts where it gives no starts (`rime_rule`).
+    packed = starts is not None or forked is not None
+    segments = (value.shape[1] if max_segments is None else max_segments) if packed else None
     case = scan_case(value, key, chunk_size, shard, padded=True, call=call, product=product,
                      forked=forked is not None, dtype=dtype, tables=tables, segments=segments,
                      slots=_slots_entered(forked, state), wide=wide)
