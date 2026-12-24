@@ -5,6 +5,7 @@ several processes; each request drawing what it draws alone."""
 import contextlib
 import dataclasses
 import functools
+import threading
 from pathlib import Path
 
 import jax
@@ -94,7 +95,7 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     cache keeps the first process's of: `dew._cache.persist_compilations`). Where one process reads none, as
     one that measures its launches, both trace each program they share, and draw the same. Where one's read
     fails, of kept shapes or of a program, and JAX is asked to raise it, both raise, neither waiting for the
-    other's vote (row 19840)."""
+    other's vote (row 19840), but where it starts a server of its own, which raises there (row 19880)."""
     kept = {"JAX_COMPILATION_CACHE_DIR": str(tmp_path / "kept"),
             "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0",
             # In every run, as a program is kept by JAX's configuration too.
@@ -114,6 +115,29 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
     unread = run_pool("unread_server", tmp_path / "unread", 2, timeout=150, script=WORKER, devices=2,
                       fsdp_size=4, interleaved=True, environment=kept)
     assert [report["raised"] for report in unread] == [["RuntimeError"] * 2, ["IsADirectoryError"] * 2]
+    assert [report["alone"] for report in unread] == [None, "IsADirectoryError"]
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("prefill", [False, True])
+def test_a_step_one_process_of_a_pool_has_no_room_for_is_refused_on_every_one(tmp_path, prefill):
+    """A server over two processes, the second's devices alone refusing each program that takes two prompts a
+    group for their memory as it compiles, their step, or their prefill on a mesh of its own, of another
+    shape, before it: both hold the steps that admit one and have those refused, before either compiles
+    another (row 19898); once the devices have more room both compile what was refused, and admit two; and
+    each prompt draws what it draws alone."""
+    # Within less than the four minutes a process waits for a vote its peer never casts.
+    pool = run_pool("refused_server", tmp_path, 2, timeout=150, script=WORKER,
+                    **({"devices": 3, "prefill": True} if prefill else {"devices": 1}))
+    lone = serving_task(capacity=192)
+    lone = lone.bind(initialized(lone.model, key=3))
+    for rank, report in enumerate(pool):
+        assert (report["held"], report["refused"]) == ([[1, 64], [1, 128]], [[2, 64], [2, 128]]), pool
+        assert report["most"] == 2, pool
+        for turn, tokens in enumerate(report["drawn"]):
+            key = turn % 2
+            alone = lone([str(1 + 2 * rank + key) * 40], 4, key=key).host()
+            assert tokens[-4:] == alone.tokens[0].tolist()[-4:], (rank, key)
 
 
 @pytest.mark.distributed
@@ -126,33 +150,11 @@ def test_a_process_moves_what_it_holds_between_its_meshes_without_its_peers(tmp_
     them. Two programs over both processes compile on two threads of each, begun in opposite orders where each
     compiles one at a time."""
     first, last = run_pool("moved", tmp_path, 2, timeout=300, script=WORKER, devices=4)
-    both = dict.fromkeys(("across processes", "laid by columns", "a trainer's leaf",
-                          "a trainer's turned leaf", "a trainer's bank", "a trainer's packed",
-                          "programs compiled crosswise"), True)
+    both = dict.fromkeys(("across processes", "a trainer's leaf", "a trainer's turned leaf",
+                          "a trainer's bank", "a trainer's packed", "programs compiled crosswise"), True)
     alone = dict.fromkeys(("the same parts", "whole", "parts joined", "parts cut and joined",
                            "in host memory", "reloaded from the host", "held beside a mesh's"), True)
     assert (first, last) == (alone | both, both)
-
-
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("target", [1, 0], ids=["another device", "the same device"])
-def test_a_weight_laid_for_its_servers_steps_arrives_in_the_default_layout(target):
-    """A weight its server laid with its depth contiguous, copied onto a prefill mesh, arrives with its axes
-    in order, as the prefill, compiled over the weights before they were laid, reads it (a copy between
-    devices keeps its source's layout), a weight never laid beside it."""
-    from jax.experimental.layout import Format, Layout
-
-    from dew.inference.serving_moves import on_mesh
-
-    lies = jax.sharding.make_single_device_sharding(jax.devices()[0])
-    values = {"laid": np.arange(32, dtype=np.float32).reshape(8, 4), "plain": np.ones((3, 5), np.float32)}
-    held = {"laid": jax.device_put(values["laid"], Format(Layout((1, 0)), lies)),
-            "plain": jax.device_put(values["plain"], lies)}
-    assert held["laid"].format.layout.major_to_minor == (1, 0)
-    for name, leaf in on_mesh(held, MeshSpec().build([jax.devices()[target]])).items():
-        assert leaf.format.layout.major_to_minor == (0, 1), name
-        assert leaf.devices() == {jax.devices()[target]}
-        np.testing.assert_array_equal(leaf, values[name])
 
 
 @pytest.mark.mesh(devices=4)
@@ -195,6 +197,92 @@ def long_rows(slots: int, crossover: int):
     lone = task(GREEDY, capacity=2 * crossover)
     server = Server.from_task(lone, slots=slots, capacity=2 * crossover, decode_steps=4, admission=1)
     return lone, server, [(str(key + 1) * (crossover - 8), 24) for key in range(slots)]
+
+
+def test_a_call_that_copies_places_to_the_host_pads_itself_by_no_more_than_the_call_costs():
+    """A copy's call moves the page's or row state's places its host link carries while it is called, one at
+    least and no more than a step may owe, whatever context the server takes: a recurrent state of 64 MiB goes
+    alone over PCIe, where a call of a place for each of a row's 2048 pages moved 128 GiB (row 19819). A Grace
+    host's link carries several times what PCIe does (row 19906)."""
+    from dew.inference.serving_moves import call_bytes, call_shapes
+    from dew.nn.kernels import generation
+
+    def carried(kind):
+        with generation.assumed(generation.gpu_target(kind)):
+            return call_bytes()
+
+    pcie = carried("NVIDIA H100 80GB HBM3")
+    assert carried("NVIDIA GH200 480GB") > 4 * pcie > 0 == call_bytes()
+
+    def place(size):
+        return {"kept": jax.ShapeDtypeStruct((1, size // 4), jnp.float32),
+                "flags": jax.ShapeDtypeStruct((1, 2), jnp.bool_)}
+
+    for size, most, share in ((64 << 20, 2048, 1), (pcie // 4 // 4 * 4, 2048, 3), (256, 8, 8)):
+        shapes = call_shapes(place(size), most, pcie)
+        assert (shapes["kept"].shape, shapes["flags"].shape) == ((share, size // 4), (share, 2))
+
+
+def test_a_place_spilled_and_read_back_in_one_step_comes_back_as_it_was():
+    """A step whose seating takes a cached prefix's page for one prompt and reads it back for the next copies
+    the page out and back at once: the copy back holds what that copy out read, whether its host slot was
+    empty or held another prefix's page before (row 19819)."""
+    from dew.inference.pages import Transfers
+    from dew.inference.serving_moves import Places
+
+    pool = np.arange(8.0, dtype=np.float32)[:, None]
+    places = Places("page", 1, [0], {"keys": jax.ShapeDtypeStruct((2, 1), jnp.float32)}, None)
+
+    def written(at, held):
+        for place, keys in zip(at[0], np.asarray(held["keys"])[0], strict=True):
+            if place < len(pool):
+                pool[place] = keys
+
+    for spilled, back in ((3, 5), (4, 6)):
+        kept = pool[spilled].copy()
+        places.move(*places.owed({0: Transfers(spills={0: spilled}, uploads=[(0, back)])}),
+                    read=lambda at: {"keys": jnp.asarray(pool[np.minimum(at, len(pool) - 1)])},
+                    home=list, write=written, placed=list)
+        np.testing.assert_array_equal(pool[back], kept)
+
+
+def test_a_copy_back_waits_for_the_copy_out_that_fills_its_slot_and_no_other():
+    """Pages on their way to the host as one is read back: only the copy out that fills its slot is waited for
+    (row 19899), and a slot two were sent to keeps the later one's page, though the earlier lands after it."""
+    from dew.inference.pages import Transfers
+    from dew.inference.serving_moves import Places
+
+    waited, written = [], []
+
+    class Late:
+        """A copy out still on its way, which reading it waits for."""
+
+        is_fully_addressable = True
+
+        def __init__(self, page):
+            self.page = page
+
+        def is_ready(self):
+            return False
+
+        def __array__(self, dtype=None, copy=None):
+            waited.append(self.page)
+            return np.full((1, 1, 1), self.page, np.float32)
+
+    places = Places("page", 1, [0], {"keys": jax.ShapeDtypeStruct((1, 1), jnp.float32)}, None)
+
+    def step(**owed):
+        places.move(*places.owed({0: Transfers(**owed)}), read=lambda at: {"keys": Late(int(at[0, 0]))},
+                    home=list, write=lambda at, held: written.append(float(held["keys"][0][0, 0, 0])),
+                    placed=lambda rows: [rows])
+
+    step(spills={0: 3})
+    step(spills={0: 4, 1: 4}, uploads=[(1, 6)])
+    assert (waited, written) == ([4], [4.0])
+    step(uploads=[(0, 7)])
+    places.land()
+    step(uploads=[(0, 7)])
+    assert (waited, written) == ([4, 3], [4.0] * 3)
 
 
 @pytest.mark.parametrize("rounds, sizes, prepared, repeatable", [
@@ -387,11 +475,44 @@ def test_a_larger_pools_first_burst_compiles_nothing_its_smaller_one_had(crossov
     assert_drawn_alone(tickets, lone, [short] * 3)
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_larger_pool_holds_the_step_a_waiting_prompt_takes_in_whichever_group_seats_it(crossover):
+    """Two groups of a row each: a prompt waits whose first pages the first group's row keeps and the second's
+    does not, as the pool's next size compiles behind their steps. The second's row ends first, so the prompt
+    is admitted there whole, not from those pages on, by a step the larger pool holds (row 19873), and every
+    request draws what it draws alone."""
+    lone, requests = task(GREEDY, capacity=4 * crossover), [
+        ("1" * 100, 120), ("2" * 8, 60), ("1" * 100 + "3" * 200, 4)]
+    server, asked = Server.from_task(placed(lone, MESHES["groups"]()), slots=2, capacity=4 * crossover,
+                                     decode_steps=4, cache=PagedKV(prefix_cache=True)), []
+    compile_ahead = server.programs.compile_ahead
+
+    def watched(part, sizes=()):
+        asked.extend(sizes)
+        compile_ahead(part, sizes)
+
+    server.programs.compile_ahead = watched
+    tickets = submitted(server, requests)
+    while server.programs.ahead is None:
+        server.step()
+    assert not any(ticket.done() for ticket in tickets)
+    server.programs.ahead[1].result()
+    server.programs.calls.clear()
+    with compiled_on_this_thread() as compiled:
+        server.run()
+    widths = {size.piece.width for size in sizes_run(server)}
+    assert widths and min(widths) >= 300 and widths <= {size.piece.width for size in asked}, (widths, asked)
+    assert not [name for name in compiled if "step" in name], compiled
+    assert_drawn_alone(tickets, lone, requests)
+
+
 def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(crossover):
     """A server that prepared nothing: a row that draws past the slots its first decoding steps read runs the
     step of every slot, already compiled, until the shorter one it needs has compiled behind it; and beside a
     prompt longer than any step has admitted, the rows seated draw on as the step that takes it compiles, the
-    stepping thread compiling none. Every request draws what it draws alone."""
+    stepping thread compiling none. A lone prompt beside them of a length two were admitted together at waits
+    on none: the step that took the two takes it, its own compiling behind. Every request draws what it draws
+    alone."""
     lone, server, [(prompt, budget)] = long_rows(1, crossover)
     read_to, waited = server.sizes.read_to, []
 
@@ -422,6 +543,19 @@ def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(cro
         server.step()
         waiting = [row for row in server._rows.values() if row.prefilled < len(row.prompt)]
         assert server.steps == ran + 1 and len(waiting) == 1
+        server.run()
+    assert not [name for name in compiled if "step" in name], compiled
+    assert_drawn_alone(tickets, lone, requests)
+
+    requests = [("12", 60), ("34", 60), ("56", 8)]
+    server = Server.from_task(lone, slots=4, capacity=128, admission=2)
+    tickets = submitted(server, requests[:2])
+    server.step()
+    server.step()
+    tickets += submitted(server, requests[2:], first=2)
+    with compiled_on_this_thread() as compiled:
+        server.step()
+        assert [row.prefilled == len(row.prompt) for row in server._rows.values()] == [True] * 3
         server.run()
     assert not [name for name in compiled if "step" in name], compiled
     assert_drawn_alone(tickets, lone, requests)
@@ -458,7 +592,7 @@ def test_a_pools_steps_run_the_rows_that_are_busy_and_move_the_last_ones_down():
             ended()
     assert compiled and not [name for name in compiled if "moved" in name]
     # Rows at their own counts of a loop's passes run every row.
-    said = [{"reach": 5, "deepest": 1, "rows": 1, "decodes": []}]
+    said = [{"reach": 5, "deepest": 1, "rows": 1, "running": 1, "decodes": []}]
     assert server.sizes.read_to(said, counted=True).rows == server.sizes.group
     calls = {(call.size is not None, call.placement.rows) for call in server.programs.calls.values()}
     assert calls >= {(False, None), (False, 1), (True, 1)}, calls
@@ -557,9 +691,10 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
 
 
 def test_a_server_reads_its_devices_room_at_each_admission():
-    """Four prompts a server admitted together, the memory its device had then taken by another since: the
-    next four go in fewer at a time (row 19435), and one too long for what is left in pieces, every request
-    drawing what it draws alone; and once it is given back, four together and the long one whole again."""
+    """Four prompts a server admitted together, which compiled the one step that takes them and none to judge
+    its room by; the memory its device had then taken by another since: the next four go in fewer at a time
+    (row 19435), and one too long for what is left in pieces, every request drawing what it draws alone; and
+    once it is given back, four together and the long one whole again."""
     lone = task(GREEDY, capacity=1024)
     server = Server.from_task(lone, slots=4, capacity=1024)
     four, long = [(str(digit) * 40, 4) for digit in range(1, 5)], [("1234567" * 80, 4)]
@@ -575,12 +710,204 @@ def test_a_server_reads_its_devices_room_at_each_admission():
     def widest() -> int:
         return max(size.piece.width for size in admitted(long))
 
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+        assert {size.rows for size in admitted(four)} == {4}
+        assert {size.rows for size in server.programs.over.placed} == {4}
     for measured, whole, sizes in ((together, 4, ((1, 40), (4, 40))), (widest, 560, ((1, 64), (1, 560)))):
         assert measured() >= whole
         limit = sum(admission_bytes(server, *size) for size in sizes) // 2
         with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
             assert measured() < whole
         assert measured() >= whole
+
+
+def admits(lowered: jax.stages.Lowered, rows: int, width: int = 64) -> bool:
+    """Whether `lowered` is a step that admits `rows` prompts of `width` tokens."""
+    return any(leaf.shape == (rows, width) for leaf in jax.tree.leaves(lowered.args_info))
+
+
+def refused_for_memory(monkeypatch, refuses) -> tuple[type[Exception], dict]:
+    """XLA's compiler refusing each lowering that `refuses` says for the devices' memory, as a TPU's does
+    before the program runs, and after the votes its process takes with a pool's others to compile it: the
+    error, and what it states of its cause."""
+    from dew.nn.kernels.templates import compiling
+
+    compiled = jax.stages.Lowered.compile
+    failure = compiling.payload_type(compiling.MEMORY_ALLOCATION_FAILURE)(
+        device_ordinal=-1, requested_bytes=0, host=False, allocator="BFC")
+    stated = {compiling.MEMORY_ALLOCATION_FAILURE: failure.SerializeToString()}
+
+    class Refused(jax.errors.JaxRuntimeError):
+        """XLA's refusal of a program, as it states it."""
+
+        error_code_string = "RESOURCE_EXHAUSTED"
+        payloads = property(lambda self: stated)
+
+    def refusing(lowered, *args, **options):
+        executable = compiled(lowered, *args, **options)
+        if refuses(lowered):
+            raise Refused("the program does not fit")
+        return executable
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", refusing)
+    return Refused, stated
+
+
+def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypatch):
+    """Four prompts, on devices whose compiler refuses the step that takes them all for the devices' memory,
+    as a TPU's does before the step runs: the server goes on with fewer at a time, each request drawing what
+    it draws alone, and prepares for more prompts without that step. It asks for that one again only where its
+    devices have more to give than it was ever refused in, and runs it once it compiles. A compile that fails
+    otherwise raises."""
+    lone, four = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in range(1, 5)]
+    asked, short = [], [True]
+
+    def refuses(lowered):
+        if admits(lowered, 4):
+            asked.append(lowered)
+            return bool(short)
+        return False
+
+    refused, stated = refused_for_memory(monkeypatch, refuses)
+    on = functools.partial(stand_in_gpus, jax.devices()[:1], share=1.0)
+    with on(1 << 40):
+        server = Server.from_task(lone, slots=4, capacity=128)
+        assert_drawn_alone(served(server, four), lone, four)
+    # Room that comes and goes, as a step's own arrays do, asks for it again once.
+    for more in (1 << 30, 0, 1 << 30, 0):
+        with on((1 << 40) + more):
+            assert_drawn_alone(served(server, four), lone, four)
+            server.programs.drained()
+    assert max(size.rows for size in sizes_run(server)) < 4 and len(asked) == 2
+    with on(1 << 40):
+        server.prepare([40])
+        assert {size.rows for size in server.programs.over.admits} == {1, 2}
+        stated.clear()
+        failing = Server.from_task(lone, slots=4, capacity=128)
+        submitted(failing, four)
+        with pytest.raises(refused):
+            failing.run()
+    short.clear()
+    for _ in range(2):
+        with on(1 << 41):
+            assert_drawn_alone(served(server, four), lone, four)
+            server.programs.drained()
+    assert max(size.rows for size in sizes_run(server)) == 4
+
+
+def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch, crossover):
+    """Devices whose compiler refuses every step of two prompts for their memory, where several steps compile
+    together: a server prepares for prompts of two widths, one that has compiled nothing takes two prompts in
+    pieces of two widths, and a pool grows behind the steps of one whose next two prompts wait, each with the
+    steps that take one prompt."""
+    widths = (64, 128, 256)
+    refused_for_memory(monkeypatch, lambda lowered: any(admits(lowered, 2, width) for width in widths))
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+        lone = task(GREEDY, capacity=192)
+        prepared = Server.from_task(lone, slots=4, capacity=192)
+        prepared.prepare([40, 100])
+        compiled = {(size.rows, size.piece.width) for size in prepared.programs.over.admits}
+        assert compiled == {(1, 64), (1, 128)}
+        cold = Server.from_task(lone, slots=4, capacity=192, chunk=128)
+        pieces = [(str(digit) * 140, 4) for digit in (1, 2)]
+        assert_drawn_alone(served(cold, pieces), lone, pieces)
+
+        lone = task(GREEDY, capacity=2 * crossover)
+        server = Server.from_task(lone, slots=2, capacity=2 * crossover, decode_steps=4)
+        (pool,) = paged_rows(server).pages
+        opened = pool.count
+        requests = [*((str(digit) * (crossover - 8), 24) for digit in (1, 2)),
+                    *((str(digit) * 100, 4) for digit in (3, 4))]
+        tickets = submitted(server, requests)
+        while server.programs.ahead is None:
+            server.step()
+        assert {size.rows for size in server.programs.ahead[1].result().admits} == {1}
+        server.run()
+        assert pool.count > opened
+    assert_drawn_alone(tickets, lone, requests)
+
+
+def test_a_server_that_has_served_prepares_every_count_of_rows():
+    """`Server.prepare` once a burst of four has compiled the step that takes them: it compiles the steps of
+    fewer rows and of more, none passed over for the wider one that could take its rows."""
+    lone, four = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in range(1, 5)]
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
+        server = Server.from_task(lone, slots=8, capacity=128)
+        served(server, four)
+        server.prepare([40])
+        whole = {size.rows for size, held in server.programs.over.admits.items()
+                 if server.sizes.whole in held}
+    assert whole == {1, 2, 4, 8}
+
+
+@pytest.mark.parametrize("stated", [True, False], ids=["memory-stated", "none-stated"])
+def test_lone_prompts_after_a_burst_run_in_its_step_while_their_own_compiles(stated, monkeypatch):
+    """Two prompts together, then two one after the other, each alone on the server: both run at once in the
+    step that took the two, the step of one row compiling behind them all the while, on devices that state
+    their memory and on ones that state none."""
+    # Rows of a length of its own, so neither case's steps are compiled by the other.
+    capacity = 128 if stated else 192
+    lone, compiled, released = task(GREEDY, capacity=capacity), jax.stages.Lowered.compile, threading.Event()
+    stepping = threading.get_ident()
+
+    def slow(lowered, *args, **options):
+        if admits(lowered, 1) and threading.get_ident() != stepping:
+            released.wait(120)
+        return compiled(lowered, *args, **options)
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", slow)
+    burst, turns = [("12" * 20, 8), ("34" * 20, 8)], [("56" * 20, 8), ("78" * 20, 8)]
+    with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0) if stated else contextlib.nullcontext():
+        server = Server.from_task(lone, slots=4, capacity=capacity)
+        served(server, burst)
+        if server.programs.behind is not None:
+            server.programs.behind[1].result()
+        try:
+            tickets = [served(server, [turn], first=key)[0] for key, turn in enumerate(turns)]
+            assert server.programs.behind is not None and not server.programs.behind[1].done()
+            assert {size.rows for size in sizes_run(server)} == {2}
+        finally:
+            released.set()
+        server.programs.drained()
+    assert_drawn_alone(tickets, lone, turns)
+
+
+@pytest.mark.parametrize("served_first, then", [(40, 200), (200, 40)], ids=["cut", "padded"])
+def test_a_prompt_runs_in_a_compiled_step_of_another_width_while_its_own_compiles(
+        served_first, then, monkeypatch):
+    """A prompt whose own step is not compiled runs in the one an earlier prompt's width compiled, a longer
+    one in pieces of that width and a shorter one padded to it, while every compile behind the steps is held
+    back; once its own step has compiled, the next prompt of its length runs in that. Each draws what it draws
+    alone."""
+    lone, compiled, released = task(GREEDY, capacity=512), jax.stages.Lowered.compile, threading.Event()
+    stepping = threading.get_ident()
+
+    def slow(lowered, *args, **options):
+        if threading.get_ident() != stepping:
+            released.wait(120)
+        return compiled(lowered, *args, **options)
+
+    def turn(length, digits):
+        return (digits * 100)[:length], 6
+
+    def widths():
+        return {size.piece.width for size in sizes_run(server)}
+
+    monkeypatch.setattr(jax.stages.Lowered, "compile", slow)
+    turns = [turn(served_first, "12"), *(turn(then, digits) for digits in ("34", "56", "78"))]
+    server = Server.from_task(lone, slots=2, capacity=512, cache=PagedKV(page_size=16, prefix_cache=True))
+    try:
+        tickets = [served(server, [each], first=key)[0] for key, each in enumerate(turns[:2])]
+        own, other = 256 if served_first > 64 else 64, 256 if then > 64 else 64
+        assert widths() == {own}
+    finally:
+        released.set()
+    server.programs.drained()
+    for key in (2, 3):
+        tickets += served(server, [turns[key]], first=key)
+        server.programs.drained()
+    assert widths() == {own, other}
+    assert_drawn_alone(tickets, lone, turns)
 
 
 def test_a_prompt_cancelled_before_its_prefill_leaves_none_reading_the_pages_it_was_to_write():
@@ -752,10 +1079,11 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
 
         def watched(call, variables, resident, carried):
             first = np.array(joined(resident, carried).decoder.acceptance)[None]
-            failed, (*state, draws) = ran(call, variables, resident, carried)
-            blocks = np.concatenate([first, np.asarray(draws.acceptance)[:-1]])
+            failed, (*state, told) = ran(call, variables, resident, carried)
+            _, drawn = told.read(np.asarray(told.words))
+            blocks = np.concatenate([first, drawn.acceptance[:-1]])
             depths[call.placement.width or 3] = blocks[..., 2].tolist()
-            return failed, (*state, draws)
+            return failed, (*state, told)
 
         server.programs.run = watched
         server.draft_price()
@@ -823,33 +1151,47 @@ def test_a_room_that_moves_cuts_a_prompt_to_a_handful_of_widths():
     assert shorter(starts, 1, {starts: [Fit(0.9, 1000)], tail: [Fit(0.6, 1500)]}) == 2048
     goes_on = AdmittedSize(1, Piece(4096, 32768, continues=True))
     assert shorter(goes_on, 1, {starts: [Fit(2.0, 1000)], goes_on: [Fit(0.3, 4000)]}) == 1024
+    # Where a compile refused each piece judged, the next is half the least of them, down to the shortest.
+    refused = {AdmittedSize(1, Piece(width)): [Fit(0.0, None)] for width in (2048, 1024)}
+    assert [shorter(size, 1, refused) for size in refused] == [512, 512]
+    assert shorter(AdmittedSize(1, Piece(64)), 64, {AdmittedSize(1, Piece(64)): [Fit(0.0, None)]}) is None
 
 
 def test_a_step_takes_the_rows_its_devices_come_to_have_room_for():
-    """Which admission a step runs or compiles next, of eight rows down to one: the first row says what one
-    takes, and the second what a row adds, compiled though twice the first would not fit, so a step whose
-    workspace is mostly the rows that draw takes as many as fit; none that is not to fit is compiled; and one
-    already compiled that fits runs with no smaller one compiled to judge it by."""
+    """Which admission a step runs or compiles next, of eight rows down to one: the most rows compile first
+    and run where they fit, with none compiled to judge them by. Where they do not, one row says what a step
+    takes beside its rows, so a step whose workspace is mostly the rows that draw takes as many as fit, and
+    none more that is not to fit is compiled. One row known first, the second says what a row adds, compiled
+    though twice the first would not fit. One a compile refused for memory says nothing of fewer rows."""
     eight, four, two, one = candidates = [AdmittedSize(rows, Piece(64)) for rows in (8, 4, 2, 1)]
 
-    def settled(needs: dict[AdmittedSize, int], room: int, *compiled: AdmittedSize):
-        """The size that runs in `room` of steps that take `needs`, and those compiled to settle it."""
+    def settled(needs: dict[AdmittedSize, int | None], room: int, *compiled: AdmittedSize):
+        """The size that runs in `room` of steps that take `needs`, None for one no compile takes, and those
+        compiled to settle it."""
         known = dict.fromkeys(compiled)
-        while (size := next_size(candidates, {held: [Fit(room / needs[held], needs[held])] for held in known})
+
+        def fit(size: AdmittedSize) -> list[Fit]:
+            return [Fit(0.0, None) if (takes := needs[size]) is None else Fit(room / takes, takes)]
+
+        while (size := next_size(candidates, {held: fit(held) for held in known})
                ) is not None and size not in known:
             known[size] = None
         return size, [held for held in known if held not in compiled]
 
     beside = {one: 100, two: 104, four: 112, eight: 128}
-    assert settled(beside, 150) == (eight, [one, two, eight])
-    assert settled(beside, 120) == (four, [one, two, four])
-    assert settled(beside, 101) == (one, [one, two])
-    assert settled(beside, 99) == (None, [one])
+    assert settled(beside, 150) == (eight, [eight])
+    assert settled(beside, 120) == (four, [eight, one, four])
+    assert settled(beside, 101) == (one, [eight, one])
+    assert settled(beside, 99) == (None, [eight, one])
+    assert settled(beside, 150, one) == (eight, [two, eight])
     assert settled(beside, 150, eight) == (eight, [])
     assert settled(beside, 120, one, eight) == (four, [four])
     alike = {one: 100, two: 200, four: 400, eight: 800}
-    assert settled(alike, 1000) == (eight, [one, eight])
+    assert settled(alike, 1000, one) == (eight, [eight])
     assert settled(alike, 250, one, two) == (two, [])
+    assert settled({**beside, eight: None}, 150) == (four, [eight, one, two, four])
+    assert settled({**beside, eight: None, four: None}, 150) == (two, [eight, one, two, four])
+    assert settled(dict.fromkeys(candidates), 150) == (None, [eight, one])
     # Two that say as much of a third, which place different bytes: every process reads the same, whatever
     # order it lists them in.
     wide = AdmittedSize(4, Piece(256))

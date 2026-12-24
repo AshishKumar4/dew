@@ -89,6 +89,10 @@ class DecoderState:
     `[rows, 3]`: the candidates its blocks kept and tested so far, each block's counting less as others follow
     (`RECALLED`), and the tokens its next block feeds (`draft_depth`), which a row that holds its depth
     (`HELD`) feeds in every block; None where every block feeds `plan.block`."""
+    selection: Variables | None = None
+    """What the steps of one block's draft share of the keys its sparse layers read
+    (`Speculative.share_selection`, `dew.nn.kv_cache.DRAFT_SELECTION`), held by the drafting state alone,
+    which the block discards; None elsewhere."""
 
 
 @struct.dataclass
@@ -200,7 +204,9 @@ class DecodeOps:
     returns every position's logits and hidden states. `propose` runs one of
     the model's `depths` prediction depths over a candidate token at an
     explicit target position, in the given prediction phase, and returns its
-    logits and hidden state. `record` and `draft` are a block drafter's:
+    logits and hidden state; `selects` says whether those depths choose the keys
+    each query reads, which a draft may share (`Speculative.share_selection`).
+    `record` and `draft` are a block drafter's:
     `record` appends the states `verify` returned for a stretch's real
     positions to the drafter's windows, and `draft` drafts the next block from
     each row's first token, handing each position's logits to a `choose`.
@@ -233,6 +239,7 @@ class DecodeOps:
     propose: Propose | None = None
     embed: Callable[[jax.Array, jax.Array | None], jax.Array] | None = None
     depths: int = 0
+    selects: bool = False
     record: Record | None = None
     draft: DraftBlock | None = None
     draft_tree: DraftTree | None = None
@@ -880,12 +887,35 @@ class Speculative(_Speculating):
     served beside, and a server steps blocks as wide as its deepest row
     (`dew.inference.serving_kernel.Dense.width`). 0 drafts `block - 1`
     candidates in every block.
+
+    `schedule` shortens the blocks of many rows, by pairs `(rows, block)`,
+    the fewest rows first: from `rows` rows on, a step feeds each at most
+    `block` tokens, and below the first pair's, `Speculative.block`. A step of
+    a few rows has compute to spare for a longer draft, where in one of many
+    each candidate turned down is work another row waits for. A server counts
+    the rows it serves as it steps, a lone call those of its batch; a row
+    under a `price` too drafts no deeper than either says. A greedy request
+    draws the same tokens at any schedule. A sampled one draws from the same
+    distribution, and which tokens its key gives depends on how its blocks
+    were cut, so on the rows it was served beside.
+
+    `share_selection` has a prediction depth of a sparse layer
+    (`dew.nn.qsa`) choose the keys a draft reads once a block: the first step
+    it drafts ranks its cache's windows, and each later one it drafts, a
+    block being longer than the model has depths, reads what that kept and
+    the tokens it was fed since. A draft proposes other candidates by it than
+    by a choice of its own at every step, which the verify holds to the
+    target's distribution all the same: the target's own queries each choose
+    their keys, as in a decode of one token a step. A model none of whose
+    prediction depths is sparse is refused it.
     """
 
     block: int = struct.field(pytree_node=False, default=4)
     confidence: float = struct.field(pytree_node=False, default=0.0)
     draft_passes: int | None = struct.field(pytree_node=False, default=None)
     price: float = struct.field(pytree_node=False, default=0.0)
+    schedule: tuple[tuple[int, int], ...] = struct.field(pytree_node=False, default=())
+    share_selection: bool = struct.field(pytree_node=False, default=False)
 
     def __post_init__(self) -> None:
         if type(self.block) is not int or self.block < 2:
@@ -896,12 +926,31 @@ class Speculative(_Speculating):
             raise ValueError("price is a share of a one-token block's cost, zero or more")
         if self.draft_passes is not None and (type(self.draft_passes) is not int or self.draft_passes < 1):
             raise ValueError("draft_passes counts the loop's passes a draft runs, one at least")
+        # A plan is a static argument of its programs, so its pairs hash however they were listed.
+        object.__setattr__(self, "schedule", tuple((rows, block) for rows, block in self.schedule))
+        counts = [1, *(rows for rows, _ in self.schedule)]
+        if sorted(set(counts)) != counts or not all(1 <= block <= self.block for _, block in self.schedule):
+            raise ValueError("a schedule is pairs (rows, block), each of more rows than the one before and "
+                             f"the first of two at least, their blocks from 1 to {self.block} tokens: "
+                             f"{self.schedule}")
+        if self.share_selection and self.draft_passes is not None:
+            raise ValueError("share_selection is a prediction depth's choice of keys, and a draft of the "
+                             "loop's own passes (draft_passes) runs none")
+
+    def scheduled(self, rows: int) -> int:
+        """The most tokens a block feeds each of `rows` rows that step together (`schedule`)."""
+        return next((block for least, block in reversed(self.schedule) if rows >= least), self.block)
 
     def refused(self, ops: DecodeOps) -> None:
-        """Refuse a model with no draft or no verify (`refuse_undrafted`), or a draft of a loop's first
-        passes (`draft_passes`) of a model that loops none of its layers."""
+        """Refuse a model with no draft or no verify (`refuse_undrafted`), a draft of a loop's first passes
+        (`draft_passes`) of a model that loops none of its layers, or a shared selection
+        (`share_selection`) of one whose prediction depths choose no keys, or that drafts with a block
+        drafter."""
         if self.draft_passes is None:
             refuse_undrafted(ops)
+            if self.share_selection and not ops.selects:
+                raise ValueError("share_selection is a sparse prediction depth's choice of keys (a "
+                                 "qsa_attention mixer's), and this model drafts with none")
         elif ops.verify is None or ops.shallow is None:
             raise ValueError("a draft of the loop's first passes (draft_passes) drafts with a model that "
                              "loops its layers, and this model loops none: draft with its prediction depths "
@@ -920,8 +969,9 @@ class Speculative(_Speculating):
 
     def stepped(self, state: DecoderState, step: StepState, terminated: jax.Array, ops: DecodeOps,
                 transform, stopping, budget: int | jax.Array) -> Block:
-        """One block (`block_step`)."""
-        return block_step(state, step, terminated, self, ops, transform, stopping, budget)
+        """One block (`block_step`), as wide as its batch's rows are scheduled."""
+        return block_step(state, step, terminated, self, ops, transform, stopping, budget,
+                          width=self.scheduled(step.rows))
 
 
 def refuse_undrafted(ops: DecodeOps) -> None:
@@ -1090,7 +1140,7 @@ def _drafted(plan: Speculative, ops: DecodeOps, state: DecoderState, step: StepS
         states.append(states[depth].commit(token, active))
         return token
 
-    drafting = state
+    drafting = dataclasses.replace(state, selection={}) if plan.share_selection else state
     if block_size == 1:
         # Every row's own depth is its first token: there is nothing to draft.
         pass
@@ -1437,7 +1487,7 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
 
     `width` is the tokens the step feeds a row, `plan.block` where None: as few as its deepest row drafts by
     (`DecoderState.acceptance`), which draws the same tokens at any width that holds it, each slot's keys its
-    place's in the plan's own block."""
+    place's in the plan's own block; or fewer, where the plan's `schedule` cuts every row's block to it."""
     plan.refused(ops)
     verify, block_size = ops.verify, plan.block if width is None else width
     assert verify is not None
@@ -1456,9 +1506,9 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     walking = (jnp.zeros(rows, bool) if ops.crosses is None or state.lengths is None else
                ops.crosses(state.lengths, state.lengths + plan.block))
 
-    checkify.check(jnp.all(jnp.ones(rows, bool) if state.acceptance is None else
-                           ~active | (state.acceptance[:, 2] <= block_size)),
-                   "a row drafts deeper than its step is wide")
+    if state.acceptance is not None and not plan.schedule:
+        checkify.check(jnp.all(~active | (state.acceptance[:, 2] <= block_size)),
+                       "a row drafts deeper than its step is wide")
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending,
                        block_size)
     states, candidates = drafted.steps, drafted.candidates

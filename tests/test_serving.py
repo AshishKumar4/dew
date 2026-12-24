@@ -86,6 +86,9 @@ def held(pages: int, **tier) -> PagedKV:
 
 
 NINE, TWELVE = (1, 2, 3, 4, 1, 2, 3, 4, 1), (1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4)
+THIRTEEN = tuple(tuple(1 + (at * step + start) % 11 for at in range(13))
+                 for start, step in ((0, 1), (3, 2), (7, 5)))
+"""Three prompts of three pages and a token, no two of which begin alike."""
 ONE_SLOT = {"slots": 1, "admission": 1}
 FLOWS = {
     # Speculative rows: prompts in pieces, prefixes read from pages, or both, as a whole prefill leaves its
@@ -102,6 +105,13 @@ FLOWS = {
                              prepared=True),
     "loop prefix": Flow("loop", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
     "drafter prefix": Flow("drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
+    # A drafter's window ring beside paged layers: each row's own, admitted a few rows at a time, read by a
+    # prefix's rows from the state its prompt left, and sent to the host and back.
+    "ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, admission=1, hits=24,
+                         prepared=True),
+    "ring drafter, spilled": Flow("ring drafter", states(TWELVE, (1,), ()), {"cache": held(
+        8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
+    "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),
     # Prompts prefilled on a mesh of their own, a piece that begins with a page writing behind it.
     "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28),
     "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=12),
@@ -143,6 +153,12 @@ FLOWS = {
         6, prefix_states=4, host_pages=8)}, hits=(0, 0, 8), **ONE_SLOT),
     "state from the host": Flow("hybrid", states(NINE, (0,), ()), {"cache": held(
         8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
+    # A prompt seated beside one that has just taken its prefix's pages and state, read back from the host in
+    # the step that sent them there: to an empty place there, then to one another prefix left.
+    "taken as another is seated": Flow(
+        "hybrid", (((THIRTEEN[0], 2),), ((THIRTEEN[1], 2),), ((THIRTEEN[2], 2), (THIRTEEN[0], 2)),
+                   ((THIRTEEN[1], 2), (THIRTEEN[2], 2)), ((THIRTEEN[0], 2), (THIRTEEN[1], 2))),
+        {"cache": held(8, prefix_states=2, host_pages=6)}, slots=2, hits=(0, 0, 12, 36, 48)),
     "states past the host's pages": Flow("thin hybrid", states(NINE, (0,), (0, 1), (0, 2), (0, 1), (0,)),
                                          {"cache": held(8, prefix_states=1, host_pages=2)}, **ONE_SLOT),
     # What the weights and the cache are held as.
@@ -198,6 +214,50 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
              for each in compiled}
     assert alone == {server.sizes.whole}
+
+
+def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leave():
+    """A server whose blocks feed four tokens to a row alone, two to each of two or three and one to each of
+    more (`Speculative.schedule`): a row draws alone, three join it, and it draws on alone once they end, each
+    decoding step as wide as that many rows are scheduled, and every request draws the greedy tokens the lone
+    call draws, whose one row takes the longest blocks. Pairs that name no order of counts, or a block past
+    the plan's, are refused."""
+    lone = flow_task("depths")
+    lone = dataclasses.replace(lone, sampling=dataclasses.replace(
+        lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1)))))
+    requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
+    server = Server.from_task(lone, slots=4, capacity=128, cache=DenseKV())
+    server.prepare([3])
+
+    def widths() -> set[int]:
+        return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
+
+    tickets = submitted(server, requests[:1])
+    for _ in range(3):
+        server.step()
+    assert widths() == {4}
+    tickets += submitted(server, requests[1:], first=1)
+    server.run()
+    assert widths() == {4, 2, 1}
+    assert_drawn_alone(tickets, lone, requests)
+    for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
+        with pytest.raises(ValueError):
+            Speculative(block=4, schedule=schedule)
+
+
+@pytest.mark.parametrize("decode_steps, read", [(4, [1, 5, 9, 10]), (1, list(range(1, 11)))],
+                         ids=["four", "one"])
+def test_a_requests_first_draw_is_read_alone_and_a_calls_together(decode_steps, read):
+    """The tokens a request has as its caller hears of them (`Ticket.add_tokens_callback`): its first as the
+    call that prefilled it ends, whatever a decoding call runs, then a call's at once, the last call's only as
+    many as its budget had left; and they are what it draws alone."""
+    server = Server.from_task(flow_task("sampled"), slots=2, capacity=64, decode_steps=decode_steps)
+    heard = []
+    ticket = server.submit((1, 2, 3, 4, 5, 6, 7), 10, key=0)
+    ticket.add_tokens_callback(lambda held: heard.append(len(held.tokens)))
+    server.run()
+    assert heard == read
+    assert_drawn_alone([ticket], flow_task("sampled"), [((1, 2, 3, 4, 5, 6, 7), 10)])
 
 
 def test_a_prompt_continuing_a_row_its_draft_stopped_draws_as_it_draws_alone():

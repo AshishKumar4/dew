@@ -19,6 +19,7 @@ import functools
 import hashlib
 import logging
 import math
+import sys
 import threading
 import time
 from collections import deque
@@ -30,7 +31,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
-from jax.experimental.layout import Format
 from jax.sharding import NamedSharding, PartitionSpec
 
 from dew import _cache
@@ -43,6 +43,7 @@ from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
 from dew.nn.projections import Members
 from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
+from dew.telemetry.records import traceback_text
 
 _log = logging.getLogger(__name__)
 
@@ -56,6 +57,20 @@ class Timed[T](Future[T]):
         self.submitted = time.perf_counter()
         self.admitted: float | None = None
         self.finished: float | None = None
+
+    def add_done_callback[R](self, fn: Callable[[Future[T]], R]) -> None:
+        """As `Future.add_done_callback`, an exception `fn` raises logged by its text (`called_back`)."""
+        super().add_done_callback(functools.partial(called_back, fn))
+
+
+def called_back[F: Future, R](callback: Callable[[F], R], future: F) -> None:
+    """Call `callback(future)`. An exception it raises is logged by its text and `future`'s name: a record
+    that held `future`, as the standard library's of a failed callback does, would keep alive all its
+    callers' callbacks hold, a server and its cache among them, wherever a handler keeps records."""
+    try:
+        callback(future)
+    except Exception as error:
+        _log.error("a callback of %s raised\n%s", repr(future), traceback_text(error))
 
 
 def settled[T](future: Future[T], outcome: T | BaseException) -> None:
@@ -184,18 +199,15 @@ def zero_padded(variables: Variables, served: Variables, tables: HeldRows) -> Va
     return variables
 
 
-def _placed(new, old, borrowed: bool, form: Format | None = None):
-    """Cast and take ownership in one write, on `form` where the kind reads the leaf in a physical layout of
-    its own: a cast written straight into its placement and layout (`_cast_into`) where the leaf lies on its
-    devices (or on none it is committed to), else cast where it lies, moved across the device sets in the
-    served dtype and laid out there; a leaf of the served dtype copied there or, borrowed and laid out so
+def _placed(new, old, borrowed: bool):
+    """Cast and take ownership in one write: a cast written straight into its placement (`_cast_into`) where
+    the leaf lies on its devices (or on none it is committed to), else cast where it lies and moved across the
+    device sets in the served dtype; a leaf of the served dtype copied there or, borrowed and placed so
     already, left where it is. A leaf not made yet (`_formed`) is made in that write where all it is made of
     lies so, else in the served dtype where that lies, on the host where some of it does; where its parts lie
     so that no one program reads them all (`read_by`), each comes to the served leaf's devices first
     (`_beside`), or to the host where that names none. A CPU placement may alias its host buffer."""
-    placement = form if form is not None else (
-        old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
-    target = placement.sharding if isinstance(placement, Format) else placement
+    target = old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None
     if isinstance(new, (Members, Stacked, StoredRow)):
         held: list[jax.Array | np.ndarray] = []
         making, dtype = _formed(new, held), jnp.dtype(old.dtype)
@@ -208,11 +220,11 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
             arrays = [_beside(leaf, leading[at], row, whole, dtype) for at, leaf in enumerate(arrays)]
         if len(arrays) < len(held) or (spread and target is None):
             made = _made_on_host(on_every_host(held, phase="reloaded weights"), making, dtype)
-            written = _placed(made, old, borrowed=True, form=form)
+            written = _placed(made, old, borrowed=True)
         elif making.shape != tuple(old.shape) or any(_apart(leaf, target) for leaf in arrays):
-            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True, form=form)
+            written = _placed(_cast_into(dtype, None, making)(*arrays), old, borrowed=True)
         else:
-            written = _cast_into(dtype, placement, making)(*arrays)
+            written = _cast_into(dtype, target, making)(*arrays)
         # Waited for, so what one leaf was made of on its way is gone before the next one's is made.
         return jax.block_until_ready(written)
     if np.shape(new) != tuple(old.shape):
@@ -223,21 +235,18 @@ def _placed(new, old, borrowed: bool, form: Format | None = None):
     if not isinstance(new, jax.Array):
         host = np.array(new, dtype=old.dtype, copy=None if borrowed else True)
         if target is None or target.is_fully_addressable:
-            return jax.device_put(host, placement)
+            return jax.device_put(host, target)
         from dew.distributed.host import put
 
-        landed = put(host, target)
-        return landed if placement is target else jax.device_put(landed, placement)
+        return put(host, target)
     if _apart(new, target):
-        # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies, and
-        # its layout is taken on its devices.
+        # Across device sets, or orders of one: the leaf moves in the served dtype, cast where it lies.
         assert isinstance(target, jax.sharding.Sharding), "a leaf lies apart from a placement it names"
         cast = new if new.dtype == old.dtype else new.astype(old.dtype)
-        there = moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
-        return there if placement is target else jax.device_put(there, placement)
+        return moved(cast, target, phase="reloaded weights", borrowed=borrowed or cast is not new)
     if new.dtype == old.dtype:
-        return jax.device_put(new, placement, may_alias=None if borrowed else False)
-    return _cast_into(jnp.dtype(old.dtype), placement)(new)
+        return jax.device_put(new, target, may_alias=None if borrowed else False)
+    return _cast_into(jnp.dtype(old.dtype), target)(new)
 
 
 def _apart(leaf: jax.Array, target: jax.sharding.Sharding | None) -> bool:
@@ -373,11 +382,11 @@ def _made_on_host(arrays: Sequence[np.ndarray], making: _Making, dtype: np.dtype
 
 
 @functools.cache
-def _cast_into(dtype: np.dtype, placement: Format | jax.sharding.Sharding | None,
+def _cast_into(dtype: np.dtype, placement: jax.sharding.Sharding | None,
                making: _Making = _ITSELF) -> Callable:
     """A leaf made of a call's arrays as `making` states (`_made`), one array's own values by default, in
-    `dtype`, in one program whose output lies on `placement` (its layout where a `Format`): the values written
-    once, where the served leaf lies, compiled through Dew's compile point."""
+    `dtype`, in one program whose output lies on `placement`: the values written once, where the served leaf
+    lies, compiled through Dew's compile point."""
     from dew.nn.kernels import options
 
     return options.answering(functools.partial(_cast, making=making, dtype=dtype), out_shardings=placement)
@@ -388,26 +397,39 @@ def _cast(*arrays: jax.Array, making: _Making, dtype: np.dtype) -> jax.Array:
     return _made(arrays, making, dtype)
 
 
-def laid_formats(variables: Variables, formats: Variables | None) -> Variables | None:
-    """The format each leaf of `variables` lies in where `formats` names one, as placed (its layout's tiling
-    stated, which a format asked for leaves to the compiler): what a reload reads its destinations from, so a
-    borrowed leaf already lying so stays where it lies."""
-    if formats is None:
-        return None
-    structure = jax.tree.structure(variables)
-    forms = structure.flatten_up_to(formats)
-    return structure.unflatten([None if form is None else leaf.format
-                                for leaf, form in zip(jax.tree.leaves(variables), forms, strict=True)])
-
-
-def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
-             formats: Variables | None = None) -> Variables:
+def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
     """Place a packed tree after its original layers were checked (`checked`), each leaf cast as it is
-    written, once, into its `formats` entry where one is given (`serving_kernel.depth_formats`)."""
+    written, once."""
     leaves, structure = jax.tree.flatten(served)
-    forms = [None] * len(leaves) if formats is None else structure.flatten_up_to(formats)
-    return structure.unflatten([_placed(new, old, borrowed, form) for new, old, form in
-                                zip(jax.tree.leaves(incoming), leaves, forms, strict=True)])
+    return structure.unflatten([_placed(new, old, borrowed) for new, old in
+                                zip(jax.tree.leaves(incoming), leaves, strict=True)])
+
+
+TURN = 1e-4
+"""Seconds a thread that serves waits for Python's lock while programs compile behind it (`_yielding`), in
+place of the interpreter's own 5 ms (`sys.getswitchinterval`)."""
+
+_compiling_behind: list[float] = []
+"""The interpreter's own switch interval, once for each compile behind a server's steps now running."""
+_turns = threading.Lock()
+
+
+@contextlib.contextmanager
+def _yielding() -> Iterator[None]:
+    """Within it a thread that waits for Python's lock is given it within `TURN`. A trace is Python that never
+    waits, and a step gives the lock up at each call of the device's and each read of it: at the
+    interpreter's own interval the step waited up to 5 ms at every one of them while a program traced behind
+    it, the device idle."""
+    with _turns:
+        _compiling_behind.append(_compiling_behind[0] if _compiling_behind else sys.getswitchinterval())
+        sys.setswitchinterval(min(TURN, _compiling_behind[0]))
+    try:
+        yield
+    finally:
+        with _turns:
+            own = _compiling_behind.pop()
+            if not _compiling_behind:
+                sys.setswitchinterval(own)
 
 
 def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager], compiling: Callable[[], T],
@@ -416,7 +438,8 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     the caller's context, its trace-affecting states and logical axes among it
     (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), and in the server's own
     (`context`), so a program it compiles behind is the one a step traces; its compiles take their slots
-    after any a step waits on, until one waits on their outcome (`compiling.Behind`). As on the foreground
+    after any a step waits on, until one waits on their outcome (`compiling.Behind`), and its Python yields
+    to the thread that serves (`_yielding`). As on the foreground
     path the work owns its compilation batch, so it can measure it and try smaller shapes before returning.
     Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
     agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
@@ -433,7 +456,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
 
     def compiled() -> None:
         try:
-            with (enter(), context(), behind(settled_by),
+            with (_yielding(), enter(), context(), behind(settled_by),
                   contextlib.nullcontext() if stream is None else agreeing_apart(stream)):
                 outcome = compiling() if stream is None else agreed(f"the work of {name}", compiling)
         except BaseException as failure:

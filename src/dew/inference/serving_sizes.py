@@ -18,7 +18,16 @@ from flax import linen as nn
 from dew.inference.serving_caches import SHARED_PAGES_FROM
 from dew.inference.serving_kernel import AdmittedSize, Held, Piece, Placement
 from dew.inference.serving_moves import held_by_all
-from dew.inference.serving_rows import PagedRows, Row, Rows, admission_counts, call_writes
+from dew.inference.serving_room import Waiting
+from dew.inference.serving_rows import (
+    NextPiece,
+    PagedRows,
+    Row,
+    Rows,
+    admission_counts,
+    admitted_writes,
+    call_writes,
+)
 from dew.inference.tasks import shape_bucket
 from dew.nn.protocols import WorksBySlot
 from dew.sampling.strategies import opening_acceptance
@@ -47,6 +56,7 @@ class StepSizes:
     share: int
     """The rows a step admits to each group of slots at most."""
     decode_steps: int
+    """The iterations a decoding call runs (`iterations`)."""
     reaches: bool
     """Whether a step computes less at a shorter reach (`reads_to_reach`)."""
     apart: bool
@@ -56,8 +66,8 @@ class StepSizes:
     repeatable: bool = False
     """Whether a step reads and runs what its rows take by the requests of its batch alone
     (`Server.from_task`), an admitting one every row, each size compiled as a step first needs it, none behind
-    the steps: else a step waits on no compile and runs a wider one already compiled, so the same requests run
-    other widths once more has compiled."""
+    the steps: else a step waits on no compile where a compiled one holds its rows, and its prompts run padded
+    or cut to that one (`stand_in`), so the same requests run other widths once more has compiled."""
 
     @property
     def whole(self) -> Held:
@@ -93,9 +103,14 @@ class StepSizes:
 
     @property
     def iterates(self) -> bool:
-        """Whether an admitting step runs more than its prompts' forward: a block's draft and verify, or
-        iterations after its first."""
-        return self.block > 1 or self.decode_steps > 1
+        """Whether an admitting step runs more than its prompts' forward: a block's draft and verify."""
+        return self.block > 1
+
+    def iterations(self, admitted: AdmittedSize | None) -> int:
+        """The iterations a call runs: a decoding one's `decode_steps`; one of a call that admits prompts, so
+        the slots fill at an iteration a call and a prompt's first token is read as it is drawn, whatever a
+        decoding call runs; none where it runs its prompts' pieces alone (`Dense.alone`)."""
+        return self.decode_steps if admitted is None else int(not admitted.alone)
 
     @property
     def continuing(self) -> bool:
@@ -136,10 +151,18 @@ class StepSizes:
             reach = self.reached(reach + 1)
         return [*found, self.capacity]
 
+    def scheduled(self, rows: int) -> int:
+        """The most tokens a step's blocks feed each of `rows` seated rows (`Speculative.schedule`)."""
+        plan = self.rows.placement.plan
+        return 1 if plan is None else plan.scheduled(rows)
+
     def widths(self) -> list[int]:
-        """The tokens a step's blocks feed a row, each as wide as some deepest row drafts (`width`)."""
-        return [self.block] if self.opening is None else sorted(
-            {self.width(deepest) for deepest in range(1, self.block + 1)})
+        """The tokens a step's blocks feed a row: as wide as some deepest row drafts (`width`), or as some
+        count of rows is `scheduled`."""
+        plan = self.rows.placement.plan
+        deep = [self.block] if self.opening is None else range(1, self.block + 1)
+        most = [self.block, *(() if plan is None else (block for _, block in plan.schedule))]
+        return sorted({min(self.width(deepest), block) for deepest in deep for block in most})
 
     def _least(self, needed: Held, compiled: Iterable[Iterable[Sequence[int]]]) -> Held:
         """What a step reads and runs: what its rows take, `needed`, where every process has `compiled` that
@@ -155,13 +178,14 @@ class StepSizes:
     def needed(self, said: Sequence[Mapping], admitted: AdmittedSize | None = None) -> Held:
         """What the rows of every process, as each `said`, take of the next call: the slots they hold once it
         runs, the tokens its deepest feeds and the rows up to the highest, each as its own bucket (`reached`,
-        `width`, `run`); of a step that runs the `admitted` pieces alone, which feeds no row, the plan's whole
-        block and every row."""
+        `width`, `run`), the tokens as many as the plan gives that many rows at most (`scheduled`); of a step
+        that runs the `admitted` pieces alone, which feeds no row, the plan's whole block and every row."""
         reach = self.reached(max(held["reach"] for held in said)) or self.capacity
         if admitted is not None and admitted.alone:
             return self.whole._replace(slots=reach)
-        return Held(reach, self.width(max(held["deepest"] for held in said)),
-                    self.run(max(held["rows"] for held in said)))
+        tokens = min(self.width(max(held["deepest"] for held in said)),
+                     self.scheduled(sum(held["running"] for held in said)))
+        return Held(reach, tokens, self.run(max(held["rows"] for held in said)))
 
     def read_to(self, said: Sequence[Mapping], *, counted: bool) -> Held:
         """What the next decoding step reads and runs (`_least`). A step that runs rows at their own counts of
@@ -197,16 +221,27 @@ class StepSizes:
             self.decoding(held, counted=size.counted), alone=size.alone,
             continuing=self.continuing or (not self.apart and size.piece.continues))
 
-    def piece(self, spans: Sequence[tuple[int, int, int]]) -> Piece:
+    def piece(self, spans: Sequence[tuple[int, int, int]], through: int = 0) -> Piece:
         """What sizes the step that prefills each of `spans`, a prompt's tokens `(start, end)` a row and the
-        most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket."""
+        most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket;
+        and pieces that go on from those, up to the token `through`, where one is given."""
         width = max((min(shape_bucket(end - start, LEAST_PIECE), self.capacity,
                          most if end - start <= most else self.capacity) for start, end, most in spans),
                     default=0)
-        goes_on = any(start for start, _, _ in spans)
+        goes_on = through > 0 or any(start for start, _, _ in spans)
         if not self.apart:
             return Piece(width, continues=goes_on and not self.continuing)
-        return Piece(width, self.apart_slots(max(end for _, end, _ in spans)) if goes_on else width, goes_on)
+        if not goes_on:
+            return Piece(width, width)
+        return Piece(width, self.apart_slots(max(through, *(end for _, end, _ in spans))), continues=True)
+
+    def waiting(self, pieces: Sequence[NextPiece]) -> Waiting:
+        """What a program takes to prefill `pieces`, the next of their prompts (`stand_in`)."""
+        spans = [(piece.start, piece.end, piece.most) for piece in pieces]
+        return Waiting(max(piece.end - piece.start for piece in pieces),
+                       max(piece.least - piece.start for piece in pieces),
+                       self.piece(spans, max(piece.length for piece in pieces)),
+                       all(piece.final for piece in pieces))
 
     def apart_slots(self, end: int) -> int:
         """The slots of each row a prefill on a mesh of its own runs over whose pieces end by `end`; 0 where
@@ -229,7 +264,7 @@ class StepSizes:
         any_counted = any(row.passes is not None for row, _ in rows)
         counts = admission_counts(most, share)
         placement = self.rows.placement
-        writes = call_writes(self.decode_steps, placement.plan, admitting=True, mixed=placement.mixed)
+        writes = admitted_writes(placement.plan, mixed=placement.mixed)
         pieces = {piece for _, held in rows for piece in held}
         sizes: dict[AdmittedSize, set[Held]] = {}
         for row, held in rows:

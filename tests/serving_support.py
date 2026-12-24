@@ -103,11 +103,13 @@ def flow_task(kind: str) -> TextGeneration:
     says: its draws hang on every key, state and score they read, as those of a small model just drawn do on
     little but the token before, and a drafter's on what it proposes. Speculative: two prediction
     depths (`depths`, `priced` where a row drafts as deep as it pays), a stack of recurrent and attention
-    layers with one (`hybrid depths`), a block drafter's (`drafter`), and a loop's first passes (`loop`), of
+    layers with one (`hybrid depths`), a block drafter's (`drafter`; `ring drafter`, one of whose layers keeps
+    each row's last few places in a ring of its own), and a loop's first passes (`loop`), of
     recurrent and attention layers too (`looped hybrid`, whose rows a stop ends)."""
     from model_support import decoder, initialized, moved
     from speculative_support import longrope_drafter
 
+    from dew.nn.block_draft import MarkovBlockDraft
     from dew.quantization import Quantization
 
     plain, looped = decoder().clone(max_seq_len=128), {"loop": Loop(3, step_norm=False)}
@@ -116,6 +118,9 @@ def flow_task(kind: str) -> TextGeneration:
         "depths": lambda: plain.clone(num_nextn_predict_layers=2),
         "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
         "drafter": lambda: longrope_drafter().clone(rope_scaling=None),
+        "ring drafter": lambda: plain.clone(block_draft=MarkovBlockDraft(
+            layers=2, num_heads=2, num_kv_heads=2, head_dim=8, mlp_features=32, block_size=3, taps=(0, 1),
+            markov_rank=4, rope_theta=1e4, norm_eps=1e-6, local_layers=(0,), window=6)),
         "loop": lambda: plain.clone(**looped), "looped hybrid": lambda: hybrid_model().clone(**looped),
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
             experts=4, top_k=2, dispatch="global")),
@@ -123,8 +128,9 @@ def flow_task(kind: str) -> TextGeneration:
         "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_layers=2)}
     models["priced"] = models["depths"]
     model = models.get(kind, lambda: plain)()
-    plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "experts": {}, "loop": {"draft_passes": 2},
-            "looped hybrid": {"draft_passes": 2}, "priced": {"block": 6, "price": 0.4}}.get(kind)
+    plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},
+            "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
+            "priced": {"block": 6, "price": 0.4}}.get(kind)
     policy = alternating() if kind == "guided" else Sampling(
         eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0,
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
@@ -255,11 +261,13 @@ def assert_flows(flow: Flow) -> Server:
                     with compiled_on_this_thread() as met:
                         for step in range(flow.idle):
                             server.step()
-                            assert server.steps == 0 and not any(ticket.tokens for ticket in tickets)
+                            assert not any(ticket.tokens for ticket in tickets)
+                            # One prepared for none runs them in the step its last piece takes, which draws.
+                            assert server.steps == 0 or not flow.prepared
                             if step == 0:
                                 met.clear()
                         server.step()
-                    assert server.steps == server.decode_steps
+                    assert server.steps == 1 or not flow.prepared
                     # A server's first step compiles what every piece of its first prompt runs.
                     assert not met, met
                 # A step that runs draws a token at least, some again after a preemption.
