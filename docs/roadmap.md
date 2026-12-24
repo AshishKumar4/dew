@@ -64,7 +64,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P0 findings. [16800]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
-- The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
+- The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353, 20013]
 - Other findings. [17597]
 
 ## RL and serving
@@ -97,7 +97,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406, 19381, 19469]
 - P0 findings. [16588]
-- Final post18 native wheels and Python correction. [19945, 19990]
+- Final post18 native wheels and Python correction. [19945]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
