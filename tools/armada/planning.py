@@ -198,7 +198,8 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
                 if found is not None:
                     place, exact = ci.row(python, name, group), found[0]
                     if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
-                            python, place, each, exact["row"], token):
+                            python, place, each, exact["row"], token,
+                            mains=os.environ.get(ci.run_keys.HELD_TO_MAIN) == "1"):
                         misses[each_row].insert(0, "this commit needs its own prepare baseline")
                         continue
                     if impact is not None and not ci.invocation.SITE.fullmatch(group):
@@ -499,13 +500,19 @@ def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str |
 
 
 def hit_row(python: str, place: str, record: dict, held: str, token: str,
-            named: dict[str, tuple[str, str]] | None, *, until: float | None = None) -> dict | None:
-    if ci.prepared_row(place) and not ci.run_keys.has_prepare_baseline(
-            python, place, held, record["row"], token, until=until):
+            named: dict[str, tuple[str, str]] | None, *, until: float | None = None,
+            kept: str | None = None) -> dict | None:
+    """Green record `record`'s row, reused; None for a dry prepare's whose baseline is not this commit's. One
+    its plan kept, in the epoch named `kept`, may hold main's (`has_prepare_baseline`): it says that epoch,
+    which must still stand as the controller publishes the baseline for this commit."""
+    prepared = ci.prepared_row(place)
+    if prepared and not ci.run_keys.has_prepare_baseline(
+            python, place, held, record["row"], token, until=until, mains=kept is not None):
         return None
     if named is not None:
         named[record["row"]["name"]] = (held, record["key"])
-    return {**record["row"], "cached": record["key"]}
+    return {**record["row"], "cached": record["key"],
+            **({"prepare_epoch": kept} if prepared and kept is not None else {})}
 
 
 def reused(python: str, name: str, split: str, common: str, network: bool = False,
@@ -537,7 +544,7 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
                 found = None
             if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline,
                          lookup=(kept[0], token, reading), until=until):
-                return hit_row(python, place, found, kept[0], token, named, until=until)
+                return hit_row(python, place, found, kept[0], token, named, until=until, kept=current)
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
         # tasks alone check records against the resources of the real run.
