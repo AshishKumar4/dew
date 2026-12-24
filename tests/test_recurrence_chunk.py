@@ -963,7 +963,8 @@ def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone
     (`assert_forked_on_par`, check 1)."""
     from generation_support import interprets
 
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with generation.assumed("sm90" if interprets() else None):
         assert_forked_on_par('rime', hooks, ShapedAlike(functools.partial(narrowed_draw, hooks)),
                              f"rime {hooks} a forked call's documents on its route", seeds=8, alone=True)
 
