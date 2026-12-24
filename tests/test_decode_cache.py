@@ -136,9 +136,10 @@ def test_a_layer_that_works_over_each_cached_slot_works_over_its_rows_reach_alon
 @pytest.mark.parametrize("kind", ["latents", "attention"])
 def test_a_dense_server_steps_to_its_rows_reach_where_its_layers_work_over_each_slot(kind):
     """A server of dense rows twice as long as the least reach a step reads, prepared for its prompts: over
-    layers that work over each slot they are handed every step stops at the slots its rows reach (row
-    19466), over plain attention it compiles no such step; each request draws what it draws alone."""
-    from serving_support import assert_drawn_alone, served
+    layers that work over each slot they are handed every step stops at the slots its rows reach, once those
+    have compiled (row 19466), over plain attention it compiles no such step; each request draws what it
+    draws alone."""
+    from serving_support import assert_drawn_alone, narrowing, stepped, submitted
 
     from dew.inference import TextGeneration
     from dew.inference.serving import Server
@@ -146,10 +147,16 @@ def test_a_dense_server_steps_to_its_rows_reach_where_its_layers_work_over_each_
 
     model = selecting(kind, 2 * SHARED_PAGES_FROM, num_nextn_predict_layers=0)
     lone = TextGeneration(model, initialized(model), sampling=GREEDY)
-    server = Server.from_task(lone, slots=2, capacity=model.max_seq_len, admission=1, cache=DenseKV())
+    server = narrowing(Server.from_task(lone, slots=2, capacity=model.max_seq_len, admission=1,
+                                        cache=DenseKV()))
     requests = [(1 + np.arange(length, dtype=np.int32) % 7, budget) for length, budget in ((12, 8), (5, 6))]
     server.prepare([len(prompt) for prompt, _ in requests])
-    assert_drawn_alone(served(server, requests), lone, requests)
+    for _ in range(2):
+        server.programs.calls.clear()
+        tickets = submitted(server, requests)
+        while server.busy:
+            stepped(server)
+        assert_drawn_alone(tickets, lone, requests)
     reaches = {call.placement.reach for call in server.programs.calls.values()}
     assert reaches == {None if kind == "attention" else SHARED_PAGES_FROM}
 

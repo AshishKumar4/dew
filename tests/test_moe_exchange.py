@@ -1492,7 +1492,9 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
 def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
     """Expert ids a router writes as int16 (`moe.capacity_positions`' queue of a sequence's slots), compiled
     for a B300: their sort keys them unsigned (`moe.expert_order`), which XLA runs as one CUB radix sort over
-    the slots, never the bitonic network a signed 16-bit key ran (row 16639)."""
+    the slots, never the bitonic network a signed 16-bit key ran (row 16639); each expert's slots are counted
+    in the sorted ids (`ExpertOrder.runs`), so the program's one scatter writes the slots' places, and no loop
+    searches the ids a step at a time (row 19915)."""
     from kernel_compile import lowered_for
 
     from dew.nn.moe import capacity_positions
@@ -1502,7 +1504,8 @@ def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
     compiled = lowered_for(lambda ids: capacity_positions(ids, 256, 1.0)[0], (indices,), "sm103").compile()
     held = hlo_instructions(compiled).values()
     assert [each for each in held if each.target.startswith("xla.gpu.ext.cub_sort")]
-    assert not [each for each in held if "sort" in {each.op, *each.fused}]
+    assert not [each for each in held if "sort" in {each.op, *each.fused} or each.op == "while"]
+    assert len([each for each in held if each.op == "scatter"]) == 1, [each.op for each in held]
 
     # Row 17826: Explicit sequence-sharded int16 routing sorts each shard with CUB radix sort and gathers only
     # `[shards, rows, experts]` counts rather than full `[rows, length, top_k]` indices.

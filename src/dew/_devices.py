@@ -136,15 +136,36 @@ def deviceless(device) -> bool:
     return device.client.runtime_type == "compile_only_runtime"
 
 
+RIME_PLATFORMS = ('rime_cuda',)
+"""The platforms of Rime's PJRT plugins, which compile StableHLO to plans of their own, not XLA."""
+
+CUDA_LOWERINGS = ('cuda', *RIME_PLATFORMS)
+"""The platforms JAX lowers programs for that run on a CUDA GPU: XLA's CUDA backend's, and Rime's PJRT
+plugin's (`rime_cuda`), which compile the same programs (`on_cuda`)."""
+
+
+def on_cuda[T](branch: T) -> dict[str, T]:
+    """`branch` for each platform of `CUDA_LOWERINGS`, as `jax.lax.platform_dependent` takes branches by
+    name: one branch, which JAX joins for both."""
+    return dict.fromkeys(CUDA_LOWERINGS, branch)
+
+
+def is_gpu(platform: str) -> bool:
+    """Whether devices of `platform` are GPUs: XLA's (`gpu`, CUDA's and ROCm's) or Rime's PJRT plugin's for
+    CUDA (`rime_cuda`)."""
+    return platform == 'gpu' or platform in RIME_PLATFORMS
+
+
 def _lowering_target(device) -> tuple[str | None, str | None]:
     """JAX lowering platform and, only for CUDA, its numeric compute capability.
 
     This is the PJRT boundary: concrete devices have a client; abstract devices do not.
     Both can carry a backend-specific architecture: CUDA's ``major.minor`` or ROCm's ``gfx...``.
-    A generic GPU with neither fact has no identified lowering platform.
+    A generic GPU with neither fact has no identified lowering platform. Rime's PJRT plugin for CUDA
+    lowers for its own name (`rime_cuda`).
     """
     platform = device.platform
-    if platform not in ('gpu', 'cuda'):
+    if platform not in ('gpu', 'cuda', 'rime_cuda'):
         return platform, None
     if platform == 'gpu':
         version = str(getattr(getattr(device, 'client', None), 'platform_version', '')).lower()
@@ -155,7 +176,7 @@ def _lowering_target(device) -> tuple[str | None, str | None]:
         platform = 'cuda' if 'cuda' in version else None
     arch = getattr(device, 'compute_capability', None)
     if isinstance(arch, str) and re.fullmatch(r'[0-9]+\.[0-9]+', arch):
-        return 'cuda', arch
+        return platform or 'cuda', arch
     if platform is None and ((isinstance(arch, str) and arch.startswith('gfx'))
                              or device.device_kind.startswith('gfx')):
         return 'rocm', None
