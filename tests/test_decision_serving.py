@@ -551,7 +551,8 @@ def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
     a peer's vote beside its own): a peer whose part is not held has the pool fill, this process keeping the
     part it holds; a peer whose pass continues no part, or runs over none, has it continue its held part
     still and pad the whole pass the peer's rows run at the pool's shape, a peer over no part filling nothing
-    (one fill, this process's first, among three continuations and three padded passes). Each answers as a
+    (one fill, this process's first, among three continuations and three padded passes), and a fill a peer's
+    miss asks padded where this process holds its part. Each answers as a
     server keeping none does (rows 19871, 19896, 19897, 19931, 19932: a pool's server kept none, then one peer
     over no part discarded every process's held part, then filled them again every pass)."""
     task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
@@ -563,8 +564,9 @@ def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
     answers = [asked_one(server, TICKET, name) for name in ("team", "team", "urgent")]
     alone = [asked_one(plain, TICKET, name)[0] for name in ("team", "team", "urgent")]
     assert [computed for _, computed in answers] == [1, 1, 1]
+    # A fill another process's miss asks takes this one's held part in no call: its first miss alone fills.
     passes = sum(value for name, value in server.metrics().items() if name.endswith("/passes"))
-    assert peer != "over no part" or passes == 7, server.metrics()
+    assert passes == {"holds no part": 4, "continues none": 7, "over no part": 7}[peer], server.metrics()
     for (answer, _), want in zip(answers, alone, strict=True):
         assert_rows_near(np.asarray(_numbers([answer])), np.asarray(_numbers([want])), peer, scaled=1e-5)
 
