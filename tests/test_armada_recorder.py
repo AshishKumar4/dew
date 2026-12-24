@@ -442,7 +442,7 @@ def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(c
     assert reusable_now(ci, tests) == [False, False]
 
     def keep(each: dict, since: float) -> tuple[list[dict], dict[str, int]]:
-        return ci.run_keys.keep([each], ci.shared, ci.pinned_classes(), since)
+        return ci.run_keys.keep([each], ci.shared, ci.reused_classes(), since)
 
     planned_at = time.time()
     for other in ({"common": "0" * 64}, {"stated": {}}, {"beside": {"dist": "0" * 64}}):
