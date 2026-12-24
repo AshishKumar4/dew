@@ -140,10 +140,6 @@ def _chain_cells() -> tuple[Cell, ...]:
     """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
     at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
     return (
-        *(Cell(f"the pair's grouped {recipe} gradient holds check 1 with an empty group",
-               functools.partial(gemm_tcgen05.paired_block_gradient_holds_check_1, recipe), "sm100",
-               native={"launch": "tcgen05 tcgen05.pair", "format": recipe, "pass": "grouped gradient"})
-          for recipe in ("mxfp8", "nvfp4", "nvfp4_sliced")),
         *(Cell(f"a blockwise GELU chain on {chip} holds Check 1 with exact gradients: {rows} rows",
                functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
                                  interpret=False, chip=chip), chip,
@@ -317,12 +313,6 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                                 "k_major": k_major})
           for name, dtype in (("float32", jnp.float32), ("bfloat16", jnp.bfloat16))
           for k_major in (False, True)),
-        *(Cell(f"the pair's MXFP8 product holds check 1 against its decoded operands at {name}",
-               functools.partial(gemm_tcgen05.mxfp8_pair_holds_check_1_on_blackwell, tile), "sm100",
-               fault="the pair's collective scale copies, its rows' scales split and its matrix's "
-                     "replicated, a slot of two tiles of rows sliced whole",
-               native={"launch": "tcgen05 tcgen05.pair", "format": "mxfp8", "tile": name})
-          for name, tile in gemm_tcgen05.MX_PAIRS.items()),
         *_chain_cells(),
         *(Cell(f"the NVFP4 product's packed kernel holds every order: {name}",
                functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, "packed"),

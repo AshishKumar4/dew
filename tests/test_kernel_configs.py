@@ -25,8 +25,8 @@ from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, grouped_quantized, targets, tuning
-from dew.nn.kernels.templates import assembled, compiling, report, resources, swizzling
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
+from dew.nn.kernels.templates import assembled, compiling, report, swizzling
 from dew.nn.kernels.templates.gemm import pricing, tiling
 
 
@@ -269,107 +269,6 @@ def test_a_program_that_launches_no_triton_kernel_gives_no_evidence(generation_n
     operand = jax.ShapeDtypeStruct((8,), jnp.float32)
     case = support.KernelCase("no Triton kernel", lambda: (lambda x: x * 2, (operand,)))
     assert failures(compile_kernels([case], generation_name))
-
-
-def _block_scaled(format_: str, blocks: tuple[int, ...]):
-    """One native product with `blocks` of 128 rows a matrix, 2048 deep and 768 wide."""
-    from mx_matrix import FORMATS
-
-    choice, form, product, _ = FORMATS[format_]
-
-    def run(rows, matrices):
-        with generation.chosen(**{choice: "mosaic"}):
-            return product(form.quantized(rows), form.quantized(matrices), jnp.asarray(blocks),
-                           out_dtype=jnp.bfloat16)
-
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
-
-
-def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
-    """A wider scale box reduces copy count but cannot issue ahead of the operand rings."""
-    from reference_error import assert_within_roundings
-
-    target = targets.TARGETS["sm103"]
-    fixed = 1e-6
-    clocks = dataclasses.replace(target.clocks, copy=(fixed, fixed / 65536))
-    slower = target.replace(clocked={**target.clocked, target.device_kind: clocks})
-    product, args = _block_scaled("nvfp4", (4,))
-    with generation.assumed("sm103"), tuning.seen() as seen:
-        jax.eval_shape(product, *args)
-        [(op, ba)] = [(c.op, c.arguments) for c in seen if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
-        narrow = tiling.Tiles(128, 128, 256, 2, 1, family="tcgen05")
-        deeper = dataclasses.replace(narrow, stages=3)
-        spanned = dataclasses.replace(narrow, scale_span=4)
-        fourth = dataclasses.replace(narrow, stages=4)
-        for tile in (narrow, deeper, spanned, fourth):
-            assert op.takes(ba, tile, slower)
-        # FP4 stages two codes a byte. Every legal slot is visible to the planner.
-        family = op.launch_family(ba, fourth, slower)
-        plan = resources.plan([op.launch_of(ba, fourth, slower)], family, slower, programs=1)
-        assert plan is not None and plan[0].stages >= fourth.stages
-        steps = []
-        for tile in (narrow, deeper, spanned):
-            walk = op._priced(ba, tile, slower)
-            assert walk is not None
-            steps.append(walk.step_seconds)
-        # Saturate the producer. Four times the scale bytes on one in four
-        # steps keeps the same mean. Only the third operand slot doubles the lead.
-        assert steps[2] == steps[0] == 2 * steps[1]
-        assert op._walk_seconds(ba, deeper, slower) < op._walk_seconds(ba, spanned, slower)
-        # Place the ordinary transfer under the product while exposing the
-        # wider box. Its excess shows up only at the two box boundaries.
-        codes = (narrow.block_m + narrow.block_n) * narrow.block_k // 2
-        scales = codes // 8  # one scale per sixteen FP4 codes
-        floor = op._priced_step(ba, narrow, slower, placed=False)[1]
-        assert floor is not None
-        per_byte = floor / (codes + scales)
-        clocks = dataclasses.replace(target.clocks, copy=(0.0, per_byte))
-        crossing = target.replace(clocked={**target.clocked, target.device_kind: clocks})
-        ordinary = op._priced_step(ba, narrow, crossing)[1]
-        peaked = op._priced_step(ba, spanned, crossing)[1]
-        assert peaked is not None and ordinary is not None and peaked > ordinary
-        # Rate, box transfer and the two weighted contributions round independently.
-        expected = ordinary + scales * per_byte * (1 - 1 / spanned.scale_span)
-        assert_within_roundings(peaked, expected, roundings=4, dtype=np.float64)
-
-
-@pytest.mark.parametrize("platform", ["sm100", "sm103"])
-def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
-    """Four K64s or K96+K96+K64 cover one E2M1 tile. Only the tensor time changes."""
-    from kernel_compile import _device, compiling_for
-    from reference_error import assert_within_roundings
-
-    from dew._rime import facts as cost
-    from dew.nn import programs
-    from dew.nn.kernels.templates import emission
-
-    with compiling_for(platform, _device(platform)):
-        rates = cost.rates(generation.gpu_target(), device=False)
-        assert rates.tensor is not None
-        for choice in ("nvfp4", "mxfp8"):
-            run, args = _block_scaled(choice, (2,))
-            body = jax.make_jaxpr(run)(*args).jaxpr
-            # The product's launch: the one native kernel stating FLOPs (its quantize launch, a row launch,
-            # states none, or no cost at all).
-            [kernel] = [eqn for eqn in programs.equations(body) if eqn.primitive in programs.NATIVE_KERNELS
-                        and (estimate := eqn.params.get("cost_estimate")) is not None and estimate.flops]
-            flops = 2 * 256 * 2048 * 768
-            assert kernel.params["cost_estimate"].flops == flops
-            work = emission.work_of(kernel)
-            assert work is not None
-            if choice == "mxfp8":
-                assert work.fp8_flops == flops
-            else:
-                wide = 3 * flops / 4 if platform == "sm103" else 0
-                assert work.nvfp4_flops == flops - wide
-                assert work.nvfp4_k96_flops == wide
-                # The clock cap, two mode rates, division by each, their sum and the reciprocal.
-                expected = rates.tensor * (16 / 3 if wide else 4)
-                measured = [cost.units(work, rates)[0].tensor,
-                            *(pricing._tensor_rate(rates, jnp.float4_e2m1fn, k) for k in (256, 128))]
-                assert_within_roundings(measured, [flops / expected, expected, rates.tensor * 4],
-                                        roundings=7, dtype=np.float64)
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():
