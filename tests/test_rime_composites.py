@@ -1600,12 +1600,15 @@ def _fused_decode_operands(tokens: int | None) -> tuple:
 
 @NATIVE_RIME
 @COMPILES_ON_CPU
+@pytest.mark.parametrize("delta", [True, False], ids=["delta rule", "linear rule"])
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
-def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
-    """The chunked delta rule's forward and backward (`rime_delta.local_rule`) over a packed row's documents
-    (`PACKED_SPANS`' first tokens, its chunk table theirs) as a layer hands them over (bf16 queries, keys and
-    values, fp32 gates, decays and states, two value heads 64 wide reading one key head), lowered for an
-    sm103: each of its six launches compiles to Rime's native kernel, none spilling."""
+def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta):
+    """The chunked delta rule's forward and backward (`rime_delta.local_rule`), or the linear rule's (its
+    write at its gate, no WY form), over a packed row's documents (`PACKED_SPANS`' first tokens, its chunk
+    table theirs) as a layer hands them over (bf16 queries, keys and values, fp32 gates, decays and states,
+    two value heads 64 wide reading one key head), lowered for an sm103: each of its launches (the delta
+    rule's six, the linear rule's states, output and two backward walks) compiles to Rime's native kernel,
+    none spilling."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import rime_delta
@@ -1626,16 +1629,18 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
     def trained(q, k, v, beta, h0, *decayed):
         def rule(q, k, v, beta, h0, *decayed):
             g = decayed[0] if decayed else None
-            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, segments=3, scale=width ** -0.5)
+            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, segments=3, scale=width ** -0.5,
+                                         delta=delta)
         outputs, pulled = jax.vjp(rule, q, k, v, beta, h0, *decayed)
         return pulled(outputs)
 
     lowered = lowered_for(trained, (keys, keys, values, gates, state, *decays), "sm103")
     names = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
-    assert names == sorted(f"recurrence_chunk_{name}" for name in ("wu", "h", "o", "wu_bwd", "bwd_dq_dh",
-                                                                    "bwd_wy_key")), names
+    launches = ("wu", "h", "o", "wu_bwd", "bwd_dq_dh", "bwd_wy_key") if delta else ("h", "o", "bwd_dq_dh",
+                                                                                     "bwd_wy_key")
+    assert names == sorted(f"recurrence_chunk_{name}" for name in launches), names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert len(native) == 6 and all(each.spills == 0 for each in native), native
+    assert len(native) == len(launches) and all(each.spills == 0 for each in native), native
 
 
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
