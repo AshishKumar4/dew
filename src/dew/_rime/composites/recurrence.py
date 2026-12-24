@@ -34,8 +34,9 @@ def _step_update_f32(h: jax.Array, q: jax.Array, k: jax.Array, v: jax.Array,
 
 def _recurrence_step_decomp(*operands: jax.Array, decay: str, delta_rule: bool, has_skip: bool,
                             has_state_in: bool, has_state_out: bool, has_active: bool = False,
-                            accurate: bool = False, uses_pdl: bool = False) -> CompositeOut:
-    del accurate, uses_pdl
+                            accurate: bool = False, uses_pdl: bool = False, inplace: bool = False
+                            ) -> CompositeOut:
+    del accurate, uses_pdl, inplace
     q, k, v = operands[:3]
     bsz, heads, dk = q.shape
     dv = v.shape[2]
@@ -60,8 +61,9 @@ def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
                     decay: str = "per_head", delta_rule: bool = True, has_skip: bool = False,
                     has_state_in: bool = True, has_state_out: bool = True,
                     has_active: bool = False, accurate: bool = False,
-                    uses_pdl: bool = False) -> CompositeOut:
-    """Emit `rime.recurrence_step` single-step decode update."""
+                    uses_pdl: bool = False, inplace: bool = False) -> CompositeOut:
+    """Emit `rime.recurrence_step` single-step decode update; `inplace`, its caller giving up the state it
+    reads, the next state written over it."""
     attrs: dict[str, bool | str] = {
         "decay": decay,
         "delta_rule": delta_rule,
@@ -70,6 +72,7 @@ def recurrence_step(q: jax.Array, k: jax.Array, v: jax.Array, *extra: jax.Array,
         "has_state_out": has_state_out,
         "accurate": accurate,
         "uses_pdl": uses_pdl,
+        "inplace": inplace,
     }
     if has_active:
         attrs["has_active"] = True
@@ -84,8 +87,9 @@ def recurrence_step_staged(*operands: jax.Array, meaning: Callable[..., tuple[ja
     the state `[B, Hv, Dk, Dv]`, the base-2 log decay, the write gate, the skip's `D`, the tokens' activity
     `[B, S]` int32, the gated norm's gate `[B, S, Hv, Dv]` and weight `[Dv]`, each where `attrs` state
     one), its results the output `[B, S, Hv, Dv]`, each token's state `[S, B, Hv, Dk, Dv]` and, with a
-    conv, history `[S, B, K - 1, C]`. Its decomposition is its caller's `meaning`, the decode step's own
-    arithmetic (`dew.nn.kernels.recurrence.steps`)."""
+    conv, history `[S, B, K - 1, C]`, or with `last_only` the last token's alone, with no token axis, the
+    state written over the one it reads where `inplace`. Its decomposition is its caller's `meaning`, the
+    decode step's own arithmetic (`dew.nn.kernels.recurrence.steps`)."""
     return _emit("rime.recurrence_step_staged", meaning, *operands, **attrs)
 
 

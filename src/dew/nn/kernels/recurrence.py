@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 
+from dew import _cache
 from dew._hashing import fmix32
 from dew.algebra.scan import Reads, turned
 from dew.nn.activations import logistic, silu
@@ -1074,12 +1075,11 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
     """`rime.recurrence_step_staged`'s form of a `call` under `hooks`, the output in `dtype` (the tokens'
     where None): its operands' dtype tags and its attributes (`rows_dispatch.StagedStep`), which its emission
     and its planner's admission read alike. None where those state none of the call: several tokens of which
-    it keeps the last's state alone (`last`, a verify's and a commit's), which Rime writes after each token,
-    or no output (a fold's, `outputs`), which Rime normalizes and writes all the same (a commit's state
-    written once a call and no output, row 19341, waits on forms keeping the last state alone and the output
-    none); an update Rime's step does not take (`_rime_update`), a conv's activation other than a silu, a
-    gated norm other than a head's of a silu gate, unrounded, read back in the tokens' dtype or not at all,
-    or operands and an output of other dtypes than the tokens', which Rime reads and writes in one."""
+    it keeps the last's state alone (`last`, a verify's and a commit's) or no output (a fold's, `outputs`),
+    the template's launches, which write the state once a call (row 19341); an update Rime's step does not
+    take (`_rime_update`), a conv's activation other than a silu, a gated norm other than a head's of a silu
+    gate, unrounded, read back in the tokens' dtype or not at all, or operands and an output of other dtypes
+    than the tokens', which Rime reads and writes in one."""
     from dew._rime.rows_dispatch import StagedStep
 
     conv, norm = hooks.conv, hooks.output
@@ -1105,7 +1105,7 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
         1.0 if hooks.scale is None else hooks.scale)
     form = StagedStep(io_tag, state_tag, _rime_decay(hooks), hooks.delta, hooks.skip, call.active,
                       hooks.l2norm, float(scale), state_tag == 'bf16',
-                      generation.numerics().forms == "accurate")
+                      generation.numerics().forms == "accurate", last_only=last)
     if conv is not None and call.taps is not None:
         form = dataclasses.replace(
             form, hist_dtype=hist_tag, taps_dtype=taps_tag, cbias_dtype=bias_tag if conv.bias else None,
@@ -1137,12 +1137,12 @@ def _rime_staged(hooks: Hooks, call: _StagedCall | None, dtype, *, last: bool,
     return form if planned else None
 
 
-def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype, last: bool,
-                       outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
+def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype, outputs: bool,
+                       in_place: bool = False) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launch of one shard's tokens through `rime.recurrence_step_staged` in its `form`
     (`_rime_staged`): the gates formed first in fp32 (`log_gates`), the decay base 2, then the conv, the l2
     norm, each update and the gated norm in its one launch, the state and the history after each token, or
-    after the last alone (`last`)."""
+    after the last alone (`last`), that state written over the one it steps where `in_place`."""
     from dew._rime import composites
 
     given = read(hooks, operands)
@@ -1150,12 +1150,9 @@ def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtyp
     log_g, beta = log_gates(hooks, given, jnp.float32, active)
     out, states, *histories = composites.recurrence_step_staged(
         *_staged_operands(hooks, given, log_g, beta, active),
-        meaning=functools.partial(_staged_meaning, hooks), **form.attrs())
+        meaning=functools.partial(_staged_meaning, hooks), inplace=in_place, **form.attrs())
     del dtype  # The tokens' own, as its form states (`_rime_staged_form`).
-    held = histories[0] if histories else None
-    if last:
-        states, held = states[-1], None if held is None else held[-1]
-    return out if outputs else None, held, states
+    return out if outputs else None, histories[0] if histories else None, states
 
 
 def _staged_names(hooks: Hooks, *, active: bool) -> list[str]:
@@ -1180,17 +1177,18 @@ def _staged_operands(hooks: Hooks, given: dict, log_g, beta, active) -> list[jax
             for name in _staged_names(hooks, active=active is not None)]
 
 
-def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, **form) -> tuple[jax.Array, ...]:
+def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_only: bool,
+                    **form) -> tuple[jax.Array, ...]:
     """`rime.recurrence_step_staged`'s decomposition, of its operands (`_staged_operands`): `step_reference` a
     token at a time (`_in_turn`) of the gates as Rime takes them, the log decay base 2; its results Rime's,
-    the output, each token's state and, with a conv, history. Its other attributes state `hooks`' form
-    (`_rime_staged_form`)."""
+    the output, each token's state and, with a conv, history, or the last token's (`last_only`). Its other
+    attributes state `hooks`' form (`_rime_staged_form`)."""
     del form
     given = dict(zip(_staged_names(hooks, active=has_active), operands, strict=True))
     if 'log_decay' in given:
         given['log_decay'] = given['log_decay'] * jnp.float32(math.log(2.0))
     plain = dataclasses.replace(hooks, gates=None, rated=False, write_gate=False)
-    out, held, state = _in_turn(functools.partial(step_reference, plain), Step(**given))
+    out, held, state = _in_turn(functools.partial(step_reference, plain), Step(**given), last=last_only)
     assert out is not None, "a call with its outputs reads them"
     return (out, state) if held is None else (out, state, held)
 
@@ -1207,9 +1205,9 @@ def _tokened(operands: Step) -> Step:
 def _rime_staged_one(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype,
                      outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`step`'s launch of one shard's token through `rime.recurrence_step_staged`, a call of that token alone
-    (`_rime_staged_local`)."""
-    out, held, state = _rime_staged_local(hooks, form, _tokened(operands), dtype=dtype, last=True,
-                                          outputs=outputs)
+    (`_rime_staged_local`), its state in place where the program gives it up (`_donated`)."""
+    out, held, state = _rime_staged_local(hooks, form, _tokened(operands), dtype=dtype, outputs=outputs,
+                                          in_place=_donated())
     return None if out is None else out[:, 0], held, state
 
 
@@ -1223,8 +1221,17 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
                                operands.value.dtype, sm))
 
 
+def _donated() -> bool:
+    """Whether the program being traced gives up the states its tokens step
+    (`templates.recurrence.step.donated_state`): Rime's step then writes the next over the one it reads, as
+    the template's does, where written apart XLA copied it into the donated cache each step (row 14174). A
+    verify's tokens keep theirs, which its commit steps again."""
+    return _cache.DONATED_STATE.value > 0
+
+
 def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
-    """Run one shard's decode step through `rime.recurrence_step`."""
+    """Run one shard's decode step through `rime.recurrence_step`, its state in place where the program gives
+    it up (`_donated`)."""
     from dew._rime import composites
 
     given = read(hooks, local_operands)
@@ -1250,7 +1257,7 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
         local_operands.state, *extra, decay=_rime_decay(hooks), delta_rule=hooks.delta,
         has_skip=hooks.skip, has_state_in=True, has_state_out=True,
-        has_active=has_active, accurate=accurate)
+        has_active=has_active, accurate=accurate, inplace=_donated())
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
 
 
@@ -1271,15 +1278,14 @@ def _launched(hooks: Hooks, operands: Step, *, dtype, tokens: bool = False, last
         return _one_tap(hooks, hooks.conv, operands, given, dtype, outputs=outputs)
     use_rime = not tokens and outputs and kernel != 'step' and _rime_step_eligible(hooks, operands)
     if not (tokens or use_rime or kernel == 'step'):
-        staged = _rime_staged(hooks, _staged_call(hooks, _tokened(operands)), dtype, last=last,
+        staged = _rime_staged(hooks, _staged_call(hooks, _tokened(operands)), dtype, last=True,
                               outputs=outputs)
     assert kernel != 'rime' or use_rime or staged is not None, "the decode selector's Rime step takes it"
     if use_rime:
         launch = functools.partial(_rime_step_local, hooks, dtype=dtype)
     elif staged is not None:
-        launch = (functools.partial(_rime_staged_local, hooks, staged, last=last) if tokens
-                  else functools.partial(_rime_staged_one, hooks, staged))
-        launch = functools.partial(launch, dtype=dtype, outputs=outputs)
+        launch = functools.partial(_rime_staged_local if tokens else _rime_staged_one, hooks, staged,
+                                   dtype=dtype, outputs=outputs)
     else:
         family, interpret = mainloop.issued(jnp.float32)
         launch = functools.partial(functools.partial(template.steps, last=last) if tokens else template.step,

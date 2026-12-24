@@ -48,6 +48,14 @@ def task(sampling: Sampling, capacity: int) -> TextGeneration:
     return lone.bind(moved(lone.variables, jax.random.key(1), 0.3))
 
 
+@pytest.fixture
+def unshared() -> None:
+    """The process's compiled programs let go, for a test that holds, refuses or counts what its own server
+    compiles: every server of a model and shapes in a process runs one program
+    (`serving_kernel.decode_programs`), so a test before it in the same process may have compiled them all."""
+    options.release()
+
+
 def sizes_run(server: Server) -> list[AdmittedSize]:
     """The admissions `server`'s steps have run."""
     return [call.size for call in server.programs.calls.values() if call.size is not None]
@@ -359,6 +367,7 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     assert server.prefix_hits
 
 
+@pytest.mark.usefixtures("unshared")
 def test_a_server_stops_its_rows_and_frees_its_weights_while_a_larger_pool_compiles(crossover):
     """A server whose pool's next size still compiles behind its steps, that size's steps lowered and none
     done: rows withdrawn stop at the next step, which waits for no step's compile, though the program that
@@ -561,6 +570,7 @@ def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(cro
     assert_drawn_alone(tickets, lone, requests)
 
 
+@pytest.mark.usefixtures("unshared")
 @pytest.mark.mesh(devices=2)
 def test_a_pools_steps_run_the_rows_that_are_busy_and_move_the_last_ones_down():
     """Four drafted rows of a recurrent stack over a pool split between two groups, the first two ending long
@@ -753,6 +763,7 @@ def refused_for_memory(monkeypatch, refuses) -> tuple[type[Exception], dict]:
     return Refused, stated
 
 
+@pytest.mark.usefixtures("unshared")
 def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypatch):
     """Four prompts, on devices whose compiler refuses the step that takes them all for the devices' memory,
     as a TPU's does before the step runs: the server goes on with fewer at a time, each request drawing what
@@ -795,6 +806,7 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
     assert max(size.rows for size in sizes_run(server)) == 4
 
 
+@pytest.mark.usefixtures("unshared")
 def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch, crossover):
     """Devices whose compiler refuses every step of two prompts for their memory, where several steps compile
     together: a server prepares for prompts of two widths, one that has compiled nothing takes two prompts in
@@ -840,6 +852,7 @@ def test_a_server_that_has_served_prepares_every_count_of_rows():
     assert whole == {1, 2, 4, 8}
 
 
+@pytest.mark.usefixtures("unshared")
 @pytest.mark.parametrize("stated", [True, False], ids=["memory-stated", "none-stated"])
 def test_lone_prompts_after_a_burst_run_in_its_step_while_their_own_compiles(stated, monkeypatch):
     """Two prompts together, then two one after the other, each alone on the server: both run at once in the
@@ -872,6 +885,7 @@ def test_lone_prompts_after_a_burst_run_in_its_step_while_their_own_compiles(sta
     assert_drawn_alone(tickets, lone, turns)
 
 
+@pytest.mark.usefixtures("unshared")
 @pytest.mark.parametrize("served_first, then", [(40, 200), (200, 40)], ids=["cut", "padded"])
 def test_a_prompt_runs_in_a_compiled_step_of_another_width_while_its_own_compiles(
         served_first, then, monkeypatch):

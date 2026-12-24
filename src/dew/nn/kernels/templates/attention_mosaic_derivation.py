@@ -509,10 +509,8 @@ def scaled_calibrated_seconds(
     target: targets.GpuTarget, family: str, sched_seconds: float,
     metrics: Sequence[ForwardLaunchWork | BackwardLaunchWork],
 ) -> float:
-    """Scale scheduling-aware `sched_seconds` by the canonical `emission.quote_emitted` Layer 2 calibration
-    ratio only when Layer 2 calibration is active for `(target, family)` (rows 18913, 18914)."""
-    if not cost.calibration_active(target, family):
-        return sched_seconds
+    """Scheduling-aware `sched_seconds` scaled by what the same launches' quote (`emission.quote_emitted`,
+    calibrated as Rime quotes `family`) makes of their analytic price."""
     native = cost.quote_emitted(tuple(m.emitted for m in metrics), target)
     if native.seconds <= 0.0:
         return sched_seconds

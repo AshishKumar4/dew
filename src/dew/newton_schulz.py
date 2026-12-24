@@ -70,21 +70,22 @@ them all. A context every trace reads, so a trace kept outside the compile point
 (`dew.nn.kernels.options.trace_context`)."""
 
 class JoinedSet(NamedTuple):
-    """A set of stacks of one matrix shape and dtype an iteration traced joined, as a release parts it
-    (`joining`): the bytes one matrix of it holds on a device as joined (`joined_bytes`), the devices its
-    matrices spread over, and each stack's matrices, in the order `spread_stacks` takes them."""
+    """The stacks of one matrix shape and dtype an iteration traced, as a release parts them (`joining`): what
+    a device holds at most at once of their joined copies (`joined_bytes`) where they join `group` at a time,
+    for each group from one to all of them, priced off the very cut and kinds the iteration runs
+    (`spread_stacks`, `_spread_orthogonalized`'s even, uneven and alone)."""
 
-    matrix_bytes: int
-    devices: int
-    counts: tuple[int, ...]
+    held_at: tuple[int, ...]
+
+    @property
+    def stacks(self) -> int:
+        """The stacks of the shape: the most a group joins."""
+        return len(self.held_at)
 
     def held(self, group: int | None) -> int:
-        """What a device holds at most at once of the set's joined copies where it joins `group` stacks at a
-        time (all where None, `spread_stacks`): the largest join's share, a stack iterating alone none."""
-        size = group or len(self.counts)
-        joins = [self.counts[start:start + size] for start in range(0, len(self.counts), size)]
-        return max((-(-sum(join) // self.devices) * self.matrix_bytes for join in joins if len(join) > 1),
-                   default=0)
+        """What a device holds at most at once of the joined copies where `group` join at a time (all where
+        None or more)."""
+        return self.held_at[min(group or self.stacks, self.stacks) - 1]
 
 
 _JOINED: contextvars.ContextVar[list[JoinedSet] | None] = _cache.untraced(
@@ -289,33 +290,45 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         heads, apart = headed(matrices, width)
         stacks.append((heads, lambda done, back=back, apart=apart: back(apart(done))))
     done: list[jax.Array | None] = [None] * len(leaves)
-    sets = spread_stacks([stack for stack, _ in stacks], group)
+    heads = [stack for stack, _ in stacks]
+
+    def cut(members: Sequence[int]) -> _Cut:
+        # A set's spread and kinds, which its iteration runs and a release prices (`JoinedSet`).
+        lying, over = placed([heads[index] for index in members])
+        apart, within = (math.prod(mesh.shape[axis] for axis in named) for named in (lying, over))
+        work = ns_operands(heads[members[0]].dtype, preconditioning, algorithm)
+        moved = moved_in(heads[members[0]].dtype, work)
+        even = [index for index in members if not heads[index].shape[0] // apart % within]
+        # A stack whose matrices its devices divide and whose share is worth more than a join saves
+        # (`_joins`) iterates where it lies alone; the rest of them join.
+        alone = [index for index in even
+                 if not _joins(math.prod(heads[index].shape) * moved.itemsize, apart * within, steps)]
+        return _Cut(lying, over, apart, within, work, moved, alone,
+                    [index for index in even if index not in alone],
+                    [index for index in members if heads[index].shape[0] // apart % within])
+
     joined = None if stated else _JOINED.get()
-    for members in sets:
-        parts = [stacks[index][0] for index in members]
+    if joined is not None:
+        # Each shape's stacks priced at every group as its iteration would cut and spread them.
+        for alike in spread_stacks(heads, None):
+            shape = [heads[at] for at in alike]
+            held_at = tuple(joined_held_at(heads, [cut([alike[index] for index in part])
+                                                   for part in spread_stacks(shape, size)])
+                            for size in range(1, len(alike) + 1))
+            if any(held_at):
+                joined.append(JoinedSet(held_at))
+    for members in spread_stacks(heads, group):
+        parts = [heads[index] for index in members]
         if algorithm is not None and jnp.iscomplexobj(parts[0]):
             raise ValueError(f"ns_precision={algorithm.name} states real products, which a complex update's "
                              f"Newton-Schulz cannot take: state none, so it multiplies in complex64")
-        lying, over = placed(parts)
-        apart, within = (math.prod(mesh.shape[axis] for axis in named) for named in (lying, over))
-        work = ns_operands(parts[0].dtype, preconditioning, algorithm)
+        lying, over, apart, within, _, moved, alone, even, uneven = cut(members)
         # Keep a replica axis even for one replica: joining and slicing along the matrix axis leaves every
         # replica's matrices in place. Each moves in the dtype it iterates in where that is the narrower
         # (`moved_in`): a float32 update spread over eight H100s at fsdp 8 moved its matrices in float32 to
         # an iteration in bfloat16.
-        mine = {index: stacks[index][0].reshape(apart, -1, *stacks[index][0].shape[1:]).astype(
-            moved_in(parts[0].dtype, work)) for index in members}
-        even = [index for index in members if not mine[index].shape[1] % within]
-        uneven = [index for index in members if mine[index].shape[1] % within]
-        # A stack whose matrices its devices divide and whose share is worth more than a join saves
-        # (`_joins`) iterates where it lies alone; the rest of them join.
-        alone = [index for index in even if not _joins(mine[index], apart * within, steps)]
-        even = [index for index in even if index not in alone]
-        if joined is not None:
-            # A joined stack's share a device of the devices it spreads over: its replicas' and theirs.
-            joined.extend(JoinedSet(matrix_bytes(stacks[together[0]][0], work), apart * within,
-                                    tuple(stacks[index][0].shape[0] for index in together))
-                          for together in (even, uneven) if len(together) > 1)
+        mine = {index: heads[index].reshape(apart, -1, *heads[index].shape[1:]).astype(moved)
+                for index in members}
         spec = jax.sharding.PartitionSpec(lying or None, over or None)
         for together in [[index] for index in alone] + ([even] if even else []):
             for index, orthogonal in zip(together, _in_place([mine[index] for index in together], spec, axes,
@@ -393,8 +406,34 @@ def _joined(mine: Sequence[jax.Array], spec: jax.sharding.PartitionSpec, axes: t
     return done if padded is joined else done[:, :joined.shape[1]]
 
 
-def _joins(stack: jax.Array, devices: int, steps: int) -> bool:
-    """Whether `stack`, `[replicas, matrices, rows, columns]` spread over `devices`, joins the other stacks
+class _Cut(NamedTuple):
+    """A set of stacks as `_spread_orthogonalized` spreads it: the replica axes it lies over and the axes each
+    replica's matrices spread over, their devices' counts, the dtypes it iterates and moves in
+    (`ns_operands`, `moved_in`), and its stacks that iterate where they lie alone, that join where they lie
+    (their matrices divided by the devices, `_in_place`) and that join whole and padded (`_joined`)."""
+
+    lying: tuple[str, ...]
+    over: tuple[str, ...]
+    apart: int
+    within: int
+    work: jnp.dtype
+    moved: jnp.dtype
+    alone: list[int]
+    even: list[int]
+    uneven: list[int]
+
+
+def joined_held_at(heads: Sequence[jax.Array], cuts: Sequence[_Cut]) -> int:
+    """What a device holds at most at once of the joined copies of the sets `cuts` spread `heads` in: each
+    kind of a set that joins two or more stacks, its share of their matrices on the devices they spread over,
+    each matrix as joined (`matrix_bytes`); 0 where none joins."""
+    return max((-(-sum(heads[index].shape[0] for index in kind) // (part.apart * part.within))
+                * matrix_bytes(heads[kind[0]], part.work)
+                for part in cuts for kind in (part.even, part.uneven) if len(kind) > 1), default=0)
+
+
+def _joins(nbytes: int, devices: int, steps: int) -> bool:
+    """Whether a stack of `nbytes` as it moves (`moved_in`), spread over `devices`, joins the other stacks
     of its set (`_in_place`): where copying a device's share of it into the joined stack, written and read
     once at the device's stream rate (`GpuTarget.memory_rate`), costs no more than the launches its own
     iteration adds, its three products a step for `steps` steps at the device's launch seconds
@@ -404,7 +443,7 @@ def _joins(stack: jax.Array, devices: int, steps: int) -> bool:
 
     target = gpu_target()
     rate, launch = target.memory_rate, target.launch_seconds
-    share = stack.size * stack.dtype.itemsize // devices
+    share = nbytes // devices
     return rate is None or launch is None or 2 * share / rate <= 3 * steps * launch
 
 
