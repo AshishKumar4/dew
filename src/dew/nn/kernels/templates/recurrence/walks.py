@@ -51,14 +51,6 @@ def _loaded_at(ref, row, token, columns, length: int):
     return _kept(inside, plgpu.load(at, layout=scan.blocked(columns.size), optimized=False))
 
 
-def _owner(documents_ref, row, token, length: int):
-    """The packed document `token` of `row` is in, -1 outside the row; 0 without documents."""
-    if documents_ref is None:
-        return jnp.int32(0)
-    inside = (token >= 0) & (token < length)
-    return jnp.where(inside, documents_ref[row, jnp.clip(token, 0, length - 1)], -1)
-
-
 def stored_where(ref, at: tuple, value, when) -> None:
     """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own), `ref`
     a launch's output (`scan.owned_store`)."""
