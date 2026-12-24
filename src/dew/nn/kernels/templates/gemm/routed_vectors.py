@@ -232,6 +232,9 @@ def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, 
     `[selected, in, out]` for each of `banks`, whose routes read those in the banks' place."""
     from dew.nn.kernels.generation import Choice
 
+    # Its launch is Triton's, which a program Rime's PJRT plugin compiles does not lower.
+    if not generation.xla_lowers():
+        return None
     # A named projection owns its product and the sort feeding it.
     if any(generation.kernel_named(choice) is not None for choice in (
             Choice.GROUPED_MATMUL, Choice.GATE_UP, Choice.GEMM_EPILOGUE, Choice.GEMM_PROLOGUE,
