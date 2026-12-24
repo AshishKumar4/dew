@@ -436,8 +436,8 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     step's rows as its kernel's contract states its outputs' dimensions (Rime's output dims, which `_emit`
     states on the launch): a SwiGLU's output with them; a weighted RMSNorm backward's input gradient with
     them, its weight's partial sums, 128 groups of rows at most however many rows it reads, not, as a finer
-    split keeps them. Lowered for a CPU, which inlines the decomposition, no op states the composite's
-    dimensions."""
+    split keeps them. The composite alone states them, no operation of its decomposition. Lowered for a CPU,
+    which inlines the decomposition, no op states the composite's dimensions."""
     from dew._rime import composites
 
     rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
@@ -456,6 +456,12 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
              jax.ShapeDtypeStruct((512,), jnp.bfloat16))
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
     assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
+    # The composite states them, and no operation of the decomposition beside it.
+    from kernel_compile import lowered_for
+
+    text = lowered_for(normed, specs, "sm90").as_text()
+    stated = [line for line in text.splitlines() if "output_dims" in line]
+    assert stated and all("stablehlo.composite" in line for line in stated), stated
     inlined = hlo.walk(hlo_module(jax.jit(gated).lower(rows_spec, rows_spec).compile()))
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions
