@@ -149,6 +149,12 @@ def _scaled(bias, scale):
     return bias * scale
 
 
+@_scaled.defjvp
+def _scaled_jvp(primals, tangents):
+    (bias, scale), (dbias, dscale) = primals, tangents
+    return _scaled(bias, scale), dbias * scale + bias * dscale
+
+
 def test_forms_whose_window_or_opaque_literal_differs_share_no_structure():
     """Two declarations slicing an operand one place apart take two structures at a kernel's tile (a window's
     place is no shape's, `laws.SHAPES`); and a declaration adding a bias through a custom JVP's equation
