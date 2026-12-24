@@ -117,27 +117,41 @@ def main_module(tmp_path, monkeypatch):
     workers.worker_start.cache_clear()
 
 
-def test_a_loading_worker_is_measured_as_one_of_its_processes_would_hold_its_main_module(main_module):
-    """A loading worker's own memory is measured as a worker of this process would hold it: Grain spawns its
-    workers, which run the run's main module again before their first record, so what a training script
-    holds as it imports is each worker's too (a decision run's workers held 0.80 GiB private each, against the
-    219 MiB a worker of no script measured). A script holding 512 MiB at import measures a worker that much
-    heavier than an empty one; a script whose run as a worker fails is measured importing alone."""
-    main_module("")
-    _, light = workers.worker_start()
-    main_module("held = bytearray(b'\\x01') * (512 * 2**20)\n")
-    _, heavy = workers.worker_start()
-    # Most of the script's 512 MiB, its own pages, beside what its interpreter shares or gives back.
-    assert heavy - light >= 384 * 2**20
-    main_module("raise SystemExit(3)\n")
-    assert workers.worker_start()[1] == workers.WORKER_PROCESS_BYTES
+def test_a_loading_workers_start_is_measured_prepared_as_a_workers_its_main_module_never_run(
+        main_module, tmp_path, monkeypatch):
+    """A loading worker's start is measured in an interpreter prepared as a spawned worker is
+    (`multiprocessing.spawn.prepare`: this process's import path among it, an entry it added at runtime as a
+    notebook or a checkout adds one) with its main module left out (`workers.MAIN_KEYS`): a script of no main
+    guard marks no run, its bytes measured (rows 19851, 19852: the measure ran the script again, and the
+    import-only measure beside it took no import path, refusing a run whose path a notebook set)."""
+    import base64
+    import pickle
+
+    ran, added = tmp_path / "ran", tmp_path / "added"
+    added.mkdir()
+    monkeypatch.syspath_prepend(str(added))
+    main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
+    prepared = []
+    real = workers.subprocess.run
+
+    def run(arguments, **options):
+        prepared.append(pickle.loads(base64.b64decode(arguments[-1])))
+        return real(arguments, **options)
+
+    monkeypatch.setattr(workers.subprocess, "run", run)
+    started, held = workers.worker_start()
+    assert 0 < started < float("inf") and held > 0 and not ran.exists()
+    [data] = prepared
+    assert data["sys_path"] == sys.path and not workers.MAIN_KEYS & set(data)
 
 
-def test_a_read_no_worker_could_pay_for_runs_no_main_module_again(main_module, tmp_path):
-    """A short read of a few cheap batches, which no worker's start pays for even at its least (`Host.floor`,
-    a fresh interpreter importing what a worker imports), reads in its process with no worker's whole start
-    timed: its main module, a script of no main guard as a quickstart's is, never runs again (it trained
-    itself twice in that measure, `worker_start`, which runs the main module as a spawned worker does)."""
+@pytest.mark.parametrize(("memory", "batches"), [(2 * 2**30, 10), (2**20, 10**9)],
+                         ids=["no worker pays", "no worker fits"])
+def test_a_sized_read_runs_no_main_module_again(main_module, tmp_path, memory, batches):
+    """An automatic read sized to read in its process, a short read of cheap batches no worker's start pays
+    for, or a long one no worker fits the memory of, runs its main module (a script of no main guard, as a
+    quickstart's is) only as itself: the measure of a worker's start runs none (it trained the script a
+    second time inside that measure, rows 19851)."""
     import grain.python as pygrain
     import numpy as np
 
@@ -146,8 +160,8 @@ def test_a_read_no_worker_could_pay_for_runs_no_main_module_again(main_module, t
     ran = tmp_path / "ran"
     main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
     records = pygrain.MapDataset.source([{"x": np.zeros(4, np.float32)}] * 64).to_iter_dataset()
-    loading = Loading(workers="auto", host=Host(64, 2 * 2**30))
-    assert loading.resolved(records, reads=1, batches=10).workers == 0
+    loading = Loading(workers="auto", host=Host(64, memory))
+    assert loading.resolved(records, reads=1, batches=batches).workers == 0
     assert not ran.exists()
 
 
@@ -188,16 +202,21 @@ def test_a_script_of_no_main_guard_training_over_memory_runs_its_top_level_once(
     """`QUICKSTART` run as a script runs its top level once: automatic loading reads its few cheap batches in
     its process, timing no worker's whole start by running the script again (it trained twice, its second
     run inside that measure)."""
+    from process_support import fresh_environment
+
     (tmp_path / "train.py").write_text(QUICKSTART)
-    subprocess.run([sys.executable, "train.py"], cwd=tmp_path, check=True, capture_output=True)
+    # This checkout's package for the script and the workers it may start, whatever the host installed (row
+    # 19854).
+    subprocess.run([sys.executable, "train.py"], cwd=tmp_path, env=fresh_environment(), check=True,
+                   capture_output=True)
     assert (tmp_path / "ran").read_text() == "ran\n"
 
 
 def test_a_host_where_no_process_may_start_reads_in_its_process(main_module, monkeypatch):
-    """Where the host refuses a process its start (a sandbox's: the live site's training contexts), the
-    measure of a loading worker's start says none ever starts, and automatic loading reads in the run's
-    process rather than fail the run (2026-12-13: the refused measure failed every training cell of the live
-    site)."""
+    """Where the host refuses a process its start (a sandbox's: the live site's training contexts), automatic
+    loading, the measure's first use, reads in the run's process rather than fail the run, and the measure of
+    a loading worker's start says none ever starts (2026-12-13: the refused measure failed every training cell
+    of the live site; row 19853: a measure cached before the refusal hid it)."""
     import grain.python as pygrain
     import numpy as np
 
@@ -209,11 +228,11 @@ def test_a_host_where_no_process_may_start_reads_in_its_process(main_module, mon
         raise PermissionError(1, "Operation not permitted", sys.executable)
 
     monkeypatch.setattr(workers.subprocess, "run", refused)
-    started, held = workers.worker_start()
-    assert started == float("inf") and held == workers.WORKER_PROCESS_BYTES
     records = pygrain.MapDataset.source([{"x": np.zeros(4, np.float32)}] * 64).to_iter_dataset()
     host = Host(64, 2 * 2**30)
     assert Loading(workers="auto", host=host).resolved(records, reads=1, batches=10**9).workers == 0
+    started, held = workers.worker_start()
+    assert started == float("inf") and held == workers.WORKER_PROCESS_BYTES
 
 
 def test_automatic_loading_sizes_its_workers_for_the_bytes_a_worker_holds():
