@@ -544,7 +544,7 @@ def tpu_topology(generation: str, count: int) -> str:
 
 def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None,
                       multiprocessors: int | None = None, share: float | None = None,
-                      device_kind: str | None = None) -> tuple:
+                      device_kind: str | None = None, *, hosts: int = 1) -> tuple:
     """`count` compile-only devices of the CUDA `generation`, none attached: XLA's CUDA backend compiles a
     program over them, a mesh's collectives included, as for that many of the generation's GPUs, of the
     `multiprocessors` a build states where it states them (`built_target`). `memory` states each GPU's
@@ -558,14 +558,17 @@ def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None
     it is stated, `compile_ahead`), and XLA compiles for the least of the generation's parts
     (`target_config`). Of `device_kind` where given, a part of the generation (`built_target`): the stand-in
     for an attached GPU of that kind whose devices, and the kernels lowered over them, state its kind
-    (`lowering_workers`)."""
+    (`lowering_workers`). Over `hosts` nodes, `count` shared among them alike, each device its node's
+    process (`process_index`): XLA compiles a collective across the nodes as for that many hosts' GPUs."""
     from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu
 
     if memory is not None:
         positive_memory(memory)
     held = DEW_SHARE if share is None else share
     stated = built_target(generation, multiprocessors).multiprocessors
-    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind)
+    if count % hosts:
+        raise ValueError(f"{count} GPUs are no whole count on each of {hosts} hosts")
+    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind, hosts)
     if memory is not None:
         STATED_GPUS.update(dict.fromkeys(devices, StatedGpu(memory, held)))
     return devices
@@ -579,7 +582,8 @@ def positive_memory(memory: int) -> None:
 
 @functools.cache
 def _compile_only_gpus(generation: str, count: int, memory: int | None,
-                       multiprocessors: int | None, share: float, device_kind: str | None = None) -> tuple:
+                       multiprocessors: int | None, share: float, device_kind: str | None = None,
+                       hosts: int = 1) -> tuple:
     """`compile_only_gpus`, one topology for each GPU however a caller states it (the generation's own
     multiprocessors as None or as their count), and for each `share` its loading run takes, which the
     topology does not read: devices of their own, so each holds its own record (`StatedGpu`)."""
@@ -587,7 +591,7 @@ def _compile_only_gpus(generation: str, count: int, memory: int | None,
 
     config = target_config(built_target(generation, multiprocessors, device_kind=device_kind), memory)
     topology = topologies.get_topology_desc("dew-compile", "cuda", target_config=config,
-                                            topology=f"1x1x{count}")
+                                            topology=f"1x{hosts}x{count // hosts}")
     return tuple(topology.devices[:count])
 
 

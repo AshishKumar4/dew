@@ -502,6 +502,14 @@ def test_requests_over_one_state_run_in_one_window_unless_each_row_stops_alone()
     assert served(task.scoring(confidence_exit=ConfidenceExit(1.0)))[0] == len(bodies)
 
 
+def asked_one(server, state: str, name: str) -> tuple[dict, float | None]:
+    """`server`'s response to one request over `state` asking `name`, served alone, and how many parts it
+    has computed (`KeptParts.metrics`)."""
+    future = server.submit({"state": state, "questions": {name: WIRE[name]}})
+    server.run()
+    return future.result(), server.metrics().get("served/kept_parts/computed")
+
+
 @attending("xla")
 def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_weights():
     """A server keeping one state's cache computes it for the first request over it alone, again once another
@@ -512,25 +520,40 @@ def test_a_server_computes_a_kept_state_again_only_past_its_count_or_under_new_w
     first, second = (replace(_task(seed=seed), budget=stated) for seed in (0, 1))
     server = ScoringServer.from_task(*first.scoring(kept_parts=1), ahead=True)
 
-    def asked(server, state, name):
-        future = server.submit({"state": state, "questions": {name: WIRE[name]}})
-        server.run()
-        return future.result(), server.metrics().get("served/kept_parts/computed")
-
     with Compiles(None) as compiles:
-        answers = [asked(server, state, name) for state, name in (
+        answers = [asked_one(server, state, name) for state, name in (
             (TICKET, "team"), (TICKET, "urgent"), (TICKET, "team"), (ANOTHER, "team"), (TICKET, "team"))]
     assert compiles.count == 0, compiles.programs
     assert [computed for _, computed in answers] == [1, 1, 1, 2, 3]
     assert answers[0][0] == answers[2][0] == answers[4][0]
     scoring, variables = second.scoring(kept_parts=1)
     server.reload(server.task, variables)
-    assert asked(server, TICKET, "team") == (
-        asked(ScoringServer(scoring, variables), TICKET, "team")[0], 4)
+    assert asked_one(server, TICKET, "team") == (
+        asked_one(ScoringServer(scoring, variables), TICKET, "team")[0], 4)
     with pytest.raises(ValueError):
         first.scoring(kept_parts=1, confidence_exit=ConfidenceExit())
     with pytest.raises(ValueError):
         _task(shared=False).scoring(kept_parts=1)
+
+
+@pytest.mark.parametrize("peer", ["holds no part", "continues none"])
+def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
+    """A server keeping parts over a pool's weights runs each pass as every process
+    does (`KeptParts.votes`, a peer's vote beside its own): a peer whose part is not held has it compute
+    its own again in that pass's fill, though it holds it; a peer whose pass continues no part has it score
+    its rows whole. Each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
+    plain = ScoringServer(*task.scoring())
+    scoring, variables = task.scoring(kept_parts=1)
+    assert scoring.kept is not None
+    vote = {"holds no part": True, "continues none": False}[peer]
+    scoring.kept.votes = lambda own: (own, vote)
+    server = ScoringServer(scoring, variables)
+    answers = [asked_one(server, TICKET, name) for name in ("team", "team", "urgent")]
+    alone = [asked_one(plain, TICKET, name)[0] for name in ("team", "team", "urgent")]
+    assert [computed for _, computed in answers] == ([1, 2, 3] if peer == "holds no part" else [None] * 3)
+    for (answer, _), want in zip(answers, alone, strict=True):
+        assert_rows_near(np.asarray(_numbers([answer])), np.asarray(_numbers([want])), peer, scaled=1e-5)
 
 
 def test_kept_parts_hold_no_weights_a_reload_let_go():

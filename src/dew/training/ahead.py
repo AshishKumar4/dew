@@ -2009,7 +2009,7 @@ def fit_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], dataset: Datase
     from dew.training.runtime import ready_process
 
     ready_process()
-    return trainer._fit_plan(dataset, **fit)
+    return trainer._fit_plan(dataset, ahead=True, **fit)
 
 
 def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *, frontier: bool,

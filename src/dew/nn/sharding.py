@@ -734,8 +734,12 @@ def placed_back[T](spec: jax.sharding.PartitionSpec, x: T) -> T:
     """`x` placed as `spec` places it over the mesh's Explicit axes (`resharded_as`, its part off the Auto
     axes, as `placed_for_map` splits it), then over its Auto ones (`constrained`, its Auto part), a mixed
     mesh's both, the Auto constraint last so the reshard's own placement of them does not undo it: a map's
-    output returned as its caller lies."""
-    auto = frozenset(jax.sharding.get_abstract_mesh().auto_axes)
+    output returned as its caller lies. With no mesh in context, no spec names its axes: `x` lies as its type
+    places it (a scan's carry on an Explicit mesh its arrays alone state)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if not mesh.axis_names:
+        return x
+    auto = frozenset(mesh.auto_axes)
     return constrained(resharded_as(kept_axes(spec, lambda axis: axis not in auto), x), spec)
 
 
@@ -1302,7 +1306,7 @@ def auto_part(spec: jax.sharding.PartitionSpec,
 
 
 def typed_mesh(value) -> contextlib.AbstractContextManager:
-    """The mesh a kernel's map over `value`'s rows runs on (`norm_swiglu.whole_rows`): delegates to the
+    """The mesh a kernel's map over `value`'s rows runs on (`row_maps.whole_rows`): delegates to the
     shared single-anchor scope resolver `dew.mesh.anchor_mesh_scope` (rows 17873, 17931, 18822)."""
     from dew.mesh import anchor_mesh_scope
 
@@ -1829,7 +1833,7 @@ def ordered_axes(explicit: tuple[str, ...], logical: tuple[str, ...], fits: tupl
     """A dimension's mesh axes from the Explicit ones its type places it on and the Auto ones its logical
     layout names that fit beside them (`fits`): in the layout's order where it names the Explicit ones in
     theirs, so a placement the layout made keeps its order, else the Explicit ones first. The one order a
-    row map's placement (`placed_on_mesh`, `norm_swiglu.whole_rows`) takes (row 17940: a batch rule's
+    row map's placement (`placed_on_mesh`, `row_maps.whole_rows`) takes (row 17940: a batch rule's
     `('data', 'fsdp')` reversed exchanged every shard of rows already placed so)."""
     if [axis for axis in logical if axis in explicit] == list(explicit):
         return tuple(axis for axis in logical if axis in explicit or axis in fits)

@@ -25,6 +25,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict
 from jax.typing import DTypeLike
 
+import dew.interop.loop_release as loops
 from dew import _records
 from dew.batch import Variables, unboxed
 from dew.diffusion.process import Process
@@ -63,13 +64,7 @@ from dew.interop.pipeline_assembly import (
     text_components,
 )
 from dew.interop.processors import Processor, hosts
-from dew.interop.quantized_weights import (
-    QuantizedWeight,
-    decoded_weights,
-    source_aliases,
-    stored_grid,
-    weight_records,
-)
+from dew.interop.quantized_weights import QuantizedWeight, decoded_weights, stored_grid, weight_records
 from dew.interop.release import load_settings, with_rounding
 from dew.interop.routes import (
     DecoderRoute,
@@ -84,7 +79,7 @@ from dew.interop.routes import (
     routed_source,
     unread_overrides,
 )
-from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, tensor_specs
+from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, joined_tensors, tensor_specs
 from dew.interop.saved_sources import (
     RunModel,
     RunPipeline,
@@ -808,13 +803,15 @@ class Pretrained(decoders.ReleaseRecord):
         from dew.nn.projections import model_tree
         from dew.nn.protocols import Differential
 
-        family = decoders.families().get(str(self.config.get("model_type")))
-        if (reason := unwritten_extension(self.model, family)) is not None:
+        # A residual-read loop's model writes the decoder it repeats, the loop beside it (`loop_release`).
+        model, config = loops.unlooped(self.model, self.config)
+        family = decoders.families().get(str(config.get("model_type")))
+        if (reason := unwritten_extension(model, family)) is not None:
             raise ValueError(reason)
         # The source's inverse checks its published config against the model in unprepared_export.
         # A layout inferred from the model alone cannot express that source's cross-pass messages.
         inverse = family is not None and family.unprepare is not None and self.export_adapter is not None
-        if not inverse and (looped := unwritten_loop(self.model)) is not None:
+        if not inverse and (looped := unwritten_loop(model)) is not None:
             raise decoder_parts.ExportRefused(f"no layout Dew writes holds this loop: {looped.reason}")
         # A tree enters plain: a draw's boxes are its model's table, which no export reads. A stage-local
         # fit's store, and a banked one, is read by its layers' names (`stored_layers`), a bank's rows read
@@ -830,9 +827,10 @@ class Pretrained(decoders.ReleaseRecord):
         values = self.adapter.merge(values) if self.adapter is not None else thaw(values)
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
+        values, own = loops.loop_split(self.model, values, self.config)
         quantization = self._quantization()
         if self.export_adapter is not None:
-            tensors = self.export_adapter(self.model, values, self.config)
+            tensors = self.export_adapter(model, values, config)
         elif self.weight_layouts:
             tensors = decoder_parts.bound_tensors(self.weight_layouts, values, self.retained_tensors)
         else:
@@ -840,7 +838,7 @@ class Pretrained(decoders.ReleaseRecord):
         if quantization is not None:
             # Each weight encoded when its stored tensors are read, a group at a time.
             tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs)
-        return tensors
+        return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
     def _quantization(self) -> SourceQuantization | None:
         """The config's quantization format, refused when the loader
@@ -857,15 +855,16 @@ class Pretrained(decoders.ReleaseRecord):
               ) -> dict[str, tuple[Mapping[str, object], Mapping[str, np.ndarray]]]:
         """`export`'s tensors by the folder of the release that holds them, each with its config: the
         source's own config.json as published at the root (""), and a bundle's folders each their own
-        (`DecoderFamily.wrapper_folders`), so the release loads as the source did."""
+        (`DecoderFamily.wrapper_folders`), so the release loads as the source did (`released_config`)."""
         tensors = self.export(variables)
-        folders = {decoder_parts.folder_config(folder): folder for folder in _folders(self.config)
-                   if decoder_parts.folder_config(folder) in self.config}
-        root = {key: value for key, value in self.config.items() if key not in folders}
+        config = loops.released_config(self.config, self.model)
+        folders = {decoder_parts.folder_config(folder): folder for folder in _folders(config)
+                   if decoder_parts.folder_config(folder) in config}
+        root = {key: value for key, value in config.items() if key not in folders}
         parts: dict[str, tuple[Mapping[str, object], Mapping[str, np.ndarray]]] = {
             "": (root, _folder_part(tensors, "") if folders else tensors)}
         for key, folder in folders.items():
-            parts[folder] = (dict(_records.record(self.config[key], key)),
+            parts[folder] = (dict(_records.record(config[key], key)),
                              _folder_part(tensors, decoder_parts.folder_name(folder, "")))
         return parts
 
@@ -2243,6 +2242,8 @@ def _translated(config: Mapping[str, object],
     weights decoded, or its 4-bit weights held packed (`packed_weights`, `quantized_loads.packed_banks`),
     the decoder, media wrapper or DiffusionGemma translated and checked against its tree, and any stored
     input scales bound. No processor, generation config or bundle is built."""
+    loop, config = loops.stated(config), loops.without_section(config)
+    tensors, own = (tensors, {}) if loop is None else loops.apart(tensors, config)  # A residual-read loop's.
     banks: dict[str, NvFp4] = {}
     packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
     aliases: tuple[tuple[str, str], ...] | None = None
@@ -2251,8 +2252,10 @@ def _translated(config: Mapping[str, object],
     codec = source_quantization(config)
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
-        quantized_loads.refuse_rounded_inputs(tensors, codec, options.dtype)
+        from dew.interop.quantized_weights import source_aliases
+
         packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
+        quantized_loads.refuse_unrounded(banks, options.dtype)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
         # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
         aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute),
@@ -2297,7 +2300,8 @@ def _translated(config: Mapping[str, object],
                                  variables, is_leaf=lambda leaf: isinstance(leaf, NvFp4))
     # A model the source's input scales changed holds none of the checked draw's axes: a bundle draws them.
     axes = built.axes if model is built.model else None
-    return _Translated(built._replace(model=model, variables=variables, axes=axes), quantized, scale_dtype)
+    held = _Translated(built._replace(model=model, variables=variables, axes=axes), quantized, scale_dtype)
+    return held if loop is None else loops.looped_translation(held, loop, own, config, options.param_dtype)
 
 
 def native_backbone(directory: str | Path, *, param_dtype: str) -> tuple[Mapping[str, object], Variables]:
@@ -2349,7 +2353,9 @@ def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, o
     them, each file beside them read whole or, without `weights`, by its header alone: its sidecars' and a
     bundle's folders' among them (`configured`'s), none of a prediction depth the load discards, and a
     wrapper's language model's alone, under its text family's names, where that is taken alone."""
-    config, route, language, _ = routed
+    config, route, language = routed.config, routed.route, routed.language
+    # A residual-read loop's own tensors carried apart by their release names (`looped_translation`).
+    tensors, own = (tensors, {}) if routed.loop is None else loops.apart(tensors, stated, config)
     if mamba2.is_mamba_ssm(stated):
         tensors = mamba2.tensors_from_mamba_ssm(tensors)
     tensors = sources.with_sidecars(tensors, decoders.sidecars(config), configured, root, weights=weights)
@@ -2361,7 +2367,8 @@ def _routed_tensors(tensors: Mapping[str, unread.Stored], stated: Mapping[str, o
         # depth's spellings are neither read nor compared (`_language_model_tensors`).
         held = route if language is None else WrapperRoute(language)
         tensors = _kept_tensors(tensors, config, held, options.prediction_depths)
-    return tensors if language is None else _language_model_tensors(tensors, language)
+    tensors = tensors if language is None else _language_model_tensors(tensors, language)
+    return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
 
 def _load_native_source(source: sources.SourceReference, root: Path, options: _Options, *,
@@ -2424,7 +2431,7 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
     if component is None:
         # A composite refused its backbone's before it read a tensor (`_load_composite_source`).
         options.refuse_unserved(chosen, headers)
-    config, route, language, released = chosen
+    config, route, language, released, stated_loop = chosen
     if isinstance(route, TorchRoute):
         return _torch_forward(configured, root, options, route.admitted), False
     if tensors is None and not options.weights:
@@ -2437,7 +2444,8 @@ def _load_native_source(source: sources.SourceReference, root: Path, options: _O
             directory = source.directory(root)
             read = sources.load_shards(directory)
         tensors = _routed_tensors(read, stated, chosen, configured, root, options, weights=options.weights)
-    translated = _translated(config, route, tensors, directory, options)
+    translated = _translated(config if stated_loop is None else loops.stating(config, stated_loop), route,
+                             tensors, directory, options)
     model, variables, record, built, layouts, retained, export_adapter, drawn, _ = translated.built
     quantized, scale_dtype = translated[1:]
     resolved_commit = commit

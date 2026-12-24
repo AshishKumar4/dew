@@ -120,7 +120,8 @@ def typed_map(run, avals: Sequence, mesh: jax.sharding.Mesh, manual: frozenset, 
 
     program = jax.shard_map(mapped, mesh=mesh, in_specs=specs, out_specs=PartitionSpec(), axis_names=manual,
                             check_vma=seeded)
-    arguments = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(mesh, spec))
+    arguments = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, weak_type=aval.weak_type,
+                                      sharding=NamedSharding(mesh, spec))
                  for aval, spec in zip(avals, specs, strict=True)]
     return TypedMap(program, arguments, mesh, checked)
 
@@ -152,8 +153,9 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
         program, specs = typed.program, typed.arguments
     else:
         program = run
-        specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
-            mesh, PartitionSpec() if getattr(aval, "sharding", None) is None else aval.sharding.spec))
+        specs = [jax.ShapeDtypeStruct(
+            aval.shape, aval.dtype, weak_type=aval.weak_type, sharding=NamedSharding(
+                mesh, PartitionSpec() if getattr(aval, "sharding", None) is None else aval.sharding.spec))
             for aval in operands]
 
     def certified(*values):

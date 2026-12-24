@@ -204,6 +204,9 @@ class _PreparedShift:
     sources: tuple
     partials: tuple[bool, ...]
     tokens: int
+    device_rows: int
+    """The rows a device holds of its sources as they were placed (`mixed_sources._source_rows`), before
+    they were flattened: what its XLA mixes of knots are sized by."""
     weights_and_per: tuple[jax.Array, int] | None
     sparse_walks: tuple | None
 
@@ -247,8 +250,8 @@ def _prepare_shift(values, at, bias, adapter_b, *, starts, state=None,
     return _PreparedShift(
         lead=lead, width=width, count=count, knots=knots, rank=rank, compute=compute, wide=wide,
         out_dtype=out_dtype, anchored=anchored, state_is_partial=state_is_partial, extra_state=extra_state,
-        sources=sources, partials=partials, tokens=tokens, weights_and_per=weights_and_per,
-        sparse_walks=sparse_walks)
+        sources=sources, partials=partials, tokens=tokens, device_rows=mixed_sources._source_rows(values),
+        weights_and_per=weights_and_per, sparse_walks=sparse_walks)
 
 
 def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, adapter_b, *,
@@ -986,11 +989,11 @@ def adapted_shift_bound(
         (srcs, ws, st_f, st_arr, qs, bs, kn, va, a_m, b_m, fx) = given
         shares, normed, *_ = mixed_sources._factored_read(
             srcs, ws, per, qs, starts=st_arr[0], known=kn, valid=va, norm_eps=norm_eps,
-            scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx)
+            scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx, device_rows=prep.device_rows)
         assert normed is not None
         vals = [mixed_sources._whole(s) for s in srcs]
         departed = mixed_sources._portable_departure_from_shares(
-            vals, st_arr[0], shares, mixed_sources._flat_mixer(ws, per, wide), bias=bs)
+            vals, st_arr[0], shares, mixed_sources._flat_mixer(ws, per, wide, prep.device_rows), bias=bs)
         low_raw = computed_einsum("td,rdk->trk", normed, a_m, dtype=compute)
         low = low_raw * mixed_sources._expanded_rows(per, ws)[..., None]
         departed = departed + computed_einsum("trk,rkd->td", low, b_m, dtype=compute)
@@ -1001,7 +1004,7 @@ def adapted_shift_bound(
         (srcs, ws, st_f, st_arr, qs, bs, kn, va, a_m, b_m, fx) = given
         shares, normed, dots, rms_inv, stream_rms_inv = mixed_sources._factored_read(
             srcs, ws, per, qs, starts=st_arr[0], known=kn, valid=va, norm_eps=norm_eps,
-            scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx)
+            scaled=scaled, anchored=anchored, dtype=compute, fixed_scores=fx, device_rows=prep.device_rows)
         assert normed is not None and stream_rms_inv is not None
         low_raw = computed_einsum("td,rdk->trk", normed, a_m, dtype=compute)
         low = (low_raw * mixed_sources._expanded_rows(per, ws)[..., None]).astype(compute)

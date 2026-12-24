@@ -682,7 +682,7 @@ class KernelOp(tokamax.Op):
                 knobs = self.tuning_config(config)
                 collected.found.append(Observed(self, keyed, knobs, shaped(ba), launch_names.launch_digest(),
                                                 Placement.current(), admission))
-            awaiting = report.awaiting()
+            awaiting = report.awaiting(ba)
             walk = None if awaiting is None else self.certified_walk(ba, config)
             return self._captured(config, ba.args, ba.kwargs, hooks, walk, awaiting)
 
@@ -1025,7 +1025,7 @@ class KernelOp(tokamax.Op):
         None at the config `__call__` takes (derived; where a device certifies launches as it traces,
         `report.certified`, a config whose kernels spill refused for the next): a function of the call's
         arrays making this launch's kernels alone (its walk where it states one, `certified_walk`) and
-        their abstract values, each of its array's manual axis type in its call's map
+        their abstract values, each of its array's weak type and manual axis type in its call's map
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
         from dew.nn.kernels.templates import bodies, launch_names
@@ -1048,7 +1048,8 @@ class KernelOp(tokamax.Op):
         # Lowered with its settled arrays settled again as the lowering's fresh tracers of them, as the call
         # reads them (`bodies.settled_through`).
         return bodies.settled_through(fn, dynamic), tuple(
-            programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
+            programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh,
+                                 weak_type=each.weak_type)
             for leaf, each in zip(dynamic, typed, strict=True))
 
     def drawn(self, ba: tokamax.BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:

@@ -31,7 +31,7 @@ from dew._records import JSON, listed, record, text
 from dew.batch import FROZEN
 from dew.distributed.batches import batch_shardings, placed_abstract, prefetched_bytes
 from dew.distributed.host import companion_mesh
-from dew.distributed.placement import Layout, Overfull, device_bytes
+from dew.distributed.placement import Layout, Overfull, device_bytes, placed_shapes
 from dew.mesh import LayoutRefused
 from dew.nn.kernels.generation import gpu_target
 from dew.nn.protocols import ComputesIn, computes_in
@@ -197,6 +197,8 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     """Admit the streamed step, its split-prepare companion when active, and any sampled variant before
     placement (row 19022). Include input staging and prefetched batches in the memory estimate, and price
     one microbatch per link transfer plus prepare work once per logical step."""
+    from dew.inference.banks import holds_banks
+
     mesh, abstract = trainer.device_mesh, start.abstract
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
     # parameters again (`StepCompiler._compile_host`).
@@ -222,7 +224,11 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
         steps = []
         for sampled in (None, *(() if watched is None else (watched,))):
             arguments = loss_arguments(trainer.objective, abstract, batch, window, split, watched=sampled)
-            steps.append(execution.compiled_whole(arguments[0], batch, arguments[1]))
+            # A frozen model's banks where the state places them, in bank memory beside the accelerator: the
+            # snapshot reads them as the state holds them (`HostExecution.snapshot`).
+            variables = {name: placed_shapes(abstract.variables[name], start.shardings.variables[name])
+                         if holds_banks(tree) else tree for name, tree in arguments[0].items()}
+            steps.append(execution.compiled_whole(variables, batch, arguments[1]))
     (compiled, (primal, frozen, rest, _, here)), *sampled_steps = steps
     devices = local_devices(mesh)
     built = max(device_bytes((primal, frozen, rest, here), devices, memory="device").values())

@@ -10,9 +10,13 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
-- A rollout draw still queued when new weights load, behind other requests or for a slot of Dew's own server,
+- A rollout draw that has not begun when new weights load, behind other requests or in Dew's own server,
   reports the version that drew it. It reported the one it was submitted under, so an asynchronous scheduler
-  could replace a fresh rollout as stale.
+  could replace a fresh rollout as stale. A load waits until its engine has every draw sent before it, and for
+  a load another thread began. Once a push of weights has failed, no draw is sent until one succeeds. A rollout
+  still running is stale by the weights that drew its first call too. A session source of your own may state
+  their version (`oldest_version`), and a rollout server of your own a pending draw's (`drawing_version`);
+  without them a rollout counts from the version it was submitted under.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates
   back (`optax.MultiSteps`), a save, an evaluation, a cooldown, a pause or a preemption that falls inside an
   update happens at the step that commits it, and a run with checkpoints whose steps or data end inside an

@@ -141,7 +141,7 @@ def test_a_gated_reads_reverse_on_a_mesh_reads_each_devices_own_rows_by_their_pl
     """A gated read's reverse interpreted as a GPU's launch, its operands' 32 tokens split by an Explicit data
     axis of two and no logical axes named: beside an Auto tensor axis of two in its mesh's context, or on the
     data axis alone outside any mesh's context, each device's launch reads its own 16 rows, its map derived
-    from the operands' placement (`norm_swiglu.whole_rows`, the Auto axis holding them whole; the mesh their
+    from the operands' placement (`row_maps.whole_rows`, the Auto axis holding them whole; the mesh their
     type names, `sharding.typed_mesh`), where the Auto axis refused them and no context launched every
     row on each device (row 17873); both cotangents within a float32 rounding of their float64 truth, each
     placed as its operand is."""

@@ -680,8 +680,8 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     notes: list[_Noted] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
-        notes.append(_Noted(count, product))
+        (traced, joined), product = head_products(lambda: newton_schulz.joined_held(trace))
+        notes.append(_Noted(joined, product))
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -719,7 +719,8 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
-                          joined=max((note.joined for note in notes), default=0),
+                          joined=max((note.joined for note in notes), default=(),
+                                     key=lambda sets: sum(joined.held(None) for joined in sets)),
                           head_product=notes[-1].product if notes else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given),
                           prepare_signature=((prep_micro_aval, prep_admitted_aval)
@@ -728,11 +729,11 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
 
 
 class _Noted(NamedTuple):
-    """What one trace of a step noted as it traced (`_candidate`'s `noted`): what its updates' joined stacks
-    a plan's release would part hold by count, summed over its Muon transforms (`newton_schulz.joined_held`),
-    and the product its head took (`head_products`)."""
+    """What one trace of a step noted as it traced (`_candidate`'s `noted`): the stacks its updates joined,
+    which a plan's release would part, a set each of its Muon transforms' (`newton_schulz.joined_held`), and
+    the product its head took (`head_products`)."""
 
-    joined: int
+    joined: tuple[newton_schulz.JoinedSet, ...]
     product: jax.lax.PrecisionLike | None
 
 
