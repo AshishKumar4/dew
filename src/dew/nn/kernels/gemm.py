@@ -1074,11 +1074,11 @@ def rime_refusal(launch: Callable, operands: tuple) -> str | None:
 
 @dataclasses.dataclass(eq=False)
 class PackedCase:
-    """A packed matrix's product as its selector reads it (`NVFP4`, `MXFP8_BANK`): Rime's `launch` of it reading
-    the matrix where it lies (`_rime_packed`, `_rime_mxfp8`: `operands`, the abstract operands it takes, and
-    `dense`), planned only where the selector weighs it; its `rows` and the `matrices` they multiply, a bank's
-    groups; and whether its operands are whole arrays (`whole`: no mesh or placement splits them,
-    `launched_whole`), which Rime's launch reads one device's of whole."""
+    """A packed matrix's product as its selector reads it (`NVFP4`, `MXFP8_BANK`): Rime's `launch` of it
+    reading the matrix where it lies (`_rime_packed`, `_rime_mxfp8`: `operands`, the abstract operands it
+    takes, and `dense`), planned only where the selector weighs it; its `rows` and the `matrices` they
+    multiply, a bank's groups; and whether its operands are whole arrays (`whole`: no mesh or placement
+    splits them, `launched_whole`), which Rime's launch reads one device's of whole."""
 
     operands: tuple
     dense: bool
