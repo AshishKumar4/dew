@@ -152,8 +152,9 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
     share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). Its
     backward replays a layer at a time what it recomputes, held while that layer's backward reads it: the most
     one layer's recomputed buffers hold is charged against what it frees (`_replayed`, rows 15547 and 19633).
-    None where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of
-    (`HEAD_SCOPE`) or `tiled` does not price."""
+    None where `kept_at` reads none, or `rung` tiles a head whose buffers its schedule holds (`HEAD_SCOPE`)
+    but names no whole logits of, or `tiled` does not price; a tile of a head it holds none of moves none
+    of its buffers."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
@@ -172,8 +173,11 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
         for index, (buffer, value, scaled) in enumerate(made.values())]
     if start.tile is None and rung.tile is not None:
         calls = [buffer for buffer in profile.held if WHOLE_LOGITS in buffer.names]
-        if tiled is None or not calls or any(HEAD_SCOPE not in call.op_name or len(call.shape) != 2
-                                             for call in calls):
+        # A schedule holding none of the head (no buffer in its scope: a scanned step's heap simulation
+        # leaves the head's conditional branch unsimulated) prices its tile as moving nothing it holds.
+        head = any(HEAD_SCOPE in buffer.op_name for buffer in profile.held)
+        if head and (tiled is None or not calls or any(HEAD_SCOPE not in call.op_name or len(call.shape) != 2
+                                                       for call in calls)):
             return None
         for call in calls:
             tokens, columns = call.shape
