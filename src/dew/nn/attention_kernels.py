@@ -545,7 +545,9 @@ RIME_SUPPORTS = (
           row=INHERENT),
     _Need('plan', _rime_planned,
           lambda case: f"Rime's plan admits no attention of {case.heads} heads over {case.kv_heads}, "
-                       f"{case.head_dim} wide, in {case.dtype} on this GPU", row=INHERENT),
+                       f"{case.head_dim} wide"
+                       f"{'' if case.value_dim == case.head_dim else f', its values {case.value_dim}'}, "
+                       f"in {case.dtype} on this GPU", row=INHERENT),
     _ARITHMETIC,
 )
 """What Rime's attention needs of a call (`attention_rime.attend`): one dtype of its operands, visibility as
