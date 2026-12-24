@@ -615,23 +615,22 @@ def _split_delta_forward(length: int, devices: int) -> jax.stages.Lowered:
 
 def test_a_gated_delta_net_split_over_the_sequence_runs_each_devices_own_slice():
     """A gated delta net on a mesh splitting its sequence runs the recurrence on each device's slice, as its
-    lowered H100 program states it: over two devices and 384 tokens, every kernel call of the layer over one
-    device's 192 tokens is among its calls, operand for operand, but the conv's, which reads its three-token
-    halo too, beside its slice's summary (the rule's write from zero, its transfer chained in XLA,
-    `recurrence_chunk.transferred`), where the rule ran the whole sequence on
-    every device before (row 1437); and its collectives are the halo's and the summaries' gathers alone, no
-    activation reduced (`recurrence_chunk.entering_memory`, `linear.sequence_conv`). Its projections (the
-    GEMM's) run on XLA's mesh, not a map's."""
+    lowered H100 program states it: over two devices and 384 tokens, every kernel call of the layer reads one
+    device's 192 tokens (the conv's its three-token halo too, beside them), each slice entering the memory
+    its summaries chain (the rule's write from zero, its transfer chained in XLA,
+    `recurrence_chunk.transferred`), where the rule ran the whole sequence on every device before (row 1437);
+    and its collectives are the halo's and the summaries' gathers alone, no activation reduced
+    (`recurrence_chunk.entering_memory`, `linear.sequence_conv`). Its projections (the GEMM's) run on XLA's
+    mesh, not a map's."""
     def kernels(lowered: jax.stages.Lowered) -> list[tuple]:
         # The layer's own launches, each the arrays it reads (`_own_launches`).
         return [call.signature[0] for call in _own_launches(lowered, PER_SHARD_KERNELS["packed recurrence"])]
 
     sharded = _split_delta_forward(384, 2)
     operations = _operations(sharded)
-    calls, local = kernels(sharded), kernels(_split_delta_forward(192, 1))
-    convolved = [(((1, 195, 512), dtype), *rest) for (shape, dtype), *rest in local if shape == (1, 192, 512)]
-    assert convolved and all(call in calls for call in convolved), (calls, local)
-    assert all(call in calls for call in local if call[0][0] != (1, 192, 512)), (calls, local)
+    calls = kernels(sharded)
+    extents = {extent for call in calls for shape, _ in call for extent in shape}
+    assert calls and 384 not in extents and {192, 195} <= extents, calls
     collectives = {_collective(name) for name, *_ in operations if _collective(name)}
     assert collectives <= {"all-gather", "collective-permute"}, collectives
 

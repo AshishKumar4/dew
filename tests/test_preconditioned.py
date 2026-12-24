@@ -201,17 +201,34 @@ def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart():
                     truth_fn=jax.jit(with_gradients(read_erased)))
 
 
-def test_a_read_erase_on_rimes_launches_is_as_exact_as_on_the_portable_route():
-    """A 16-bit delta rule erasing along reads of its own through the chunked op on Rime's chunked launches
+def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule():
+    """A 16-bit delta rule erasing along reads of its own on Rime's chunked launches
     (`recurrence_chunk.RIME_DELTA`, named: the reads its WY launch's Gram rows and `W`'s keys, each key head's
-    over two value heads, `TEMPLATED`), on par from float64 with the portable route's under the run's fast
-    forms, which rounds a 16-bit call's intermediates as fla's kernels do (`recurrence_chunk.fast_rounding`;
-    check 1, the truth its recurrence a token at a time): its output, final memory and every operand's
-    gradient, the reads' among them through the WY launch's backward."""
-    assert_as_exact(jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="rime"))),
-                    jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="xla"))),
-                    sixteen_bit_read_erase, "a read erase on Rime's launches", seeds=SEEDS,
-                    truth_fn=jax.jit(with_gradients(read_erased)))
+    over two value heads, `TEMPLATED`), its reads its keys, on par from float64 with fla's chunked rule
+    (`fla_rule`, its kernels interpreted off a GPU) of the same rule tied to its keys: the bar a delta rule's
+    Rime route is held to, fla's rounding (bf16 products into fp32 sums), where no fla kernel erases along
+    reads of their own (check 1, the truth its recurrence a token at a time): its output, final memory and
+    every operand's gradient, the keys' through both their writes and their reads."""
+    def tied(query, key, value, log_decay, beta, state):
+        return read_erased_on_the_template(query, key, value, log_decay, beta, state, key, kernel="rime")
+
+    def ported(query, key, value, log_decay, beta, state):
+        hooks = Hooks(decay='vector' if log_decay.ndim == 4 else 'scalar', scale=query.shape[-1] ** -0.5)
+        fast = dataclasses.replace(generation.numerics(), forms='fast')
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=INTERPRETED),
+              generation.run_precision(fast), generation.chosen(gated_delta_rule="fla")):
+            return chunk(hooks, Chunk(query, key, value, log_decay=log_decay, beta=beta, state=state))
+
+    def truth(query, key, value, log_decay, beta, state):
+        return read_erased(query, key, value, log_decay, beta, state, key)
+
+    def draw(seed):
+        # Its keys its unit reads (`read_erase_operands`'), so the tied rule's keys are the read erase's.
+        q, _, v, g, beta, state, reads, cotangents = sixteen_bit_read_erase(seed)
+        return q, reads, v, g, beta, state, cotangents
+
+    assert_as_exact(jax.jit(with_gradients(tied)), jax.jit(with_gradients(ported)), draw,
+                    "a read erase on Rime's launches", seeds=SEEDS, truth_fn=jax.jit(with_gradients(truth)))
 
 
 @pytest.mark.parametrize("per_key", [False, True], ids=["pgdn", "pkda"])
