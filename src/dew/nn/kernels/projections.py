@@ -254,7 +254,7 @@ def _mx_rows_operand(x: jax.Array | MxFp8, *, tiled: bool) -> MxFp8:
     if not isinstance(x, MxFp8):
         return MxFp8.quantized(x, tiled=tiled)
     if tiled and not x.tiled:
-        return MxFp8(x.codes, *laid(x.scales, True))
+        return MxFp8(x.codes, *laid(x.scales, tiled=True))
     if not tiled and x.tiled:
         return MxFp8(x.codes, _row_scales(x))
     return x

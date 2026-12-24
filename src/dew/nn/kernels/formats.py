@@ -786,7 +786,7 @@ class MxFp8:
             return parts[0]
         tiled = all(part.tiled for part in parts)
         if not tiled:
-            parts = [cls(part.codes, _row_scales(part), False) for part in parts]
+            parts = [cls(part.codes, _row_scales(part), tiled=False) for part in parts]
         axis = 1 if depth else 0
         codes, scales = (-1, -3 if tiled else -1) if depth else (-2, -4 if tiled else -2)
         joined = jnp.concatenate([part.codes for part in parts], axis=codes)
@@ -796,7 +796,7 @@ class MxFp8:
         # tiles, and the decoder drops it.
         if tiled and any(_tiled_extents(*each)[axis] != each[axis] for each in extents[:-1]):
             rows = [scales_in_rows(part.scales, each) for part, each in zip(parts, extents, strict=True)]
-            return cls(joined, *laid(jnp.concatenate(rows, axis=codes), True))
+            return cls(joined, *laid(jnp.concatenate(rows, axis=codes), tiled=True))
         return cls(joined, jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
 
     @staticmethod
