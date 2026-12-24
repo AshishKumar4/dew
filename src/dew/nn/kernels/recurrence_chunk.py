@@ -861,14 +861,16 @@ def upstream_precision(dtype) -> bool:
 
 
 def _port_precision(case) -> bool:
-    """Whether the run's declaration admits a port's products for a call of `case.dtype`
-    (`upstream_precision`). Off a CUDA GPU (`cuda_at_least(8, 0)`) its kernels interpret, their products exact
-    under any declaration (`fla_gdn._dot`'s `exact`: an fp32 product summed in float64 and rounded once)."""
+    """Whether the run's declaration admits a port's products for a call of `case.dtype`, or Rime's chunked
+    launches', which multiply as the upstream does (16-bit operands whole into fp32 sums, fp32 ones in TF32)
+    (`upstream_precision`). Off a CUDA GPU (`cuda_at_least(8, 0)`) the port's kernels interpret and Rime's
+    launches lower to their meaning, their products exact under any declaration (`fla_gdn._dot`'s `exact`:
+    an fp32 product summed in float64 and rounded once)."""
     return not cuda_at_least(8, 0) or upstream_precision(case.dtype)
 
-_PORT_PRECISION = ("a product precision the run declares that the port's products do not compute: above "
-                   "the default for fp32 operands, whose products it takes in TF32, or a dot algorithm that "
-                   "narrows 16-bit ones")
+_PORT_PRECISION = ("a product precision the run declares that the port's products, or Rime's chunked "
+                   "launches', do not compute: above the default for fp32 operands, whose products they take "
+                   "in TF32, or a dot algorithm that narrows 16-bit ones")
 
 
 READOUT_HANDOFF = ("a readout of the state entering its token, weighing its token's own write "
@@ -1072,6 +1074,7 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     _varying(),
+    Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('form', lambda case: (case.delta and case.readout and not (case.apart or case.turns)
                                       and case.erase in ('tied', 'read', 'untied') and not case.forked),
                 "a form other than the delta rule's erase along its keys or along reads of its own (a read "
@@ -1082,9 +1085,9 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "an output its caller reads wider than the operands, which Rime's output launch writes in "
                 "the tokens' dtype", row=INHERENT, kind='handoff'),
 )
-"""What Rime's chunked delta rule needs of a call (`rime_delta.rule`): the form its launches compute and an
-output in the tokens' dtype; Rime's own planner admits the rest at the call's operands
-(`_rime_delta_plan`)."""
+"""What Rime's chunked delta rule needs of a call (`rime_delta.rule`): products at the run's declared
+precision, the form its launches compute and an output in the tokens' dtype; Rime's own planner admits the
+rest at the call's operands (`_rime_delta_plan`)."""
 
 
 def _rime_delta_plan(case: PortCase, sm: str) -> bool:
