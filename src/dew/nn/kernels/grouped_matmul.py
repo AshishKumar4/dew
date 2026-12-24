@@ -426,14 +426,14 @@ def read_route(rows, matrix, out_dtype, precision, *, laid: bool, whole: bool = 
     return selection.decided(GROUPED, forward).kernel
 
 
-def _preferred_grouped(case: GroupedCase) -> str | None:
+def _preferred_grouped(case: GroupedCase) -> str:
     """A paired call's products apart (`APART`), a draw's decode rows XLA's product (`_decode_dot`); every
-    other call the first of `GROUPED`'s kernels that takes it."""
+    other call Rime's GEMMs (`RIME`), XLA's program where they refuse it, the route stating Rime's reason."""
     if case.paired:
         return APART.name
     if _decode_dot(case):
         return XLA.name
-    return None
+    return RIME.name
 
 
 class Apart:
