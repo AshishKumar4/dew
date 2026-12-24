@@ -136,6 +136,13 @@ def deviceless(device) -> bool:
     return device.client.runtime_type == "compile_only_runtime"
 
 
+def attached(device) -> bool:
+    """Whether this process runs programs on `device`: addressable on its own client, JAX's default backend's
+    or another's (Rime's PJRT plugin's beside XLA's CUDA backend, which JAX's default device list leaves
+    out), and no compile-only target (`deviceless`)."""
+    return not deviceless(device) and device in device.client.local_devices()
+
+
 CUDA_LOWERINGS = ('cuda', *RIME_PLATFORMS)
 """The platforms JAX lowers programs for that run on a CUDA GPU: XLA's CUDA backend's, and Rime's PJRT
 plugin's (`rime_cuda`), which compile the same programs (`on_cuda`)."""
@@ -397,9 +404,7 @@ def device_memory(device, arguments: int = 0) -> Mapping[str, int]:
     no one stated."""
     stated = STATED_GPUS.get(device)
     if stated is None:
-        # Addressable on its own client, which need not be JAX's default backend (Rime's PJRT plugin beside
-        # XLA's CUDA backend).
-        return (device.memory_stats() or {}) if device in device.client.local_devices() else {}
+        return (device.memory_stats() or {}) if attached(device) else {}
     return fresh_pool(stated.memory, arguments, stated.share)
 
 

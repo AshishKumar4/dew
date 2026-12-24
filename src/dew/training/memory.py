@@ -32,6 +32,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding
 from dew import communicators
 from dew._cache import outside_pricing
 from dew._devices import (
+    attached,
     device_memory,
     gpu_free_bytes,
     pool_at,
@@ -636,7 +637,7 @@ def noted_outside(mesh: Mesh, after: str) -> None:
 def outside_pool(device) -> int | None:
     """The bytes free on a GPU of this process outside XLA's pool, as its CUDA driver reports them
     (`gpu_free_bytes`), every process's allocations counted; None for any other device."""
-    if device.platform != 'gpu' or device not in jax.local_devices():
+    if device.platform != 'gpu' or not attached(device):
         return None
     return gpu_free_bytes(device.local_hardware_id)
 
@@ -1554,10 +1555,9 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
     the memory stated for them (`compile_only`), at the share their loading run takes."""
     limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
-    attached = set(jax.local_devices())
     # Devices this process does not attach plan at the share their loading run states (`stated_share`).
     shares = [pool_share() if (share := stated_share(device)) is None else share
-              for device in devices if device not in attached]
+              for device in devices if not attached(device)]
     stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
     return {"limit": min(limits, default=None), **stated}
 
