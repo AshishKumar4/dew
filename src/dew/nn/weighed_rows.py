@@ -35,8 +35,8 @@ def rows_weighed_first[**Arguments, Result](operation: Callable[Arguments, Resul
     one checked map over those axes. A weight typed `reduced` over them (a gathered loop's vector,
     `sharding.gathered_over`) keeps its reduction there, so each call's gradient of it stays each device's
     partial, summed once where it was typed, not once a call: a loop's every pass all-reduced each norm's
-    scale (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program did.
-    Traced for a gathered loop's reads analysis (`_cache.READS_TRACED`), it is one marked call naming its
+    scale (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program
+    did. Traced for a gathered loop's reads analysis (`_cache.READS_TRACED`), it is one marked call naming its
     weights (`weights_marked`), whose reads the analysis takes as mixing nothing."""
     @functools.wraps(operation)
     def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
