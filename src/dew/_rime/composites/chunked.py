@@ -181,20 +181,21 @@ def _slot(memories, slot):
     return jnp.where((slot > 0)[:, None, None, None], taken, 0.0)
 
 
-def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_state_in: bool = False,
-              has_state_out: bool = False, has_chunks: bool = False, slots_given: int = 0, slots_held: int = 0,
-              **attrs) -> tuple[jax.Array, ...]:
+def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bool = False,
+              has_state_in: bool = False, has_state_out: bool = False, has_chunks: bool = False,
+              slots_given: int = 0, slots_held: int = 0, **attrs) -> tuple[jax.Array, ...]:
     """The state launch's meaning: each chunk's entering state `H_c` (zero where it starts a document; a
     forked call's document its slot's), `V_new = U - W H_c` in the tokens' dtype (the linear rule's, without
-    `delta_rule`, `U` as it comes, no `V_new` returned), `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T V_new`,
-    a chunk of no tokens leaving the state as it is, its entering state zero; with `has_state_out` the last,
-    and a forked call's held memories, each the final its document leaves."""
+    `delta_rule`, `U` as it comes, no `V_new` returned), `H_{c+1} = 2^g_last H_c + (K 2^(g_last - g))^T
+    V_new`, a chunk of no tokens leaving the state as it is, its entering state zero; with `has_state_out` the
+    last, and a forked call's held memories, each the final its document leaves. The linear rule's write gate
+    (`has_write_gate`, its operand after `U`) scales its decayed keys, `K 2^(g_last - g) beta`."""
     del attrs
     k, *rest = operands
     w, u = (rest[0], rest[1]) if delta_rule else (None, rest[0])
     first = 3 if delta_rule else 2
-    (g, h0, table, forks), _ = _take_optional(operands, first, decay != "none", has_state_in, has_chunks,
-                                               slots_given > 0)
+    (gate, g, h0, table, forks), _ = _take_optional(operands, first, has_write_gate, decay != "none",
+                                                     has_state_in, has_chunks, slots_given > 0)
     batch, length, heads, dv = u.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
@@ -202,6 +203,7 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_state_in: bool
     kc, uc = (_chunked(x, at, held) for x in (_grouped(k, heads), u))
     wc = jnp.zeros_like(kc[..., :1]) if w is None else _chunked(w, at, held)
     gc = _chunked(g, at) if g is not None else jnp.zeros(uc.shape[:4], jnp.float32)
+    bc = _chunked(gate, at) if gate is not None else jnp.ones(uc.shape[:4], jnp.float32)
     fall = _fall(gc, last, per_key)
     shape = (batch, heads, k.shape[-1], dv)
     given = None if forks is None else _wide(h0)
@@ -210,7 +212,7 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_state_in: bool
 
     def step(carry, chunk):
         state, stored = carry
-        kc_, wc_, uc_, gc_, fall_, starts, tokens, load, store = chunk
+        kc_, wc_, uc_, gc_, bc_, fall_, starts, tokens, load, store = chunk
         some = tokens > 0
         if given is None:
             state = jnp.where(starts[:, None, None, None], 0.0, state)
@@ -220,7 +222,7 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_state_in: bool
         corrected = uc_
         if w is not None:
             corrected = _wide((uc_ - jnp.einsum("bihd,bhdv->bihv", wc_, state)).astype(u.dtype))
-        kept = _scaled(kc_, (fall_[:, None] if per_key else fall_[:, None, :]) - gc_)
+        kept = _scaled(kc_, (fall_[:, None] if per_key else fall_[:, None, :]) - gc_) * bc_[..., None]
         after = _decayed(state, fall_, per_key) + jnp.einsum("bihd,bihv->bhdv", kept, corrected)
         left = some & (store > 0)
         rows = jnp.arange(batch)
@@ -231,24 +233,26 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_state_in: bool
     tokens = table[..., 1]
     starts = (table[..., 2] != 0) & (tokens > 0)
     loads, stores = _forks(forks, batch, table.shape[1])
-    xs = tuple(jnp.moveaxis(x, 1, 0) for x in (kc, wc, uc, gc, fall, starts, tokens, loads, stores))
+    xs = tuple(jnp.moveaxis(x, 1, 0) for x in (kc, wc, uc, gc, bc, fall, starts, tokens, loads, stores))
     (final, stored), (entering, rows) = lax.scan(step, (h, stored), xs)
     states = jnp.moveaxis(entering, 0, 2)
     corrected = (_tokened(jnp.moveaxis(rows, 0, 1), at, held, length, u.dtype),) if delta_rule else ()
     return (states, *corrected, *((final,) if has_state_out else ()), *((stored,) if slots_held else ()))
 
 
-def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, *, held: int = 0,
+def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, *, beta=None, held: int = 0,
                        decay: str = "per_head", has_state_out: bool = False, accurate: bool = False,
                        uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_h`: `(H_c [B, Hv, NC, Dk, Dv], V_new[, H_final][, held])` of keys, the WY
     launch's `W` and `U`, the cumulative decays and the entering state where given, a packed row's table where
     given; a forked call's `forks` table and `h0` its given memories `[B, S', Hv, Dk, Dv]`, `held` the slots
     its documents leave their finals in. Without `W` the linear rule's (`delta_rule` false): `U` its values as
-    the states take them, no `V_new`."""
-    ops = [x for x in (k, w, u, g, h0, chunks, forks) if x is not None]
-    return _emit("rime.recurrence_chunk_h", _h_decomp, *ops, decay=decay, **({} if w is not None else
-                                                                             {'delta_rule': False}),
+    the states take them, no `V_new`, its write gate `beta` `F32 [B, T, Hv]` where given scaling its decayed
+    keys (`has_write_gate`)."""
+    ops = [x for x in (k, w, u, beta, g, h0, chunks, forks) if x is not None]
+    gated = {} if beta is None else {'has_write_gate': True}
+    linear = {} if w is not None else {'delta_rule': False, **gated}
+    return _emit("rime.recurrence_chunk_h", _h_decomp, *ops, decay=decay, **linear,
                  has_state_in=h0 is not None, has_state_out=has_state_out, has_chunks=chunks is not None,
                  **_slots(forks, 0 if h0 is None else h0.shape[1], held),
                  accurate=accurate, uses_pdl=uses_pdl)

@@ -110,10 +110,12 @@ def _walk(k, v, beta, exps, h0, reads, chunks, forks, held: int, decay: str, del
     its slot of `h0`'s given memories and the `held` its documents leave; the linear rule's (`delta` false)
     its gated values in `V_new`'s place, no WY form."""
     if not delta:
-        u = _written(v, beta)
+        # The states' launch scales its decayed keys by the gate in fp32, its values as they come (one
+        # rounding fewer); the output launch and the gradients read the values written at their gate.
         states, final, *_ = _rime_composites.recurrence_chunk_h(
-            k, None, u, exps, h0, chunks=chunks, forks=forks, held=held, decay=decay, has_state_out=True)
-        return None, None, states, u, final
+            k, None, v, exps, h0, chunks=chunks, forks=forks, beta=beta, held=held, decay=decay,
+            has_state_out=True)
+        return None, None, states, _written(v, beta), final
     w, u, inverse = _rime_composites.recurrence_chunk_wu(k, v, beta, exps, reads=reads, chunks=chunks,
                                                          decay=decay)
     states, corrected, final, *_ = _rime_composites.recurrence_chunk_h(
@@ -179,7 +181,8 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, resi
 
 def _primal(query, key, value, g, beta, state, reads, chunks, forks, scale: float, decay: str, keep: bool,
             held: int, delta: bool):
-    return _forward(query, key, value, g, beta, state, reads, chunks, forks, scale, decay, keep, held, delta)[0]
+    return _forward(query, key, value, g, beta, state, reads, chunks, forks, scale, decay, keep, held,
+                    delta)[0]
 
 
 rule = derivatives.bind(
@@ -188,17 +191,17 @@ rule = derivatives.bind(
     derivatives.Realization(_primal, kind=derivative_kinds.KernelGlue()))
 """The chunked delta rule on Rime's launches, `(out, final)`, or the linear rule's (`delta` false, `S' = D S +
 beta k v^T`: no WY form, its values written at their gate as the states' launch takes them): queries and keys
-`[B, T, Hk, Dk]` (normalized as the layer wants them), values `[B, T, Hv, Dv]` (value head `i` reading key head
-`i // (Hv / Hk)`), the natural log decay a token `g` (`[B, T, Hv]` a head's, `[B, T, Hv, Dk]` a key dimension's,
-None without one), the write gates `[B, T, Hv]` fp32 (the linear rule's None, its values as they come), each
-row's entering state `[B, Hv, Dk, Dv]` fp32 or None, the correction's reads of
-its own `[B, T, Hk, Dk]` in the keys' dtype (an erase along a read, `S' = (I - beta k r^T) D S + beta k v^T`)
-or None (the keys'), a packed row's chunk table (`chunk_table`) or None, and a forked call's forks table
-(`fork_table`) or None; `scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the
-backward reads the forward's memory or rebuilds it (`recomputed_memory`), `held` the slots a forked call's
-documents leave their finals in, `delta` the rule. A forked call's `state` is its given memories `[B, S', Hv, Dk, Dv]` fp32,
-each document entering its slot of them or of the held. The output in the values' dtype, the final state fp32
-(a forked call's row's last document's)."""
+`[B, T, Hk, Dk]` (normalized as the layer wants them), values `[B, T, Hv, Dv]` (value head `i` reading key
+head `i // (Hv / Hk)`), the natural log decay a token `g` (`[B, T, Hv]` a head's, `[B, T, Hv, Dk]` a key
+dimension's, None without one), the write gates `[B, T, Hv]` fp32 (the linear rule's None, its values as they
+come), each row's entering state `[B, Hv, Dk, Dv]` fp32 or None, the correction's reads of its own `[B, T, Hk,
+Dk]` in the keys' dtype (an erase along a read, `S' = (I - beta k r^T) D S + beta k v^T`) or None (the keys'),
+a packed row's chunk table (`chunk_table`) or None, and a forked call's forks table (`fork_table`) or None;
+`scale` the queries', `decay` Rime's name of the decay's kind, `keep` whether the backward reads the forward's
+memory or rebuilds it (`recomputed_memory`), `held` the slots a forked call's documents leave their finals in,
+`delta` the rule. A forked call's `state` is its given memories `[B, S', Hv, Dk, Dv]` fp32, each document
+entering its slot of them or of the held. The output in the values' dtype, the final state fp32 (a forked
+call's row's last document's)."""
 
 
 def local_rule(query, key, value, g, beta, state, starts=None, reads=None, loads=None, stores=None, *,
@@ -209,8 +212,8 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, loads
     taking `state` unless it begins a document of its own, and the correction's reads of its own where it
     erases along them, read in the keys' dtype as the WY launch reads its keys. A forked call's documents
     (`loads`, `stores` `[B, D]`, `held`, `recurrence_chunk.Chunk.loads`) each enter their slot of `state`'s
-    given memories `[B, S', Hv, Dk, Dv]` or of those they leave. The linear rule's where not `delta`, its write
-    gate `beta` or None."""
+    given memories `[B, S', Hv, Dk, Dv]` or of those they leave. The linear rule's where not `delta`, its
+    write gate `beta` or None."""
     decay = "none" if g is None else "per_key_dim" if g.ndim == 4 else "per_head"
     chunks = None if starts is None else chunk_table(starts, segments)
     forks = None if loads is None else fork_table(chunks, starts, loads, stores)
