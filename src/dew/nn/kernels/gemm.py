@@ -76,7 +76,7 @@ from dew.nn.kernels.gemm_xla import (
     transposed_mainloop,
     xla_mainloop,
 )
-from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
+from dew.nn.kernels.grouped_cells import NVFP4_DECODE_ROWS
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import (
@@ -98,7 +98,7 @@ from dew.nn.kernels.templates.gemm import (
     scattered,
     sides as hook_sides,
 )
-from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
+from dew.nn.kernels.templates.gemm.factored import factored
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
@@ -129,7 +129,6 @@ from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import varying_like
 
 if TYPE_CHECKING:
-    from . import grouped_quantized
     from .templates.gemm import tiling
 
 
@@ -722,21 +721,28 @@ def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int]) -> ja
 
 def decoded_matrix(matrix, rows: jax.Array) -> jax.Array:
     """A packed matrix (`TernaryWeights` its codes unscaled, `NvFp4`, `Bf16Window`) decoded to bf16 for its
-    one product with `rows` (a cotangent's, its transpose), once they are made (`launches.tied`): its copy
-    lives for that product alone. Untied, the passes of a looped core and the prefill and the block of one
-    served step read one copy, so every layer's whole bank was live at once."""
+    one product with `rows` (a cotangent's, its transpose), depth-major (`[..., depth, width]`), once they
+    are made (`_decoded_for`)."""
+    return jnp.swapaxes(_decoded_for(matrix, rows), -1, -2)
+
+
+def _decoded_for(matrix, rows: jax.Array) -> jax.Array:
+    """A packed matrix's values (`stage_values`: bf16, K-major as its words lie) decoded for its one product
+    with `rows`, once they are made (`launches.tied`): its copy lives for that product alone. Untied, the
+    passes of a looped core and the prefill and the block of one served step read one copy, so every layer's
+    whole bank was live at once."""
     from dew.nn.kernels import launches
 
-    matrix = launches.tied(matrix, rows)
-    return matrix.unscaled(jnp.bfloat16) if isinstance(matrix, TernaryWeights) else matrix.decoded()
+    return launches.tied(matrix, rows).stage_values()
 
 
 def decoded_product(rows: jax.Array, matrix, group_sizes: jax.Array | None,
                     gather: jax.Array | None = None, *, interpret_on_cpu: bool) -> jax.Array:
     """A packed matrix's portable product: bf16 `rows` (`gather`'s where given, read where they lie) times
     the packed `matrix` decoded here, so a derivative holds it packed (row 14220; grouped by `group_sizes`,
-    or dense), each product exact and summed in fp32."""
-    summed = gemm(rows, decoded_matrix(matrix, rows), group_sizes, out_dtype=jnp.float32,
+    or dense), each product exact and summed in fp32. The product reads its values K-major, as they are
+    decoded: decoded depth-major, every call past a decode's rows wrote its whole bank turned."""
+    summed = gemm(rows, _decoded_for(matrix, rows), group_sizes, transpose_rhs=True, out_dtype=jnp.float32,
                   precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=interpret_on_cpu, gather=gather)
     assert isinstance(summed, jax.Array), "an unpaired product has one output"
     return summed
@@ -923,51 +929,151 @@ def _gradients_together(multiplied: tuple, indices: Sequence[int], products: tup
     return {i: as_given(out, own) for i, out, own in zip(indices, outs, given, strict=True)}
 
 
+@dataclasses.dataclass(frozen=True)
+class RimeRead:
+    """How Rime's GEMM reads a word-packed matrix where it lies (`word_packed`): its words' `packing`
+    (`dew._rime.composites.packing`; None where its B is its own elements, each a lane), its element program
+    (`program(grouped=...)`'s canonical text, `dew._rime.hooks.program`: each depth's codes its lanes, its
+    sides the arrays `sides` makes of its bank's leaves past its words, each `[..., width, depth / span]`,
+    a bank's led by its group), and of A's rows where they too are read through one (`rows`, the program
+    the rows' elements are, None where they are bfloat16 as given). Its product is the decoded matrix's, a
+    scale the caller applies after it."""
+
+    packing: str | None
+    program: Callable[..., str]
+    sides: Callable[..., tuple[jax.Array, ...]] = lambda *leaves: ()
+    rows: str | None = None
+
+
+NVFP4_PACKING = 'g16 w2 p4.1.0'
+"""How an `NvFp4`'s words lie as Rime's GEMM reads them (`dew._rime.composites.packing(16, 2, (4, 1, 0))`):
+each 16 depths of a row two words, eight 4-bit E2M1 codes a word, code `i` at bits `4i`, OCP's natural
+order."""
+
+
+@functools.cache
+def _nvfp4_read(*, grouped: bool) -> str:
+    """The program Rime's GEMM reads an `NvFp4` matrix through (`NVFP4_PACKING`'s codes its one lane): each
+    depth's E2M1 value times its 16-deep block's E4M3 scale (a side over the matrix's rows and blocks of its
+    depth, a bank's by its group) over 2^8, the decoded matrix's own values (`NvFp4.decoded`,
+    `bits.NVFP4_OWED` owed), exact in bfloat16."""
+    from dew._rime import hooks as rime_hooks
+
+    from .templates.axes import depth_blocks
+
+    def read(code, scale):
+        magnitude = code & 7
+        normal = ((magnitude >> 1) + 126) << 23 | (magnitude & 1) << 22
+        unsigned = jnp.where(magnitude <= 1, jnp.where(magnitude == 0, jnp.uint32(0), jnp.uint32(0x3F000000)),
+                             normal)
+        value = jax.lax.bitcast_convert_type(unsigned | (code & 8) << 28, jnp.float32)
+        # The code's value times its block's scale over what the decode owes: one product of an E2M1 value
+        # and a value a column's codes share, which Rime makes two elements an instruction.
+        return value * (scale.astype(jnp.float32) * (1.0 / bits.NVFP4_OWED))
+
+    axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(NVFP4_BLOCKS.depth))
+    tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e4m3fn)
+    return rime_hooks.program(read, 1, [(tile, axes)], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
+                              unsigned=(0,))
+
+
+def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.Array, read: RimeRead,
+              dense: bool, gather: jax.Array | None = None, first: jax.Array | None = None) -> jax.Array:
+    """`rows` (bfloat16, or as `read.rows` reads them; `gather`'s rows of them where given) times each group's
+    matrix read from its words where they lie on Rime's GEMM (`RimeRead`), a stack's layer's from `first`
+    where given, in fp32, frozen. Rime reads a bank's words from `first` and its read's `sides` by the call's
+    groups, so the sides are the call's groups' alone."""
+    from dew._rime import composites as rime
+
+    rows = rows if read.rows is not None else rows.astype(jnp.bfloat16)
+    words, *held = (jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides))
+    reads = {'prologue_a': read.rows, 'prologue_b': read.program(grouped=not dense),
+             'prologue_b_packing': read.packing}
+    if dense:
+        made = rime.gemm(rows, words[0], *(side[0] for side in held), output_dtype=jnp.dtype(jnp.float32),
+                         **reads)
+    else:
+        if first is not None:
+            held = [jax.lax.dynamic_slice_in_dim(side, first, sizes.shape[0]) for side in held]
+        offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
+        tables = () if gather is None else (gather.astype(jnp.int32),)
+        made = rime.grouped_gmm(rows, words, offsets, *tables, *held, output_dtype=jnp.dtype(jnp.float32),
+                                gather_mode='gathered_rows' if tables else 'none',
+                                first=None if first is None else jnp.reshape(first, (1,)), **reads)
+    assert isinstance(made, jax.Array), "an unpaired product has one output"
+    return made
+
+
+NVFP4_READ = RimeRead(NVFP4_PACKING, _nvfp4_read)
+"""Rime's read of an `NvFp4` matrix where it lies: its words (`NVFP4_PACKING`) through `_nvfp4_read`, its
+block scales the read's one side."""
+
+
+def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
+                 dense: bool) -> jax.Array:
+    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): Rime's read of its words where
+    they lie (`rime_read` of `NVFP4_READ`), its rows `gather`'s where given, a stack's layer's from
+    `first`."""
+    return rime_read(rows, words, sizes, scales, read=NVFP4_READ, dense=dense, gather=gather, first=first)
+
+
+def rime_refusal(launch: Callable, operands: tuple) -> str | None:
+    """Why Rime does not run `launch` at its abstract `operands`: no Rime composites on the active JAX, no
+    target naming Rime's GPU, or Rime's own planner declining a composite it makes (`composites.declined`);
+    None where it takes them."""
+    from dew._rime import composites as rime, rows_dispatch
+
+    if not rime.rime_composites_supported():
+        return "the active JAX build does not support Rime composites across vmap/checkify"
+    if (sm := rows_dispatch.target_sm()) is None:
+        return "no target names Rime's GPU"
+    reason = rime.declined(sm, launch, *operands)
+    return None if reason is None else f"Rime's own planner declines the launch: {reason}"
+
+
 @dataclasses.dataclass(eq=False)
 class PackedCase:
-    """An NVFP4 product as its selector reads it (`NVFP4`): the tile the template's packed launch plans for
-    it on the target (`grouped_quantized.MosaicPackedGmm`, `plan`'s), None where it plans none, planned only
-    where the selector weighs the packed kernel (`gemm_words.WordPackedCase`'s rule); its `rows` and the
-    `matrices` they multiply, a bank's groups; and whether its operands are whole arrays (`whole`: no mesh or
-    placement splits them, `launched_whole`), which the packed launch reads one device's of whole."""
+    """An NVFP4 product as its selector reads it (`NVFP4`): Rime's packed launch of it (`operands`, the
+    abstract operands `_rime_packed` takes, and `dense`), planned only where the selector weighs the packed
+    kernel; its `rows` and the `matrices` they multiply, a bank's groups; and whether its operands are whole
+    arrays (`whole`: no mesh or placement splits them, `launched_whole`), which Rime's launch reads one
+    device's of whole."""
 
-    plan: Callable[[], tiling.Tiles | None]
+    operands: tuple
+    dense: bool
     rows: int
     matrices: int
     whole: bool = True
 
     @functools.cached_property
-    def tile(self) -> tiling.Tiles | None:
-        return self.plan()
+    def rime(self) -> str | None:
+        """Why Rime's GEMM does not run the packed launch (`rime_refusal`), None where it takes it."""
+        return rime_refusal(functools.partial(_rime_packed, dense=self.dense), self.operands)
 
     @property
-    def cell(self) -> tuple[str, PackedRows]:
-        """The cell a receipt measures (`selection.Celled`): the device's generation and the call's size
-        (`PackedRows`) by the rows each of its matrices multiplies on average, as the receipts timed one: a
-        served step of 4096 routed rows over 128 experts, 32 a matrix, decodes no bank whole."""
-        return (generation.device_generation(), PackedRows.DECODE
-                if self.rows <= NVFP4_DECODE_ROWS * self.matrices else PackedRows.PREFILL)
+    def decode_sized(self) -> bool:
+        """Whether each of its matrices multiplies `NVFP4_DECODE_ROWS` rows or fewer on average: its packed
+        bytes, read once, its time, where a matrix decoded whole once a call writes and reads it again in
+        bfloat16 (a served step of 4096 routed rows over 128 experts is 32 a matrix, row 19912)."""
+        return self.rows <= NVFP4_DECODE_ROWS * self.matrices
 
 
 PACKED = selection.Kernel[PackedCase]('packed', (
     selection.Requirement(
         'placement', lambda case: case.whole, "a mesh axis splits the product's operands, and the packed "
         "launch sees whole arrays (row 11642)", 'ledger 1306'),
-    selection.Requirement(
-        'planned', lambda case: case.tile is not None, "the template plans no tile of the packed "
-        "product here: a Mosaic GPU family's, its depth whole 256s and its width whole 64-column tiles",
-        'ledger 3621'),
-))
-"""The packed kernel: the template's mainloop decoding each stage of the packed matrix in place."""
+    selection.Requirement('rime', lambda case: case.rime is None, lambda case: str(case.rime), 'ledger 3621'),
+), rime=True)
+"""The packed kernel: Rime's GEMM reading each tile of the packed matrix's words where they lie
+(`_rime_packed`)."""
 
 
 NVFP4: selection.Op[PackedCase] = selection.Op(generation.Choice.NVFP4, (
-    PACKED, selection.Kernel('xla', (), generic=True, portable=True)), lambda case: 'xla',
-    declared={cell: (PACKED, receipt) for cell, receipt in NVFP4_CELLS.items()})
-"""An NVFP4 product's selector (`nvfp4_product`): the matrix decoded once a call and its product (`gemm`),
-but the template's mainloop decoding each stage of the packed matrix in place (`mosaic_gpu.gmm`'s `scales`)
-where a receipt measured it faster (a decode-sized call on an A100 or an H100: `NVFP4_CELLS`) or it is
-named (`generation.chosen(nvfp4='packed')`), and it plans a tile."""
+    PACKED, selection.Kernel('xla', (), generic=True, portable=True)),
+    lambda case: PACKED.name if case.decode_sized else 'xla')
+"""An NVFP4 product's selector (`nvfp4_product`): Rime's GEMM reading the packed matrix where it lies
+(`PACKED`) for a decode-sized call (`PackedCase.decode_sized`), its bytes read once; the matrix decoded once
+a call for its product (`gemm`) elsewhere, or where it is named (`generation.chosen(nvfp4='xla')`)."""
 
 
 def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
@@ -988,8 +1094,6 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     4861) read at that layer in place, as `gemm` reads a stacked matrix's (`gemm`'s `layer`): the packed
     kernel's groups read the layer's matrices from its first where they lie in the stack, no slice of it made,
     and elsewhere the layer's bank alone is decoded."""
-    from dew.nn.kernels import grouped_quantized
-
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
     if group_sizes is not None:  # a layer or bank its groups share one group of the routed rows (row 17892)
@@ -997,38 +1101,27 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
         group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
     gather = None if gather is None else gather_rows(gather)  # a plain table: a `Gather`'s rows formed in XLA
     matrix.admitted()
-    # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
+    # Held as given, frozen and grouped where read (`_rime_packed`, `_layer_decoded`; row 14220).
     words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
     # A matrix whose words hold depths past its own (`NvFp4.depth`: zero codes under zero scales) multiplies
-    # zero rows there on the packed launch, which walks its words whole (and reads its rows whole,
+    # zero rows there on the packed launch, which reads its words whole (and its rows whole,
     # `launched_whole`); its decode is its own depth's.
     past = 8 * words.shape[-1] - lhs.shape[-1]
     rows = jax.ShapeDtypeStruct((lhs.shape[0], lhs.shape[1] + past), jnp.bfloat16)
-    launch = grouped_quantized.MosaicPackedGmm()
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
     bank = matrix if layer is None else matrix.layer(layer, sizes.shape[0])  # its call's groups' matrices
-    # The launch's matrix: the bank as it lies, its words' whole depth, each factor deferred (`NvFp4`).
-    unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)
-    banked = jax.tree.unflatten(jax.tree.structure(dataclasses.replace(matrix, depth=None)),
-                                [grouped_spec(words), grouped_spec(scales), unit])
-    rows_spec, sizes_spec, first_spec, gather_spec = _abstract(rows, sizes, first, gather)
-    bound = launch.bind(rows_spec, banked, sizes_spec, (), (), None, first_spec, gather_spec,
-                        out_dtype='float32', trans_rhs=False, interpret=interpret_on_cpu,
-                        dense=group_sizes is None, exact_sums=True)
-    case = PackedCase(functools.partial(_planned, launch, bound), count, sizes.shape[0],
-                      whole=launched_whole(lhs, words, scales, sizes, gather, first))
-    if selection.select(NVFP4, case).kernel == 'packed':
-        assert case.tile is not None, "the selector names the packed kernel where it plans a tile"
-        product: Callable[..., jax.Array] = functools.partial(
-            _packed, launch=launch, interpret=interpret_on_cpu, dense=group_sizes is None)
+    dense = group_sizes is None
+    case = PackedCase(_abstract(rows, grouped_spec(words), grouped_spec(scales), sizes, gather, first), dense,
+                      count, sizes.shape[0], whole=launched_whole(lhs, words, scales, sizes, gather, first))
+    if selection.select(NVFP4, case).kernel == PACKED.name:
+        product: Callable[..., jax.Array] = functools.partial(_packed, interpret=interpret_on_cpu,
+                                                              dense=dense)
         operands = (words, scales, sizes, gather, first)
-        finished = _packed_finish(launch, bound, bank, count, dense=group_sizes is None,
-                             interpret_on_cpu=interpret_on_cpu)
         held = lhs if not past else jnp.pad(lhs, ((0, 0), (0, past)))
     else:
-        finished, held = None, lhs
+        held = lhs
         # Each product of two bfloat16 values is exact in fp32, so the default precision is the exact
         # product's, whatever precision the program defaults to (`decoded_product`, the bank decoded in it).
         product = functools.partial(decoded_product, interpret_on_cpu=interpret_on_cpu)
@@ -1036,48 +1129,8 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
     # the owed 2^8.
     scale = jax.lax.stop_gradient(jnp.asarray(bank.scale, jnp.float32))
-    return factored(product, operands, scale, held, groups=None if group_sizes is None else sizes,
-                    owed=bits.NVFP4_OWED, finished=finished).astype(out_dtype)
-
-
-def _packed_finish(launch, bound, bank: NvFp4, count: int, *, dense: bool, interpret_on_cpu: bool):
-    """A bank's packed product finished in its launch's epilogue (row 13743): its experts' column scales and
-    the owed 2^8 (`factored.owed_product`), the measured case, whose finish after the launch
-    gathers each row's expert's columns slower. None elsewhere: a matrix's scale (XLA's
-    output conversion takes it free; the epilogue slowed it), a bank's scalar scales (their
-    gather unmeasured), a call of `NVFP4_DECODE_ROWS` rows or fewer in all, interpreted, a TPU's or a placed
-    scale."""
-    if (_UNBUILT.get() or dense or not bank.columned or bank.shape[0] < 2
-            or xla_products.interpreted(interpret_on_cpu) or targets.tpu(generation.gpu_target())
-            or count <= NVFP4_DECODE_ROWS or not launched_whole(bank.scale)):
-        return None
-    # Its side the experts' column scales as they lie, each tile reading its group's columns.
-    hooks = Hooks(epilogue=functools.partial(owed_product, owed=bits.NVFP4_OWED),
-                  epilogue_axes=((GROUPS, 'columns'),))
-    finishing = {name: value for name, value in bound.arguments.items() if name not in ('hooks', 'interpret')}
-    finishing['epilogue_operands'] = (jax.eval_shape(jnp.asarray, bank.scale),)
-    # An optional form, bound as its native launch is (uninterpreted): a pin the hooked call cannot take, or
-    # no tile of it, keeps the plain launch.
-    hooked = launch.bind(**finishing, hooks=hooks, interpret=False)
-    if launch.pin_refuses(hooked) or _planned(launch, hooked) is None:
-        return None
-
-    def finish(rows, words, scales, sizes, gather, first, factor, groups):
-        def owed(product):
-            return owed_product(product, per_row(factor, groups, product.shape[0]), bits.NVFP4_OWED)
-
-        def kernel(*operands, interpret: bool):  # interpreted on the CPU: the plain launch, the exact finish
-            if not interpret:
-                return _packed_launch(launch, *operands, interpret=False, dense=dense, hooks=hooks)
-            return owed(_packed_launch(launch, *operands[:-1], interpret=True, dense=dense))
-
-        def portable(*operands):
-            return owed(_packed_portable(*operands[:-1]))
-
-        return xla_products.dispatched(kernel, portable, interpret_on_cpu, rows, words, scales, sizes, gather,
-                                       first, factor)
-
-    return finish
+    return factored(product, operands, scale, held, groups=None if dense else sizes,
+                    owed=bits.NVFP4_OWED).astype(out_dtype)
 
 
 def wide_transpose(cotangent: jax.Array, matrices: jax.Array, sizes: jax.Array | None, *,
@@ -1099,15 +1152,6 @@ def _undeferred(words, scales) -> NvFp4:
     return NvFp4(words, scales, jnp.ones((words.shape[0],), jnp.float32))
 
 
-def _packed_launch(launch, rows, words, scales, sizes, gather, first, *sides, interpret: bool, dense: bool,
-                   hooks: Hooks = NO_HOOKS) -> jax.Array:
-    """The packed launch of the rows (`gather`'s) by the matrices' words and block scales (grouped, frozen,
-    a stack's layer's from `first`) in fp32, its sums exact, through `hooks`' epilogue over any `sides`."""
-    bank = _undeferred(*(jax.lax.stop_gradient(as_groups(field)) for field in (words, scales)))
-    return launch(rows, bank, sizes, (), sides, None, first, gather, hooks=hooks,
-                  out_dtype='float32', trans_rhs=False, interpret=interpret, dense=dense, exact_sums=True)
-
-
 def _layer_decoded(words, scales, sizes, first, rows: jax.Array) -> jax.Array:
     """The bank's matrices decoded (grouped, frozen) for their product with `rows` (`decoded_matrix`), a
     stack's layer's alone (from `first`)."""
@@ -1127,19 +1171,19 @@ def _packed_portable(rows, words, scales, sizes, gather, first) -> jax.Array:
 
 
 def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first,
-            launch: grouped_quantized.MosaicPackedGmm, interpret: bool, *, dense: bool) -> jax.Array:
+            interpret: bool, *, dense: bool) -> jax.Array:
     """The packed matrices' product in fp32 (`nvfp4_product`'s packed kernel, `words` and `scales` led by
     their group axis, `sizes` each group's rows, `gather` the rows of `rows` they are where given, `first`
-    the matrix of a stack the first group reads where given, `gmm`'s): the
-    template's mainloop, each stage of `words` and `scales` decoded in place (`mosaic_gpu.gmm`'s `scales`),
-    differentiable at every order as `gemm` is (bound by its meaning, `derivatives.bind`): its tangent the
-    decoded product's in XLA, its reverse mode the rows' gradient through the decoded values, summed back
-    into the rows a gather read (the frozen words, scales, sizes and table taking none). It runs through
-    `launch` (`grouped_quantized.MosaicPackedGmm`), whose config a pin or a stored pick may name."""
+    the matrix of a stack the first group reads where given): Rime's GEMM reading the words where they lie
+    (`_rime_packed`), differentiable at every order as `gemm` is (bound by its meaning, `derivatives.bind`):
+    its tangent the decoded product's in XLA, its reverse mode the rows' gradient through the decoded values,
+    summed back into the rows a gather read (the frozen words, scales, sizes and table taking none)."""
     if _UNBUILT.get():
         return _packed_portable(rows, words, scales, sizes, gather, first)
 
-    kernel = functools.partial(_packed_launch, launch, dense=dense)
+    def kernel(*operands, interpret: bool):
+        del interpret  # Rime's composite lowers its decomposition where no GPU takes it
+        return _rime_packed(*operands, dense=dense)
 
     def value(rows, words, scales, sizes, gather, first):
         # The launch where the call lowers for CUDA, interpreted on a CPU where asked, the decoded values'

@@ -22,9 +22,7 @@ from dew.quantization import QUANTIZATION, Quantization, quantize_for_serving
 from dew.telemetry.instrumentation import hlo_flops
 
 SPANS = ((5, 70), (130, 161))
-"""Columns read apart: spans cutting the packed formats' 64-column tiles, 96 columns in all."""
-WHOLE_TILES = ((0, 64), (128, 192))
-"""Columns of whole 64-column tiles, which a window's launch takes (`window.takes_width`)."""
+"""Columns read apart: spans cutting 64-column tiles, 96 columns in all."""
 
 
 def _columns(whole: np.ndarray, spans) -> np.ndarray:
@@ -50,15 +48,13 @@ def _packed(form: str):
 
 
 @pytest.mark.parametrize(("form", "spans"), [
-    ("nvfp4", SPANS), ("nvfp4 a scale a column", SPANS), ("ternary", SPANS), ("window", WHOLE_TILES),
+    ("nvfp4", SPANS), ("nvfp4 a scale a column", SPANS), ("ternary", SPANS), ("window", SPANS),
     ("window decoded", SPANS)])
 def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
-    """A Dense over a packed kernel (`packed_matrix`) reads its output columns (`SPANS`, cutting the tiles;
-    a window its layer multiplies, `WHOLE_TILES`, its launch's) by its own packed product of those columns'
-    codes and scales (`columns`), its bias's columns added as its call adds them, or a window its layer
-    decodes by the decode's: those columns of its whole call, bit for bit (small integer rows: every sum
-    exact), its compiled program narrower. A window's columns of no whole launch tile keep its whole call
-    (`window.takes_width`), so its route is one."""
+    """A Dense over a packed kernel (`packed_matrix`) reads its output columns (`SPANS`, cutting the tiles)
+    by its own packed product of those columns' codes and scales (`columns`), its bias's columns added as its
+    call adds them, or a window its layer decodes by the decode's: those columns of its whole call, bit for
+    bit (small integer rows: every sum exact), its compiled program narrower."""
     matrix, depth, dtype = _packed(form)
     layer = Dense(192, dtype=dtype)
     bias = jnp.asarray(np.exp2(np.arange(192) % 4 - 1.0), dtype)
@@ -68,8 +64,6 @@ def test_a_packed_layers_columns_read_apart_are_its_calls_columns(form, spans):
     def kept(variables, rows, spans=spans):
         return layer.apply(variables, rows, method=lambda module, rows: column_product(module, rows, spans))
 
-    if form == "window":
-        assert kept(variables, rows, SPANS) is None
     whole, apart = (jax.jit(fn) for fn in (layer.apply, kept))
     got = np.asarray(apart(variables, rows), np.float32)
     want = _columns(np.asarray(whole(variables, rows), np.float32), spans)

@@ -12,17 +12,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from fla_gdn_support import KernelCase
-from generation_support import lowers
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
-from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from low_precision_support import StageRef, decoded_weight_dot, routed
 from reference_error import assert_as_exact
 
 from dew.nn import precision, sharding
 from dew.nn.dense import QUANTIZATION, Dense
-from dew.nn.kernels import formats, gemm, generation, tuning
-from dew.nn.kernels.templates.gemm import packed, ternary, tiling
+from dew.nn.kernels import formats, gemm, generation
+from dew.nn.kernels.templates.gemm import packed
 
 
 def test_ternary_weights_pack_decode_and_stage_match_bitwise():
@@ -85,7 +82,7 @@ def test_a_depth_split_ternary_matrix_decodes_on_an_explicit_mesh(devices):
 
 
 @pytest.mark.parametrize("columns", [False, True], ids=["a-scale-a-matrix", "a-scale-a-column"])
-@pytest.mark.parametrize("interpret", [False, True], ids=["xla", "mosaic"])
+@pytest.mark.parametrize("interpret", [False, True], ids=["xla", "rime"])
 def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, columns):
     """`TernaryWeights.columns`, spans cutting its tiles; on Mosaic the narrower matrix padded to whole
     tiles and trimmed, rows quantized a token at a time alike (row 15047)."""
@@ -99,7 +96,7 @@ def test_a_ternary_matrixs_columns_multiply_as_its_products_columns(interpret, c
         return np.asarray(routed(lambda rows: gemm.ternary_weight_product(
                                      rows, weights, out_dtype=jnp.float32, interpret_on_cpu=interpret),
                                  rows, gpu="sm90", choice="grouped_matmul",
-                                 kernel="mosaic" if interpret else "xla")[0])
+                                 kernel="rime" if interpret else "xla")[0])
 
     kept = weights.columns(spans)
     assert kept.shape == (256, 96)
@@ -130,7 +127,7 @@ def test_ternary_weight_product_holds_check_1_on_both_routes():
     with generation.assumed("sm90"), generation.routes() as found:
         jax.eval_shape(lambda x, weights: gemm.ternary_weight_product(
             x, weights, quantize_activations=False, out_dtype=jnp.float32), *draw(0))
-    assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in found}, found
+    assert ("grouped_matmul", "rime") in {(route.choice, route.kernel) for route in found}, found
 
 
 def test_a_grouped_ternary_weight_product_is_exact_at_every_scale_shape():
@@ -266,40 +263,6 @@ def test_a_ternary_weight_product_quantizes_its_activations_as_bitnet_does():
         np.testing.assert_array_equal(np.asarray(y_tan[1]), np.asarray(jvp_exact[1]))
 
 
-PACKED_COMPILES = {
-    "ternary": (lambda: formats.TernaryWeights.of(np.ones((256, 128), np.float32)), (256, 256),
-                gemm.ternary_weight_product),
-    "window, decode": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (16, 2560),
-                       gemm.window_product),
-    "window, prefill": (lambda: formats.Bf16Window.of(np.ones((2560, 9728), jnp.bfloat16)), (4096, 2560),
-                        gemm.window_product),
-}
-"""Packed products' Mosaic launches: the ternary one (row 1464), and a window's, each stage decoded
-in place, at a Qwen3-4B projection's shape (row 5387)."""
-
-
-@pytest.mark.parametrize(("gpu", "product"), [
-    pytest.param("sm80", "ternary", marks=lowers("sm80")),
-    *(pytest.param("sm90", product, marks=lowers("sm90")) for product in PACKED_COMPILES)])
-def test_a_packed_products_launch_compiles_spill_free(gpu: str, product: str):
-    """A packed product's Mosaic launch (`PACKED_COMPILES`) compiles spill-free on a compile-only GPU whose
-    route launches it: the ternary one's on an sm80 and sm90, a window's on an sm90 (an sm80's window is no
-    Mosaic launch's)."""
-    if not generation.compile_only_gpus(gpu):
-        return
-    sample, shape, run = PACKED_COMPILES[product]
-    matrix = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), sample())
-    rows = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-
-    def compiled(a, w):
-        return run(a, w, out_dtype=jnp.bfloat16)
-
-    with generation.assumed(gpu):
-        records = compile_mosaic_kernels([KernelCase(f"{product} {gpu}", lambda: (compiled, (rows, matrix)))],
-                                         gpu)
-    assert not (failed := mosaic_failures(records)), "\n".join(failed)
-
-
 @pytest.mark.mesh(devices=2)
 def test_a_packed_products_transpose_holds_in_a_checked_map_and_its_linear_transpose():
     """`gemm.ternary_weight_product`'s VJP: device partials summed as the plain decoded product sums them,
@@ -380,46 +343,6 @@ def test_a_packed_products_input_gradient_differentiates_in_its_scale():
     want = np.asarray(cotangent, np.float64) @ np.asarray(codes, np.float64).T
     _, derivative = jax.jvp(input_gradient, (jnp.float32(3.0),), (jnp.float32(1.0),))
     np.testing.assert_array_equal(np.asarray(derivative), want.astype(np.float32))
-
-
-def test_swapped_register_decode_holds_for_ternary_at_skinny_rows():
-    """`ternary.MosaicTernaryPackedGmm`: `TernaryWeights` decode directly into `wgmma` register operand A
-    (`packed_rows=True`, zero SMEM staging), compiling spill-free on sm90 (row 5387)."""
-    rng = np.random.default_rng(5387)
-    x = jnp.asarray(rng.integers(-3, 4, size=(13, 256)), jnp.bfloat16)
-    w_raw = jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.float32)
-    with generation.assumed("sm90"):
-        sm90 = generation.gpu_target("sm90")
-        tern_w = formats.TernaryWeights.of(w_raw, scale=0.5)
-        swapped_t = tiling.Tiles(128, 64, 256, 3, 1, warpgroups=2, family="wgmma.fed", swapped=True)
-        with tuning.pinned({ternary.MosaicTernaryPackedGmm: swapped_t}):
-            got_t = gemm.ternary_weight_product(x, tern_w, quantize_activations=False,
-                                                out_dtype=jnp.float32, interpret_on_cpu=True)
-        want_t = jax.lax.dot(x.astype(jnp.float32), tern_w.decoded(jnp.float32),
-                             preferred_element_type=jnp.float32)
-        np.testing.assert_array_equal(np.asarray(got_t), np.asarray(want_t))
-        t_launch = ternary.MosaicTernaryPackedGmm()
-        ba_t = t_launch.bind(
-            jax.ShapeDtypeStruct((16, 4096), jnp.bfloat16),
-            jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype),
-                         formats.TernaryWeights.of(np.ones((1, 4096, 128), np.float32))),
-            jax.ShapeDtypeStruct((1,), jnp.int32), (), (), None, None, None, out_dtype="float32",
-            trans_rhs=False, interpret=False, dense=True, exact_sums=False)
-        assert not t_launch.legal(ba_t, dataclasses.replace(swapped_t, splits=2), sm90)
-        derived_t = t_launch.derived(ba_t, sm90)
-        assert derived_t is None or derived_t.splits == 1, derived_t
-        if generation.compile_only_gpus("sm90"):
-            x_s = jax.ShapeDtypeStruct((13, 256), jnp.bfloat16)
-            t_spec = jax.tree.map(lambda a: jax.ShapeDtypeStruct(np.shape(a), np.asarray(a).dtype), tern_w)
-
-            def c_tern(a, w):
-                with tuning.pinned({ternary.MosaicTernaryPackedGmm: swapped_t}):
-                    return gemm.ternary_weight_product(a, w, quantize_activations=False,
-                                                       out_dtype=jnp.bfloat16)
-
-            records = compile_mosaic_kernels(
-                [KernelCase("swapped_ternary_sm90", lambda: (c_tern, (x_s, t_spec)))], "sm90")
-            assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 @pytest.mark.mesh(devices=2)

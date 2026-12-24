@@ -655,24 +655,23 @@ class Dense(_LinearEnvelope, nn.Dense):
 
 def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, int]]) -> jax.Array | None:
     """`layer`'s output columns in `spans` (`[start, end)` each, side by side) of `inputs`, by its own
-    arithmetic over those columns of its kernel and bias alone, where that is those columns of its whole
-    call: a plain `Dense` (`_plain_dense`) promoting by flax's own `promote_dtype` on its default product, its
-    bias the parameter it declares, held where it takes one, and its kernel its parameter, or a packed
-    matrix over it (`packed_matrix`: its columns' codes and scales, `columns`, multiplied by its own product,
-    `Dense._packed`; a window the layer decodes, its decode's; a window its launch multiplies, columns its
-    tiles take whole, `window.takes_width`), no interceptor or capture of a caller's watching its call
-    (`intercepting`, `observed`: its call is the watcher's), a low-precision recipe taking the columns as it
-    takes the whole (`projections.recipe_keeps`: each span on its blocks, an NVFP4 weight's tensor scale the
-    whole kernel's), and inputs to multiply. Under a quantization's scope (`INTERCEPTED`, a direct Qwix
-    provider's) its columns are its kernel's columns multiplied in its own scope (`Dense.owned_columns`: a
-    served quantized kernel's with its stored scales), but where a training rule owns its product (Qwix
-    finds a quantized-training rule's weight by its parameter's identity, which no column of it is, and a
-    backward quantization scales its transposed kernel across every column). Its operands are promoted
-    whole, its kernel placed as its whole product places it (`projections.dot_general`'s `columns`), its
-    product the recipe's or the template's over the columns, a delayed recipe's rows at the layer's history's
-    scale, this call's amax recorded once (`history_scale`, `recorded`), as its whole call records it. None
-    elsewhere: its caller then takes its whole call (row 15047). What a packed group's member reads of its own
-    input (`dew.nn.joined.members_apart`)."""
+    arithmetic over those columns of its kernel and bias alone, where that is those columns of its whole call:
+    a plain `Dense` (`_plain_dense`) promoting by flax's own `promote_dtype` on its default product, its bias
+    the parameter it declares, held where it takes one, and its kernel its parameter, or a packed matrix over
+    it (`packed_matrix`: its columns' codes and scales, `columns`, multiplied by its own product,
+    `Dense._packed`; a window the layer decodes, its decode's), no interceptor or capture of a caller's
+    watching its call (`intercepting`, `observed`: its call is the watcher's), a low-precision recipe taking
+    the columns as it takes the whole (`projections.recipe_keeps`: each span on its blocks, an NVFP4 weight's
+    tensor scale the whole kernel's), and inputs to multiply. Under a quantization's scope (`INTERCEPTED`, a
+    direct Qwix provider's) its columns are its kernel's columns multiplied in its own scope
+    (`Dense.owned_columns`: a served quantized kernel's with its stored scales), but where a training rule
+    owns its product (Qwix finds a quantized-training rule's weight by its parameter's identity, which no
+    column of it is, and a backward quantization scales its transposed kernel across every column). Its
+    operands are promoted whole, its kernel placed as its whole product places it (`projections.dot_general`'s
+    `columns`), its product the recipe's or the template's over the columns, a delayed recipe's rows at the
+    layer's history's scale, this call's amax recorded once (`history_scale`, `recorded`), as its whole call
+    records it. None elsewhere: its caller then takes its whole call (row 15047). What a packed group's member
+    reads of its own input (`dew.nn.joined.members_apart`)."""
     if type(layer) is not Dense or jnp.size(inputs) == 0 or intercepting(layer) or observed(layer):
         return None
     depth = jnp.shape(inputs)[-1]
@@ -689,15 +688,10 @@ def column_product(layer: nn.Module, inputs: Array, spans: Sequence[tuple[int, i
         return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
 
     if layer.has_variable(QUANTIZATION, "kernel"):
-        from .kernels.templates.gemm.window import takes_width
-
         matrix = layer.get_variable(QUANTIZATION, "kernel")
         # A rule over a packed kernel its whole call refuses (`Dense._packed`).
         if (not isinstance(matrix, PACKED_FORMATS) or tuple(matrix.shape) != (depth, layer.features)
                 or layer.ruled()):
-            return None
-        if isinstance(matrix, Bf16Window) and _windowed(layer, depth, bias) and not takes_width(width):
-            # A window's columns a launch tile takes no whole of run another route than its whole call's.
             return None
         if isinstance(matrix, MxFp8Bank):
             kernel = _tied_decoded(matrix, inputs, layer.dtype or jnp.bfloat16)

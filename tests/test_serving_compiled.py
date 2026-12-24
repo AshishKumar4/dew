@@ -139,7 +139,8 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
     loop's own counter. By an index fetched from an array each layer's page pool was copied out every step,
     however few tokens the step drew (row 19928). Nor does the loop over its layers write their cursors or
-    page tables, one for them all, which each layer sliced out and wrote back."""
+    page tables, one for them all, which each layer sliced out and wrote back, or what it reads of them: how
+    many slots each row reads, clamped again for each layer in its kernel's call (row 19915)."""
     decoder = wide_decoder(num_layers=3, max_seq_len=1024)
     loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
     server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,
@@ -156,8 +157,8 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
               if math.prod(part.dimensions) in layers]
     assert not copied, copied
-    alike = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
-             if leaf_name(path) in (CURSOR, TABLE)}
+    alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])}
     bodies = {name for each in every if each.opcode == "while" for name in each.called
               if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
     assert bodies and alike

@@ -85,14 +85,18 @@ def _fused_projection_training():
 def a_fused_projection_trains_its_producer_and_epilogue():
     # At the default precision, as a run's products are: Rime's grouped GEMM runs the fused producer and
     # epilogue and every product of the step (row 19989), and the step holds against the plain program.
+    from dew.nn.kernels.templates import assembled
+
     native, reference, draw = _fused_projection_training()
     with jax.default_matmul_precision("default"), generation.routes() as taken:
         assert_as_exact(jax.jit(native), jax.jit(reference), draw,
                         "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
-    grouped = {route.kernel for route in taken if route.choice == generation.Choice.GROUPED_MATMUL}
+        compiled = jax.jit(native).lower(*draw(0)).compile()
     fused = {route.choice for route in taken if route.kernel == "fused"}
-    stages = {generation.Choice.GEMM_PROLOGUE, generation.Choice.GEMM_EPILOGUE}
-    assert grouped == {"rime"} and fused == stages, taken
+    assert fused == {generation.Choice.GEMM_PROLOGUE, generation.Choice.GEMM_EPILOGUE}, taken
+    # The executable this GPU runs: Rime's grouped products, forward and kernel gradient alike (row 20004).
+    launched = {binary.kernel.split("__")[0] for binary in assembled.binaries(compiled)}
+    assert {"grouped_gmm", "grouped_tgmm"} <= launched, launched
 
 
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
@@ -137,11 +141,8 @@ def _scale_edge_cells() -> tuple[Cell, ...]:
              gemm_blockwise.fp8_codes_convert_as_the_rounding_does, "sm90", at_run=EXACT_CODES,
              native={"launch": "fp8 codes", "pass": "convert"}),
         Cell("a gathered packed NVFP4 bank is its values' product",
-             gemm_nvfp4.a_gathered_packed_nvfp4_bank_is_its_values_product, "sm90", mosaic=True,
-             at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "gathered rows"}),
-        Cell("a packed NVFP4 prefill's finish is its products finished apart",
-             gemm_nvfp4.a_packed_nvfp4_prefills_finish_is_its_products_finished_apart, "sm90",
-             at_run=EXACT_OVERFLOW, native={"launch": "nvfp4 packed", "pass": "native finish"}),
+             gemm_nvfp4.a_gathered_packed_nvfp4_bank_is_its_values_product, "sm90", at_run=EXACT_OVERFLOW,
+             native={"launch": "nvfp4 packed", "pass": "gathered rows"}),
     )
 
 
