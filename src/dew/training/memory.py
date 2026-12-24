@@ -47,7 +47,7 @@ from dew.distributed.placement import parameter_axes
 from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
-from dew.nn.kernels.generation import backend, device_generation, gpu_target
+from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
@@ -197,9 +197,19 @@ def layer_gathers(objective, variables: Variables, devices: int, *,
     return gathered_layer_bytes(objective, variables, copies=copies) if collects(devices) else None
 
 
+def xla_gpu() -> bool:
+    """Whether XLA's GPU compiler compiles the step (`generation.xla_lowers`): the one reader of the XLA
+    options a step's plan takes (`step_compiler_options`), its effort (`pipelines`) and the places its
+    ladder asks under them (`FitSearch.own_defaults`). Rime's PJRT plugin reads none of them
+    (rime-pjrt's `Options::read`), so a step it compiles takes none and its ladder asks no place apart by
+    them, where each was another compile of the same plan."""
+    return backend() == 'gpu' and xla_lowers()
+
+
 def collects(devices: int) -> bool:
-    """Whether a step over `devices` takes the collective options (`COLLECTIVES`): a GPU's over several."""
-    return backend() == 'gpu' and devices > 1
+    """Whether a step over `devices` takes the collective options (`COLLECTIVES`): XLA's GPU compiler's
+    (`xla_gpu`) over several."""
+    return xla_gpu() and devices > 1
 
 
 def pipelines(devices: int) -> bool:
@@ -280,14 +290,15 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
     small = tokens <= 128
-    if (backend() == 'gpu' and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
+    xla = xla_gpu()
+    if (xla and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
             and not gpu_target(generation).dot_merger and not (frozen and small)):
         options['xla_gpu_dot_merger_threshold_mb'] = 0
-    if (backend() == 'gpu' and _uses_host_offload(objective)
+    if (xla and _uses_host_offload(objective)
             and xla_flag('xla_gpu_enable_pipelined_host_offloading') is None):
         options['xla_gpu_enable_pipelined_host_offloading'] = True
     modules = [entry.module for entry in objective.program_key()]
-    if (not gpu_target(generation).triton_gemm_fusions
+    if (xla_lowers() and not gpu_target(generation).triton_gemm_fusions
             and xla_flag('xla_gpu_enable_triton_gemm') is None
             and modules and not any(isinstance(module, TritonGemm) and module.keeps_triton_gemm
                                     for module in modules)):

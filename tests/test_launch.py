@@ -5,6 +5,7 @@ programs on this machine, so what is checked is what a shell sees: the exit
 code, the output, and which processes are left alive.
 """
 
+import json
 import os
 import signal
 import subprocess
@@ -326,22 +327,40 @@ PLACED = ("import json, os; print('PLACED', json.dumps({name: os.environ.get(nam
 """A rank that reports the placement its launcher gave it, without opening any GPU."""
 
 
-def test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu(tmp_path):
-    """On a host of four GPUs, which `nvidia-smi -L` lists, `dew launch` with no split named starts one
-    process, which sees all four and is pinned to none of them, as JAX's multi-controller runs are (row 15334:
-    it started one a GPU, each shown its own)."""
+def listing_gpus(tmp_path: Path, **env: str) -> dict[str, str]:
+    """`GPU_HOST` with `env` over it and an `nvidia-smi` on its PATH whose `-L` lists four H100s."""
     listing = "".join(f"GPU {index}: NVIDIA H100 (UUID: GPU-{index:08d}-0000-0000-0000-{index:012d})\\n"
                       for index in range(4))
     tools = tmp_path / "bin"
     tools.mkdir()
     (tools / "nvidia-smi").write_text(f"#!/bin/sh\nprintf '{listing}'\n")
     (tools / "nvidia-smi").chmod(0o755)
-    host = {**GPU_HOST, "PATH": os.pathsep.join((str(tools), GPU_HOST.get("PATH", os.defpath)))}
-    started = launcher("--", sys.executable, "-c", PLACED, env=host)
+    return {**GPU_HOST, **env, "PATH": os.pathsep.join((str(tools), GPU_HOST.get("PATH", os.defpath)))}
+
+
+def test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu(tmp_path):
+    """On a host of four GPUs, which `nvidia-smi -L` lists, `dew launch` with no split named starts one
+    process, which sees all four and is pinned to none of them, as JAX's multi-controller runs are (row 15334:
+    it started one a GPU, each shown its own)."""
+    started = launcher("--", sys.executable, "-c", PLACED, env=listing_gpus(tmp_path))
     said = output(started, timeout=120)
     placed = [line.partition("PLACED ")[2] for line in said.splitlines() if "PLACED " in line]
     assert started.returncode == 0 and placed == [
         '{"DEW_PROCESS_COUNT": "1", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "JAX_LOCAL_DEVICE_IDS": null}'], said
+
+
+def test_a_launch_on_rimes_gpu_platform_places_a_process_on_each_gpu(tmp_path):
+    """On a host of four GPUs a pool asking Rime's PJRT plugin for them (`JAX_PLATFORMS=rime_cuda,cpu`) and a
+    GPU a process (`--devices-per-process 1`) starts four processes, each shown its own GPU, as one on XLA's
+    CUDA backend does: the launch reads every platform that runs on the GPUs (`_pool.GPU_PLATFORMS`), where it
+    took Rime's for the CPU's and started one process shown every GPU."""
+    started = launcher("--devices-per-process", "1", "--", sys.executable, "-c", PLACED,
+                       env=listing_gpus(tmp_path, JAX_PLATFORMS="rime_cuda,cpu"))
+    said = output(started, timeout=120)
+    placed = [json.loads(line.partition("PLACED ")[2]) for line in said.splitlines() if "PLACED " in line]
+    assert started.returncode == 0, said
+    assert sorted((each["DEW_PROCESS_COUNT"], each["CUDA_VISIBLE_DEVICES"]) for each in placed) == [
+        ("4", str(gpu)) for gpu in range(4)], said
 
 
 def test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus():
