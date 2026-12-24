@@ -855,8 +855,7 @@ def chunk_scores(queries: Load, keys: Load, columns: int, prefix: tuple, dtype, 
 
 def scores_tile(products, decays, scales, apart: int = 0, behind: int = 0) -> jax.Array:
     """The scores tile's algebra over a chunk's products, their decays and the key columns' scales, its
-    declaration's derived forms (`derived_tile("scores", apart)`, `scores_of`); the algebra's generated and
-    checked twin's declaration (`dew.algebra.recurrence_cases.SCORES`)."""
+    declaration's derived forms (`derived_tile("scores", apart)`, `scores_of`)."""
     return derived_tile("scores", apart, behind).mapped({"products": products, "decays": decays,
                                                         "scales": scales})
 
