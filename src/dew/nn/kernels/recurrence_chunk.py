@@ -553,7 +553,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             out, final = _ported_rule(kernel, query, key, own, g, beta, state, starts, firsts,
                                       decayed=hooks.decay != 'none', max_segments=max_segments, scale=scale,
                                       wide=wide_out, decay_bound=decay_bound, erase=(erase_left, correction),
-                                      forked=carried)
+                                      forked=carried, delta=hooks.delta)
         else:
             if kernel == 'mosaic_gpu':
                 launch = functools.partial(template_rule, apart=hooks.apart, delta=hooks.delta,
@@ -1077,13 +1077,15 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     _varying(),
-    Requirement('form', lambda case: (case.delta and case.readout and not (case.apart or case.turns)
-                                      and case.erase in ('tied', 'read', 'untied')
+    Requirement('form', lambda case: (case.readout and not (case.apart or case.turns)
+                                      and (case.erase in ('tied', 'read', 'untied') if case.delta
+                                           else not case.transition)
                                       and (not case.forked or case.slots is not None)),
                 "a form other than the delta rule's erase along its keys or along reads of its own (a read "
-                "erase's, an untied one's laid tokens) beside a decay along the keys, read after the update, "
-                "of documents each entering one slot of a table of memories (no entry write, added slot or "
-                "turn): Rime's chunked launches compute those", row=INHERENT, kind='handoff'),
+                "erase's, an untied one's laid tokens), or the linear rule's write at its gate, beside a "
+                "decay along the keys, read after the update, of documents each entering one slot of a table "
+                "of memories (no entry write, added slot or turn): Rime's chunked launches compute those",
+                row=INHERENT, kind='handoff'),
     Requirement('wide', lambda case: not case.wide,
                 "an output its caller reads wider than the operands, which Rime's output launch writes in "
                 "the tokens' dtype", row=INHERENT, kind='handoff'),
@@ -1097,15 +1099,17 @@ def _rime_delta_plan(case: PortCase, sm: str) -> bool:
     """Whether Rime's own planner takes every launch of the call's product at its shard's operands
     (`composites.planned`, as XLA's pass plans them): the forward's, and the backward's where it trains."""
     return _rime_delta_planned(case.dtype, case.key_width, case.heads, case.tokens, case.segments,
-                               case.per_key if case.decayed else None, case.erase in ('read', 'untied'),
-                               case.product == 'training', case.slots, sm)
+                               case.per_key if case.decayed else None,
+                               case.delta and case.erase in ('read', 'untied'), case.product == 'training',
+                               case.slots, case.delta, sm)
 
 
 @functools.lru_cache(maxsize=256)
 def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
                         segments: int | None, per_key: bool | None, reads: bool, training: bool,
-                        slots: tuple[int, int, int] | None, sm: str) -> bool:
-    """`_rime_delta_plan` of a call's shapes, a forked call's table of memories its `slots`."""
+                        slots: tuple[int, int, int] | None, delta: bool, sm: str) -> bool:
+    """`_rime_delta_plan` of a call's shapes, a forked call's table of memories its `slots`, the delta rule's
+    or the linear rule's (`delta`)."""
     from dew._rime import composites as _rime_composites
 
     (key_heads, value_heads, value_width), (batch, length) = heads, tokens
@@ -1123,7 +1127,7 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
     def launches(query, key, value, g, beta, state, starts, reads, loads, stores):
         def ruled(query, key, value, g, beta, state, reads):
             return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, loads, stores,
-                                         segments=segments, scale=key_width ** -0.5, held=held)
+                                         segments=segments, scale=key_width ** -0.5, held=held, delta=delta)
         operands = (query, key, value, g, beta, state, reads)
         if not training:
             return ruled(*operands)
@@ -1916,24 +1920,26 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
 
 
 def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts, *, decayed: bool,
-                 max_segments, scale, wide: bool, decay_bound, erase: tuple, forked: Forked | None = None):
+                 max_segments, scale, wide: bool, decay_bound, erase: tuple, forked: Forked | None = None,
+                 delta: bool = True):
     """The delta rule on `kernel`, fla's port (`fla_rule`) or Rime's chunked launches (`rime_rule`, its decay
     none where the call `decayed` nothing), for a call the port's rule takes: Rime's output in the tokens'
     dtype, which its selector asks of the call (`RIME_SUPPORTS`). A read or an untied erase's laid reader `c`
     (`erase`, `_erases_laid`'s) corrects its keys' writes along reads `-c` of their own, which fla's port
     reads none of (`FLA_PORT`); a forked call's documents (`forked`) each enter their slot of `state`'s table
-    of memories on Rime's (`PortCase.slots`)."""
+    of memories on Rime's (`PortCase.slots`), and the linear rule (`delta` false) writes its values at their
+    gate there."""
     erase_left, correction = erase
     if kernel == 'fla':
         return fla_rule(query, key, value, g, beta, state, starts=starts, max_segments=max_segments,
                         scale=scale, wide=wide, firsts=firsts, decay_bound=decay_bound)
     reads = None if correction is None or erase_left is not None else -correction
     return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts,
-                     max_segments=max_segments, scale=scale, reads=reads, forked=forked)
+                     max_segments=max_segments, scale=scale, reads=reads, forked=forked, delta=delta)
 
 
 def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
-              scale: float | None = None, reads=None, forked: Forked | None = None):
+              scale: float | None = None, reads=None, forked: Forked | None = None, delta: bool = True):
     """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
     operands; `g` None where the rule decays nothing; `reads` `[B, T, Hk, Dk]` the reads its keys' writes
     correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`):
@@ -1941,7 +1947,7 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     (`_shard_specs`). Each packed document runs as a sequence of its own, its chunks a table's of its own, the
     row's first taking `state` unless its first token begins a document of its own; a forked call's
     (`forked`, its documents' slots a row's) each from its slot of `state`'s given memories `[B, S', Hv, Dk,
-    Dv]` or of those its documents leave."""
+    Dv]` or of those its documents leave; the linear rule's where not `delta`."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     scale = key.shape[-1] ** -0.5 if scale is None else scale
@@ -1955,8 +1961,8 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     specs = (four, four, four, decays, three, table, resets, four, documents, documents)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
-        rime_delta.local_rule, segments=max_segments, scale=scale, held=0 if forked is None else forked.held),
-        absent)
+        rime_delta.local_rule, segments=max_segments, scale=scale, held=0 if forked is None else forked.held,
+        delta=delta), absent)
     present = [at for at, x in enumerate(operands) if x is not None]
     return manual_map(local, tuple(specs[at] for at in present), (four, memory))(
         *(operands[at] for at in present))
