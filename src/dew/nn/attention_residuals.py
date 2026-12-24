@@ -1066,8 +1066,10 @@ def _shift_launches(values) -> bool:
 def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_over: jax.Array, *,
                            eps: float, factor: jax.Array | None, wide) -> jax.Array:
     """Compute `[L, *lead]` fixed-source scores for one source `[*lead, D]` under per-token weights `at_over`
-    using target-L2-derived token tiling (1x HBM read per fixed source, bounded `[tile, L, r]` intermediates,
-    ordinary matmul precision, no static `L * r` cap). Its row map reads each device's own copy of `queries`
+    a wave's tile of tokens a trip (`mixed_sources.over_row_tiles`, `row_tile`: 1x HBM read per fixed
+    source, bounded `[tile, L, r]` intermediates, ordinary matmul precision, no static `L * r` cap); a
+    source split by its features scores every site at once, its `[L, ..., r]` a few columns a token. Its row
+    map reads each device's own copy of `queries`
     where the loop's passes hold them so (`sharding.Replicas`, `replica_operand`): the map's transpose leaves
     each device's partial gradient in its copy, summed once a program, not at each fixed source's map (row
     19779); every other read takes them whole."""
@@ -1088,31 +1090,18 @@ def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_
     def local_tiled(src_local: jax.Array, at_local: jax.Array, qs: jax.Array) -> jax.Array:
         lead = src_local.shape[:-1]
         tokens = math.prod(lead)
-        src_flat = src_local.reshape(tokens, width)
-        at_flat = jnp.broadcast_to(at_local, (*lead, knots)).reshape(tokens, knots)
 
-        def score_slice(v_c: jax.Array, at_c: jax.Array) -> jax.Array:
+        def score_rows(rowed) -> tuple:
+            v_c, at_c = rowed
             wide_c = v_c.astype(wide)
             inv_c = rms_statistics(wide_c, eps)[1][..., 0]
             dots_r = jnp.einsum('td,lrd->tlr', wide_c, qs, preferred_element_type=wide)
             scored_c = jnp.einsum('tlr,tr->tl', dots_r, at_c, preferred_element_type=wide) * inv_c[:, None]
-            return scored_c if factor is None else scored_c * factor
+            return (), scored_c if factor is None else scored_c * factor
 
-        row_bytes = (width + sites * knots + sites + knots) * wide.itemsize + width * src_local.dtype.itemsize
-        tile = mixed_sources._tile_rows(tokens, row_bytes)
-        if tile >= tokens:
-            scored = score_slice(src_flat, at_flat)
-        else:
-            blocks, rem = divmod(tokens, tile)
-            full = blocks * tile
-            _, head = jax.lax.scan(
-                lambda _, pair: (None, score_slice(*pair)),
-                None,
-                (src_flat[:full].reshape(blocks, tile, width), at_flat[:full].reshape(blocks, tile, knots)),
-            )
-            scored = head.reshape(full, sites)
-            if rem:
-                scored = jnp.concatenate([scored, score_slice(src_flat[full:], at_flat[full:])], axis=0)
+        rowed = (src_local.reshape(tokens, width),
+                 jnp.broadcast_to(at_local, (*lead, knots)).reshape(tokens, knots))
+        _, scored = mixed_sources.over_row_tiles(score_rows, rowed, mixed_sources.row_tile(tokens))
         return jnp.moveaxis(scored, -1, 0).reshape(sites, *lead)
 
     src_spec = explicit_spec(source)
@@ -1135,27 +1124,13 @@ def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_
                     out_spec,
                 )(source, at_over, taken)
         return local_tiled(source, at_over, whole)
-    queries = whole
-    # Feature-sharded Explicit array: keep rank-preserving and tile along `L` so `dots_r` stays bounded.
+    # Feature-sharded Explicit array: rank-preserving, every site at once (`[L, ..., r]`, a few columns a
+    # token), its contraction over the split width summed as the mesh types it.
     wide_src = source.astype(wide)
     inv = rms_statistics(wide_src, eps)[1][..., 0]
-    tokens = math.prod(source.shape[:-1])
-    site_bytes = tokens * (knots + 1) * wide.itemsize
-    site_tile = mixed_sources._tile_rows(sites, max(site_bytes, 1))
-
-    def score_sites(q_chunk: jax.Array) -> jax.Array:
-        dots_r = jnp.einsum('...d,lrd->l...r', wide_src, q_chunk, preferred_element_type=wide)
-        scored = jnp.einsum('l...r,...r->l...', dots_r, at_over, preferred_element_type=wide) * inv[None, ...]
-        return scored if factor is None else scored * factor
-
-    if site_tile >= sites:
-        return score_sites(queries)
-    blocks, rem = divmod(sites, site_tile)
-    full = blocks * site_tile
-    _, head = jax.lax.scan(lambda _, qc: (None, score_sites(qc)), None,
-                           queries[:full].reshape(blocks, site_tile, knots, width))
-    out = head.reshape(full, *source.shape[:-1])
-    return out if not rem else jnp.concatenate([out, score_sites(queries[full:])], axis=0)
+    dots_r = jnp.einsum('...d,lrd->l...r', wide_src, whole, preferred_element_type=wide)
+    scored = jnp.einsum('l...r,...r->l...', dots_r, at_over, preferred_element_type=wide) * inv[None, ...]
+    return scored if factor is None else scored * factor
 
 
 def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weights, *,
@@ -1163,8 +1138,8 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
     """Precompute `q_l · RMSNorm(v_f) (/ sqrt(D))` across all `L` sites of a spanned pass for every fixed
     source `v_f` once (1x HBM read and 1x inv-RMS per fixed source instead of `L`x inside the scan) for both
     XLA departure and Mosaic `_adapted_shift` (row 18901). Supports global 1D `weights` `[r]`, batch-row
-    `weights` `[B, 1, ..., r]`, and arbitrary per-token weights via target-L2-tiled contractions under the
-    run's ordinary matmul precision policy."""
+    `weights` `[B, 1, ..., r]`, and arbitrary per-token weights via row-tiled contractions
+    (`_score_per_token_fixed`) under the run's ordinary matmul precision policy."""
     from .precision import rms_statistics
     from .sharding import explicit_spec
 

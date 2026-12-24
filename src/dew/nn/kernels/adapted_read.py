@@ -356,8 +356,9 @@ def _sparse_anchored_forward(sources, weights, shares_flat, starts_row, bias_wid
 
 def _sparse_tile_betas(w_c: jax.Array, bias_wide: jax.Array, *,
                        count: int, width: int, beta_walk, interpret) -> list[jax.Array]:
-    """Interpolate `[count]` per-source bias tiles `[tile, width]` via sparse zero-knot-skipping
-    `TableMix.fold` (`rows.row_walk`) inside the shared L2-tiled source pullback (row 19479)."""
+    """Interpolate `[count]` per-source bias tiles `[tile, width]` of the rows `w_c` weighs via sparse
+    zero-knot-skipping `TableMix.fold` (`rows.row_walk`) for the shared source pullback, a trip's rows at a
+    time (row 19479)."""
     from .templates import rows
 
     knots = bias_wide.shape[0]
@@ -456,15 +457,6 @@ class _ShiftTileConfig:
     sparse_bias: bool = False
 
 
-def _add_opt(acc: jax.Array | None, part: jax.Array | None) -> jax.Array | None:
-    return None if acc is None or part is None else acc + part
-
-
-def _add_opt_tuple(accs: tuple[jax.Array | None, ...],
-                   parts: tuple[jax.Array | None, ...]) -> tuple[jax.Array | None, ...]:
-    return tuple(_add_opt(a, p) for a, p in zip(accs, parts, strict=True))
-
-
 def _shift_epilogue_tile(
     vals: list[jax.Array], d_out_w: jax.Array, shares_c: jax.Array, starts_row: jax.Array, *,
     w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None,
@@ -507,22 +499,22 @@ def _shift_epilogue_tile(
 
 
 def _shift_tile_pullback(
-    sources: Sequence, src_pieces: Sequence, d_out_c: jax.Array, shares_c: jax.Array,
+    sources: Sequence, d_out_c: jax.Array, shares_c: jax.Array,
     dots_c: jax.Array, rms_inv_c: jax.Array, sri_c: jax.Array, d_low_c: jax.Array | None,
     starts_row: jax.Array, a_mat: jax.Array, valid_w: jax.Array | None, *,
     w_c: jax.Array, queries_w: jax.Array, bias_w: jax.Array | None, known_w: jax.Array | None,
     q_group: jax.Array | None, beta_group: jax.Array | None, cfg: _ShiftTileConfig,
     tile_betas: list[jax.Array] | None = None,
 ) -> tuple:
-    """Single L2-tiled pullback combining adapted epilogue (dense or sparse `TableMix.fold` bias), scoring,
-    RMSNorm, and adapter-A cotangents in one pass over `sources` (rows 18901, 19476, 19479): zero saved
-    `[R, D]` `normed` and zero duplicate full-width source cotangent joins."""
+    """One pullback over `sources`' rows, every row or a trip's (`mixed_sources.over_row_tiles`), combining
+    adapted epilogue (dense or sparse `TableMix.fold` bias), scoring, RMSNorm, and adapter-A cotangents in
+    one pass over them (rows 18901, 19476, 19479): zero saved `[R, D]` `normed` and zero duplicate
+    full-width source cotangent joins."""
     from . import mixed_sources
 
     n, grouped = len(sources), q_group is not None
     d_out_w = d_out_c.astype(cfg.wide)
-    vals = [mixed_sources._piece_whole(src, piece, cfg.wide)
-            for src, piece in zip(sources, src_pieces, strict=True)]
+    vals = [mixed_sources.wide_source(src, cfg.wide) for src in sources]
     stream_c = mixed_sources._weighed([starts_row[0, pos] for pos in range(n)], vals)
     normed_c = mixed_sources._weighed(
         [starts_row[0, pos] * sri_c[:, None] for pos in range(n)], vals).astype(cfg.compute)
@@ -592,110 +584,40 @@ def _shift_tile_pullback(
                                                          preferred_element_type=cfg.wide)
         if cfg.shifted_partial and pos == n - 1:
             assert isinstance(src, mixed_sources.Partial)
-            out_sources.append(((dv + d_out_w).astype(src.state.dtype), (-dv).astype(src.anchor.dtype)))
+            out_sources.append(mixed_sources.Partial((dv + d_out_w).astype(src.state.dtype),
+                                                     (-dv).astype(src.anchor.dtype)))
         else:
-            out_sources.append(mixed_sources._cast_source_bar(src, dv))
+            out_sources.append(mixed_sources.cast_source_bar(src, dv))
 
     b_out = jnp.stack(b_parts, axis=0 if grouped else 1) if b_parts else None
     return tuple(out_sources), a_part, q_part, b_out, k_part, w_part, jnp.stack(st_parts), d_fixed_c
 
 
-def _concat_sources(sources: Sequence, head_outs: Sequence, tail_outs: Sequence | None,
-                    full: int, width: int) -> list:
-    from . import mixed_sources
-
-    if tail_outs is None:
-        return [
-            mixed_sources.Partial(out[0].reshape(full, width), out[1].reshape(full, width))
-            if isinstance(src, mixed_sources.Partial) else out.reshape(full, width)
-            for src, out in zip(sources, head_outs, strict=True)
-        ]
-    return [
-        mixed_sources.Partial(jnp.concatenate([out[0].reshape(full, width), tail[0]], axis=0),
-                              jnp.concatenate([out[1].reshape(full, width), tail[1]], axis=0))
-        if isinstance(src, mixed_sources.Partial)
-        else jnp.concatenate([out.reshape(full, width), tail], axis=0)
-        for src, out, tail in zip(sources, head_outs, tail_outs, strict=True)
-    ]
-
-
 def _pull_one_group(
-    srcs: Sequence, src_g, d_out_g, sh_g, do_g, ri_g, sri_g, dl_g, *,
-    w_g, q_g, beta_g, st_arr, a_m, va, qs, bs, kn, sub_tile: int, per: int, knots: int, rank: int,
-    cfg: _ShiftTileConfig,
+    group: Sequence, d_out_g, sh_g, do_g, ri_g, sri_g, dl_g, *,
+    w_g, q_g, beta_g, st_arr, a_m, va, qs, bs, kn, cfg: _ShiftTileConfig,
 ) -> tuple:
-    """L2-tiled pullback for one weight-sharing group of `per` rows (`per > 1`)."""
+    """The pullback of one weight-sharing group of `per` rows (`per > 1`), a wave's tile of its rows a trip
+    (`mixed_sources.over_row_tiles`)."""
     from . import mixed_sources
 
-    n, tail_n = len(srcs), len(srcs) - cfg.pre
+    def pull(rowed):
+        sources, d_o, sh, do, ri, sri, dl = rowed
+        out_s, *parts, fx_p = _shift_tile_pullback(
+            sources, d_o, sh, do, ri, sri, dl, st_arr, a_m, va, w_c=w_g, queries_w=qs, bias_w=bs, known_w=kn,
+            q_group=q_g, beta_group=beta_g, cfg=cfg)
+        return tuple(parts), (out_s, fx_p)
 
-    def run_slice(sp, d_o, sh, do, ri, sri, dl):
-        return _shift_tile_pullback(
-            srcs, sp, d_o, sh, do, ri, sri, dl, st_arr, a_m, va,
-            w_c=w_g, queries_w=qs, bias_w=bs, known_w=kn, q_group=q_g, beta_group=beta_g, cfg=cfg)
-
-    if sub_tile >= per:
-        raw_s, a_g, dq_g, db_g, ds_g, dw_g, st_g, fx_g = run_slice(
-            src_g, d_out_g, sh_g, do_g, ri_g, sri_g, dl_g)
-        s_out = [mixed_sources.Partial(o[0], o[1]) if isinstance(src, mixed_sources.Partial) else o
-                 for src, o in zip(srcs, raw_s, strict=True)]
-        return s_out, a_g, dq_g, db_g, ds_g, dw_g, st_g, fx_g
-
-    blocks, rem = divmod(per, sub_tile)
-    full = blocks * sub_tile
-
-    def piece_blocks(src, piece):
-        if isinstance(src, mixed_sources.Partial):
-            return (piece[0][:full].reshape(blocks, sub_tile, cfg.width),
-                    piece[1][:full].reshape(blocks, sub_tile, cfg.width))
-        return piece[:full].reshape(blocks, sub_tile, cfg.width)
-
-    def piece_tail(src, piece):
-        return (piece[0][full:], piece[1][full:]) if isinstance(src, mixed_sources.Partial) else piece[full:]
-
-    init_carry = (
-        jnp.zeros(a_m.shape, cfg.wide) if cfg.need_a else None,
-        jnp.zeros((cfg.width,), cfg.wide) if (cfg.need_queries or cfg.weighed) else None,
-        jnp.zeros((n, cfg.width), cfg.wide) if (bs is not None and (cfg.need_bias or cfg.weighed)) else None,
-        jnp.zeros((n,), cfg.wide) if (kn is not None or cfg.weighed) else None,
-        jnp.zeros((knots,), cfg.wide) if cfg.weighed else None,
-        jnp.zeros((n,), cfg.wide),
-    )
-
-    def g_body(carry, sl):
-        out_s, *parts, fx_p = run_slice(*sl)
-        return _add_opt_tuple(carry, tuple(parts)), (out_s, fx_p)
-
-    sl_in = (
-        tuple(piece_blocks(s, p) for s, p in zip(srcs, src_g, strict=True)),
-        d_out_g[:full].reshape(blocks, sub_tile, cfg.width),
-        sh_g[:full].reshape(blocks, sub_tile, n),
-        do_g[:full].reshape(blocks, sub_tile, tail_n),
-        ri_g[:full].reshape(blocks, sub_tile, tail_n),
-        sri_g[:full].reshape(blocks, sub_tile),
-        None if dl_g is None else dl_g[:full].reshape(blocks, sub_tile, knots, rank),
-    )
-    carry, (s_outs, fx_outs) = jax.lax.scan(g_body, init_carry, sl_in)
-    if rem:
-        t_s, *t_parts, fx_t = run_slice(
-            tuple(piece_tail(s, p) for s, p in zip(srcs, src_g, strict=True)),
-            d_out_g[full:], sh_g[full:], do_g[full:], ri_g[full:], sri_g[full:],
-            None if dl_g is None else dl_g[full:])
-        carry = _add_opt_tuple(carry, tuple(t_parts))
-        s_out = _concat_sources(srcs, s_outs, t_s, full, cfg.width)
-        fx_g = None if fx_outs is None else jnp.concatenate([fx_outs.reshape(full, cfg.pre), fx_t], axis=0)
-    else:
-        s_out = _concat_sources(srcs, s_outs, None, full, cfg.width)
-        fx_g = None if fx_outs is None else fx_outs.reshape(full, cfg.pre)
-    return (s_out, *carry, fx_g)
+    rowed = (tuple(group), d_out_g, sh_g, do_g, ri_g, sri_g, dl_g)
+    parts, (s_out, fx_g) = mixed_sources.over_row_tiles(pull, rowed, mixed_sources.row_tile(d_out_g.shape[0]))
+    return (list(s_out), *parts, fx_g)
 
 
 def _pull_grouped_shift(
     srcs, ws, st_arr, qs, bs, kn, va, a_m, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low, *,
-    tokens: int, per: int, knots: int, rank: int, pull_row_bytes: int, cfg: _ShiftTileConfig,
-    beta_walk=None, interpret=None,
+    tokens: int, per: int, knots: int, rank: int, cfg: _ShiftTileConfig, beta_walk=None, interpret=None,
 ) -> tuple:
-    """Group-shared (`per > 1`) L2-tiled pullback over `rows_a` groups."""
+    """Group-shared (`per > 1`) pullback over `rows_a` groups, a trip a group (`_pull_one_group`)."""
     from . import mixed_sources
 
     rows_a, n, tail_n = ws.shape[0], len(srcs), len(srcs) - cfg.pre
@@ -708,49 +630,27 @@ def _pull_grouped_shift(
             axis=1)
     else:
         betas_mix = jnp.einsum("ar,rnd->and", ws, bs, preferred_element_type=cfg.wide)
-    sub_tile = mixed_sources._tile_rows(per, pull_row_bytes)
-    one_group = functools.partial(
-        _pull_one_group, srcs, st_arr=st_arr, a_m=a_m, va=va, qs=qs, bs=bs, kn=kn,
-        sub_tile=sub_tile, per=per, knots=knots, rank=rank, cfg=cfg)
+    one_group = functools.partial(_pull_one_group, st_arr=st_arr, a_m=a_m, va=va, qs=qs, bs=bs, kn=kn,
+                                  cfg=cfg)
 
-    if rows_a == 1:
-        s_bars, a_bar_w, dq_0, db_0, ds_0, dw_0, starts_bar, fixed_bar = one_group(
-            tuple(mixed_sources._source_slice(s, None, None) for s in srcs),
-            out_bar, shares, dots, rms_inv, stream_rms_inv, d_low,
-            w_g=ws[0], q_g=q_mix[0], beta_g=None if betas_mix is None else betas_mix[0])
-        d_q_mix = None if dq_0 is None else dq_0[None]
-        d_betas_mix = None if db_0 is None else db_0[None]
-        d_scores_grouped = None if ds_0 is None else ds_0[None]
-        d_at_low = None if dw_0 is None else dw_0[None]
-    else:
-        def grp_src(src):
-            if isinstance(src, mixed_sources.Partial):
-                return (src.state.reshape(rows_a, per, cfg.width),
-                        src.anchor.reshape(rows_a, per, cfg.width))
-            return src.reshape(rows_a, per, cfg.width)
+    def pull(rowed):
+        group, d_o_g, sh_g, do_g, ri_g, sri_g, dl_g, w_g, q_g, beta_g = jax.tree.map(
+            lambda leaf: leaf[0], rowed)
+        s_o, a_g, dq_g, db_g, ds_g, dw_g, st_g, fx_g = one_group(
+            group, d_o_g, sh_g, do_g, ri_g, sri_g, dl_g, w_g=w_g, q_g=q_g, beta_g=beta_g)
+        return (a_g, st_g), jax.tree.map(lambda leaf: leaf[None], (s_o, dq_g, db_g, ds_g, dw_g, fx_g))
 
-        def outer_body(carry, gx):
-            src_g, d_o_g, sh_g, do_g, ri_g, sri_g, dl_g, w_g, q_g, beta_g = gx
-            s_o, a_g, dq_g, db_g, ds_g, dw_g, st_g, fx_g = one_group(
-                src_g, d_o_g, sh_g, do_g, ri_g, sri_g, dl_g, w_g=w_g, q_g=q_g, beta_g=beta_g)
-            return (_add_opt(carry[0], a_g), carry[1] + st_g), (s_o, dq_g, db_g, ds_g, dw_g, fx_g)
+    def grouped(leaf, *trailing):
+        return leaf.reshape(rows_a, per, *trailing)
 
-        outer_in = (
-            tuple(grp_src(s) for s in srcs), out_bar.reshape(rows_a, per, cfg.width),
-            shares.reshape(rows_a, per, n), dots.reshape(rows_a, per, tail_n),
-            rms_inv.reshape(rows_a, per, tail_n), stream_rms_inv.reshape(rows_a, per),
-            None if d_low is None else d_low.reshape(rows_a, per, knots, rank), ws, q_mix, betas_mix,
-        )
-        (a_bar_w, starts_bar), (s_all, d_q_mix, d_betas_mix, d_scores_grouped, d_at_low, fx_all) = (
-            jax.lax.scan(
-                outer_body,
-                (jnp.zeros(a_m.shape, cfg.wide) if cfg.need_a else None, jnp.zeros((n,), cfg.wide)),
-                outer_in))
-        s_bars = [
-            mixed_sources.Partial(o.state.reshape(tokens, cfg.width), o.anchor.reshape(tokens, cfg.width))
-            if isinstance(o, mixed_sources.Partial) else o.reshape(tokens, cfg.width)
-            for o in s_all]
-        fixed_bar = None if fx_all is None else fx_all.reshape(tokens, cfg.pre)
+    rowed = (tuple(jax.tree.map(lambda leaf: grouped(leaf, cfg.width), s) for s in srcs),
+             grouped(out_bar, cfg.width), grouped(shares, n), grouped(dots, tail_n), grouped(rms_inv, tail_n),
+             grouped(stream_rms_inv), None if d_low is None else grouped(d_low, knots, rank), ws, q_mix,
+             betas_mix)
+    (a_bar_w, starts_bar), (s_all, d_q_mix, d_betas_mix, d_scores_grouped, d_at_low, fx_all) = (
+        mixed_sources.over_row_tiles(pull, rowed, 1))
+    s_bars = [jax.tree.map(lambda leaf: leaf.reshape(tokens, cfg.width), o) for o in s_all]
+    fixed_bar = None if fx_all is None else fx_all.reshape(tokens, cfg.pre)
 
     queries_bar = ws.T @ d_q_mix if (cfg.need_queries and d_q_mix is not None) else jnp.zeros_like(qs)
     bias_bar = (None if bs is None else (
@@ -773,78 +673,30 @@ def _pull_grouped_shift(
 
 def _pull_token_shift(
     srcs, ws, st_arr, qs, bs, kn, va, a_m, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low, *,
-    tokens: int, knots: int, rank: int, pull_row_bytes: int, cfg: _ShiftTileConfig,
-    beta_walk=None, interpret=None,
+    tokens: int, cfg: _ShiftTileConfig, beta_walk=None, interpret=None,
 ) -> tuple:
-    """Per-token (`per == 1`) L2-tiled pullback over `tokens` rows."""
+    """Per-token (`per == 1`) pullback over `tokens` rows, a wave's tile of them a trip
+    (`mixed_sources.over_row_tiles`), a sparse bias's per-token biases interpolated a trip at a time
+    (`_sparse_tile_betas`)."""
     from . import mixed_sources
 
-    n, tail_n = len(srcs), len(srcs) - cfg.pre
-    tile = mixed_sources._tile_rows(tokens, pull_row_bytes)
+    def pull(rowed):
+        sources, w_c, d_o, sh, do, ri, sri, dl = rowed
+        tile_betas = (None if beta_walk is None or bs is None else _sparse_tile_betas(
+            w_c, bs, count=len(srcs), width=cfg.width, beta_walk=beta_walk, interpret=interpret))
+        out_s, a_p, q_p, b_p, k_p, w_p, st_p, fx_p = _shift_tile_pullback(
+            sources, d_o, sh, do, ri, sri, dl, st_arr, a_m, va, w_c=w_c, queries_w=qs, bias_w=bs, known_w=kn,
+            q_group=None, beta_group=None, cfg=cfg, tile_betas=tile_betas)
+        return (a_p, q_p, b_p, k_p, st_p), (out_s, w_p, fx_p)
 
-    def tile_betas_of(w_c):
-        if beta_walk is None or bs is None:
-            return None
-        return _sparse_tile_betas(w_c, bs, count=n, width=cfg.width,
-                                  beta_walk=beta_walk, interpret=interpret)
-
-    if tile >= tokens:
-        raw_s, a_bar_w, q_bar, b_bar, k_bar, w_bar_c, starts_bar, fixed_bar = _shift_tile_pullback(
-            srcs, tuple(mixed_sources._source_slice(s, None, None) for s in srcs),
-            out_bar, shares, dots, rms_inv, stream_rms_inv, d_low, st_arr, a_m, va,
-            w_c=ws, queries_w=qs, bias_w=bs, known_w=kn, q_group=None, beta_group=None, cfg=cfg,
-            tile_betas=tile_betas_of(ws))
-        s_bars = [mixed_sources.Partial(o[0], o[1]) if isinstance(src, mixed_sources.Partial) else o
-                  for src, o in zip(srcs, raw_s, strict=True)]
-    else:
-        blocks, rem = divmod(tokens, tile)
-        full = blocks * tile
-        init_carry = (
-            jnp.zeros(a_m.shape, cfg.wide) if cfg.need_a else None,
-            jnp.zeros_like(qs) if cfg.need_queries else None,
-            jnp.zeros_like(bs) if (bs is not None and cfg.need_bias and not cfg.sparse_bias) else None,
-            jnp.zeros_like(kn) if kn is not None else None,
-            jnp.zeros((n,), cfg.wide),
-        )
-
-        def t_body(carry, sl):
-            sp, w_c, d_o, sh, do, ri, sri, dl = sl
-            out_s, a_p, q_p, b_p, k_p, w_p, st_p, fx_p = _shift_tile_pullback(
-                srcs, sp, d_o, sh, do, ri, sri, dl, st_arr, a_m, va,
-                w_c=w_c, queries_w=qs, bias_w=bs, known_w=kn, q_group=None, beta_group=None, cfg=cfg,
-                tile_betas=tile_betas_of(w_c))
-            return _add_opt_tuple(carry, (a_p, q_p, b_p, k_p, st_p)), (out_s, w_p, fx_p)
-
-        slices = (
-            tuple(mixed_sources._source_blocks(s, blocks, tile) for s in srcs),
-            ws[:full].reshape(blocks, tile, knots), out_bar[:full].reshape(blocks, tile, cfg.width),
-            shares[:full].reshape(blocks, tile, n), dots[:full].reshape(blocks, tile, tail_n),
-            rms_inv[:full].reshape(blocks, tile, tail_n), stream_rms_inv[:full].reshape(blocks, tile),
-            None if d_low is None else d_low[:full].reshape(blocks, tile, knots, rank),
-        )
-        carry, (s_outs, w_outs, fx_outs) = jax.lax.scan(t_body, init_carry, slices)
-        if rem:
-            t_s, a_t, q_t, b_t, k_t, w_t, st_t, fx_t = _shift_tile_pullback(
-                srcs, tuple(mixed_sources._source_slice(s, full, None) for s in srcs),
-                out_bar[full:], shares[full:], dots[full:], rms_inv[full:], stream_rms_inv[full:],
-                None if d_low is None else d_low[full:], st_arr, a_m, va,
-                w_c=ws[full:], queries_w=qs, bias_w=bs, known_w=kn, q_group=None, beta_group=None, cfg=cfg,
-                tile_betas=tile_betas_of(ws[full:]))
-            carry = _add_opt_tuple(carry, (a_t, q_t, b_t, k_t, st_t))
-            s_bars = _concat_sources(srcs, s_outs, t_s, full, cfg.width)
-            w_bar_c = None if w_outs is None else jnp.concatenate([w_outs.reshape(full, knots), w_t], axis=0)
-            fixed_bar = None if fx_outs is None else jnp.concatenate(
-                [fx_outs.reshape(full, cfg.pre), fx_t], axis=0)
-        else:
-            s_bars = _concat_sources(srcs, s_outs, None, full, cfg.width)
-            w_bar_c = None if w_outs is None else w_outs.reshape(full, knots)
-            fixed_bar = None if fx_outs is None else fx_outs.reshape(full, cfg.pre)
-        a_bar_w, q_bar, b_bar, k_bar, starts_bar = carry
+    rowed = (tuple(srcs), ws, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low)
+    (a_bar_w, q_bar, b_bar, k_bar, starts_bar), (s_bars, w_bar_c, fixed_bar) = mixed_sources.over_row_tiles(
+        pull, rowed, mixed_sources.row_tile(tokens))
     queries_bar = jnp.zeros_like(qs) if q_bar is None else q_bar
     bias_bar = None if bs is None else (jnp.zeros_like(bs) if b_bar is None else b_bar)
     known_bar = None if kn is None else (jnp.zeros_like(kn) if k_bar is None else k_bar)
     w_bar = jnp.zeros_like(ws) if w_bar_c is None else w_bar_c
-    return s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar
+    return list(s_bars), a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar
 
 
 def _adapted_shift_pulled(
@@ -854,8 +706,9 @@ def _adapted_shift_pulled(
     shifted_partial: bool, use_shifted: bool, beta_walk, interpret,
 ) -> tuple:
     """Unified reverse pass for `adapted_shift_bound` (rows 18901, 19476, 19479): runs `gemm_t` for `dB`,
-    `gemm` for `d_low`, and one L2-tiled pass over `sources` combining epilogue (dense or sparse
-    `TableMix.fold` bias), scoring, RMSNorm, and `dA`."""
+    `gemm` for `d_low`, and one pass over `sources`, a wave's tile of rows a trip
+    (`mixed_sources.row_tile`), combining epilogue (dense or sparse `TableMix.fold` bias), scoring, RMSNorm,
+    and `dA`."""
     from . import mixed_sources
 
     given, shares, dots, rms_inv, stream_rms_inv, low = saved
@@ -906,21 +759,16 @@ def _adapted_shift_pulled(
         return tuple(leaves_g[i] for i in live)
 
     sparse_bias = beta_walk is not None and bs is not None and per == 1
-    pull_row_bytes = (
-        ((7 + (len(srcs) if sparse_bias else 0)) * width + 3 * knots * rank) * wide.itemsize
-        + 2 * sum(mixed_sources._row_bytes(s) for s in srcs))
     cfg = _ShiftTileConfig(width, pre, scaled, compute, wide, shifted_partial,
                            need_a, need_queries, need_bias, weighed, sparse_bias=sparse_bias)
     if per > 1:
         s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = _pull_grouped_shift(
             srcs, ws, st_arr, qs, bs, kn, va, a_m, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
-            tokens=tokens, per=per, knots=knots, rank=rank, pull_row_bytes=pull_row_bytes, cfg=cfg,
-            beta_walk=beta_walk, interpret=interpret)
+            tokens=tokens, per=per, knots=knots, rank=rank, cfg=cfg, beta_walk=beta_walk, interpret=interpret)
     else:
         s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = _pull_token_shift(
             srcs, ws, st_arr, qs, bs, kn, va, a_m, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
-            tokens=tokens, knots=knots, rank=rank, pull_row_bytes=pull_row_bytes, cfg=cfg,
-            beta_walk=beta_walk, interpret=interpret)
+            tokens=tokens, cfg=cfg, beta_walk=beta_walk, interpret=interpret)
         if sparse_bias:
             assert bs is not None
             if need_bias:
@@ -954,7 +802,7 @@ def adapted_shift_bound(
     fixed_scores: jax.Array | None, *, norm_eps: float, scaled: bool, shifted_partial: bool,
     use_shifted: bool, active_rows: int | None = None, axes=None, interpret=None,
 ) -> jax.Array:
-    """Unified forward and single-pass L2-tiled reverse for adapted shifts (rows 18901, 19476, 19479):
+    """Unified forward and single-pass row-tiled reverse for adapted shifts (rows 18901, 19476, 19479):
     prepares operands and selects the dense epilogue vs sparse `TableMix.fold` plan once (`_prepare_shift`),
     running both through the shared single-source-cotangent pullback."""
     from . import mixed_sources
