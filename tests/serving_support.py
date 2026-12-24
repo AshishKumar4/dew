@@ -23,12 +23,14 @@ from dew.inference.serving_rows import PagedRows
 from dew.inference.serving_sizes import Padding
 from dew.inference.tasks import RunProcessor, TextGeneration
 from dew.interop.decoder_parts import decoder_axes
+from dew.nn.attention_terms import RelativeBias
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation as kernels
 from dew.nn.kv_cache import KVCache
+from dew.nn.mixers import AttentionMixer
 from dew.nn.sharding import boxed
 from dew.nn.visibility import with_served_blocks
 from dew.sampling import Sampling, Speculative
@@ -106,9 +108,10 @@ def flow_task(kind: str) -> TextGeneration:
     depths (`depths`, `priced` where a row drafts as deep as it pays), a stack of recurrent and attention
     layers with one (`hybrid depths`), a block drafter's (`drafter`; `ring drafter`, one of whose layers keeps
     each row's last few places in a ring of its own), and a loop's first passes (`loop`), of
-    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends). Its weights lie on the
-    host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which every stack
-    holds one."""
+    recurrent and attention layers too (`looped hybrid`, whose rows a stop ends). Not speculative, among the
+    rest: attention under a relative bias and each query's own sinks (`biased`), as Inkling 2's. Its weights
+    lie on the host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which
+    every stack holds one."""
     from model_support import decoder, initialized, moved
     from speculative_support import longrope_drafter
 
@@ -130,7 +133,10 @@ def flow_task(kind: str) -> TextGeneration:
         "context": lambda: plain.clone(max_seq_len=32, context_length=256),
         "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64),
         "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
-                                           num_nextn_predict_layers=1)}
+                                           num_nextn_predict_layers=1),
+        "biased": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
+                                      mixer=AttentionMixer(projected_sinks=True, relative_bias=RelativeBias(
+                                          rank=3, extent=5, clip=2.0)))}
     models["priced"] = models["depths"]
     model = models.get(kind, lambda: plain)()
     plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},

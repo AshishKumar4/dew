@@ -122,9 +122,11 @@ FLOWS = {
     "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
     "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
-    # A block's verify over pages, whose queries read them where they lie (`CausalSelfAttention._verifies`).
+    # A block's verify over pages, whose queries read them where they lie (`CausalSelfAttention._lists`).
     "drafted, launched": Flow("wide depths", (LAUNCHED[:3],), {"cache": unshared(16, page_size=16)},
                               slots=2, target="sm90"),
+    # A step and an admission under a relative bias, whose queries read a dense cache's rows where they lie.
+    "biased, launched": Flow("biased", (LAUNCHED[:3],), {"cache": DenseKV()}, slots=2, target="sm90"),
     # Weights on a mesh, a group of rows a device.
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
     "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
@@ -195,7 +197,7 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     tier, which reads nothing back without its pages."""
     flow = FLOWS[name]
     server = assert_flows(flow)
-    if "weights" not in name and not flow.apart:
+    if "weights" not in name and flow.kind != "biased" and not flow.apart:
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
     if name.startswith("offloaded"):

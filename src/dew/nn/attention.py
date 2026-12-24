@@ -536,10 +536,9 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             params = (Side(bias[:, :, 0], template.Kind.KEY),)
         else:
             params = (Side(bias, template.Kind.TILE),)
-        score_mod = (capped if not params else template.Banded(template.Biased(capped))
-                     if band_values is not None and band_origins is not None else template.Biased(capped))
+        score = template.biased(capped, params)
         if fill is not None:
-            score_mod, params = template.Filled.over(spans, fill, score_mod, params)
+            score = Hook(*template.Filled.over(spans, fill, score.fn, score.sides))
             spans = template.spans(queries, keys, batch)
         # The reference path's exclusion (`reference_attention`'s `excluded`, `KeySpans.excluded`).
         spans = dataclasses.replace(spans, excluded=spans.form != "full")
@@ -548,7 +547,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
                                                                      strict=True))
         output_hook = template.NO_HOOK if output is None else _sided(output, "output", prologue_sides)
         hooks = template.Hooks(
-            score=Hook(score_mod, params),
+            score=score,
             initial=None if sinks is None else template.sinks(sinks, batch, queries, value.shape[-1]),
             drop=drop, query=query_hook, key=key_hook)
         if quantized:
