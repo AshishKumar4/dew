@@ -64,6 +64,64 @@ def test_a_decode_steps_router_reads_each_devices_tokens():
         assert not products(x.reshape(2, 8, 8)) and products(jnp.ones((2, 16, 8), jnp.float32))
 
 
+@pytest.mark.parametrize("product", ["router", "loop read"])
+def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(product):
+    """A decode step's 16 tokens an Auto data axis splits over two GPUs, 8 a device, fewer than a warp's
+    product's rows, whose small products are their reduction (`xla_products.small_product`): a router's
+    logits over 256 experts and a loop read's mix of its three knots' tables (`portable_departure`), 4096
+    wide. Compiled for two compile-only A100s, each device's program reads its own tokens and the weights
+    whole, moving none between them (no collective), and forms no cuBLAS product; its temporaries hold its own
+    tokens' work alone: the router's under the broadcast of its rows by every expert's weights, which its
+    reduction never writes, and the read's under its sources stacked over the whole batch's tokens (row
+    19907)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation, mixed_sources
+    from dew.nn.moe import Router
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.telemetry.trace import collective
+
+    width, experts, knots = 4096, 256, 3
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm80", 2)), ("data",), axis_types=(AxisType.Auto,))
+    tokens = jax.ShapeDtypeStruct((2, 8, width), jnp.float32,
+                                  sharding=NamedSharding(mesh, PartitionSpec("data")))
+
+    def whole(shape) -> jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct(shape, jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+
+    router = Router(num_experts=experts, in_features=width, top_k=8)
+
+    def routed(params, x):
+        return router.apply({"params": params}, x, method=Router.logits)
+
+    def read(values, at, queries, bias):
+        return mixed_sources.portable_departure(values, (1.0, 0.5, 0.5), at, queries, bias=bias,
+                                                norm_eps=1e-6, scaled=True)[0]
+
+    if product == "router":
+        params = jax.tree.map(lambda leaf: whole(leaf.shape), nn.unbox(
+            jax.eval_shape(router.init, jax.random.key(0), jnp.ones((16, width), jnp.float32)))["params"])
+        # The broadcast of a device's 8 rows by every expert's weights, which its reduction never writes.
+        step, args, bound = routed, (params, tokens), 8 * width * experts * 4
+    else:
+        # Its three sources stacked over the whole batch's 16 tokens, where a device holds its own 8.
+        step, args = read, ((tokens,) * 3, whole((knots,)), whole((knots, width)), whole((knots, 3, width)))
+        bound = 3 * 16 * width * 4
+    with compiling_for("sm80", mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        compiled = jax.jit(step).lower(*args).compile()
+    (module,) = hlo.compiled_modules(compiled)
+    operations = list(hlo.instructions(module))
+    moved = [each.opcode for each in operations if collective(each.opcode)]
+    products = [each.custom_call_target for each in operations
+                if (each.custom_call_target or "").startswith("__cublas")]
+    memory = compiled_memory(compiled)
+    assert not moved and not products, (moved, products)
+    assert memory is not None and memory.temp < bound, (memory, bound)
+
 def _expert_layer(kind: str):
     """A layer of `kind`'s routed experts, three of them over 40-wide rows (widths no other test draws, so
     no span another test traced holds its program), and the inputs a call takes."""
