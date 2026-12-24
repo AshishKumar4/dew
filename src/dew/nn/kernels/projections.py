@@ -698,13 +698,13 @@ def _quantized_rows_product(rows, rows_scales, w, group_blocks, out_dtype) -> ja
     return product
 
 
-def _projection_value(x, w, group_blocks, out_dtype):
+def _projection_value(x, w, group_blocks, out_dtype, interpret):
     rows, rows_scales = rows_quantized(x)
     return _quantized_rows_product(rows, rows_scales.T, w, group_blocks, out_dtype)
 
 
 def _projection_forward(x, w, group_blocks, out_dtype, interpret):
-    return _projection_value(x, w, group_blocks, out_dtype), (x, w, group_blocks)
+    return _projection_value(x, w, group_blocks, out_dtype, interpret), (x, w, group_blocks)
 
 
 def _block_banks(matrices, *, k_major=False):
@@ -796,7 +796,7 @@ def _blockwise_gated_value(rows, rows_scales, w_ins, w_down, group_blocks, activ
             (out,) = plan(MxFp8(hidden, scale, tiled=True), matrix)
             return _ChainValue(out, (joined,), tuple(saved))
     value = activation(*products).astype(out_dtype)
-    out = _projection_value(value, down, group_blocks, out_dtype)
+    out = _projection_value(value, down, group_blocks, out_dtype, interpret)
     return _ChainValue(out, (joined,), (value,) if kept else ())
 
 
@@ -1070,11 +1070,11 @@ def mxfp8_projection(x: jax.Array | MxFp8, w: jax.Array, group_blocks: jax.Array
     them made; its gradient `w`'s own dtype."""
     rounded = None if rounded_to is None or jnp.dtype(rounded_to) == w.dtype else jnp.dtype(rounded_to)
     if isinstance(x, MxFp8):
-        return _mx_value(x, w, group_blocks, jnp.dtype(out_dtype), rounded)
+        return _mx_value(x, w, group_blocks, jnp.dtype(out_dtype), interpret_on_cpu, rounded)
     return _mx_projection(x, w, group_blocks, jnp.dtype(out_dtype), interpret_on_cpu, rounded)
 
 
-def _mx_value(x, w, group_blocks, out_dtype, rounded=None):
+def _mx_value(x, w, group_blocks, out_dtype, interpret, rounded=None):
     row_dtype = x.codes.dtype if isinstance(x, MxFp8) else x.dtype
     return _mx_quantized_product(x, (as_groups(w),), group_blocks, transpose=True, rounded=rounded,
                                  out_dtype=out_dtype, decoded=_mx_decoded(row_dtype, w.dtype))
@@ -1143,7 +1143,7 @@ def _mx_forward(x, w, group_blocks, out_dtype, interpret, rounded=None):
                 return None if kept is None else kept[3]
 
             x, w = _offered_codes(retained, x, w)
-        return _mx_value(x, w, group_blocks, out_dtype, rounded), (x, w, group_blocks)
+        return _mx_value(x, w, group_blocks, out_dtype, interpret, rounded), (x, w, group_blocks)
     forward, rows, banks, kept = held
     value = _mx_quantized_product(rows, (as_groups(w),), group_blocks, transpose=True, rounded=rounded,
                                   out_dtype=out_dtype, decoded=_mx_decoded(x.dtype, w.dtype), planned=forward,

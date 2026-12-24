@@ -1307,6 +1307,7 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     formed output, a next product's quantized rows, `quantized.QuantizedRows`): the launch stores its fp32
     sums then, and XLA takes the epilogue on them (`_finished`)."""
     from dew._rime import hooks as rime_hooks
+    from dew.nn.kernels import grouped_matmul
 
     if epilogue is None:
         return None
