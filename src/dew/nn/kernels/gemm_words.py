@@ -13,45 +13,16 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels import generation, selection, xla_products
-from dew.nn.kernels.gemm import _UNBUILT, _abstract, decoded_matrix, rime_refusal, wide_transpose
-from dew.nn.kernels.templates.gemm import as_groups, grouped_spec, product_sizes
-
-
-@dataclasses.dataclass(frozen=True)
-class RimeRead:
-    """How Rime's GEMM reads a word-packed matrix where it lies (`word_packed`): its words' `packing`
-    (`dew._rime.composites.packing`; None where its B is its own elements, each a lane), its element program
-    (`program(grouped=...)`'s canonical text, `dew._rime.hooks.program`: each depth's codes its lanes, its
-    sides the arrays `sides` makes of its bank's leaves past its words, each `[..., width, depth / span]`,
-    a bank's led by its group), and of A's rows where they too are read through one (`rows`, the program
-    the rows' elements are, None where they are bfloat16 as given). Its product is the decoded matrix's, a
-    scale the caller applies after it."""
-
-    packing: str | None
-    program: Callable[..., str]
-    sides: Callable[..., tuple[jax.Array, ...]] = lambda *leaves: ()
-    rows: str | None = None
-
-
-def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.Array, read: RimeRead,
-               dense: bool) -> jax.Array:
-    """`rows` (bfloat16, or as `read.rows` reads them) times each group's matrix read from its words where
-    they lie on Rime's GEMM (`RimeRead`), in fp32, frozen."""
-    from dew._rime import composites as rime
-
-    rows = rows if read.rows is not None else rows.astype(jnp.bfloat16)
-    banks = [jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides)]
-    reads = {'prologue_a': read.rows, 'prologue_b': read.program(grouped=not dense),
-             'prologue_b_packing': read.packing}
-    if dense:
-        made = rime.gemm(rows, banks[0][0], *(bank[0] for bank in banks[1:]),
-                         output_dtype=jnp.dtype(jnp.float32), **reads)
-    else:
-        offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
-        made = rime.grouped_gmm(rows, banks[0], offsets, *banks[1:], output_dtype=jnp.dtype(jnp.float32),
-                                **reads)
-    assert isinstance(made, jax.Array), "an unpaired product has one output"
-    return made
+from dew.nn.kernels.gemm import (
+    _UNBUILT,
+    RimeRead,
+    _abstract,
+    decoded_matrix,
+    rime_read,
+    rime_refusal,
+    wide_transpose,
+)
+from dew.nn.kernels.templates.gemm import grouped_spec, product_sizes
 
 
 @dataclasses.dataclass(eq=False)
