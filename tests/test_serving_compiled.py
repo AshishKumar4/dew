@@ -138,6 +138,36 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
 
 
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
+def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on_rimes_launch(admitting):
+    """A four-layer server drafting and verifying blocks of four over FP8 pages of 64 keys
+    (`quantized="float8_e4m3fn"`), its step compiled for a B300 (sm103), admitting a prompt piece or not: its
+    attention reads the pool's codes through its rows' table on Rime's launch (row 20064: the Mosaic
+    template's load of a 32-key tile of codes in a 64-row layout crashed this step's compile)."""
+    from dew.sampling import Speculative
+
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_layers=4,
+                           num_nextn_predict_layers=1)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          initialized(decoder, jnp.ones((1, 4), jnp.int32)))
+    policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))
+    server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
+                              cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
+                                            prefix_cache=False))
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm103", admitting=admitting))
+    ops = list(hlo.instructions(module))
+    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
+             for each in ops}
+    # Each launch's operands: a table of 1024 // 64 pages a row (XLA's S32, `PrimitiveType` 4) beside a pool
+    # of FP8 codes (F8E4M3FN, 20).
+    read = [[shape[call.computation, at] for at in call.operands] for call in ops
+            if call.custom_call_target == "__rime$kernel"]
+    tabled = [operands for operands in read if any(kind == 4 and dims[-1:] == (1024 // 64,)
+                                                   for kind, dims in operands)
+              and any(kind == 20 for kind, _ in operands)]
+    assert tabled, read
+
+
+@pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
 def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders_alone(target, admitting):
     """A server over weights loaded on the host, of more rows than XLA's product takes (16), its step compiled

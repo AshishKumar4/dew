@@ -339,3 +339,21 @@ def test_dews_kernels_import_where_the_system_states_no_resource_module():
                "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr[-2000:]
+
+
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+def test_a_gated_attentions_output_hook_reaches_a_lowering_worker_as_the_function_it_is(activation):
+    """A gated attention's output hook (`mixers.attention._gate_of`), which a launch's recipe holds, pickled
+    and read back as a lowering worker's recipe ships it, gates alike (row 20065: a closure local to
+    `_gate_of` held no name a worker could import, and the recipe did not pickle)."""
+    import pickle
+
+    from dew.nn.mixers.attention import _gate_of
+
+    hook = _gate_of(activation)
+    shipped = pickle.loads(pickle.dumps(hook))
+    keys = jax.random.split(jax.random.key(0))
+    output, gate = (jax.random.normal(key, (4, 8), jnp.bfloat16) for key in keys)
+    np.testing.assert_array_equal(np.asarray(shipped(output, gate), np.float32),
+                                  np.asarray(hook(output, gate), np.float32))
+
