@@ -1700,7 +1700,8 @@ class GatedDeltaNet(nn.Module):
         state = None if held is None else held.astype(wide)
         if self.householders > 1 and query.shape[1] == 1 and forked is None:
             return self._updates_token(query, key, value, sides, held, valid, hooks, wide)
-        if stepped == 'rime' and held is not None and forked is None and self.householders == 1:
+        if (stepped == 'rime' and query.shape[1] > 1 and held is not None and forked is None
+                and self.householders == 1):
             # A verify's tokens on Rime's staged step, which the call's decode kernel admitted for them
             # (`_rime_decode_plan`), as a lone token steps: not the chunked op.
             query, key = (repeat_kv_heads(x, self.num_v_heads) for x in (query, key))
