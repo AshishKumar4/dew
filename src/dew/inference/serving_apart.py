@@ -28,6 +28,7 @@ from dew.inference.serving_kernel import (
     Dispatched,
     Piece,
     Placement,
+    Settling,
     apart_program,
     narrow_shapes,
 )
@@ -55,7 +56,8 @@ class PrefillMesh:
         self.mesh, self.tables = mesh, tables
         """`tables`: the host tables the server holds, padded or not (`HeldRows`, row 19475), which the
         mesh holds at its own multiple of their rows (`on_mesh`)."""
-        self.program = Dispatched(apart_program(), varying=Dispatched.APART)
+        self.program = Dispatched(apart_program(), varying=Dispatched.APART,
+                                  settling=Settling(learns=len(spans) == 1))
         self.variables = self.copied(variables)
         self._narrow: dict[tuple[int, int], tuple] = {}
         """The shapes a dense cache's rows are cut to as they are lent, by their slots and their count."""
@@ -133,11 +135,11 @@ class PrefillMesh:
             self.program.dropped(*arguments)
 
     def left(self, *call, onto: Sharding) -> tuple[DecoderState, jax.Array]:
-        """The shapes of what `prefilled` returns; it compiles nothing."""
-        model, params, pad_id, placement, slots, *dynamic = self._arguments(*call, shapes=True)
+        """The shapes of what `prefilled` returns (`Dispatched.left`), for the step that seats it to compile
+        from."""
+        arguments = self._arguments(*call, shapes=True)
         with self.running():
-            left = jax.eval_shape(lambda params, *dynamic: self.program.program.function(
-                model, params, pad_id, placement, slots, *dynamic), params, *dynamic)
+            left = self.program.left(*arguments)
         return _shaped(left, onto)
 
 

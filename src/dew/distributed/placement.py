@@ -1035,13 +1035,15 @@ ALLOCATION_BYTES = 256
 `kMinAllocationSize`): a shard of 4 bytes takes 256 of its pool."""
 
 
+def charged(size: int) -> int:
+    """The bytes a device's allocator charges an allocation of `size` (`ALLOCATION_BYTES`)."""
+    return -(-size // ALLOCATION_BYTES) * ALLOCATION_BYTES
+
+
 def allocation(tree) -> tuple[int, int]:
     """Return allocator charge and the payload XLA counts among its arguments."""
-    charged = payload = 0
-    for _, size in _shards(tree):
-        payload += size
-        charged += -(-size // ALLOCATION_BYTES) * ALLOCATION_BYTES
-    return charged, payload
+    sizes = [size for _, size in _shards(tree)]
+    return sum(map(charged, sizes)), sum(sizes)
 
 
 def allocated_bytes(tree) -> int:

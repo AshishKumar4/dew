@@ -155,8 +155,9 @@ class Choice(enum.StrEnum):
     over its heads, in a launch of their own (`dew.nn.sparse_selection.INDEXER_SCORES`)."""
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
-    "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain", the
-    default until a scanned step holds and takes no more than it (row 4074), runs every layer unrolled."""
+    "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain" runs
+    every layer unrolled. Where a run names neither, a decode's store is stacked and scanned, and a training
+    step's layers run unrolled until a scanned step holds and takes no more than that (row 4074)."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
     MEMORY_BLEND = 'memory_blend'

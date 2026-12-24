@@ -253,11 +253,26 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(stepping, laye
     scanned, each layer gathering its slice of the run's bank and stepping it in place, the loop copying none
     of it (row 14271); unrolled, each layer's next state written apart into the loop's carry, copying
     none."""
+    _assert_generates_in_place(stepping, layer_scan, strategy, precision='default')
+
+
+@COMPILES_ON_CPU
+def test_a_state_held_in_float32_is_updated_in_place_by_rimes_step_of_it():
+    """The generation above at the highest precision, whose delta nets hold their states in float32: Rime
+    steps each by its step of a state alone (`recurrence.rime_step_plan`), not the staged one that runs the
+    layer's conv and norm with it, and writes it where the loop holds it."""
+    _assert_generates_in_place('rime', 'plain', Sample(), precision='highest')
+
+
+def _assert_generates_in_place(stepping: str, layer_scan: str, strategy: Sample | Beam, *,
+                               precision: str) -> None:
+    """The program of `_hybrid`'s generation, under the kernels and the matmul `precision` named, steps every
+    state in place and copies none (`_assert_steps_in_place`)."""
     model = _hybrid(**PERIOD)
     mesh = _device('sm90')
     whole = NamedSharding(mesh, PartitionSpec())
     with (generation.chosen(layer_scan=layer_scan, gated_delta_rule='xla', delta_decode=stepping),
-          jax.default_matmul_precision('default')):
+          jax.default_matmul_precision(precision)):
         # A prompt of four tokens, prefilled by the portable chunked rule: a one-token prompt's took the step,
         # outside the loop, on a state of its own.
         prompt = jnp.zeros((ROWS, 4), jnp.int32)

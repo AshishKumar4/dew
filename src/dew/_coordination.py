@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import collections
+import concurrent.futures.thread
 import contextlib
 import hashlib
 import itertools
@@ -26,7 +27,6 @@ import threading
 import time
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -354,7 +354,7 @@ def first_ready(ready: Callable[[], bool], changed: threading.Event, *, phase: s
     otherwise, where a peer that went on would meet the failed one at nothing after (row 19778). As patient as
     an agreement (`agreement_patience`), and told as `phase`'s once past the first of `watched_seconds`."""
     client, key = _client(), f"dew/ready/{_place()}"
-    heard: Future[str] = Future()
+    heard: concurrent.futures.Future[str] = concurrent.futures.Future()
 
     def listen() -> None:
         try:
@@ -774,6 +774,51 @@ def stop_at_exit(thread: threading.Thread, stop: Callable[[], None], *,
 
     atexit.register(finish)
     return lambda: atexit.unregister(finish)
+
+
+_WORKING: dict[Callable[[], None], None] = {}
+"""What waits for each thread whose work the program's end waits for (`finish_at_exit`), in the order
+asked."""
+if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone; a child has none of its parent's threads
+    os.register_at_fork(after_in_child=_WORKING.clear)
+
+
+def _wait_for_work() -> None:
+    """Wait for each thread of `_WORKING`, the last asked first, the rest where one's wait raises too."""
+    # As they are now: a thread that ends meanwhile withdraws its own.
+    if not (waits := list(_WORKING)):
+        return
+    finish = waits[-1]
+    _WORKING.pop(finish, None)
+    try:
+        finish()
+    finally:
+        _wait_for_work()
+
+
+# Python calls these hooks as its main thread ends, the last registered first, before it waits for the threads
+# the program left running and long before atexit's. Importing `concurrent.futures.thread` registered the one
+# that closes every thread pool of the process to more work, so this one, registered after it, runs while the
+# work it waits for still has the pools it compiles on.
+vars(threading)["_register_atexit"](_wait_for_work)
+# And for what those threads began since: registered as this module is read, it runs after an engine's stop.
+atexit.register(_wait_for_work)
+
+
+def finish_at_exit(thread: threading.Thread, waiting: Callable[[], None]) -> Callable[[], None]:
+    """Have the program's end wait for `thread`, whose work ends by itself and nothing stops, a compile
+    inside jaxlib (`stop_at_exit` says why none may be left there), calling `waiting` as it begins to; and
+    return what withdraws that. It waits before Python closes the process's thread pools, which that work
+    may use (`_wait_for_work`)."""
+
+    def finish() -> None:
+        try:
+            waiting()
+        finally:
+            thread.join()
+
+    _WORKING[finish] = None
+    return lambda: _WORKING.pop(finish, None)
 
 
 def end_pool_on_failure(grace: float | None = None) -> None:

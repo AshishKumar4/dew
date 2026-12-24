@@ -42,7 +42,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
 
-from dew._coordination import agreed, agreed_reads
+from dew._coordination import agreed, agreed_reads, agreed_same
 from dew._records import JSON, finite, record as section
 from dew.batch import Variables, thaw, token_id
 from dew.collective import reading_home
@@ -964,7 +964,8 @@ class Publication:
     version is first read, which a scheduler does before it submits a draw
     under it, so a gateway left at a higher version by an earlier run cannot
     mislabel this run's first calls, and constructing the publication touches
-    no gateway. Every process calls `load`, and process 0 stamps.
+    no gateway. Every process calls `load` at one version, else each raises and
+    `version` stays, and process 0 stamps.
     """
 
     def __init__(self, weights: WeightSync, *, version: int = 0, stamp: Callable[[int], None] | None = None):
@@ -986,6 +987,7 @@ class Publication:
 
     def load(self, variables: Variables, version: int) -> None:
         with self._published:
+            agreed_same("version a publication loads", lambda: version)
             self._weights(variables, version)
             self._stamped(version)
             self._launch = None
@@ -1125,15 +1127,17 @@ class _RequestServer:
             return self._outstanding.get(draw)
 
     def load(self, variables: Variables, version: int) -> None:
-        def sent() -> None:
+        def sent() -> int:
             with self._changed:
                 self._pushing = True
                 self._changed.wait_for(lambda: not self._sent)
+            return version
 
         with self._publishing:
             try:
-                # A pool's first process pushes for every one, whose draws its engines draw too.
-                agreed("rollout draws sent", sent)
+                # A pool's first process pushes for every one, whose draws its engines draw too: the version
+                # each of them loads, or none, where threads of two processes met here with two.
+                agreed_same("version a rollout engine loads", sent)
             except BaseException:
                 self._pushed(self._version, self._unserved)
                 raise
