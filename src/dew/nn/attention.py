@@ -386,7 +386,7 @@ def flash_attention(query, key, value, causal: bool, sliding_window=None, sinks=
     runs per shard (`on_attention_shards`). What it takes is its requirements'
     (`attention_kernels.FLASH_SUPPORTS`), which the selector holds a call to before it runs here."""
     flash = importlib.import_module('dew_flash_attn')
-    # The GPU the call lowers for, an assumed one's where a step compiles ahead (`flash_lowered`).
+    # The GPU the call lowers for, an assumed one's where a step compiles ahead (`flash_target`).
     flash.targeting(flash_target)
     window = (-1, -1) if sliding_window is None else window_sides(causal, sliding_window)
 

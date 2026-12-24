@@ -66,9 +66,12 @@ def test_whole_blocks_route_as_the_non_causal_call_by_documents():
                                   states(decoder.clone(causal=False)))
 
     def routes(decoder, **fields):
+        # Its fp32 products declared TF32's, as Rime's attention computes them (`TF32_PRODUCTS`), the
+        # suite's run declaring IEEE fp32's: a call spans alone take reaches Rime's launch.
         wide = decoder.clone(dtype="float32", head_dim=64)
         shapes = jax.eval_shape(lambda: wide.init(jax.random.key(1), ids))
-        with generation.assumed("sm90"), generation.routes() as found:
+        with (generation.assumed("sm90"), jax.default_matmul_precision("tensorfloat32"),
+              generation.routes() as found):
             laid = coordinates(ids.shape, segments=segments)
             jax.jit(lambda params: wide.apply(params, ids, coordinates=laid,
                                               method=CausalTransformer.hidden_states, **fields)).trace(shapes)

@@ -63,22 +63,12 @@ FLASH_PACKED_SEGMENTS = 64
 TRITON_NARROWEST = 9
 
 
+@_facts.traced_fact
 def flash_architectures() -> tuple[str, ...] | None:
     """CUDA architectures compiled into the installed `dew_flash_attn` wheel, or None."""
     if importlib.util.find_spec('dew_flash_attn') is None:
         return None
     return importlib.import_module('dew_flash_attn').ARCHITECTURES
-
-
-@_facts.traced_fact
-def flash_lowered() -> bool:
-    """Whether FlashAttention can lower for the current or assumed GPU target."""
-    architectures = flash_architectures()
-    if architectures is None:
-        return False
-    found = generation.assumption()
-    return gpu_placed() or (found is not None and generation.backend() == 'gpu'
-                            and flash_built_for(found.generation, architectures))
 
 
 def flash_target() -> tuple[str, int] | None:
@@ -206,10 +196,20 @@ _FAST = _Need('form', lambda case: case.form == "fast", "no accurate form", row=
 _FAST_HANDOFF = _Need('form', lambda case: case.form == "fast", "no accurate form", row=INHERENT,
                       kind='handoff')
 
+def _flash_built() -> bool:
+    """Whether the installed FlashAttention wheel holds code for the GPU a call targets (`flash_built_for`
+    its `ARCHITECTURES`): a run host's question as a compile-ahead's, so the two decide alike."""
+    architectures = flash_architectures()
+    return architectures is not None and flash_built_for(device_generation(), architectures)
+
+
 FLASH_SUPPORTS = (
     _FAST,
     _WHOLE_PRODUCTS,
     _ON_GPU,
+    _Need('built', lambda case: _flash_built(),
+          lambda case: f"FlashAttention's wheel holds no code for {device_generation()} (built for "
+                       f"{', '.join(flash_architectures() or ('none here',))})", row=INHERENT),
     _Need('document_bound', lambda case: case.documents is None or case.max_segments is not None,
                 "the call packs documents with no bound on a row's (`Coordinates.max_segments`), which its "
                 "packed sequences need", row=INHERENT),
@@ -733,8 +733,6 @@ def unlowered(kernel: str) -> str | None:
     """Reason this host cannot compile-only lower `kernel` for the assumed target, or None."""
     if gpu_placed():
         return None
-    if kernel == 'flash' and not flash_lowered():
-        return "FlashAttention's wheel here holds no code for the target"
     found = generation.assumption()
     if kernel != 'cudnn' or found is None:
         return None

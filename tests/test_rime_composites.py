@@ -827,7 +827,8 @@ def _check_sm103_post35_native_contracts() -> None:
 def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatch):
     """Pipelined 4-layer bf16 `compile_ahead` on `MeshSpec(stage=2)` compiles plain & scanned,
     emits native compiled Rime forward+backward launches in stage-local sm103 programs when supported,
-    holds gradient parity, and keeps post31 fallback clean."""
+    holds gradient parity, and keeps post31 fallback clean. Its heads are 16 wide (4 over 2 of a 64-wide
+    model): Rime's attention plans heads in steps of 16."""
     import optax
     from model_support import TINY_DECODER
     from test_frontier_composition import lowered_step
@@ -842,8 +843,8 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
     mesh = MeshSpec(stage=2).build(generation.compile_only_gpus("sm103", 2, 2**36))
     model = models.build(
-        "causal_transformer", vocab_size=96, **{**TINY_DECODER, "num_layers": 4, "dtype": "bfloat16"},
-        num_kv_heads=2)
+        "causal_transformer", vocab_size=96,
+        **{**TINY_DECODER, "emb_features": 64, "num_layers": 4, "dtype": "bfloat16"}, num_kv_heads=2)
     batch = token_rows(96, 8, 17)
     supported = composites.rime_composites_supported()
     for scan_mode in ("plain", "scanned"):
