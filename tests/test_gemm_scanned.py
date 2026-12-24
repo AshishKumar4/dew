@@ -30,13 +30,14 @@ def _shape(var) -> tuple[int, ...]:
 
 def _relaid(var, jaxpr):
     """The input of `jaxpr` whose entries `var` holds laid out again, through operations that only move
-    entries (`programs.rearranges`; an operation of several results, a barrier's, each its own operand's) and
-    the calls XLA inlines (`programs.called`), else None."""
+    entries (`programs.rearranges`: an operation of a result an operand, a barrier's, each its own operand's;
+    any other, a split's, its first's) and the calls XLA inlines (`programs.called`), else None."""
     made = {out: eqn for eqn in jaxpr.eqns for out in eqn.outvars}
     while programs.computed(var) and var in made:
         eqn = made[var]
         if programs.rearranges(eqn.primitive):
-            var = eqn.invars[eqn.outvars.index(var) if len(eqn.outvars) > 1 else 0]
+            paired = len(eqn.outvars) == len(eqn.invars)
+            var = eqn.invars[eqn.outvars.index(var) if paired else 0]
             continue
         body = programs.called(eqn)
         inner = None if body is None else _relaid(body.outvars[eqn.outvars.index(var)], body)
