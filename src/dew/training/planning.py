@@ -674,18 +674,21 @@ class Parting:
             return None
         return parted
 
-    def measured(self, joined: int | None, parted: int | None) -> None:
-        """A rung's parted variant missed by `parted` where the rung joined missed by `joined` at the same
-        split (None where either measured nothing there): what parting freed, the least any process measured,
-        stands in for the count; none freed on some process makes parting futile; a process that measured
-        nothing leaves both as they were, every process alike."""
+    def measured(self, joined: int | None, parted: int | None, current: int | None = None) -> None:
+        """A rung's variant parted one at a time missed by `parted` where the rung, joining `current` stacks
+        at a time (all where None, a resumed plan's partial group else), missed by `joined` at the same split
+        (None where either measured nothing there): what parting freed, the least any process measured, stands
+        in for the count, as all joined would have freed it, by the share of the joins' copies a join of
+        `current` holds (`JoinedSet.held`); none freed on some process makes parting futile; a process that
+        measured nothing leaves both as they were, every process alike."""
         freed = self.gather(None if joined is None or parted is None else joined - parted)
         if any(value is None for value in freed):
             return
         if any(value <= 0 for value in freed):
             self.futile = True
-        else:
-            self.estimate = min(freed)
+            return
+        whole, held = (sum(joined.held(at) for joined in self.sets) for at in (None, current))
+        self.estimate = min(freed) * whole // held if held else min(freed)
 
 
 type Quotes = dict[tuple[int, int], tuple[int, int, int]]
@@ -2180,7 +2183,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return split
         split = ask(alone, said(1), first, first if once else 0, once=once)
         if split is None and (last := self.last_probe(named[-1])) is not None:
-            parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
+            parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split),
+                             rung.ns_group)
         return split
 
     def stacks_joined(self) -> tuple[newton_schulz.JoinedSet, ...]:
