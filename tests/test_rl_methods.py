@@ -270,9 +270,10 @@ def test_a_rollout_run_read_in_microbatches_trains_as_it_trains_whole(fields):
     """A run whose steps read their packed rows in two microbatches, and whose calls score them two at a time
     (the proximal rescoring and the reward's reference penalty), lands at the weights the run reading and
     scoring them whole does: the loss is one mean over the batch's trained ids, which the microbatches hold
-    unevenly, so a mean of their means would part from it. The step cuts the four rows its rollout packed of the two tasks its loader read. Every microbatch trains
-    at the one pass count its batch was drawn at, in a run whose own draws a microbatch are other counts, and
-    each batch, asked two steps ahead, is asked for once, at the count of the step it trains at."""
+    unevenly, so a mean of their means would part from it. The step cuts the four rows its rollout packed of
+    the two tasks its loader read. Every microbatch trains at the one pass count its batch was drawn at, in a
+    run whose own draws a microbatch are other counts, and each batch, asked two steps ahead, is asked for
+    once, at the count of the step it trains at."""
     from dew.batch import LOOP_PASSES
     from dew.objectives.rl.sessions import OLD_LOG_PROBS_KEY, RESPONSE_MASK_KEY
     from dew.training.phase_passes import SampledPasses
