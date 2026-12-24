@@ -125,8 +125,9 @@ class KeptParts:
         """The cache after `shared` under `variables`: the one held, or computed now, in a call of the
         shortest pass length that holds every process's part (`votes`, row 19896: each process took its own
         length into the one call), `counted` as a pass. A pool fills where any process's part is not held,
-        each process computing its own in the one call and keeping the one it held; one whose rows continue
-        no part (None) computes a padding part of no tokens there, its cache held nowhere; where no process
+        each process computing its own where it misses it, a padding part of no tokens where it holds its own
+        or continues none (None), that cache held nowhere, the pass counted where its own part entered it;
+        where no process
         fills, it reads an empty cache of the part's shapes (`Decide._part_empty`), no call made."""
         leaves, structure = jax.tree.flatten(variables)
         if self.weights is None or self.weights[0] != structure or len(self.weights[1]) != len(leaves) or any(
@@ -143,11 +144,13 @@ class KeptParts:
         if any(missing for missing, _, _ in votes):
             shape = next(shape for shape in self.decide.pass_shapes
                          if shape.length >= max(length for _, length, _ in votes))
-            filled = self.decide._part_cached(variables, shared or padding, shape.length)
+            # Its own part enters the fill only where it misses it; a held one, or none, pads the call.
+            filled = self.decide._part_cached(variables, shared if cache is None and shared is not None
+                                              else padding, shape.length)
             if shared is None:
                 return filled
-            counted.add(shape, RowPlan.over(mesh_of(variables), 1).count, (shared,))
             if cache is None:
+                counted.add(shape, RowPlan.over(mesh_of(variables), 1).count, (shared,))
                 cache = filled
                 self.computed += 1
         elif shared is None:

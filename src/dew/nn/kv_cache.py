@@ -1574,7 +1574,9 @@ class KVStore:
             # `[heads, pages, page_size, ...]` as `[heads, slots, 1, ...]`, the scales alike.
             pools, scales = ([leaf.reshape(leaf.shape[0], -1, 1, *leaf.shape[3:]) for leaf in leaves]
                              for leaves in (pools, scales))
-        arrays = (query, pools[0], pools[-1], lengths, table, *given, *sunk, *scales)
+        # An inactive row reads one slot, so its unused output stays finite: worked out here, which a scan of
+        # layers does once (`programs.hoisted`), not in the call that reads a layer's own keys.
+        arrays = (query, pools[0], pools[-1], jnp.maximum(lengths, 1), table, *given, *sunk, *scales)
         specs, queries = decode_specs(query.shape, paged=paged, split=split, starts=bool(given),
                                       sinks=bool(sunk), held=len(scales))
         return manual_map(local, specs, queries)(*arrays)
@@ -1812,8 +1814,8 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
     """The paged kernel's arithmetic over the gathered rows, through the attention dispatch: one query a
     row over the first `lengths` keys of its pages, from its `starts` where a window gives them, its
     scaled logits bounded by `softcap` where given, with the layer's `sinks` `[heads]` where it has them.
-    Dequantizes block-scaled pools when `scales` is supplied. An inactive row reads one slot. Its backward
-    is the paged kernel's (`_paged_backward`)."""
+    Dequantizes block-scaled pools when `scales` is supplied. Its backward is the paged kernel's
+    (`_paged_backward`)."""
     from dew.nn.attention import scaled_dot_product_attention
 
     keys, values = gather_pages(key, table, 1), gather_pages(value, table, 1)
@@ -1821,8 +1823,7 @@ def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=No
         keys = dequantize(keys, gather_pages(scales.keys, table, 1), query.dtype)
         values = dequantize(values, gather_pages(scales.values, table, 1), query.dtype)
     return scaled_dot_product_attention(query[:, None], keys, values, softcap=softcap, sinks=sinks,
-                                        key_value_seq_lengths=jnp.maximum(lengths, 1),
-                                        key_value_seq_starts=starts)[:, 0]
+                                        key_value_seq_lengths=lengths, key_value_seq_starts=starts)[:, 0]
 
 
 def _gathered_tangent(*operands, softcap=None):
@@ -1862,12 +1863,12 @@ def _rime_forward(query, key, value, table, lengths, starts=None, sinks=None,
     one query a row over its keys from `starts` (a window's first, where given) to `lengths`, under the
     `softcap` and the `sinks` `[heads]` the layer has, a quantized pool's codes dequantized in the walk by
     `scales` (a paged pool's `[KV, P, page]` or block-32 `[KV, P, page, D / 32]`, a dense cache's
-    `[rows, KV, capacity]`). An inactive row reads one slot."""
+    `[rows, KV, capacity]`)."""
     from dew.nn import attention_rime
 
     cache = composites.DecodeCache(key, value, table=table,
                                    scales=None if scales is None else (scales.keys, scales.values))
-    spans = key_spans(1, cache.length, query.shape[0], lengths=jnp.maximum(lengths, 1), starts=starts)
+    spans = key_spans(1, cache.length, query.shape[0], lengths=lengths, starts=starts)
     return attention_rime.decode(query[:, None], cache, spans, sinks=sinks, softcap=softcap)[:, 0], ()
 
 
@@ -1877,7 +1878,7 @@ def rime_paged(softcap: float | None):
     table, lengths, starts, sinks, scales)`, the last three None where the step has none; its derivatives at
     every order the gathered attention's (`bind`'s stated reverse: reverse mode runs the backward of
     whichever kernel the dispatch takes for it, forward mode the forward-mode path's tangent), the sinks'
-    among them. An inactive row reads one slot, so its unused output stays finite."""
+    among them."""
     return _paged(_rime_forward, softcap)
 
 
