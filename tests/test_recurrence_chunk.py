@@ -894,6 +894,41 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('hooks', [HOOKS[6], HOOKS[10]], ids=["a head's decay", "a key dimension's decay"])
+def test_the_linear_rule_on_rimes_launches_is_as_exact_as_on_the_template(hooks):
+    """The linear rule (`S' = D S + beta k v^T`: SSD's and the gated linear attentions', its values written at
+    their gate) on Rime's chunked launches (`rime_delta.local_rule` without the delta rule: no WY form, the
+    states' launch over the gated values, the output launch, and their gradients' walks; their meanings off a
+    GPU), a 16-bit call over packed documents from an entering memory: its output, final memory and every
+    operand's gradient on par from float64 with the recurrence template's (check 1, the truth the recurrence
+    a token at a time)."""
+    from generation_support import interprets
+
+    from dew.nn.kernels import rime_delta
+
+    def ours(operands):
+        out, final = rime_delta.local_rule(
+            operands.query, operands.key, operands.value, operands.log_decay, operands.beta, operands.state,
+            operands.starts, segments=MOST_DOCUMENTS, scale=1.0, delta=False)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    def theirs(operands):
+        fast = dataclasses.replace(generation.numerics(), forms='fast')
+        with (generation.assumed("sm90" if interprets() else None, interpreted=interprets()),
+              generation.run_precision(fast)):
+            out, final = chunk_on('mosaic_gpu', hooks, operands, max_segments=MOST_DOCUMENTS)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    def drawn(seed):
+        (operands,) = draw(hooks, packed=True, seed=seed)
+        return _bf16(operands), cotangents(operands, seed)
+
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)), drawn,
+                    f"rime {hooks} the linear rule", seeds=8,
+                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
     """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
