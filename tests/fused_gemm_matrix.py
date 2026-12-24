@@ -163,8 +163,9 @@ CASES = (
     ('sm90', 'both', 'silu-residual', 'bfloat16'),
     ('sm90', 'epilogue', 'bias-cast', 'float16'),
     ('sm80', 'epilogue', 'bias-cast', 'bfloat16'),
-    ('sm80', 'epilogue', 'silu-residual', 'float16'),
-    ('sm90', 'both', 'bias-cast', 'float16'),
+    ('sm80', 'both', 'silu-residual', 'float16'),
+    ('sm90', 'epilogue', 'silu-residual', 'bfloat16'),
+    ('sm90', 'both', 'bias-cast', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("fused_gemm")`, regenerated where the axes or the route's support change)."""
