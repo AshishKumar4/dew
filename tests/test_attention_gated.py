@@ -111,16 +111,17 @@ def test_epilogue_register_liveness(tmp_path, monkeypatch, without_deterministic
         family = attention_mosaic_program.bundle_of(cfg, jnp.bfloat16)
         op, bound = attention_mosaic.bind_forward(q, k, k, spans, hooks, scale=None, natural=False,
                                                   residuals=template.Kept.NONE, in_key=False)
-        wide = next(c for c in bound.autotuning_configs if c.block_k == 128 and c.columns is None)
+        # A config of the launch's own with a whole-width epilogue, whichever its pricing derives.
+        whole = next(c for c in sorted(bound.autotuning_configs, key=repr) if c.columns is None)
         keyed = op.keyed(bound)
-        program = tuning_evidence.fingerprint(tuning_evidence.candidate(op, keyed, wide))
+        program = tuning_evidence.fingerprint(tuning_evidence.candidate(op, keyed, whole))
         timing = dataclasses.replace(_timed(1.0), metadata={"program": program})
-        _held_picks(monkeypatch, tmp_path, keyed, {target.device_kind: tuning.Timings({wide: timing})})
-        assert tuning._pick(op, keyed).fastest_config == wide
+        _held_picks(monkeypatch, tmp_path, keyed, {target.device_kind: tuning.Timings({whole: timing})})
+        assert tuning._pick(op, keyed).fastest_config == whole
     # A plan reads the pick before its launch's map, under a mesh whose axis is automatic.
     split = jax.sharding.AbstractMesh((2,), ("tensor",), axis_types=(jax.sharding.AxisType.Auto,))
     with generation.assumed(target), jax.sharding.use_abstract_mesh(generation.gpu_mesh(split, target)):
-        assert tuning._pick(op, keyed).fastest_config == wide
+        assert tuning._pick(op, keyed).fastest_config == whole
 
     rows, width = cfg.block_q, 256
     carried = [(rows, width, jnp.float32)]
