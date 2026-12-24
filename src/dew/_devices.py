@@ -136,7 +136,10 @@ def deviceless(device) -> bool:
     return device.client.runtime_type == "compile_only_runtime"
 
 
-CUDA_LOWERINGS = ('cuda', 'rime_cuda')
+RIME_PLATFORMS = ('rime_cuda',)
+"""The platforms of Rime's PJRT plugins, which compile StableHLO to plans of their own, not XLA."""
+
+CUDA_LOWERINGS = ('cuda', *RIME_PLATFORMS)
 """The platforms JAX lowers programs for that run on a CUDA GPU: XLA's CUDA backend's, and Rime's PJRT
 plugin's (`rime_cuda`), which compile the same programs (`on_cuda`)."""
 
@@ -150,7 +153,7 @@ def on_cuda[T](branch: T) -> dict[str, T]:
 def is_gpu(platform: str) -> bool:
     """Whether devices of `platform` are GPUs: XLA's (`gpu`, CUDA's and ROCm's) or Rime's PJRT plugin's for
     CUDA (`rime_cuda`)."""
-    return platform in ('gpu', 'rime_cuda')
+    return platform == 'gpu' or platform in RIME_PLATFORMS
 
 
 def _lowering_target(device) -> tuple[str | None, str | None]:

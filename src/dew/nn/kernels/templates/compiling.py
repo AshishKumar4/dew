@@ -853,7 +853,10 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     aliases nor donation takes: XLA may write a value a trace held unchanged before the kernel reads it (a
     layout's copy, a collective resharding it, an output over its parameter), and a launch reading before its
     wait may run beside the launch writing it. An engine stating its weights settled checks its compiled step
-    so before it runs it."""
+    so before it runs it. Rime's plan has each launch wait for every write of what it reads, so a program
+    Rime compiled has none."""
+    if hlo.rime_compiled(compiled):
+        return
     modules = hlo.compiled_modules(compiled)
     if not modules:
         raise SettledWritten("a compile of no executable states no program to check its settled reads in")
