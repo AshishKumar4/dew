@@ -33,9 +33,9 @@ def rows_weighed_first[**Arguments, Result](operation: Callable[Arguments, Resul
     whole over (`rows_beside_whole`: a gathered loop's passes, `dew.nn.backbones.loop_gathering`), it runs on
     each device's rows (`on_own_rows`), every implementation it chooses, kernel and XLA program alike, inside
     one checked map over those axes. A weight typed `reduced` over them (a gathered loop's vector,
-    `sharding.gathered_over`) keeps its reduction there, so each call's gradient of it stays each device's partial,
-    summed once where it was typed, not once a call: a loop's every pass all-reduced each norm's scale
-    (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program did.
+    `sharding.gathered_over`) keeps its reduction there, so each call's gradient of it stays each device's
+    partial, summed once where it was typed, not once a call: a loop's every pass all-reduced each norm's
+    scale (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program did.
     Traced for a gathered loop's reads analysis (`_cache.READS_TRACED`), it is one marked call naming its
     weights (`weights_marked`), whose reads the analysis takes as mixing nothing."""
     @functools.wraps(operation)
