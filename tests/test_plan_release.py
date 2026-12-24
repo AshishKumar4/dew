@@ -89,17 +89,14 @@ def test_a_release_joins_as_many_stacks_at_a_time_as_cover_its_miss():
     from dew.training.ladder import Rung
     from dew.training.planning import Parting
 
-    parting = Parting(800, lambda value: [value], sets=(JoinedSet(100, 1, (1,) * 8),))
+    # Each group's largest join of eight one-matrix stacks of 100 bytes on one device: none alone.
+    parting = Parting(800, lambda value: [value], sets=(JoinedSet((0, 200, 300, 400, 500, 600, 700, 800)),))
     assert [parting.group(short) for short in (100, 400, 600, 800, None)] == [7, 4, 2, 1, 1]
     rung = Rung.of(muon_lm().objective, xla_defaults=False, narrow=False)
     assert parting.after(rung, 400) == dataclasses.replace(rung, ns_group=4)
     # A rung a plan left joining seven at a time parts on to fewer; one at a time parts no further.
     assert parting.after(dataclasses.replace(rung, ns_group=7), 100) == dataclasses.replace(rung, ns_group=6)
     assert parting.after(dataclasses.replace(rung, ns_group=1), 100) is None
-    # Stacks of one shape cut as `spread_stacks` cuts them all, those of this kind joined where two or more
-    # of a cut are: two banks of 18 matrices iterating where they lie among four small stacks, on two devices.
-    small = JoinedSet(10, 2, (1, 2, 0, 0, 2, 1))
-    assert [small.held(group) for group in (None, 2, 3)] == [30, 20, 20]
 
 
 def test_a_muon_run_that_states_its_stacks_group_keeps_it(monkeypatch):

@@ -654,7 +654,7 @@ class Parting:
         if any(short is None for short in shortfalls):
             return 1
         short = max(shortfalls)
-        most = max((len(joined.counts) for joined in self.sets), default=1) if below is None else below
+        most = max((joined.stacks for joined in self.sets), default=1) if below is None else below
         return next((group for group in range(most - 1, 1, -1) if self.frees(group) >= short), 1)
 
     def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
@@ -2201,7 +2201,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         """`stacks_joined` as every process reads it: those of the process whose hold the most (`gather`), so
         every process parts them alike (`Parting.group`)."""
         joined = newton_schulz.JoinedSet
-        every = [tuple(joined(size, devices, tuple(counts)) for size, devices, counts in held)
+        every = [tuple(joined(tuple(held_at)) for (held_at,) in held)
                  for held in self.gather([list(sets) for sets in self.stacks_joined()])]
         return max(every, key=lambda sets: sum(stack.held(None) for stack in sets))
 

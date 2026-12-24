@@ -250,7 +250,10 @@ def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_joi
             update, numbers, np.asarray(NEWTON_SCHULZ), 5, 1e-8))(updates))
     shared = [jax.ShapeDtypeStruct((1, 512, 2048), jnp.bfloat16)] * 2
     want = joined_bytes(shared, 1, ns_operands(jnp.bfloat16))
-    assert sum(joined.held(None) for joined in held) == want, held
+    (joined,) = held
+    # Priced off the cut the iteration runs at each group (`spread_stacks`, then its kinds): two at a time
+    # still join the shared experts, three at a time cut them apart, so nothing joins (row 19914).
+    assert [joined.held(group) for group in (1, 2, 3, None)] == [0, want, 0, want], held
 
 
 @pytest.mark.mesh(devices=8)
