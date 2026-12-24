@@ -382,8 +382,10 @@ class _WholeRowCompacted(nn.Module):
         return compacted(body, self, x, (x, meta), plan, x.shape[1])[0]
 
 
-def _compaction_branch_ops(exe) -> list[tuple[int, int]]:
-    """Return `(all_gathers, pallas_calls)` for each branch of the inner compaction `conditional`."""
+def _compaction_branch_ops(exe) -> list[tuple[int, set[str]]]:
+    """Return `(all_gathers, launching)` for each branch of the inner compaction `conditional`: the modules
+    that launch a Mosaic kernel in it, by name. A module's launches may number otherwise at each branch's
+    rows, each priced at its own (attention takes a row's queries whole in one launch, or split in two)."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import hlo_module
 
@@ -393,8 +395,8 @@ def _compaction_branch_ops(exe) -> list[tuple[int, int]]:
     for inst in hlo.instructions(mod):
         by_comp.setdefault(inst.computation, []).append(inst)
 
-    def subtree_ops(comp_name: str) -> tuple[int, int]:
-        ag = pallas = 0
+    def subtree_ops(comp_name: str) -> tuple[int, set[str]]:
+        ag, launching = 0, set()
         seen: set[str] = set()
         stack = [comp_name]
         while stack:
@@ -406,15 +408,15 @@ def _compaction_branch_ops(exe) -> list[tuple[int, int]]:
                 if inst.opcode == "all-gather":
                     ag += 1
                 elif inst.opcode == "custom-call" and inst.custom_call_target == "mosaic_gpu_v2":
-                    pallas += 1
+                    launching.add(inst.proto.metadata.op_name.partition("/shard_map/")[0].rpartition("/")[2])
                 stack.extend(inst.called)
-        return ag, pallas
+        return ag, launching
 
     for insts in by_comp.values():
         for inst in insts:
             if inst.opcode == "conditional" and len(inst.called) == 2:
                 counts = [subtree_ops(branch) for branch in inst.called]
-                if all(pallas > 0 for _, pallas in counts):
+                if all(launching for _, launching in counts):
                     return counts
     raise AssertionError("no compacted two-branch conditional executing fused kernels found in HLO")
 
@@ -472,9 +474,9 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
         with refusals.scope():
             compacted_exe = jax.jit(apply_call).lower(var_specs, ids_spec, val_spec).compile()
             assert not refusals.misses()
-    (full_ag, full_pallas), (narrow_ag, narrow_pallas) = _compaction_branch_ops(compacted_exe)
-    assert narrow_ag <= full_ag, ((full_ag, full_pallas), (narrow_ag, narrow_pallas))
-    assert narrow_pallas == full_pallas and narrow_pallas > 0, (full_pallas, narrow_pallas)
+    (full_ag, full_launching), (narrow_ag, narrow_launching) = _compaction_branch_ops(compacted_exe)
+    assert narrow_ag <= full_ag, (full_ag, narrow_ag)
+    assert narrow_launching == full_launching, (full_launching, narrow_launching)
     binaries = assembled.binaries(compacted_exe)
     assert any("dew_gmm" in b.kernel for b in binaries), binaries
     assert not any(b.spills or b.frame for b in binaries), binaries
