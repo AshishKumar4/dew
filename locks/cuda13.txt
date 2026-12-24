@@ -2626,8 +2626,8 @@ jax==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax==0.12.2.post36 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:72a6bbe116249429708905a769a0877ce21f68f9d1404443159f22fbcbad2f21
+jax==0.12.2.post42 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:750173f2c1b699a2421f35fa1f47df5e14e3f75ccd913a8d52f6aa7338cd8943
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
@@ -5917,8 +5917,8 @@ pyzmq==27.2.0 \
     #   ipykernel
     #   jupyter-client
     #   jupyter-server
-qwix==0.1.8.post5 \
-    --hash=sha256:9e630162618f004256dda41810d82c67be5e0929d722f0990fa4b604314165f8
+qwix==0.1.8.post6 \
+    --hash=sha256:5fb5f493e27f6d16bd23daca3b51bda898794e9f0748c01aafae2e3ee68762e0
     # via
     #   dewml (pyproject.toml)
     #   tokamax
@@ -6144,11 +6144,11 @@ rich-rst==2.2.0 \
     --hash=sha256:1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9 \
     --hash=sha256:b1e6a67f8f694a6f36035624bf73e2b1a0a4be13edaf3ba5e654d9758b61073a
     # via cyclopts
-rime==0.2.3 \
-    --hash=sha256:391df5f29e29419097cc71be97d0c8fdd91e81a9796994f7635f7a14255a9b30 \
-    --hash=sha256:72325698f5e2c812731fc4c561e4e58a078cd60b4a54258fa8f7c020bdb98519 \
-    --hash=sha256:75691dc43b1efbb6a6b7612641906eb464a0be57ac28eb5f74a313f996fe2580 \
-    --hash=sha256:d2183e482b66db475c80e282637de3e991e1c91e18639cdc716dad257774ab13
+rime==0.2.8 \
+    --hash=sha256:1404b165543c61ab6e02b719cfa87475dd1de27b32bcd98d34a48934dd0c4c55 \
+    --hash=sha256:55eb30cf972b79bcede2456fd964d75df690ce9b2dedc25ee38d1ef4e50dc33a \
+    --hash=sha256:ced267eb5713d5b4d58fc2f723ad3bfd9ca573956db8c770dcffb26bd1186680 \
+    --hash=sha256:df01d29bea4472ad187e524e1b9d86b8b725aa9ca60acdf6f8fb40bf5c311f49
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)

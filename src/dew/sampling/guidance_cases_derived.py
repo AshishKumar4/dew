@@ -2,7 +2,7 @@
 
 Declarations: dew.sampling.guidance_cases.guided, dew.sampling.guidance_cases.guided_tangent.
 Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
-rime 0.2.3; measured on cpu.
+rime 0.2.8; measured on cpu.
 
 Receipts:
 - identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU

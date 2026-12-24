@@ -12,7 +12,7 @@ Declarations: dew.algebra.format_cases.decode_e4m3, dew.algebra.format_cases.dec
   dew.algebra.format_cases.rounded, dew.algebra.format_cases.rounded_fp16,
   dew.algebra.format_cases.rounded_fp16_tangent, dew.algebra.format_cases.rounded_tangent.
 Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
-rime 0.2.3; measured on cpu.
+rime 0.2.8; measured on cpu.
 
 Receipts:
 - identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU
