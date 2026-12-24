@@ -56,7 +56,6 @@ from dew.inference.serving_kernel import (
     filling_program,
     grown_program,
     halt_program,
-    joined,
     lending_program,
     move_program,
     opened,
@@ -670,7 +669,7 @@ class Programs:
         move, _ = self.agreed("a pool's move", functools.partial(
             compiled_for, grown_program(over.formats), over.model, over.weights, self.pad_id, self.slots,
             self.sizes.capacity, self.rows.placement.plan, self.prng, self.types, self.groups,
-            joined(*held.state)), lambda _: None)
+            *held.state), lambda _: None)
         return move
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:

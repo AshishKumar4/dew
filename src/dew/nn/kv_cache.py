@@ -97,8 +97,8 @@ POSITION = "next_position"
 """A wrapper's per-row next position, past the last its row holds (`dew.nn.inputs.next_position`),
 which for a text row is its cursor's count of tokens."""
 LAYERS_ALIKE = frozenset({TABLE, CURSOR})
-"""The leaves every layer of a run holds alike, whatever it holds of its own: a call gives each its same
-tokens, and an admission its same pages (`cache_at_layer`'s `entering`)."""
+"""The leaves every layer a row runs holds alike, a loop's pass past its count aside: a call gives each its
+same tokens, and an admission its same pages (`cache_at_layer`'s `entering`)."""
 ROW_CURSORS = frozenset({CURSOR, POSITION})
 """The per-row cursors a paged server seats a row at, from the row's own place in its pages."""
 PLACES = "cached_places"
