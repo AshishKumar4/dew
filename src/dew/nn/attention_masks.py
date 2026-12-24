@@ -152,9 +152,10 @@ class KeySpans:
     static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag;
     `bits`, a call whose keys come packed (`dew.nn.attention_masks.KeyBits`), its words `[B, W, Q]` within
     each query's interval already, which every walk reads in place of runs; `lengths`, a call whose key
-    lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, every
-    query's interval `[0, min(keys, length))`, which `start` and `end` state formed: a walk reading its
-    bounds by position takes them whole, so no XLA op forms them."""
+    lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, each at
+    most `keys` (its caller's bound, a cache's cursor within its capacity, made once where the lengths come
+    in: `dew.nn.kv_cache.KVStore.decode`), every query's interval `[0, length)`, which `start` and `end`
+    state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them."""
 
     start: jax.Array
     end: jax.Array
@@ -445,7 +446,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
         # ids beside them, a padding query's interval already empty.
         query_ids = key_ids = None
-    # The call's lengths as given where they alone bound its keys, its intervals `[0, min(keys, length))`.
+    # The call's lengths as given where they alone bound its keys, each at most `keys` (`KeySpans.lengths`).
     alone = (lengths is not None and not causal and all(x is None for x in others)
              and positions is None and block_groups is None and image_groups is None)
     given = jnp.asarray(lengths, jnp.int32).reshape(-1) if alone else None

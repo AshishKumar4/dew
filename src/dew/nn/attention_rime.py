@@ -323,7 +323,7 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     held = spans.per_query()
     rows, queries, heads, head_dim = query.shape
     if held.lengths is not None:
-        lengths, visible = jnp.minimum(held.lengths, held.keys).astype(jnp.int32), None
+        lengths, visible = held.lengths.astype(jnp.int32), None
     else:
         visible = composites.Spans(*(each.astype(jnp.int32) for each in (held.start, held.end)),
                                    *(None if each is None else each.astype(jnp.int32)
