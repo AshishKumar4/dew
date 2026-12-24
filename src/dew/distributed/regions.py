@@ -126,7 +126,7 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
               or read_by(leaf.sharding) != read_by(target)]
     if not moving:
         return tree
-    placed, direct, crossing = list(leaves), [], []
+    placed, direct, held, crossing = list(leaves), [], [], []
     for index in moving:
         leaf, target = leaves[index], targets[index]
         # Read off the whole placements, so every process that moves the leaf takes the same way.
@@ -137,14 +137,19 @@ def moved[T](tree: T, sharding: Sharding | Callable[[jax.Array], Sharding], *, p
         elif by_jax:
             direct.append(index)
         else:
-            placed[index] = _placed_here(leaf, target, borrowed=borrowed)
+            held.append(index)
     arrived = jax.device_put([leaves[index] for index in direct], [targets[index] for index in direct],
                              may_alias=None if borrowed else False)
     for index, leaf in zip(direct, arrived, strict=True):
         placed[index] = leaf
-    for index in crossing:
-        placed[index] = _placed_here(leaves[index], targets[index], borrowed=borrowed,
-                                     sent=_exchanged(leaves[index], targets[index], phase=phase))
+    # Under none of the caller's meshes: the parts lie on one device each, and an exchange on a mesh of its
+    # own, where JAX refuses an array on other devices than the mesh its context holds.
+    with jax.set_mesh(None):
+        for index in held:
+            placed[index] = _placed_here(leaves[index], targets[index], borrowed=borrowed)
+        for index in crossing:
+            placed[index] = _placed_here(leaves[index], targets[index], borrowed=borrowed,
+                                         sent=_exchanged(leaves[index], targets[index], phase=phase))
     return jax.tree.unflatten(structure, placed)
 
 
