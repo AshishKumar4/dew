@@ -384,6 +384,12 @@ def bank_point(bank):
     return raw.materialize() if isinstance(raw, SpanOffsets) else raw
 
 
+def _pairs_summed(weights: jax.Array) -> jax.Array:
+    """A shortcut's row weights with each knot's iterative and jump rows summed into the knot's, by their own
+    pairs (a run's or the whole table's)."""
+    return jnp.sum(weights.reshape(*weights.shape[:-1], -1, 2), axis=-1)
+
+
 class ActiveRows(NamedTuple):
     """A pass's or a scalar time's weights over its reads' rows, beside the run of adjacent rows it weighs
     (`active_rows`): each reader cuts its tables to those rows before it contracts them (`weighed_rows`), and
@@ -941,9 +947,8 @@ class ResidualReads:
         if not self.shortcut:
             return weights
         if isinstance(weights, ActiveRows):
-            return ActiveRows(self.memory_weights(weights.whole), self.memory_weights(weights.weights),
-                              weights.start // 2)
-        return jnp.sum(weights.reshape(*weights.shape[:-1], -1, 2), axis=-1)
+            return ActiveRows(_pairs_summed(weights.whole), _pairs_summed(weights.weights), weights.start // 2)
+        return _pairs_summed(weights)
 
     def row_weights(self, *, index=None, tau=None, step=None) -> jax.Array:
         """An evaluation's weights over the reads' rows `[..., rows]`: by pass, the one-hot of later pass
