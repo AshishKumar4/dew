@@ -1435,7 +1435,8 @@ def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse
         return out, pull(cotangent)
 
     shapes = [jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((384, 512), (768, 512), (384, 768))]
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         jax.jit(step).trace(*shapes).lower()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
 

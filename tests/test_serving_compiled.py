@@ -280,7 +280,7 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
                                if route.choice is generation.Choice.GROUPED_MATMUL)
 
     written, decoding = compiled(1, laid=True)
-    assert not written and {"rime" if NATIVE else "xla", "vector"} <= set(decoding), (written, decoding)
+    assert not written and {"xla", "vector"} <= set(decoding), (written, decoding)
     written, prefilling = compiled(256, laid=True)
     assert not written and prefilling == compiled(256, laid=False)[1], (written, prefilling)
 
@@ -288,8 +288,9 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
         with moe.inference_exchanges():
             jax.eval_shape(step, *given(1))
 
-    # Alone on its device, a row lays every weight read so; else those Rime's launch reads. A layer's banks
-    # lie one way together, none so where one is a column wide.
+    # Alone on its device, a row lays every weight read so; else those Rime's launch reads, none where no
+    # block names Rime (a decode's rows XLA's product). A layer's banks lie one way together, none so where
+    # one is a column wide.
     held = {"laid_proj": kernel, **dict(zip(names, banks, strict=True))}
     dense = ("params", "laid_proj", "kernel")
     with compiling_for("sm103", mesh):
@@ -298,7 +299,7 @@ def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_t
             for tree in (held, {**held, "down_proj": spec((experts, hidden, 1))}))
         assert narrow == [frozenset({dense})]
         assert readers.readers_layout([reads], groups, alone=True) == laid_paths
-        assert readers.readers_layout([reads], groups) == ({dense} if NATIVE else frozenset())
+        assert readers.readers_layout([reads], groups) == frozenset()
 
 
 def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
@@ -337,10 +338,10 @@ def test_a_named_product_of_several_projections_keeps_the_storage_it_reads():
 @pytest.mark.skipif(not NATIVE, reason="routes to Rime's launches")
 @pytest.mark.parametrize("stack, devices", [("scanned", 1), ("plain", 2)])
 def test_a_server_lays_its_weights_while_a_devices_rows_take_rimes_gemv(stack, devices):
-    """What a server holds its matrices in on B300s: depth-contiguous where a device decodes four rows, which
-    Rime's split GEMV reads so where they lie, and as stored where it decodes 64, past that launch's rows; so
-    at both where a block names Rime's GEMMs, which read no other order, though a mesh splits its prompts'
-    rows. A bank of a scanned stack is laid as the layers it stacks (row 19336)."""
+    """What a server holds its matrices in on B300s: as stored where no block names Rime's GEMMs (a decode's
+    rows XLA's product, which reads either order, row 19817), and depth-contiguous at four rows and at 64
+    where a block names them, which read no other order, though a mesh splits its prompts' rows. A bank of a
+    scanned stack is laid as the layers it stacks (row 19336)."""
     model = decoder().clone(emb_features=1024, num_layers=2, num_heads=8, num_kv_heads=8, head_dim=128,
                             mlp_features=2048, max_seq_len=1024, dtype="bfloat16")
     mesh, _, placed = on_gpus("sm103", devices)
@@ -359,7 +360,7 @@ def test_a_server_lays_its_weights_while_a_devices_rows_take_rimes_gemv(stack, d
         assert not found or found == frozenset().union(*groups)
         return {path[1] for path in found}
 
-    assert laid(4) == {"layers_0", "layers_1"} and not laid(64)
+    assert not laid(4) and not laid(64)
     assert laid(4, grouped_matmul="rime") == laid(64, grouped_matmul="rime") == {"layers_0", "layers_1"}
 
 
