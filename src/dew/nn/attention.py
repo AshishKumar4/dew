@@ -198,15 +198,14 @@ class SeparableBias(NamedTuple):
 @dataclasses.dataclass(frozen=True)
 class BandBias:
     """An additive bias held within a band of keys about each query, `values` `[B or 1, H or 1, Q,
-    band.band_width(extent)]`: query `q`'s column `c` the bias of key `band.band_origins(offset, Q,
-    extent)[q] + c`, every key outside its band biased by nothing. Every key within `extent - 1` before a
-    query's place through its place (`offset`, `[]` or `[B]` int32: a query's place less its index, the key
-    it is at; 0 from the first key) lies in its band: an input-conditioned relative bias (Inkling 2's,
-    `attention_terms.relative_band`) at `Q band_width` entries a head, where its `[B, H, Q, K]` writing out
-    holds 96 GiB at 32768 keys. Every route takes it written out (`dense`)."""
+    band.band_width(extent)]`: a query's column `c` the bias of key `origin + c`, by its `origins` `[B or 1,
+    Q]` int32 (`band.band_origins`), every key outside its band biased by nothing. Every key within
+    `extent - 1` before the one a query is at through that one lies in its band: an input-conditioned
+    relative bias (Inkling 2's, `attention_terms.relative_band`) at `Q band_width` entries a head, where its
+    `[B, H, Q, K]` writing out holds 96 GiB at 32768 keys. Every route takes it written out (`dense`)."""
 
     values: jax.Array
-    offset: jax.Array
+    origins: jax.Array
     extent: int = dataclasses.field(metadata={"static": True})
 
     def __post_init__(self):
@@ -229,7 +228,7 @@ class BandBias:
 
     def dense(self, keys: int) -> jax.Array:
         """The bias written out over `keys`, `[B or 1, H or 1, Q, K]` (`band.band_dense`)."""
-        return band.band_dense(self.values, self.offset, self.extent, keys)
+        return band.band_dense(self.values, self.origins, keys)
 
 
 @runtime_checkable
@@ -572,7 +571,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
     separable = bias if isinstance(bias, SeparableBias) else None
     banded = bias if isinstance(bias, BandBias) else None
     dense = None if isinstance(bias, SeparableBias | BandBias) else bias
-    band_origins = None if banded is None else band.band_origins(banded.offset, query.shape[1], banded.extent)
+    band_origins = None if banded is None else banded.origins
     return on_attention_shards(local, query, key, value, coordinates=dropout_seed is not None,
                       sinks=(sinks, ("activation_heads",) if sinks is None or sinks.ndim == 1
                              else ("activation_batch", "activation_length", "activation_heads")),

@@ -1071,12 +1071,9 @@ class CausalSelfAttention(nn.Module):
             if together:
                 query, key = self._step_normed(query, key)
 
-        # A whole call whose places are its indices (none given, none counted), its keys more than a band
-        # holds and no QK-Clip maxima sown (whose probe writes every logit out): its relative bias in both
-        # forms (`RelativeTerms`), the route taking the band (template) or dense bias (every other).
-        indexed = (not decode and positions is None and logical_positions is None and not self.ctx.kv_shared
-                   and self.relative_bias is not None and not self._sows
-                   and band.band_width(self.relative_bias.extent) < key.shape[-3])
+        # Whether a row's queries lie at its keys' indices in turn: a cached call's, or one's given no places.
+        in_turn = (S > 1 if decode else positions is None and logical_positions is None
+                   and not self.ctx.kv_shared)
         positions, append, prefix = self._step_positions(key, positions, attention_metadata, decode, S)
         places = positions if logical_positions is None else logical_positions
         counted = places if decode or logical_positions is None else counted_places(
@@ -1124,12 +1121,11 @@ class CausalSelfAttention(nn.Module):
                 key_input=(call.site_inputs or {}).get('k'), gathers=gathers,
                 reach=self._phase_reach(rotary_positions, None if decode else tokens, places)))
             masking = self._reads_kept(masking, kept_keys, append, decode)
-        listed = (append is not None and prologues is None and reference is None
-                  and not (self.ctx.attention_dropout_rate and train)
-                  and self._lists(masking, append.store, attention_metadata))
-        masking = masking._replace(listed=listed)
-        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode,
-                                indexed or listed, paired=reference is not None)
+        masking = masking._replace(listed=append is not None and prologues is None and reference is None
+                                   and not (self.ctx.attention_dropout_rate and train)
+                                   and self._lists(masking, append.store, attention_metadata))
+        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, in_turn,
+                                paired=reference is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -1176,12 +1172,13 @@ class CausalSelfAttention(nn.Module):
         return self._tuned(query, places), key, prologues
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
-                    attention_metadata: AttentionMetadata | None, decode: bool, indexed: bool, *,
+                    attention_metadata: AttentionMetadata | None, decode: bool, in_turn: bool, *,
                     paired: bool = False):
-        """Combine ALiBi, caller position_bias, and optional relative bias, as `RelativeTerms` where the
-        call's route forms it itself (`indexed`: a whole call's whose places are its indices, or a cached
-        call's one work list, `_lists`), else dense; over a reference's paired heads (`paired`) each head's
-        bias its pair's (`paired_bias`)."""
+        """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
+        (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
+        whose form its route takes, where the call is one work list (`_lists`), or its queries lie `in_turn`
+        among more keys than a band holds and no QK-Clip maxima are sown, whose probe writes every logit
+        out."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1207,7 +1204,8 @@ class CausalSelfAttention(nn.Module):
                   else (states.astype(jnp.float32) * self.relative_scale).astype(states.dtype))
         if spec.temperature:
             states = self._tuned(states, places)
-        if indexed and bias is None:
+        if bias is None and (masking.listed or (
+                in_turn and not self._sows and band.band_width(spec.extent) < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
