@@ -1235,7 +1235,7 @@ def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_o
         hooks = dataclasses.replace(hooks, write_gate=False)
     if not has_output:
         hooks = dataclasses.replace(hooks, output=None)
-    out, held, state = _in_turn(functools.partial(step_reference, hooks), Step(**given))
+    out, held, state = _in_turn(functools.partial(step_reference, hooks), Step(**given), outputs=has_output)
     if last_only:
         state, held = state[-1], None if held is None else held[-1]
     kept = (state,) if held is None else (state, held)
