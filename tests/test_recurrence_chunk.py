@@ -956,11 +956,11 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
     walks read, laid from the documents' firsts, `rime_delta.document_tables`) and a storing one leaving its
     final in a held slot, its output, the row's last memory and every operand's gradient, the given memories'
     included, a 16-bit call's (`narrowed_draw`), on par from float64 with each document a call of its own on
-    the same rule from its slot's memory (check 1, the truth each alone the recurrence a token at a time):
-    the states' walk taking up a slot, and the gradient's walk adding a document's entering gradient to its
-    slot's and a held slot's to its leaver's final, the same launches' arithmetic; with `entries` each document
-    adding its entry write to the memory it enters (`Chunk.entry_key`, `Forked.entry`), its gradient the
-    memory's it entered."""
+    the same rule from its slot's memory (check 1, the truth each alone the recurrence a token at a time): the
+    states' walk taking up a slot, and the gradient's walk adding a document's entering gradient to its slot's
+    and a held slot's to its leaver's final, the same launches' arithmetic; with `entries` each document adding
+    its entry write to the memory it enters (`Chunk.entry_key`, `Forked.entry`), its gradient the memory's it
+    entered."""
     from dew.nn.kernels import rime_delta
     from dew.nn.kernels.chunked_launch import Forked
 
