@@ -69,7 +69,6 @@ from .sharding import (
     typed_mesh,
 )
 from .sparse_selection import (
-    TOP_K_TILE,
     _pool_on_shards,
     compact_selected_entries,
     index_agreements,
@@ -82,6 +81,10 @@ from .sparse_selection import (
     top_k_chosen,
     top_k_keys,
 )
+
+RANK_CHUNK = 1024
+"""The most windows one pass of a query's chunked ranking scores (`_windows_winners`): the width the
+Mosaic top-k mask held in its registers, where the chunks were measured (rows 19335, 19417)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,7 +291,7 @@ def _windows_seen(spec: QSA, query, windows, block_keys, places, docs, indexer: 
                   ) -> tuple[jax.Array, jax.Array]:
     """Which of a row's `windows` (`document_windows`', their keys `block_keys` `[B, T, width]`) each query
     `[B, Q, heads, width]` at its key slot `places` `[B, Q]` (-1 none) of document `docs` `[B, Q]` keeps
-    `[B, Q, T]`, int8 nonzero where kept as the search writes it (`top_k_chosen`, which the packer reads as
+    `[B, Q, T]`, uint8 nonzero where kept as the search writes it (`top_k_chosen`, which the packer reads as
     written: the module doc's step 3, its document's windows closed at or before it, scored and the best
     kept, their scores and choice sown), and where its unfinished prefix starts `[B, Q]` (`_tail_starts`:
     past its last complete window, kept or not)."""
@@ -667,7 +670,7 @@ def _windows_winners(spec: QSA, query, blocks: jax.Array | PagedEntries,
     # A score a query and window, or, where its heads' agreements are written, one of each.
     tables = queries * (query.shape[2] if observing or not sums_in_launch(query, blocks) else 1)
     few = tables * at_least_fp32(query.dtype).itemsize <= stored.shape[-1] * stored.dtype.itemsize
-    chunk = total if few else min(total, max(KEYS, min(TOP_K_TILE, 2 * pl.next_power_of_2(kept))))
+    chunk = total if few else min(total, max(KEYS, min(RANK_CHUNK, 2 * pl.next_power_of_2(kept))))
     local = functools.partial(_rank_local_windows, spec, indexer=indexer, total=total, chunk=chunk,
                               observing=observing)
 

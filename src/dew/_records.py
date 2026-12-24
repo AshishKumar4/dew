@@ -333,7 +333,8 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
     "swiglu": frozenset({"pallas"}), "syrk": None, "attention": frozenset({"template", "inference"}),
     "attention_mainloop": None, "decode": frozenset({"template"}), "merge": None,
-    "paged_decode": frozenset({"template", "triton"}), "sparse_attention": frozenset({"template"})}
+    "paged_decode": frozenset({"template", "triton"}), "sparse_attention": frozenset({"template"}),
+    "top_k": frozenset({"mosaic"})}
 """The kernels Dew retired since records were saved pinning them, by choice: a choice retired whole (None):
 `generated`, which ran the algebra's checked twins of a template's written math where a call's exact case was
 declared (rows 3272, 6109: on measurement the twins run in no program), and `syrk`, the Mosaic symmetric
@@ -342,9 +343,10 @@ and SwiGLU, whose calls Rime's launches take since the rows switch where they pl
 and diagonal walk, Rime's since the recurrence switch, the grouped product's CUTLASS and Mosaic launches,
 whose calls Rime's GEMMs take since the GEMM switch (row 19961), and the attention template's kernels, its
 mainloops and its merges (`template`, `inference` and `triton`'s paged decode among them), whose calls Rime's
-attention and decode take since the attention switch. A saved record's pin of a retired kernel reads as no
-pin (`DECODED_REMOVED`, a release's and a saved run's step's pins `retired_kernels`): its choice selects as
-an unpinned run's does, stating any refusal on its route; a live choice naming one is refused."""
+attention and decode take since the attention switch, and the Mosaic top-k mask, Rime's `top_k_mask`'s since.
+A saved record's pin of a retired kernel reads as no pin (`DECODED_REMOVED`, a release's and a saved run's
+step's pins `retired_kernels`): its choice selects as an unpinned run's does, stating any refusal on its
+route; a live choice naming one is refused."""
 
 
 def retired[V](choice: str, kernel: V, retiring: Mapping[str, frozenset[str] | None] = RETIRED_KERNELS,
