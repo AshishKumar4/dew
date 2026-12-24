@@ -322,9 +322,10 @@ def pool_statement() -> dict[str, JSON]:
     """The pool's share this process planned against and its source, which a plan records: `named`, a
     fraction the run named; `dew` or `sized`, Dew's share written as Dew prepared the process
     (`write_share`); `jax`, JAX's default, where the backend opened before anything wrote one; `platform`,
-    the platform's allocator, which holds no pool and no share; and a process without JAX's CUDA plugin
-    (a TPU's, a CPU's, ROCm's), whose devices hold no such share, its platform's name."""
-    if not cuda_plugin():
+    the platform's allocator, which holds no pool and no share; and a process that opens no CUDA backend of
+    XLA's, whose devices hold no such share, its platform's name: one without JAX's CUDA plugin (a TPU's, a
+    CPU's, ROCm's), or one JAX_PLATFORMS puts elsewhere beside it (the CPU, Rime's plugin)."""
+    if not cuda_plugin() or not runs_on_gpu(os.environ, XLA_GPU_PLATFORMS):
         import jax
 
         return {"share": None, "source": jax.default_backend()}

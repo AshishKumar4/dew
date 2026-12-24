@@ -235,22 +235,54 @@ print(json.dumps([cuda_plugin(), imported, [os.environ.get(name) for name in FRA
 whether Abseil's flags read as parsed after it, then the fraction a training process's preparation writes."""
 
 
-def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_them(tmp_path):
-    """`import dew` writes no GPU pool fraction where JAX's CUDA plugin is installed (row 15456: it held every
-    importing process to 95%, one that trained nothing or shared its GPU among them) and marks no Abseil
-    flag parsed (row 15457: it parsed them for the whole process, for Grain, which reads its own); a training
-    process's preparation writes Dew's 95% (`preallocate_gpu_pool`)."""
+def with_cuda_plugin(tmp_path: Path, script: str) -> list:
+    """What `script` prints last, as JSON, from a process of its own on the CPU, JAX's CUDA plugin installed
+    beside it and no pool's fraction named."""
     plugin = tmp_path / "plugins" / "jax_plugins" / "xla_cuda12"
     plugin.mkdir(parents=True)
     (plugin / "__init__.py").write_text("def initialize():\n    pass\n")
     env = {name: value for name, value in os.environ.items()
            if name not in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_CLIENT_MEM_FRACTION", "DEW_POOL_WRITTEN")}
     env |= {"JAX_PLATFORMS": "cpu", "PYTHONPATH": os.pathsep.join((str(SOURCE), str(tmp_path / "plugins")))}
-    ran = subprocess.run([sys.executable, "-c", POOLED], env=env, capture_output=True, text=True, timeout=120)
+    ran = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    plugged, imported, prepared, parsed = json.loads(ran.stdout.splitlines()[-1])
+    return json.loads(ran.stdout.splitlines()[-1])
+
+
+def test_importing_dew_leaves_the_gpu_pool_and_abseils_flags_as_the_process_had_them(tmp_path):
+    """`import dew` writes no GPU pool fraction where JAX's CUDA plugin is installed (row 15456: it held every
+    importing process to 95%, one that trained nothing or shared its GPU among them) and marks no Abseil
+    flag parsed (row 15457: it parsed them for the whole process, for Grain, which reads its own); a training
+    process's preparation writes Dew's 95% (`preallocate_gpu_pool`)."""
+    plugged, imported, prepared, parsed = with_cuda_plugin(tmp_path, POOLED)
     assert plugged and imported == [None, None] and not parsed
     assert sorted(prepared, key=str) == ["0.95", None]
+
+
+ELSEWHERE = """
+import json, logging
+import jax
+from dew._devices import cuda_plugin, pool_statement
+from dew._process import pooled
+warned = []
+class Kept(logging.Handler):
+    def emit(self, record):
+        warned.append(record.getMessage())
+logging.getLogger("dew").addHandler(Kept(logging.WARNING))
+jax.devices()
+pooled(joins=False)
+print(json.dumps([cuda_plugin(), pool_statement(), warned]))
+"""
+"""A process whose backend opened before Dew prepared it, printing what it says of its GPU pool and what Dew
+warned of."""
+
+
+def test_a_process_off_the_cuda_backend_states_no_pool_of_its_whatever_is_installed(tmp_path):
+    """A process JAX_PLATFORMS puts on another platform than XLA's CUDA (the CPU, as Rime's plugin) states
+    that platform and no pool's share, and is not warned that its plans are held to JAX's 75% of each GPU,
+    though JAX's CUDA plugin is installed: its backend opened first took no pool of XLA's."""
+    plugged, stated, warned = with_cuda_plugin(tmp_path, ELSEWHERE)
+    assert plugged and stated == {"share": None, "source": "cpu"} and not warned
 
 
 WORKERS = """
