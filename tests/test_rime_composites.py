@@ -864,7 +864,7 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
                             hooks, state_in, query_in, key_in, val_in, decay_in, write_in, act)),
                 ).lower(state, query, key_t, value, log_g, beta)
                 if supported:
-                    assert "recurrence_step" in {call.name for call in kernel_calls(lowered)}
+                    assert "recurrence_step_staged" in {call.name for call in kernel_calls(lowered)}
                 got_out, got_state = linear.decode_step(
                     hooks, state, query, key_t, value, log_g, beta, active)
                 ref_out, _, ref_state = recurrence.step_reference(
