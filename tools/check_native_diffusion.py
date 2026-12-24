@@ -512,7 +512,8 @@ def check_grids(directory, case=None):
         except AssertionError as failed:
             errors[name] = {"failed": str(failed)}
     print(json.dumps({"grids": errors}))
-    return not any("failed" in error for error in errors.values())
+    if off := [name for name, error in errors.items() if error]:
+        raise AssertionError(f"grids off their source: {off}")
 
 
 def mask_levels(directory, source, task, key):
@@ -677,7 +678,7 @@ def checked(arguments: list[str]) -> None:
     if args.model:
         check_model(args.directory)
     elif args.grids:
-        assert check_grids(args.directory, args.case), "a grid is off its source"
+        check_grids(args.directory, args.case)
     elif args.case:
         regress(args.directory, args.case)
     else:

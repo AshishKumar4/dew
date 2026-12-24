@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 
+from dew import _cache
 from dew._hashing import fmix32
 from dew.algebra.scan import Reads, turned
 from dew.nn.activations import logistic, silu
@@ -1160,20 +1161,21 @@ def _rime_staged(hooks: Hooks, call: _StagedCall | None, dtype, *, last: bool,
     return form if planned else None
 
 
-def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype,
-                       outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
+def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype, outputs: bool,
+                       in_place: bool = False) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`steps`' launch of one shard's tokens through `rime.recurrence_step_staged` in its `form`
     (`_rime_staged`): the gates from their pre-activations (`gate_law`) or a rated decay's rate, the conv,
     the l2 norm, each update and the gated norm in its one launch, as the template fused them (row 19765:
     gates formed before it took launches of their own); the state and the history after each token, or
-    after the last alone (`StagedStep.last_only`)."""
+    after the last alone (`StagedStep.last_only`), that state written over the one it steps where
+    `in_place`."""
     from dew._rime import composites
 
     given = read(hooks, operands)
     active = None if operands.active is None else jnp.asarray(operands.active, bool)
     written = composites.recurrence_step_staged(
         *_staged_operands(hooks, given, active, outputs=outputs),
-        meaning=functools.partial(_staged_meaning, hooks), **form.attrs())
+        meaning=functools.partial(_staged_meaning, hooks), inplace=in_place, **form.attrs())
     del dtype  # The tokens' own, as its form states (`_rime_staged_form`).
     out, (states, *histories) = (written[0], written[1:]) if outputs else (None, written)
     return out, histories[0] if histories else None, states
@@ -1254,8 +1256,9 @@ def _tokened(operands: Step) -> Step:
 def _rime_staged_one(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype,
                      outputs: bool) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     """`step`'s launch of one shard's token through `rime.recurrence_step_staged`, a call of that token alone
-    (`_rime_staged_local`)."""
-    out, held, state = _rime_staged_local(hooks, form, _tokened(operands), dtype=dtype, outputs=outputs)
+    (`_rime_staged_local`), its state in place where the program gives it up (`_donated`)."""
+    out, held, state = _rime_staged_local(hooks, form, _tokened(operands), dtype=dtype, outputs=outputs,
+                                          in_place=_donated())
     return None if out is None else out[:, 0], held, state
 
 
@@ -1269,8 +1272,17 @@ def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
                                operands.value.dtype, sm))
 
 
+def _donated() -> bool:
+    """Whether the program being traced gives up the states its tokens step
+    (`templates.recurrence.step.donated_state`): Rime's step then writes the next over the one it reads, as
+    the template's does, where written apart XLA copied it into the donated cache each step (row 14174). A
+    verify's tokens keep theirs, which its commit steps again."""
+    return _cache.DONATED_STATE.value > 0
+
+
 def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
-    """Run one shard's decode step through `rime.recurrence_step`."""
+    """Run one shard's decode step through `rime.recurrence_step`, its state in place where the program gives
+    it up (`_donated`)."""
     from dew._rime import composites
 
     given = read(hooks, local_operands)
@@ -1309,7 +1321,7 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
         query.astype(step_dtype), key.astype(step_dtype), value.astype(step_dtype),
         local_operands.state, *extra, meaning=meaning, decay=_rime_decay(hooks), delta_rule=hooks.delta,
         has_skip=hooks.skip, has_state_in=True, has_state_out=True,
-        has_active=has_active, accurate=accurate)
+        has_active=has_active, accurate=accurate, inplace=_donated())
     return out.astype(io_dtype if dtype is None else dtype), None, state_out
 
 

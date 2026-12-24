@@ -773,7 +773,7 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once():
     own matrices, where the banks projected those rows too, for nothing."""
     from dew.nn import value_experts
     from dew.nn.expert_routes import Groups
-    from dew.nn.kept_slices import Kept, KeptSite, beside_kept
+    from dew.nn.kept_slices import BankProjection, Kept, KeptSite, beside_kept
     from dew.nn.moe import inference_exchanges
 
     rng = np.random.default_rng(19343)
@@ -792,20 +792,11 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once():
                 seen += list(taken)
             assert sorted(seen) == list(range(int(sizes.sum()))), (ids, sizes)
 
-    @dataclasses.dataclass(frozen=True)
-    class Counted:
-        """A projection of a draw's runs (`kept_slices.KeepsExperts`) counting the rows each run asks for."""
+    @dataclasses.dataclass(frozen=True, kw_only=True)
+    class Counted(BankProjection):
+        """A projection of a draw's runs counting the rows each run asks for."""
 
         asked: list
-        delayed: tuple = (False,)
-        updates: tuple = ()
-        kept: KeptSite | None = None
-
-        def plain(self):
-            return self
-
-        def alone(self, updates):
-            return self
 
         def __call__(self, tokens, sizes, ids, parameters):
             self.asked.append(int(sizes.sum()))
@@ -817,7 +808,8 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once():
     site, asked = KeptSite.of((Kept((0, 3), own),), 4), []
     plain = value_experts.ValueProjection('auto', None, jnp.float32, (False,))
     with inference_exchanges():
-        beside_kept(Counted(asked), site, tokens, sizes, ids, (bank, own))
+        beside_kept(Counted('auto', None, jnp.float32, (False,), asked=asked), site, tokens, sizes, ids,
+                    (bank, own))
         found, _ = dataclasses.replace(plain, kept=site)(tokens, sizes, ids, (bank, own))
     assert sum(asked) == tokens.shape[0], asked
     np.testing.assert_array_equal(

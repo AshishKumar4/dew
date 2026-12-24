@@ -12,6 +12,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
 from reference_error import assert_as_exact
+from test_gemm_public import normed_draw, normed_plain
 from test_gemm_template import normed
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
@@ -254,12 +255,7 @@ def test_a_blackwells_kernel_gradient_forms_its_normed_rows_in_its_rewriting_rol
     sizes = jnp.asarray(sizes_of, jnp.int32) if grouped else None
     rows, depth, width = sum(sizes_of), 128, 128
 
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
-                jnp.asarray(rng.uniform(0.5, 2.0, size=(rows,)), jnp.float32),
-                jnp.asarray(rng.normal(size=(depth,)), jnp.float32),
-                jnp.asarray(rng.normal(size=(rows, width)), jnp.bfloat16))
+    draw = functools.partial(normed_draw, rows, depth, width)
 
     def dew(x, mean_square, weight, cotangent):
         prologue = Hook(normed, (Side(mean_square, ("rows",)), Side(weight, ("depth",))))
@@ -267,13 +263,7 @@ def test_a_blackwells_kernel_gradient_forms_its_normed_rows_in_its_rewriting_rol
             return gemm.gemm_t(x, cotangent, sizes, prologue=prologue, out_dtype=jnp.float32,
                                interpret_on_cpu=True)
 
-    def plain(x, mean_square, weight, cotangent, wide=jnp.float32):
-        formed = (x.astype(wide) * jax.lax.rsqrt(mean_square.astype(wide))[:, None]
-                  * weight.astype(wide)[None, :]).astype(x.dtype).astype(wide)
-        ends = np.cumsum(sizes_of)
-        return jnp.stack([formed[end - size:end].T @ cotangent[end - size:end].astype(wide)
-                          for size, end in zip(sizes_of, ends, strict=True)])
-
+    plain = functools.partial(normed_plain, sizes_of)
     with generation.assumed("sm100"):
         with tuning.seen() as launched:
             jax.eval_shape(dew, *draw(0))

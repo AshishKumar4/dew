@@ -931,3 +931,26 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
+
+
+def test_a_subclasss_own_initializer_starts_the_state_a_run_places():
+    """An LM objective whose subclass states its own initializer (`Objective.initializer`, which
+    `Trainer.initial_state` reads) starts the state a run places (`Trainer.place`; row 19831: the run's start
+    rebuilt the base's initializer over the objective's held tree)."""
+    from dew.objectives.drawn import bound_draw
+
+    class Zeroed(LMObjective):
+        @property
+        def initializer(self):
+            return bound_draw(self, type(self).zeroed)
+
+        def zeroed(self, key, variables=None):
+            return jax.tree.map(jnp.zeros_like, self._drawn(key, variables))
+
+    model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=1, num_heads=1, mlp_features=16,
+                              max_seq_len=8)
+    trainer = Trainer(Zeroed(model, 8, ema_decay=None), optax.sgd(0.1), key=jax.random.key(0))
+    started = trainer.initial_state()
+    placed = trainer.place()[0]
+    for state in (started, placed):
+        assert not any(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(state.variables["params"]))

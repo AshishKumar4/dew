@@ -4,10 +4,13 @@ carry across steps, a step settles its pass or fails it whole, a turn's bound co
 a request's callback may reload from its own step, and a request that waits once closing is seen is
 answered."""
 
+import contextlib
 import dataclasses
 import errno
+import functools
 import json
 import shutil
+import sys
 import sysconfig
 import threading
 from collections.abc import Callable
@@ -23,11 +26,12 @@ import pytest
 from flax import linen as nn
 from jax._src import compilation_cache
 from jax._src.compilation_cache_interface import CacheInterface
+from jax._src.lru_cache import LRUCache
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
 from process_support import REPO_ROOT, fresh
 
 from dew.inference import Engine, ScoringRequest, ScoringServer
-from dew.inference.engine import checked, laid_formats, reloaded, zero_padded
+from dew.inference.engine import checked, reloaded, zero_padded
 
 
 @dataclass(frozen=True)
@@ -426,12 +430,12 @@ print(json.dumps([ran, traced, len(records.passes()) - traced]))
 
 def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     """A program of an installed package's code runs as an earlier process traced it, beside one of another
-    answer to a fact its trace reads. JAX's cache evicts one entry at a time: whichever goes, no program left
-    of the call's is out of a restart's reach (row 19816). One a process left a part of, ending as it kept it
-    (JAX's cache writes in place and never over it), is traced again and kept whole; one whose package's code
-    is another, its release and arguments the same, is that code's. One that closes over an array is traced by
-    each process: naming it would read a model's weights whole. Under a JAX edited where it is installed,
-    whose code no manifest names, none kept is read."""
+    answer to a fact its trace reads. One entry of JAX's cache holds both, which it evicts whole, so no
+    program left of the call's is out of a restart's reach (row 19816). One a process left a part of, ending
+    as it kept it (JAX's cache writes in place on some stores), is traced again and kept whole; one whose
+    package's code is another, its release and arguments the same, is that code's. One that closes over an
+    array is traced by each process: naming it would read a model's weights whole. Under a JAX edited where it
+    is installed, whose code no manifest names, none kept is read."""
     installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
     kept, package = tmp_path / "kept", installed / "witness_forward.py"
     (release := installed / "witness-1.0.dist-info").mkdir(parents=True)
@@ -448,15 +452,14 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
             "def weighed(weight, x):\n    return weight * x\n")
     package.write_text(code)
     assert [run(), run("4"), run()] == [[[2.0, 2.0], 1, 1], [[4.0, 4.0], 1, 1], [[2.0, 2.0], 0, 1]]
-    records = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
-    assert records
-    for record in records:
-        record.unlink()
-        left = [other for other in records if other.exists()]
-        assert run()[1] == (not left), (record.name, left)
-        assert record.exists()
-    for record in records:
-        record.write_bytes(record.read_bytes()[:-1])
+
+    def record():
+        (held,) = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
+        return held
+
+    record().unlink()
+    assert run() == [[2.0, 2.0], 1, 1]
+    (part := record()).write_bytes(part.read_bytes()[:-1])
     assert [run(), run()] == [[[2.0, 2.0], 1, 1], [[2.0, 2.0], 0, 1]]
     package.write_text(code.replace("* 1", "* 3"))
     assert run() == [[6.0, 6.0], 1, 1]
@@ -468,6 +471,48 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     with (installed / "jax" / "version.py").open("a") as edited:
         edited.write("# edited\n")
     assert run() == [[6.0, 6.0], 1, 1]
+
+
+def test_what_is_kept_for_a_restart_stays_until_what_replaces_it_is_there(tmp_path):
+    """An entry JAX's cache refuses for its size leaves the one it was to replace, and one it takes leaves
+    itself alone (row 19839). Another process that replaces the entry between a writer's look and its write,
+    once or twice, loses nothing to it."""
+    from dew.nn.kernels.restarts import entries, put_entry
+
+    kept = LRUCache(str(tmp_path), max_size=1000)
+
+    def put(what, cache=kept):
+        put_entry(cache, "call", what * 100, called="a call")
+
+    def held():
+        return [whole[:1] for whole in entries(kept, "call", called="a call")]
+
+    put(b"a")
+    with pytest.warns(UserWarning):
+        put_entry(kept, "call", b"b" * 2000, called="a call")
+    assert held() == [b"a"]
+    put(b"c")
+    assert held() == [b"c"]
+
+    class Beaten(LRUCache):
+        """A cache a writer puts into once other processes have put `by`."""
+
+        by = b""
+
+        def put(self, key, value):
+            for other in self.by:
+                put(bytes([other]))
+            super().put(key, value)
+
+    beaten = Beaten(str(tmp_path), max_size=1000)
+    beaten.by = b"d"
+    put(b"e", beaten)
+    assert held() == [b"d"]
+    beaten.by = b"fg"
+    put(b"h", beaten)
+    assert sorted(held()) == [b"g", b"h"]
+    put(b"i")
+    assert held() == [b"i"]
 
 
 IN_A_BLOCK = """
@@ -621,6 +666,36 @@ def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_
         jax.config.update("jax_raise_persistent_cache_errors", raises)
 
 
+def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_behind_it():
+    """While programs compile behind a server's steps (`compiled_behind`), two at once here, a thread that
+    waits for Python's lock is given it within a tenth of a millisecond, a trace being Python that never
+    waits; once the last ends, failed or not, at the interpreter's own interval again (row 19819)."""
+    from dew.inference.engine import compiled_behind
+
+    own, ends, held = sys.getswitchinterval(), (threading.Event(), threading.Event()), []
+
+    def compiling(end, failure=None):
+        held.append(sys.getswitchinterval())
+        assert end.wait(60)
+        if failure is not None:
+            raise failure
+
+    sys.setswitchinterval(0.003)
+    try:
+        works = [compiled_behind(contextlib.nullcontext, functools.partial(compiling, *asked), name="behind")
+                 for asked in ((ends[0],), (ends[1], ValueError("no such program")))]
+        for end, (thread, outcome) in zip(ends, works, strict=True):
+            assert sys.getswitchinterval() <= 1e-4
+            end.set()
+            thread.join(60)
+            assert outcome.done()
+        assert max(held) <= 1e-4 and sys.getswitchinterval() == 0.003
+        with pytest.raises(ValueError):
+            works[1][1].result()
+    finally:
+        sys.setswitchinterval(own)
+
+
 ENDS = """
 import contextlib, json, time
 from dew.inference.engine import compiled_behind
@@ -682,8 +757,8 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
 def test_a_dropped_server_frees_its_cache_at_once(caplog):
     """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
     collector runs, so one built over the same name, or a trainer's step after it, has the room: a request's
-    tokens callback that held the server and failed left the log its text alone, though a handler keeps each
-    record it is handed (row 19847)."""
+    callbacks, on its tokens and on its end, that held the server and failed left the log their text alone,
+    though a handler keeps each record it is handed (row 19847)."""
     import gc
     import weakref
 
@@ -701,8 +776,9 @@ def test_a_dropped_server_frees_its_cache_at_once(caplog):
         raise ValueError(f"no reader for {held.slots} slots")
 
     ticket.add_tokens_callback(failing)
+    ticket.add_done_callback(failing)
     server.run()
-    assert any("no reader for 2 slots" in record.getMessage() for record in caplog.records)
+    assert sum("no reader for 2 slots" in record.getMessage() for record in caplog.records) > 1
     held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
     assert held
     gc.collect()
@@ -717,13 +793,11 @@ def test_a_dropped_server_frees_its_cache_at_once(caplog):
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("lies, serves", [((0,), (0,)), ((1,), (0,)), ((1, 0), (0, 1)), ((1, 0), (0,))],
                          ids=["here", "on another device", "in another order", "on fewer devices"])
-def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, serves):
+def test_a_reloaded_leaf_is_cast_once_onto_its_server(lies, serves):
     """A trainer's leaves whole on some devices, reloaded onto the server's: each lands in the served dtype
-    and placement, a kernel in the layout its server reads (`formats`), written once and owned, so the
-    trainer's arrays, one of the served dtype on the same devices among them, may go as soon as `reloaded`
-    returns. Borrowed, a leaf that lies so already stays where it lies, no second copy made."""
-    from jax.experimental.layout import Format, Layout
-
+    and placement, written once and owned, so the trainer's arrays, one of the served dtype on the same
+    devices among them, may go as soon as `reloaded` returns. Borrowed, a leaf that lies so already stays
+    where it lies, no second copy made."""
     source, target = (NamedSharding(Mesh(np.asarray([jax.devices()[at] for at in held]), ("rows",)),
                                     PartitionSpec()) for held in (lies, serves))
     values = {"kernel": np.arange(32, dtype=np.float32).reshape(4, 8) / 3,
@@ -733,15 +807,13 @@ def test_a_reloaded_leaf_is_cast_once_into_the_format_its_server_reads(lies, ser
                for name, value in values.items()}
     served = {name: jax.device_put(jnp.zeros(value.shape, kinds.get(name)), target)
               for name, value in values.items()}
-    formats = {"kernel": Format(Layout((0, 1)), target), "same": None, "bias": None}
-    owned = reloaded(checked(trained, served), served, formats=formats)
+    owned = reloaded(checked(trained, served), served)
     for leaf in trained.values():
         leaf.delete()
-    assert owned["kernel"].format.layout.major_to_minor == (0, 1)
     for name, leaf in owned.items():
         assert (leaf.dtype, leaf.sharding) == (served[name].dtype, target), name
         np.testing.assert_array_equal(leaf, jnp.asarray(values[name]).astype(leaf.dtype))
-    again = reloaded(owned, served, borrowed=True, formats=laid_formats(owned, formats))
+    again = reloaded(owned, served, borrowed=True)
     assert again["kernel"] is owned["kernel"]
 
 

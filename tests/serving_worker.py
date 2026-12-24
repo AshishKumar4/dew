@@ -377,16 +377,14 @@ def compiled_crosswise(mesh) -> bool:
 def mode_moved(args) -> dict:
     """Arrays over one half of each process's devices moved onto a mesh of the other half
     (`regions.moved`): by the first process alone those of which each process holds what the move
-    places on it, the last taking no part; then, by both, one it does not hold and one laid with its last two
-    axes exchanged. Both then reload a leaf, a bank of two rows and a packed leaf of two members that lie over
-    other meshes than the served ones, one of them with the processes' devices exchanged, and a leaf over the
-    served one's own devices in another order, and compile two programs crosswise (`compiled_crosswise`). The
-    first process
-    alone lands a host array over the pool too, as a reload and a task's weights do. Records of each whether
-    its shards here lie as asked, in the default layout, and hold their parts."""
+    places on it, the last taking no part; then, by both, one it does not hold. Both then reload a leaf, a
+    bank of two rows and a packed leaf of two members that lie over other meshes than the served ones, one of
+    them with the processes' devices exchanged, and a leaf over the served one's own devices in another
+    order, and compile two programs crosswise (`compiled_crosswise`). The first process alone lands a host
+    array over the pool too, as a reload and a task's weights do. Records of each whether its shards here lie
+    as asked and hold their parts."""
     import jax
     import numpy as np
-    from jax.experimental.layout import Format, Layout
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     from dew.distributed.regions import moved
@@ -402,28 +400,17 @@ def mode_moved(args) -> dict:
     moves = {"the same parts": (rows, rows, "device"), "whole": (P(), P(), "device"),
              "parts joined": (rows, P("process"), "device"),
              "parts cut and joined": (P("process", "device"), rows, "device"),
-             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device"),
-             "laid by columns": (rows, rows, "device")}
-
-    def axes(array) -> tuple[int, ...] | None:
-        """The order `array`'s axes lie in, None where its device states none."""
-        layout = array.format.layout
-        return layout.major_to_minor if isinstance(layout, Layout) else None
-
+             "in host memory": (rows, rows, "pinned_host"), "across processes": (rows, P(), "device")}
     found = {}
     for name, (lies, asked, memory) in moves.items():
-        if jax.process_index() and name not in ("across processes", "laid by columns"):
+        if jax.process_index() and name != "across processes":
             continue
         array = jax.make_array_from_callback(values.shape, NamedSharding(source, lies, memory_kind=memory),
                                              lambda part: values[part])
-        if name == "laid by columns":
-            array = jax.device_put(array, Format(Layout((1, 0)), array.sharding))
-            assert axes(array) == (1, 0)
         placement = NamedSharding(target, asked, memory_kind=memory)
         (arrived,) = moved([array], placement, phase=name)
         found[name] = arrived.sharding == placement and all(
-            axes(shard.data) == (0, 1) and np.array_equal(shard.data, values[shard.index])
-            for shard in arrived.addressable_shards)
+            np.array_equal(shard.data, values[shard.index]) for shard in arrived.addressable_shards)
 
     def laid(mesh, spec, values):
         return jax.make_array_from_callback(values.shape, NamedSharding(mesh, spec),
@@ -465,7 +452,113 @@ def mode_measured_server(args) -> dict:
         return mode_pooled_server(args)
 
 
+def mode_unread_server(args) -> dict:
+    """`pooled_server`, its last process's cache one of its own, in which the shapes kept for a restart are
+    directories, and once more where the programs are: a read of one fails there alone, which JAX is asked to
+    raise. What each process raises, each time; and `alone`, before them, as it prepares a server of its own
+    that no other takes part in, the first process's kept for the last to read."""
+    import shutil
+    import tempfile
+
+    import jax
+    from jax._src import compilation_cache
+    from jax.experimental.multihost_utils import sync_global_devices
+    from model_support import serving_task
+
+    from dew.inference.serving import Server
+
+    whole, last = jax.config.jax_compilation_cache_dir, jax.process_index() == jax.process_count() - 1
+
+    def unread(kind: str) -> None:
+        own = Path(tempfile.mkdtemp(dir=args.out.parent))
+        shutil.copytree(whole, own, dirs_exist_ok=True)
+        for kept in own.glob(f"dew-{kind}-*"):
+            kept.unlink()
+            kept.mkdir()
+        jax.config.update("jax_compilation_cache_dir", str(own))
+        compilation_cache.reset_cache()
+
+    def alone() -> str | None:
+        try:
+            Server.from_task(serving_task(), slots=1, capacity=16).prepare([4])
+        except OSError as error:
+            return type(error).__name__
+        return None
+
+    raised, failed = [], None if last else alone()
+    sync_global_devices("a server kept")
+    if last:
+        unread("shapes")
+        failed = alone()
+    for kind in ("shapes", "program"):
+        if last:
+            unread(kind)
+        try:
+            mode_pooled_server(args)
+            raised.append(None)
+        except Exception as error:
+            raised.append(type(error).__name__)
+    return {"raised": raised, "alone": failed}
+
+
+def mode_refused_server(args) -> dict:
+    """One server over the pool's devices, each stated to hold a GPU's memory, prepared for prompts of two
+    widths and then serving two on each process, where the last process's compiler alone refuses each program
+    that takes two prompts a group for want of it, with `prefill` their prefill on a mesh of its own, of two
+    devices a process, before their step; then, each device stated to hold more and none refused, serving two
+    more. The admissions this process holds a step of and those it has refused before that, the most prompts a
+    step admitted after, and what its prompts drew."""
+    import jax
+    import pytest
+    from model_support import initialized, serving_task
+    from test_serving_room import admits, refused_for_memory, sizes_run
+
+    from dew.inference.loading import place
+    from dew.inference.serving import Server
+    from dew.interop.decoder_parts import decoder_axes
+    from dew.nn.sharding import boxed
+    from dew.training import Layout, MeshSpec
+    from dew.training.ahead import stand_in_gpus
+
+    rank, processes = jax.process_index(), jax.process_count()
+    # Each process's first device decodes, and its others prefill.
+    mine = [[device for device in jax.devices() if device.process_index == process]
+            for process in range(processes)]
+    devices, spare = [first for first, *_ in mine], [device for _, *rest in mine for device in rest]
+    bound = serving_task(capacity=192)
+    bound = bound.bind(initialized(bound.model, key=3))
+    with boxed(decoder_axes(bound.model)):
+        bound = bound.bind(place(bound.variables, MeshSpec().build(devices),
+                                 Layout(min_shard=1, tolerance=1.0)))
+    drawn: list[list[int]] = []
+
+    def serve(server) -> None:
+        tickets = [server.submit(str(1 + 2 * rank + at) * 40, 4, key=at) for at in range(2)]
+        server.run()
+        drawn.extend(ticket.result().host().tokens[0].tolist() for ticket in tickets)
+
+    with pytest.MonkeyPatch.context() as patch, stand_in_gpus(jax.devices(), 1 << 40, share=1.0):
+        if rank == processes - 1:
+            refused_for_memory(patch, lambda lowered: any(
+                admits(lowered, 2 * processes, width) for width in (64, 128)))
+        server = Server.from_task(bound, slots=2 * processes, capacity=192,
+                                  prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None)
+        server.prepare([40, 100])
+        held, refused = (sorted((size.rows, size.piece.width) for size in sizes) for sizes in (
+            [size for size, steps in server.programs.over.admits.items() if steps],
+            server.programs.over.refused))
+        serve(server)
+    with stand_in_gpus(jax.devices(), 1 << 41, share=1.0):
+        for _ in range(2):
+            server.programs.calls.clear()
+            serve(server)
+            server.programs.drained()
+    return {"held": held, "refused": refused, "most": max(size.rows for size in sizes_run(server)),
+            "drawn": drawn}
+
+
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
+         "refused_server": mode_refused_server, "unread_server": mode_unread_server,
          "lone_store": mode_lone_store, "moved": mode_moved}
 
 

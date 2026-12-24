@@ -256,3 +256,32 @@ def named_records(mesh=None) -> list[tuple[str, int, int]]:
     objective, names = Features(), Names()
     Evaluation.run(objective, objective.init(jax.random.key(0)), data.val, key=0, metrics=(names,), mesh=mesh)
     return names.seen
+
+
+def depth_reports(mesh=None) -> list[str]:
+    """The scores a validation pass names whose host `evaluate` reports a pass's depth of the last process's
+    batch alone (a diagnostic of its own rows), each process scoring a batch of its own on `mesh` (its own
+    devices, in `tests/test_multiprocess.py`'s pool): every process finalizes the depths any one reported, in
+    one order, so the pass ends on each (row 19827), the root scoring the depths it reported."""
+    from affine_run import FEATURES, Features
+
+    from dew import Mean
+    from dew.artifacts import Representations
+    from dew.data.dataset import replayed
+    from dew.objectives.passes import PassReports
+
+    class Diagnosed(Features):
+        def evaluate(self, params, batch, step):
+            produced = super().evaluate(params, batch, step)
+            if jax.process_index() < jax.process_count() - 1:
+                return produced
+            return produced, PassReports(((None, produced),), depths=(3,))
+
+    rows = Mean(lambda artifact, batch: (float(len(artifact.labels)), 1.0), reads=Representations,
+                name="rows", better="higher")
+    batch = {"x": np.ones((ROWS, FEATURES), np.float32), "y": np.ones((ROWS, 2), np.float32),
+             "index": np.arange(ROWS, dtype=np.int32)}
+    objective = Diagnosed()
+    stream = replayed(lambda _: iter([batch]))
+    return sorted(Evaluation.run(objective, objective.init(jax.random.key(0)), stream, key=0, metrics=(rows,),
+                                 mesh=mesh).scalars)

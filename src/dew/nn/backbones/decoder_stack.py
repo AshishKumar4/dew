@@ -31,7 +31,7 @@ from typing_extensions import TypeIs
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
 from dew.batch import FROZEN, Variables, merge, part, sows_appended
-from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
+from dew.mesh import STAGE_AXIS, LayoutRefused, logical_spec, row_axes
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.protocols import StagedStacks, fixed_remat
@@ -66,6 +66,8 @@ from ..sharding import (
     microbatches,
     pipeline_stage,
     pipeline_stages,
+    placed_back,
+    residual_axes,
     scanned_run,
     tied_at_layer,
     weights_apart,
@@ -1062,6 +1064,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
+            # Its carry as each layer returns it, placed as the residual stream is (`residual_axes`) over the
+            # mesh's Explicit axes too (`placed_back`): the scan holds its carry's type fixed, and on a mesh
+            # whose Explicit axes split the positions the stack's input arrives as its tokens lay, unsplit,
+            # where its layers return it split.
+            x = placed_back(logical_spec(residual_axes(x), x.shape), x)
             with scanned_run(run.path, first, len(run.specs) if periodic else 1):
                 carry = SpanCarry(x, prior_bank.state) if isinstance(prior_bank, SpanReads) else x
                 x = _scanned_run(run, carry, stepped, store, inputs, count=count, periodic=periodic,

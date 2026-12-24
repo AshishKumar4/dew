@@ -547,9 +547,14 @@ class Trainer(Generic[Loss, Effects]):
 
     def _staged_start(self, initializer: Initializer | None = None, key: int | jax.Array | None = None
                       ) -> TrainState:
-        """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`): the
-        state built first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`)."""
+        """`initial_state` as the step holds it, a stage-local run's layers stacked by stage (`_as_step`), a
+        frozen model's runs banked (`execution.held_banks`'s, a drawn one's stacked here): the state built
+        first, so the layout reads the shapes its draw recorded (`Objective.drawn_shapes`)."""
+        from dew.training.execution import banked_frozen
+
         state = self.initial_state(initializer, key)
+        state = dataclasses.replace(state, variables=banked_frozen(
+            self.objective, state.variables, lambda rows, path: jnp.stack(rows), nested=True))
         return self._staging.state(state, self._staging.held_staged)
 
     @property
@@ -715,24 +720,27 @@ class Trainer(Generic[Loss, Effects]):
         mesh = self.state_mesh
         if state.inner is not None:  # DiLoCo's groups' copies, each on its own devices (`grouped`)
             return grouped(self._shardings, state)
-        params, frozen = dict(state.variables), ()
-        if self.host_master:
-            from dew.training.execution import frozen_trees, stack_sites
-            frozen = tuple(frozen_trees(params, stack_sites(self.objective, params)))
-            for path, _, _ in frozen:
-                params = placed_at(params, path, {})
+        from dew.inference.banks import shape_rows, spread
+        from dew.training.execution import frozen_laid, frozen_placement
+
+        # Each frozen tree placed as the layout places its layers, a bank where its rows are.
+        params = dict(state.variables)
+        frozen = frozen_laid(self.objective, params, host=self.host_master)
+        for path, tree, _ in frozen:
+            params = placed_at(params, path, spread(tree, shape_rows))
         handed = None if state.compute is None else state.compute.get(GATHERED_COPY)
         compute = None if state.compute is None else (
             {name: tree for name, tree in state.compute.items() if name != GATHERED_COPY} or None)
-        placed = self.layout.shardings(mesh, dataclasses.replace(state, variables=params, accumulation=None,
-                                                                 compute=compute))
-        placed = placed if self.host_master else self.layout.hosted(placed, state)
+        laid = dataclasses.replace(state, variables=params, accumulation=None, compute=compute)
+        placed = self.layout.shardings(mesh, laid)
+        placed = placed if self.host_master else self.layout.hosted(placed, laid)
         copies, axes = handed_shardings(mesh, handed, placed.variables["params"], self.layout.axis_rules)
         if copies is not None:
             placed = dataclasses.replace(placed, compute={**(placed.compute or {}), GATHERED_COPY: copies})
+        beside = self.device_mesh if self.host_master else None
         for path, tree, sites in frozen:
-            placed = dataclasses.replace(placed, variables=placed_at(
-                placed.variables, path, self._frozen_shardings(state, path, tree, sites)))
+            placement = frozen_placement(tree, sites, at_path(placed.variables, path), beside)
+            placed = dataclasses.replace(placed, variables=placed_at(placed.variables, path, placement))
         accumulation = state.accumulation
         if accumulation is None:
             return placed
@@ -785,19 +793,19 @@ class Trainer(Generic[Loss, Effects]):
         """`state`'s placement and what `Layout.validate` reads of the state it places, as the
         layout placed it, once every refusal before a placement passed: a float the devices
         cannot hold, a layout that replicates too much and a state over a device's memory."""
+        from dew.inference.banks import row_sharding, shape_rows, spread
+        from dew.training.execution import frozen_laid
+
         refuse_wide_floats(state, self.device_mesh)
         shardings = self.shardings(state)
         variables, placement = state.variables, shardings.variables
-        if self.host_master:
-            # A CPU-owned run's frozen banks, read as the layers the layout placed.
-            from dew.inference.banks import row_sharding, shape_rows, spread
-            from dew.training.execution import frozen_trees, stack_sites
-            for path, tree, _ in tuple(frozen_trees(variables, stack_sites(self.objective, variables))):
-                variables = placed_at(variables, path, spread(tree, shape_rows))
-                placed = at_path(placement, path)
-                assert isinstance(placed, Mapping), path
-                placement = placed_at(placement, path, spread(
-                    placed, lambda sharding, count: [row_sharding(sharding)] * count))
+        # The frozen banks, read as the layers the layout placed.
+        for path, tree, _ in frozen_laid(self.objective, variables, host=self.host_master):
+            variables = placed_at(variables, path, spread(tree, shape_rows))
+            placed = at_path(placement, path)
+            assert isinstance(placed, Mapping), path
+            placement = placed_at(placement, path, spread(
+                placed, lambda sharding, count: [row_sharding(sharding)] * count))
         with self._declared():
             self._staging.check(self.layout, variables, placement, self.device_mesh)
         self.validation = self._validation(placed_shapes(dataclasses.replace(state, variables=variables),
@@ -884,7 +892,9 @@ class Trainer(Generic[Loss, Effects]):
         resolved once (the shapes and the values one input through one overridable method, the objective
         asked once for what it holds); the state's shapes; the checkpoint a run resumes from as `resume` says
         (`Checkpoints.resumed`), every process's alike; and its placement once checked (`_validated`)."""
-        initializer, key = self.objective.initializer, self.key
+        from dew.training.execution import held_initializer
+
+        (initializer, _), key = held_initializer(self.objective), self.key
         self._handed_ahead()
         if self.host_master:
             from dew.distributed.host import transfer
@@ -940,16 +950,19 @@ class Trainer(Generic[Loss, Effects]):
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:
-        initializer, key, abstract, shardings, resume = (start.initializer, start.key, start.abstract,
-                                                         start.shardings, start.resume)
+        key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
+            from dew.training.execution import held_initializer, placed_host
+
+            host = self.host_master
+            initializer, owned = held_initializer(self.objective, shardings.variables, shared=host)
             if self.host_master:
-                from dew.training.execution import placed_host
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
-                fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh)
+                fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh,
+                                     owned)
             return fresh, shardings, None
         if self.host_master:
             from dew.training.execution import banked_frozen
@@ -995,22 +1008,6 @@ class Trainer(Generic[Loss, Effects]):
             _log.warning("this run's checkpoints resume, but no loader can rebuild their model "
                          "(TextGeneration.from_run, dew.pipeline) until it is fixed: %s", reason)
         return artifact
-
-    def _frozen_shardings(self, state: TrainState, path: tuple[str, ...], frozen, sites):
-        """Return where a frozen tree at `path` of the variables (`execution.frozen_trees`), with the
-        stacks `sites` over it, sits for a CPU-owned run.
-
-        Before placement the layout names each row's shards, and `resident` moves the stack's rows to bank
-        memory, a scanned run's shared rows as one bank. Once placed, the tree holds those banks, whose
-        leading layer axis the layout's rules do not name, and its arrays say where they sit."""
-        leaves = jax.tree.leaves(frozen)
-        if leaves and all(isinstance(leaf, jax.Array) for leaf in leaves):
-            return jax.tree.map(lambda leaf: leaf.sharding, frozen)
-        from dew.training.execution import resident
-        rows = self.layout.shardings(
-            self.state_mesh,
-            dataclasses.replace(state, variables=placed_at({}, path, frozen), accumulation=None))
-        return resident(at_path(rows.variables, path), sites, self.device_mesh)
 
     # ------------------------------------------------------------------ The step
     # ------------------------------------------------------------------
@@ -1349,6 +1346,7 @@ class Trainer(Generic[Loss, Effects]):
         dataset: Dataset | Loader | Handed,
         *,
         startup: Startup | None = None,
+        ahead: bool = False,
         steps: int | None = None,
         epochs: int | None = None,
         tokens: int | None = None,
@@ -1400,9 +1398,10 @@ class Trainer(Generic[Loss, Effects]):
         previewed = asked and tracked
         # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
         # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
+        # Planned `ahead` for a tracked run (`RunConfig.compiled_ahead`), its previews read its validation.
         has_ranked = self.checkpoints is not None and self.checkpoints.keep.ranked
         agreed("fit preflight", functools.partial(
-            self._preflight, loader, plateau, suites, previewed=previewed, stated=dataset,
+            self._preflight, loader, plateau, suites, previewed=asked if ahead else previewed, stated=dataset,
             loss=(has_ranked or restore_best) and not selection))
         return FitPlan(
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,

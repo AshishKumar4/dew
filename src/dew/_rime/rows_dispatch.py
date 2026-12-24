@@ -347,6 +347,8 @@ class StagedStep:
     has_own: bool = False
     has_write_gate: bool = False
     last_only: bool = False
+    """Whether it keeps the state and the history after the call's last token alone, not after each: the form
+    whose state its launch may write over the one it reads (`inplace`)."""
     has_output: bool = True
     gate_activation: str = "silu"
     norm_rounded: bool = False

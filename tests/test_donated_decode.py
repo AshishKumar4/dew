@@ -64,10 +64,11 @@ def _aliased(op) -> list[str]:
     return [op.operands[alias.operand_index] for alias in op.proto.output_operand_aliasing]
 
 
-STEPPING = 'mosaic_gpu'
-"""The custom-call target of the launches that step a state (`_steps`): Dew's recurrence step kernels, Mosaic
-GPU's (`mosaic_gpu_v2`). XLA's library calls read a state as any product does and step none: cuBLAS's products
-of the portable prefill, which XLA lowers to `__cublas$lt$matmul` from JAX 0.12.1, outside the token loop."""
+STEPPING = ('mosaic_gpu', '__rime$kernel')
+"""The custom-call targets of the launches that step a state (`_steps`): Dew's recurrence step kernels, Mosaic
+GPU's (`mosaic_gpu_v2`), and Rime's. XLA's library calls read a state as any product does and step none:
+cuBLAS's products of the portable prefill, which XLA lowers to `__cublas$lt$matmul` from JAX 0.12.1, outside
+the token loop."""
 
 
 class _Stepped(NamedTuple):
@@ -237,23 +238,25 @@ def _assert_steps_in_place(executable: jax.stages.Compiled, *, holder: Holder, s
 @COMPILES_ON_CPU
 @pytest.mark.parametrize('strategy', [Sample(), Beam(width=2)], ids=['sampled', 'beam'])
 @pytest.mark.parametrize('layer_scan', ['scanned', 'plain'])
-def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, strategy):
-    """A hybrid model's generation, eight rows drawing four tokens each, its program compiled for an H100 as
-    `generate` compiles it (`sampling.text._checked` through Dew's compile point), its prompt prefilled on
-    the portable recurrence so its only step launches (`STEPPING`) are its tokens' steps, its gated delta nets
-    scanned as one bank (the default) or unrolled: each step writes its state in place where the loop
-    carries it (`_sample_rows`' `advance` in `donated_state`, each step's state the loop's own; scanned, on
-    its layer's slice of the run's bank, as the carry holds it: row 14219), and the program copies no such
-    state, where a launch writing the next state apart had the loop's carry copy it back, 4 MiB a layer a step
-    (row 14174). The loop's start is the state its prefill made, read once a request. A beam's step
-    (`Beam`, a prompt's `width` beams each a row: `strategies._beam_search`) steps the rows it gathered from
-    their parents: scanned, each layer gathering its slice of the run's bank and stepping it in place, the
-    loop copying none of it (row 14271); unrolled, each layer's next state written apart into the loop's
-    carry, copying none."""
+@pytest.mark.parametrize('stepping', ['step', 'rime'])
+def test_a_generations_loop_updates_each_recurrent_state_in_place(stepping, layer_scan, strategy):
+    """A hybrid model's generation, eight rows drawing four tokens each, its tokens stepped by either decode
+    kernel (`stepping`, Dew's or Rime's), its program compiled for an H100 as `generate` compiles it
+    (`sampling.text._checked` through Dew's compile point), its prompt prefilled on the portable recurrence
+    so its only step launches (`STEPPING`) are its tokens' steps, its gated delta nets scanned as one bank
+    (the default) or unrolled: each step writes its state in place where the loop carries it (`_sample_rows`'
+    `advance` in `donated_state`, each step's state the loop's own; scanned, on its layer's slice of the
+    run's bank, as the carry holds it: row 14219), and the program copies no such state, where a launch
+    writing the next state apart had the loop's carry copy it back, 4 MiB a layer a step (row 14174). The
+    loop's start is the state its prefill made, read once a request. A beam's step (`Beam`, a prompt's
+    `width` beams each a row: `strategies._beam_search`) steps the rows it gathered from their parents:
+    scanned, each layer gathering its slice of the run's bank and stepping it in place, the loop copying none
+    of it (row 14271); unrolled, each layer's next state written apart into the loop's carry, copying
+    none."""
     model = _hybrid(**PERIOD)
     mesh = _device('sm90')
     whole = NamedSharding(mesh, PartitionSpec())
-    with (generation.chosen(layer_scan=layer_scan, gated_delta_rule='xla', delta_decode='step'),
+    with (generation.chosen(layer_scan=layer_scan, gated_delta_rule='xla', delta_decode=stepping),
           jax.default_matmul_precision('default')):
         # A prompt of four tokens, prefilled by the portable chunked rule: a one-token prompt's took the step,
         # outside the loop, on a state of its own.

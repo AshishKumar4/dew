@@ -18,7 +18,9 @@ from dew.layout import Coordinates, real_slots
 
 from ..block_draft import Draft, draft as markov_draft, tapped
 from ..deepseek_v4 import DeepseekV4Mixer
+from ..dense import watched_or_owned
 from ..dspark import DSparkStage, draft as dspark_draft
+from . import decoder_head
 from .decoder_block import BlockWiring, DecoderBlock
 from .layer_plan import ResolvedKind
 
@@ -76,7 +78,8 @@ def draft(decoder: CausalTransformer, context, tokens, *, decode: bool = True,
     valid = context_validity(decoder, context, coordinates)
     if decoder.block_draft is not None:
         return markov_draft(decoder.block_drafter, context, valid, tokens, decoder.anchor_embeddings,
-                            decoder.head_scores, decoder.final_logit_softcap, decode=decode, choose=choose)
+                            decoder.head_scores, decoder.final_logit_softcap, decode=decode, choose=choose,
+                            linear=linear_head(decoder))
     if decoder.dspark is None:
         raise ValueError("this model has no block drafter")
     hc = decoder.hyper_connections
@@ -84,6 +87,17 @@ def draft(decoder: CausalTransformer, context, tokens, *, decode: bool = True,
     return dspark_draft(decoder.dspark_stages, decoder.dspark, decoder.stream_embeddings,
                         decoder.logits_from_hidden, hc, context, tokens, decode=decode, valid=valid,
                         choose=choose)
+
+
+def linear_head(decoder: CausalTransformer) -> bool:
+    """Whether the head's scores are linear in the states it reads: its matrices alone
+    (`decoder_head.output_table`), no bias, no rounding of its input, and no call of its layers watched."""
+    table = decoder_head.output_table(decoder)
+    if table is None or table.bias is not None or table.input_quantizer is not None:
+        return False
+    names = [*decoder_head.head_layer_names(decoder), *(["embed_tokens"] if decoder.tie_embeddings else [])]
+    return (table.projection is None or table.projection.input_quantizer is None) and not any(
+        watched_or_owned(getattr(decoder, name)) for name in names)
 
 
 def reach(decoder: CausalTransformer, tokens, dtype):

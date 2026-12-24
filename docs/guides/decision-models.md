@@ -80,6 +80,17 @@ uv pip install "dewml[serve] @ git+https://github.com/AshishKumar4/dew" \
 python examples/serve_decisions.py --model convaiinnovations/laya --port 8000
 ```
 
+A server whose requests come one at a time wants each pass as small as its request, and compiled before the request comes. `--batch-lengths` counts the window lengths a pass may take, the layout's and its quarters, so a short request runs a short window. `--batch-counts` names the window counts each length compiles. `--batch-options` is the most options a question offers, which every pass pads to. `--ahead` compiles every pass before the server listens:
+
+```bash
+python examples/serve_decisions.py --run runs/tickets --dtype bfloat16 \
+    --batch-rows 1 --batch-options 235 --batch-lengths 6 --batch-counts most --ahead --shared-state
+```
+
+A causal backbone whose head reads each question at its own tokens can read a request's state once for all its questions (`SegmentLayout.shared_state`, `--shared-state`). Rows in blocks can too, where the question starts a block of its own. A pass also lays the rows of different requests over one state together, each question reading that state and itself alone.
+
+`decide.scoring(kept_parts=n)`, or `--kept-parts n`, keeps the decode caches after the last `n` states on the device, so the next request over one of them runs only its questions. A looped backbone keeps each pass's cache. This suits requests that ask about one state again, one after another. A pass then answers one state's requests, so a server of many states at once does better without it. Each kept state takes one row of the decode cache, as wide as the layout's window. It cannot be combined with a confidence exit or with `depths`. A looped model answers at `--passes` passes, or stops each row where its answers are sure (`--confidence-exit 0.9 --exit-after 1`). `--quantization mxfp8` packs a mixture of experts' banks as MXFP8 once, before serving.
+
 llama.cpp (release b11445) serves decision models natively at the same `POST /v1/systemone`, with images as `data:` URLs: its converter reads Laya's checkpoint layout (ModernBERT with Laya's head) and the joint-head one (a Qwen 3.5 backbone with `joint_head.safetensors`). `decide.save_pretrained(directory)` writes a ModernBERT task in Laya's layout, temperatures included, which `Decide.from_pretrained` reads back and llama.cpp converts:
 
 ```bash

@@ -117,32 +117,27 @@ def main_module(tmp_path, monkeypatch):
     workers.worker_start.cache_clear()
 
 
-def test_a_loading_workers_start_is_measured_prepared_as_a_workers_its_main_module_never_run(
+def test_a_loading_workers_start_makes_its_main_modules_imports_and_runs_none_of_its_statements(
         main_module, tmp_path, monkeypatch):
     """A loading worker's start is measured in an interpreter prepared as a spawned worker is
     (`multiprocessing.spawn.prepare`: this process's import path among it, an entry it added at runtime as a
-    notebook or a checkout adds one) with its main module left out (`workers.MAIN_KEYS`): a script of no main
-    guard marks no run, its bytes measured (rows 19851, 19852: the measure ran the script again, and the
-    import-only measure beside it took no import path, refusing a run whose path a notebook set)."""
-    import base64
-    import pickle
-
-    ran, added = tmp_path / "ran", tmp_path / "added"
+    notebook or a checkout adds one), its main module's top-level imports made as a worker running a guarded
+    script makes them and none of its statements run (`workers.WORKER`): a module importable only through
+    that entry is imported there and its 512 MiB counted, and the script's own statement, an unguarded
+    training's, never runs (rows 19851, 19852, 19856, 19857)."""
+    ran, imported, added = tmp_path / "ran", tmp_path / "imported", tmp_path / "added"
     added.mkdir()
+    (added / "dew_held_at_import.py").write_text(
+        f"open({str(imported)!r}, 'a').write('imported\\n')\nheld = bytearray(b'\\x01') * (512 * 2**20)\n")
     monkeypatch.syspath_prepend(str(added))
-    main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
-    prepared = []
-    real = workers.subprocess.run
-
-    def run(arguments, **options):
-        prepared.append(pickle.loads(base64.b64decode(arguments[-1])))
-        return real(arguments, **options)
-
-    monkeypatch.setattr(workers.subprocess, "run", run)
-    started, held = workers.worker_start()
-    assert 0 < started < float("inf") and held > 0 and not ran.exists()
-    [data] = prepared
-    assert data["sys_path"] == sys.path and not workers.MAIN_KEYS & set(data)
+    run = f"open({str(ran)!r}, 'a').write('ran\\n')\n"
+    main_module(run)
+    _, light = workers.worker_start()
+    main_module("import dew_held_at_import\n" + run)
+    started, heavy = workers.worker_start()
+    # Most of the module's 512 MiB, its own pages, beside what its interpreter shares or gives back.
+    assert started < float("inf") and heavy - light >= 384 * 2**20
+    assert imported.read_text() == "imported\n" and not ran.exists()
 
 
 @pytest.mark.parametrize(("memory", "batches"), [(2 * 2**30, 10), (2**20, 10**9)],
