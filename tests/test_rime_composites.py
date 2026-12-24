@@ -1810,7 +1810,8 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
 
         q, k = (normal(batch, seq, hk, dk) for _ in range(2))
         w, u, dout = (normal(batch, seq, hv, width) for width in (dk, dv, dv))
-        steps = -rng.uniform(0.05, 0.5, (batch, hv, nchunks, chunk, *((dk,) if decay == "per_key_dim" else ())))
+        g_shape = (batch, hv, nchunks, chunk, *((dk,) if decay == "per_key_dim" else ()))
+        steps = -rng.uniform(0.05, 0.5, g_shape)
         g_bh = jnp.asarray(np.cumsum(steps, axis=3).reshape(bh, seq, *steps.shape[4:]))
         g = jnp.swapaxes(g_bh.reshape(batch, hv, seq, *steps.shape[4:]), 1, 2)
 
@@ -1836,8 +1837,8 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         found = composites.recurrence_chunk_bwd_wy_key(
             q, k, v_new, dout, entries, dh_chunks, *((dv_new,) if delta_rule else ()), *decayed, decay=decay,
             delta_rule=delta_rule, requested_chunk_size=chunk)
-    dq_hk = found[0].reshape(batch, seq, hk, hv // hk, dk).sum(axis=3)
-    dk_hk = found[1].reshape(batch, seq, hk, hv // hk, dk).sum(axis=3)
+        dq_hk = found[0].reshape(batch, seq, hk, hv // hk, dk).sum(axis=3)
+        dk_hk = found[1].reshape(batch, seq, hk, hv // hk, dk).sum(axis=3)
     pairs = [(dv_new, wanted[2], "dV_new"), (dq_hk, wanted[0], "dQ"), (dk_hk, wanted[1], "dK"),
              *([(found[2], wanted[3], "dW")] if delta_rule else []),
              *([(found[-1], wanted[4], "dG")] if decay != "none" else [])]
@@ -1885,8 +1886,8 @@ def test_the_chunked_backward_composites_operands_compile_to_rimes_kernels(decay
     batch, hk, hv, seq, chunk, width = 1, 1, 2, 128, 64, 64
     q_k = [jax.ShapeDtypeStruct((batch, seq, hk, width), jnp.bfloat16) for _ in range(2)]
     v_vecs = [jax.ShapeDtypeStruct((batch, seq, hv, width), jnp.bfloat16) for _ in range(3)]
-    decays = ([] if decay == "none" else
-              [jax.ShapeDtypeStruct((batch, seq, hv, *((width,) if decay == "per_key_dim" else ())), jnp.float32)])
+    decay_shape = (batch, seq, hv, *((width,) if decay == "per_key_dim" else ()))
+    decays = [] if decay == "none" else [jax.ShapeDtypeStruct(decay_shape, jnp.float32)]
     entries = jax.ShapeDtypeStruct((batch, hv, seq // chunk, width, width), jnp.float32)
 
     def backward(q, k, dout, w, v_new, entries, *decayed):

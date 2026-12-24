@@ -149,7 +149,7 @@ def recurrence(*operands: jax.Array, stage: str = "inter_chunk_state", decay: st
 
 
 def _bthd_to_bh(x: jax.Array, repeat: int = 1) -> jax.Array:
-    """`x` `[B, T, H, ...]` (key heads repeated `repeat` times for GQA) laid out as `[B * H * repeat, T, ...]`."""
+    """`x` `[B, T, H, ...]` (key heads repeated `repeat` times for GQA) as `[B * H * repeat, T, ...]`."""
     if repeat > 1:
         x = jnp.repeat(x, repeat, axis=2)
     b, seq, heads, *rest = x.shape
@@ -191,7 +191,8 @@ def _chunk_bwd_dq_dh_decomp(*operands: jax.Array, decay: str, delta_rule: bool,
     g_end = gc[:, :, -1]
     k_dec = kc * jnp.exp2(g_end[:, :, None] - gc)
     q_dec = qc * jnp.exp2(gc)
-    dh_final = dh_opt.reshape(bh, dk, dv).astype(work) if dh_opt is not None else jnp.zeros((bh, dk, dv), work)
+    dh_final = (dh_opt.reshape(bh, dk, dv).astype(work)
+                if dh_opt is not None else jnp.zeros((bh, dk, dv), work))
 
     def rev_chunk(dh: jax.Array, xs: tuple[jax.Array, ...]) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
         s_c, q_c, k_c, do_c, w_c, end = xs
