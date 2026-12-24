@@ -152,7 +152,8 @@ def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
     from dew.quantization import QUANTIZATION
 
     source = _mxfp4_gpt_oss(tmp_path, UNSTAGED_CONFIG)
-    packed, dense = (Pretrained.load(str(source), dtype="float32", packed_weights=flag)
+    # A packed load computes in bfloat16, as its products read their rows (`refuse_unrounded`).
+    packed, dense = (Pretrained.load(str(source), dtype="bfloat16", packed_weights=flag)
                      for flag in (True, False))
     banks = {".".join(path): bank for path, bank in flatten_dict(
         dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
@@ -186,7 +187,8 @@ def test_an_mxfp4_bank_under_the_zero_byte_loads_packed_as_it_loads_dense(tmp_pa
     stored[stem + "_blocks"], stored[stem + "_scales"] = blocks, scales
     save_file(stored, str(source / "model.safetensors"))
 
-    packed, dense = (Pretrained.load(str(source), dtype="float32", packed_weights=flag)
+    # A packed load computes in bfloat16, as its products read their rows (`refuse_unrounded`).
+    packed, dense = (Pretrained.load(str(source), dtype="bfloat16", packed_weights=flag)
                      for flag in (True, False))
     banks = {".".join(path): bank for path, bank in flatten_dict(
         dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
