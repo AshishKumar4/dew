@@ -27,17 +27,25 @@ merge."""
 
 
 def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take_it():
-    """`LINEAR_CE_OP`'s gate on `chunked._forward` (rows 12136, 12457): a head's predictions take Rime's fused
-    loss (its launch's `best`, each row's first column at its maximum), its loss, log partitions and
-    predictions the chunked XLA program's for a head of exact logits; an excluded column, a temperature, a
-    column scale or a soft cap, which Rime's loss computes none of, keeps the XLA program unnamed and refuses
-    a `linear_ce='rime'` pin under `terms`, as an fp32 head does under `dtype`."""
+    """`LINEAR_CE_OP`'s one gate on a head's form (`chunked._rime_form`; rows 12136, 12457, 20126): a head's
+    predictions take Rime's fused loss (its launch's `best`, each row's first column at its maximum), its
+    loss, log partitions and predictions the chunked XLA program's for a head of exact logits; an excluded
+    column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, keeps the XLA
+    program unnamed and refuses a `linear_ce='rime'` pin under `terms` in the tiled loss, the default whole
+    head's gradient (`chunked._whole_head_terms`) and the fused head loss (`chunked._fused_terms`) alike, as
+    an fp32 head does under `dtype`."""
     x, w, t = _drawn_head(12136, 64, 64, 128)
     scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
     head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
 
-    def loss(head, x=x, **kwargs):
-        return chunked.chunked_cross_entropy(x, head, t, chunks=2, tile=(64, 64), **kwargs)
+    def loss(head, x=x, tile=(64, 64), **kwargs):
+        return chunked.chunked_cross_entropy(x, head, t, chunks=2, tile=tile, **kwargs)
+
+    def whole_gradient(head, **kwargs):
+        return jax.grad(lambda x: jnp.sum(loss(head, x=x, tile=None, **kwargs)[0]))(x)
+
+    def fused(head, **kwargs):
+        return chunked.fused_head_loss(x, head, t, jnp.ones(t.shape, jnp.float32), tile=(64, 64), **kwargs)
 
     with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
         want = loss(head, predict=True)
@@ -59,10 +67,11 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
         found = {(route.kernel, route.refusal.code) for route in unnamed
                  if route.choice == generation.Choice.LINEAR_CE}
         assert found == {("xla", "terms")}, (name, found)
-        with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
-              pytest.raises(selection.KernelRefused) as refused):
-            loss(terms, predict=False, **kwargs)
-        assert refused.value.first.code == "terms", refused.value
+        for way in (loss, whole_gradient, fused):
+            with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
+                  pytest.raises(selection.KernelRefused) as refused):
+                way(terms, predict=False, **kwargs)
+            assert refused.value.first.code == "terms", (name, way.__name__, refused.value)
     wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
     with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
           pytest.raises(selection.KernelRefused) as refused):
@@ -167,10 +176,13 @@ def test_an_explicit_meshs_loss_runs_rimes_launches_beside_the_whole_head(split)
     _assert_each_devices_rows_or_refused(routes, lowered, rows=128, head=(512, 256))
 
 
-def test_a_vocabulary_split_heads_fused_loss_is_refused_and_refuses_its_pin():
-    """A bf16 head whose vocabulary a two-device FSDP mesh splits, its loss taken on each device's columns of
-    the rows (`chunked._vocabulary_split`, row 20110): its fused loss is refused under `sharding`, the
-    shards' chunked XLA program running it with no Rime launch, and a `linear_ce='rime'` pin refuses it."""
+@pytest.mark.parametrize("tile", [(64, 512), None], ids=["tiled", "whole"])
+def test_a_vocabulary_split_heads_fused_loss_is_refused_and_refuses_its_pin(tile):
+    """A bf16 head whose vocabulary a two-device FSDP mesh splits, its loss and gradient taken on each
+    device's columns of the rows (`chunked._vocabulary_split`; rows 20110, 20126), tiled or whole (the LM
+    objective's default head, whose gradient's forward stores its logits, `chunked._whole_head_terms`): its
+    fused loss is refused under `sharding`, the shards' chunked XLA program running it with no Rime launch,
+    and a `linear_ce='rime'` pin refuses it (Rime's fused loss merging the shards' terms is row 20044)."""
     from jax.sharding import NamedSharding
 
     from dew.training import MeshSpec
@@ -180,7 +192,8 @@ def test_a_vocabulary_split_heads_fused_loss_is_refused_and_refuses_its_pin():
     given = (jax.ShapeDtypeStruct((2, 64, 256), jnp.bfloat16, sharding=split),
              jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16, sharding=split),
              jax.ShapeDtypeStruct((2, 64), jnp.int32, sharding=split))
-    traced = jax.jit(functools.partial(_bf16_loss, tile=(64, 512))).trace
+    summed = functools.partial(lambda *operands, tile: jnp.sum(_bf16_loss(*operands, tile=tile)), tile=tile)
+    traced = jax.jit(jax.grad(summed, (0, 1))).trace
     with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
         lowered = traced(*given).lower(lowering_platforms=("cuda",))
     _assert_each_devices_rows_or_refused(routes, lowered, rows=None)

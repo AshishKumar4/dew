@@ -495,15 +495,13 @@ def _forward(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int
     from dew.nn.kernels import linear_ce
 
     # Its selector reads the operands' dtype, a vocabulary shard's columns (`picked`, refused under
-    # `sharding`) and the terms the head computes beyond Rime's loss (refused under `terms`): an unsupported
-    # one keeps this program, or refuses a `linear_ce='rime'` pin (row 20110). Predictions are its launch's
-    # (`best`: each row's first column at its maximum, as `_row_terms` takes them).
-    beyond = tuple(name for name, held in (("excluded column", excluded is not None),
-                                           ("temperature", temperature != 1.0),
-                                           ("column scale", columns.scale is not None),
-                                           ("soft cap", softcap is not None)) if held)
-    ran = linear_ce.fused_linear_ce(flat.astype(operands), table, labels, bias=columns.bias,
-                                    precision=precision, best=predict, vocabulary_split=picked, beyond=beyond)
+    # `sharding`) and the head's form (`_rime_form`, refused under `terms`): an unsupported one keeps this
+    # program, or refuses a `linear_ce='rime'` pin (row 20110). Predictions are its launch's (`best`: each
+    # row's first column at its maximum, as `_row_terms` takes them).
+    ran = linear_ce.fused_linear_ce(
+        flat.astype(operands), table, labels, bias=columns.bias, precision=precision, best=predict,
+        vocabulary_split=picked, beyond=_rime_form(excluded, softcap, temperature != 1.0, columns, precision,
+                                                   stored=False))
     if ran is not None:
         loss, peak, mass, rests, *best = (value.reshape(targets.shape) for value in ran)
         return (loss, best[0] if predict else None, peak + jnp.log(mass)), (peak, mass, rests)
@@ -882,6 +880,20 @@ def _plain_bf16_head(precision, softcap, excluded, temperature: float, columns: 
             and not group and columns.scale is None and columns.bias is None)
 
 
+def _rime_form(excluded, softcap, tempered: bool, columns: _Columns, precision, *,
+               stored: bool) -> tuple[str, ...]:
+    """The terms a head computes that Rime's fused loss does not (`linear_ce.LinearCECase.beyond`), which its
+    one selector refuses under `terms` wherever the head asks it (`_forward`, `_whole_head_terms`,
+    `_fused_terms`): an excluded column, a temperature, a column scale or a soft cap; and where the launch
+    stores the logits the head's backward reads (`linear_ce.head_terms`), a column bias, which those logits
+    hold none of, or a precision other than the bf16 head's (`BF16`), whose rounded logits they are."""
+    terms = (("excluded column", excluded is not None), ("temperature", tempered),
+             ("column scale", columns.scale is not None), ("soft cap", softcap is not None),
+             ("column bias beside its stored logits", stored and columns.bias is not None),
+             ("precision other than the bf16 head's for its stored logits", stored and precision is not BF16))
+    return tuple(name for name, held in terms if held)
+
+
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
                      temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
     """Whether a head's gradients take the template's products a vocabulary tile at a time
@@ -961,12 +973,12 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     """The whole `[tokens, vocab]` product in at least fp32, each row's
     maximum, the sum of exponentials scaled to it and the rest of the row's
     sum scaled likewise (`_row_terms`), and what `_forward` returns of the
-    logits: losses, the top-1 column (None unless `predict`), log Z. A plain
-    bf16 head's (`_plain_bf16_head`) come from the one launch that stores its
-    bf16 logits as it takes its rows' terms of them (`linear_ce.head_terms`),
-    where one is selected, so the logits are written once and never read back
-    whole for their terms (a reduction that took over half the product's time
-    on an H100 at a 248320-word head)."""
+    logits: losses, the top-1 column (None unless `predict`), log Z. They come
+    from the one launch that stores its bf16 logits as it takes its rows' terms
+    of them (`linear_ce.head_terms`) where its selector takes the head's form
+    (`_rime_form`; a vocabulary shard's refused, row 20126), so the logits are
+    written once and never read back whole for their terms (a reduction that
+    took over half the product's time on an H100 at a 248320-word head)."""
     operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
     flat = hidden.reshape(-1, table.shape[1]).astype(operands)
     labels = targets.reshape(-1)
@@ -974,12 +986,12 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     # (`WHOLE_LOGITS`): what a tiled head holds a tile of alone, where the table's cast, its per-token
     # results and its gradients are its own as much as this head's.
     table = table.astype(operands)
-    stored = None
-    if _plain_bf16_head(precision, softcap, excluded, temperature, columns, picked, group):
-        from dew.nn.kernels import linear_ce
+    from dew.nn.kernels import linear_ce
 
-        with jax.named_scope(HEAD_SCOPE):
-            stored = linear_ce.head_terms(flat, table, labels, best=predict)
+    with jax.named_scope(HEAD_SCOPE):
+        stored = linear_ce.head_terms(
+            flat, table, labels, best=predict, vocabulary_split=picked or bool(group),
+            beyond=_rime_form(excluded, softcap, temperature != 1.0, columns, precision, stored=True))
     if stored is not None:
         loss, peak, mass, rest, first, held = stored
         with jax.named_scope(HEAD_SCOPE):
@@ -1272,30 +1284,28 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     """`fused_head_loss`'s per-token terms, a `chunk` of tokens at a time
     against the whole vocabulary, and with `gradients` the loss's gradients
     taken in the same chunk: the states', the head's (fp32 until every chunk
-    is in) and the per-column terms'. A plain bf16 head's chunk the template's
-    launch takes (`linear_ce.head_terms`, selected on the chunk's operands)
-    holds its logits as that launch stores them, bf16, its rows' terms taken in
-    the same launch, and its gradients formed from them by XLA's cotangent and
-    products."""
+    is in) and the per-column terms'. A chunk the template's launch takes
+    (`linear_ce.head_terms`, selected on the chunk's operands and the head's
+    form, `_rime_form`) holds its logits as that launch stores them, bf16, its
+    rows' terms taken in the same launch, and its gradients formed from them by
+    XLA's cotangent and products."""
     count, features = hidden.shape
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
     # Once, not per chunk: every chunk multiplies the same rounded table, a bf16 head's held as bf16, never
     # widened to fp32 beside it (row 18904).
     matrix = table.astype(operands)
-    # A plain bf16 head's chunk may take the template, which each chunk's launch selects on its own operands.
-    templated = gradients and _plain_bf16_head(precision, cap, excluded, temperature, columns)
+    from dew.nn.kernels import linear_ce
+
+    # Each chunk's launch is selected on its own operands and the head's form.
+    form = _rime_form(excluded, cap, temperature != 1.0, columns, precision, stored=True)
 
     def tokens(start, carry, size):
         outputs, d_table, d_columns = carry
         sliced = jax.lax.dynamic_slice_in_dim(hidden, start, size)
         targets = jax.lax.dynamic_slice_in_dim(labels, start, size)
-        given, stored = (sliced.astype(operands) if templated else None), None
-        if given is not None:
-            from dew.nn.kernels import linear_ce
-
-            # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
-            stored = linear_ce.head_terms(given, matrix, targets, best=predict)
+        # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
+        stored = linear_ce.head_terms(sliced.astype(operands), matrix, targets, best=predict, beyond=form)
         if stored is not None:
             loss, peaks, masses, rests, first, held = stored
             log_z = peaks + jnp.log(masses)

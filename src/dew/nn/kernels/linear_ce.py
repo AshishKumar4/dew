@@ -239,15 +239,18 @@ HeadTerms = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None, 
 """`head_terms`' rows' terms, their predictions where asked, and the logits they were taken of."""
 
 
-def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array, *, best: bool) -> HeadTerms | None:
+def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array, *, best: bool,
+               vocabulary_split: bool = False, beyond: tuple[str, ...] = ()) -> HeadTerms | None:
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`fused_linear_ce`'s `logits`): `(loss, peak, mass, rest, first, logits)`, each row's loss, maximum,
     exponentials' sum against it and that sum without the target's column (fp32 `[tokens]`), with `best` its
     first column at its maximum (int32 `[tokens]`, its prediction; else None), and the `[tokens, columns]`
     logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states`
     `[tokens, features]` and the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target
-    column. None where `LINEAR_CE_OP` takes no launch, the caller's own program then the chunk's."""
-    found = fused_linear_ce(states, matrix, targets, precision=BF16_HEAD, logits=True, best=best)
+    column. None where `LINEAR_CE_OP` takes no launch (asked of the head's form as `fused_linear_ce`'s
+    `vocabulary_split` and `beyond`), the caller's own program then the chunk's."""
+    found = fused_linear_ce(states, matrix, targets, precision=BF16_HEAD, logits=True, best=best,
+                            vocabulary_split=vocabulary_split, beyond=beyond)
     if found is None:
         return None
     loss, peak, mass, rest, *first, logits = found
