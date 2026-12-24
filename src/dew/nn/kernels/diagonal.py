@@ -50,9 +50,9 @@ class DiagonalCase:
     group: int
     starts: bool
 
-    def walk(self, sm: str) -> tuple:
-        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`), None where
-        a dtype is none Rime's walk reads."""
+    def walk(self, sm: str) -> tuple | None:
+        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`), None
+        where a dtype is none Rime's walk reads."""
         tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
         if None in tags or len(self.shape) != 3 or 0 in self.shape:
             return None
@@ -112,7 +112,9 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         # A zero state enters as the call's operands vary (`varying_like`).
         held = (state.astype(jnp.float32) if state is not None
                 else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
-        walk = _case(x, g, starts=starts).walk(_rime_rows.target_sm())
+        sm = _rime_rows.target_sm()
+        walk = None if sm is None else _case(x, g, starts=starts).walk(sm)
+        assert walk is not None, "Rime's walk runs where its planner admitted the call (`RIME_DIAGONAL`)"
         return _rime_scan(x, g, held, None if starts is None else jnp.asarray(starts, jnp.int32),
                           _rime_rows.diagonal_span(*walk))
 

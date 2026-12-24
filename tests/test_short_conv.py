@@ -398,11 +398,11 @@ def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
 
 
 def test_rwkv4s_channel_walk_spans_are_as_long_as_their_checkpoints_fit():
-    """RWKV4's channel walk over a row of 8,192 tokens and 4,096 channels on an H100 walks the spans its waves
-    finish soonest at among those whose checkpoints its backward keeps a turn fit each resident program's share
-    of a multiprocessor's shared memory (`walks.walk`), past the 128 tokens that once capped them; its training
-    step, its template named and compiled for an H100 (compile-only), holds that memory and spills nothing
-    (`mosaic_failures`)."""
+    """RWKV4's channel walk over a row of 8,192 tokens and 4,096 channels on an H100 walks the spans its
+    waves finish soonest at among those whose checkpoints its backward keeps a turn fit each resident
+    program's share of a multiprocessor's shared memory (`walks.walk`), past the 128 tokens that once capped
+    them; its training step, its template named and compiled for an H100 (compile-only), holds that memory
+    and spills nothing (`mosaic_failures`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 

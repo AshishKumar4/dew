@@ -447,8 +447,8 @@ def _short_conv_plain(x, taps, bias):
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_diagonal_scan_holds_its_orders(taken):
-    """Two spans of HGRN, each log decay serving a group of 32 channels (a preconditioned key head's), with each
-    token and the final state checked against a token walk."""
+    """Two spans of HGRN, each log decay serving a group of 32 channels (a preconditioned key head's), with
+    each token and the final state checked against a token walk."""
     def draw(seed, scale):
         x, g, state = normal_draw(1453 + 4096 * seed, (2, 70, 128), (2, 70, 4), (2, 128))
         primals = (x * scale, -jax.nn.softplus(-(g + 2.0)), state * scale)
@@ -504,9 +504,9 @@ def test_the_wkv4_scans_pullback_sums_as_its_primals_forms():
 
 @functools.cache
 def _channel_arms(scan_fn, choice, named: str):
-    """The channel walks share the native matrix's token oracles, each walk its `named` kernel (Rime's diagonal
-    walk, its composites' meaning off a GPU; the template's WKV walk, interpreted). Include each final state
-    in the same loss as the outputs, one token per field of the carry."""
+    """The channel walks share the native matrix's token oracles, each walk its `named` kernel (Rime's
+    diagonal walk, its composites' meaning off a GPU; the template's WKV walk, interpreted). Include each
+    final state in the same loss as the outputs, one token per field of the carry."""
     from walk_matrix import TRUTHS
 
     def joined(out, final):
