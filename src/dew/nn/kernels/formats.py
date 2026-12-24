@@ -1272,11 +1272,17 @@ def window_planes(weights: jax.Array | np.ndarray, layout: WindowLayout = WINDOW
 def window_weights(words, meta, dtype=jnp.bfloat16,
                    layout: WindowLayout = WINDOW) -> jax.Array:
     """The `Bf16Window` codec's matrix `[..., depth, width]` in `dtype` from its planes at `layout`
-    (`window_planes`'), each weight its stored bits again, a bit operation a weight, traced or not, each
-    plane's words unpacked into its depths' order by shifts and reshapes alone (`WindowLayout.unpacked`).
-    It reads no index: a gather by the planes' staged orders, the decode before it, read an index a weight
-    beside two uint32 planes the matrix's size, and ran far behind their bfloat16 product on an A100 for
-    Qwen3-4B's gate and up projections (row 13647)."""
+    (`window_planes`'): its weights as they lie (`window_values`) turned depth-major."""
+    return jnp.swapaxes(window_values(words, meta, layout), -1, -2).astype(dtype)
+
+
+def window_values(words, meta, layout: WindowLayout = WINDOW) -> jax.Array:
+    """The `Bf16Window` codec's weights in bfloat16 as its planes lie (`[..., width, depth]`, K-major), each
+    weight its stored bits again, a bit operation a weight, traced or not, each plane's words unpacked into
+    its depths' order by shifts and reshapes alone (`WindowLayout.unpacked`). It reads no index: a gather by
+    the planes' staged orders, the decode before it, read an index a weight beside two uint32 planes the
+    matrix's size, and ran far behind their bfloat16 product on an A100 for Qwen3-4B's gate and up
+    projections (row 13647)."""
     words, meta = (jnp.asarray(plane, jnp.uint32) for plane in (words, meta))
     *lead, width, count = words.shape
     groups = count // layout.words
@@ -1288,8 +1294,7 @@ def window_weights(words, meta, dtype=jnp.bfloat16,
     held = window_bits(byte, offset, words4[..., layout.base_word, None],
                        tuple(words4[..., word, None] for word in layout.escape_words))
     stored = held.astype(jnp.uint16).reshape(*lead, width, groups * layout.group)
-    values = jax.lax.bitcast_convert_type(stored, jnp.bfloat16)
-    return jnp.swapaxes(values, -1, -2).astype(dtype)
+    return jax.lax.bitcast_convert_type(stored, jnp.bfloat16)
 
 
 @jax.tree_util.register_dataclass
@@ -1374,9 +1379,9 @@ class Bf16Window(_Packed):
         return window_weights(self.words, self.meta, dtype)
 
     def stage_values(self) -> jax.Array:
-        """Its weights in bfloat16 as its words lie (`[..., width, depth]`, K-major), which a product reads
-        transposed (`gemm.decoded_product`)."""
-        return jnp.swapaxes(self.decoded(jnp.bfloat16), -1, -2)
+        """Its weights in bfloat16 as its words lie (`[..., width, depth]`, K-major, `window_values`), which
+        a product reads transposed (`gemm.decoded_product`)."""
+        return window_values(self.words, self.meta)
 
 
 def window_bits(byte: jax.Array, offset: jax.Array, base: jax.Array, escape_words: tuple) -> jax.Array:
