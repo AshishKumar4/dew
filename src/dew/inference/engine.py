@@ -34,7 +34,7 @@ from flax.core import FrozenDict
 from jax.sharding import NamedSharding, PartitionSpec
 
 from dew import _cache
-from dew._coordination import agreed, agreed_values, agreeing_apart, stop_at_exit
+from dew._coordination import agreed, agreed_values, agreeing_apart, finish_at_exit, stop_at_exit
 from dew.batch import Variables
 from dew.distributed.held_rows import NO_TABLES, HeldRows, held_past, padded_leaf
 from dew.distributed.regions import in_order, moved, on_every_host, read_by
@@ -444,7 +444,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
     Over several processes it agrees in `stream` where one is named (`agreeing_apart`), as the server's steps
     agree beside it; every process starts a stream's work alike, and work that fails on one fails on each
     (`agreed`), so none serves by what its peers lack. The process's exit waits for work still running
-    (`stop_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
+    (`finish_at_exit`), as for any program's compile begun beside its caller (`options.compiling`). The thread
     and the future its outcome settles."""
     from dew.nn.kernels.templates.compiling import Behind, behind
 
@@ -467,7 +467,7 @@ def compiled_behind[T](context: Callable[[], contextlib.AbstractContextManager],
             withdraw()
 
     thread = threading.Thread(target=carried.run, args=(compiled,), name=name, daemon=True)
-    withdraw = stop_at_exit(thread, said, timeout=None)
+    withdraw = finish_at_exit(thread, said)
     thread.start()
     return thread, settled_by
 

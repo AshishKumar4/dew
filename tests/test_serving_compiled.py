@@ -2,8 +2,10 @@
 weights, and which stored picks and refusals they take."""
 
 import contextlib
+import dataclasses
 import functools
 import itertools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -19,8 +21,10 @@ from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
-from dew.nn.kv_cache import leaf_name
+from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
+from dew.nn.sharding import whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
 
@@ -33,8 +37,9 @@ def on_gpus(target: str, devices: int = 1):
     sharding = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
-        return jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding), tree)
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=sharding.with_memory_kind("pinned_host") if on_host(leaf)
+            else sharding), tree)
 
     return mesh, sharding, placed
 
@@ -58,19 +63,22 @@ def step_rest(server: Server) -> tuple:
     return held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
 
 
-def admitting_compiled(server: Server, target: str) -> jax.stages.Compiled:
-    """`server`'s step that admits a prompt piece of up to 128 tokens, compiled for `target`."""
+def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax.stages.Compiled:
+    """`server`'s step that admits a prompt piece of up to 128 tokens, or the one that admits none, compiled
+    for `target`."""
     mesh, _, placed = on_gpus(target)
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
     with compiling_for(target, mesh):
         formats, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
-            serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
-            server.sizes.whole]})[0]
-        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
+            serving_kernel.state_shardings(
+                mesh, shapes, offloaded=any(map(on_host, jax.tree.leaves(shapes)))), None, *rest)
+        programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        size, held = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)), server.sizes.whole
+        (call,) = (server.programs.admitting_calls({size: [held]}) if admitting
+                   else [server.programs.decoding_call(held)])
+        compiled, _ = serving_kernel.settled_executable(programs[admitting].executable, (
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
     return compiled
@@ -85,13 +93,92 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
                          admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
     # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
-    (module,) = hlo.compiled_modules(admitting_compiled(server, target))
+    (module,) = hlo.compiled_modules(step_compiled(server, target))
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
              for each in ops}
     table = (4, (5, 1024))  # XLA's S32 (`PrimitiveType`) of five rows' 1024 slots
     launches = [call for call in ops if (call.custom_call_target or "").startswith("mosaic_gpu")]
     assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
+
+
+@pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
+def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(target):
+    """A server's decoding step that drafts and verifies blocks of four over 16-key pages, compiled for
+    `target`: its verify's queries read the pool through their rows' table, and nothing in the step gathers
+    the keys or values of every row (row 19915: each layer copied them, and sorted each slot's document to
+    find which a query sees). Nor does it copy a pool of pages to hold it as it was before the draft wrote
+    them. It writes the tokens a row keeps into its history once, where no criterion reads one between."""
+    from dew.sampling import Speculative
+
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=1)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          initialized(decoder, jnp.ones((1, 4), jnp.int32)))
+    policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))
+    server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
+                              cache=PagedKV(page_size=16, prefix_cache=False))
+    (module,) = hlo.compiled_modules(step_compiled(server, target, admitting=False))
+    slots = 4 * 1024
+    least = {"sort": slots, "gather": slots * decoder.num_kv_heads * decoder.head_dim}
+    copied = [(each.name, tuple(part.dimensions)) for each in hlo.instructions(module) if each.opcode in least
+              for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+              if math.prod(part.dimensions) >= least[each.opcode]]
+    assert not copied, copied
+    written = [each.name for each in hlo.instructions(module)
+               if each.opcode == "scatter" and tuple(each.proto.shape.dimensions) == (4, 2 * 1024)]
+    assert 0 < len(written) <= 2, written
+    pools = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in ("cached_key", "cached_value")}
+    kept = [each.name for each in hlo.instructions(module)
+            if each.opcode == "copy" and tuple(each.proto.shape.dimensions) in pools]
+    assert pools and not kept, (pools, kept)
+
+
+@pytest.mark.parametrize("admitting", [False, True], ids=["decoding", "admitting"])
+def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting):
+    """A server over weights loaded on the host, whose runs of like layers its steps scan, compiled for an
+    H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
+    loop's own counter. By an index fetched from an array each layer's page pool was copied out every step,
+    however few tokens the step drew (row 19928). Nor does the loop over its layers write their cursors or
+    page tables, one for them all, which each layer sliced out and wrote back."""
+    decoder = wide_decoder(num_layers=3, max_seq_len=1024)
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
+    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,
+                              admission=1, cache=PagedKV(page_size=16, prefix_cache=False))
+    banks = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in ("cached_key", "cached_value")}
+    assert banks and all(shape[0] == 3 for shape in banks), banks
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm90", admitting=admitting))
+    every = list(hlo.instructions(module))
+    fused = {name for each in every if each.opcode == "fusion" for name in each.called}
+    layers = {math.prod(shape[1:]) for shape in banks}
+    copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
+              and each.opcode in ("copy", "dynamic-slice", "fusion")
+              for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+              if math.prod(part.dimensions) in layers]
+    assert not copied, copied
+    alike = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in (CURSOR, TABLE)}
+    bodies = {name for each in every if each.opcode == "while" for name in each.called
+              if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
+    assert bodies and alike
+    written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
+               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+               if tuple(part.dimensions) in alike]
+    assert not written, written
+
+
+def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100():
+    """A server over loaded weights whose cache lies in host memory (`KVCache.offloaded`), its step compiled
+    for an H100: each layer's keys and values are brought over by the scan's own index, behind the barrier
+    that keeps them a layer's slice, by the count the loop carries XLA failed to compile it."""
+    decoder = wide_decoder(num_layers=3)
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
+    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=2, capacity=256,
+                              cache=DenseKV(KVCache(offloaded=True)))
+    assert any(on_host(leaf) for leaf in jax.tree.leaves(server.cache))
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm90", admitting=False))
+    assert any(each.opcode == "while" for each in hlo.instructions(module))
 
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
@@ -102,7 +189,7 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    (module,) = hlo.compiled_modules(admitting_compiled(server, "sm80"))
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm80"))
     assert any((each.custom_call_target or "").startswith("mosaic_gpu")
                for each in hlo.instructions(module))
 
@@ -182,6 +269,51 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
 
 
 # --- stored picks and refusals ------------------------------------------------------------------------------
+
+def test_a_prefill_states_the_rows_it_leaves_with_no_trace_of_its_own():
+    """The rows a prefill on a mesh of its own leaves, whose shapes the step that seats them compiles from:
+    its lowering states them, in the block that compiles both, and then its executable (`Dispatched.left`), so
+    its function is traced once. Each size of an admission traced the model again for them."""
+    traced = []
+
+    def prefill(weights, rows, settled=False):
+        traced.append(settled)
+        return {"rows": rows @ weights, "first": rows[:, 0]}
+
+    shapes = jax.ShapeDtypeStruct((4, 8), jnp.float32), jax.ShapeDtypeStruct((2, 4), jnp.float32)
+    program = serving_kernel.Dispatched(options.answering(prefill, static_argnums=(2,)), varying=(1,))
+    with options.compiled_together():
+        beside = program.left(*shapes)
+    program.prepared(*shapes)
+    for left in (beside, program.left(*shapes)):
+        assert {name: leaf.shape for name, leaf in left.items()} == {"rows": (2, 8), "first": (2,)}
+    assert traced == [True]
+
+
+class Unread:
+    """A compile that holds no executable, a compile-only client's, so none of its settled reads is known."""
+
+    def runtime_executable(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(("learns", "stated"), [(True, [True, False, False]),
+                                                (False, [True, False, True, False])], ids=["alone", "pooled"])
+def test_a_step_refused_its_settled_reads_has_the_next_of_its_kind_compile_once(learns, stated):
+    """Two steps of a server's kind whose compile stating their weights settled is refused: the second
+    compiles once, stating none, but on a server over several processes, whose compiles must not hang on
+    which ended first."""
+    refused, tried = Unread(), []
+
+    def compiled(settled: bool) -> Unread:
+        tried.append(settled)
+        return refused
+
+    settling = serving_kernel.Settling(learns=learns)
+    for _ in range(2):
+        assert serving_kernel.settled_executable(compiled, (), settling=settling) == (refused, False)
+    assert tried == stated
+
 
 def carried(compiled) -> set[tuple[str, str | None]]:
     """The kernels an executable carries, each with the launch it was made for."""
