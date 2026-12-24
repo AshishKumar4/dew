@@ -1136,9 +1136,9 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     stored.store(request, artifact)
     assert stored.lookup(request) == artifact
     assert stored.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None
-    # Keyed by the devices its operands are placed on, once, never by the mesh around its launch: an operand
-    # on a mesh of other axes (a lowering worker's own), or made outside any (a grouped GEMM's constant group
-    # table), reads it; operands placed on another GPU's do not (row 17284).
+    # Keyed by what its module is made for (its inputs' architecture, below), never the devices or the mesh
+    # its operands name: an operand on a mesh of other axes (a lowering worker's own), made outside any (a
+    # grouped GEMM's constant group table) or typed on another GPU's devices reads it (rows 17284, 19820).
     def placed(aval, mesh):
         return aval.update(sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
 
@@ -1148,7 +1148,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     for operand in (placed(first, launch_mesh("sm90")), placed(first, jax.sharding.AbstractMesh((), ()))):
         assert stored.lookup(dataclasses.replace(request, in_shapes=(operand, *rest))) == artifact
     elsewhere = tuple(placed(aval, launch_mesh("sm100")) for aval in request.in_shapes)
-    assert stored.lookup(dataclasses.replace(request, in_shapes=elsewhere)) is None
+    assert stored.lookup(dataclasses.replace(request, in_shapes=elsewhere)) == artifact
     sized = terms.plain_key(first)
     with terms.unsized():
         assert sized is not None and terms.plain_key(first, sized=True) == sized

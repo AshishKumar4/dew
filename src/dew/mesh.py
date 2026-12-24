@@ -276,19 +276,26 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
     (rows 12224, 19014). The mesh axes that split `axis` move onto dimension `onto`, after those splitting
     it already, where together they divide it (one all-to-all, each device keeping its share of the work,
     row 12225), else are gathered."""
+    target = whole_along_placement(x, axis, onto)
+    return x if target is None else jax.sharding.reshard(x, target)
+
+
+def whole_along_placement(x, axis: int, onto: int | None = None) -> jax.sharding.NamedSharding | None:
+    """The placement `whole_along` reshards `x` to, read from its type alone (`x` an array or its abstract
+    value, `jax.ShapeDtypeStruct`): None where no Explicit axis splits dimension `axis`, nothing to move."""
     placed = explicit_placement(jax.typeof(x))
     if placed is None or not (spec_axes(placed.spec) & set(placed.mesh.explicit_axes)):
-        return x
-    entries = list(spec_partitions(placed.spec, x.ndim))
+        return None
+    ndim = len(x.shape)
+    entries = list(spec_partitions(placed.spec, ndim))
     if entries[axis] is None:
-        return x
+        return None
     moved, entries[axis] = mesh_axes(entries[axis]), None
     if onto is not None:
         joined = (*mesh_axes(entries[onto]), *moved)
         if x.shape[onto] % math.prod(placed.mesh.shape[name] for name in joined) == 0:
             entries[onto] = joined[0] if len(joined) == 1 else joined
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
-        placed.mesh, with_partitions(placed.spec, tuple(entries))))
+    return jax.sharding.NamedSharding(placed.mesh, with_partitions(placed.spec, tuple(entries)))
 
 
 def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None = None) -> jax.Array:

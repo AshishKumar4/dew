@@ -525,10 +525,35 @@ TERMS = 16
 """The most terms a small product under a tile's rows sums one by one (a read's knots, an adapter's rank)."""
 
 
+TOKEN_AXES = ("activation_batch", "activation_length")
+"""The logical axes a product's tokens lie along, their batch's then their positions' (`sharding.RESIDUAL`'s
+leading two): what places them on a mesh's automatic axes no type of theirs states (`token_rows`)."""
+
+
+def token_rows(x: jax.Array, trailing: int = 0) -> int:
+    """The rows a device holds of `x`'s tokens, its axes before its `trailing` ones, which its products launch
+    over: their count where no mesh splits them, else its share as they are placed
+    (`sharding.placed_on_mesh`): each axis's Explicit axes as its type states them, and the automatic axes
+    their logical axes place them on (`TOKEN_AXES`), as every activation's are."""
+    from dew.mesh import mesh_axes
+
+    from ..sharding import automatic_axes, placed_on_mesh, spec_partitions, typed_mesh
+
+    lead = x.ndim - trailing
+    with typed_mesh(x):
+        if not automatic_axes():
+            return math.prod(x.shape[:lead])
+        mesh = jax.sharding.get_abstract_mesh()
+        spec = placed_on_mesh(x, (*TOKEN_AXES, *(None,) * lead)[:lead])
+        return math.prod(extent // math.prod(mesh.shape[name] for name in mesh_axes(entry))
+                         for extent, entry in zip(x.shape[:lead], spec_partitions(spec, lead), strict=True))
+
+
 def under_a_tile(rows: int) -> bool:
     """Whether a product of `rows` on the GPU the call is chosen for fills less than one tile of its tensor
     cores, a warp's product (`targets.WARP_PRODUCT_ROWS`, of a target issuing `mma.sync`), which a launch
-    would pad: a decode step's few. Its rows and its target decide it, no kernel a call names for others."""
+    would pad: a decode step's few, each device's (`token_rows`). Its rows and its target decide it, no
+    kernel a call names for others."""
     return (generation.backend() == "gpu" and "mma.sync" in generation.gpu_target().architecture.issuers
             and rows < targets.WARP_PRODUCT_ROWS)
 
@@ -537,17 +562,18 @@ def small_product(subscripts: str, rows: jax.Array, matrix: jax.Array, *, precis
                   dtype=None, tokens: int | None = None) -> jax.Array:
     """`jnp.einsum(subscripts, rows, matrix)` of a small matrix no layer projects (a router's, a loop read's
     adapter's), one or a stack the same rows read (`'...d,rdk->...rk'`), the contracted axes in one order in
-    both. Under a tile's rows on a GPU (`under_a_tile`; `tokens` of them where a table's rows
-    are fewer) it is the reduction it means, summed in at least float32, into which XLA fuses what forms its
-    operands, or its few `TERMS`' sum: a launch reads them written and pads its rows. Elsewhere, and where the
-    call or its run states a dot algorithm that rounds the operands (`exact_products`) or an Explicit axis
-    splits the matrix, which may split the rows too and only a contraction takes on two axes, it is that
-    einsum, at `precision` or in the compute `dtype` a layer names (`computed_einsum`)."""
+    both. Under a tile's rows on a GPU (`under_a_tile`, a device's `token_rows`; `tokens` of them where a
+    table's rows are fewer) it is the reduction it means, summed in at least float32, into which XLA fuses
+    what forms its operands, or its few `TERMS`' sum: a launch reads them written and pads its rows.
+    Elsewhere, and where the call or its run states a dot algorithm that rounds the operands
+    (`exact_products`) or an Explicit axis splits the matrix, which may split the rows too and only a
+    contraction takes on two axes, it is that einsum, at `precision` or in the compute `dtype` a layer names
+    (`computed_einsum`)."""
     first, second = subscripts.split("->")[0].replace("...", "").split(",")
     extents = dict(zip(second, matrix.shape[-len(second):], strict=True))
     depth = math.prod(extents[name] for name in second if name in first)
     compute = jnp.result_type(rows, matrix) if dtype is None else jnp.dtype(dtype)
-    if not (under_a_tile(rows.size // depth if tokens is None else tokens)
+    if not (under_a_tile(token_rows(rows, len(first)) if tokens is None else tokens)
             and exact_products(precision, compute) and explicit_spec(matrix) is None):
         return (float32_einsum(subscripts, rows, matrix, precision=precision) if dtype is None
                 else computed_einsum(subscripts, rows, matrix, dtype=dtype))
