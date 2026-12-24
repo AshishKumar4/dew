@@ -333,11 +333,11 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
     sinks = jnp.zeros((4,), jnp.float32)
 
     def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, qq, docs, snk):
-        o3, lse3 = composites.attention(
+        o3, lse3, lse_tail3 = composites.attention(
             q3i, k3i, v3i, direction="forward", mask="causal", scale=0.125, softcap=30.0)
         d3 = jnp.sum(o3 * o3, axis=-1)
         dq3, dk3, dv3 = composites.attention(
-            q3i, k3i, v3i, o3.astype(q3i.dtype), lse3, d3, jnp.zeros_like(o3),
+            q3i, k3i, v3i, o3.astype(q3i.dtype), lse3, lse_tail3, d3, jnp.zeros_like(o3),
             direction="backward", mask="causal", scale=0.125, softcap=30.0)
         od, lsed = composites.attention_decode_direct(
             q4i, k4i, v4i, lens, sinks=snk, scale=0.125, softcap=50.0)

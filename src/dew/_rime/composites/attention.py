@@ -61,12 +61,13 @@ def _attention_decomp(*operands: jax.Array, direction: str, mask: str, scale: fl
     cap = softcap_val if softcap else None
     q, k, v = operands[0], operands[1], operands[2]
     if direction in ("forward", "fwd"):
-        return _attention_prefill_fwd_f32(
+        out, lse = _attention_prefill_fwd_f32(
             q, k, v, scale=scale, mask=mask, window_size=window_size, softcap=cap,
         )
-    # Backward operands: (Q, K, V, dO, LSE, D, dQ_init) -> (dQ, dK, dV) in f32.
+        return out, lse, jnp.zeros_like(lse)
+    # Backward operands: (Q, K, V, dO, LSE, LSE_tail, D, dQ_init) -> (dQ, dK, dV) in f32.
     dout = operands[3].astype(jnp.float32)
-    dq_init = operands[6].astype(jnp.float32)
+    dq_init = operands[7].astype(jnp.float32)
 
     def fwd_o(qi: jax.Array, ki: jax.Array, vi: jax.Array) -> jax.Array:
         return _attention_prefill_fwd_f32(
