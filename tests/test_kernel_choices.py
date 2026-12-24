@@ -199,3 +199,35 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
                                  "program")
     compiled_by_xla = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles")
     assert compiled_by_xla.kernel == "mosaic"
+
+
+def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gemm(monkeypatch):
+    """A call placed on Rime's plugin in a process whose default backend is another reads its GPU's
+    generation, as one on XLA's CUDA backend does; a GEMM's fused epilogue and prologue, which run in Rime's
+    grouped GEMM, and an adapter's joined product, which runs the GEMM's own selection, are taken there.
+    Where the process opened both CUDA lowerings, each platform's branch of a kernel's call chooses for its
+    own compiler, whatever the call is placed on."""
+    import jax
+    import jax.numpy as jnp
+    from jax._src import xla_bridge
+
+    from dew.nn.kernels import fused_gemm, low_rank, selection
+
+    class RimeDevice:
+        """A device of Rime's PJRT plugin for CUDA, a B200, as a call's placement reads it."""
+
+        platform = "rime_cuda"
+        compute_capability = "10.0"
+
+    with jax.default_device(RimeDevice()):
+        assert generation.device_generation() == "sm100"
+        for stage in (fused_gemm.EPILOGUE, fused_gemm.PROLOGUE):
+            assert selection.decided(stage, fused_gemm.Tiling(())).kernel == "fused"
+        adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
+        assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"
+    opened = {platform: None for platform in ("cpu", "cuda", "rime_cuda")}
+    monkeypatch.setattr(xla_bridge, "backends", lambda: opened)
+    branches = generation.lowered_by_each(lambda: generation.xla_lowers())
+    assert {platform: branch() for platform, branch in branches.items()} == {"cuda": True, "rime_cuda": False}
+    with jax.default_device(RimeDevice()):
+        assert branches["cuda"]() and not generation.xla_lowers()
