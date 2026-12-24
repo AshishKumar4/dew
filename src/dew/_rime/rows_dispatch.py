@@ -6,13 +6,13 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import NotRequired, Protocol
 
 import jax
 import jax.numpy as jnp
 import rime as _rime
 from jax.typing import DTypeLike
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import TypedDict
 
 from dew._rime import composites
 from dew._rime.composites.common import _IO_DTYPE_TAGS

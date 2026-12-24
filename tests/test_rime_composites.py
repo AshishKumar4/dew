@@ -1501,8 +1501,9 @@ def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_low
 @COMPILES_ON_CPU
 def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_and_a_fold():
     """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
-    `rime.recurrence_step_staged` launch of that token, its gates, conv, update and gated norm in it, as a
-    staged call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to
+    `rime.recurrence_step_staged` launch of that token, its gates, conv, update and gated norm in it, its
+    state written once (a token's last its only), as a staged call keeping each token's state steps its
+    three (`recurrence._rime_staged`), each compiled to
     Rime's native kernel, unspilled, and to no other GPU launch: its gates formed from their pre-activations
     in it (row 19765: formed before it, they took launches of their own). A staged call keeping its last
     state alone (a verify's, `last`) steps its tokens in Rime's launch too, its state and history written
@@ -1527,14 +1528,14 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
     hooks, token = _fused_decode_operands(None)
     _, call = _fused_decode_operands(3)
     rows, channels = token.token.shape
-    for stepped, operands, count in (
-            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1),
-            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3)):
+    for stepped, operands, count, state in (
+            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1, token.state.shape),
+            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3, (3, *token.state.shape))):
         lowered = lowered_for(stepped, (operands,), "sm103")
         calls = kernel_calls(lowered)
         ((reads, writes),) = staged(calls)
         assert ((rows, count, channels), "bf16") in reads, reads
-        assert (count, *token.state.shape) in {shape for shape, _ in writes}, writes
+        assert state in {shape for shape, _ in writes}, writes
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         compiled = lowered.compile()
         native = [each for each in assembled.binaries(compiled)

@@ -1171,11 +1171,11 @@ def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtyp
 
     given = read(hooks, operands)
     active = None if operands.active is None else jnp.asarray(operands.active, bool)
-    results = composites.recurrence_step_staged(
+    written = composites.recurrence_step_staged(
         *_staged_operands(hooks, given, active, outputs=outputs),
         meaning=functools.partial(_staged_meaning, hooks), **form.attrs())
     del dtype  # The tokens' own, as its form states (`_rime_staged_form`).
-    out, (states, *histories) = (results[0], results[1:]) if outputs else (None, results)
+    out, (states, *histories) = (written[0], written[1:]) if outputs else (None, written)
     return out, histories[0] if histories else None, states
 
 
@@ -1239,7 +1239,7 @@ def _staged_meaning(hooks: Hooks, *operands: jax.Array, has_active: bool, last_o
     if last_only:
         state, held = state[-1], None if held is None else held[-1]
     kept = (state,) if held is None else (state, held)
-    return (out, *kept) if has_output else kept
+    return kept if out is None else (out, *kept)
 
 
 def _tokened(operands: Step) -> Step:
