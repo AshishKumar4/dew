@@ -648,8 +648,10 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
         tokens = None if any(counts[1] < 0 for counts in pooled) else [
             sum(counts[1] for counts in pooled), sum(counts[2] for counts in pooled)]
         if scored and warm:
-            # The reduction compiles here; a part of the split's loss is no score to check.
-            for sums in (loss_sums, *(sums for _, sums in passes.values())):
+            # The reduction compiles here; a part of the split's loss is no score to check. Each depth any
+            # process reported, as the scores read them: every rank enters each read home (`reduced`).
+            depths = _agreed_depths(passes)
+            for sums in (loss_sums, *(passes.get(depth, (None, _LossSums()))[1] for depth in depths)):
                 sums.reduced(objective, mesh)
         elif scored:
             scores = _finalized(metrics, summaries, split=split, root=root)

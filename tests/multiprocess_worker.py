@@ -2064,12 +2064,16 @@ def mode_whole_validation(args) -> dict:
             "compiled_while_scoring": scored}
 
 
-def mode_host_depths(args) -> dict:
+def mode_host_depths(args, *, warm: bool = False) -> dict:
     """The scores `depth_reports` names on this pool, each process's pass over its own devices, its loss
-    asked."""
+    asked, warm or scored."""
     from test_whole_validation import depth_reports
 
-    return {"scores": depth_reports(MeshSpec().build(jax.local_devices()), loss=True)}
+    return {"scores": depth_reports(MeshSpec().build(jax.local_devices()), loss=True, warm=warm)}
+
+
+def mode_host_depths_warm(args) -> dict:
+    return mode_host_depths(args, warm=True)
 
 
 def mode_host_fields(args) -> dict:
@@ -2218,7 +2222,7 @@ MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
          "overfull_straddled": mode_overfull_straddled,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
-         "host_depths": mode_host_depths,
+         "host_depths": mode_host_depths, "host_depths_warm": mode_host_depths_warm,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,
          "packed_fit": mode_packed_fit, "reads": mode_reads, "placed_bank": mode_placed_bank,

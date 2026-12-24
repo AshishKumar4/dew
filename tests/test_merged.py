@@ -483,7 +483,6 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
 
     # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins, in-process refusals,
     # persisted certification verdicts (zero in-process refusals), and explicit exhaustion (`None`).
-    from dew._rime import facts as cost
     from dew.nn import programs
     from dew.nn.kernels import tuning, verdict_store
     from dew.nn.kernels.templates import assembled, refusals, report
@@ -492,11 +491,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     alt_block = 64 if base_block == 128 else 128
     alt_work, _, _ = merged._block_work(launch, alt_block, mosaic, "tcgen05", None)
     alt_warps = float(merged.merged_mosaic.THREADS // merged.mgpu_utils.WARP_SIZE)
-    alt_cand = merged._candidate_for_block(
-        launch, alt_block, mosaic, "tcgen05", None,
-        calibrated=cost.calibration_active(mosaic, "rows"), warps=alt_warps)
-    alt_analytical = merged._candidate_for_block(
-        launch, alt_block, mosaic, "tcgen05", None, calibrated=False, warps=alt_warps)
+    alt_cand = merged._candidate_for_block(launch, alt_block, mosaic, "tcgen05", None, warps=alt_warps)
     with generation.assumed(mosaic):
         traced = jax.make_jaxpr(lambda p, s: merged.merged_padded(
             SPECS["fold"], p, s, queries=1, width=128))(launch.padded, launch.stacked).jaxpr
@@ -504,7 +499,6 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     with tuning.pinned({merged.MergedPadded: merged.MergeConfig(alt_block)}):
         assert merged.launch_work(eq, mosaic) == alt_work
         assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
-        assert merged.priced_launch(launch, mosaic, calibrated=False) == alt_analytical.seconds
     with generation.assumed(mosaic):
         op = merged._mosaic_op(launch, mosaic)
         ba = op.bind(launch.padded, launch.stacked, ())
@@ -757,7 +751,9 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             work, launched = fresh
             assert work.span == float(pass_count * chunks), (target_name, slices, work.span)
             launch = launch_of(slices)
-            quoted = merged.priced_launch(launch, target, calibrated=False)
+            selected = merged._selected_candidate(launch, target, merge=None)
+            assert selected is not None, (target_name, slices)
+            quoted = cost.launch_seconds(selected.work, selected.programs, target)
             assert quoted is not None and quoted > 0.0, (target_name, slices, quoted)
             quotes[slices] = quoted
             # Dependent waited-copy / slot-path chains must actively contribute to `launch_seconds`
