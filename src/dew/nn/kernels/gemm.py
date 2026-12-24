@@ -972,16 +972,19 @@ def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: ja
     words, scales = (jax.lax.stop_gradient(as_groups(field)) for field in (words, scales))
     rows = rows.astype(jnp.bfloat16)
     if dense:
-        return rime.gemm(rows, words[0], scales[0], output_dtype=jnp.float32,
+        made = rime.gemm(rows, words[0], scales[0], output_dtype=jnp.dtype(jnp.float32),
                          prologue_b=_nvfp4_read(grouped=False), prologue_b_packing=NVFP4_PACKING)
-    if first is not None:
-        scales = jax.lax.dynamic_slice_in_dim(scales, first, sizes.shape[0])
-    offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
-    tables = () if gather is None else (gather.astype(jnp.int32),)
-    return rime.grouped_gmm(rows, words, offsets, *tables, scales, output_dtype=jnp.float32,
-                            gather_mode='gathered_rows' if tables else 'none',
-                            prologue_b=_nvfp4_read(grouped=True), prologue_b_packing=NVFP4_PACKING,
-                            first=None if first is None else jnp.reshape(first, (1,)))
+    else:
+        if first is not None:
+            scales = jax.lax.dynamic_slice_in_dim(scales, first, sizes.shape[0])
+        offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
+        tables = () if gather is None else (gather.astype(jnp.int32),)
+        made = rime.grouped_gmm(rows, words, offsets, *tables, scales, output_dtype=jnp.dtype(jnp.float32),
+                                gather_mode='gathered_rows' if tables else 'none',
+                                prologue_b=_nvfp4_read(grouped=True), prologue_b_packing=NVFP4_PACKING,
+                                first=None if first is None else jnp.reshape(first, (1,)))
+    assert isinstance(made, jax.Array), "an unpaired product has one output"
+    return made
 
 
 def rime_refusal(launch: Callable, operands: tuple) -> str | None:

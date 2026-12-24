@@ -40,13 +40,18 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
     from dew._rime import composites as rime
 
     rows = rows if read.rows is not None else rows.astype(jnp.bfloat16)
-    words, *sides = (jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides))
+    banks = [jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides)]
     reads = {'prologue_a': read.rows, 'prologue_b': read.program(grouped=not dense),
              'prologue_b_packing': read.packing}
     if dense:
-        return rime.gemm(rows, words[0], *(side[0] for side in sides), output_dtype=jnp.float32, **reads)
-    offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
-    return rime.grouped_gmm(rows, words, offsets, *sides, output_dtype=jnp.float32, **reads)
+        made = rime.gemm(rows, banks[0][0], *(bank[0] for bank in banks[1:]), output_dtype=jnp.dtype(jnp.float32),
+                         **reads)
+    else:
+        offsets = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(sizes.astype(jnp.int32))])
+        made = rime.grouped_gmm(rows, banks[0], offsets, *banks[1:], output_dtype=jnp.dtype(jnp.float32),
+                                **reads)
+    assert isinstance(made, jax.Array), "an unpaired product has one output"
+    return made
 
 
 @dataclasses.dataclass(eq=False)

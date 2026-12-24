@@ -404,7 +404,7 @@ def _e2m1_values(codes: jax.Array) -> jax.Array:
     return jnp.asarray(fake_quant.E2M1).at[codes].get(out_sharding=explicit_spec(codes))
 
 
-def _natural_codes(words: jax.Array, dtype: DTypeLike = jnp.float32) -> jax.Array:
+def _natural_codes(words: jax.Array | np.ndarray, dtype: DTypeLike = jnp.float32) -> jax.Array:
     """Each word's eight E2M1 codes (`[..., words]` uint32 along a K-major row, code `i` at bits `4i`) as
     their values in `dtype`, `[..., 8 * words]`, a word's codes its consecutive depths: the one word-to-code
     decode (row 8718), which reads the words where they lie."""
