@@ -1635,12 +1635,11 @@ def test_a_training_launchs_backward_kernels_carry_its_launch():
 
 @lowers('sm90')
 def test_a_kimi_layers_training_kernels_keep_programs_every_process_states():
-    """A bf16 Kimi delta attention layer's training step (its short conv, normalised queries and keys, and
-    its recurrence on the template) lowered for an H100: each of its Mosaic GPU kernels' programs is one
-    every process states (`kept_lowerings.hooked_program`), so a hooked launch of it is kept: each body its
-    kernels inline a form keyed by its fields (the conv's taps split and its sums resized, the own pairs'
-    bands, their blocks loaded, copied and inverted by thread). As functions local to their calls, their
-    launches were keyed by none, lowered again in every process."""
+    """A bf16 Kimi delta attention layer's training step (its recurrence on the template) lowered for an
+    H100: each of its Mosaic GPU kernels' programs is one every process states
+    (`kept_lowerings.hooked_program`), so a hooked launch of it is kept: each body its kernels inline a form
+    keyed by its fields (the own pairs' bands, their blocks loaded, copied and inverted by thread). As
+    functions local to their calls, their launches were keyed by none, lowered again in every process."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs
@@ -1651,7 +1650,7 @@ def test_a_kimi_layers_training_kernels_keep_programs_every_process_states():
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
 
     def trained(params, x):
-        with generation.chosen(gated_delta_rule='mosaic_gpu', short_conv='mosaic_gpu'):
+        with generation.chosen(gated_delta_rule='mosaic_gpu', short_conv='xla'):
             return jax.grad(lambda p, v: jnp.sum(jnp.asarray(layer.apply(p, v), jnp.float32)),
                             argnums=(0, 1))(params, x)
 

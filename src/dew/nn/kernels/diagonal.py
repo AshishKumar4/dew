@@ -1,19 +1,32 @@
 """A diagonal linear recurrence, `h_t = exp(g_t) h_{t-1} + x_t` a channel, each token's output its state:
 HGRN's (fla's `chunk_hgrn`) and the carry of every recurrence whose state is a vector of channels each
-decaying alone (RG-LRU's, MinGRU's), routed by its selector (`DIAGONAL_SCAN`) to the recurrence template's
-walk (`templates.recurrence.diagonal`) or the chunked op's portable math (`recurrence_chunk.chunk`, row 1453).
+decaying alone (RG-LRU's, MinGRU's), routed by its selector (`DIAGONAL_SCAN`) to Rime's channel walk
+(`rime.diagonal_scan` and `_bwd`) or the chunked op's portable math (`recurrence_chunk.chunk`, row 1453).
+
+Rime's forward walks each span of a row's tokens from the state its summaries join to, a thread a channel, its
+states fp32 in registers, and writes each token's output once in `x`'s dtype and each span's entering state;
+its backward walks back from the final state's cotangent, recomputing each span's states from that entering
+state, and writes `dx` and `dg` once each. Neither keeps anything `[B, T, C]` but the operands (fla keeps each
+token's state in fp32). A log decay may serve a group of adjacent channels (`g [B, S, D / G]`, a head's), read
+as it is.
 """
 
+import dataclasses
+
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import PartitionSpec as P
 
+from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
+from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map, varying_like
+from dew.nn.sharding import grouped_heads, manual_map, varying, varying_like
 
 from . import recurrence
-from .generation import Choice
+from .generation import INHERENT, Choice
 from .recurrence import CHUNK_SIZE
-from .recurrence_chunk import ChannelCase, Chunk, _per_product, chunk
+from .recurrence_chunk import Chunk, _per_product, _varying, chunk
+from .selection import Kernel, Op, Requirement, select
 
 DIAGONAL = recurrence.Hooks(decay='none', delta=False, value_decay=True, scale=1.0)
 """A diagonal recurrence's form (`diagonal_scan`): a key width of one, its decay along the values, no delta
@@ -22,50 +35,135 @@ rule."""
 DIAGONAL_WIDTH = 64
 """The channels `diagonal_scan` lays a head: any grouping is the same recurrence, a channel its own state."""
 
+DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
-DIAGONAL_SCAN = ChannelCase.selector(Choice.DIAGONAL_SCAN, 'writes', 'ledger 1453')
+
+@dataclasses.dataclass(frozen=True)
+class DiagonalCase:
+    """A diagonal recurrence's call as its selector reads it (`DIAGONAL_SCAN`): whether its operands vary over
+    a mesh's manual axes, `x`'s shape `[B, T, C]` and dtype, `g`'s dtype, the channels a log decay serves
+    (`group`), and whether it packs documents."""
+
+    varying: bool
+    shape: tuple[int, ...]
+    dtype: np.dtype
+    gate_dtype: np.dtype
+    group: int
+    starts: bool
+
+    def walk(self, sm: str) -> tuple | None:
+        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`), None
+        where a dtype is none Rime's walk reads."""
+        tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
+        if None in tags or len(self.shape) != 3 or 0 in self.shape:
+            return None
+        return (sm, *self.shape, *tags, self.group, self.starts)
 
 
-def diagonal_kernel(x, *operands) -> str:
-    return ChannelCase.kernel(DIAGONAL_SCAN, x.dtype, x, *operands)
+SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
+    _varying(),
+    Requirement('dtype', lambda case: case.dtype in DTYPES and case.gate_dtype in DTYPES,
+                lambda case: f"{case.dtype} writes and {case.gate_dtype} gates; the walk takes 16-bit and "
+                             "fp32 ones", row=INHERENT),
+)
+"""What Rime's walk needs of a call: operands in dtypes it reads, walked a shard of rows at a time on a mesh
+(`manual_map`); its planner admits the rest on the device's target (`RIME_DIAGONAL`)."""
+
+
+def _rime_diagonal_plan(case: DiagonalCase, sm: str) -> bool:
+    walk = case.walk(sm)
+    return walk is not None and _rime_rows.diagonal_planned(*walk)
+
+
+RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_plan,
+                                       "rime.diagonal_scan's planner refuses the walk on this target")
+
+DIAGONAL_SCAN: Op[DiagonalCase] = Op(
+    Choice.DIAGONAL_SCAN, (RIME_DIAGONAL, Kernel('xla', (), generic=True, portable=True)))
+
+
+def _case(x, g, *operands, starts=None) -> DiagonalCase:
+    return DiagonalCase(bool(varying(x, g, *operands)), x.shape, jnp.dtype(x.dtype),
+                        jnp.dtype(g.dtype), x.shape[-1] // g.shape[-1], starts is not None)
+
+
+def diagonal_kernel(x, g, *operands, starts=None) -> str:
+    """The kernel `DIAGONAL_SCAN` gives a call of `x` and `g` (`operands` the rest it reads)."""
+    return select(DIAGONAL_SCAN, _case(x, g, *operands, starts=starts)).kernel
 
 
 def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None):
     """A diagonal linear recurrence, `h_t = exp(g_t) h_{t-1} + x_t` a channel, each token's output its state:
     HGRN's (fla's `chunk_hgrn`, fla/ops/hgrn, `x` the layer's write `(1 - a_t) i_t`, `g` its log forget gate)
     and the carry of every recurrence whose state is a vector of channels each decaying alone (RG-LRU's,
-    MinGRU's). `x` and `g` `[B, S, D]` (`g` at most zero), `state` `[B, D]` the state entering, zero where
-    None, `starts` `[B, S]` packed documents' first tokens, each from a zero state; `(output [B, S, D] in
-    `x`'s dtype, final state [B, D] in at least fp32)`, on the kernel its selector gives each product
-    (`DIAGONAL_SCAN`, `_per_product`): the recurrence template's walk (`templates.recurrence.diagonal`),
-    interpreted off a GPU where a call names it, per shard of rows on a mesh (`manual_map`); or the portable
-    math (`_diagonal_portable`). A call of no tokens walks none: its final state is the one entering."""
+    MinGRU's). `x` `[B, S, D]`, `g` `[B, S, D / G]` (at most zero), a log decay a group of `G` adjacent
+    channels (one, each channel its own; a head's, preconditioned's), `state` `[B, D]` the state entering,
+    zero where None, `starts` `[B, S]` packed documents' first tokens, each from a zero state; `(output [B, S,
+    D] in `x`'s dtype, final state [B, D] in at least fp32)`, on the kernel its selector gives each product
+    (`DIAGONAL_SCAN`, `_per_product`): Rime's channel walk (`_rime_scan`), per shard of rows on a mesh
+    (`manual_map`), or the portable math (`_diagonal_portable`). A call of no tokens walks none: its final
+    state is the one entering."""
     if x.shape[1] == 0:
         wide = at_least_fp32(x.dtype)
         return x, jnp.zeros((x.shape[0], x.shape[-1]), wide) if state is None else state.astype(wide)
 
-    def template(x, g, state, *given):
-        from .templates.recurrence import diagonal as launches, mainloop
-
-        family, interpreted = mainloop.issued(jnp.float32)
-        return launches.diagonal_scan(x, g, state, given[0] if given else None, family=family,
-                                      interpret=interpreted)
+    def walked(x, g, state, *given):
+        # A shard's rows whole, its walk's span planned at their shape (`rows_dispatch.diagonal_span`).
+        starts = jnp.asarray(given[0], jnp.int32) if given else None
+        sm = _rime_rows.target_sm()
+        walk = None if sm is None else _case(x, g, starts=starts).walk(sm)
+        assert walk is not None, "Rime's walk runs where its planner admitted the call (`RIME_DIAGONAL`)"
+        return _rime_scan(x, g, state, starts, _rime_rows.diagonal_span(*walk))
 
     def run(kernel, x, g, state, starts):
-        if kernel != 'mosaic_gpu':
+        if kernel != 'rime':
             return _diagonal_portable(x, g, state, starts, chunk_size)
         rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
         three, two = P(rows, None, None), P(rows, None)
         # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
-        held = state if state is not None else varying_like(jnp.zeros((x.shape[0], x.shape[-1]),
-                                                                       jnp.float32), x, g)
+        held = (state.astype(jnp.float32) if state is not None
+                else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
         operands = (x, g, held, *([] if starts is None else [starts]))
-        return manual_map(template, (three, three, two, two)[:len(operands)], (three, two))(*operands)
+        return manual_map(walked, (three, three, two, two)[:len(operands)], (three, two))(*operands)
 
-    given = [operand for operand in (g, state, starts) if operand is not None]
+    given = [operand for operand in (state, starts) if operand is not None]
     # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
-    return _per_product(DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, *given)), run, x, g, state,
-                        starts, parameters=())
+    chosen = DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, g, *given, starts=starts))
+    return _per_product(chosen, run, x, g, state, starts, parameters=())
+
+
+def _rime_scan(x, g, state, starts, span_tokens: int):
+    """`diagonal_scan` on Rime's walk, its reverse Rime's backward walk (`rime.diagonal_scan_bwd`) from the
+    forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
+    `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
+    (`rows_dispatch.diagonal_span`). A decay a group's gradient is its channels' shares summed."""
+
+    def value(x, g, state, starts):
+        return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])
+
+    def forward(x, g, state, starts):
+        out, final, entering = _rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)
+        return (out, final), entering
+
+    def pulled(entering, operands, cotangents, live):
+        # The walk's cotangents of the live leaves (`live`, of the operands' leaves: the starts, integers,
+        # never are).
+        x, g, _, starts = operands
+        dy, dfinal = cotangents
+        dx, shares, dstate = _rime_composites.diagonal_scan_bwd(
+            x, g, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32), starts,
+            span_tokens=span_tokens)
+        group = x.shape[-1] // g.shape[-1]
+        dg = shares if group == 1 else jnp.sum(shares.astype(jnp.float32).reshape(*g.shape, group), axis=-1)
+        formed = (dx, dg.astype(g.dtype), dstate)
+        return tuple(formed[index] for index in live)
+
+    def portable(x, g, state, starts):
+        return _diagonal_portable(x, g, state, starts, CHUNK_SIZE)
+
+    scanned = bind(Statement("test_the_diagonal_scan_holds_its_orders", meaning=portable),
+                   Realization(value, launch=True, forward=forward, pulled=pulled, primal=value))
+    return scanned(x, g, state, starts)
 
 
 def _diagonal_portable(x, g, state, starts, chunk_size: int):
@@ -77,7 +175,9 @@ def _diagonal_portable(x, g, state, starts, chunk_size: int):
     heads = channels // width
     one = jnp.ones((rows, length, heads, 1), x.dtype)
     entered = None if state is None else state.reshape(rows, heads, 1, width)
+    decays = jnp.repeat(g, channels // g.shape[-1], axis=-1)
     operands = Chunk(one, one, x.reshape(rows, length, heads, width), state=entered, starts=starts,
-                     value_decay=g.reshape(rows, length, heads, width))
+                     value_decay=decays.reshape(rows, length, heads, width))
     out, final = chunk(DIAGONAL, operands, chunk_size=chunk_size)
     return out.reshape(rows, length, channels), final.reshape(rows, channels)
+

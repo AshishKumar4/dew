@@ -63,6 +63,8 @@ COMPOSITE_NAMES: frozenset[str] = frozenset({
     "rime.recurrence_chunk_bwd_wy_key",
     "rime.depthwise_conv1d_fwd",
     "rime.depthwise_conv1d_bwd",
+    "rime.diagonal_scan",
+    "rime.diagonal_scan_bwd",
 })
 """The `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
 
