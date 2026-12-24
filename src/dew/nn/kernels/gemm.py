@@ -1032,17 +1032,17 @@ def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.A
     from dew._rime import composites as rime
 
     rows = rows if read.rows is not None else rows.astype(jnp.bfloat16)
-    words, *sides = (jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides))
+    words, *held = (jax.lax.stop_gradient(as_groups(each)) for each in (words, *sides))
     reads = {'prologue_a': read.rows, 'prologue_b': read.program(grouped=not dense),
              'prologue_b_packing': read.packing}
     if dense:
-        made = rime.gemm(rows, words[0], *(side[0] for side in sides), output_dtype=jnp.dtype(jnp.float32),
+        made = rime.gemm(rows, words[0], *(side[0] for side in held), output_dtype=jnp.dtype(jnp.float32),
                          **reads)
     else:
         if first is not None:
-            sides = [jax.lax.dynamic_slice_in_dim(side, first, sizes.shape[0]) for side in sides]
+            held = [jax.lax.dynamic_slice_in_dim(side, first, sizes.shape[0]) for side in held]
         tables = () if gather is None else (gather.astype(jnp.int32),)
-        made = rime.grouped_gmm(rows, words, group_offsets(sizes), *tables, *sides,
+        made = rime.grouped_gmm(rows, words, group_offsets(sizes), *tables, *held,
                                 output_dtype=jnp.dtype(jnp.float32),
                                 gather_mode='gathered_rows' if tables else 'none',
                                 first=None if first is None else jnp.reshape(first, (1,)), **reads)
