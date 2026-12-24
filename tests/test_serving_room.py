@@ -830,11 +830,11 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
     devices have more to give than it was ever refused in, and runs it once it compiles. A compile that fails
     otherwise raises."""
     lone, four = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in range(1, 5)]
-    asked, short = [], [True]
+    asked, short = [0], [True]
 
     def refuses(lowered):
         if admits(lowered, 4):
-            asked.append(lowered)
+            asked[-1] += 1
             return bool(short)
         return False
 
@@ -843,12 +843,15 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
     with on(1 << 40):
         server = narrowing(Server.from_task(lone, slots=4, capacity=128))
         assert_drawn_alone(served(server, four), lone, four)
-    # Room that comes and goes, as a step's own arrays do, asks for it again once.
+    # Room that comes and goes, as a step's own arrays do, asks for it again once. Refused among steps that
+    # compile at once it compiles twice a turn, once more alone to tell which was (`Programs.compile`).
     for more in (1 << 30, 0, 1 << 30, 0):
+        asked.append(0)
         with on((1 << 40) + more):
             assert_drawn_alone(served(server, four), lone, four)
             server.programs.drained()
-    assert max(size.rows for size in sizes_run(server)) < 4 and len(asked) == 2
+    assert max(size.rows for size in sizes_run(server)) < 4
+    assert [compiles > 0 for compiles in asked] == [True, True, False, False, False], asked
     with on(1 << 40):
         server.prepare([40])
         assert {size.rows for size in server.programs.over.admits} == {1, 2}
