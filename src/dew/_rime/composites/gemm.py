@@ -107,11 +107,10 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
     from dew.algebra import bits
     from dew.nn import fake_quant
 
-    if scale_mode in ("step_scales_1x128", "step128"):
+    if scale_mode in ("step_scales", "step_scales_1x128", "step128"):
+        # A scale each row's 128-deep step, laid `[..., K / 128, rows]` as the kernels read them.
         xf = x.astype(jnp.float32)
-        sf = scales.astype(jnp.float32)
-        if sf.ndim == 2 and sf.shape[0] == xf.shape[-1] // 128 and sf.shape[1] == xf.shape[0]:
-            sf = sf.T
+        sf = jnp.swapaxes(scales.astype(jnp.float32), -1, -2)
         blocks = xf.reshape(*xf.shape[:-1], xf.shape[-1] // 128, 128)
         return (blocks * sf[..., None]).reshape(xf.shape)
     if scale_mode in ("mxfp8", "block_scaled_mxfp8"):
@@ -423,13 +422,17 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         first=True if first is not None else None, scatter=True if scatter is not None else None)
 
 
-def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: bool,
+def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
                          uses_pdl: bool, accurate: bool, output_dtype: str | None = None) -> jax.Array:
     del uses_pdl, accurate
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
-    (gather_idx, accum), _ = _take_optional(
-        operands, 3, gather_mode == "gathered_steps", accumulate)
+    has_scales = scale_mode != "none"
+    (a_scales, b_scales, gather_idx, accum), _ = _take_optional(
+        operands, 3, has_scales, has_scales, gather_mode == "gathered_steps", accumulate)
+    if has_scales:
+        a, b = (_kernel_gradient_operand(x, scales, scale_mode)
+                for x, scales in ((a, a_scales), (b, b_scales)))
     b_eff = b[gather_idx] if gather_idx is not None else b
     groups = offsets.shape[0] - 1
     group_ids, routed = _row_groups(offsets, a.shape[0])
@@ -445,13 +448,31 @@ def _grouped_tgmm_decomp(*operands: jax.Array, gather_mode: str, accumulate: boo
     return dw.astype(out_dt)
 
 
+def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
+    """A scaled kernel gradient's operand in FP32, its rows first (`[M, N]`): blockwise FP8 codes `[M, N]`
+    each 128-row step's scaled by its columns' (`scales`, `[M / 128, N]`); block-scaled codes transposed
+    (`[N, M]`, the rows they contract their blocks' depth) decoded along their rows
+    (`_dequantize_gemm_operand`) and turned."""
+    if scale_mode in ("step_scales", "step_scales_1x128", "step128"):
+        rows, columns = x.shape
+        steps = x.astype(jnp.float32).reshape(rows // 128, 128, columns)
+        return (steps * scales.astype(jnp.float32)[:, None, :]).reshape(rows, columns)
+    return _dequantize_gemm_operand(x, scales, scale_mode).T
+
+
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
-                 gather_mode: str = "none", accumulate: bool = False, uses_pdl: bool = False,
-                 accurate: bool = False, output_dtype: jnp.dtype | None = None) -> jax.Array:
-    """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`."""
+                 scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
+                 uses_pdl: bool = False, accurate: bool = False,
+                 output_dtype: jnp.dtype | None = None) -> jax.Array:
+    """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`: each group's rows of `a` (`[M, N]`)
+    transposed times its rows of `b` (`[M, K]`); scaled (`scale_mode`) by the two scale operands after the
+    offsets, blockwise FP8's each 128-row step's (`[M / 128, N]`, `[M / 128, K]`), or block-scaled codes laid
+    transposed (`[N, M]`, `[K, M]`) with their blocks' scales along the rows (`[N, M / 32]`, `[K, M / 32]`,
+    NVFP4's sixteen; rank-4 where in their tiles)."""
+    a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
-                 gather_mode=gather_mode, accumulate=accumulate, uses_pdl=uses_pdl,
-                 accurate=accurate,
+                 scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
+                 accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
                  output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 
 

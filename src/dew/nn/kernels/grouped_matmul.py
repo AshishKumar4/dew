@@ -205,13 +205,24 @@ def _rime_epilogue(case: GroupedCase) -> str | None:
     from dew._rime import hooks as rime_hooks
 
     args, options = case.stated
-    hooks = options['hooks']
+    if options['hooks'].epilogue is not None and case.kind.made is Made.KERNEL_GRADIENT:
+        raise rime_hooks.Untranslatable("a kernel gradient's epilogue")
+    return epilogue_program(options['hooks'], args[4], options['out_dtype'])
+
+
+def epilogue_program(hooks: Hooks, sides: tuple, out_dtype) -> str | None:
+    """`hooks`' epilogue as Rime's element program on a product's fp32 sums (`dew._rime.hooks.program`: its
+    accumulators the lanes, its side operands `sides` over the output's rows and columns, its outputs
+    `hooks.out_dtypes`, else one in `out_dtype`), or None where it has none; `hooks.Untranslatable` where
+    Rime's programs do not say it (a broadcast or formed output, or an operation they lack)."""
+    from dew._rime import hooks as rime_hooks
+
     if hooks.epilogue is None:
         return None
-    if hooks.out_forms is not None or case.kind.made is Made.KERNEL_GRADIENT:
-        raise rime_hooks.Untranslatable("an epilogue storing formed outputs, or a kernel gradient's")
-    return rime_hooks.program(hooks.after(), hooks.accumulators, _side_tiles(hooks, 'epilogue', args[4]),
-                              ('rows', 'columns'), jnp.float32, hooks.out_dtypes or (options['out_dtype'],))
+    if hooks.out_forms is not None:
+        raise rime_hooks.Untranslatable("an epilogue storing formed outputs")
+    return rime_hooks.program(hooks.after(), hooks.accumulators, _side_tiles(hooks, 'epilogue', sides),
+                              ('rows', 'columns'), jnp.float32, hooks.out_dtypes or (out_dtype,))
 
 
 def _rime_prologue(case: GroupedCase) -> str | None:
