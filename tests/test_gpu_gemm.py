@@ -83,10 +83,10 @@ def _fused_projection_training():
 
 
 def a_fused_projection_trains_its_producer_and_epilogue():
+    # Unpinned, as a run's stages are: each where Rime's GEMM takes it, the rest XLA's.
     native, reference, draw = _fused_projection_training()
-    with generation.chosen(gemm_prologue="fused", gemm_epilogue="fused"):
-        assert_as_exact(jax.jit(native), jax.jit(reference), draw,
-                        "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
+    assert_as_exact(jax.jit(native), jax.jit(reference), draw,
+                    "fused projection producer and epilogue update", seeds=8, truth_fn=reference)
 
 
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
@@ -289,7 +289,7 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
     run_cells(parted(covering([
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
-             native={"launch": "fused prologue and epilogue", "pass": "training"}),
+             native={"launch": "fuser's stages", "pass": "training"}),
         *_scale_edge_cells(), *_encode_cells(),
         Cell("the blockwise FP8 kernel gradient is on par",
              gemm_blockwise.a_blockwise_kernel_gradient_is_on_par, "sm90", fault="red on the sm90 tier"),
