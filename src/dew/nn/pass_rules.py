@@ -943,7 +943,7 @@ class ResidualReads:
         if isinstance(weights, ActiveRows):
             return ActiveRows(self.memory_weights(weights.whole), self.memory_weights(weights.weights),
                               weights.start // 2)
-        return jnp.sum(weights.reshape(*weights.shape[:-1], self.memory_rows, 2), axis=-1)
+        return jnp.sum(weights.reshape(*weights.shape[:-1], -1, 2), axis=-1)
 
     def row_weights(self, *, index=None, tau=None, step=None) -> jax.Array:
         """An evaluation's weights over the reads' rows `[..., rows]`: by pass, the one-hot of later pass
