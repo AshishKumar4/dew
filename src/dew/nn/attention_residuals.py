@@ -52,7 +52,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from typing import Any, NamedTuple, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -74,6 +74,9 @@ from .sharding import (
     whole_first,
     whole_tables,
 )
+
+if TYPE_CHECKING:
+    from .pass_rules import RowWeights
 
 
 @dataclasses.dataclass(frozen=True)
@@ -389,6 +392,17 @@ class DepthAttention(nn.Module):
         bias = None if self.bias is None else held('bias', self.bias)
         return ReadTables(stacked('query', self.queries), bias, *adapters, identities, keys)
 
+    def weighed_parameters(self, at, keys: jax.Array | Replicas | None = None
+                           ) -> tuple[jax.Array, ReadTables]:
+        """The row weights `at` and the tables they contract (`read_parameters`): every row, or the run of
+        them a pass weighs where `at` states it (`pass_rules.ActiveRows`), each table cut to it, the adapters'
+        products among them, and the loop's `keys`, a source's each, whole."""
+        from .pass_rules import weighed_rows
+
+        tables = self.read_parameters(keys)
+        at, rows = weighed_rows(at, tables._replace(keys=None))
+        return jnp.asarray(at, jnp.float32), rows._replace(keys=tables.keys)
+
     def __call__(self, values, at=None, keys=None, valid=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
         # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
@@ -420,7 +434,8 @@ class DepthAttention(nn.Module):
     def _anchored_read(self, values, at, keys, valid):
         """An anchored site's read of its operands and those operands, its tables last."""
         assert self.anchored is not None, "a mixing site's read moves no stream it departs from"
-        operands = (tuple(values), jnp.asarray(at, jnp.float32), valid, self.read_parameters(keys))
+        at, tables = self.weighed_parameters(at, keys)
+        operands = (tuple(values), at, valid, tables)
         read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled,
                                  active_rows=self.active_rows)
         return read, operands
@@ -500,7 +515,8 @@ class ReadBank:
 
     sources: tuple[jax.Array, ...]
     opened: jax.Array
-    weights: jax.Array
+    weights: RowWeights
+    """The reads' row weights, `ActiveRows` where a watched site's own call cuts its tables by them."""
     parameters: LayerRows
     first: int = struct.field(pytree_node=False)
     starts: tuple[float, ...] = struct.field(pytree_node=False)
