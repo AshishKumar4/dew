@@ -135,18 +135,19 @@ class KeptParts:
             self.caches.clear()
             self.weights = (structure, tuple(map(_held, leaves)))
         cache = None if shared is None else self.caches.pop(shared, None)
-        length = 0 if shared is None else self._shape(len(shared.tokens)).length
-        blocks = shared is not None and shared.blocks is not None
         # A miss is a real part not held: a process over none misses nothing (row 19932: its vote filled
-        # every process's warm parts again).
-        votes = self.votes([int(shared is not None and cache is None), length, int(blocks)])
+        # every process's warm parts again), and the fill runs at the length its misses take, a held part
+        # padding it at none (row 19999: a long held part ran a short miss's fill at its own length).
+        missing = shared if shared is not None and cache is None else None
+        length = 0 if missing is None else self._shape(len(missing.tokens)).length
+        blocks = shared is not None and shared.blocks is not None
+        votes = self.votes([int(missing is not None), length, int(blocks)])
         padding = SharedPart((), () if any(blocks for _, _, blocks in votes) else None, None)
         if any(missing for missing, _, _ in votes):
             shape = next(shape for shape in self.decide.pass_shapes
                          if shape.length >= max(length for _, length, _ in votes))
             # Its own part enters the fill only where it misses it; a held one, or none, pads the call.
-            filled = self.decide._part_cached(variables, shared if cache is None and shared is not None
-                                              else padding, shape.length)
+            filled = self.decide._part_cached(variables, missing or padding, shape.length)
             if shared is None:
                 return filled
             if cache is None:

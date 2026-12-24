@@ -559,9 +559,14 @@ def test_a_pooled_server_fills_and_continues_its_parts_as_its_pool_agrees(peer):
     plain = ScoringServer(*task.scoring())
     scoring, variables = task.scoring(kept_parts=1)
     assert scoring.kept is not None
-    scoring.kept.votes = lambda own: (own, _peer(peer, own))
+    sent: list[list[int]] = []
+    scoring.kept.votes = lambda own: (sent.append(own) or own, _peer(peer, own))
     server = ScoringServer(scoring, variables)
     answers = [asked_one(server, TICKET, name) for name in ("team", "team", "urgent")]
+    # Its fill votes (a miss, its length, its blocks): its first pass misses, the rest hold the part and
+    # ask the pool's fill no length of theirs (row 19999).
+    fills = [vote for vote in sent if len(vote) == 3]
+    assert [vote[:2] for vote in fills[1:]] == [[0, 0]] * 2 and fills[0][0] == 1 and fills[0][1] > 0, fills
     alone = [asked_one(plain, TICKET, name)[0] for name in ("team", "team", "urgent")]
     assert [computed for _, computed in answers] == [1, 1, 1]
     # A fill another process's miss asks takes this one's held part in no call: its first miss alone fills.
