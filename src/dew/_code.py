@@ -28,6 +28,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import types
@@ -209,17 +210,29 @@ def scoped_digest(*roots: str) -> str:
                        f"{unread or 'a file is gone since the tree was listed'}") from None
 
 
-def _whole_digest(*, rust_digest: str | None = None) -> str:
-    digest = hashlib.sha256()
-    try:
-        for relative in _listed():
-            with contextlib.suppress(_Changed):
-                digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
-    except _Untied as untied:
-        return _untied_digest(str(untied))
-    resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
-    digest.update(f"_rime\0{resolved}\0".encode())
-    return digest.hexdigest()
+@functools.cache
+def _rime_parts() -> dict[str, str]:
+    """The digest of the sources behind each public name of the installed `rime`, as its wheel states them
+    (`rime/parts.json`): a release moves the names it changed alone."""
+    return json.loads((Path(_rime.__file__).parent / "parts.json").read_text())["names"]
+
+
+_RIME_IMPORT = re.compile(rb"^[ \t]*import rime(?: as (\w+))?[ \t]*$", re.M)
+
+
+@functools.cache
+def _rime_names(relative: str) -> frozenset[str]:
+    """The public names of `rime` the file at `relative` takes of it, by its text: each attribute of the
+    module it imports, a composite's name (`rime.gemm`) being none of the package's; every one where it uses
+    the module without naming an attribute (`getattr`) or imports from it by name."""
+    text = _read(relative)
+    found = {alias or b"rime" for alias in _RIME_IMPORT.findall(text)}
+    text = _RIME_IMPORT.sub(b"", text)
+    taken = {name for alias in found
+             for name in re.findall(rb"(?<![\w.`\"'])" + alias + rb"\b(?:\.(\w+))?", text)}
+    if b"" in taken or b"from rime import" in text:
+        return frozenset(_rime_parts())
+    return frozenset(name.decode() for name in taken) & _rime_parts().keys()
 
 
 @functools.cache
@@ -228,8 +241,16 @@ def whole_digest() -> str:
     version not read: what a record of code no closure bounds keys on (a launch with a hook,
     `provenance_code`; a rung, a verified mapping, a saved source's export), which reads every file. A
     file gone since the tree was listed is none of it. Every file of the packages is read, a module's whose
-    name is no identifier among them (importlib loads `dew/extra-name.py`)."""
-    return _whole_digest()
+    name is no identifier among them (importlib loads `dew/extra-name.py`), and every name of `rime`'s."""
+    digest = hashlib.sha256()
+    try:
+        for relative in _listed():
+            with contextlib.suppress(_Changed):
+                digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
+    except _Untied as untied:
+        return _untied_digest(str(untied))
+    digest.update(f"rime\0{sorted(_rime_parts().items())}\0".encode())
+    return digest.hexdigest()
 
 
 @functools.cache
@@ -240,25 +261,18 @@ def _untied_digest(why: str) -> str:
     return hashlib.sha256(b"untied\0" + os.urandom(16)).hexdigest()
 
 
-def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
+def _digest(modules: Collection[str]) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
-    (`_contents`): the files of `modules` alone are read, plus `rime`'s build-time Rust source
-    digest whenever the closure reaches `dew._rime` or imports `rime`."""
+    (`_contents`): the files of `modules` alone are read, plus the sources of each name of `rime` they take
+    (`_rime_names`)."""
     digest = hashlib.sha256()
-    uses_rime = False
+    taken: set[str] = set()
     for module in sorted(modules):
         relative = _TREE[module]
         digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
-        if not uses_rime and (
-            module == "dew._rime"
-            or module.startswith("dew._rime.")
-            or b"import rime" in _read(relative)
-            or b"from rime import" in _read(relative)
-        ):
-            uses_rime = True
-    if uses_rime:
-        resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
-        digest.update(f"_rime\0{resolved}\0".encode())
+        taken |= _rime_names(relative)
+    for name in sorted(taken):
+        digest.update(f"rime.{name}\0{_rime_parts()[name]}\0".encode())
     return digest.hexdigest()
 
 

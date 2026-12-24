@@ -34,7 +34,6 @@ from types import ModuleType
 import jax
 import jax.numpy as jnp
 import numpy as np
-import rime as _rime
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 
@@ -357,14 +356,13 @@ def _case_leaves(case: SurrogateCase, dynamic: tuple) -> tuple | None:
 
 @dataclasses.dataclass(frozen=True)
 class Generated:
-    """A generated module: the declarations it holds, its path, the suite that holds it (`TESTS`), the rule
-    sets and their receipts it was saturated with, and the Rime compiler core version."""
+    """A generated module: the declarations it holds, its path, the suite that holds it (`TESTS`) and the rule
+    sets it was saturated with."""
 
     declarations: tuple[str, ...]
     module: str
     tests: str
     rules: tuple[str, ...]
-    rime: str
 
 
 DECLARATIONS: dict[str, StableForm | ComponentForm | TangentForm] = {}
@@ -1170,7 +1168,7 @@ def _header(first: str, names: Sequence[str]) -> list[str]:
     if names:
         lines.append(f"Declarations: {', '.join(names)}.")
     lines += [f"Rule sets: {', '.join(found.name for found in sets)}.",
-              f"rime {_rime.RIME_CORE_VERSION}; measured on {jax.default_backend()}.",
+              f"Measured on {jax.default_backend()}.",
               "", "Receipts:"]
     lines += [f"- {found.name}: {found.receipt}" for found in sets]
     return [*_flowed(lines), '"""', ""]
@@ -1350,9 +1348,9 @@ kept on one checkout serves another."""
 
 def _inputs() -> list | None:
     """What generation reads, the key of the texts it writes (`_kept`): the code of the generator and its
-    declaring modules and every module of Dew's they can import (`_code.code_digest`), the libraries that
-    compute and saturate (their releases), Python's and the backend measured on. None where no closure of
-    that code bounds it (`_code.Unscoped`)."""
+    declaring modules, every module of Dew's they can import and what they take of Rime (`_code.code_digest`),
+    the libraries that compute (their releases), Python's and the backend measured on. None where no closure
+    of that code bounds it (`_code.Unscoped`)."""
     from dew import _code
 
     try:
@@ -1360,9 +1358,7 @@ def _inputs() -> list | None:
     except _code.Unscoped as unscoped:
         _log.info("generation's inputs hold no closure, its texts kept for none: %s", str(unscoped))
         return None
-    releases = [*((name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy")),
-                ("rime", _rime.RIME_CORE_VERSION),
-                ("rime-algebra", _rime.RIME_ALGEBRA_SOURCE_DIGEST)]
+    releases = [(name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy")]
     return [digest, releases, sys.version, jax.default_backend()]
 
 
@@ -1401,7 +1397,7 @@ def _compared(writes: Sequence[tuple[Path, str, tuple[str, ...]]], sets: Sequenc
     if stale:
         raise ValueError("generated modules differ from what generation writes; run `python -m "
                          "dew.algebra.generate`:\n" + "\n".join(stale))
-    return tuple(Generated(declared, str(path), TESTS, tuple(sets), _rime.RIME_CORE_VERSION)
+    return tuple(Generated(declared, str(path), TESTS, tuple(sets))
                  for path, _, declared in writes)
 
 
@@ -1446,7 +1442,7 @@ def _generated_now(check: bool, kept: Path | None) -> tuple[Generated, ...]:
         return _compared(writes, sets)
     for path, text, _ in writes:
         path.write_text(text)
-    return tuple(Generated(declared, str(path), TESTS, sets, _rime.RIME_CORE_VERSION)
+    return tuple(Generated(declared, str(path), TESTS, sets)
                  for path, _, declared in writes)
 
 
