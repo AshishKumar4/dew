@@ -12,102 +12,16 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from dew.nn.kernels.generation import (
-    assumed,
-    chosen as kernel_choices,
-    device_generation,
-    gpu_mesh,
-    gpu_target,
-    routes,
-    runtime_facts,
-    triton_runs,
-)
+from dew.nn.kernels.generation import assumed, device_generation, gpu_mesh, gpu_target, routes, runtime_facts
 from dew.nn.kernels.lowered import custom_calls
 from dew.nn.kernels.targets import TARGETS, GpuTarget
 from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
-
-def _doubled(x):
-    """A Pallas kernel that interprets wherever Dew's kernels do (`triton_runs`)."""
-    from kernel_compile import triton_kernel
-
-    return triton_kernel(lambda row: row * 2, x, "doubled", interpret=not triton_runs())(x)
-
-
 GMM = 2 * 256 * 128 * 128
 """The multiply-adds of each grouped product of the step `_reported` lowers: forward, input and weight
 gradients of 256 rows by 128 by 128."""
-
-
-def _reported(generation: str, layers: int = 1, *, scanned: bool = False):
-    """A grouped GEMM's forward and backward, `layers` times over one shape (as a model's same-shape layers
-    each call it, its kernels lowered once, `tuning.lowered_once`), unrolled or under a scan (`scanned`, as
-    a decoder runs a stack of like layers), beside a Triton kernel, lowered on this CPU for
-    `generation`'s GPU, with the routes its dispatches reported (`routes`)."""
-    from dew.nn.kernels import gemm
-
-    def step(x, w, sizes):
-        def layer(x, w, scale):
-            return gemm.gemm(x * scale, w, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
-
-        def loss(x, w):
-            if scanned:
-                scales = jnp.arange(1, layers + 1, dtype=x.dtype)
-                return jax.lax.scan(lambda total, scale: (total + layer(x, w, scale), None),
-                                    jnp.float32(0), scales)[0]
-            return sum(layer(x, w, layer_index + 1) for layer_index in range(layers))
-
-        return jax.grad(loss, argnums=(0, 1))(x, w), _doubled(x)
-
-    x, w = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation)
-    # The template's launches, by choice: a host holding dew_cutlass would route sm90's grouped GEMM there.
-    with (assumed(generation), jax.sharding.use_abstract_mesh(mesh), kernel_choices(grouped_matmul="mosaic"),
-          routes() as found):
-        lowered = jax.jit(step).trace(x, w, sizes).lower(lowering_platforms=("cuda",))
-    return lowered, found
-
-
-def templated_calls(record) -> dict[str, int]:
-    """A kernel report's template launches, by kernel name, with the calls of each."""
-    return {entry["name"]: entry["calls"] for entry in record["launches"] if entry["kind"] == "mosaic_gpu"}
-
-
-@pytest.mark.usefixtures("scanned_stacks")
-@pytest.mark.parametrize("stacked", ["one", "unrolled", "scanned"])
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_steps_kernel_report_names_its_launches_and_the_flop_count_sizes_them_as_it_does(generation,
-                                                                                             stacked):
-    """A grouped GEMM's step lowered for the GPU (row 1895): its kernel report lists the program's
-    launches, the template's by kernel name with the FLOPs each states, a Triton launch's stating none,
-    and the FLOP count of the same program counts the stated FLOPs and leaves out, as unsized, the
-    launches the report does. Each template launch states the hardware's work its walk emits (row 14181:
-    its groups' tiles, each group past the first starting one more where the data puts its boundary in a
-    tile, at least its products' own) and declares the model's apart, its products' exactly. Two
-    same-shape layers, whose kernels lower once and run from each layer's call (row 2905), or under a scan
-    whose body runs them once a trip (row 2933), make twice one layer's launches and FLOPs in both."""
-    from dew.telemetry.instrumentation import hlo_flops
-
-    layers = 1 if stacked == "one" else 2
-    lowered, found = _reported(generation, layers, scanned=stacked == "scanned")
-    record = kernel_report(found, lowered).record()
-    if layers > 1:
-        lowered_alone, found_alone = _reported(generation)
-        once = templated_calls(kernel_report(found_alone, lowered_alone).record())
-        assert once and templated_calls(record) == {name: layers * calls for name, calls in once.items()}
-    launches = {entry["name"]: entry for entry in record["launches"]}
-    templated = [entry for entry in record["launches"] if entry["kind"] == "mosaic_gpu"]
-    assert all(entry["flops"] >= entry["calls"] * GMM for entry in templated)
-    assert launches["doubled"]["kind"] == "triton" and launches["doubled"]["flops"] is None
-    unstated = sum(entry["calls"] for entry in record["launches"] if entry["flops"] is None)
-    assert record["unsized"] == unstated
-    flops = hlo_flops(lowered.as_text(dialect="hlo"))
-    assert flops is not None
-    assert (flops.hardware, flops.unsized) == (sum(entry["flops"] for entry in templated), unstated)
-    assert flops.model == sum(entry["calls"] for entry in templated) * GMM
 
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])

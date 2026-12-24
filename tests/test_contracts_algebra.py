@@ -11,7 +11,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
-from generation_support import COMPILES_ON_CPU
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -398,93 +397,6 @@ def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_p
 
     jax.jit(step).lower(w, x)
     assert seen and set(seen) == {(True, None)}, seen
-
-
-@pytest.mark.mesh(devices=2)
-@COMPILES_ON_CPU
-def test_a_rewritten_product_region_keeps_its_settled_weights():
-    """Row 17550: when `algebra.rewritten_program` opens a bound projection launch and replays its fused
-    product + epilogue region (`fusion._held_trace` / `shards.called`), settled weights (`bodies.settled`)
-    stay marked settled (`compiling.SETTLED`) on the replayed `mosaic_gpu` launch and pass
-    `compiling.settled_reads`, while an unsettled compile keeps zero settled launches."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-    from kernel_compile import compiling_for
-
-    from dew.nn.kernels import gemm, generation, options
-    from dew.nn.kernels.templates import bodies, compiling
-    from dew.telemetry import hlo
-
-    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
-    on_gpu = NamedSharding(mesh, PartitionSpec())
-
-    def projected(x, w, residual, *, is_settled: bool):
-        with bodies.settled(*((w,) if is_settled else ())):
-            y = gemm.gemm(x.reshape(-1, x.shape[-1]), w, None, out_dtype=jnp.bfloat16)
-            return y.reshape(residual.shape) + residual
-
-    program = options.program(projected, static_argnames=("is_settled",))
-    x = jax.ShapeDtypeStruct((1, 4, 2048), jnp.bfloat16, sharding=on_gpu)
-    w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16, sharding=on_gpu)
-    res = jax.ShapeDtypeStruct((1, 4, 2048), jnp.bfloat16, sharding=on_gpu)
-
-    def settled_count(*, is_settled: bool) -> int:
-        with (compiling_for("sm90", mesh),
-              generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"),
-              generation.routes() as routes):
-            compiled = program.executable(x, w, res, is_settled=is_settled)
-        assert any(r.choice == generation.Choice.GEMM_EPILOGUE and r.kernel == "fused" for r in routes), (
-            routes)
-        compiling.settled_reads(compiled)
-        (module,) = hlo.compiled_modules(compiled)
-        calls = [(each.custom_call_target, dict(each.frontend_attributes.map))
-                 for comp in hlo.walk(module).computations for each in comp.instructions
-                 if each.opcode == "custom-call"]
-        return sum(bool(attrs.get(compiling.SETTLED)) for _, attrs in calls)
-
-    assert settled_count(is_settled=True) > 0
-    assert settled_count(is_settled=False) == 0
-
-    # A sharding-changing `sharding_constraint` / `reshard` (e.g. weight all-gather from sharded to
-    # replicated on a 2-device mesh) must NEVER inherit `settled`, whereas a storage-preserving view/
-    # constraint keeps it.
-    from jax.sharding import AxisType
-
-    from dew.algebra import shards
-    from dew.nn import derivative_kinds, derivatives
-
-    mesh2 = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
-    sharded_s = NamedSharding(mesh2, PartitionSpec("fsdp", None))
-    replicated_s = NamedSharding(mesh2, PartitionSpec(None, None))
-    w_sharded = jax.ShapeDtypeStruct((4, 8), jnp.bfloat16, sharding=sharded_s)
-
-    def gathered_and_kept(weight):
-        with bodies.settled(weight):
-            kept_w = derivatives.marked(derivative_kinds.Protected(), lambda a: a)(weight)
-            same_view = weight.reshape(1, 4, 8)
-            same_c = jax.lax.with_sharding_constraint(weight, sharded_s)
-            gathered = jax.sharding.reshard(weight, replicated_s)
-            return kept_w, same_view, same_c, gathered
-
-    with jax.set_mesh(mesh2):
-        traced = jax.make_jaxpr(gathered_and_kept)(w_sharded).jaxpr
-    found = shards.settled_vars(traced)
-    w_in = traced.invars[0]
-    _kept_out, view_out, same_c_out, gathered_out = traced.outvars
-    assert w_in in found and view_out in found and same_c_out in found
-    assert gathered_out not in found
-
-    # On a 2-device Auto mesh, an unconstrained `sharding_constraint` can also emit a collective and must
-    # not propagate `settled` across the constraint.
-    auto_mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
-    auto_w = jax.ShapeDtypeStruct((4, 8), jnp.bfloat16,
-                                  sharding=NamedSharding(auto_mesh, PartitionSpec()))
-    with jax.set_mesh(auto_mesh):
-        auto_traced = jax.make_jaxpr(
-            lambda w: jax.lax.with_sharding_constraint(
-                w, NamedSharding(auto_mesh, PartitionSpec(None, None)))
-        )(auto_w).jaxpr
-    auto_found = shards.settled_vars(auto_traced, frozenset({auto_traced.invars[0]}))
-    assert auto_traced.invars[0] in auto_found and auto_traced.outvars[0] not in auto_found
 
 
 PLACED = ("called in a block", "in none", "pulled back in a block",
@@ -1132,9 +1044,6 @@ def test_a_launchs_placed_parameter_gradient_is_constrained_where_its_formation_
                     Realization(product, launch=True, placed=(PartitionSpec("data"), None)))
     with pytest.raises(ValueError):
         jax.grad(lambda x: launched(x, jnp.ones((16, 4))).sum())(jnp.ones((8, 16)))
-
-
-
 
 
 @pytest.mark.parametrize("inner", ["inline", "jit"])

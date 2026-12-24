@@ -37,19 +37,18 @@ def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_h
     scope) holds that choice and its kernel's name alone, what it reads: an identity states it (a marked
     span's key, `dew._stated`) whatever the op's declared cells hold, one no statement holds among them, where
     it walked every cell at each span (the grouped GEMM's 0.26 s a span: 29 of a ternary product's 53 s, and
-    143 of a wide MLP contract's 167 s)."""
+    143 of a wide MLP contract's 167 s). The NVFP4 product's selector is one that declares cells."""
     from dew._stated import stated
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import gemm
 
-    (scope, _), cell = next(iter(grouped_matmul.GROUPED.declared.items()))
-    op = dataclasses.replace(grouped_matmul.GROUPED,
-                             declared={**grouped_matmul.GROUPED.declared, (scope, object()): cell})
+    (scope, _), cell = next(iter(gemm.NVFP4.declared.items()))
+    op = dataclasses.replace(gemm.NVFP4, declared={**gemm.NVFP4.declared, (scope, object()): cell})
 
     def doubled(x):
         return 2 * x
 
-    with generation.chosen(grouped_matmul="xla"):
-        bound, plain = op.bound(doubled), grouped_matmul.GROUPED.bound(doubled)
+    with generation.chosen(nvfp4="xla"):
+        bound, plain = op.bound(doubled), gemm.NVFP4.bound(doubled)
     assert bound is not doubled
     assert stated(bound, "an op's bound call") == stated(plain, "its op's own bound call")
 

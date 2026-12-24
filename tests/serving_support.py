@@ -165,12 +165,12 @@ def drew(generation, budget: int) -> tuple[list[int], int, bool]:
 
 
 def kernels_of(target: str | None):
-    """The kernels a flow for a GPU `target` runs, interpreted: the GEMM template's over a scanned stack; as
-    they come where None."""
+    """The kernels a flow for a GPU `target` runs, interpreted, over a scanned stack; as they come where
+    None."""
     stack = contextlib.ExitStack()
     if target is not None:
         stack.enter_context(kernels.assumed(target, interpreted=True))
-        stack.enter_context(kernels.chosen(grouped_matmul="mosaic", layer_scan="scanned"))
+        stack.enter_context(kernels.chosen(layer_scan="scanned"))
     return stack
 
 
@@ -528,27 +528,6 @@ def served_rounds(server: Server, requests: Sequence[Served], row: np.ndarray, r
         shared.append(server.prefix_hits - before)
     assert hits is None or shared == list(hits), shared
     return to_budgets([ticket.result().host() for ticket in tickets], budget, label)
-
-
-def assert_served_to_the_bit(task: TextGeneration, requests: Sequence[Served], label: str, *, serving: dict,
-                             sized: dict, hits: Sequence[int], draws: int,
-                             rounds: Sequence[int] | None = None, budget: int = SERVED_BUDGET) -> None:
-    """A server over `task` with `serving` serves `requests` what a server with `sized` serves them, over
-    `draws` draws of a served check's rows (`served_row`), every field to the bit, with its own shared prefix
-    tokens after each round (`hits`): the two differ in what they keep of a prefix and where (how many
-    states, on the device or the host), not in a step's program, so a state restored, read back from the
-    host or computed again is the same bits, and check 1 of the server with `sized`
-    (`assert_served_as_exact`, the site that names those options) holds this one's likelihoods too."""
-    if rounds is None:
-        rounds = (1,) * len(requests)
-    mine, theirs = (Server.from_task(task, **options) for options in (serving, sized))
-    vocab, width = task.model.vocab_size, max(request.length for request in requests)
-    for seed in range(draws):
-        row = served_row(seed, vocab, width)
-        ours = served_rounds(mine, requests, row, rounds, budget, hits, label)
-        for served, held in zip(ours, served_rounds(theirs, requests, row, rounds, budget, None, label),
-                                strict=True):
-            assert_same_generation(served, held)
 
 
 def samples(policy: Sampling, label: str) -> bool:

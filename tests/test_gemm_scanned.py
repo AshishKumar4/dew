@@ -148,7 +148,7 @@ def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, reci
     def reads(arrays) -> bool:
         return any(tuple(shape[-2:]) in matrices for shape, _ in arrays)
 
-    calls = [call for call, _ in kernel_launches(lowered) if call.kind == "mosaic_gpu"]
+    calls = [call for call, _ in kernel_launches(lowered) if call.kind in ("mosaic_gpu", "rime")]
     assert any(reads(call.signature[1]) for call in calls), calls
     # Under the recipe a product reads the matrix's codes, laid in its blocks, not the matrix.
     coded = [call for call in calls if any(kind.startswith("f8") for _, kind in call.signature[0])]

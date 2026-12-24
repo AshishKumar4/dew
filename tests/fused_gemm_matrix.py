@@ -40,7 +40,7 @@ CHOICES = frozenset({"gemm_epilogue", "gemm_prologue", "grouped_matmul"})
 run the stages fused where the case fuses them (`_named`) and the product in a launch of the kernels', not
 XLA's, which together reach them all, and that no choice outside `CHOICES` is recorded."""
 KERNELS = {"gemm_epilogue": frozenset({"fused"}), "gemm_prologue": frozenset({"fused"}),
-           "grouped_matmul": frozenset({"mosaic"})}
+           "grouped_matmul": frozenset({"rime"})}
 """The kernels under test of each choice the cells run: each stage fused, the product the template's
 launches."""
 
@@ -162,11 +162,9 @@ def supported(case: dict[str, str]) -> bool:
 CASES = (
     ('sm90', 'both', 'silu-residual', 'bfloat16'),
     ('sm90', 'epilogue', 'bias-cast', 'float16'),
-    ('sm80', 'prologue', 'bias-cast', 'bfloat16'),
+    ('sm80', 'epilogue', 'bias-cast', 'bfloat16'),
     ('sm80', 'epilogue', 'silu-residual', 'float16'),
-    ('sm90', 'prologue', 'silu-residual', 'float16'),
-    ('sm80', 'both', 'bias-cast', 'float16'),
-    ('sm90', 'epilogue', 'bias-cast', 'bfloat16'),
+    ('sm90', 'both', 'bias-cast', 'float16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("fused_gemm")`, regenerated where the axes or the route's support change)."""

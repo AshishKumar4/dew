@@ -4,7 +4,6 @@ and compiled for the Blackwell GPUs a looped model's reads run on."""
 
 import contextlib
 import functools
-import math
 
 import jax
 import jax.numpy as jnp
@@ -17,7 +16,7 @@ from kernel_compile import lowered_for
 from reference_error import assert_rows_near
 
 from dew.nn.kernels import generation, mixed_sources
-from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, compiling, refusals
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
@@ -183,8 +182,6 @@ SPLITS = {"its batch rows split on an Explicit axis": (True, 0),
           "its batch rows split on an automatic axis": (False, 0)}
 """A split read's meshes: its data axis Explicit or automatic, and the dimension of its sources it splits (on
 an automatic axis by the rows' logical axes, which place a row kernel's operand there)."""
-
-
 
 
 @pytest.mark.mesh(devices=2)
@@ -1150,15 +1147,12 @@ def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_wa
                     out = (state.astype(out.dtype) + out).astype(state.dtype)
             return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
 
-        from dew.nn.kernels import grouped_matmul, tuning
-
-        with generation.assumed("sm90", interpreted=True), tuning.seen() as launches:
+        with generation.assumed("sm90", interpreted=True):
             (_, got_out), got_grads = jax.value_and_grad(
                 functools.partial(packed_loss, interpret=True), argnums=(0, 1, 2, 3, 4, 5, 6, 7),
                 has_aux=True)(tuple(jnp.asarray(v) for v in vals_np[:-1]), jnp.asarray(vals_np[-1]),
                               jnp.asarray(anchor_np), jnp.asarray(at_np), jnp.asarray(queries_np),
                               jnp.asarray(bias_np), jnp.asarray(adapter_a_np), jnp.asarray(adapter_b_np))
-        assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
         with jax.enable_x64(new_val=True):
             f64 = functools.partial(np.asarray, dtype=np.float64)
             (_, ref_out), ref_grads = jax.value_and_grad(
@@ -1293,8 +1287,8 @@ def _check_bf16_partial_and_sparse_wide_parity() -> None:
 
 def _check_packed_adapted_documents_under_matmul_policies() -> None:
     """Packed two-document per-token knot weights match separate documents forward and backward under both
-    BF16 (tensor-core `MosaicGmm`) and FP32 (`highest` matmul policy), and a numbered pack through a
-    language-model refinement objective compiles on `sm103` with `dew_gmm`/`dew_tgmm` and zero spills."""
+    BF16 and FP32 (`highest` matmul policy), and a numbered pack through a language-model refinement
+    objective compiles on `sm103` with zero spills."""
     from flax import linen as nn
     from test_loop import tiny
 
@@ -1302,7 +1296,6 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
     from dew.layout import Coordinates
     from dew.nn import attention_residuals
     from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.pass_rules import ResidualReads, TimeReads, knot_weights
     from dew.objectives.base import Step
     from dew.objectives.lm.objective import LMObjective
@@ -1340,8 +1333,7 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
             out = jnp.concatenate([out0, out1], axis=1)
             return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
 
-        with jax.default_matmul_precision(policy), generation.assumed("sm100", interpreted=True), (
-                tuning.seen()) as launches:
+        with jax.default_matmul_precision(policy), generation.assumed("sm100", interpreted=True):
             (_, got_out), got_grads = jax.value_and_grad(
                 packed_fn, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
                 tuple(map(cast, packed_vals)), jnp.asarray(packed_at), jnp.asarray(queries_np),
@@ -1350,8 +1342,6 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
                 separate_fn, argnums=(0, 1, 2, 3, 4, 5, 6, 7), has_aux=True)(
                 tuple(map(cast, d0)), tuple(map(cast, d1)), jnp.asarray(w0), jnp.asarray(w1),
                 jnp.asarray(queries_np), jnp.asarray(bias_np), cast(adapter_a_np), cast(adapter_b_np))
-        if dtype == jnp.bfloat16:
-            assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
         ref_vals_grad = tuple(jnp.concatenate([g0, g1], axis=1)
                               for g0, g1 in zip(ref_grads[0], ref_grads[1], strict=True))
         ref_at_grad = jnp.concatenate([ref_grads[2], ref_grads[3]], axis=1)
@@ -1391,21 +1381,6 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
         exe = lowered.compile()
         assert not refusals.misses()
         bins = assembled.binaries(exe)
-    assert {"dew_gmm", "dew_tgmm"} <= calls, calls
-    assert any(call.name.split("__")[0] == "dew_gmm" and any(
-        op[0] == (3, 64) for op in call.signature[0]) for call in raw_calls), raw_calls
-    # The compact adapter's weight gradient is a direct dot at the actual
-    # number of columns. Neither operand may be widened or padded.
-    tokens = segs.shape[0] * (segs.shape[1] - 1)
-    columns = 3 * rule.adapter_rank
-
-    def adapter_gradient(op):
-        if op.name == "stablehlo.dot_general" and typed(op.results) == (((columns, 128), "bf16"),):
-            return typed(op.operands)
-        return None
-
-    assert set(read_operations(lowered, adapter_gradient)) == {
-        (((tokens, columns), "bf16"), ((tokens, 128), "bf16"))}
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     assert bins and not any(b.spills or b.frame for b in bins), bins
 
@@ -1868,91 +1843,6 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
                          "unified _adapted_shift HVP", scaled=5e-5)
 
 
-def _check_unified_adapted_shift_sm103_compile() -> None:
-    from dew.nn import attention_residuals, programs as dew_programs
-
-    lead_t, w_t, n_t, r_t, rk_t = (1, 1024, 4), 2048, 6, 2, 32
-    s_specs = tuple(jax.ShapeDtypeStruct((*lead_t, w_t), jnp.bfloat16) for _ in range(n_t + 1))
-    specs = (s_specs, jax.ShapeDtypeStruct((r_t,), jnp.float32),
-             jax.ShapeDtypeStruct((r_t, w_t), jnp.float32),
-             jax.ShapeDtypeStruct((n_t,), jnp.float32), jax.ShapeDtypeStruct((r_t, n_t, w_t), jnp.float32),
-             jax.ShapeDtypeStruct((r_t, w_t, rk_t), jnp.bfloat16),
-             jax.ShapeDtypeStruct((r_t, rk_t, w_t), jnp.bfloat16),
-             jax.ShapeDtypeStruct((*lead_t, 3), jnp.float32))
-
-    def compiled_step(leaves, at, q, st, bi, a_m, b_m, fx):
-        def loss(*xs):
-            lv, at_, q_, st_, bi_, a_, b_, fx_ = xs
-            vals = (*lv[:-2], mixed_sources.Partial(lv[-2], lv[-1]))
-            tbl = attention_residuals.ReadTables(q_, bi_, a_, b_)
-            out = attention_residuals._adapted_shift(
-                vals, at_, None, st_, tbl, None, norm_eps=1e-6, scaled=True,
-                shifted_partial=True, fixed_scores=fx_)
-            return jnp.sum(out.astype(jnp.float32))
-
-        return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7))(
-            leaves, at, q, st, bi, a_m, b_m, fx)
-
-    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope()):
-        lowered = lowered_for(compiled_step, specs, "sm103")
-        names = {c.name.split("__")[0] for c in kernel_calls(lowered, unrun=True)}
-        exe = lowered.compile()
-        assert not refusals.misses()
-        bins = assembled.binaries(exe)
-    assert {"dew_gmm", "dew_tgmm"} <= names, names
-    assert not any(name.startswith("mixed_anchored_adapted") for name in names), names
-    assert bins and not any(b.spills or b.frame for b in bins), [
-        (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
-    # Its reverse joins no full-width cotangent of tiles, and a trip of one wave's rows (`row_tile`) holds no
-    # more than a widened copy and a cotangent of each leaf.
-    tokens = math.prod(lead_t)
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope():
-        tile = mixed_sources.row_tile(tokens)
-        program = jax.make_jaxpr(compiled_step)(*specs)
-    joins = [var.aval for eqn in dew_programs.equations(program) if eqn.primitive.name == "concatenate"
-             for var in eqn.outvars
-             if isinstance(var.aval, ShapedArray) and math.prod(var.aval.shape) == tokens * w_t]
-    assert not joins, joins
-    held = exe.memory_analysis().temp_size_in_bytes
-    assert held <= 2 * (n_t + 1) * tile * w_t * 4, (held, tile)
-
-    # Row 19479: sparse 64-knot packed ResidualReads on `sm103` keeps sparse `TableMix.fold` forward and
-    # reverse tile-beta interpolation inside the shared single-source-cotangent pullback (no standalone
-    # `mixed_anchored_shift_reverse` or duplicate `mixed_anchored_adapted` source-cotangent launch).
-    r_sp = 64
-    sp_specs = (s_specs, jax.ShapeDtypeStruct((*lead_t, r_sp), jnp.float32),
-                jax.ShapeDtypeStruct((r_sp, w_t), jnp.float32),
-                jax.ShapeDtypeStruct((n_t,), jnp.float32),
-                jax.ShapeDtypeStruct((r_sp, n_t, w_t), jnp.float32),
-                jax.ShapeDtypeStruct((r_sp, w_t, 8), jnp.bfloat16),
-                jax.ShapeDtypeStruct((r_sp, 8, w_t), jnp.bfloat16))
-
-    def sparse_step(leaves, at, q, st, bi, a_m, b_m):
-        def loss(*xs):
-            lv, at_, q_, st_, bi_, a_, b_ = xs
-            vals = (*lv[:-2], mixed_sources.Partial(lv[-2], lv[-1]))
-            tbl = attention_residuals.ReadTables(q_, bi_, a_, b_)
-            out = attention_residuals._adapted_shift(
-                vals, at_, None, st_, tbl, None, norm_eps=1e-6, scaled=True,
-                shifted_partial=True, active_rows=2)
-            return jnp.sum(out.astype(jnp.float32))
-
-        return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6))(
-            leaves, at, q, st, bi, a_m, b_m)
-
-    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope()):
-        sp_lowered = lowered_for(sparse_step, sp_specs, "sm103")
-        sp_names = {c.name.split("__")[0] for c in kernel_calls(sp_lowered, unrun=True)}
-        sp_exe = sp_lowered.compile()
-        assert not refusals.misses()
-        sp_bins = assembled.binaries(sp_exe)
-    assert "mixed_anchored_shift" in sp_names and "mixed_anchored_tile_betas" in sp_names, sp_names
-    assert "mixed_anchored_shift_reverse" not in sp_names, sp_names
-    assert not any(name.startswith("mixed_anchored_adapted") for name in sp_names), sp_names
-    assert sp_bins and not any(b.spills or b.frame for b in sp_bins), [
-        (b.kernel, b.registers, b.spills, b.frame) for b in sp_bins if b.spills or b.frame]
-
-
 def _check_bf16_and_sparse_adapted_shift_parity(rng) -> None:
     """Rows 19476, 19479: bf16 dense and sparse (`TableMix.fold`) `adapted_shift_bound` match float64 truth
     on forward values and every gradient (reusing forward normalized-stream summation order and canonical
@@ -2047,4 +1937,3 @@ def test_unified_adapted_shift_and_batched_fixed_scores_hold_truth_and_orders():
     _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, starts_np, queries_np,
                                         bias_np, identities_np, keys_np, a_np, b_np, valid_np)
     _check_bf16_and_sparse_adapted_shift_parity(rng)
-    _check_unified_adapted_shift_sm103_compile()

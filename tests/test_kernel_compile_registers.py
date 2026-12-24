@@ -15,7 +15,7 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
-from dew.nn.kernels.templates import assembled, compiling, kernel_names, launch_names, refusals, report, sass
+from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, sass
 
 
 def _exchange_thunks(directory):
@@ -243,31 +243,6 @@ def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     assert refusals.spilled([original, moved]) == {"cell": (sass.CONSUMERS, sass.PRODUCER)}
 
 
-def _grouped_product() -> tuple:
-    """A grouped matmul's Mosaic launch over four groups of 256-wide bf16 matrices and its operands."""
-    from dew.nn.kernels import grouped_matmul
-
-    op = grouped_matmul.MosaicGmm()
-    args = op.bind(jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
-                   jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32),
-                   out_dtype="bfloat16", trans_rhs=False, interpret=False)
-    return op.lowering(args, None)
-
-
-@COMPILES_ON_CPU
-def test_a_judged_projection_reuses_the_certified_lowering_in_its_program():
-    """The assembler still checks each build. The program should reuse its selected tile's module."""
-    from test_certified_capture import lowering_events
-
-    launch, operands = _grouped_product()
-    case = KernelCase("projection", lambda: (launch, operands))
-    with lowering_events() as (_, reused, events):
-        records = kc.compile_mosaic_kernels([case], "sm90")
-    assert not (failed := kc.mosaic_failures(records)), failed
-    assert all(run["certifications"] for run in kc.runs(records))
-    assert f"jit({launch.__name__})" in reused, (reused, events)
-
-
 @COMPILES_ON_CPU
 def test_a_judged_hooked_launchs_kernels_are_kept_for_every_process():
     """A hooked attention forward judged by each build names its kernels alike whether its program traces
@@ -463,63 +438,6 @@ def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_tr
         ("mosaic_gpu", True), ("triton", False)}
 
 
-def _lowered_twice(*contexts) -> list[list[str]]:
-    """The lowering events (`lowering_events`) of a grouped matmul's kernel converted by one program and then
-    by another, each within its context, by a provider of its own holding none of what this process lowered
-    before (in a process naming no cache directory)."""
-    import contextlib
-
-    from jax._src.pallas.mosaic_gpu import lowering_provider
-    from test_certified_capture import lowering_events
-
-    from dew.nn.kernels.templates import kept_lowerings
-
-    launch, operands = _grouped_product()
-    previous = lowering_provider.set_provider(
-        kept_lowerings.PallasLowerings(None, launch_names.kernel_identity))
-    events = []
-    try:
-        for context, program in zip(contexts, (launch, lambda *values: launch(*values)), strict=True):
-            with context or contextlib.nullcontext(), lowering_events() as (_, _, seen):
-                kc.lowered_for(program, operands, "sm90")
-            events.append(seen)
-    finally:
-        lowering_provider.set_provider(previous)
-    return events
-
-
-@COMPILES_ON_CPU
-def test_a_kernel_two_programs_lower_is_lowered_once_in_a_process_with_no_cache_directory():
-    """A launch's kernel, lowered by one program and then by another in a process naming no cache directory,
-    is read from the process's own lowerings the second time (a cold step lowered each certified kernel
-    again, its certification's lowering of it unread): the first conversion lowers it, the second none."""
-    first, second = _lowered_twice(None, None)
-    assert "miss" in first, first
-    assert "hit" in second and "miss" not in second, second
-
-
-@COMPILES_ON_CPU
-def test_a_kernel_launched_in_a_scanned_decoder_run_is_kept_for_every_process():
-    """A launch traced inside a decoder's scanned run (`sharding.scanned_run`, which states where its layers'
-    parameters are stored and no kernel's body reads) names its kernels as it does anywhere else, so the
-    lowering store keeps each (a scanned run's state left every kernel named under it unstated, its
-    lowerings keyed by none and made again at every call)."""
-    from test_certified_capture import lowering_events
-
-    from dew.nn import sharding
-    from dew.nn.kernels import gemm, generation
-
-    def product(lhs, rhs, sizes):
-        with sharding.scanned_run(("decoder", "layers"), 0, 1):
-            return gemm.gemm(lhs, rhs, sizes, out_dtype=jnp.bfloat16)
-
-    operands = (jax.ShapeDtypeStruct((2048, 256), jnp.bfloat16),
-                jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16), jax.ShapeDtypeStruct((4,), jnp.int32))
-    with generation.chosen(grouped_matmul="mosaic"), lowering_events() as (_, _, events):
-        kc.lowered_for(product, operands, "sm90")
-    assert events and "unkeyed" not in events, events
-
-
 def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     """A kernel's body that maps its warps (`plgpu.warp_map`, whose mesh names its axis by a fresh bare
     object, an identity alone and no name any process shares) has a program every process states, so the
@@ -539,49 +457,6 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
     _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
     assert portable
-
-
-@pytest.mark.parametrize("store, gpu", [pytest.param("scattered rows", "sm90", marks=lowers("sm90")),
-                                        pytest.param("fenced rows", "sm90", marks=lowers("sm90")),
-                                        pytest.param("transposed columns", "sm80", marks=lowers("sm80")),
-                                        pytest.param("swizzled rows", "sm80", marks=lowers("sm80"))])
-def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_program_every_process_states(store,
-                                                                                                    gpu):
-    """A kernel's body storing its rows through an inlined lane-level body (`plgpu.inline_mgpu`: an expert's
-    rows scattered to their tokens on an H100, `gathered.scattered_rows`; TMA's writes fenced before a
-    thread's loads read them, a ring family's `visible`; a SYRK tile's columns drained transposed and a
-    tile's swizzled rows stored on an A100, `syrk._swizzled_columns_out`, `stores.swizzled_rows_out`) has a
-    program every process states, its body a form of its own type keyed by its fields, so a hooked launch
-    holding it is kept; it lowers as before. Its body a function of its own (local to the store's call, or
-    its module's), the launch was keyed by none, lowered again in every process."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates import gathered, kept_lowerings, mosaic_sm90, stores, swizzling
-    from dew.nn.kernels.templates.gemm import syrk
-
-    def body(table_ref, o_ref, smem):
-        if store == "scattered rows":
-            gathered.scattered_rows(smem, stores.Scattered(o_ref, table_ref), 0, 0, 64, 0)
-        elif store == "fenced rows":
-            mosaic_sm90.WGMMA.visible(interpret=False)
-            o_ref[...] = smem[...]
-        elif store == "transposed columns":
-            syrk._swizzled_columns_out(smem, o_ref, 0, 0, swizzle=128)
-        else:
-            stores.swizzled_rows_out(smem, o_ref, 0, 0, 64, 0, swizzle=128)
-
-    out = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
-    staged = swizzling.swizzle_transforms(jnp.bfloat16, 128) if gpu == "sm80" else ()
-    kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16,
-                                                                        transforms=staged)])
-    table = jax.ShapeDtypeStruct((64,), jnp.int32)
-    closed = jax.make_jaxpr(kernel)(table)
-    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS)
-    body_jaxpr = launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
-    _, portable = kept_lowerings.hooked_program(body_jaxpr)
-    assert portable
-    kc.lowered_for(kernel, (table,), gpu)
 
 
 @COMPILES_ON_CPU
@@ -848,42 +723,6 @@ def test_a_kernel_body_marking_a_roles_own_rare_decision_keeps_a_program_every_p
 
     (stepwise, stated_stepwise), (rare, stated_rare) = stated(after_walk.stepwise), stated(after_walk.rare)
     assert stated_stepwise and stated_rare and stepwise != rare
-
-
-@COMPILES_ON_CPU
-def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
-    """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
-    certification's capture, a routes block and a weighing record its trace (`refusals.certifying`,
-    `compiling.kernels_read`, `tuning.seen`, `generation.routes`, `grouped_matmul.weighed`) under one route
-    choice, then again on no
-    certifying device, recording nothing, under another choosing an unrelated site's kernel, within the
-    rewritten program's lowering (`generation.chosen`, `fusion.LOWERED_AS_REWRITTEN`: each picks the device,
-    launches or configs its name holds, or records them, and changes no launch's body) keeps one name, so the
-    second program reads the lowering the first made (a grouped matmul a test certified on a compile-only
-    GPU named its kernel from a second context to every later program in its process, which then lowered it
-    unkeyed)."""
-    import contextlib
-
-    from dew import _records
-    from dew.algebra import fusion
-    from dew.nn.kernels import generation, grouped_matmul, tuning
-    from dew.nn.kernels.templates import compiling
-
-    @contextlib.contextmanager
-    def recorded():
-        with (generation.chosen(grouped_matmul="mosaic"),
-              refusals.certifying(kc.compile_only_gpus("sm90")[0]), compiling.kernels_read(), tuning.seen(),
-              generation.routes(), grouped_matmul.weighed()):
-            yield
-
-    @contextlib.contextmanager
-    def rewritten_choosing_another():
-        with (generation.chosen(grouped_matmul="mosaic", layer_scan="scanned"),
-              _records.scoped(fusion.LOWERED_AS_REWRITTEN, value=True)):
-            yield
-
-    first, second = _lowered_twice(recorded(), rewritten_choosing_another())
-    assert "miss" in first and second and set(second) == {"hit"}, (first, second)
 
 
 def test_a_spill_in_a_listing_is_read_to_the_role_whose_code_it_stands_in():

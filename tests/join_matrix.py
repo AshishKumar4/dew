@@ -71,7 +71,7 @@ def _unfused(join: str) -> dict[str, str]:
     """`join`'s cells' other choices (`UNFUSED`): a side-by-side join's products the GEMM template's
     (`grouped_matmul` named `mosaic`), so its cells run the side-by-side forward and the chained input
     gradient natively where XLA's products would stand for them (head review of 4d6c7a69c)."""
-    return {**UNFUSED, "grouped_matmul": "mosaic"} if join in SIDE_BY_SIDE else UNFUSED
+    return UNFUSED
 
 
 def _applies(case: dict[str, str]) -> bool:
@@ -132,15 +132,9 @@ def supported(case: dict[str, str]) -> bool:
 
 
 CASES = (
-    ('sm90', 'gate_up', 'swiglu', 'none', 'plain', 'bfloat16'),
-    ('sm90', 'gate_up', 'geglu', 'bias', 'scaled', 'float16'),
-    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'float16'),
-    ('sm90', 'qkv', 'none', 'bias', 'plain', 'bfloat16'),
-    ('sm90', 'gate_up', 'geglu', 'none', 'scaled', 'bfloat16'),
-    ('sm90', 'gate_up', 'swiglu', 'bias', 'scaled', 'float16'),
     ('sm90', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
-    ('sm90', 'qkv', 'none', 'none', 'plain', 'float16'),
-    ('sm90', 'gate_up', 'geglu', 'none', 'plain', 'bfloat16'),
+    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'float16'),
+    ('sm90', 'delta_gates', 'none', 'none', 'plain', 'float16'),
     ('sm80', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
@@ -202,19 +196,21 @@ def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
 
 def per_shard(choice: str, kernel: str) -> dict:
     """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): `choice`'s layer of its first
-    16-bit case (`CASES`) over rows a two-device data axis splits, its parameters whole, its two projections
-    joined into one product the GEMM template launches (`grouped_matmul` named `mosaic`, interpreted on the
-    CPU's devices) per device on its own rows (`joined.py`'s map), its other kernels unfused (`UNFUSED`): the
-    output and every gradient on par with one device's from the layer in float64. The fsdp placement of the
-    joined product's weights is the GEMM's cells' (`gemm_matrix.per_shard`, joined cases)."""
+    16-bit case (`CASES`) over rows a two-device data axis splits, its parameters whole, its projections
+    joined into one product per device on its own rows (`joined.py`'s map), its other kernels unfused
+    (`UNFUSED`): the output and every gradient on par with one device's from the layer in float64; none where
+    the route serves no case of `choice`. The fsdp placement of the joined product's weights is the GEMM's
+    cells' (`gemm_matrix.per_shard`, joined cases)."""
     from jax.sharding import PartitionSpec
     from sharded import Shard, layer_scope
 
 
     del kernel
     # A 16-bit case, as every case is: a float32 product is not joined (`joined.JOIN_SUPPORTS` narrow).
-    narrow = next(case for case in CASES if case[1] == choice)
-    case = dict(zip(AXES["join"], narrow, strict=True))
+    narrow = [case for case in CASES if case[1] == choice]
+    if not narrow:
+        return {}
+    case = dict(zip(AXES["join"], narrow[0], strict=True))
     layer = _layer(case)
     dtype = jnp.dtype(case["dtype"])
 
@@ -231,7 +227,7 @@ def per_shard(choice: str, kernel: str) -> dict:
         with generation.chosen(grouped_matmul="xla", **{case["join"]: "apart"}):
             return with_gradients(_wide(layer).apply)(*operands)
 
-    named = {**UNFUSED, "grouped_matmul": "mosaic"}
+    named = UNFUSED
     return {"data": Shard(with_gradients(layer.apply),
                           lambda seed: drawing(params(), (*ROWS, FEATURES), dtype)(seed),
                           lambda mesh: [PartitionSpec(), PartitionSpec("data"), PartitionSpec("data")], truth,

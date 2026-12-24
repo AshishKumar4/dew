@@ -329,46 +329,6 @@ def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_
     assert round(waited * rate) == 2 * 8 * 128 * 4
 
 
-def test_a_v5e_grouped_gemms_tiles_wait_their_own_copies_once_a_tile():
-    """A v5e grouped bf16 product's persistent tiles (`VmemRings.persist`), each walking its group's rows in a
-    loop of as many steps as they take: what a tile waits on outside its walk (its first blocks, its store)
-    waits on its tile's path (`Role.tiled`), once a tile, never at each of its walk's steps (row 16684: a
-    kernel gradient's tile waits at every step of its walk); its store, of a tile it walks or one past its
-    program's range, one arm of one conditional, waited once (row 16685: two `when`s, two stores)."""
-    from dew._rime import facts as cost
-    from dew.nn import programs
-    from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates import emission
-
-    def waited(rows: int, made: str) -> tuple[int, int]:
-        # The bytes a tile's path and a walk's step wait on, at the core's HBM rate.
-        x = jax.ShapeDtypeStruct((rows, 1024), jnp.bfloat16)
-        w = jax.ShapeDtypeStruct((4, 1024, 1024), jnp.bfloat16)
-        sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
-
-        def loss(x, w, sizes):
-            return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
-
-        traced = jax.make_jaxpr(jax.grad(loss, argnums=1))(x, w, sizes)
-        (launch,) = (equation for equation in programs.equations(traced.jaxpr)
-                     if equation.primitive in programs.NATIVE_KERNELS
-                     and emission._body(equation).debug_info.func_name.startswith(f"dew_{made}_"))
-        (role,) = emission.emitted_of(launch, cost.Stated(steps=1)).roles
-        walks = [chain.exposed for walk in role.walks for chain in walk.chains]
-        return (round(max((chain.exposed for chain in role.tiled.chains), default=0.0) * rate),
-                round(max(walks, default=0.0) * rate))
-
-    with (generation.assumed("v5e"), generation.chosen(grouped_matmul="mosaic"),
-          jax.default_matmul_precision("default")):
-        rate = cost.core_rates(generation.gpu_target()).device
-        gradient = [waited(rows, "tgmm") for rows in (2048, 8192)]
-        product = waited(2048, "gmm")
-    # A kernel gradient's tile waits as long over four times the rows, none of it at its steps.
-    assert gradient[0] == gradient[1] and gradient[0][0] > 0 and gradient[0][1] == 0, gradient
-    # A product's tile waits its one store of a 512 x 1024 bf16 output tile, once.
-    assert product == (1 << 20, 0), product
-
-
 def test_a_v5e_prices_an_attention_forwards_tiles_in_the_order_it_runs_them():
     """A v5e's attention forward (B1 S8192 32/8 heads d128) at tiles within its default VMEM, priced as it
     runs them: a deep query tile rereading its keys and values less first, ahead of the shallow one of the
