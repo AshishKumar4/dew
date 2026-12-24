@@ -222,22 +222,23 @@ def _payload(payloads: Mapping[str, bytes], key: str):
     return payload_type(key).FromString(payloads[key]) if key in payloads else None
 
 
-def out_of_device_memory(code: str, payloads: Mapping[str, bytes], *, backend: str | None = None) -> bool:
+def out_of_device_memory(code: str, payloads: Mapping[str, bytes]) -> bool:
     """Whether a refusal, by its status `code` and the causes it states beside its message (`payloads`,
     `JaxRuntimeError.payloads`), is the device's memory run out: an allocation failure of the device
     (`MEMORY_ALLOCATION_FAILURE`, not the host's), wherever XLA met it, the CUDA driver's among them; a GPU
     autotuner that found no config to pick (NOT_FOUND, `AUTOTUNE_EXHAUSTED`) where it tried configs and every
-    one ran out of the device's memory as it ran; or on a TPU (`backend`, the running one's where unnamed),
-    whose runtime states no cause, its status RESOURCE_EXHAUSTED. A kernel's refusal for registers or for a
-    block's resources states none, and is no memory refusal; nor is an autotuner's config that failed to
-    compile, failed its redzone check or gave wrong results, or a backend excluded beside them."""
+    one ran out of the device's memory as it ran; or, of a program a TPU or Rime's PJRT plugin compiles
+    (`generation.xla_lowers`), whose runtimes state no cause, its status RESOURCE_EXHAUSTED. A kernel's
+    refusal by XLA for registers or for a block's resources states none, and is no memory refusal; nor is an
+    autotuner's config that failed to compile, failed its redzone check or gave wrong results, or a backend
+    excluded beside them."""
     if (failure := _payload(payloads, MEMORY_ALLOCATION_FAILURE)) is not None:
         return not failure.host
     if code == "NOT_FOUND" and (exhausted := _payload(payloads, AUTOTUNE_EXHAUSTED)) is not None:
         return bool(exhausted.candidates) and all(
             candidate.outcome == exhausted.EXECUTION_FAILED and candidate.out_of_memory
             for candidate in exhausted.candidates)
-    return code == "RESOURCE_EXHAUSTED" and (backend or generation.backend()) == "tpu"
+    return code == "RESOURCE_EXHAUSTED" and (generation.backend() == "tpu" or not generation.xla_lowers())
 
 
 def resources_asked(payloads: Mapping[str, bytes]) -> dict[str, int]:
