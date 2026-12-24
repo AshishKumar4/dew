@@ -1975,8 +1975,10 @@ class Trainer(Generic[Loss, Effects]):
         if run.pooled:
             run.emptied = Emptied(functools.partial(pooled_first, plan.dataset, run.partition), run.marked,
                                   functools.partial(shard_batch, self.device_mesh, reads=reads))
+        # Its batches ahead placed once the step reading the first is compiled (`FitRun.placed_ahead`).
         return DevicePrefetchIterator(source, self.device_mesh, self._shape.prefetch, source_state=position,
-                                      reads=reads, prepare=prepare, restore=restore, primed=primed,
+                                      ahead=False, reads=reads, prepare=prepare, restore=restore,
+                                      primed=primed,
                                       records_start=self._rolls_back,
                                       started=run.primed_from if primed is not None else None)
 
@@ -2467,6 +2469,8 @@ class Trainer(Generic[Loss, Effects]):
                          int(trials.state.step) if reported is None else reported)
             self._unproven = True
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
+        # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
+        run.placed_ahead()
         # The step compiled for this batch's signature, which a profile window that stops after it names.
         run.signature = run.signatures.get(signature)
         return (*self._compiler.drawn(compiled[signature], interval, run.current), trials.state)
