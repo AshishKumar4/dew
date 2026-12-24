@@ -611,7 +611,8 @@ def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_r
     def project(x, inv_rms, weight, w):
         prologue = Hook(lambda tile, inv, scale: tile * inv * scale,
                         (Side(inv_rms, ("rows", depth_blocks(span))), Side(weight, (None, "depth"))))
-        return gemm.gemm(x, w, None, transpose_rhs=True, prologue=prologue, out_dtype=jnp.float32)
+        return gemm.gemm(x, w, None, transpose_rhs=True, prologue=prologue, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
 
     def step(x, inv_rms, weight, w, cotangent):
         out, pull = jax.vjp(project, x, inv_rms, weight, w)
@@ -630,7 +631,7 @@ def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_r
     weight = jnp.asarray(0.75 + rng.random((1, depth)) * 0.5, jnp.float32)
     w = jnp.asarray(rng.standard_normal((width, depth)) * 0.1, jnp.bfloat16)
     cotangent = jnp.asarray(rng.standard_normal((rows, width)), jnp.float32)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         got = jax.jit(step)(x, inv_rms, weight, w, cotangent)
 
     def reference(x, inv_rms, weight, w):
@@ -660,7 +661,8 @@ def test_an_epilogue_reading_a_vector_of_its_rows_traces_it_at_its_own_rank_on_r
     def project(x, scale, w):
         epilogue = Hook(lambda acc, scale: acc * jnp.broadcast_to(scale[:, None], acc.shape),
                         (Side(scale, ("rows",)),))
-        return gemm.gemm(x, w, None, transpose_rhs=True, epilogue=epilogue, out_dtype=jnp.float32)
+        return gemm.gemm(x, w, None, transpose_rhs=True, epilogue=epilogue, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
 
     specs = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
         ((rows, depth), jnp.bfloat16), ((rows,), jnp.float32), ((width, depth), jnp.bfloat16)))
@@ -672,7 +674,7 @@ def test_an_epilogue_reading_a_vector_of_its_rows_traces_it_at_its_own_rank_on_r
     x = jnp.asarray(rng.standard_normal((rows, depth)), jnp.bfloat16)
     scale = jnp.asarray(0.5 + rng.random(rows), jnp.float32)
     w = jnp.asarray(rng.standard_normal((width, depth)) * 0.1, jnp.bfloat16)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed("sm103"):
         got = jax.jit(project)(x, scale, w)
     want = (np.asarray(x, np.float64) @ np.asarray(w, np.float64).T) * np.asarray(scale, np.float64)[:, None]
     assert_rows_near(np.asarray(got, np.float64), want, "an epilogue's vector of its rows", scaled=1e-2)
@@ -731,10 +733,10 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 @COMPILES_ON_CPU
 @NATIVE_RIME
 def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups_on_rimes_gemm():
-    """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last
-    rows no group's): Rime's grouped GEMM takes it (a B300 compile-only), and interpreted every row past the
-    groups holds the epilogue of a zero sum at the last group's place, as XLA's program of the call does,
-    where Rime's kernel writes zeros there (row 19865)."""
+    """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last rows
+    no group's): Rime's grouped GEMM takes it (a B300 compile-only), and run on the host (its composites'
+    decompositions) every row past the groups holds the epilogue of a zero sum at the last group's place, as
+    XLA's program of the call does, where Rime's kernel writes zeros there (row 19865)."""
     from dew.nn.kernels import gemm, generation
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -743,7 +745,7 @@ def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups
     def product(x, bank, sizes, bias):
         epilogue = Hook(lambda acc, bias: acc + 1.0 + bias, (Side(bias, ("groups", "columns")),))
         return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=epilogue,
-                         precision=jax.lax.Precision.DEFAULT)
+                         precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
 
     specs = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
         ((rows, depth), jnp.bfloat16), ((2, depth, width), jnp.bfloat16), ((2,), jnp.int32),
@@ -758,7 +760,7 @@ def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups
     bank = jnp.asarray(rng.standard_normal((2, depth, width)) / 8, jnp.bfloat16)
     sizes = jnp.asarray([40, 30], jnp.int32)
     bias = jnp.asarray(rng.standard_normal((2, width)), jnp.float32)
-    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="rime"):
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
         got = np.asarray(jax.jit(product)(x, bank, sizes, bias), np.float64)
     groups = np.repeat([0, 1, 1], [40, 30, rows - 70])
     sums = np.einsum("rd,rdw->rw", np.asarray(x, np.float64), np.asarray(bank, np.float64)[groups])
@@ -1213,7 +1215,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
     decode routing, post31 decode fallback, and shared memory-blend backward parity."""
     from dew.nn import linear
     from dew.nn.kernels import generation, norm_swiglu, projections, routed, router, selection, short_conv
-    from dew.nn.norms import RMSNorm, Squared
+    from dew.nn.norms import RMSNorm
 
     supported = composites.rime_composites_supported()
     with generation.assumed("sm103"):
@@ -1229,10 +1231,12 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
             {"params": {"scale": jnp.ones((2048,), jnp.float32)}}, sand_rows, method=sand_norm.square_read)
         assert sand_req is not None
         with jax.default_matmul_precision("tensorfloat32"), generation.chosen(gemm_epilogue="fused"):
+            # No launch stores a row's partial sums of squares beside its product: Rime's element programs
+            # state no row sums (`fused_gemm.Summing`), so the norm reads its own.
             fused_res = jax.eval_shape(
                 lambda x_in, m_in: projections.squared_product(x_in, m_in, None, sand_req, precision=None),
                 sand_rows, sand_w)
-            assert isinstance(fused_res, Squared)
+            assert fused_res is None
         if supported:
             with (jax.default_matmul_precision("tensorfloat32"),
                   generation.chosen(gemm_epilogue="fused", rms_norm="rime")):
@@ -1486,41 +1490,13 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
-def test_a_grouped_product_through_an_epilogue_takes_rime_only_where_its_groups_hold_every_row():
-    """A grouped product stored through an epilogue (`gemm.gemm`'s `epilogue`), named on Rime's GEMMs (a B300
-    compile-only): its rows past its groups (a capacity's dropped rows) hold the epilogue of a zero sum,
-    which Rime's grouped GEMM writes as zeros, so it takes the call only where its groups' sizes, known on the
-    host, hold every row, and refuses it with sizes traced."""
-    from dew.nn.kernels import gemm, generation, selection
-    from dew.nn.kernels.templates.hooks import Hook
-
-    rows, depth, width = 96, 128, 64
-    sized = np.asarray([40, 56], np.int32)
-
-    def product(x, bank, sizes):
-        return gemm.gemm(x, bank, sizes, out_dtype=jnp.float32, epilogue=Hook(lambda sums: sums + 1.0),
-                         precision=jax.lax.Precision.DEFAULT)
-
-    specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-             jax.ShapeDtypeStruct((2, depth, width), jnp.bfloat16))
-    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
-          generation.chosen(grouped_matmul="rime")):
-        lowered = jax.jit(lambda x, bank: product(x, bank, sized)).lower(*specs)
-        assert [call.name for call in kernel_calls(lowered) if call.kind == "rime"] == ["grouped_gmm"]
-        with pytest.raises(selection.KernelRefused) as refused:
-            jax.jit(product).lower(*specs, jax.ShapeDtypeStruct((2,), jnp.int32))
-    assert refused.value.first.code == "rime", refused.value
-
-
-@COMPILES_ON_CPU
-@NATIVE_RIME
 def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gemms():
     """A grouped product whose rows a mixture's combine weighs and sums into their tokens
     (`combined.Combined`, an expert MLP's down projection), named on Rime's GEMMs: its reverse reads each
     slot's token's cotangent through the sorted slots (`Combined.rows`, a `Gather` whose entries are slots,
     its rows their quotients by the top-k), in its input gradient's product and its kernel gradient's steps
-    alike. Both are Rime's (a B300 compile-only), and interpreted, the value and both gradients are the
-    float64 program's, each slot reading its own token's row."""
+    alike. Both are Rime's (a B300 compile-only), and run on the host (its composites' decompositions), the
+    value and both gradients are the float64 program's, each slot reading its own token's row."""
     from dew.nn.kernels import gemm, generation
     from dew.nn.kernels.combined import Combined
 
@@ -1532,7 +1508,7 @@ def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gem
 
     def combined(rows, matrices, weights):
         scales = jax.lax.stop_gradient(weights.ravel()[order])
-        return gemm.gemm(rows, matrices, jnp.asarray(sizes), out_dtype=jnp.bfloat16,
+        return gemm.gemm(rows, matrices, jnp.asarray(sizes), out_dtype=jnp.bfloat16, interpret_on_cpu=True,
                          scatter=Combined(jnp.asarray(order), jnp.asarray(table), weights, scales))
 
     def step(rows, matrices, weights, cotangent):
@@ -1551,7 +1527,7 @@ def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gem
 
     rows, matrices = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs[:2])
     weights, cotangent = (jnp.asarray(rng.random(spec.shape), spec.dtype) for spec in specs[2:])
-    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="rime"):
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
         got = jax.jit(step)(rows, matrices, weights, cotangent)
 
     groups = np.repeat(np.arange(2), sizes)
