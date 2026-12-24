@@ -1,17 +1,17 @@
 """The blockwise-scaled FP8 product's check-1 matrix (tests/kernel_matrix.py): FP8 rows times each group's FP8
 matrix, each 128-deep block's partial scaled by its rows' and columns' scales before it is added
-(`gemm.blockwise_fp8_product`, DeepSeek-V3's blockwise FP8, row 4518), through the template's exactly summed
-walk (`mosaic_gpu.gmm`'s `step_scales`) on par with the scaled blocks summed in XLA.
+(`gemm.blockwise_fp8_product`, DeepSeek-V3's blockwise FP8, row 4518), through Rime's step-scaled grouped GEMM
+on par with the scaled blocks summed in XLA.
 
 Each cell runs the product's forward alone: the primitive has no gradient of its own (a recipe's gradients are
 FP8 products of their own requantized operands, row 2513). It is held to the product with the selector's other
 kernel named, `xla` (`generation.chosen`, check 1), from the float64 sum of the dequantized blocks.
 
-The kernel under test is the template, named where the cells run it (its selector, `gemm.BLOCKWISE_FP8`,
-takes it unnamed wherever it plans a tile): the cells' `CHOICES` are `blockwise_fp8`.
+The kernel under test is Rime's, named where the cells run it (its selector, `gemm.BLOCKWISE_FP8`, takes it
+unnamed wherever it takes the call): the cells' `CHOICES` are `blockwise_fp8`.
 
 What the route serves is read from the product's own selector: the product traced for its shapes as the
-case's generation with the template named, the route its choice reports the template.
+case's generation with Rime named, the route its choice reports Rime.
 """
 
 import functools
@@ -31,9 +31,9 @@ ROWS, DEPTH, WIDTH = 256, 512, 256
 SEEDS = 8
 CHOICES = frozenset({"blockwise_fp8"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
-`blockwise_fp8` `mosaic_gpu` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"blockwise_fp8": frozenset({"mosaic"})}
-"""The kernels under test of each choice the cells run: the template's step-scaled walk."""
+`blockwise_fp8` `rime` and every choice outside `CHOICES` at XLA."""
+KERNELS = {"blockwise_fp8": frozenset({"rime"})}
+"""The kernels under test of each choice the cells run: Rime's step-scaled grouped GEMM."""
 
 
 def _sizes(groups: int) -> np.ndarray:
@@ -56,14 +56,13 @@ def _operands(case: dict[str, str], seed: int) -> tuple:
 
 def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its product traced for its shapes as its
-    generation within an abstract mesh of one of its devices, the template named, reports the template for
-    `blockwise_fp8`."""
+    generation within an abstract mesh of one of its devices, Rime named, reports Rime for `blockwise_fp8`."""
     rows, matrices, row_scales, column_scales = (jax.ShapeDtypeStruct(array.shape, array.dtype)
                                                  for array in _operands(case, 0))
     routes = traced_routes(case["generation"], lambda *operands: gemm.blockwise_fp8_product(
         *operands[:2], _sizes(int(case["groups"])), *operands[2:], out_dtype=case["out_dtype"]),
-        rows, matrices, row_scales, column_scales, blockwise_fp8="mosaic")
-    return [route.kernel for route in routes if route.choice == "blockwise_fp8"] == ["mosaic"]
+        rows, matrices, row_scales, column_scales, blockwise_fp8="rime")
+    return [route.kernel for route in routes if route.choice == "blockwise_fp8"] == ["rime"]
 
 
 CASES = (
@@ -176,18 +175,18 @@ def truth(sizes) -> callable:
 
 @matrix_cell("blockwise_fp8", CASES)
 def a_blockwise_fp8_product_is_on_par(case: tuple[str, ...]) -> None:
-    """The blockwise-scaled FP8 product of `case` on its GPU through the template on par with cuBLASLt's FP8
-    GEMM on the same codes a block at a time (check 1, `cublaslt`: block-scaled FP8 on Hopper is held at
-    parity with cuBLASLt), from the float64 sum of the dequantized blocks. The routes it records run
-    `blockwise_fp8` `mosaic_gpu` and every other choice at XLA."""
+    """The blockwise-scaled FP8 product of `case` on its GPU through Rime's on par with cuBLASLt's FP8 GEMM on
+    the same codes a block at a time (check 1, `cublaslt`: block-scaled FP8 on Hopper is held at parity with
+    cuBLASLt), from the float64 sum of the dequantized blocks. The routes it records run `blockwise_fp8`
+    `rime` and every other choice at XLA."""
     combination = dict(zip(AXES["blockwise_fp8"], case, strict=True))
     groups, out_dtype = int(combination["groups"]), combination["out_dtype"]
     draw = functools.partial(_operands, combination)
     reference = cublaslt_arm(cublaslt(_sizes(groups), out_dtype))
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(_product(groups, out_dtype, "mosaic")), reference, draw, "-".join(case),
+        assert_as_exact(jax.jit(_product(groups, out_dtype, "rime")), reference, draw, "-".join(case),
                         seeds=SEEDS, truth_fn=truth(_sizes(groups)))
-    ran_alone(routes, ("blockwise_fp8", "mosaic"), CHOICES)
+    ran_alone(routes, ("blockwise_fp8", "rime"), CHOICES)
 
 def assert_bitwise_leaves(names, fused, separate, *, finite: bool = False) -> None:
     """A recipe chain's outputs (`with_gradients`' value and gradients, `names` each) bit for bit its

@@ -1,6 +1,7 @@
 """Dew: Muon's symmetric products, `X @ X^T` (`symmetric_gram`) and `c0 I + c1 A + c2 A @ A`
-(`symmetric_polynomial`), XLA's products with their reverse modes (rows 11941, 12485). A triangle-only
-symmetric kernel is Rime's to add and measure (scoreboard l.123/126)."""
+(`symmetric_polynomial`), their squares Rime's symmetric product (`composites.syrk`, a tile on and below the
+diagonal formed once and mirrored) where the product is the default one its kernels multiply, else XLA's,
+with their reverse modes (rows 11941, 12485)."""
 
 from __future__ import annotations
 
@@ -20,6 +21,31 @@ stacks of 5 x 256 x 256 and smaller each mapped a matrix at a time, cut into row
 some 200 product launches an H100 step (row 16711), for a square of 1.3 MB."""
 
 
+def _on_rime(dtype, precision: PrecisionLike, out_dtype) -> bool:
+    """Whether a real symmetric square of `dtype` operands into `out_dtype` is the product Rime's symmetric
+    kernel multiplies: 16-bit or fp32 operands (TF32 products, the default precision's), its fp32 sums
+    neither promoted above the default precision nor refused (`product.declared`)."""
+    from dew.nn.kernels.templates.product import declared
+
+    if jnp.dtype(dtype) not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)):
+        return False
+    product = declared(dtype, precision, outputs=(out_dtype,))
+    return product.refusal is None and not product.promoted
+
+
+def _symmetric_square(operand: jax.Array, out_dtype) -> jax.Array:
+    """Each of `operand`'s matrices (`[..., m, k]`) times its transpose, `[..., m, m]`, its fp32 sums rounded
+    once to `out_dtype`: Rime's symmetric product (`composites.syrk`), a stack's matrices mapped over."""
+    from dew._rime import composites as rime
+
+    def square(matrix: jax.Array) -> jax.Array:
+        return rime.syrk(matrix, output_dtype=jnp.dtype(out_dtype))
+
+    for _ in range(operand.ndim - 2):
+        square = jax.vmap(square)
+    return square(operand)
+
+
 def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: bool, conjugate: bool,
                    precision: PrecisionLike, out_dtype) -> jax.Array:
     """Portable XLA Gram (`x @ x^H` / `x^H @ x` / `x @ x^T` / `x^T @ x`) or symmetric polynomial
@@ -33,6 +59,8 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
     batch = tuple(range(operand.ndim - 2))
     wide = at_least_fp32(operand.dtype)
     if poly is None:
+        if _on_rime(operand.dtype, precision, out_dtype):
+            return _symmetric_square(jnp.swapaxes(operand, -1, -2) if transpose else operand, out_dtype)
         axis = last - 1 if transpose else last
         gram_dims = (((axis,), (axis,)), (batch, batch))
         held = operand.conj() if (conjugate and jnp.iscomplexobj(operand)) else operand
@@ -48,7 +76,9 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
         b_last = block.ndim - 1
         b_batch = tuple(range(block.ndim - 2))
         sq_dims = (((b_last,), (b_last - 1,)), (b_batch, b_batch))
-        sq = (jax.lax.dot_general(block, block, sq_dims, precision=precision)
+        # A symmetric block's square is its Gram (`symmetric_polynomial`'s contract).
+        sq = (_symmetric_square(block, wide) if _on_rime(block.dtype, precision, wide)
+              else jax.lax.dot_general(block, block, sq_dims, precision=precision)
               if block.dtype == wide
               else jax.lax.dot_general(block, block, sq_dims, precision=precision,
                                        preferred_element_type=wide))

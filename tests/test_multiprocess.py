@@ -734,8 +734,7 @@ def test_the_layouts_a_gang_crosses_hosts_with_match_one_device_across_four_proc
         for process in group.running[1:]:
             output(process, 120)
     assert [process.returncode for process in group.running] == [0] * 4
-    assert [(row["layout"], row["status"]) for row in judged] == [(layout, "works") for layout in
-                                                                     POOLED_LAYOUTS], judged
+    assert {row["layout"]: row["status"] for row in judged} == dict.fromkeys(POOLED_LAYOUTS, "works"), judged
 
 
 @pytest.mark.distributed

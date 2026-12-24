@@ -14,9 +14,8 @@ from generation_support import INTERPRETS
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
-from dew.nn.kernels import gemm, generation, grouped_quantized, projections
+from dew.nn.kernels import gemm, generation, projections
 from dew.nn.kernels.templates.gemm import quantized, tiling
-from dew.nn.kernels.templates.hooks import Hook
 
 
 def _every_block(code: float) -> np.ndarray:
@@ -37,10 +36,9 @@ def _edge_product(row_codes, column_codes, scales: tuple[float, float], dtype, i
     row_scales = np.full((blocks, blockwise_matrix.ROWS), scales[0], np.float32)
     column_scales = np.full((1, blocks, blockwise_matrix.WIDTH), scales[1], np.float32)
     out, _ = routed(lambda *ops: gemm.blockwise_fp8_product(*ops[:2], blockwise_matrix._sizes(1), *ops[2:],
-                                                            out_dtype=jnp.float32,
-                                                            interpret_on_cpu=interpret_on_cpu),
+                                                            out_dtype=jnp.float32),
                     rows.astype(dtype), matrices.astype(dtype), row_scales, column_scales,
-                    choice="blockwise_fp8", kernel="mosaic")
+                    choice="blockwise_fp8", kernel="rime")
     return np.asarray(out)
 
 
@@ -51,83 +49,6 @@ def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: b
                         jnp.float8_e4m3fn, interpret_on_cpu)
     np.testing.assert_array_equal(out, np.full(out.shape, blockwise_matrix.DEPTH // 128 * 2.0 ** 122,
                                                np.float32))
-
-
-def _exact_operands(seed: int):
-    """Exact FP8 operands and fp32 scales drawn from `seed`: codes powers of two over three binades, scales
-    three times a power of two, so every partial, scaling and sum is exact (`codes`, `scales` of a shape)."""
-    rng = np.random.default_rng(seed)
-
-    def codes(shape):
-        return jnp.asarray(rng.choice([-1, 1], shape) * np.exp2(rng.integers(0, 3, shape)), jnp.float8_e4m3fn)
-
-    def scales(shape):
-        return jnp.asarray(0.75 * np.exp2(rng.integers(0, 2, shape)), jnp.float32)
-
-    return codes, scales
-
-
-def _blockwise_run(call, operands: tuple, op_type: type, target: str, kernel: str):
-    """`call` of `operands` jitted, interpreted on `target`, its blockwise FP8 route named `kernel`: its
-    value, the configs of its `op_type` launches and its routes."""
-    from dew.nn.kernels import tuning
-
-    with (generation.assumed(target), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
-          generation.routes() as routes):
-        out = jax.jit(lambda *each: call(*each, out_dtype=jnp.float32, interpret_on_cpu=True))(*operands)
-    launched = [each.config for each in seen if isinstance(each.op, op_type)]
-    return np.asarray(out), launched, {(route.choice, route.kernel) for route in routes}
-
-
-@INTERPRETS
-@pytest.mark.parametrize(("target", "steps"), [("sm100", 1), ("sm100", 17), ("sm103", 17)],
-                         ids=["one window", "a prime count", "a prime count, B300"])
-@pytest.mark.parametrize("per", [1, 128], ids=["column scales", "weight blocks"])
-def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per, target, steps):
-    """Row 17541: `gemm.blockwise_fp8_product` interpreted as a B200's (and a B300's) runs the template's
-    step-scaled walk on tcgen05 (`MosaicStepScaledGmm`): each 128-deep window's partial scaled by its rows'
-    and columns' fp32 scales as the epilogue promotes it, the epilogue loading them as its plan states
-    (`step_scales.loads_of`, `persisted`): one window, one load into one buffer; seventeen, a few a load into
-    two buffers by turns, as the part's copy latency asks (a B300's two a load, the last load the one left).
-    A scale a column or a weight block's; three groups, one empty. Values powers of two over three binades
-    and scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm
-    (`xla_products.step_scaled`)."""
-    codes, scales = _exact_operands(17541)
-    rows, depth, width = 384, steps * 128, 256
-    sizes = jnp.asarray([128, 0, 256], jnp.int32)
-    operands = (codes((rows, depth)), codes((3, width, depth)), sizes, scales((steps, rows)),
-                scales((3, steps, width // per)))
-    (native, configs, native_routes), (portable, _, xla_routes) = (
-        _blockwise_run(gemm.blockwise_fp8_product, operands, grouped_quantized.MosaicStepScaledGmm, target,
-                       kernel) for kernel in ("mosaic", "xla"))
-    assert [config.family for config in configs if isinstance(config, tiling.Tiles)] == ["tcgen05"], configs
-    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
-    assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
-    np.testing.assert_array_equal(native, portable)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("target", ["sm100", "sm103"], ids=["B200", "B300"])
-def test_a_blockwise_kernel_gradient_on_blackwell_scales_each_groups_windows_as_its_epilogue_promotes_them(
-        target):
-    """Row 17619: `gemm.blockwise_fp8_kernel_gradient` interpreted as a B200's and a B300's runs the
-    template's rows-contiguous kernel gradient on tcgen05 (`MosaicStepScaledTgmm`): each 128-row window of a
-    group's rows, its partial summed exactly, scaled by its depth rows' and columns' fp32 scales as the
-    epilogue promotes it, the epilogue loading them from the group's first step as its plan states
-    (`step_scales.persisted`'s `placed`, a group's last load whole over its scales padded past their end:
-    `windowed_rows`); groups of two, none and three steps. Values powers of two over three binades and
-    scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm."""
-    codes, scales = _exact_operands(17619)
-    blocks = np.asarray([2, 0, 3], np.int32)
-    rows, depth, width = 128 * int(blocks.sum()), 256, 128
-    operands = (codes((depth, rows)), codes((width, rows)), jnp.asarray(blocks), scales((rows // 128, depth)),
-                scales((rows // 128, width)))
-    (native, configs, native_routes), (portable, _, _) = (
-        _blockwise_run(gemm.blockwise_fp8_kernel_gradient, operands, grouped_quantized.MosaicStepScaledTgmm,
-                       target, kernel) for kernel in ("mosaic", "xla"))
-    assert [config.family for config in configs if isinstance(config, tiling.Tiles)] == ["tcgen05"], configs
-    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
-    np.testing.assert_array_equal(native, portable)
 
 
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
@@ -190,9 +111,9 @@ def an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite(edge: str, inte
                                                                             np.float32))
     def gradient(*ops):
         return gemm.blockwise_fp8_kernel_gradient(*ops[:2], np.asarray([1], np.int32), *ops[2:],
-                                                  out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+                                                  out_dtype=jnp.float32)
 
-    out, _ = routed(gradient, lhs_t, rhs_t, *scales, choice="blockwise_fp8", kernel="mosaic")
+    out, _ = routed(gradient, lhs_t, rhs_t, *scales, choice="blockwise_fp8", kernel="rime")
     np.testing.assert_array_equal(np.asarray(out), np.full(out.shape, want, np.float32))
 
 
@@ -220,7 +141,7 @@ def _gradient(kernel: str, interpret: bool = False):
     def gradient(*operands):
         with generation.chosen(blockwise_fp8=kernel):
             return gemm.blockwise_fp8_kernel_gradient(*operands[:2], blocks, *operands[2:],
-                                                      out_dtype=jnp.float32, interpret_on_cpu=interpret)
+                                                      out_dtype=jnp.float32)
     return gradient
 
 
@@ -253,10 +174,10 @@ def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
     empty group's zero. Check 1 (`_gradient_cublaslt`): block-scaled FP8 on Hopper at cuBLASLt parity."""
     reference = blockwise_matrix.cublaslt_arm(_gradient_cublaslt)
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(_gradient("mosaic", interpret)), reference, _gradient_operands,
+        assert_as_exact(jax.jit(_gradient("rime", interpret)), reference, _gradient_operands,
                         "blockwise kernel gradient", seeds=blockwise_matrix.SEEDS,
                         truth_fn=_gradient_truth)
-    assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
+    assert ("blockwise_fp8", "rime") in {(route.choice, route.kernel) for route in routes}
 
 def a_blockwise_recipe_on_blackwell_holds_check_1() -> None:
     """The blockwise FP8 recipe's training step on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell):
@@ -280,10 +201,10 @@ def a_blockwise_recipe_on_blackwell_holds_check_1() -> None:
                 jnp.asarray(rng.normal(size=(rows, width)), jnp.float32))
 
     with generation.routes() as routes:
-        native, portable = (jax.jit(with_gradients(projection(kernel))) for kernel in ("mosaic", "xla"))
+        native, portable = (jax.jit(with_gradients(projection(kernel))) for kernel in ("rime", "xla"))
         assert_as_exact(native, portable, draw, "blockwise recipe on Blackwell", seeds=blockwise_matrix.SEEDS,
                         truth_fn=with_gradients(blockwise_matrix.recipe_truth(blocks)))
-    assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}, routes
+    assert ("blockwise_fp8", "rime") in {(route.choice, route.kernel) for route in routes}, routes
 
 
 def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
@@ -300,7 +221,7 @@ def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
 
 
 def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool, chip="sm90") -> None:
-    """`projections.chain`'s blockwise FP8: on Hopper the value only holds Check 1, as Mosaic and XLA can
+    """`projections.chain`'s blockwise FP8: on Hopper the value only holds Check 1, as Rime and XLA can
     evaluate tanh differently. 384 rows exercise a partial final share of the transposed scale output."""
     group_blocks = (rows // 128,)
     sizes = np.asarray(group_blocks, np.int32)
@@ -322,7 +243,7 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
                                                     interpret_on_cpu=interpret)
 
     assumed = generation.assumed(chip) if interpret else contextlib.nullcontext()
-    with assumed, generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
+    with assumed, generation.chosen(blockwise_fp8="rime"), generation.routes() as routes:
         if not interpret:
             product = blockwise_matrix.recipe_truth(group_blocks)
 
@@ -340,7 +261,7 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
     first = 0 if interpret else 1
     blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down")[first:], fused[first:],
                                            separate[first:])
-    assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
+    assert ("blockwise_fp8", "rime") in {(route.choice, route.kernel) for route in routes}
 
 
 def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
@@ -407,67 +328,13 @@ def fp8_codes_convert_as_the_rounding_does():
         np.testing.assert_array_equal(np.asarray(tangent), np.zeros(ordered.shape, np.float32))
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
-    """`grouped_quantized.MosaicStepScaledTgmm`: `mosaic_tgmm.tgmm`'s `dense` keeps its tables static and
-    its walk the dense one its planner priced (row 15668: the launch dropped `dense` at its emission,
-    its kernel walking a grouped table its planner never priced)."""
-    from dew.nn import programs
-
-    fp8 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float8_e4m3fn)
-    scales = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-
-    def gradient(tokens, cotangent, sizes, rows, columns):
-        return grouped_quantized.MosaicStepScaledTgmm()(
-            tokens, cotangent, sizes, out_dtype="float32", interpret=False, exact_sums=True, dense=True,
-            step_scales=(rows, columns))
-
-    with generation.assumed("sm90"):
-        program = jax.make_jaxpr(gradient)(fp8((256, 128)), fp8((256, 128)),
-                                           jax.ShapeDtypeStruct((1,), jnp.int32), scales((2, 128)),
-                                           scales((2, 128)))
-    flat = programs.flattened(program.jaxpr)[0]
-    sizes = flat.invars[2]
-    assert not [eqn.primitive.name for eqn in flat.eqns if sizes in eqn.invars]
-    # Unnamed, every call weighs the template's walk, its tile derived (`gemm.BLOCKWISE_FP8` prefers none): a
-    # forward the template's at its derived tile (rows 16214, 16247) unless an automatic axis splits its rows,
-    # a kernel gradient and a finished epilogue the template's or XLA's arm for a stated refusal.
-    from dew.nn.kernels.templates import base
-
-    back = (fp8((128, 256)), fp8((128, 256)), np.asarray([2], np.int32), scales((2, 128)), scales((2, 128)))
-    ahead = (fp8((256, 256)), fp8((1, 256, 256)), np.asarray([256], np.int32), scales((2, 256)),
-             scales((1, 2, 2)))
-    forward = functools.partial(gemm.blockwise_fp8_product, out_dtype=jnp.float32)
-    calls = ((functools.partial(gemm.blockwise_fp8_kernel_gradient, out_dtype=jnp.float32), back, 1),
-             (functools.partial(gemm.blockwise_fp8_finished, epilogue=Hook(jax.nn.silu),
-                                out_dtypes=(jnp.bfloat16,)), ahead, 1), (forward, ahead, 1),
-             (forward, ahead, 2))
-    unnamed = []
-    for call, operands, devices in calls:
-        base._DERIVED.clear()
-        mesh = jax.make_mesh((devices,), ("data",), (jax.sharding.AxisType.Auto,),
-                             devices=jax.devices()[:devices])
-        with generation.assumed("sm90"), jax.set_mesh(mesh), generation.routes() as routes:
-            jax.eval_shape(call, *operands)
-        unnamed.append(({(route.kernel, getattr(route.refusal, "code", None)) for route in routes
-                         if route.choice == "blockwise_fp8"}, len(base._DERIVED) > 0))
-    weighed = [derived and (kernels == {("mosaic", None)} or all(code is not None for _, code in kernels))
-               for kernels, derived in unnamed[:2]]
-    placed = [({("mosaic", None)}, True), ({("xla", "placement")}, False)]
-    assert weighed == [True, True] and unnamed[2:] == placed, unnamed
-
-
 @INTERPRETS
 def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_own(monkeypatch):
     """The blockwise FP8 recipe's projection of grouped rows (`projections.blockwise_fp8_projection`: its
-    forward, input and kernel gradients) interpreted as a B200's: each product Blackwell's block-scaled one
-    (`MosaicMxGmm`, `MosaicMxTgmm`; `projections.as_mx`: each 1 x 128 or 128 x 128 power-of-two scale its
-    four 32-deep E8M0 blocks'), routed and pinned as the recipe's own (`gemm.BLOCKWISE_MX`), bitwise its XLA
-    route's (the recipe pinned there: each block's scaled partial summed). Values signed powers of two over a
-    few binades, so each block takes its own scale and every sum is exact; one group empty. Named on an H100,
-    the recipe's chain its step-scaled walk's still."""
-    from dew.nn.kernels import tuning
-
+    forward, input and kernel gradients) as a B200's: each product Rime's, routed and pinned as the recipe's
+    own, bitwise its XLA route's (the recipe pinned there: each block's scaled partial summed). Values signed
+    powers of two over a few binades, so each block takes its own scale and every sum is exact; one group
+    empty. Named on an H100, the recipe's chain its step-scaled walk's still."""
     rng = np.random.default_rng(16706)
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
 
@@ -482,16 +349,15 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
                                                        interpret_on_cpu=True)
             return jnp.sum(out * cotangent), out
 
-        with (generation.assumed("sm100"), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+        with (generation.assumed("sm100"), generation.chosen(blockwise_fp8=kernel),
               generation.routes() as routes):
             (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(x, w)
         taken = {(route.choice, route.kernel) for route in routes if route.choice in (
             generation.Choice.BLOCKWISE_FP8, generation.Choice.MXFP8)}
-        return [np.asarray(each) for each in (out, *grads)], {type(each.op).__name__ for each in seen}, taken
+        return [np.asarray(each) for each in (out, *grads)], taken
 
-    (native, launched, native_routes), (blockwise, pinned, xla_routes) = step("mosaic"), step("xla")
-    assert {"MosaicMxGmm", "MosaicMxTgmm"} <= launched and not pinned & {"MosaicMxGmm", "MosaicMxTgmm"}
-    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    (native, native_routes), (blockwise, xla_routes) = step("rime"), step("xla")
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "rime")}, native_routes
     assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
     # Named on an H100, whose warpgroup MMA takes no block scales: the recipe's step-scaled walk, its chain's
     # too, the Blackwell form's unplanned tile handing the call on (`gemm.BLOCKWISE_MX`).
