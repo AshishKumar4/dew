@@ -111,8 +111,9 @@ class TracedOn(Protocol):
 
 @dataclasses.dataclass(frozen=True)
 class RunShape:
-    """How a fit's batches are cut and counted, which every compile of its step reads: the rows its batches
-    hold, each phase's (`rows`, `Loader.batches`), the batches it prefetches (`prefetch`), the examples clock
+    """How a fit's batches are cut and counted, which every compile of its step reads: the rows the batches it
+    reads hold, each phase's (`rows`, `Loader.batches`), whether a rollout makes each step's batch of the one
+    read (`made`), the batches it prefetches (`prefetch`), the examples clock
     it runs on (`examples`, `clocked`), the stages of its batch ramp and the steps each begins at (`ramp`,
     `stage_starts`), the microbatches a step's batch is read in once decided (`split`: a pooling state's
     window or the first plan), and the updates its optimizer was built for (`updates`). A fit holds one, each
@@ -126,13 +127,23 @@ class RunShape:
     stage_starts: frozenset[int] = frozenset()
     split: int | None = None
     updates: int | None = None
+    made: bool = False
+
+    @property
+    def cut(self) -> tuple[int, ...] | None:
+        """The rows a split cuts, each phase's batch's (`rows`); None where a rollout makes the step's
+        batches, whose own rows a plan reads off the batch it plans over (`dew.training.planning.splits`)."""
+        return None if self.made else self.rows
 
     @property
     def microbatch(self) -> int | None:
         """The rows of the least microbatch a step of the run reads (its least phase's batch over its split),
         over every data share, which its evaluations score a validation batch a part at a time in
-        (`dew.training.evaluation.Evaluator.microbatch`); None until both are known."""
-        return None if self.rows is None or not self.split else min(self.rows) // self.split
+        (`dew.training.evaluation.Evaluator.microbatch`); a rollout's reads whole, which no split cuts; None
+        until both are known."""
+        if self.rows is None or not self.split:
+            return None
+        return min(self.rows) // (1 if self.made else self.split)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -669,8 +680,8 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     notes: list[_Noted] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
-        notes.append(_Noted(count, product))
+        (traced, joined), product = head_products(lambda: newton_schulz.joined_held(trace))
+        notes.append(_Noted(joined, product))
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -708,7 +719,8 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
-                          joined=max((note.joined for note in notes), default=0),
+                          joined=max((note.joined for note in notes), default=(),
+                                     key=lambda sets: sum(joined.held(None) for joined in sets)),
                           head_product=notes[-1].product if notes else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given),
                           prepare_signature=((prep_micro_aval, prep_admitted_aval)
@@ -717,11 +729,11 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
 
 
 class _Noted(NamedTuple):
-    """What one trace of a step noted as it traced (`_candidate`'s `noted`): what its updates' joined stacks
-    a plan's release would part hold by count, summed over its Muon transforms (`newton_schulz.joined_held`),
-    and the product its head took (`head_products`)."""
+    """What one trace of a step noted as it traced (`_candidate`'s `noted`): the stacks its updates joined,
+    which a plan's release would part, a set each of its Muon transforms' (`newton_schulz.joined_held`), and
+    the product its head took (`head_products`)."""
 
-    joined: int
+    joined: tuple[newton_schulz.JoinedSet, ...]
     product: jax.lax.PrecisionLike | None
 
 
@@ -1007,7 +1019,7 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
     mesh = gpu_mesh(settings.device_mesh, generation)
     with assumed(generation), stepping.traced_on(mesh) as schedule, stepping_whole():
         state, batch = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), (state, batch))
-        split = splits(stepping.shape.rows, batch, mesh, settings.microbatches, stepping.shape.split)[0]
+        split = splits(stepping.shape.cut, batch, mesh, settings.microbatches, stepping.shape.split)[0]
         placement, replicated = batch_shardings(mesh, batch), NamedSharding(mesh, P())
         candidate = candidate_for(stepping, state, batch, schedule, placement, replicated, split, narrow,
                                   mesh=mesh, platforms=('cuda',))

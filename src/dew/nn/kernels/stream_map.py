@@ -30,7 +30,7 @@ from jax.core import eval_jaxpr
 
 from dew.mesh import explicit_placement
 from dew.nn.kernels import formed_rows, generation
-from dew.nn.kernels.norm_swiglu import whole_rows
+from dew.nn.kernels.row_maps import whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import float32_dot_general
 from dew.nn.sharding import (
@@ -56,7 +56,7 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradi
     docstring's); `table` `[mixes, parts * width]`. On a GPU with a supported row backend
     (`rows.has_gpu_backend`), its walks (`_plan`), elsewhere XLA's arithmetic of the same. On a mesh, the
     context's or, outside any, the one the streams' type places them on, each shard walks its whole rows,
-    those the streams' logical `axes` and their own placement place (`norm_swiglu.whole_rows`); the streams'
+    those the streams' logical `axes` and their own placement place (`row_maps.whole_rows`); the streams'
     cotangent placed as the streams are, the gradient whole. XLA's arithmetic runs over the mesh as it is
     (`_arithmetic`)."""
     parts, width = streams.shape[-2:]
@@ -74,7 +74,7 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradi
 
 
 def _per_shard(reverse, operands, axes, gradient: bool) -> tuple[jax.Array, jax.Array | None]:
-    """`reverse` on each shard's whole rows (`norm_swiglu.whole_rows` of the streams: a split of their parts
+    """`reverse` on each shard's whole rows (`row_maps.whole_rows` of the streams: a split of their parts
     or features moved onto their rows; the scalars placed as their rows, the table whole), the map's gradient
     (where `gradient`) summed over the shards in the map, the streams' cotangent placed back as the streams
     were."""

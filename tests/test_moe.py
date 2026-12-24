@@ -242,6 +242,42 @@ def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_d
         np.testing.assert_array_equal(parted, routed(*given))
 
 
+
+@pytest.mark.mesh(devices=2)
+def test_a_decode_steps_router_reads_each_devices_tokens():
+    """A router's logits over a decode step's 16 tokens that an Explicit data axis splits into two devices'
+    8, fewer than a warp's product's rows each (`targets.WARP_PRODUCT_ROWS`), stay their reduction, a plain
+    pass's change of the kernel too (`moe.pass_kernel`), where the step's 16 made them a padded product (row
+    19845), and so do two rows of 8 an Auto data axis splits by their logical axes (row 19859)."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.moe import Router, passed_with
+
+    router = Router(num_experts=4, in_features=8, top_k=2, pass_rows=2)
+    x = jnp.ones((16, 8), jnp.float32)
+    params = nn.unbox(router.init(jax.random.key(0), x))["params"]
+
+    def products(x, weights=None) -> int:
+        """The dots its logits take, a plain pass's `weights` (`[rows]`) changing its kernel where given."""
+        with passed_with(weights):
+            traced = jax.make_jaxpr(lambda x: router.apply({"params": params}, x, method=Router.logits))(x)
+        return sum(eq.primitive.name == "dot_general" for eq in programs.equations(traced.jaxpr))
+
+    mesh = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm80"):
+        placed = jax.device_put(x, NamedSharding(mesh, PartitionSpec("data")))
+        assert not products(placed) and not products(placed, jnp.asarray([0.25, 0.75]))
+        assert products(x)
+    # An Auto data axis splits a batch's tokens by their logical axes, typed by none (row 19859).
+    automatic = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(automatic), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm80"):
+        assert not products(x.reshape(2, 8, 8)) and products(jnp.ones((2, 16, 8), jnp.float32))
+
+
 def _expert_layer(kind: str):
     """A layer of `kind`'s routed experts, three of them over 40-wide rows (widths no other test draws, so
     no span another test traced holds its program), and the inputs a call takes."""

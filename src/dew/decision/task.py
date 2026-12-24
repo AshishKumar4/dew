@@ -1899,11 +1899,17 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         if planned.rows[0].media is not None:
             return self.decide._seen_pass(planned, variables, counted=self.passes,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
-        if self.kept is not None and (shared := shared_part(planned.rows[0].encoded)) is not None:
+        shared = None if self.kept is None else shared_part(planned.rows[0].encoded)
+        if self.kept is not None and self.kept.continues(shared):
+            assert shared is not None
             cache = self.kept.read(variables, shared, counted=self.passes)
             return self.kept.decide._pass(planned.over([continuing(row.encoded) for row in planned.rows]),
                                           variables, counted=self.passes, cache=cache)
-        text = planned.over([row.encoded for row in planned.rows])
+        # Rows over a part whose pool's other passes continue none run whole, as a server keeping none runs
+        # them (`KeptParts.continues`).
+        encoded = [row.encoded for row in planned.rows]
+        text = (planned.over(encoded) if shared is None else
+                self.decide._planned(encoded, joins=self.confidence_exit is None))
         (width,), _ = self._admitted(variables, [text])
         found = {}
         for indices, windows in text.parts(width):

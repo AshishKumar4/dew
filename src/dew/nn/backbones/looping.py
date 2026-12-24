@@ -69,6 +69,7 @@ from ..pass_rules import (
     SpanOffsets,
     TimedStep,
     TimeReads,
+    active_rows,
     answers_refined,
     bank_point,
     core_read,
@@ -81,6 +82,7 @@ from ..pass_rules import (
     initial_bank,
     later_times,
     loop_keys,
+    one_row,
     over_streams,
     plan_steps,
     refuse_refined,
@@ -312,6 +314,56 @@ def pass_offset(loop: Loop, layers: int, step: int, block: int = 0) -> int:
     earlier = sum((loop.steps - 1) * (end - first) for first, end in schedule[:block])
     first, end = schedule[block]
     return layers + earlier + (step - 1) * (end - first)
+
+
+def routed_layers(loop: Loop | None, layers: int) -> int:
+    """The entries a routing replay's record holds a token (`dew.nn.inputs.LayerInputs.experts`): one each
+    time a layer runs, the stack's `layers` for its first pass and its coda, then each later pass's block
+    where that pass keeps its own (`pass_offset`), block by block, pass by pass, then where passes exit
+    before the last, each such pass's coda (`routed_exit_offset`), whatever count a call runs."""
+    return len(routed_physical(loop, layers))
+
+
+def routed_physical(loop: Loop | None, layers: int) -> tuple[int, ...]:
+    """The stack layer each entry of a routing record runs (`routed_layers`), in the record's order: a record
+    of one entry a stack layer (an engine's that replays a layer's choice on every pass) reads as this one,
+    each entry its layer's."""
+    if loop is None:
+        return tuple(range(layers))
+    entries = list(range(layers))
+    for first, end in loop.schedule(layers):
+        entries += [*range(first, end)] * (loop.steps - 1)
+    if _exit_codas(loop, layers):
+        entries += [*range(_coda_start(loop, layers), layers)] * (loop.steps - 1)
+    return tuple(entries)
+
+
+def _coda_start(loop: Loop, layers: int) -> int:
+    """The first layer of the coda after the loop's last block (`Loop.schedule`)."""
+    return loop.schedule(layers)[-1][1]
+
+
+def _exit_codas(loop: Loop, layers: int) -> bool:
+    """Whether a pass before the last runs the coda for its exit (`Loop.exiting`, a coda after the block)."""
+    return loop.exiting and _coda_start(loop, layers) < layers
+
+
+def routed_exit_offset(loop: Loop, layers: int, of) -> int:
+    """Where a routing record keeps the coda entries of the exit of pass `of` (from 0, static or traced)
+    before the last (`routed_layers`): after every later pass's blocks, each exit's after the one before."""
+    later = sum((loop.steps - 1) * (stop - start) for start, stop in loop.schedule(layers))
+    return layers + later + of * (layers - _coda_start(loop, layers))
+
+
+def _exit_view(loop: Loop, layers: int, inputs: dict, of) -> dict:
+    """The call's `inputs` as the coda of pass `of`'s exit reads them: its own routing entries in the coda's
+    place (`routed_exit_offset`), where passes exit before the last; the call's own otherwise."""
+    layered = inputs.get("per_layer_input")
+    if layered is None or layered.experts is None or not _exit_codas(loop, layers):
+        return inputs
+    end = _coda_start(loop, layers)
+    own = routed_exit_offset(loop, layers, of)
+    return {**inputs, "per_layer_input": layered.passed(end, layers - end, own)}
 
 
 def exit_offset(loop: Loop, layers: int, step: int) -> int:
@@ -561,7 +613,10 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     shift it was handed, as its input's dtype kept it, taken back off its output, so the stream keeps the
     layer's own update. Its state, `a` plus every layer's update, and its sub-blocks' offsets in at least
     float32. Its routers read the reads' row weights on their rows of change (`Loop.router_deltas`),
-    whoever evaluates it: a pass, a refined query."""
+    whoever evaluates it: a pass, a refined query. Outside training a pass's tables, its reads', its
+    controls' and its routers', are cut to the rows its weights reach (`pass_rules.active_rows`)."""
+    if not stack.keywords["train"]:
+        weights = active_rows(weights, reads.read_at.active_rows, reads.read_at.knot_rows)
     with passed_with(weights if module.loop.router_deltas else None):
         return _evaluation(module, reads, a, incoming, weights, span, stack, span_exchange=span_exchange)
 
@@ -657,11 +712,13 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
         return PassRead(applied, differential=True)
     sources, opened, weights = read
     site = module.loop_mid_reads[layer - span[0]]
-    tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
-    bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
+    keys, called = loop_keys(module, reads, reads.source_slots(span, layer, mid=True)), watched_or_owned(site)
+    # A site's own call cuts its tables to the rows its weights state, as its bank's read has them cut.
+    weights, tables = ((weights, site.read_parameters(keys)) if called
+                       else site.weighed_parameters(weights, keys))
+    bank = ReadBank(sources, opened, weights, LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled, active_rows=site.active_rows)
-    return PassRead(applied, bank, tables, reads.differential_attention,
-                    site if watched_or_owned(site) else None)
+    return PassRead(applied, bank, tables, reads.differential_attention, site if called else None)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights, *,
@@ -1178,6 +1235,7 @@ def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> dict | Non
     loop, layers = model.loop, model.num_layers
     ran, count = (None, loop.steps) if passes is None else (passes > 1, passes)
     x = _stopped(x, loop.backprop_steps is not None and count > loop.backprop_steps)
+    inputs = _exit_view(loop, layers, inputs, 0)  # Its coda reads the first pass's exit's routing entries.
 
     def exited(module, x):
         return module.exit_states(_exit_state(module, x, 0, train=train, decode=False, store=store, **inputs))
@@ -1349,7 +1407,7 @@ class _Passes:
         """Each slot's document by its first slot, packed (`loop_stopping.call_units`), else None."""
         return self.units[1]
 
-    def exit_of(self, module, x, step: int | None, *, stop: bool, operands=None, left=None):
+    def exit_of(self, module, x, step: int | None, *, of, stop: bool, operands=None, left=None):
         """Pass `step`'s exit (from 0; None inside a scan, whose view its coda writes through) from its block
         output `x`, stopped where `stop`: the state a threshold selects of it (the coda's, or under
         `exit_at='block'` the block's own; a call's own stop keeps the coda's its rule read, `selects_block`),
@@ -1364,6 +1422,8 @@ class _Passes:
         leaving = output = None
         if self.exit_outputs or loop.exit_at == "coda":
             inputs, store = (self.inputs, self.prelude) if operands is None else operands[:2]
+            # Pass `of`'s exit's coda reads its own routing entries (`_exit_view`).
+            inputs = _exit_view(loop, self.model.num_layers, inputs, of)
             leaving = (self.coda(module, x, inputs, store) if step is None else _exit_state(
                 module, x, step, train=self.train, decode=self.decode,
                 store=self.left if left is None else left, **inputs))
@@ -1509,7 +1569,7 @@ class _Passes:
         coda_draws = (not self.draws and self.exiting and self.span[1] < module.num_layers
                       and not module.is_initializing()
                       and bool(drawn_streams(
-                          module, lambda lifted: self.exit_of(lifted, x, None, stop=True))))
+                          module, lambda lifted: self.exit_of(lifted, x, None, of=0, stop=True))))
         if coda_draws:
             self.draws = True
         if (coda_draws and not dropped and loop.steps > 1 and not module.is_initializing()
@@ -1662,6 +1722,16 @@ class _Passes:
         return _part(module, x, span=(end, layers), train=self.train, decode=self.decode,
                      kv_store=None if store is None else dict(store), **inputs)
 
+    def pass_inputs(self, inputs: dict, step) -> dict:
+        """The call's `inputs` as later pass `step` (static or traced) reads them: a routing replay's record
+        holding each pass's block apart (`routed_layers`), the block reads this pass's own entries."""
+        layered = inputs.get("per_layer_input")
+        if layered is None or layered.experts is None:
+            return inputs
+        first, end = self.span
+        offset = pass_offset(self.loop, self.model.num_layers, step, self.block)
+        return {**inputs, "per_layer_input": layered.passed(first, end - first, offset)}
+
     def given(self, inputs: dict, store) -> dict:
         """Each pass receives the same inputs and a private copy of any shared publications."""
         return {**inputs, "train": self.train, "decode": self.decode,
@@ -1789,7 +1859,7 @@ class _Passes:
             (x, _), _ = state
             # A scan's traced step runs its coda through the scan's view of its pass (`stop_scanned`).
             selected, output, gated = self.exit_of(module, x, step if isinstance(step, int) else None,
-                                                   stop=False)
+                                                   of=step, stop=False)
             assert selected is not None, "a stop selects a state: the coda's, or the block's own"
             states = None if output is None else module.head_states(output)
             return selected, PassExit(states, self.sown(module, output, gated)), output
@@ -1917,8 +1987,9 @@ class _Passes:
         if self.exits_before(step):
             exit_rng = self.pass_rng(step, 0)
             selected, output, gated = (
-                self.exit_of(model, x, step - 1, stop=exit_stop) if exit_rng is None
-                else with_rngs(model, exit_rng, lambda m: self.exit_of(m, x, step - 1, stop=exit_stop)))
+                self.exit_of(model, x, step - 1, of=step - 1, stop=exit_stop) if exit_rng is None
+                else with_rngs(model, exit_rng,
+                               lambda m: self.exit_of(m, x, step - 1, of=step - 1, stop=exit_stop)))
             self.sown(model, output, gated, selected)
             normed = output if end == model.num_layers and model.normed_output else None
         (x, bank), _, self.left = self.stepped(model, (x, bank), theta, step=step, view=view, normed=normed,
@@ -1927,7 +1998,7 @@ class _Passes:
             self.remember(bank, step)
         return x, bank
 
-    def stepped(self, module, carry, theta=None, *, step=None, view=None, normed=None, exit_stop=False,
+    def stepped(self, module, carry, theta=None, *, step, view=None, normed=None, exit_stop=False,
                 enter_stop=False, operands=None, block=None, exits=True,
                 span_exchange: Literal["capture"] | SpannedRecord | None = None):
         """One later pass from the state and bank `carry` the pass before left, the one step every driver
@@ -1941,6 +2012,7 @@ class _Passes:
         (`Driven.later`). Its state and bank, its exit, and the publications it leaves; θ `theta` its step's
         where None (`_theta`)."""
         inputs, store, injected = (self.inputs, self.prelude, self.injected) if operands is None else operands
+        inputs = self.pass_inputs(inputs, step)
         if self.driven is not None:
             # A driven loop's passes run each over its own collections (`form`'s `unrolled`).
             driven = self.driven
@@ -1963,9 +2035,11 @@ class _Passes:
             # having unrolled the passes (`fixed`).
             exit_rng = self.pass_rng(step, 0)
             selected, output, gated = (
-                self.exit_of(module, x, None, stop=exit_stop, operands=operands) if exit_rng is None
+                self.exit_of(module, x, None, of=step - 1, stop=exit_stop, operands=operands)
+                if exit_rng is None
                 else with_rngs(module, exit_rng,
-                               lambda m: self.exit_of(m, x, None, stop=exit_stop, operands=operands)))
+                               lambda m: self.exit_of(m, x, None, of=step - 1, stop=exit_stop,
+                                                      operands=operands)))
             normed = output if self.span[1] == module.num_layers and module.normed_output else None
             exited = (selected if self.exit_states else None, output if self.exit_outputs else None, gated)
         entered, bank = _entered(module, x, bank, injected, stop=enter_stop, normed=normed, theta=theta)
@@ -1977,7 +2051,10 @@ class _Passes:
         clock = None if messages is None else messages.clock(step)
         block_rng = self.pass_rng(step, 1)
         extra_block = {} if span_exchange is None else {"span_exchange": span_exchange}
-        with passed_with(self.loop.router_weights(step)), clocked(clock):
+        routing = self.loop.router_weights(step)
+        if routing is not None and not self.train:
+            routing = one_row(routing, self.loop.router_row(step))
+        with passed_with(routing), clocked(clock):
             out, bank, left = (
                 run(module, entered, bank, store=store, **extra_block, **inputs) if block_rng is None
                 else with_rngs(module, block_rng,

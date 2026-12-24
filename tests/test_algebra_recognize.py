@@ -1257,6 +1257,87 @@ def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardin
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_region_whose_results_hold_an_axis_of_one_element_on_an_fsdp_mesh_computes_as_written():
+    """A region over rows an Explicit FSDP axis of two splits, whose product and broadcast state their
+    results' sharding (as a gathered loop's region does) and hold an axis of one element (a decode's one
+    position): taken to its canonical form, which computes over those values with that axis erased
+    (`normal_form._erased`), it computes the region's values on the same placement. Its stated spec kept its
+    erased axis's entry, typed at the whole result's rank, and a two-GPU FSDP step's gathered loop raised in
+    its recognition (row 19913)."""
+    from jax.core import eval_jaxpr
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import normal_form
+
+    mesh = jax.make_mesh((2,), ("fsdp",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec("fsdp", None, None))
+
+    def region(rows, matrix):
+        mixed = jnp.einsum("bsd,de->bse", rows, matrix, out_sharding=split)
+        total = jnp.sum(mixed, axis=-1, keepdims=True)
+        return jax.lax.broadcast_in_dim(total, mixed.shape, (0, 1, 2), out_sharding=split) * mixed
+
+    generator = np.random.default_rng(19913)
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(generator.standard_normal((4, 1, 8), np.float32), split)
+        matrix = jax.device_put(generator.standard_normal((8, 3), np.float32),
+                                NamedSharding(mesh, PartitionSpec()))
+        closed = jax.make_jaxpr(region)(rows, matrix)
+        found = normal_form.canonical(closed)
+        written = jax.jit(region)(rows, matrix)
+        computed = jax.jit(lambda a, b: eval_jaxpr(found.jaxpr, found.consts, a, b)[0])(rows, matrix)
+    np.testing.assert_array_equal(np.asarray(computed), np.asarray(written))
+    assert computed.sharding.spec == written.sharding.spec, (computed.sharding, written.sharding)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_regions_layouts_that_move_its_split_or_hold_partial_sums_beside_an_axis_of_one_element_keep_them():
+    """A region on an Explicit FSDP axis of two whose broadcasts and reshape insert an axis of one element
+    and state the rows' split moved to the features, and whose product over the split features states its
+    partial sums (`unreduced`) at a result holding an axis of one element: taken to its canonical form
+    (`normal_form._erased`, `_laid`, `_lifted`), each value is typed and computed as written. The canonical
+    form laid each layout out as its operand was split, and erased the partial sums' statement with the
+    axis's entry, so its values were typed on other placements (row 19913)."""
+    from jax.core import eval_jaxpr
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.algebra import normal_form
+    from dew.algebra.forms import aval
+
+    mesh = jax.make_mesh((2,), ("fsdp",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    by_rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
+    by_features = NamedSharding(mesh, PartitionSpec(None, None, "fsdp"))
+
+    def region(rows, features, matrix, split_matrix):
+        mixed = jnp.einsum("td,de->te", rows, matrix, out_sharding=by_rows)
+        spread = jax.lax.broadcast_in_dim(mixed, (4, 1, 8), (0, 2), out_sharding=by_features)
+        raised = jax.lax.broadcast_in_dim(rows, (4, 1, 8), (0, 2), out_sharding=by_features)
+        laid = jax.lax.reshape(rows, (4, 1, 8), out_sharding=by_features)
+        partial = jnp.einsum("bsd,de->bse", features, split_matrix,
+                             out_sharding=PartitionSpec(None, None, None, unreduced={"fsdp"}))
+        return spread * raised, laid + spread, jax.sharding.reshard(partial, PartitionSpec()), partial
+
+    generator = np.random.default_rng(19913)
+
+    def drawn(shape, spec):
+        return jax.device_put(generator.standard_normal(shape, np.float32), NamedSharding(mesh, spec))
+
+    with jax.set_mesh(mesh):
+        operands = (drawn((4, 8), PartitionSpec("fsdp", None)),
+                    drawn((4, 1, 8), PartitionSpec(None, None, "fsdp")),
+                    drawn((8, 8), PartitionSpec()), drawn((8, 8), PartitionSpec("fsdp", None)))
+        closed = jax.make_jaxpr(region)(*operands)
+        found = normal_form.canonical(closed)
+        # The partial sums are typed alone: an array of a device's partial sums is no value to read.
+        written = jax.jit(lambda *values: region(*values)[:3])(*operands)
+        computed = jax.jit(lambda *values: eval_jaxpr(found.jaxpr, found.consts, *values)[:3])(*operands)
+    assert [aval(var).sharding.spec for var in found.jaxpr.outvars] == [
+        aval(var).sharding.spec for var in closed.jaxpr.outvars]
+    for got, want in zip(computed, written, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_recurrences_kernels_are_asked_apart_for_each_placement_of_its_operands():
     """Each placement's kernel probe traces its call at its own types, in either order (row 15820)."""
     from jax.core import ShapedArray

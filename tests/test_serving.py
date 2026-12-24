@@ -517,6 +517,78 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
             NativeRolloutServer(Server.from_task(task(policy), slots=2, capacity=128))
 
 
+def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
+    """A server built at its first load, a second thread loading a later version as the first still builds:
+    one server is built, and the later version is the one it serves and its draws report (row 19921)."""
+    import threading
+
+    from dew.inference.rollouts import NativeRolloutServer
+
+    lone, building, built = task(Sampling(temperature=0.0)), threading.Event(), []
+
+    def build(variables, version):
+        building.set()
+        built.append(version)
+        threading.Event().wait(0.5)  # The second load begins meanwhile.
+        return Server.from_task(lone.bind(variables), slots=1, capacity=128)
+
+    server = NativeRolloutServer.deferred(build, lone.sampling)
+    first = threading.Thread(target=server.load, args=(lone.variables, 0))
+    first.start()
+    try:
+        assert building.wait(60)
+        server.load(lone.variables, 1)
+        first.join(60)
+        assert (built, server.version) == ([0], 1)
+        assert server.submit((1, 2, 3), 2, key=0).result(timeout=120).version == 1
+    finally:
+        server.close()
+
+
+def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
+    """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
+    first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
+    no rollout of either refused by its prompt source. So does a long prompt whose slot it had, its pieces
+    still prefilling as the weights load, which prefills again under them (row 19887)."""
+    import time
+
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.objectives.rl.sessions import Status, Task
+    from dew.objectives.rl.sources import PromptSource
+
+    lone = task(Sampling(temperature=0.0))
+    inner = Server.from_task(lone, slots=1, capacity=128)
+    server = NativeRolloutServer(inner)
+    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=96)
+    try:
+        rollouts = source.submit(Task("both", {"prompt": (1, 2, 3), "record": PromptRecord()}), 2, version=0,
+                                 key=jax.random.key(0))
+        while inner.steps < 2:
+            time.sleep(0.001)
+        server.load(lone.variables, 1)
+        assert [source.oldest_version(rollout) for rollout in rollouts] == [0, None]
+        sessions = [rollout.result() for rollout in rollouts]
+    finally:
+        source.close()
+        server.close()
+    assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
+    assert [call.version for session in sessions for call in session.calls] == [0, 1]
+
+    lone = task(Sampling(temperature=0.0), 1024)
+    inner = Server.from_task(lone, slots=1, capacity=1024, chunk=2)
+    server = NativeRolloutServer(inner)
+    try:
+        draw = server.submit([1 + at % 9 for at in range(800)], 2, key=1)
+        while inner.steps < 2:
+            time.sleep(0.001)
+        server.load(lone.variables, 1)
+        assert server.drawing_version(draw) is None
+        assert draw.result().version == 1
+    finally:
+        server.close()
+
+
 # --- the weights a server draws with ------------------------------------------------------------------------
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
@@ -759,6 +831,34 @@ def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(c
         measured_task(measured_decoder()), requests, f"served arithmetic: a quantized cache, {cell}",
         serving={"slots": 2, "capacity": 64, **serving}, budget=8, seeds=marked_seeds(request), hits=hits)
 
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("spec", [MeshSpec(tensor=2), MeshSpec(fsdp=2)], ids=["tensor", "fsdp"])
+def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_keys(spec):
+    """A server over FP8 pages on a two-device mesh types its rows' states as it starts
+    (`serving_kernel.admitted_types`), tracing a prefill whose attention asks the paged selector for an H100's
+    launch under the server's mesh, its axis automatic: the template takes the step, its split walks' merge
+    priced there with no mesh in context (`launches.priced_trace`), and the states are typed as on any
+    device. The merge's launch traced under the server's mesh was refused (`sharding.per_shard`), so no such
+    server started (row 19910)."""
+    from dew.inference.serving_kernel import admitted_types
+    from dew.nn.kernels import generation
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_layers=1, num_heads=4, num_kv_heads=2,
+                              head_dim=64, mlp_features=128, max_seq_len=4096, dtype="bfloat16")
+    bound = placed(TextGeneration(model, initialized(model), sampling=GREEDY), spec.build(jax.devices()[:2]))
+    server = Server.from_task(bound, slots=2, capacity=4096, cache=PagedKV(
+        layout=KVCache(page_size=64, quantized="float8_e4m3fn")))
+    programs = server.programs
+    # Inside the server's context, which holds the devices its programs were made for.
+    with programs.context(), generation.assumed("sm90"), generation.routes() as routes:
+        types = admitted_types(server.model, server.variables, server.pad_id,
+                               programs.blank(programs.sizes.share, 1, ()), programs.rows.placement,
+                               server.progress)
+    assert types == programs.types
+    assert {route.kernel for route in routes
+            if route.choice is generation.Choice.PAGED_DECODE} == {"template"}, routes
 
 @pytest.mark.mesh(devices=4)
 def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():

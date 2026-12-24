@@ -4,6 +4,7 @@ and compiled for the Blackwell GPUs a looped model's reads run on."""
 
 import contextlib
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +12,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
+from jax.extend import core as jcore
 from kernel_compile import lowered_for
 from reference_error import assert_rows_near
 
@@ -183,13 +185,82 @@ SPLITS = {"its batch rows split on an Explicit axis": (True, 0),
 an automatic axis by the rows' logical axes, which place a row kernel's operand there)."""
 
 
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis", ["data", "sequence", "explicit data"])
+def test_a_scalar_times_read_on_a_split_axis_mixes_its_knots_by_each_devices_tokens(axis):
+    """A read whose time weighs every token alike (`at` `[knots]`) over 16 tokens an axis splits, 8 a
+    device: two rows of 8 over an Auto data axis, one sequence of 16 over an Auto sequence axis, two rows of
+    8 an Explicit data axis places, its knots' weights and tables whole on each. Its knots' and its bias's
+    mixes are a decode step's few rows' own arithmetic (`mixed_sources._source_rows`: the rows a device
+    holds of the sources as they are placed), whether flattened (its packed weights' one row of every token)
+    or rank-preserved under the Explicit placement, where counting its packed weights' one row of every
+    token, 16, or its flattened sources' one axis of rows, which places them as a batch's alone, or none
+    under the Explicit one formed their product (row 19859); 32 tokens form it."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+
+    knots, width = 3, 64
+    explicit = axis == "explicit data"
+    mesh = Mesh(np.array(jax.devices()[:2]), (axis.split()[-1],),
+                axis_types=(AxisType.Explicit if explicit else AxisType.Auto,))
+
+    def mixed(tokens: int) -> int:
+        """The products of the read's knots' weights (`[knots]`, packed `[1, knots]`) over `tokens` tokens."""
+        lead = (1, tokens) if axis == "sequence" else (2, tokens // 2)
+        placed = NamedSharding(mesh, PartitionSpec("data")) if explicit else None
+        values = tuple(jax.ShapeDtypeStruct((*lead, width), jnp.float32, sharding=placed) for _ in range(3))
+        traced = jax.make_jaxpr(lambda values, at, queries, bias: mixed_sources.portable_departure(
+            values, (1.0, 0.5, 0.5), at, queries, bias=bias, norm_eps=1e-6, scaled=True)[0])(
+            values, jax.ShapeDtypeStruct((knots,), jnp.float32),
+            jax.ShapeDtypeStruct((knots, width), jnp.float32),
+            jax.ShapeDtypeStruct((knots, 3, width), jnp.float32))
+        return sum(eq.primitive.name == "dot_general" and isinstance(left := eq.invars[0].aval, ShapedArray)
+                   and left.shape in ((knots,), (1, knots)) for eq in programs.equations(traced.jaxpr))
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm80"):
+        assert not mixed(16) and mixed(32)
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_reads_shard_rows_are_read_from_its_sources_type_moving_none():
+    """The rows each shard of a read's map holds (`mixed_sources.shard_rows`, what an adapted shift is sized
+    by before its launch is chosen), over an Auto data axis beside an Explicit tensor axis splitting the
+    features: two rows of 8 are 4 a shard, the batch split over data and the tensor split moved onto the
+    tokens, as the map places them (`whole_rows`), read from the source's type, no reshard staged; the map's
+    own placement moves the features."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.row_maps import whole_rows
+    from dew.nn.sharding import residual_axes
+
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    source = jax.ShapeDtypeStruct((2, 8, 128), jnp.bfloat16,
+                                  sharding=NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+    axes, counted = residual_axes(source), []
+
+    def reshards(program) -> int:
+        return sum(eq.primitive.name == "reshard" for eq in program.eqns)
+
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        sized = jax.make_jaxpr(lambda x: (counted.append(mixed_sources.shard_rows((x,), axes)), x)[1])(source)
+        mapped = jax.make_jaxpr(lambda x: whole_rows(x, axes, 1)[0])(source)
+    assert counted == [4] and not reshards(sized.jaxpr) and reshards(mapped.jaxpr), (counted, mapped)
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("copies", [False, True], ids=["its tables whole", "its tables a copy a device"])
 @pytest.mark.parametrize("split", list(SPLITS))
 def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split, copies):
     """An anchored read with its stream and a source unread on two devices whose data axis, Explicit or
     automatic, splits its sources' batch rows, or their features (moved onto the rows,
-    `norm_swiglu.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
+    `row_maps.whole_rows`), its row weights' batch rows: each shard's walks read whole rows of its own
     (`manual_map`), the tables whole on each or each device's own copy of them (`sharding.as_replicas`, a
     loop's passes' copies, row 19614), and its outputs (placed back as the sources were) and every cotangent,
     the tables' summed over the shards or the copies, within a float32 sum's rounding of the read's float64
@@ -362,7 +433,8 @@ def test_a_reads_shares_each_hold_every_walk_they_emit_within_a_threads_register
 
     with generation.assumed("sm103"):
         budget = rows.column_tiles()
-    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, scaled=True, stream=False)
+    read = mixed_sources._Read("anchored", 4, 2 * budget, 2048, 1, 1e-6, scaled=True, stream=False,
+                               device_rows=2048)
 
     def walk_of(tile) -> rows.ColumnWalk:
         partial = 2 if read.n - 1 in tile.sources else 0
@@ -719,30 +791,34 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
         if chip == "sm103" and sparse:
             _check_width576_sparse_fallback_avoided(training_step, forward, specs, n, rows, rank)
         elif chip == "sm103" and not sparse:
-            _check_derived_tile_non_aligned_pullback(n, rows, width)
+            _check_wave_tiled_pullback(forward, n, rows, width, rank)
 
 
-def _check_derived_tile_non_aligned_pullback(n: int, rows: int, width: int) -> None:
-    """Row 18794: `_tile_rows` derives its tile from live per-row footprint and active target L2 capacity
-    (shrinking for wider rows and smaller-L2 GPUs), and non-aligned packed BF16 batches process their tail
-    through the shared pullback body without padding full inputs/cotangents and matching the reference."""
+def _row_trips(jaxpr, tile: int) -> list[int]:
+    """The trip counts of the loops over `tile` rows a trip (`scan`s whose scanned operands lead with
+    `tile` rows) in `jaxpr` and in every program in it but a kernel's (`pallas_call`, whose body walks its
+    own tiles), at any depth."""
+    found = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "scan":
+            trips = eqn.params["length"]
+            if any(isinstance(aval := var.aval, ShapedArray) and aval.shape[:2] == (trips, tile)
+                   for var in eqn.invars):
+                found.append(trips)
+        if eqn.primitive.name != "pallas_call":
+            for inner in jcore.jaxprs_in_params(eqn.params):
+                found.extend(_row_trips(inner, tile))
+    return found
+
+
+def _check_wave_tiled_pullback(forward, n: int, rows: int, width: int, rank: int) -> None:
+    """A read's rows are looped over a wave's tile a trip (`mixed_sources.row_tile`, rows 18794 and 19914):
+    an H100's 8,192-token adapted read runs its reverse in two trips under per-token weights
+    (`adapter_inputs`' pullback) and under a batch row's (the shift's), one of 4,096 tokens in none, and a
+    B300's as an H100's; a tile of half an L2 partition, 64 to 128 rows on an H100, ran 64 trips a read,
+    every kernel of a trip launched behind a host gap. A count of rows past whole tiles processes its tail
+    through the shared pullback body without padding full inputs or cotangents, matching the reference."""
     from dew.nn import programs as dew_programs
-
-    with generation.assumed("sm103"):
-        tile_b300 = mixed_sources._tile_rows(12288, 102400)
-        tile_wide = mixed_sources._tile_rows(12288, 409600)
-    with generation.assumed("sm90"):
-        tile_h100 = mixed_sources._tile_rows(12288, 102400)
-    assert tile_wide < tile_b300 and tile_h100 < tile_b300, (tile_wide, tile_h100, tile_b300)
-
-    # Abstract non-aligned 1300-row trace under sm103 must scan full tiles + tail with zero full-operand pad.
-    non_aligned = 1300
-    abs_leaves = tuple(jax.ShapeDtypeStruct((1, non_aligned, width), jnp.bfloat16) for _ in range(n + 1))
-    abs_at = jax.ShapeDtypeStruct((1, non_aligned, rows), jnp.float32)
-    abs_q = jax.ShapeDtypeStruct((rows, width), jnp.float32)
-    abs_starts = jax.ShapeDtypeStruct((n,), jnp.float32)
-    abs_sw = jax.ShapeDtypeStruct((1, non_aligned, n), jnp.float32)
-    abs_nw = jax.ShapeDtypeStruct((1, non_aligned, width), jnp.float32)
 
     def adapted_loss(leaves, at, queries, starts, share_w, norm_w):
         values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
@@ -750,21 +826,50 @@ def _check_derived_tile_non_aligned_pullback(n: int, rows: int, width: int) -> N
             values, at, queries, starts=starts, norm_eps=1e-6, scaled=True, dtype=jnp.bfloat16)
         return jnp.sum(shares * share_w) + jnp.sum(normed.astype(jnp.float32) * norm_w)
 
+    def shift_loss(*operands):
+        return jnp.sum(forward(*operands, active=None).astype(jnp.float32))
+
+    def trips(chip: str, tokens: int) -> tuple[list[int], list[int]]:
+        leaves = tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(n + 1))
+        table, starts = (jax.ShapeDtypeStruct((rows, width), jnp.float32),
+                         jax.ShapeDtypeStruct((n,), jnp.float32))
+        with generation.assumed(chip), refusals.scope():
+            tile = mixed_sources.row_tile(1 << 20)
+            read = jax.make_jaxpr(jax.value_and_grad(adapted_loss, argnums=(0, 1, 2, 3)))(
+                leaves, jax.ShapeDtypeStruct((1, tokens, rows), jnp.float32), table, starts,
+                jax.ShapeDtypeStruct((1, tokens, n), jnp.float32),
+                jax.ShapeDtypeStruct((1, tokens, width), jnp.float32))
+            shift = jax.make_jaxpr(jax.grad(shift_loss, argnums=tuple(range(9))))(
+                leaves, jax.ShapeDtypeStruct((1, 1, rows), jnp.float32), table, starts,
+                jax.ShapeDtypeStruct((rows, n, width), jnp.float32), table,
+                jax.ShapeDtypeStruct((n, width), jnp.float32),
+                jax.ShapeDtypeStruct((rows, width, rank), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, rank, width), jnp.bfloat16))
+        return _row_trips(read.jaxpr, tile), _row_trips(shift.jaxpr, tile)
+
+    long_read = trips("sm90", 8192)
+    assert long_read[0] and long_read[1] and set(long_read[0]) | set(long_read[1]) == {2}, long_read
+    assert trips("sm90", 4096) == ([], []) and trips("sm103", 8192) == long_read
+
+    # Rows past a whole tile (a tail of 44 on sm103): no full operand padded, and parity with a nonuniform
+    # share cotangent across sources so tail query and row-weight gradients are strictly nonzero.
     with generation.assumed("sm103"):
+        tile_b300 = mixed_sources.row_tile(1 << 20)
+        tail_rows = tile_b300 + 44
         jaxpr = jax.make_jaxpr(jax.value_and_grad(adapted_loss, argnums=(0, 1, 2, 3)))(
-            abs_leaves, abs_at, abs_q, abs_starts, abs_sw, abs_nw)
+            tuple(jax.ShapeDtypeStruct((1, tail_rows, width), jnp.bfloat16) for _ in range(n + 1)),
+            jax.ShapeDtypeStruct((1, tail_rows, rows), jnp.float32),
+            jax.ShapeDtypeStruct((rows, width), jnp.float32), jax.ShapeDtypeStruct((n,), jnp.float32),
+            jax.ShapeDtypeStruct((1, tail_rows, n), jnp.float32),
+            jax.ShapeDtypeStruct((1, tail_rows, width), jnp.float32))
     full_pads = [
         var.aval.shape for eqn in dew_programs.equations(jaxpr)
         if eqn.primitive.name == "pad" for var in eqn.outvars
         if isinstance(var.aval, ShapedArray) and var.aval.ndim >= 2
-        and var.aval.shape[-1] == width and var.aval.shape[0] >= non_aligned
+        and var.aval.shape[-1] == width and var.aval.shape[0] >= tail_rows
     ]
-    assert not full_pads, f"non-aligned packed pullback padded full operands: {full_pads}"
-
-    # Behavioral parity on non-aligned rows (`tile_b300 + 44` tail on sm103) with a nonuniform share
-    # cotangent across sources so tail query and row-weight gradients are strictly nonzero.
+    assert not full_pads, f"packed pullback padded full operands: {full_pads}"
     rng = np.random.default_rng(18794)
-    tail_rows = tile_b300 + 44
     leaves_np = tuple(jnp.asarray(rng.normal(size=(1, tail_rows, width)) * 0.2, jnp.bfloat16)
                       for _ in range(n + 1))
     at_np = jnp.asarray(rng.normal(size=(1, tail_rows, rows)) * 0.2, jnp.float32)
@@ -780,7 +885,8 @@ def _check_derived_tile_non_aligned_pullback(n: int, rows: int, width: int) -> N
             if isinstance(v, mixed_sources.Partial) else v.reshape(-1, width) for v in values)
         shares, normed, *_ = mixed_sources._factored_read(
             flat_vals, at.reshape(-1, rows), 1, queries, starts=starts, known=None, valid=None,
-            norm_eps=1e-6, scaled=True, anchored=False, dtype=jnp.bfloat16)
+            norm_eps=1e-6, scaled=True, anchored=False, dtype=jnp.bfloat16,
+            device_rows=mixed_sources._source_rows(values))
         assert normed is not None
         return (jnp.sum(shares * share_w.reshape(-1, n))
                 + jnp.sum(normed.astype(jnp.float32) * norm_w.reshape(-1, width)))
@@ -1594,7 +1700,8 @@ def _check_batched_fixed_scores_and_inputs(rng, vals_np, at_forms, queries_np, s
             w_flat, per = mixed_sources.row_weights(jnp.asarray(at_np), (b, s), r)
             _, _, dots, rms_inv, _ = mixed_sources._factored_read(
                 tuple(v.reshape(-1, width) for v in fixed_srcs), w_flat, per, q_stack[layer_idx],
-                known=None, valid=None, norm_eps=1e-6, scaled=True, anchored=False)
+                known=None, valid=None, norm_eps=1e-6, scaled=True, anchored=False,
+                device_rows=mixed_sources._source_rows(fixed_srcs))
             ref_layer = (dots * rms_inv * (width ** -0.5)).reshape(b, s, 2)
             assert_rows_near(np.asarray(got_fx[layer_idx], np.float64).reshape(-1, 2),
                              np.asarray(ref_layer, np.float64).reshape(-1, 2),
@@ -1762,7 +1869,7 @@ def _check_unified_adapted_shift_parity(rng, vals_np, anchor_np, at_forms, start
 
 
 def _check_unified_adapted_shift_sm103_compile() -> None:
-    from dew.nn import attention_residuals
+    from dew.nn import attention_residuals, programs as dew_programs
 
     lead_t, w_t, n_t, r_t, rk_t = (1, 1024, 4), 2048, 6, 2, 32
     s_specs = tuple(jax.ShapeDtypeStruct((*lead_t, w_t), jnp.bfloat16) for _ in range(n_t + 1))
@@ -1796,8 +1903,18 @@ def _check_unified_adapted_shift_sm103_compile() -> None:
     assert not any(name.startswith("mixed_anchored_adapted") for name in names), names
     assert bins and not any(b.spills or b.frame for b in bins), [
         (b.kernel, b.registers, b.spills, b.frame) for b in bins if b.spills or b.frame]
-    assert exe.memory_analysis().temp_size_in_bytes < 240 * 1024 * 1024, (
-        exe.memory_analysis().temp_size_in_bytes)
+    # Its reverse joins no full-width cotangent of tiles, and a trip of one wave's rows (`row_tile`) holds no
+    # more than a widened copy and a cotangent of each leaf.
+    tokens = math.prod(lead_t)
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), refusals.scope():
+        tile = mixed_sources.row_tile(tokens)
+        program = jax.make_jaxpr(compiled_step)(*specs)
+    joins = [var.aval for eqn in dew_programs.equations(program) if eqn.primitive.name == "concatenate"
+             for var in eqn.outvars
+             if isinstance(var.aval, ShapedArray) and math.prod(var.aval.shape) == tokens * w_t]
+    assert not joins, joins
+    held = exe.memory_analysis().temp_size_in_bytes
+    assert held <= 2 * (n_t + 1) * tile * w_t * 4, (held, tile)
 
     # Row 19479: sparse 64-knot packed ResidualReads on `sm103` keeps sparse `TableMix.fold` forward and
     # reverse tile-beta interpolation inside the shared single-source-cotangent pullback (no standalone

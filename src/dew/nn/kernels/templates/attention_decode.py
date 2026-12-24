@@ -16,7 +16,7 @@ from dew._rime.facts import Work
 from dew.algebra import means
 from dew.nn import programs
 from dew.nn.decode_geometry import grouped_rows, ungrouped_rows
-from dew.nn.kernels import generation, targets, tuning
+from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.templates import attention_algebra as algebra, attention_mosaic, axes, emission, merged
 from dew.nn.kernels.templates.attention import (
     Hooks,
@@ -631,20 +631,21 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
                 kv_heads: int, width: int, dtype, page_size: int | None = None) -> Work | None:
     """Emission-derived `Work` (walk + native `merged_padded`) for a dense or paged decode step."""
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype)
-    spans = key_spans(queries, keys, rows)
     pages = None if page_size is None else -(-keys // page_size)
     key = (jax.ShapeDtypeStruct((rows, keys, kv_heads, width), dtype) if pages is None
            else jax.ShapeDtypeStruct((kv_heads, rows * pages, page_size, width), dtype))
     table = None if pages is None else jax.ShapeDtypeStruct((rows, pages), jnp.int32)
 
     def step(q, k, v, t):
+        # Its spans are arrays, made within the trace: the caller's mesh may be abstract, which runs nothing.
+        spans = key_spans(queries, keys, rows)
         # Price the common arm alone (never summing exclusive scaled/bounded fallback arms).
         found = _planned_step(q, k, v, spans, None, scale=None, interpret=False, table=t, sources=None,
                               scales=None, finished=True, in_key=False)
         return None if found is None else found[1]()
 
     with generation.assumed(target):
-        traced = jax.make_jaxpr(step)(query, key, key, table)
+        traced = launches.priced_trace(step, query, key, key, table)
     walks: list[Work] = []
     merges: list[Work] = []
     for equation in programs.equations(traced.jaxpr):

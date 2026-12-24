@@ -5,6 +5,7 @@ kernel they lowered, lowering none of them again under the interpreter lock its 
 import collections
 import contextlib
 import dataclasses
+import json
 import subprocess
 import sys
 import time
@@ -23,10 +24,12 @@ from dew.nn.kernels.templates import kept_lowerings, launch_names, lowering_work
 
 
 def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True, meshed: bool = True,
+                     placed: bool = True, stand_in: tuple[int, str] | None = None,
                      within=lambda sizes: contextlib.nullcontext()) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
-    projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable`, `assumed`
-    and `meshed`, `_told`'s), its launches traced in the context `within` makes of its traced group sizes."""
+    projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable`, `assumed`,
+    `meshed`, `placed` and `stand_in`, `_told`'s), its launches traced in the context `within` makes of its
+    traced group sizes."""
     def loss(lhs, up, down, sizes):
         hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
         return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
@@ -38,27 +41,50 @@ def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True,
     with generation.chosen(grouped_matmul="mosaic"):
         return _told(gradient, (
             ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
-            ((8,), jnp.int32)), portable=portable, assumed=assumed, meshed=meshed)
+            ((8,), jnp.int32)), portable=portable, assumed=assumed, meshed=meshed, placed=placed,
+            stand_in=stand_in)
 
+
+
+def _served_aside(widths: list[int]) -> collections.Counter:
+    """The lowering workers' and the lowerings' events told as a block certifies a served step's products
+    beside its trace on a compile-only sm90: a grouped and a dense projection of each of `widths`, their
+    matrices stated settled as an engine's step states its weights (`bodies.settled`)."""
+    from dew.nn.kernels.templates import bodies
+
+    def step(rows, sizes, *matrices):
+        with bodies.settled(*matrices):
+            return [gemm.gemm(rows, matrix, sizes if matrix.ndim == 3 else None, out_dtype=jnp.bfloat16)
+                    for matrix in matrices]
+
+    banks = [shape for width in widths for shape in ((8, 2048, width), (2048, width))]
+    with generation.chosen(grouped_matmul="mosaic"):
+        return _told(step, (((1280, 2048), jnp.bfloat16), ((8,), jnp.int32),
+                            *((shape, jnp.bfloat16) for shape in banks)))
 
 def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = True,
-          meshed: bool = True) -> collections.Counter:
+          meshed: bool = True, placed: bool = True,
+          stand_in: tuple[int, str] | None = None) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies `gradient` beside its trace
     on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
     for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
     `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
     its own GPU traces (`generation.gpu_target`); not `meshed`, traced under no mesh, its operands placed on
-    the GPU alone, as a served step traces its layers. Certified past the verdicts any earlier run kept
+    the GPU alone, as a served step traces its layers; not `placed`, its operands' types naming no device, as
+    a served step's on its one GPU; certified for the part `stand_in` names (its multiprocessors and kind)
+    where given, else for the mesh's device. Certified past the verdicts any earlier run kept
     (`kernel_compile.certifying_aside_afresh`)."""
     mesh = kc._device("sm90")
-    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
+    certifying = (mesh.devices.flat[0] if stand_in is None else generation.compile_only_gpus(
+        "sm90", 1, multiprocessors=stand_in[0], device_kind=stand_in[1])[0])
+    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()) if placed else None
+    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=whole) for shape, dtype in shapes)
     tracing = (_placed_alone(mesh) if not assumed else kc.compiling_for("sm90", mesh) if meshed
                else _unmeshed("sm90"))
     with (tracing,
           generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
           else contextlib.nullcontext(),
-          kc.certifying_aside_afresh(mesh.devices.flat[0]) as told):
+          kc.certifying_aside_afresh(certifying) as told):
         jax.jit(gradient).trace(*operands)
     return told
 
@@ -111,22 +137,82 @@ def test_a_block_certifying_aside_ships_its_launches_in_a_run_after_one_that_kep
     assert first.get("workers/shipped", 0) >= 2 and second.get("workers/shipped", 0) >= 2, (first, second)
 
 
-def _assert_read_from_fresh_workers(rows: int, **modes) -> None:
-    """`_certified_aside` in `modes`, with lowering workers started afresh for it and ended after it: its
-    process reads each kernel they lowered under that kernel's own key (`kept_lowerings.watched`), and each
-    they read of its directory it read or kept there itself; and neither names a kernel without a key."""
+_READ_FROM_FRESH_WORKERS = """
+import json
+import sys
+
+import test_lowering_workers as case
+
+print(json.dumps(case._read_from_fresh_workers(sys.argv[1], *map(json.loads, sys.argv[2:]))))
+"""
+
+
+def _read_from_fresh_workers(certified: str, arguments: list, modes: dict) -> dict:
+    """The certification this module's function `certified` makes (`_certified_aside`, `_served_aside`) of
+    `arguments` in `modes` (`within` named as a function of this module), with lowering workers started
+    afresh for it and ended after it: what its process made, took, read and kept of the kernels they lowered
+    (`kept_lowerings.watched`), and what it and they told."""
+    if "within" in modes:
+        modes = {**modes, "within": globals()[modes["within"]]}
+    if "stand_in" in modes:
+        modes = {**modes, "stand_in": tuple(modes["stand_in"])}
     for pool in list(lowering_workers._POOL):
         pool.released()
     try:
         with kept_lowerings.watched() as ledger:
-            told = _certified_aside(rows, **modes)
+            told = globals()[certified](*arguments, **modes)
     finally:
         for pool in list(lowering_workers._POOL):
             pool.released()
-    assert ledger.made | ledger.taken, told
-    assert ledger.made <= ledger.read and ledger.taken <= ledger.read | ledger.kept, (told, ledger)
-    assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
+    return {"made": sorted(ledger.made), "taken": sorted(ledger.taken), "read": sorted(ledger.read),
+            "kept": sorted(ledger.kept), "told": dict(told)}
 
+
+def _assert_read_from_fresh_workers(cache_dir, certified: str, *arguments, **modes) -> None:
+    """The certification `certified` makes (`_read_from_fresh_workers`) of `arguments` in `modes`, in a
+    process of its own over its own compilation cache `cache_dir`, so no certification, lowering or verdict
+    another case left in a process or a cache serves it, with lowering workers started afresh for it and
+    ended after it: its process reads each
+    kernel they lowered under that kernel's own key (`kept_lowerings.watched`), and each they read of its
+    directory it read or kept there itself; and neither names a kernel without a key."""
+    found = fresh(_READ_FROM_FRESH_WORKERS, certified, json.dumps(arguments), json.dumps(modes),
+                  cache_dir=cache_dir)
+    made, taken, read, kept = (set(found[name]) for name in ("made", "taken", "read", "kept"))
+    told = found["told"]
+    assert made | taken, told
+    assert made <= read and taken <= read | kept, found
+    assert not (told.get("workers/unkeyed") or told.get("lowerings/unkeyed")
+                or told.get("lowerings/unshared")), told
+
+
+
+@COMPILES_ON_CPU
+def test_a_served_steps_products_of_settled_weights_are_read_from_the_processes_that_lowered_them(tmp_path):
+    """A served step's grouped and dense projections, their weights settled (`_served_aside`), certified
+    beside its trace, its launches past its first few shipped to lowering workers just started: the parent
+    reads each kernel they lowered, none told unshared. A launch reads whether its matrix is settled and
+    whether its operands are weakly typed as it traces, which its kernels' names take; a recipe stated
+    neither, and shipped the launch as a derivation's stand-ins of its operands rather than as its call, so
+    each worker lowered every grouped GEMM under another name and the parent lowered each again (row
+    19911)."""
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_served_aside", [512, 1024, 1536])
+
+
+def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them():
+    """A launch's call replayed alone on a mesh none of its axes map (`replay.replayed`, as a certification's
+    capture replays it): its program takes each operand as the call typed it, a weakly typed one weak, as a
+    lowering worker's recipe states it (`lowering_workers._Array`); its kernels' names read its operands'
+    weak types, so a replay typing every operand strongly named them apart from its worker's (row 19911)."""
+    from dew.nn.kernels.templates import replay
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("launch",))
+    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    closed = jax.make_jaxpr(lambda weak, strong: weak * strong)(
+        jax.ShapeDtypeStruct((8,), jnp.float32, weak_type=True, sharding=whole),
+        jax.ShapeDtypeStruct((8,), jnp.float32, sharding=whole))
+    placed = lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False)
+    lowered = replay.replayed(closed, placed, reverse=False, name="replayed")
+    assert [each.weak_type for each in jax.tree.leaves(lowered.in_avals)] == [True, False]
 
 @contextlib.contextmanager
 def _unmeshed(gpu: str):
@@ -213,35 +299,58 @@ def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_pa
 
 
 @COMPILES_ON_CPU
-def test_a_portable_compile_aheads_lowering_workers_lower_its_kernels_under_its_own_keys():
+def test_a_portable_compile_aheads_lowering_workers_lower_its_kernels_under_its_own_keys(tmp_path):
     """A grouped up and down projection's gradient certified beside its trace for a portable compile ahead
     (`assumed(..., portable=True)`, `training.ahead.lowering_for`'s), its launches past its first few
     shipped to lowering workers just started: each worker lowers them in its parent's modes, so the parent
     reads each kernel they lowered under its own key, none told unshared. A worker assuming the recipe's
     target afresh dropped the mode, which a kernel's identity reads, and its parent lowered them again."""
-    _assert_read_from_fresh_workers(3072, portable=True)
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_certified_aside", 3072, portable=True)
 
 
 @COMPILES_ON_CPU
-def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
+def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu(tmp_path):
     """A grouped up and down projection's gradient certified beside its trace by a parent with no GPU
     assumed, its target its own device's (a CUDA host's run), its launches past its first few shipped to
     lowering workers just started: each worker, assuming that target, names the kernels it lowers as its
     parent does (`options._lowering_mode`), so the parent reads each under its own key, none told unshared.
     Its unassumed context stated no mode where the worker's assumption stated one, and every kernel it was
     sent was lowered again."""
-    _assert_read_from_fresh_workers(1024, assumed=False)
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_certified_aside", 1024, assumed=False)
 
 
 @COMPILES_ON_CPU
-def test_lowering_workers_kernels_are_read_by_a_parent_tracing_under_no_mesh():
+def test_lowering_workers_kernels_are_read_by_a_parent_whose_operands_name_no_device(tmp_path):
+    """A grouped up and down projection's gradient certified beside a trace under no mesh over operands whose
+    types name no device (a served step's, on its one GPU), its launches past its first few shipped to
+    lowering workers just started, which type them on their stand-in for its GPU: each lowering is keyed by
+    what its module is made for (`kept_lowerings._given`: its inputs' architecture and its launch's
+    identity), never the devices its operands' types name, so the parent reads each kernel they lowered under
+    its own key, none lowered again. Keyed by those devices, every kernel's key differed and its parent
+    lowered it again on its own thread (an H100 served step's eleven, row 19820)."""
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_certified_aside", 2560, meshed=False, placed=False)
+
+
+@COMPILES_ON_CPU
+def test_lowering_workers_kernels_are_read_by_a_parent_certifying_for_a_part_of_its_generation(tmp_path):
+    """A CPU process assuming a generation (`assumed("sm90")`) whose meshless trace over operands naming no
+    device certifies for a part of it no canonical one, an H100 PCIe (114 multiprocessors), its workers
+    lowering on their stand-in for that part: each lowering keyed by what its module is made for, its
+    parent reads every kernel they lowered under its own key, where the device each side named (the
+    generation's canonical target, the part's stand-in) keyed them apart."""
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_certified_aside", 2560, meshed=False, placed=False,
+                                    stand_in=(114, "NVIDIA H100 PCIe"))
+
+
+@COMPILES_ON_CPU
+def test_lowering_workers_kernels_are_read_by_a_parent_tracing_under_no_mesh(tmp_path):
     """A grouped up and down projection's gradient certified beside a trace that holds no mesh (a served
     step's), its launches past its first few shipped to lowering workers just started: certification holds a
     mesh of its own on the device as no concrete one, as the call's trace held none, so each worker names the
     kernels it lowers as its parent does, and the parent reads each under its own key, none told unshared.
     Certified on that mesh held as JAX's concrete one, every kernel a worker lowered was named apart and its
     parent lowered each again on its own thread."""
-    _assert_read_from_fresh_workers(2560, meshed=False)
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_certified_aside", 2560, meshed=False)
 
 
 @contextlib.contextmanager
@@ -258,26 +367,28 @@ def _served_step(sizes):
 
 
 @COMPILES_ON_CPU
-def test_a_served_steps_kernels_are_read_from_the_processes_that_lowered_them():
+def test_a_served_steps_kernels_are_read_from_the_processes_that_lowered_them(tmp_path):
     """A grouped up and down projection's gradient traced as a served step traces its layers
     (`_served_step`), certified beside its trace, its launches past its first few shipped to lowering workers
     just started: the parent reads each kernel they lowered, under one key in both processes, none told
     unshared. The settings a served step makes of its cache's reads and writes were registered as none a
     price leaves out, so no kernel traced in one had a key, and every process lowered each again."""
-    _assert_read_from_fresh_workers(1536, within=_served_step)
+    _assert_read_from_fresh_workers(tmp_path / "cache", "_certified_aside", 1536, within="_served_step")
 
 
 SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",
             "part of a model", "watched positions", "live rows", "discovered probes", "loss scale",
-            "moving weights", "example groups", "admitted batch", "host rate")
-"""What a served or a training step states for its own layers (`_stating`)."""
+            "moving weights", "example groups", "admitted batch", "host rate", "padded tables")
+"""What a served or a training step states for its own layers, and a checkpoint's read for its host tables
+(`_stating`)."""
 
 
 def _stating(setting: str):
-    """The context a step makes to state `setting` (`SETTINGS`)."""
+    """The context a step, or a checkpoint's read, makes to state `setting` (`SETTINGS`)."""
     from flax import linen as nn
 
     from dew import quantization
+    from dew.distributed.held_rows import HeldRows
     from dew.nn import inspection, kv_cache, scoped
     from dew.training import compiler, memory, transaction
 
@@ -289,15 +400,16 @@ def _stating(setting: str):
         lambda: inspection.counted(rows), inspection.discovering,
         lambda: inspection.unscaled(jnp.float32(2)), quantization.moving_weights,
         lambda: transaction.example_groups(2, 0), compiler.host_admitted,
-        lambda: memory.host_memory_stated(1e10)), strict=True))[setting]()
+        lambda: memory.host_memory_stated(1e10),
+        lambda: HeldRows(((("embedding",), 0, 6, 8),)).reading()), strict=True))[setting]()
 
 
 @pytest.mark.parametrize("setting", SETTINGS)
 def test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers(setting):
     """The contexts a kernel is priced and named in (`options.price_context`, `kernel_context`) within each
-    setting a step's own layers read and no kernel does: those outside it, so a price, a verdict or a
-    lowering another process kept is read. One such setting unregistered left every kernel traced in it
-    without a context, priced and lowered afresh."""
+    setting a step's own layers or a checkpoint's read take and no kernel does: those outside it, so a
+    price, a verdict or a lowering another process kept is read. One such setting unregistered left every
+    kernel traced in it without a context, priced and lowered afresh."""
     from dew.nn.kernels import options
 
     outside = options.price_context(), options.kernel_context()

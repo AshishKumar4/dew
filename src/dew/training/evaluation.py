@@ -406,9 +406,10 @@ class _LossSums:
     def reduced(self, objective: Objective[Loss, Effects], mesh: Mesh
                 ) -> tuple[np.ndarray, np.ndarray] | None:
         """The sums' loss and whether it has support, unchecked, reduced where the sums are (`reduction`)
-        and read home on every rank; None where nothing was summed."""
-        reduction = self.reduction(objective, mesh)
-        return None if reduction is None else collective_host(reduction, phase="validation loss")
+        and read home on every rank; None where nothing was summed, the rank taking part in the read home
+        all the same, as its peers that summed some do (row 19918: a rank that summed none of a depth one
+        peer reported alone skipped the round that peer entered)."""
+        return collective_host(self.reduction(objective, mesh), phase="validation loss")
 
     def reduction(self, objective: Objective[Loss, Effects], mesh: Mesh):
         """The sums reduced on the devices of `mesh` that hold them (`Objective.reduce_loss`), traced under

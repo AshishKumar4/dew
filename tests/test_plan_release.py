@@ -1,6 +1,8 @@
 """A plan's release of a Muon step's joined Newton-Schulz stacks (`ns_group` 1) as its search orders it
 against each rung's miss (`dew.training.planning.FitSearch.searched`, `Parting`, row 12463)."""
 
+import dataclasses
+
 import jax
 import numpy as np
 from test_plan import LONG_BATCH, free_until_placed, needs, one_device
@@ -60,7 +62,29 @@ def tight_plan(monkeypatch, joined, lighter):
 def test_a_muon_step_that_fits_only_with_its_stacks_parted_parts_them_before_recomputing(monkeypatch):
     parted = muon_lm(ns_group=1)
     plan = tight_plan(monkeypatch, muon_lm, parted)
-    assert plan["ns_group"] == 1 and plan["remat"] == parted.plan["remat"], plan
+    assert plan["ns_group"] is not None and plan["remat"] == parted.plan["remat"], plan
+
+
+def test_a_muon_step_whose_miss_a_join_of_four_covers_joins_more_than_one_stack_at_a_time(monkeypatch):
+    """A Muon step that fits with its stacks joined four at a time, not all at once, parts them only as far as
+    its miss asks (`Parting.group`): more than one at a time, the fewer, longer batched products (row 19914: a
+    parted step iterated every stack apart, thousands of small products a step)."""
+    plan = tight_plan(monkeypatch, muon_lm, muon_lm(ns_group=4))
+    assert plan["ns_group"] is not None and plan["ns_group"] > 1, plan
+
+
+def test_a_release_joins_as_many_stacks_at_a_time_as_cover_its_miss():
+    """A release of eight stacks of one matrix each, 800 bytes joined, joins the most at a time whose copies'
+    release covers the miss (`Parting.group`, `JoinedSet.held`): seven for 100 bytes, four for 400, two for
+    600, each alone for all 800 or a miss no process measured; and a rung asked parted joins that many."""
+    from dew.newton_schulz import JoinedSet
+    from dew.training.ladder import Rung
+    from dew.training.planning import Parting
+
+    parting = Parting(800, lambda value: [value], sets=(JoinedSet(100, 1, (1,) * 8),))
+    assert [parting.group(short) for short in (100, 400, 600, 800, None)] == [7, 4, 2, 1, 1]
+    rung = Rung.of(muon_lm().objective, xla_defaults=False, narrow=False)
+    assert parting.after(rung, 400) == dataclasses.replace(rung, ns_group=4)
 
 
 def test_a_muon_run_that_states_its_stacks_group_keeps_it(monkeypatch):
