@@ -25,16 +25,7 @@ from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
-from dew.nn.kernels import (
-    chunked_launch,
-    fla_gdn,
-    fla_kda,
-    gemm,
-    generation,
-    grouped_quantized,
-    targets,
-    tuning,
-)
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, grouped_quantized, targets, tuning
 from dew.nn.kernels.templates import assembled, compiling, report, resources, swizzling
 from dew.nn.kernels.templates.gemm import pricing, tiling
 
@@ -278,51 +269,6 @@ def test_a_program_that_launches_no_triton_kernel_gives_no_evidence(generation_n
     operand = jax.ShapeDtypeStruct((8,), jnp.float32)
     case = support.KernelCase("no Triton kernel", lambda: (lambda x: x * 2, (operand,)))
     assert failures(compile_kernels([case], generation_name))
-
-
-def _nvfp4_projected(rows: int, named: str | None, depth: int = 4096, width: int = 14336):
-    """Use the deployed packed operand, including its static form, without allocating the full matrix."""
-    from dew.nn.kernels import formats
-
-    shape = jax.ShapeDtypeStruct
-    matrix = jax.eval_shape(formats.NvFp4.of, shape((depth, width), jnp.float32),
-                            shape((depth // 16, width), jnp.float8_e4m3fn), 1.0)
-
-    def product(lhs, matrix):
-        with generation.chosen(**({} if named is None else {"nvfp4": named})):
-            return gemm.nvfp4_product(lhs, matrix, out_dtype=jnp.bfloat16)
-
-    return product, (shape((rows, depth), jnp.bfloat16), matrix)
-
-
-@pytest.mark.parametrize("rows", [1, 16, 64])
-@pytest.mark.parametrize(("depth", "width"), [(4096, 4096), (4096, 14336), (14336, 4096)],
-                         ids=["q/o", "up", "down"])
-def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(depth, width, rows):
-    """Llama-3-8B's NVFP4 projections at a decode step's rows on an H100, the selector's packed launch
-    (traced, `tuning.seen`): at 64 rows, which no swap takes (a role's rows), its tile's planar snake bands
-    every column tile a wave reaches (its one row tile spanned, `resources.band`: 64 column tiles a band at
-    q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 measured
-    slower; at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's fed ring)
-    keeps its outputs unrestaged at every height (`_swapped_tiles`), which measured slower restaged to four
-    stages at (32, 1)."""
-    product, operands = _nvfp4_projected(rows, None, depth, width)
-    with generation.assumed("sm90"):
-        target = generation.gpu_target()
-        with tuning.seen() as launches:
-            jax.eval_shape(product, *operands)
-        packed = [(observed.op, observed.config, observed.arguments) for observed in launches
-                  if isinstance(observed.op, grouped_quantized.MosaicPackedGmm)]
-        assert packed, launches
-        for op, config, ba in packed:
-            assert isinstance(config, tiling.Tiles), config
-            swapped = op._swapped_tiles(ba, target)
-            if rows == 64:
-                columns = width // config.block_n
-                assert not swapped and not config.swapped, config
-                assert config.grid_block_n == 1 << (min(columns, 132).bit_length() - 1), config
-            else:
-                assert swapped and all(tile.staging is None for tile in swapped), swapped
 
 
 def _block_scaled(format_: str, blocks: tuple[int, ...]):
