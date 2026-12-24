@@ -119,13 +119,14 @@ def _backward(scale: float, decay: str, keep: bool, residual, cotangent):
     # reads' through `W` and its rows (`recurrence_chunk_wu_bwd`).
     dk_wy, dv, dbeta, *rest = _rime_composites.recurrence_chunk_wu_bwd(
         key, value, gates, inverse, dw, dcorrected, exps, reads=reads, chunks=chunks, decay=decay)
-    dg_weights, dreads = (rest[0] if exps is not None else None), (rest[-1] if reads is not None else None)
     key_heads = key.shape[2]
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk.astype(jnp.float32) + dk_wy.astype(jnp.float32), key_heads).astype(key.dtype)
-    dg = None if exps is None else _uncumulated(dg_scores[0] + dg_weights, begins)
-    if dreads is not None:
-        dreads = _by_key_heads(dreads.astype(jnp.float32), reads.shape[2]).astype(reads.dtype)
+    dg = dreads = None
+    if exps is not None:
+        dg = _uncumulated(dg_scores[0] + rest[0], begins)
+    if reads is not None:
+        dreads = _by_key_heads(rest[-1].astype(jnp.float32), reads.shape[2]).astype(reads.dtype)
     return dq, dk, dv, dg, dbeta, None if state is None else dh0, dreads, None
 
 

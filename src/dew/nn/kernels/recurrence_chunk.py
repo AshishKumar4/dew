@@ -522,8 +522,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         _ported_case, hooks, _shaped(query, key, value, g, beta, state, starts, firsts,
                                      None if hooks.delta else skip, given.get('turn'), reads),
         dict(forms, wide=fused_wide, forked=walking, unit_write=values_gated, readout=readout, apart=apart,
-             transition=transition, chunk_size=chunk_size, varying=bool(jax.typeof(value).mat.varying),
-             erase=hooks.erase))
+             transition=transition, chunk_size=chunk_size, varying=bool(jax.typeof(value).mat.varying)))
 
     def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
@@ -620,7 +619,8 @@ def _ported_case(hooks: recurrence.Hooks, shaped: tuple, options: dict, product:
         options = dict(options, wide=False)
     return port_case(query, key, value, g, beta, state, starts, bound=hooks.inverse_bound, product=product,
                      delta=hooks.delta, decayed=hooks.decay != 'none', decay_grad=decayed, skip=skip,
-                     firsts=firsts, turns=hooks.turns, turn=turn, reads=reads, **options, **fused)
+                     firsts=firsts, turns=hooks.turns, turn=turn, reads=reads, erase=hooks.erase, **options,
+                     **fused)
 
 
 def _decided_forward(case_of: Callable[..., "PortCase"], only: str | None) -> str | None:
