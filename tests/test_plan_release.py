@@ -60,9 +60,17 @@ def tight_plan(monkeypatch, joined, lighter):
 
 
 def test_a_muon_step_that_fits_only_with_its_stacks_parted_parts_them_before_recomputing(monkeypatch):
+    """A start whose miss peaks in its joined Newton-Schulz asks its stacks parted on its second compile, as
+    many joined at a time as cover its miss, before any jump, place of least memory or recomputation, its
+    narrow copies and XLA effort kept (`FitSearch.peaks_in_update`, row 19914), and fits there."""
     parted = muon_lm(ns_group=1)
     plan = tight_plan(monkeypatch, muon_lm, parted)
     assert plan["ns_group"] is not None and plan["remat"] == parted.plan["remat"], plan
+    first, second = plan["probes"][:2]
+    assert (first["ns_group"], first["fits"]) == (None, False), plan["probes"]
+    assert second["ns_group"] is not None and second["fits"], plan["probes"]
+    kept = ("remat", "head_tile", "narrow", "xla_defaults")
+    assert [second[name] for name in kept] == [first[name] for name in kept], plan["probes"]
 
 
 def test_a_muon_step_whose_miss_a_join_of_four_covers_joins_more_than_one_stack_at_a_time(monkeypatch):
@@ -81,10 +89,14 @@ def test_a_release_joins_as_many_stacks_at_a_time_as_cover_its_miss():
     from dew.training.ladder import Rung
     from dew.training.planning import Parting
 
-    parting = Parting(800, lambda value: [value], sets=(JoinedSet(100, 1, (1,) * 8),))
+    # Each group's largest join of eight one-matrix stacks of 100 bytes on one device: none alone.
+    parting = Parting(800, lambda value: [value], sets=(JoinedSet((0, 200, 300, 400, 500, 600, 700, 800)),))
     assert [parting.group(short) for short in (100, 400, 600, 800, None)] == [7, 4, 2, 1, 1]
     rung = Rung.of(muon_lm().objective, xla_defaults=False, narrow=False)
     assert parting.after(rung, 400) == dataclasses.replace(rung, ns_group=4)
+    # A rung a plan left joining seven at a time parts on to fewer; one at a time parts no further.
+    assert parting.after(dataclasses.replace(rung, ns_group=7), 100) == dataclasses.replace(rung, ns_group=6)
+    assert parting.after(dataclasses.replace(rung, ns_group=1), 100) is None
 
 
 def test_a_muon_run_that_states_its_stacks_group_keeps_it(monkeypatch):
