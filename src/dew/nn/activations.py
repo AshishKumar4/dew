@@ -283,9 +283,7 @@ def _gate_function(activation: str, implementation: str) -> Callable[[jax.Array]
     """The gate's activation `activation` names, refusing an unknown name or implementation."""
     from .kernels import norm_swiglu
 
-    if implementation not in norm_swiglu.IMPLEMENTATIONS:
-        raise ValueError(f"implementation must be one of {norm_swiglu.IMPLEMENTATIONS}, "
-                         f"got {implementation!r}")
+    norm_swiglu.named(norm_swiglu.SWIGLU, implementation)
     gates = {"swiglu": silu, "geglu": gelu_tanh, "geglu_exact": exact_gelu}
     if activation not in gates:
         raise ValueError(f"mlp must be 'swiglu', 'geglu', 'geglu_exact' or a Situ, got {activation!r}")

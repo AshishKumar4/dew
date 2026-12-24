@@ -2114,6 +2114,15 @@ def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(si
             SEEDS[f"sinkhorn {size}"])
 
 
+def test_a_gated_product_named_a_kernel_its_swiglu_lacks_is_refused_where_it_is_named():
+    """A SiLU product named `pallas` (`gated_product`, `packed_gated_product`), a norm's kernel and none of a
+    SwiGLU's since its launch is Rime's, is refused as it is named, the SwiGLU's own kernels listed
+    (`norm_swiglu.named`): checked against the norms' names, it passed and raised only at its launch."""
+    for made in (gated_product, packed_gated_product):
+        with pytest.raises(ValueError):
+            made("swiglu", implementation="pallas")
+
+
 @pytest.mark.parametrize("iters", [1, 20])
 @pytest.mark.parametrize(("size", "kernel"),
                          [(1, "rime"), (6, "rime"), (9, "rime"), (16, "rime"), (32, "xla")])

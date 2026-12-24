@@ -81,7 +81,6 @@ from .selection import Kernel, Op, Requirement, select
 from .templates import layout
 from .templates.hooks import Hook, Side
 
-IMPLEMENTATIONS = ('auto', 'xla', 'pallas', 'rime')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
@@ -187,10 +186,18 @@ def _selected[C](op: Op[C], case: C, implementation: str) -> str:
     """The kernel `op` runs for `case`, reported as the target's route (`selection.select`): the one a
     per-call `implementation` names, as the call's preference, a refused one handing the call to XLA
     with its refusal; for 'auto', the one `chosen` names, else the target's preference."""
-    if implementation not in IMPLEMENTATIONS:
-        raise ValueError(f"implementation must be one of {IMPLEMENTATIONS}, got {implementation!r}")
+    named(op, implementation)
     preference = {'auto': (), 'xla': ('xla',)}.get(implementation, (implementation, 'xla'))
     return select(op, case, preference=preference).kernel
+
+
+def named(op: Op, implementation: str) -> str:
+    """`implementation`, refused unless it names one of `op`'s own kernels or 'auto': a SwiGLU's kernels are
+    Rime's and XLA's, a norm's Pallas's too, so no name passes one op's check and lacks its kernel."""
+    names = ('auto', *(kernel.name for kernel in op.kernels))
+    if implementation not in names:
+        raise ValueError(f"implementation must be one of {names}, got {implementation!r}")
+    return implementation
 
 
 def _within_fp32(dtype) -> bool:
