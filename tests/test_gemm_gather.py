@@ -12,6 +12,7 @@ from generation_support import COMPILES_ON_CPU, lowers
 from dew.nn.kernels import formats, gemm, generation
 from dew.nn.kernels.templates.hooks import Hook
 
+
 @pytest.mark.parametrize("format_", ["mxfp8", "nvfp4"])
 def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_table(format_):
     """`mxfp8_product`'s and `nvfp4_block_product`'s `gather` (row 4851): codes read where they lie by

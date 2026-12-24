@@ -92,7 +92,7 @@ def test_linear_cross_entropy_compiles_on_rimes_launches(gpu: str, with_bias: bo
 
     with generation.chosen(linear_ce="rime"):
         lowered = lowered_for(fn, (x, w, t, *((b,) if with_bias else ())), gpu)
-    assert LAUNCHES <= {call.name.split("__")[0] for call in kernel_calls(lowered)}, kernel_calls(lowered)
+    assert {call.name.split("__")[0] for call in kernel_calls(lowered)} >= LAUNCHES, kernel_calls(lowered)
     lowered.compile()
 
 

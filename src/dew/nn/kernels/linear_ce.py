@@ -17,7 +17,8 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn import categorical
-from dew.nn.kernels import generation, selection
+from dew.nn.kernels import gemm, generation, selection
+from dew.nn.kernels.gemm import _abstract
 from dew.nn.kernels.templates import hooks
 from dew.nn.precision import exact_products
 
@@ -74,11 +75,6 @@ def _launch(x, weight, targets, bias, *, round_logits: bool, logits: bool, best:
     merged = rime.linear_ce_merge(peaks, masses, target_logits, rests, targets, vocab_size=weight.shape[0],
                                   in_b=firsts, keep_oob_logsumexp=True)
     return (*merged, *more)
-
-
-def _abstract(*arrays) -> tuple:
-    """Each of `arrays` (None for none) as its shape and dtype, as a planner traces a launch at them."""
-    return tuple(None if each is None else jax.ShapeDtypeStruct(each.shape, each.dtype) for each in arrays)
 
 
 def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool) -> generation.Route:
@@ -161,8 +157,6 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     target counted from the tile's first column. `beside`, a loss's further cotangent of the tile's logits (a
     distillation's forward KL), is added to the cross entropy's in the same epilogue (`_WithBeside`), its
     sides read past the cross entropy's."""
-    from dew.nn.kernels import gemm
-
     rows = tuple(hooks.Side(vector.astype(jnp.float32), ("rows",))
                  for vector in (targets, peaks, masses, rests, d_loss, d_partition))
     columns = hooks.Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))

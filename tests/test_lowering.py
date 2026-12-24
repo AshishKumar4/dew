@@ -19,6 +19,7 @@ from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
+
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(generation):
     """A residual stream's RMSNorm over rows no warpgroup's tile divides (200 wide: a masked Triton launch),

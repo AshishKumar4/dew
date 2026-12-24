@@ -809,8 +809,8 @@ def test_an_epilogue_reads_each_entry_of_a_side_held_whole_where_it_lies():
     held = (("whole", "columns"), ("whole", "rows"), ("whole",))
     entry = (jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32),
              jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32), jax.ShapeDtypeStruct((), jnp.float32))
-    program = hooks.program(epilogue, 1, [((each,) * count, axes) for each, axes in zip(entry, held)],
-                            ("rows", "columns"), jnp.float32, (jnp.float32,))
+    tiles = [((each,) * count, axes) for each, axes in zip(entry, held, strict=True)]
+    program = hooks.program(epilogue, 1, tiles, ("rows", "columns"), jnp.float32, (jnp.float32,))
     sides = hooks.side_operands([jnp.asarray(each) for each in (tables, weights, shifts)], held)
     (got,) = hooks.apply(program, [jnp.asarray(acc)], sides, rows=jnp.arange(rows)[:, None],
                          cols=jnp.arange(cols)[None, :])
