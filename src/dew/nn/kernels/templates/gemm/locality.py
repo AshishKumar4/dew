@@ -24,6 +24,7 @@ from jax.extend import core
 
 from dew.nn import programs
 from dew.nn.kernels import tuning
+from dew.nn.kernels.templates.axes import blocks_of
 from dew.nn.kernels.templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
@@ -691,7 +692,9 @@ def independent_pullback(prologue, lhs, arrays, axes_of, dtype) -> bool:
     for array, names in zip(arrays, axes_of, strict=True):
         row = next((i for i, name in enumerate(names) if name in ('rows', 'groups')), None)
         axes.append(None if row is not None and names[row] == 'rows' and array.shape[row] == 1 else row)
-        shape = tuple(rows if name == 'groups' else extent
+        # A side by group read at each row, a block of the depth over its depths, as the pullback reads it
+        # (`sides.rows`).
+        shape = tuple(rows if name == 'groups' else width if blocks_of(name) is not None else extent
                       for extent, name in zip(array.shape, names, strict=True))
         args.append(jax.ShapeDtypeStruct(shape, array.dtype))
     inputs, row_axes = tuple(args), tuple(axes)
