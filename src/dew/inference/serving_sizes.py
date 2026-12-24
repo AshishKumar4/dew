@@ -45,16 +45,29 @@ class Padding:
     """What a server's steps spend past what their rows take, by the smaller step that would not, which
     compiles once that comes to what a compile costs (`paid`). So whatever requests come, a server's compiles
     behind its steps take no longer than the padding they end had already taken, a size its rows pass through
-    compiles none, and one the persistent cache holds, whose compile is a read, comes at once. Compiled as
-    rows first came to them, a deep speculative server's took most of an hour. Every process holds the same:
-    each number here is one they agreed on."""
+    compiles none, and one the persistent cache holds, whose compile is a read, comes at once. Every process
+    holds the same but its own clock (`last`, `read_at`): each other number is one they agreed on."""
 
     compile_s: float = 0.0
     """The seconds the last step compiled took, on the slowest process."""
     took: dict[Step, float] = dataclasses.field(default_factory=dict)
-    """The seconds each step last ran for."""
-    spent: collections.Counter[Step] = dataclasses.field(default_factory=collections.Counter)
+    """The least seconds each step has run for (`timed`)."""
+    spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
     """The seconds each smaller step would have saved at most of those that ran in its place."""
+    last: tuple[Step, float] | None = None
+    """The step whose draws this process read last, and the seconds it ran for as this process saw it."""
+    read_at: float = 0.0
+    """When it read them."""
+
+    def ran(self, step: Step, launched: float, now: float) -> None:
+        """This process read at `now` the draws of `step`, which ran since it was `launched`, or since the
+        step before it ended."""
+        self.last, self.read_at = (step, now - max(launched, self.read_at)), now
+
+    def timed(self, step: Step, seconds: float) -> None:
+        """`step` ran for `seconds` on the slowest process, by every process's `last`. The least is its time:
+        a compile on the thread that steps, or a caller's pause between two steps, reads as the step's."""
+        self.took[step] = min(seconds, self.took.get(step, seconds))
 
     def paid(self, ran: Step, smaller: Mapping[Step, float]) -> Step | None:
         """The step to compile now that `ran` ran in place of each of `smaller`, given by the share of its

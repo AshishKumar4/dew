@@ -25,7 +25,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -39,6 +39,9 @@ from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, und
 from dew.nn.host_memory import whole_bank
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
 from dew.quantization import QUANTIZATION, Quantization, QuantizedClass
+
+if TYPE_CHECKING:
+    from jaxlib._jax import Device
 
 
 def _node(variables: Variables, collection: str, path: Sequence[str]) -> dict:
@@ -260,7 +263,7 @@ class _OnHost:
     """A leaf of `shape` this process holds on the host, off the devices it goes back to: each device's shard
     of it (`shards`), placed at `sharding` (`placed`)."""
 
-    shards: Mapping[jax.Device, np.ndarray]
+    shards: Mapping[Device, np.ndarray]
     shape: tuple[int, ...]
     sharding: jax.sharding.Sharding
     dtype: np.dtype

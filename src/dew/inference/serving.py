@@ -287,10 +287,6 @@ class Server:
         self._rows: dict[int, Row] = {}
         self._pending: _InFlight | None = None
         """The call in flight, whose draws the next step reads (`_settle`)."""
-        self._timed: tuple[Step, float] | None = None
-        """The step whose draws were read last and the seconds it ran for, as this process saw it."""
-        self._read_at = 0.0
-        """When they were read."""
         self.rows = rows
         self.grammar = grammar
         self.prefix_hits = 0
@@ -1155,7 +1151,7 @@ class Server:
             self._anew()
         waiting_step: AdmittedSize | None = None
         while True:
-            timed = self._timed
+            timed = self.programs.padding.last
             (pending, _), said = self.programs.agreed("serving step", self._seated, lambda held: held[1])
             retired = sorted({slot for held in said for slot in held["retired"]})
             if retired:
@@ -1253,7 +1249,7 @@ class Server:
             self._capture(captures)
             self._captures = []
         if timed is not None:
-            self.programs.padding.took[timed[0]] = max(held["took"] for held in said)
+            self.programs.padding.timed(timed[0], max(held["took"] for held in said))
         if ahead := max(held["ahead"] for held in said):
             self.programs.compile_ahead(ahead, self._sizes_said(said))
         self.programs.call_ahead(said, call, waiting_step)
@@ -1470,7 +1466,7 @@ class Server:
                                      for size, compiled in list(self.programs.over.admits.items())}
                                     if self.pooled or any(pending) else {}),
                          "refuses": self.programs.refuses(),
-                         "took": 0.0 if self._timed is None else self._timed[1],
+                         "took": 0.0 if (last := self.programs.padding.last) is None else last[1],
                          "calls_behind": self.programs.compiles_behind, "moves": moves,
                          "rows": self._highest(), "packed": self._fullest(), "reach": max(reach, default=0)}
 
@@ -1906,7 +1902,7 @@ class Server:
         error, told, ran, step, launched = self._pending
         failed, draws = told.read(held_here(told.words))
         self._pending, now = None, time.perf_counter()
-        self._timed, self._read_at = (step, now - max(launched, self._read_at)), now
+        self.programs.padding.ran(step, launched, now)
         if failed:
             try:
                 jax.tree.map(held_here, error).throw()
