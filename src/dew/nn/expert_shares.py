@@ -48,10 +48,10 @@ class Shares(NamedTuple):
         depth / n]`, a tensor scale a column's width)."""
         stack = bank.stack if isinstance(bank, Layered) else bank
         if isinstance(stack, PACKED_BANKS):
-            mesh = {"depth": self.depth or None, "width": self.width or None}
+            # Each leaf's axes are its matrix's leading ones (None) and its depth and width, by those names.
+            mesh = {None: None, "depth": self.depth or None, "width": self.width or None}
             leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
-            specs = {name: P(*(mesh[axis] if axis in mesh else None for axis in axes))
-                     for name, axes in leaves.items()}
+            specs = {name: P(*(mesh[axis] for axis in axes)) for name, axes in leaves.items()}
             placed = dataclasses.replace(stack, **specs)
         else:
             placed = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
