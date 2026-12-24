@@ -466,8 +466,8 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     step's rows as its kernel's contract states its outputs' dimensions (Rime's output dims, which `_emit`
     states on the launch): a SwiGLU's output with them; a weighted RMSNorm backward's input gradient with
     them, its weight's partial sums, 128 groups of rows at most however many rows it reads, not, as a finer
-    split keeps them. Lowered for a CPU, which inlines the decomposition, no op states the composite's
-    dimensions."""
+    split keeps them. The composite alone states them, no operation of its decomposition. Lowered for a CPU,
+    which inlines the decomposition, no op states the composite's dimensions."""
     from dew._rime import composites
 
     rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
@@ -486,6 +486,25 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
              jax.ShapeDtypeStruct((512,), jnp.bfloat16))
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
     assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
+    # The composite states them, and no operation of the decomposition beside it.
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    def operations(block):
+        for each in block.operations:
+            yield each.operation
+            for region in each.operation.regions:
+                for inner in region.blocks:
+                    yield from operations(inner)
+
+    def states(operation) -> bool:
+        attributes = operation.attributes
+        return "mhlo.frontend_attributes" in attributes and any(
+            named.name == "output_dims" for named in ir.DictAttr(attributes["mhlo.frontend_attributes"]))
+
+    module = lowered_for(normed, specs, "sm90").compiler_ir("stablehlo")
+    stated = [operation.name for operation in operations(module.body) if states(operation)]
+    assert stated and set(stated) == {"stablehlo.composite"}, stated
     inlined = hlo.walk(hlo_module(jax.jit(gated).lower(rows_spec, rows_spec).compile()))
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions

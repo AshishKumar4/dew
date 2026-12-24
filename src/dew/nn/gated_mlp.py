@@ -542,8 +542,8 @@ FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 capability, which a named fused MLP is refused for), each a handoff, so a call outside them runs its
 projections apart even where the fused MLP is named."""
 
-FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
-"""The three products on the template's hooks (`fused_products`)."""
+FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS, rime=True)
+"""The three products on Rime's GEMMs' hooks (`fused_products`), which run nowhere else (`_untaken`)."""
 
 WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
     _ACTIVATION,
@@ -565,7 +565,7 @@ WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 )
 """What the wide split-epilogue MLP needs to stand in for the projections' own calls."""
 
-WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
+WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS, rime=True)
 """One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
 
 def priced(case: GatedCase) -> str:
