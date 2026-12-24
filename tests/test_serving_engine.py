@@ -23,6 +23,7 @@ import pytest
 from flax import linen as nn
 from jax._src import compilation_cache
 from jax._src.compilation_cache_interface import CacheInterface
+from jax._src.lru_cache import LRUCache
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec, make_single_device_sharding
 from process_support import REPO_ROOT, fresh
 
@@ -426,12 +427,12 @@ print(json.dumps([ran, traced, len(records.passes()) - traced]))
 
 def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     """A program of an installed package's code runs as an earlier process traced it, beside one of another
-    answer to a fact its trace reads. JAX's cache evicts one entry at a time: whichever goes, no program left
-    of the call's is out of a restart's reach (row 19816). One a process left a part of, ending as it kept it
-    (JAX's cache writes in place and never over it), is traced again and kept whole; one whose package's code
-    is another, its release and arguments the same, is that code's. One that closes over an array is traced by
-    each process: naming it would read a model's weights whole. Under a JAX edited where it is installed,
-    whose code no manifest names, none kept is read."""
+    answer to a fact its trace reads. One entry of JAX's cache holds both, which it evicts whole, so no
+    program left of the call's is out of a restart's reach (row 19816). One a process left a part of, ending
+    as it kept it (JAX's cache writes in place on some stores), is traced again and kept whole; one whose
+    package's code is another, its release and arguments the same, is that code's. One that closes over an
+    array is traced by each process: naming it would read a model's weights whole. Under a JAX edited where it
+    is installed, whose code no manifest names, none kept is read."""
     installed = Path(sysconfig.get_path("purelib", "posix_user", {"userbase": str(tmp_path)}))
     kept, package = tmp_path / "kept", installed / "witness_forward.py"
     (release := installed / "witness-1.0.dist-info").mkdir(parents=True)
@@ -448,15 +449,14 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
             "def weighed(weight, x):\n    return weight * x\n")
     package.write_text(code)
     assert [run(), run("4"), run()] == [[[2.0, 2.0], 1, 1], [[4.0, 4.0], 1, 1], [[2.0, 2.0], 0, 1]]
-    records = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
-    assert records
-    for record in records:
-        record.unlink()
-        left = [other for other in records if other.exists()]
-        assert run()[1] == (not left), (record.name, left)
-        assert record.exists()
-    for record in records:
-        record.write_bytes(record.read_bytes()[:-1])
+
+    def record():
+        (held,) = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
+        return held
+
+    record().unlink()
+    assert run() == [[2.0, 2.0], 1, 1]
+    (part := record()).write_bytes(part.read_bytes()[:-1])
     assert [run(), run()] == [[[2.0, 2.0], 1, 1], [[2.0, 2.0], 0, 1]]
     package.write_text(code.replace("* 1", "* 3"))
     assert run() == [[6.0, 6.0], 1, 1]
@@ -468,6 +468,48 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     with (installed / "jax" / "version.py").open("a") as edited:
         edited.write("# edited\n")
     assert run() == [[6.0, 6.0], 1, 1]
+
+
+def test_what_is_kept_for_a_restart_stays_until_what_replaces_it_is_there(tmp_path):
+    """An entry JAX's cache refuses for its size leaves the one it was to replace, and one it takes leaves
+    itself alone (row 19839). Another process that replaces the entry between a writer's look and its write,
+    once or twice, loses nothing to it."""
+    from dew.nn.kernels.restarts import entries, put_entry
+
+    kept = LRUCache(str(tmp_path), max_size=1000)
+
+    def put(what, cache=kept):
+        put_entry(cache, "call", what * 100, called="a call")
+
+    def held():
+        return [whole[:1] for whole in entries(kept, "call", called="a call")]
+
+    put(b"a")
+    with pytest.warns(UserWarning):
+        put_entry(kept, "call", b"b" * 2000, called="a call")
+    assert held() == [b"a"]
+    put(b"c")
+    assert held() == [b"c"]
+
+    class Beaten(LRUCache):
+        """A cache a writer puts into once other processes have put `by`."""
+
+        by = b""
+
+        def put(self, key, value):
+            for other in self.by:
+                put(bytes([other]))
+            super().put(key, value)
+
+    beaten = Beaten(str(tmp_path), max_size=1000)
+    beaten.by = b"d"
+    put(b"e", beaten)
+    assert held() == [b"d"]
+    beaten.by = b"fg"
+    put(b"h", beaten)
+    assert sorted(held()) == [b"g", b"h"]
+    put(b"i")
+    assert held() == [b"i"]
 
 
 IN_A_BLOCK = """

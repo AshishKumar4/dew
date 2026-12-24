@@ -1280,7 +1280,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             return None
         counted = self.counted(batch)
         mesh = settings.device_mesh
-        candidates = splits(stepping.shape.rows, counted, mesh, settings.microbatches, stepping.shape.split)
+        candidates = splits(stepping.shape.cut, counted, mesh, settings.microbatches, stepping.shape.split)
         links = self.links(mesh)
         hit = self._probe_pretrace(stepping, state, counted, mesh, candidates, links, placed,
                                    unplaced=unplaced, consume=False)
@@ -1470,7 +1470,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         agreed_ready = self._agreed_pretrace_ready(stepping)
         if (agreed_ready and not frontier and not settings.host_master and settings.lower_for is None
                 and not pgle_runs() and not settings.tune_kernels):
-            candidates = splits(stepping.shape.rows, batch, mesh, settings.microbatches,
+            candidates = splits(stepping.shape.cut, batch, mesh, settings.microbatches,
                                 stepping.shape.split)
             ahead_links = self.links(mesh)
             placed_vars = state.variables if placed is None else placed
@@ -1635,7 +1635,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         settings = stepping.settings
         replicated = NamedSharding(mesh, P())
         placement = batch_shardings(mesh, batch)
-        candidates = splits(stepping.shape.rows, batch, mesh, settings.microbatches, stepping.shape.split)
+        candidates = splits(stepping.shape.cut, batch, mesh, settings.microbatches, stepping.shape.split)
         stepping = self.loss_shaped(stepping, schedule)
 
         def lower(split: int, narrow: bool, ns_group: int | None, gathered: bool = False,

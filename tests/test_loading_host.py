@@ -117,32 +117,27 @@ def main_module(tmp_path, monkeypatch):
     workers.worker_start.cache_clear()
 
 
-def test_a_loading_workers_start_is_measured_prepared_as_a_workers_its_main_module_never_run(
+def test_a_loading_workers_start_makes_its_main_modules_imports_and_runs_none_of_its_statements(
         main_module, tmp_path, monkeypatch):
     """A loading worker's start is measured in an interpreter prepared as a spawned worker is
     (`multiprocessing.spawn.prepare`: this process's import path among it, an entry it added at runtime as a
-    notebook or a checkout adds one) with its main module left out (`workers.MAIN_KEYS`): a script of no main
-    guard marks no run, its bytes measured (rows 19851, 19852: the measure ran the script again, and the
-    import-only measure beside it took no import path, refusing a run whose path a notebook set)."""
-    import base64
-    import pickle
-
-    ran, added = tmp_path / "ran", tmp_path / "added"
+    notebook or a checkout adds one), its main module's top-level imports made as a worker running a guarded
+    script makes them and none of its statements run (`workers.WORKER`): a module importable only through
+    that entry is imported there and its 512 MiB counted, and the script's own statement, an unguarded
+    training's, never runs (rows 19851, 19852, 19856, 19857)."""
+    ran, imported, added = tmp_path / "ran", tmp_path / "imported", tmp_path / "added"
     added.mkdir()
+    (added / "dew_held_at_import.py").write_text(
+        f"open({str(imported)!r}, 'a').write('imported\\n')\nheld = bytearray(b'\\x01') * (512 * 2**20)\n")
     monkeypatch.syspath_prepend(str(added))
-    main_module(f"open({str(ran)!r}, 'a').write('ran\\n')\n")
-    prepared = []
-    real = workers.subprocess.run
-
-    def run(arguments, **options):
-        prepared.append(pickle.loads(base64.b64decode(arguments[-1])))
-        return real(arguments, **options)
-
-    monkeypatch.setattr(workers.subprocess, "run", run)
-    started, held = workers.worker_start()
-    assert 0 < started < float("inf") and held > 0 and not ran.exists()
-    [data] = prepared
-    assert data["sys_path"] == sys.path and not workers.MAIN_KEYS & set(data)
+    run = f"open({str(ran)!r}, 'a').write('ran\\n')\n"
+    main_module(run)
+    _, light = workers.worker_start()
+    main_module("import dew_held_at_import\n" + run)
+    started, heavy = workers.worker_start()
+    # Most of the module's 512 MiB, its own pages, beside what its interpreter shares or gives back.
+    assert started < float("inf") and heavy - light >= 384 * 2**20
+    assert imported.read_text() == "imported\n" and not ran.exists()
 
 
 @pytest.mark.parametrize(("memory", "batches"), [(2 * 2**30, 10), (2**20, 10**9)],
@@ -329,3 +324,42 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
     fitted(unnamed, relaxed, kept)
     assert not [value for _, value in relaxed.artifacts if isinstance(value, ReadTimed)]
     assert dict(kept.values)[1] - held[1] == 3, (dict(kept.values), held)
+
+
+def test_a_reopened_read_admits_past_its_first_worker_no_more_than_its_measured_bytes_fit(main_module):
+    """A read whose step wants every worker it sized, sized by a worker's start measured before any starts
+    (Host's stated bytes, one), reopens in no more workers than its memory holds of the bytes its first
+    worker held as it started (`dew.data.workers.measured`), its main module run as Grain runs it: here a
+    module table of 256 MiB, which each worker holds (row 19872: no measure before a worker starts counts
+    such a table, and the read admitted every worker by the import alone)."""
+    import math
+
+    import jax
+    import optax
+    from recording import RecordingTracker
+    from test_data_mixtures import Indexed, Regression
+
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
+    from dew.data.pipeline import Pipeline
+    from dew.telemetry.records import ReadTimed
+    from dew.training import Layout, Trainer, TrainerAdvanced
+
+    main_module("held = bytearray(b'\\x01') * (256 * 2**20)\n")
+    host = Host(8, 64 * 2**30, worker_start=1e-6, worker_bytes=1)
+    chain = Pipeline(Memory(Indexed(1, 512))).shuffle(1).map(slowed).repeat(4).batch(8)
+    read = compile(chain, read="memory", loading=Loading(workers="auto", host=host, ram_budget_mb=2048),
+                   steps=20)
+    assert read.reading is not None and read.reading.loading.worker_count == 8
+    sized = read.reading.loading.sized
+    assert sized is not None
+    tracker = RecordingTracker()
+    trainer = Trainer(Regression(), optax.sgd(0.5), key=jax.random.key(0), tracker=tracker,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    trainer.fit(read, steps=20, log_every=1)
+    held = workers.measured(sized.reports)
+    assert held is not None and held >= 192 * 2**20, held
+    fits = sized.budget // (held + sized.buffers)
+    [reopened] = [value for _, value in tracker.artifacts if isinstance(value, ReadTimed)]
+    kept_up = min(8, math.ceil(reopened.python_seconds / reopened.step_seconds) + 1)
+    assert 1 < fits < kept_up and reopened.workers == fits, (fits, kept_up, reopened)

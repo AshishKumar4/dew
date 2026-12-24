@@ -133,6 +133,23 @@ class PassDrawing(Protocol):
     def draws_passes(self, draw: Callable[[int], int] | None) -> None: ...
 
 
+@runtime_checkable
+class RowSplit(Protocol):
+    """A rollout that states whether a step may read each batch it makes in several microbatches
+    (`splits_rows`). Every array of such a batch holds one entry a row along its first axis, and a row trains
+    alike whichever rows stand beside it, so a share of the rows is a batch of its own, at the one pass count
+    the batch was drawn at (`PassDrawing`). A step cuts the batch by the rows the rollout made, which the
+    loader's batch it read says nothing of (`dew.training._candidates.RunShape.cut`)."""
+
+    @property
+    def splits_rows(self) -> bool: ...
+
+
+def rows_split(rollout: Rollout) -> bool:
+    """Whether a step may split the batches `rollout` makes: as it states (`RowSplit`), else never."""
+    return isinstance(rollout, RowSplit) and rollout.splits_rows
+
+
 def passes_drawn(rollout: Rollout | None, draw: Callable[[int], int] | None) -> None:
     """Hand `rollout` this fit's count of a looped model's passes at a global position (`PassDrawing`), None
     where the fit draws none: a rollout an earlier fit handed a draw draws no batch of this one at it."""

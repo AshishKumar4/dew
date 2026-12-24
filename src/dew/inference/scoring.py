@@ -134,7 +134,7 @@ class ModelScoring(Protocol):
 @runtime_checkable
 class Metered(Protocol):
     """A scoring task that reports what its passes cost (`ScoringServer.metrics`): a `Decide` task's
-    share of its passes' tokens its rows held, per pass shape (`dew.decision.task.PassTokens`)."""
+    share of its passes' tokens its rows held, per pass shape (`dew.decision.passes.PassTokens`)."""
 
     def metrics(self) -> dict[str, float]:
         """Its passes' metrics so far, by name; none before a pass."""

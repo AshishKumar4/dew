@@ -62,18 +62,26 @@ question's own part after it (`dew.decision.shared_state`).
   each question's own part a document continuing it. Attention reads the shared part whole and the
   question's own part causally, and a recurrent layer starts each question from the state the shared part
   leaves, its conv after the shared part's last tokens (the backbone's forks, below the decision layer).
+  Rows in blocks (`SegmentLayout.blocks`) share the blocks that end before the question's own, the header
+  in front of a question being its block's; each question's own part is a block of its own, read whole.
 - **Positions.** Each question's part keeps the positions its own row lays it at, from the shared part's
   end (`Encoded.positions`), so it decides as its own row does: the tests hold this to check 1 against each
   question's own row, scoring and training.
 - **Splits.** Questions join the first row that holds the same shared part and has room for their part
   within `max_len`; a request that outgrows a row takes several, each repeating the state, and a question
   whose own row cuts the state keeps a row of its own.
-- **When.** A row whose tokens read otherwise (parallel options, blocks, a row's own reads, a question
-  written to its context or before its state) is a row a question; so is a row a head reads across its
-  questions (`Head.reads_apart`, `Head.one_question`) or a backbone would not compute as its own rows
-  (`ForkedCalls`: engram, block routing, an expert capacity, a mixer that reads no forks, dropout in a
-  training step), as `SegmentLayout.shared_for` derives it for a run and a task. A layout asking several
-  questions a row explicitly where its rows read otherwise is refused.
+- **When.** A row whose tokens read otherwise (parallel options, one block of the whole row, a row's own
+  reads, a question written to its context or before its state) is a row a question; so is a row a head reads
+  across its questions (`Head.reads_apart`, `Head.one_question`) or a backbone would not compute as its own
+  rows (`ForkedCalls`: block routing, an expert capacity, a mixer that reads no forks, an exit gate pooling a
+  row, dropout in a training step), as `shared_for` derives it for a run and a task. Rows in blocks that state
+  no sharing train a question a row, and a task serves them over one state. A layout asking several questions
+  a row explicitly where its rows read otherwise is refused.
+- **Across requests.** The shared part reads nothing of a question, so a scoring pass lays the rows of any
+  requests over one shared part as one row (`dew.decision.shared_state.joined`), where a window holds them
+  and no confidence exit stops the pass's rows apart. A server given `kept_parts` keeps the backbone's decode
+  cache after a shared part, each pass of a loop its own, and scores later requests' questions as documents
+  continuing it (`dew.decision.kept_parts`), under the weights that computed it alone.
 
 ## 3. The head reads the main pass
 

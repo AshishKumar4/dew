@@ -12,7 +12,7 @@ record of each call with the observation that followed it, and its finite
 verifier reward. Each turn submits the observation's context and steps the
 environment with the drawn action; the episode becomes a `Session` through
 `session_of`, as `EpisodeCollector`'s do, so both feed one packer. Each
-call keeps the version its request was submitted under, so a session that
+call keeps the version its draw reports (`Draw.version`), so a session that
 spans a weight push carries both versions.
 
 The statuses follow the scheduler's failure policy. An infrastructure
@@ -292,7 +292,7 @@ class PromptSource:
         if failed is not None:
             return Session(task.id, "", 0, 0, (), Status.INFRA_ERROR, None, {}, failed, source)
         draw = drawn.result().checked(self.server.sampling)
-        if draw.version != version:
+        if draw.version < version:
             return Session(task.id, "", 0, 0, (), Status.INFRA_ERROR, None, {},
                            f"draw: served by version {draw.version}, submitted under {version}", source)
         return scored_draw(task.id, 0, Call.of(draw), self.decode(draw.response(self.server.sampling)),

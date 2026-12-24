@@ -523,3 +523,101 @@ def a_push_whose_replica_refuses_its_join_aborts_its_group_rather_than_waiting()
     """`a_push_whose_replica_refusal_aborts_its_group` over a real NCCL group on the trainer's GPU."""
     a_push_whose_replica_refusal_aborts_its_group(str(nccl_library()),
                                                    lambda ordinal: Worker(nccl_library(), ordinal))
+
+
+def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_weights_it_meets():
+    """vLLM's token route, each draw held until the test has it answer, behind a server of one request thread.
+    A draw cancelled in flight, by its caller or with the episode it serves (`EnvironmentSource.cancel`),
+    hangs up on the engine and leaves the thread to the next, its episode cancelled, no failure of its engine.
+    Of two rollouts of a prompt, new weights pushed while the first draws, as vLLM takes them, once it has
+    finished, the second was queued behind it: it is sent once they serve and reports their version, and its
+    prompt source takes it. A server closed with a draw in flight hangs up on it."""
+    import contextlib
+    import queue
+    from concurrent.futures import wait
+
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.objectives.rl import EnvironmentSource, Task
+    from dew.objectives.rl.episodes import Observation
+    from dew.objectives.rl.sessions import Status
+    from dew.objectives.rl.sources import PromptSource
+    from dew.sampling.text import Sampling
+
+    arrived, answers, left, rollouts = queue.Queue(), queue.Queue(), queue.Queue(), []
+    drawn = {"token_ids": [5, 2], "logprobs": {"content": [{"logprob": -0.5}, {"logprob": -0.25}]},
+             "finish_reason": "stop", "stop_reason": 2, "sampling_mask": [[5, 6], [2, 3]]}
+
+    class Engine(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            arrived.put(self.path)
+            if answers.get(timeout=60) == "hold":
+                # What its client sends next: nothing, once it has hung up.
+                left.put(self.rfile.read(1))
+                return
+            body = json.dumps({"choices": [drawn]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    def pushed(variables, version):
+        # Paused until the draws in flight finish; a draw sent meanwhile arrives, and waits here.
+        answers.put("answer")
+        assert not wait(rollouts[:1], timeout=30).not_done
+        with contextlib.suppress(queue.Empty):
+            arrived.get(timeout=1)
+
+    class Asking:
+        def reset(self):
+            return Observation((1, 3))
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    server = VLLMGenerateServer(f"http://127.0.0.1:{httpd.server_port}",
+                                Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
+                                pushed, version=1, workers=1, timeout=60.0)
+    episodes = EnvironmentSource(server, lambda task, identity: contextlib.nullcontext(Asking()),
+                                 lambda task, episode: 0.0, max_prompt_tokens=8, max_new_tokens=4,
+                                 max_turns=1)
+    prompts = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=4)
+    try:
+        answers.put("hold")
+        draw = server.submit((1, 3), 4, key=1)
+        arrived.get(timeout=30)
+        assert draw.cancel() and left.get(timeout=30) == b""
+        assert not wait([draw], timeout=30).not_done
+
+        answers.put("hold")
+        (episode,) = episodes.submit(Task("episode"), 1, version=1, key=jax.random.key(0))
+        arrived.get(timeout=30)
+        episodes.cancel([episode])
+        assert left.get(timeout=30) == b"" and episode.result(timeout=30).status is Status.CANCELLED
+
+        rollouts += prompts.submit(Task("prompt", {"prompt": (1, 3), "record": PromptRecord()}), 2, version=1,
+                                   key=jax.random.key(1))
+        arrived.get(timeout=30)
+        server.load({}, 2)
+        answers.put("answer")
+        sessions = [rollout.result(timeout=30) for rollout in rollouts]
+
+        while not arrived.empty():
+            arrived.get()
+        answers.put("hold")
+        last = server.submit((1, 3), 4, key=2)
+        arrived.get(timeout=30)
+        server.close()
+        assert last.cancelled() and left.get(timeout=30) == b""
+    finally:
+        episodes.close()
+        prompts.close()
+        server.close()
+        httpd.shutdown()
+        httpd.server_close()
+    assert [session.status for session in sessions] == [Status.COMPLETED] * 2
+    assert [call.version for session in sessions for call in session.calls] == [1, 2]
