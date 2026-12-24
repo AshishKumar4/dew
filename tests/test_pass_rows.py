@@ -45,38 +45,46 @@ def test_a_pass_contracts_the_rows_its_weights_reach_as_it_contracts_every_row(r
     assert active_rows(tokens, read_at.active_rows, read_at.knot_rows) is tokens
 
 
-@pytest.mark.parametrize("read_at, step", [(TimeReads(5), None), (TimeReads(4, shortcut=True), 1.0)],
-                         ids=["a knot", "a full jump at a knot"])
+@pytest.mark.parametrize("read_at, step", [(TimeReads(5), None), (TimeReads(5, shortcut=True), 0.25),
+                                           (TimeReads(4, shortcut=True), 1.0)],
+                         ids=["a knot", "a step at a knot", "a full jump at a knot"])
 def test_a_times_derivative_at_a_knot_reaches_both_knots_beside_it(read_at, step):
     """At a knot, where JAX's derivative of the linear weights in the time weighs both knots beside it, a
     time's weights cut to their run (`active_rows`, a knot past the weighted ones) keep the derivative of
-    the contraction of every row; a shortcut's full jump at a knot, its pair's second row its first weighted
-    one, too."""
-    reads = ResidualReads(1, read_at)
-    table = jnp.asarray(np.random.default_rng(20023).normal(size=(read_at.rows, 3)), jnp.float32)
+    the contraction of every row, the memory's update rows' too (a shortcut's pairs summed into its
+    knots); a shortcut's full jump at a knot, its pair's second row its first weighted one, too."""
+    reads = ResidualReads(1, read_at, memory_lanes=2)
+    rng = np.random.default_rng(20023)
+    table, lanes = (jnp.asarray(rng.normal(size=(rows, 3)), jnp.float32)
+                    for rows in (read_at.rows, reads.memory_rows))
     knots = read_at.knots - 1
 
     def contraction(tau, cut: bool):
         weights = reads.row_weights(tau=tau, step=step)
         run = active_rows(weights, read_at.active_rows, read_at.knot_rows) if cut else weights
-        at, held = weighed_rows(run, table)
-        return at @ held
+        (at, held), (update, moved) = weighed_rows(run, table), weighed_rows(reads.memory_weights(run), lanes)
+        return at @ held, update @ moved
 
     for knot in range(knots + 1):
         tau = jnp.float32(knot / knots)
         found, whole = (jax.jvp(functools.partial(contraction, cut=cut), (tau,), (jnp.float32(1.0),))[1]
                         for cut in (True, False))
-        np.testing.assert_array_equal(found, whole, err_msg=f"knot {knot}")
+        for part, (cut, every) in enumerate(zip(found, whole, strict=True)):
+            np.testing.assert_array_equal(cut, every, err_msg=f"knot {knot}, part {part}")
 
 
-def test_a_refined_querys_time_derivative_outside_training_is_trainings():
-    """The public refined query outside training, its reads cut to their run, has training's derivative in
-    its time at a knot (τ = 0.5 of five knots), where JAX's weights' derivative reaches both knots beside
-    it."""
+@pytest.mark.parametrize("rule", [
+    ResidualReads(1, TimeReads(5), adapter_rank=2),
+    ResidualReads(1, TimeReads(5, shortcut=True), memory_lanes=2),
+], ids=["adapted reads", "a shortcut's memory"])
+def test_a_refined_querys_time_derivative_outside_training_is_trainings(rule):
+    """The public refined query outside training, its reads and memory update cut to their run, has
+    training's derivative in its time at a knot (τ = 0.5 of five knots), where JAX's weights' derivative
+    reaches both knots beside it."""
     from dew.nn.backbones.looping import refined_point
     from dew.nn.protocols import REFINEMENT
 
-    model = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(5), adapter_rank=2)))
+    model = decoder(Loop(3, step_norm=False, rule=rule))
 
     def tangent(model, *, train: bool):
         def at(variables, tokens):

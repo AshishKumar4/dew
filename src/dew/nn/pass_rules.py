@@ -935,11 +935,14 @@ class ResidualReads:
     def memory_weights(self, weights: RowWeights) -> RowWeights:
         """An evaluation's row weights `[..., rows]` (`row_weights`) over the memory's update rows
         (`memory_rows`): a shortcut's iterative and jump rows of a knot summed into the knot's weight, which
-        its step leaves whole, so a time weighs two (`active_rows`); any other reads' as they are."""
+        its step leaves whole; a run of rows (`active_rows`, whole pairs from a pair's first row) collapsed so
+        too, its knots the run's, the knot before its first weighted one among them, which the time's
+        derivative reaches; any other reads' as they are."""
         if not self.shortcut:
             return weights
         if isinstance(weights, ActiveRows):
-            return active_rows(self.memory_weights(weights.whole), 2)
+            return ActiveRows(self.memory_weights(weights.whole), self.memory_weights(weights.weights),
+                              weights.start // 2)
         return jnp.sum(weights.reshape(*weights.shape[:-1], self.memory_rows, 2), axis=-1)
 
     def row_weights(self, *, index=None, tau=None, step=None) -> jax.Array:
