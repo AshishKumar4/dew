@@ -39,6 +39,11 @@ class Sized:
     `ram_budget_mb`."""
     batches: int | None
     """The batches the run reads, its stated length; None where nothing states it."""
+    buffers: int
+    """The bytes each worker holds beside its process's own: the batches it holds ready and its reads'."""
+    reports: str
+    """Where each of the read's workers notes its own bytes as it starts (`dew.data.workers.reported`), which
+    a read reopened past its first worker is sized by (`Loading.kept_up`)."""
 
 
 @dataclasses.dataclass(frozen=True)
