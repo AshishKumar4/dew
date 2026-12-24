@@ -164,9 +164,8 @@ backward reads its query first; an F8 attention's form is its own target."""
 def _calls() -> dict[str, _Call]:
     """Every custom-call target this count knows, by what it computes: XLA's (`_XLA_CALLS`), JAX's as
     JAX states them (`jax.extend.custom_call_targets`: its Pallas kernels', its random bits', its
-    callbacks' and `lax.empty`'s) and those of Dew's kernel wheels where installed, each stating its own
-    (`dew_cutlass.TARGETS`, `dew_flash_attn.TARGETS`); a wheel this process lacks states none, and its
-    calls go unsized."""
+    callbacks' and `lax.empty`'s) and those of Dew's kernel wheel where installed, stating its own
+    (`dew_flash_attn.TARGETS`); a wheel this process lacks states none, and its calls go unsized."""
     from jax.extend import custom_call_targets as jax_targets
 
     calls = {**_XLA_CALLS, jax_targets.TRITON: _Call("triton"), jax_targets.MOSAIC_GPU: _Call("mosaic_gpu"),
@@ -174,9 +173,6 @@ def _calls() -> dict[str, _Call]:
              **{target: _Call("no_matmul") for target in (
                  jax_targets.ALLOCATE_BUFFER, *jax_targets.THREEFRY2X32.values(),
                  *jax_targets.PYTHON_CALLBACK.values(), *jax_targets.BUFFER_CALLBACK.values())}}
-    if importlib.util.find_spec("dew_cutlass") is not None:
-        cutlass = importlib.import_module("dew_cutlass")
-        calls.update({target: _Call("grouped_gemm") for target in cutlass.TARGETS})
     if importlib.util.find_spec("dew_flash_attn") is not None:
         targets: Mapping[str, Attention] = importlib.import_module("dew_flash_attn").TARGETS
         calls.update({target: _Call("packed_attention" if stated.packed else "attention", stated)
@@ -409,14 +405,6 @@ def _convolution_flops(instruction: _Instruction,
     return _MAC * macs
 
 
-def _grouped_gemm_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]]) -> float | None:
-    """A CUTLASS grouped GEMM's call (`dew_cutlass_grouped_gemm`, and `_k`'s weight gradient): each row of
-    its first operand, the tokens, multiplies its features into the result's last axis once, whichever
-    group holds it; None where the module states no shape for the tokens."""
-    tokens = shapes.get(instruction.operands[0]) if instruction.operands else None
-    return None if tokens is None else _MAC * math.prod(tokens) * instruction.dims[-1]
-
-
 def _cudnn_convolution_flops(direction: str, instruction: _Instruction,
                              shapes: dict[str, tuple[int, ...]]) -> float | None:
     """A cuDNN convolution call computing `direction` (`_Call.direction`), at the multiply-adds of its
@@ -539,7 +527,7 @@ def custom_call_kind(target: str) -> str | None:
     """What a custom call computes, by its target (`_calls`, each name read from the owner that states
     it): cuBLAS's GEMMs ('gemm'), cuDNN's convolutions ('convolution'), the fused attentions of cuDNN and
     dew_flash_attn ('attention', and 'packed_attention' for a call over sequences between offsets given
-    at run time, whose work no shape states), dew_cutlass's grouped GEMMs ('grouped_gemm'), the kernels
+    at run time, whose work no shape states), the kernels
     Pallas lowers to (`PALLAS`), and the calls that run no matmul (sharding and placement marks, host
     copies and callbacks, random bits, sorts, scans and top-k: 'no_matmul'); None for any other, whose
     work nothing here sizes (`sizes`). The FLOP count, the kernel report (`dew.training._lowering`) and
@@ -731,8 +719,8 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
 
 
 LAUNCH = "dew_launch"
-"""The frontend attribute an FFI kernel's call carries its launch's digest by (`launch_names.launch_digest`):
-dew_cutlass's, whose target names no launch (`lowered.KernelCall.launched`)."""
+"""The frontend attribute an FFI kernel's call carries its launch's digest by (`launch_names.launch_digest`),
+whose target names no launch (`lowered.KernelCall.launched`)."""
 
 MODEL_FLOPS = "dew_model_flops"
 """The frontend attribute a kernel's launch declares the model's share of the work it states by (`declared`):
@@ -772,8 +760,6 @@ def _library_flops(call: _Call, instruction: _Instruction,
                           tuple(int(axis) for axis in numbers.get('lhs_contracting_dimensions', ())))
     if call.kind == 'convolution':
         return _cudnn_convolution_flops(call.direction, instruction, shapes)
-    if call.kind == 'grouped_gemm':
-        return _grouped_gemm_flops(instruction, shapes)
     return None
 
 
@@ -828,7 +814,7 @@ def sizes(kind: str | None, stated: float | None) -> bool:
     states `stated` FLOPs: a library's GEMM, convolution or batched attention by its shapes, a Pallas
     kernel by the cost it states, a call that runs no matmul as none; never a packed attention, whose
     sequences its shapes do not state, nor a call nothing here knows."""
-    return (kind in ("gemm", "convolution", "attention", "grouped_gemm", "no_matmul")
+    return (kind in ("gemm", "convolution", "attention", "no_matmul")
             or (kind in PALLAS and stated is not None))
 
 
