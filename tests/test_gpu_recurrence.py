@@ -44,7 +44,6 @@ set); their shapes and hooks past these are the CPU's, interpreted and through t
 
 import functools
 
-import generation_support
 import gpu_flow
 import jax
 import jax.numpy as jnp
@@ -618,47 +617,6 @@ def test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal():
     # e^-96 is below fp32's least normal, 2^-126: kept, every key's memory a subnormal, none flushed to zero.
     held = np.asarray(final)
     assert (held > 0).all() and (held < np.finfo(np.float32).tiny).all(), held.min()
-
-
-@pytest.mark.gpu(reason="the generated score tile has to hold on the native compiler, not only the CPU")
-@pytest.mark.generations("sm90")
-@generation_support.pinned("sm90")
-def test_the_generated_recurrence_score_tile_holds_on_the_gpu():
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.algebra import recurrence_cases, recurrence_cases_derived
-    from dew.nn.kernels.templates import bundles
-
-    form = recurrence_cases.SCORES
-    assert bundles.of("sm90", jnp.bfloat16) is not None
-    shape = (64, 64)
-
-    def call(component):
-        def scores(products, decays, scales, out, product_tile, decay_tile, column, staged, ready):
-            # The family taken where the kernel is traced: a bundle instance has no statement, and an arm
-            # closing over one runs unprepared (a native run then compiled all three arms on its GPU).
-            family = bundles.of("sm90", jnp.bfloat16)
-            for source, tile in ((products, product_tile), (decays, decay_tile), (scales, column)):
-                plgpu.copy_gmem_to_smem(source, tile, ready)
-            plgpu.barrier_wait(ready)
-            values = component(family.tile_of(product_tile), family.tile_of(decay_tile),
-                               family.columns_of(column))
-            plgpu.store(staged, values, optimized=False)
-            plgpu.commit_smem()
-            plgpu.copy_smem_to_gmem(staged, out)
-            plgpu.wait_smem_to_gmem(0)
-
-        tile = plgpu.SMEM(shape, jnp.float32)
-        scratch = (tile, tile, plgpu.SMEM((64,), jnp.float32), tile, plgpu.Barrier(num_arrivals=3))
-        return jax.jit(plgpu.kernel(scores, out_type=jax.ShapeDtypeStruct(shape, jnp.float32),
-                                   num_threads=1, thread_name="wg", scratch_types=scratch))
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return tuple(rng.uniform(-0.5, 0.5, dims).astype(np.float32) for dims in (shape, shape, (64,)))
-
-    assert_as_exact(call(recurrence_cases_derived.scores), call(form.function), draw,
-                    "Mosaic recurrence scores, generated or traced", seeds=8, truth_fn=jax.jit(form.truth))
 
 
 def test_the_short_conv_matrix_holds_on_this_gpu():

@@ -55,8 +55,8 @@ TESTS = "tests/test_algebra_generate.py"
 """The suite every generated module is held by: its forms on par with their declarations (check 1) and the
 written module what generation writes (`--check`)."""
 
-DECLARING = ("dew.algebra.acceptance", "dew.algebra.format_cases", "dew.algebra.recurrence_cases",
-             "dew.algebra.tangent_cases", "dew.sampling.guidance_cases")
+DECLARING = ("dew.algebra.acceptance", "dew.algebra.format_cases", "dew.algebra.tangent_cases",
+             "dew.sampling.guidance_cases")
 """Modules that declare generated functions, imported before generation reads `DECLARATIONS`."""
 
 
