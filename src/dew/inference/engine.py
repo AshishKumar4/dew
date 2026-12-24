@@ -43,6 +43,7 @@ from dew.nn.backbones.layer_names import Stacked, StoredRow
 from dew.nn.host_memory import empty_for
 from dew.nn.projections import Members
 from dew.nn.sharding import drop_leading, leading_row, parameter_path, spec_partitions
+from dew.telemetry.records import traceback_text
 
 _log = logging.getLogger(__name__)
 
@@ -56,6 +57,20 @@ class Timed[T](Future[T]):
         self.submitted = time.perf_counter()
         self.admitted: float | None = None
         self.finished: float | None = None
+
+    def add_done_callback[R](self, fn: Callable[[Future[T]], R]) -> None:
+        """As `Future.add_done_callback`, an exception `fn` raises logged by its text (`called_back`)."""
+        super().add_done_callback(functools.partial(called_back, fn))
+
+
+def called_back[T, R](callback: Callable[[Future[T]], R], future: Future[T]) -> None:
+    """Call `callback(future)`. An exception it raises is logged by its text and `future`'s name: a record
+    that held `future`, as the standard library's of a failed callback does, would keep alive all its
+    callers' callbacks hold, a server and its cache among them, wherever a handler keeps records."""
+    try:
+        callback(future)
+    except Exception as error:
+        _log.error("a callback of %s raised\n%s", repr(future), traceback_text(error))
 
 
 def settled[T](future: Future[T], outcome: T | BaseException) -> None:

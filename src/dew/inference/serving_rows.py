@@ -6,7 +6,6 @@ reach them."""
 from __future__ import annotations
 
 import hashlib
-import logging
 import secrets
 import time
 from collections import deque
@@ -20,7 +19,7 @@ import numpy as np
 from jax.typing import DTypeLike
 
 from dew.batch import VALIDITY_FIELD, Settled
-from dew.inference.engine import Timed
+from dew.inference.engine import Timed, called_back
 from dew.inference.pages import Pages, States
 from dew.inference.prefix_store import Entry, Fetch, Found
 from dew.inference.serving_kernel import Admission, Dense, Paged, Placement, prefix_rows, row_states
@@ -29,12 +28,9 @@ from dew.inference.serving_sessions import Sessions
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs
 from dew.nn.kv_cache import is_paged, pooled_in, row_axis
 from dew.sampling.strategies import written_slots
-from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
     from dew.sampling.strategies import DecoderState, Speculative
-
-_log = logging.getLogger(__name__)
 
 
 def admission_counts(waiting: int, share: int) -> list[int]:
@@ -109,18 +105,13 @@ class Ticket(Timed):
     def add_tokens_callback(self, callback: Callable[[Ticket], None]) -> None:
         """Call `callback(ticket)` on the serving thread after each read that
         adds to `tokens`. As with `add_done_callback`, an exception it raises
-        is logged and the server goes on; the record holds its text and the
-        ticket's name, never the ticket, whose callbacks hold what their
-        caller gave them."""
+        is logged by its text and the server goes on."""
         self._token_callbacks.append(callback)
 
     def _drew(self, tokens: list[int]) -> None:
         self._drawn = tokens, len(tokens)
         for callback in self._token_callbacks:
-            try:
-                callback(self)
-            except Exception as error:
-                _log.error("a tokens callback of %s raised\n%s", repr(self), traceback_text(error))
+            called_back(callback, self)
 
 
 class RowField(NamedTuple):

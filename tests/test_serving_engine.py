@@ -757,8 +757,8 @@ def test_a_warm_up_within_a_block_compiling_at_once_is_refused():
 def test_a_dropped_server_frees_its_cache_at_once(caplog):
     """A server nothing names any more frees its cache as its last name goes, not once Python's cycle
     collector runs, so one built over the same name, or a trainer's step after it, has the room: a request's
-    tokens callback that held the server and failed left the log its text alone, though a handler keeps each
-    record it is handed (row 19847)."""
+    callbacks, on its tokens and on its end, that held the server and failed left the log their text alone,
+    though a handler keeps each record it is handed (row 19847)."""
     import gc
     import weakref
 
@@ -776,8 +776,9 @@ def test_a_dropped_server_frees_its_cache_at_once(caplog):
         raise ValueError(f"no reader for {held.slots} slots")
 
     ticket.add_tokens_callback(failing)
+    ticket.add_done_callback(failing)
     server.run()
-    assert any("no reader for 2 slots" in record.getMessage() for record in caplog.records)
+    assert sum("no reader for 2 slots" in record.getMessage() for record in caplog.records) > 1
     held = [weakref.ref(leaf) for leaf in jax.tree.leaves(server.cache)]
     assert held
     gc.collect()
