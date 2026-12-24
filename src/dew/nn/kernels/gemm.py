@@ -664,7 +664,7 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
         sizes = jnp.asarray([lhs.shape[0]] if dense else group_sizes, jnp.int32)
         first = None if layer is None else jnp.asarray(layer, jnp.int32) * rhs.codes.shape[1]
         table = None if gather is None else gather_rows(gather)
-        operands = (lhs, rhs.codes, rhs.scales, sizes, table, first)
+        operands = (lhs, jnp.asarray(rhs.codes), jnp.asarray(rhs.scales), sizes, table, first)
         abstract = _abstract(lhs, grouped_spec(rhs.codes), grouped_spec(rhs.scales), sizes, table, first)
         count = lhs.shape[0] if table is None else table.shape[0]
         case = PackedCase(abstract, dense, count, sizes.shape[0], whole=launched_whole(*operands),
