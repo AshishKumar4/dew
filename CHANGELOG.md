@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Routed experts split over a tensor axis run the grouped matmul kernels on every device, each over its share
+  of the hidden features. They fell to XLA's ragged product, which multiplies a layer's experts one at a time.
+- NVFP4 expert banks serve packed at a decode's rows a matrix (32 a matrix in a 4096-row block over 128
+  experts), and a matrix decoded whole lives for its one product: served steps held every layer's decoded
+  bank at once and ran out of memory.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.

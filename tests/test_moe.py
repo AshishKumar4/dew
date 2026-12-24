@@ -420,6 +420,90 @@ def test_mxfp8_expert_bank_serving_ep_dropped_and_sm103_compile():
     _check_mxfp8_tp_gating_t4_and_dense(rng, depth, width)
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("axes", [{"tensor": 2}, {"fsdp": 2, "tensor": 2}], ids=["tensor", "fsdp and tensor"])
+def test_experts_a_tensor_axis_splits_compute_as_one_device_does_forward_and_back(axes):
+    """Routed experts whose hidden features a tensor axis splits, alone and beside an axis splitting the
+    tokens: each device multiplies by its own share of every bank (`dew.nn.expert_shares`), the down
+    projection's partial sums added before their one rounding, so the layer's output and every gradient are
+    one device's. A bias added to partial sums is added once."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import expert_parameters, moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens = 8, 64, 128, 32
+    rng = np.random.default_rng(0x7E)
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(size=(tokens, 2)), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+
+    def pulled(params, x):
+        out, pull = jax.vjp(lambda params, x: layer.apply({"params": params}, x, weights, ids), params, x)
+        return out, pull(out)
+
+    sizes = jnp.asarray([3, 0, 2, 1], jnp.int32)
+    rows, bank, bias = (jnp.asarray(rng.integers(-3, 4, shape), jnp.bfloat16)
+                        for shape in ((6, 128), (4, 128, 32), (4, 32)))
+
+    def biased(rows, bank, bias):
+        return moe.expert_projection(rows, bank, sizes, jnp.bfloat16, "auto", None, bias=bias,
+                                     weight_axes=expert_parameters.EXPERT_AXES["down_proj"])
+
+    whole, summed = jax.jit(pulled)(params, x), jax.jit(biased)(rows, bank, bias)
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.jit(pulled)(params, x)
+        np.testing.assert_array_equal(np.asarray(jax.jit(biased)(rows, bank, bias), np.float32),
+                                      np.asarray(summed, np.float32))
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(split), jax.tree.leaves(whole),
+                                 strict=True):
+        assert_rows_near(np.asarray(got, np.float32).reshape(-1, got.shape[-1]),
+                         np.asarray(want, np.float32).reshape(-1, want.shape[-1]),
+                         jax.tree_util.keystr(path), scaled=2e-2)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("stacked", [False, True], ids=["a layer's own", "a run's stack"])
+def test_experts_a_tensor_axis_splits_launch_rimes_grouped_products(stacked):
+    """A draw's routed experts over two H100s of a tensor axis: each grouped product Rime's grouped GEMM over
+    one device's half of the hidden features, a layer's own banks or a scanned run's stack read at its
+    layer, none XLA's ragged dot, which multiplied a layer's experts one after another."""
+    from flax import linen as nn
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.expert_parameters import BANKED_EXPERTS, at_iteration
+    from dew.nn.kernels import generation
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens, shape = 8, 256, 256, 128, jax.ShapeDtypeStruct
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+    names = ("gate_proj", "up_proj", "down_proj")
+    banks = {name: {"kernel": shape((*((2,) if stacked else ()), experts, *(
+        (hidden, width) if name == "down_proj" else (width, hidden))), jnp.bfloat16)} for name in names}
+
+    def drawn(banks, x, weights, ids):
+        variables = at_iteration({BANKED_EXPERTS: banks}, jnp.int32(1)) if stacked else {"params": banks}
+        with moe.inference_exchanges():
+            return layer.apply(variables, x, weights, ids)
+
+    mesh = generation.gpu_mesh(MeshSpec(tensor=2).build(jax.devices()[:2]), "sm90")
+    # A draw's default precision: its partial sums are fp32 in one rounding, not a promoted product's.
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+          jax.default_matmul_precision("default"), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.routes() as routes):
+        jax.jit(drawn).trace(
+            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
+            shape((tokens, 2), jnp.int32)).lower(lowering_platforms=("cuda",))
+    grouped = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
+    assert "rime" in grouped and "xla" not in grouped, grouped
+
+
 def _check_mxfp8_tp_gating_t4_and_dense(rng, depth: int, width: int) -> None:
     """Verify `MxFp8Bank` sharding, gating, target, and dense/gemm contracts: `MeshSpec(tensor=2)` +
     `dispatch='global'` does not crash `per_shard`, `gated_mlp='apart'` is honored and reported by
