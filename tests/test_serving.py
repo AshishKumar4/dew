@@ -845,10 +845,9 @@ def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(c
 def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_keys(spec):
     """A server over FP8 pages on a two-device mesh types its rows' states as it starts
     (`serving_kernel.admitted_types`), tracing a prefill whose attention asks the paged selector for an H100's
-    launch under the server's mesh, its axis automatic: the template takes the step, its split walks' merge
-    priced there with no mesh in context (`launches.priced_trace`), and the states are typed as on any
-    device. The merge's launch traced under the server's mesh was refused (`sharding.per_shard`), so no such
-    server started (row 19910)."""
+    launch under the server's mesh, its axis automatic: Rime's paged decode takes the step, and the states
+    are typed as on any device. A merge's launch traced under the server's mesh was refused
+    (`sharding.per_shard`), so no such server started (row 19910)."""
     from dew.inference.serving_kernel import admitted_types
     from dew.nn.kernels import generation
 
@@ -865,7 +864,7 @@ def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_key
                                server.progress)
     assert types == programs.types
     assert {route.kernel for route in routes
-            if route.choice is generation.Choice.PAGED_DECODE} == {"template"}, routes
+            if route.choice is generation.Choice.PAGED_DECODE} == {"rime"}, routes
 
 @pytest.mark.mesh(devices=4)
 def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():

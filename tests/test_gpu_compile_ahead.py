@@ -624,9 +624,8 @@ import sys
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import norm_swiglu
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
-from dew.nn.kernels.symmetric import symmetric_gram
 from dew.nn.kernels.templates import compiling, refusals, report
 
 stated = []
@@ -644,10 +643,19 @@ def recorded(lowered, compiler_options=None, *args, **kwargs):
 jax.stages.Lowered.compile = recorded
 device = jax.devices("gpu")[0] if sys.argv[1] == "here" else compile_only_gpus(device_generation())[0]
 placed = jax.sharding.NamedSharding(jax.sharding.Mesh([device], ("x",)), jax.sharding.PartitionSpec())
-operand = jax.ShapeDtypeStruct((4, 150, 200), jnp.bfloat16, sharding=placed)
-# A Mosaic launch's certification: the symmetric product's (`syrk`), named so it launches.
-with refusals.certifying(device), generation.chosen(syrk="mosaic"):
-    jax.jit(symmetric_gram).lower(operand)
+x = jax.ShapeDtypeStruct((96, 256), jnp.bfloat16, sharding=placed)
+scale = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
+
+
+def plain(x, scale):
+    wide = x.astype(jnp.float32)
+    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+
+
+# A Mosaic launch's certification: a row norm's warpgroup launch, its rows a power of two wide.
+with refusals.certifying(device):
+    jax.jit(lambda x, scale: norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False,
+                                                  after_cast=False, portable=plain)).lower(x, scale)
 # Each distinct set of options a certification compiled under.
 print(json.dumps(sorted({json.dumps(each, sort_keys=True) for each in stated})))
 """
