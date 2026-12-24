@@ -1,11 +1,12 @@
 """Rollout servers: one submission interface over Dew's own server and OpenAI-compatible engines.
 
 A `RolloutServer` takes one prompt of token ids at a time and resolves a
-future `Draw` with the sampled ids, their likelihoods and the policy version
-served as the request left its queue. `load(variables, version)` pushes new
-weights while generation keeps running, so in-flight requests finish on
-whichever weights are resident when each token is drawn, and a draw's version
-is the oldest weights that may have produced any of its tokens.
+future `Draw` with the sampled ids, their likelihoods and the version of the
+policy that drew the first of them. `load(variables, version)` pushes new
+weights while requests wait and run. One that has drawn nothing yet is drawn
+from the new weights; one that has goes on from whichever weights are
+resident as each token is drawn, so a draw's version is the oldest weights
+that may have produced any of its tokens.
 
 A draw ends where its policy ends one (`check_ending`): on one of the
 `Sampling`'s EOS ids, on the id that completes one of its stop strings, or
@@ -25,6 +26,7 @@ likelihood, which only the trainer's rescoring has.
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import math
 import socket
@@ -188,10 +190,9 @@ class Draw:
     `raw_log_probs` the unmodified model's, or None where the backend cannot
     report it (vLLM, SGLang, a recording gateway). `finish_reason` is one of
     `FINISH_REASONS`, and the draw `terminated` where it is `stop` or
-    `tool_calls`. `version` is the policy version being served when the
-    request left its queue, for a remote engine or for a slot of Dew's own
-    server, the oldest policy that may have produced any of its ids: the one
-    it was submitted under, or a later one loaded while it waited.
+    `tool_calls`. `version` is the policy that drew its first id, the oldest
+    that may have produced any of them: the one it was submitted under, or a
+    later one loaded before it began.
 
     Two engine records are optional. `routed_experts` is the mixture's
     routing for every id the engine forwarded, as
@@ -381,9 +382,10 @@ class RolloutServer(Protocol):
     withdraws the draw where the server can: Dew's own
     (`NativeRolloutServer`) frees its slot and its pages, and
     `VLLMGenerateServer` disconnects its request, which vLLM aborts. `load`
-    replaces the served weights and sets `version`, and draws submitted
-    after it report that version or a later one. `drawing` says which one a
-    pending draw reports, None while it waits for its engine.
+    replaces the served weights and sets `version`, every process of a pool
+    calling it at one point of its run, and draws submitted after it report
+    that version or a later one. `drawing` says which one a
+    pending draw reports, None while a load would still change it.
     """
 
     @property
@@ -451,7 +453,7 @@ class NativeRolloutServer:
         self._outstanding: dict[Future[Draw], Ticket | None] = {}
         """Each unfinished draw's request, None until the server has taken it."""
         self._reported: dict[Ticket, int] = {}
-        """The version each request still drawing reports: the one served as it took its slot."""
+        """The version each unfinished request reports: the one its first id is drawn under."""
         self._closed = False
         self._started = False
 
@@ -590,7 +592,7 @@ class NativeRolloutServer:
     def drawing(self, draw: Future[Draw]) -> int | None:
         with self._futures:
             ticket = self._outstanding.get(draw)
-            return None if ticket is None or ticket.admitted is None else self._reported.get(ticket)
+            return None if ticket is None or ticket.first is None else self._reported.get(ticket)
 
     def load(self, variables: Variables, version: int) -> None:
         if self._server is None:
@@ -613,10 +615,11 @@ class NativeRolloutServer:
             with self._loading:
                 server.reload(thaw(variables), progress)
                 self._version = version
-                # Between two steps: a request no step has seated is drawn from these weights whole.
+                # Between two steps, the last one's draws read and every seated row to prefill again: a
+                # request that has drawn nothing is drawn from these weights whole.
                 with self._futures:
                     self._reported.update({ticket: version for ticket in self._reported
-                                           if ticket.admitted is None})
+                                           if ticket.first is None})
 
         if engine is None:
             # A pooled server reloads on the run's thread, between the steps it takes there (`waited`), at
@@ -850,10 +853,12 @@ class _Request:
     that read waiting. So the request keeps a handle of its own on the
     connection (`traced`) and shuts the connection down there: the read fails
     at once, and the engine sees the disconnect and stops drawing. A request
-    aborted before it connects ends as it connects.
+    aborted before it connects ends as it connects. Its route calls `taken`
+    once the engine has said it has the request, before it ends.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, taken: Callable[[_Request], None]) -> None:
+        self.taken = functools.partial(taken, self)
         self._holding = threading.Lock()
         self._connection: socket.socket | None = None
         self.aborted = False
@@ -993,8 +998,16 @@ class _RequestServer:
     cancel it at any point: a draw still queued for a request thread is never
     sent, and one in flight ends (`_Request.abort`), its thread free for the
     next. A draw reports the version served as it is sent, not as it was
-    queued. None is sent while `load` pushes new weights: the engine would
-    hold it until they serve, then draw it from them under the version before.
+    queued, and no push overtakes it: `load` waits until the engine has each
+    draw sent before it, and none is sent until the new weights serve. vLLM
+    answers a draw once, as it ends, so a push waits for its draws in flight,
+    as the engine's own pause does; SGLang streams one, which its first chunk
+    says it has.
+
+    A push that fails may leave some replicas on the new weights, some on the
+    old and some paused, which no one version names. So the draws queued
+    behind it, and every later one, fail with `InfrastructureError` until a
+    push succeeds.
     """
 
     def __init__(self, sampling: Sampling, weights: WeightSync, version: int, workers: int):
@@ -1010,12 +1023,15 @@ class _RequestServer:
         self._weights = weights
         self._version = version
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dew-rollout-request")
-        self._sends = threading.Event()
-        """Set but while `load` pushes new weights."""
-        self._sends.set()
-        self._futures = threading.Lock()
+        self._changed = threading.Condition()
+        """Told as any of what follows changes, which it guards."""
         self._outstanding: dict[Future[Draw], int | None] = {}
         """The version each unfinished draw was sent under, None for one still queued."""
+        self._sent: set[_Request] = set()
+        """The requests sent whose engine has not said it has them."""
+        self._pushing = False
+        self._unserved: str | None = None
+        """What failed the last push, None where it succeeded."""
 
     @property
     def sampling(self) -> Sampling:
@@ -1033,17 +1049,24 @@ class _RequestServer:
                              "(NativeRolloutServer)")
         seed = key_seed(key)
         assert seed is not None
-        ids, budget, request = _prompt(prompt), _budget(max_new_tokens), _Request()
+        ids, budget, request = _prompt(prompt), _budget(max_new_tokens), _Request(self._taken)
         future: Future[Draw] = Future()
 
         def drawn() -> Draw:
-            self._sends.wait()
-            with self._futures:
+            with self._changed:
+                self._changed.wait_for(lambda: not self._pushing or future not in self._outstanding)
                 if future not in self._outstanding:
                     raise CancelledError
+                if self._unserved is not None:
+                    raise InfrastructureError("no version is served whole, the last push of weights having "
+                                              f"failed: {self._unserved}")
                 version = self._outstanding[future] = self._version
-            with request:
-                return self._draw(ids, budget, seed, version, request)
+                self._sent.add(request)
+            try:
+                with request:
+                    return self._draw(ids, budget, seed, version, request)
+            finally:
+                self._taken(request)
 
         def ended(sent: Future[Draw]) -> None:
             if sent.cancelled():
@@ -1055,18 +1078,19 @@ class _RequestServer:
             settled(future, sent.result() if failure is None else failure)
 
         def finished(done: Future[Draw]) -> None:
-            with self._futures:
+            with self._changed:
                 del self._outstanding[done]
+                self._changed.notify_all()
             if done.cancelled() and not sending.cancel():
                 request.abort()
 
-        with self._futures:
+        with self._changed:
             self._outstanding[future] = None
         # Outside the lock: the pool holds its own as it cancels the queued, each of which takes this one.
         try:
             sending = self._pool.submit(drawn)
         except RuntimeError:
-            with self._futures:
+            with self._changed:
                 del self._outstanding[future]
             raise
         sending.add_done_callback(ended)
@@ -1076,22 +1100,45 @@ class _RequestServer:
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         raise NotImplementedError
 
+    def _taken(self, request: _Request) -> None:
+        """The engine has `request`, or it ended: no push overtakes it."""
+        with self._changed:
+            self._sent.discard(request)
+            self._changed.notify_all()
+
     def drawing(self, draw: Future[Draw]) -> int | None:
-        with self._futures:
+        with self._changed:
             return self._outstanding.get(draw)
 
     def load(self, variables: Variables, version: int) -> None:
-        self._sends.clear()
+        def sent() -> None:
+            with self._changed:
+                self._pushing = True
+                self._changed.wait_for(lambda: not self._sent)
+
+        try:
+            # A pool's first process pushes for every one, whose draws its engines draw too.
+            agreed("rollout draws sent", sent)
+        except BaseException:
+            self._pushed(self._version, self._unserved)
+            raise
         try:
             self._weights(variables, version)
-            self._version = version
-        finally:
-            self._sends.set()
+        except BaseException as failure:
+            self._pushed(self._version, f"{type(failure).__name__}: {failure}")
+            raise
+        self._pushed(version, None)
+
+    def _pushed(self, version: int, unserved: str | None) -> None:
+        """A push ended, its engines serving `version`, or none whole for `unserved`: draws go on, or fail."""
+        with self._changed:
+            self._version, self._unserved, self._pushing = version, unserved, False
+            self._changed.notify_all()
 
     def close(self) -> None:
         """Cancel every draw still outstanding, those in flight with the queued."""
         self._pool.shutdown(wait=False, cancel_futures=True)
-        with self._futures:
+        with self._changed:
             outstanding = list(self._outstanding)
         for future in outstanding:
             future.cancel()
@@ -1238,6 +1285,7 @@ class OpenAIRolloutServer(_RequestServer):
         with self._completion.stream([list(prompt)], budget, key=seed, sampling=unstopped, logprobs=0,
                                      extra_body=self._return_ids, **self._strings()) as chunks:
             for chunk in _engine_chunks(chunks, openai.APIError):
+                request.taken()
                 if request.aborted:
                     raise CancelledError
                 # A chunk's ids may run ahead of its log-probabilities (SGLang slices the two apart),
