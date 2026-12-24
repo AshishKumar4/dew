@@ -1623,99 +1623,6 @@ def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> C
     return _taken_first(operation, reductions_shared)
 
 
-def rows_weighed_first[**Arguments, Result](operation: Callable[Arguments, Result]
-                                            ) -> Callable[Arguments, Result]:
-    """A public row operation of rows and the weights every row reads whole (a norm's scale), its results its
-    rows' (`sums_first`'s ingress otherwise): in an Explicit region splitting its rows over axes a weight lies
-    whole over (`rows_beside_whole`: a gathered loop's passes, `dew.nn.backbones.loop_gathering`), it runs on
-    each device's rows (`on_own_rows`), every implementation it chooses, kernel and XLA program alike, inside
-    one checked map over those axes. A weight typed `reduced` over them (a gathered loop's vector,
-    `gathered_over`) keeps its reduction there, so each call's gradient of it stays each device's partial,
-    summed once where it was typed, not once a call: a loop's every pass all-reduced each norm's scale
-    (row 19914). A replicated weight's gradient the map's transpose sums at the call, as XLA's program did.
-    Traced for a gathered loop's reads analysis (`_cache.READS_TRACED`), it is one marked call naming its
-    weights (`weights_marked`), whose reads the analysis takes as mixing nothing."""
-    @functools.wraps(operation)
-    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        args, kwargs = sums_taken((args, kwargs))
-        if _cache.READS_TRACED.value:
-            return weights_marked(operation, args, kwargs)
-        axes = rows_beside_whole((args, kwargs))
-        if axes:
-            return on_own_rows(operation, axes, args, kwargs)
-        args, kwargs = reductions_shared((args, kwargs))
-        return operation(*args, **kwargs)
-
-    return taken
-
-
-def weights_marked[Result](operation: Callable[..., Result], args: tuple, kwargs: dict) -> Result:
-    """`operation(*args, **kwargs)` as one marked call over its arrays (`derivatives.marked`), its weights
-    named (`derivative_kinds.RowWeights`): each array of fewer dimensions than its first, a row's, that every
-    row of it reads whole (its shape the rows' trailing one), as `rows_beside_whole` finds them placed."""
-    from dew.nn import derivatives
-    from dew.nn.derivative_kinds import RowWeights
-
-    call, arrays = _over_arrays(operation, args, kwargs)
-    rows = arrays[0].shape
-    weights = tuple(position for position, array in enumerate(arrays)
-                    if 0 < array.ndim < len(rows) and array.shape == rows[-array.ndim:])
-    return derivatives.marked(RowWeights(weights), call)(*arrays)
-
-
-def _over_arrays[Result](operation: Callable[..., Result], args: tuple, kwargs: dict
-                         ) -> tuple[Callable[..., Result], list[jax.Array]]:
-    """`operation` of `args` and `kwargs` as a function of their arrays alone, in order, and those arrays."""
-    leaves, structure = jax.tree.flatten((args, kwargs))
-    at = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
-
-    def call(*arrays):
-        held = list(leaves)
-        for index, array in zip(at, arrays, strict=True):
-            held[index] = array
-        given, keywords = jax.tree.unflatten(structure, held)
-        return operation(*given, **keywords)
-
-    return call, [leaves[index] for index in at]
-
-
-def rows_beside_whole(tree) -> frozenset[str]:
-    """The Explicit axes the arrays of a row operation's operands (`tree`) split their rows over (a dimension
-    before the last) where an array of at least one dimension lies whole over every one of them (its
-    weight): what `on_own_rows` maps; none where an array splits its last dimension (a row's own, which the
-    operation reads whole) over one of them."""
-    parts = [spec_partitions(placed.spec, leaf.ndim) for leaf in jax.tree.leaves(tree)
-             if isinstance(leaf, jax.Array) and (placed := explicit_placement(jax.typeof(leaf))) is not None]
-    rows = frozenset(axis for each in parts for entry in each[:-1] for axis in mesh_axes(entry))
-    own = frozenset(axis for each in parts if each for axis in mesh_axes(each[-1]))
-    split = rows - own
-    weighed = any(each and not split & {axis for entry in each for axis in mesh_axes(entry)}
-                  for each in parts)
-    return split if weighed else frozenset()
-
-
-def on_own_rows[Result](operation: Callable[..., Result], axes: frozenset[str], args: tuple,
-                        kwargs: dict) -> Result:
-    """`operation(*args, **kwargs)` on each device's rows: in a checked map over `axes` (`rows_beside_whole`),
-    each array as its type places it over them, its reduction over them kept (a weight typed `reduced`,
-    read whole, its gradient each device's partial, as JAX's checked map types it), the rest as given; its
-    results placed as its rows, the first array split over `axes`, along their leading dimensions."""
-    call, arrays = _over_arrays(operation, args, kwargs)
-
-    def spec(array: jax.Array) -> jax.sharding.PartitionSpec:
-        placed = explicit_placement(jax.typeof(array))
-        if placed is None:
-            return jax.sharding.PartitionSpec()
-        return kept_axes(placed.spec, axes.__contains__).update(reduced=placed.spec.reduced & axes,
-                                                                unreduced=frozenset())
-
-    specs = tuple(map(spec, arrays))
-    entries = spec_partitions(next(each for each in specs if spec_axes(each)))
-    last = max(dim for dim, entry in enumerate(entries) if entry is not None)
-    return jax.shard_map(call, in_specs=specs, out_specs=jax.sharding.PartitionSpec(*entries[:last + 1]),
-                         axis_names=set(axes))(*placed_for_map(specs, tuple(arrays), axes))
-
-
 def _taken_first[**Arguments, Result](operation: Callable[Arguments, Result], retyped: Callable
                                       ) -> Callable[Arguments, Result]:
     """`operation` of its operands' sums where they hold partial ones (`sums_taken`), then as `retyped`
@@ -2004,9 +1911,14 @@ def varying_like(x: jax.Array, *operands) -> jax.Array:
 
 
 def _varying_over(x: jax.Array, axes: frozenset[str]) -> jax.Array:
-    """`x` varying over `axes` too, cast where it misses one of them alone."""
-    missing = tuple(sorted(axes - jax.typeof(x).mat.varying))
-    return jax.lax.pcast(x, missing, to="varying") if missing else x
+    """`x` varying over `axes` too, cast where it misses one of them alone: over the axes it is typed
+    `reduced` over first (a row operation's weight in its map, `rows_weighed_first`), which JAX's cast takes
+    alone, its cotangent left unreduced there, then over the rest."""
+    typed = jax.typeof(x).mat
+    missing = axes - typed.varying
+    for cast in (missing & typed.reduced, missing - typed.reduced):
+        x = jax.lax.pcast(x, tuple(sorted(cast)), to="varying") if cast else x
+    return x
 
 
 def varied_alike(operands: Sequence) -> list:

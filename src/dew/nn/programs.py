@@ -1142,7 +1142,7 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
     result computed as its program computes it (a layer boundary's tie hands its parameters on as they are),
     a while loop's carry after any number of iterations (`_looped`); an operation whose programs are no such
     call's, computed from everything it was handed. A row operation's weight (`_row_weights`: a norm's scale,
-    which its every implementation reads whole beside each device's rows, `sharding.rows_weighed_first`)
+    which its every implementation reads whole beside each device's rows, `weighed_rows.rows_weighed_first`)
     mixes nothing within its call: its map takes it typed reduced, each device's partial gradient left
     unreduced (row 19914)."""
     found: set[int] = set()
@@ -1197,7 +1197,7 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
 
 def _row_weights(equation: jcore.JaxprEqn) -> frozenset[int]:
     """The operands a row operation's call reads as its weights, by position (`derivative_kinds.RowWeights`,
-    as a reads analysis traces it: `dew.nn.sharding.rows_weighed_first`); none for any other operation."""
+    as a reads analysis traces it: `dew.nn.weighed_rows.rows_weighed_first`); none for any other operation."""
     if equation.primitive is not marked_call_p or not isinstance(equation.params["kind"], RowWeights):
         return frozenset()
     return frozenset(equation.params["kind"].weights)

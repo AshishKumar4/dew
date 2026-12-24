@@ -116,9 +116,9 @@ def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_p
     """A looped MoE decoder over two compile-only H100s splitting its parameters (FSDP), its block read
     gathered once for its passes (`Loop.gathered`), reduces its vectors' gradients (its norms' scales) as
     often at four passes as at one: each pass's partial left unreduced in its norm's map
-    (`sharding.rows_weighed_first`), summed once where the region typed it reduced (`sharding.gathered_over`),
-    where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32 all-reduces 23.6 times a
-    K=1 step's)."""
+    (`weighed_rows.rows_weighed_first`), summed once where the region typed it reduced
+    (`sharding.gathered_over`), where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32
+    all-reduces 23.6 times a K=1 step's)."""
     from sharded import between_devices
 
     from dew.nn.backbones.causal_transformer import CausalTransformer

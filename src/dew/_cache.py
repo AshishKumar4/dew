@@ -694,7 +694,7 @@ gathers it, nor the other way."""
 
 READS_TRACED = _context(default_value=False, priced=False)
 """Whether a gathered loop's reads analysis traces its pass (`dew.nn.backbones.loop_gathering.read_dtypes`),
-keyed on as `GATHERED` is: a row operation marks its weights there (`dew.nn.sharding.rows_weighed_first`,
+keyed on as `GATHERED` is: a row operation marks its weights there (`dew.nn.weighed_rows.rows_weighed_first`,
 `dew.nn.derivative_kinds.RowWeights`), so a program traced for that analysis is never run as a step's."""
 
 EXPERT_WIRE = _context(default_value=False, priced=False)

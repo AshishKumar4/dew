@@ -43,11 +43,11 @@ from .sharding import (
     declared,
     explicit_spec,
     residual_axes,
-    rows_weighed_first,
     spec_partitions,
     sums_first,
     whole_along,
 )
+from .weighed_rows import rows_weighed_first
 
 
 class NormSite(enum.StrEnum):

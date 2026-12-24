@@ -147,8 +147,8 @@ def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim:
 def summed_vector(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
     """A vector the passes may sum across them as `summed_reads`' matrices, where its every read is a row
     operation's weight (`PassReads.vectors`: a norm's scale, read beside each device's rows in its map,
-    `sharding.rows_weighed_first`), so each pass's gradient of it stays each device's partial, reduced once
-    (row 19914: a loop's every pass all-reduced each norm's scale)."""
+    `weighed_rows.rows_weighed_first`), so each pass's gradient of it stays each device's partial, reduced
+    once (row 19914: a loop's every pass all-reduced each norm's scale)."""
     return ndim == 1 and _summed_leaf(loop, span, path)
 
 
@@ -194,11 +194,13 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     floating = [(path, raw) for path, raw in named
                 if path not in handed and jnp.issubdtype(raw.dtype, jnp.floating)
                 and not model.reads_in_place(path, raw.ndim)]
-    # The matrices the region sums, then the vectors it may (each read beside the rows its question).
+    # The matrices the region sums, then the vectors it may (each read beside the rows its question), read
+    # off the pass a matrix not handed has traced: a region handed every matrix traces none (row 16599), its
+    # vectors read whole as before.
     summed = [(path, raw) for path, raw in floating if summed_reads(model.loop, span, path, raw.ndim)]
-    summed += [(path, raw) for path, raw in floating if summed_vector(model.loop, span, path, raw.ndim)]
     if not summed:
         return PassReads({}, frozenset(), frozenset())
+    summed += [(path, raw) for path, raw in floating if summed_vector(model.loop, span, path, raw.ndim)]
     unbound = model.clone(parent=None)
     held = None if store is None else dict(store)
     rngs = {name: jax.random.key(0) for name in model.scope.rngs}
@@ -240,7 +242,7 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
             out, written = out if mutable is not False else (out, {})
             return out, {name: value for name, value in written.items() if name not in model.variables}
 
-        # Its row operations naming their weights (`sharding.rows_weighed_first`), which mix nothing.
+        # Its row operations naming their weights (`weighed_rows.rows_weighed_first`), which mix nothing.
         with _cache.READS_TRACED(new_value=True):
             traced = jax.make_jaxpr(one_pass)(
                 [jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed],

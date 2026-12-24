@@ -206,7 +206,7 @@ class Activation:
 
 @dataclasses.dataclass(frozen=True)
 class RowWeights:
-    """A row operation's call as a reads analysis traces it (`dew.nn.sharding.rows_weighed_first`, under
+    """A row operation's call as a reads analysis traces it (`dew.nn.weighed_rows.rows_weighed_first`, under
     `dew._cache.READS_TRACED`): its operands at `weights` (by position) are weights every implementation
     reads whole beside each device's rows (a norm's scale), which its map takes typed reduced where a
     gathered loop's region holds them so; a reader of which values meet which (`dew.nn.programs.mixed_reads`)
