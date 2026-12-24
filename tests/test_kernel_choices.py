@@ -233,6 +233,26 @@ def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gem
         assert branches["cuda"]() and not generation.xla_lowers()
 
 
+def test_a_call_on_xlas_gpu_where_rimes_plugin_is_the_default_reads_its_gpus_generation(monkeypatch):
+    """A process holding both CUDA backends, Rime's plugin its default, places a call on a device of XLA's
+    CUDA backend: the call reads that GPU's generation, not its platform's name."""
+    import jax
+
+    class Client:
+        platform_version = "cuda 13.4"
+
+    class CudaDevice:
+        """An H100 of XLA's CUDA backend, as a call's placement reads it."""
+
+        platform = "gpu"
+        compute_capability = "9.0"
+        client = Client()
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "rime_cuda")
+    with jax.default_device(CudaDevice()):
+        assert generation.device_generation() == "sm90"
+
+
 def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
     """Each CUDA lowering's branch (`generation.lowered_by_each`) prices its kernels for its own compiler: a
     price states which, so neither branch's kernels are priced and lowered afresh, and one's kept kernels are
