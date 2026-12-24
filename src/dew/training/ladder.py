@@ -176,10 +176,9 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
         # A schedule holding none of the head (no buffer in its scope: a scanned step's heap simulation
         # leaves the head's conditional branch unsimulated) prices its tile as moving nothing it holds.
         head = any(HEAD_SCOPE in buffer.op_name for buffer in profile.held)
-        if head and (tiled is None or not calls or any(HEAD_SCOPE not in call.op_name or len(call.shape) != 2
-                                                       for call in calls)):
-            return None
-        for call in calls if tiled is not None and head else ():
+        for call in calls if head else ():
+            if tiled is None or HEAD_SCOPE not in call.op_name or len(call.shape) != 2:
+                return None
             tokens, columns = call.shape
             itemsize = call.bytes // (tokens * columns)
             held = tiled((-(-tokens // ratio), columns), rung.tile, rung.fused, itemsize)
@@ -187,6 +186,8 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, r
                 return None
             added.append(Held(held, call.op_name, (), scaled=False, residual=False, trace=call.trace,
                               start=call.start, end=call.end, buffer=-1, storage=-1 - len(added)))
+        if head and not calls:
+            return None
     replayed = _replayed(profile, recomputed, ratio)
     return profile.most - profile.peak(keeps, ratio, added, recomputed) - replayed
 
