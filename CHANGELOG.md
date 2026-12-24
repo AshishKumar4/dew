@@ -7,6 +7,41 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
+  weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
+  its budget's end.
+- A rollout draw that has not begun when new weights load, behind other requests or in Dew's own server,
+  reports the version that drew it. It reported the one it was submitted under, so an asynchronous scheduler
+  could replace a fresh rollout as stale. A load waits until its engine has every draw sent before it, and for
+  a load another thread began. Once a push of weights has failed, no draw is sent until one succeeds. A rollout
+  still running is stale by the weights that drew its first call too. A session source of your own may state
+  their version (`oldest_version`), and a rollout server of your own a pending draw's (`drawing_version`);
+  without them a rollout counts from the version it was submitted under.
+- A served request names the conversation or agent it goes on (`Server.submit(session_id=...)`): the prefix
+  pages its requests read and wrote stay, on the device and in the host tier, after every other's, until
+  `Server.close_session`, or `PagedKV(session_ttl=...)` seconds with no request. `Server.sleep_session` moves
+  them to the host tier meanwhile.
+- `PagedKV(host_pages=...)` keeps the copy of a page it reads back, so the page leaves the device again
+  without another, copies the pages next to be reclaimed along with one that is, and reads a waiting
+  request's pages back before its seat.
+- A server's call that admits prompts runs one decode iteration at any `decode_steps`, so slots fill and first
+  tokens come as early as at one, and a decoding call's iterations are one loop, the model compiled once a
+  step where it was compiled twice.
+- `Speculative(schedule=((rows, block), ...))` shortens a server's speculative blocks as more rows draw, and
+  `Speculative(share_selection=True)` has a sparse-attention prediction depth choose its keys once a block.
+- A server draws on while it compiles behind its steps: the thread that serves is given Python's lock within a
+  tenth of a millisecond, where each of a step's reads of the device could wait the interpreter's 5 ms for it.
+  A step's draws come home in one copy, where they took eight.
+- `PagedKV(host_pages=...)` copies a spilled page, or a recurrent row's state, by itself or with as many more
+  as cost no more than the call that copies them, and no step waits for it. Each copy moved as many places as
+  the server's whole capacity has pages.
+- A paged server serves a block drafter some of whose layers read a window of their own (Inkling 2's), several
+  requests at a time and with a prefix cache: each row's window is kept as its state is.
+- A cold server on a device that states its memory compiles the one step that takes its first prompts, where it
+  compiled two smaller ones first to judge its room by. Later, a prompt whose own step is not compiled yet runs
+  at once in a compiled one, padded to its width or in pieces of it.
+- A Markov block drafter reads its target's head twice a block, for the block's places and for its own head's
+  rows, where it read it again for each token drafted.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates
   back (`optax.MultiSteps`), a save, an evaluation, a cooldown, a pause or a preemption that falls inside an
   update happens at the step that commits it, and a run with checkpoints whose steps or data end inside an

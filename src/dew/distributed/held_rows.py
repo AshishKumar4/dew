@@ -26,6 +26,7 @@ import numpy as np
 from jax.core import Tracer
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from dew import _cache
 from dew.batch import unboxed
 from dew.distributed.regions import Region, held_where_placed, host_read, joined, on_every_host, regions
 from dew.nn.kernels.options import program
@@ -173,7 +174,11 @@ class HeldRows:
 NO_TABLES = HeldRows()
 """A placement holding no table padded."""
 
-_READ: contextvars.ContextVar[HeldRows] = contextvars.ContextVar("held_rows", default=NO_TABLES)
+_READ: contextvars.ContextVar[HeldRows] = _cache.untraced(
+    contextvars.ContextVar("held_rows", default=NO_TABLES))
+"""The tables the read in context holds (`HeldRows.reading`). The checkpoint's reader asks it on the host
+and no trace does (`_cache.untraced`), so a program traced within a read keeps its kernels' prices and
+lowerings."""
 
 
 def _whole_along(leaf, shape: tuple[int, ...]):

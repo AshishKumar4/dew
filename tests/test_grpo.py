@@ -229,6 +229,25 @@ def tiny_rollout(log=None):
     return objective, state, rollout, batch
 
 
+def test_rows_rescored_a_chunk_at_a_time_score_as_the_whole_batch():
+    """A call's five packed rows rescored a chunk at a time (`scored_rows`' `chunk_rows`) score as the whole
+    batch does, within the rounding a batch of another size may lay out otherwise: two at a time and three at
+    a time, a short last chunk filled to one shape with copies of the last row training no token, their
+    scores dropped. A whole chunk's rows score bit for bit as those rows do alone."""
+    from reference_error import assert_rows_near
+
+    objective, state, _, _ = tiny_rollout()
+    batches = [rollout_batch(seed) for seed in range(3)]
+    packed = {name: np.concatenate([np.asarray(batch[name]) for batch in batches])[:5] for name in batches[0]}
+    whole = scored_as(objective, state, packed)
+    for chunk in (2, 3):
+        chunked = scored_rows(objective, state.variables, packed, Progress(state.updates), chunk_rows=chunk)
+        assert chunked.shape == whole.shape
+        assert_rows_near(chunked, whole, f"rows scored {chunk} at a time", scaled=1e-5)
+        alone = scored_as(objective, state, {name: column[:chunk] for name, column in packed.items()})
+        np.testing.assert_array_equal(chunked[:chunk], alone)
+
+
 def test_a_rollout_after_the_first_reuses_its_programs_and_reads_only_what_it_scores():
     """Sampling a group of the same prompt width again runs the programs the first rollout compiled, and the
     host reads the drawn rows and the group advantages by name and nothing else (`steady_state`). The prompts
@@ -311,6 +330,27 @@ def test_a_ppo_rollout_scores_its_actor_and_pays_its_kl_in_reward():
     rewards[sampled] -= (0.5 * ratio[sampled]).astype(np.float32)
     np.testing.assert_array_equal(np.asarray(paid[TOKEN_REWARDS_KEY]), rewards)
     assert not np.array_equal(np.asarray(paid[RETURNS_KEY]), np.asarray(unpaid[RETURNS_KEY]))
+
+
+def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
+    """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
+    trainer may read a step in microbatches, and its objective's loss states its actor's pooled statistics as
+    its own (`Aux.pooled`: the effective sample size, the token means), which a split step pools over its
+    microbatches as the actor's own step does (row 19889: PPO's rollout refused a split and its loss dropped
+    them, a split step logging its last microbatch's)."""
+    from dew.batch import part
+    from dew.objectives.base import Step
+
+    trainer, rollout = build_ppo(split=2, behavior_importance=(0.5, 5.0))
+    assert rollout.splits_rows and isinstance(trainer.objective, PPOObjective)
+    state = trainer.place()[0]
+    batch = rollout(state, {"task_id": np.asarray([31, 32], np.int32)}, jax.random.key(5),
+                    objective=trainer.objective)
+    step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=state.averaged)
+    _, aux = trainer.objective.loss(state.variables, batch, step)
+    _, actor = trainer.objective.actor.loss(part(state.variables, "policy"), batch,
+                                            dataclasses.replace(step, ema=part(state.averaged, "policy")))
+    assert "mismatch/ess" in actor.pooled and set(actor.pooled) <= set(aux.pooled), (actor.pooled, aux.pooled)
 
 
 class ForklessCritic(nn.Module):

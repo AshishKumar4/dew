@@ -1801,8 +1801,17 @@ def _training_reader(
     statistics: _Statistics,
 ) -> Iterator[Batch]:
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
-    # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike.
-    if (kept := build.loading.kept_up(partition.step)) is not build.loading and not pipeline.writes_workers:
+    # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike,
+    # and to the memory its first real worker's bytes leave them, the reader that owns them measuring it
+    # (`Loading.fitted`), where nothing stated a worker's bytes.
+    kept = build.loading.kept_up(partition.step)
+    if (kept.worker_count and kept.sized is not None and not kept.sized.stated
+            and not pipeline.writes_workers):
+        held, mirrored = build.first_worker(pipeline, partition)
+        # Its reads a loading worker's, as the run counts each of its workers' (row 4339).
+        statistics.probed(mirrored)
+        kept = kept.fitted(held)
+    if kept is not build.loading and not pipeline.writes_workers:
         pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
         build = dataclasses.replace(build, loading=kept, pool=pool)
     opened: Iterator[Batch]

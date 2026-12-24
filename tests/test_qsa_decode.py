@@ -4,6 +4,7 @@ their full forwards."""
 import contextlib
 import dataclasses
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -16,9 +17,11 @@ from model_support import allocated_cache, attending, initialized
 from reference_error import assert_as_exact, assert_rows_near
 from serving_support import (
     Served,
+    assert_drawn_alone,
     assert_same_draws,
     assert_served_as_exact,
     assert_served_through_its_cache_as_exact,
+    served,
 )
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
@@ -40,7 +43,7 @@ from dew.nn.qsa import (
 )
 from dew.nn.rope import LongRopeScaling
 from dew.registry import mixers
-from dew.sampling import Sampling
+from dew.sampling import Sampling, Speculative
 
 QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4, "indexer_compress_ratio": 2}
 """A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
@@ -1057,3 +1060,58 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
     maps = [(eq.params["in_specs"][0][0], eq.params["jaxpr"].invars[0].aval.shape[0])
             for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive.name == "shard_map"]
     assert maps and all(spec == ("data", "fsdp") and held in (1, queries) for spec, held in maps), maps
+
+
+def test_a_draft_that_chooses_its_keys_once_leaves_a_greedy_requests_tokens_its_own():
+    """Blocks whose prediction depth chooses its keys once (`Speculative.share_selection`): the first step it
+    drafts keeps what a step alone does, and each after it that and the token it was fed; and a greedy
+    request, served beside another, draws the tokens the model draws one a step, each verified under its own
+    choice. A draft of a loop's own passes, which runs no prediction depth, is refused one, and so is a model
+    whose prediction depth attends over every key."""
+    from jax.experimental import checkify
+
+    from dew.inference.serving import Server
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling.text import decode_ops, prefill_state
+
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=64,
+                    num_nextn_predict_layers=1)
+    variables = initialized(model, jnp.ones((1, 4), jnp.int32))
+    prompts = np.random.default_rng(0x9A5).integers(1, model.vocab_size, (2, 14)).astype(np.int32)
+
+    def drafted(prompts):
+        """What three draft steps past `prompts` each keep, fed the prompts' first tokens."""
+        ops = decode_ops(model, variables, 0, 1)
+        state, _ = prefill_state(model, variables, ModelInputs(prompts), ops)
+        state, hidden, chosen = dataclasses.replace(state, selection={}), state.hidden, []
+        for step in range(3):
+            state, _, hidden = ops.propose(
+                state, hidden.reshape(len(prompts), 1, -1), prompts[:, step:step + 1], None,
+                jnp.ones((len(prompts), 1), bool), jnp.full((len(prompts), 1), prompts.shape[1] + step), 0,
+                "draft")
+            chosen.append(jax.tree.leaves(state.selection))
+        return chosen
+
+    error, chosen = jax.jit(checkify.checkify(drafted, errors=checkify.user_checks))(prompts)
+    error.throw()
+    kept = [[set(row[0, :held].tolist()) for row, held in zip(np.asarray(slots), np.asarray(count)[:, 0],
+                                                              strict=True)] for slots, count in chosen]
+    for before, after in itertools.pairwise(kept):
+        assert all(first < second and len(second - first) == 1
+                   for first, second in zip(before, after, strict=True)), kept
+
+    walked = TextGeneration(model, variables, sampling=Sampling(temperature=0.0, pad_token_id=0))
+    sharing = dataclasses.replace(walked, sampling=Sampling(
+        temperature=0.0, pad_token_id=0, strategy=Speculative(block=4, share_selection=True)))
+    requests = [(tuple(prompts[0].tolist()), 20), (tuple(prompts[1, :5].tolist()), 12)]
+    assert_drawn_alone(served(Server.from_task(sharing, slots=2, capacity=64), requests), walked, requests)
+    # Over a cache no longer than a query's budget, every step reads each key and none chooses.
+    wide = model.clone(mixer=mixers.build("qsa_attention", **{**QSA_FIELDS, "indexer_budget": 64}))
+    walked, sharing = (dataclasses.replace(task, model=wide) for task in (walked, sharing))
+    assert_drawn_alone(served(Server.from_task(sharing, slots=2, capacity=64), requests), walked, requests)
+    with pytest.raises(ValueError):
+        Speculative(draft_passes=2, share_selection=True)
+    whole = decoder(max_seq_len=64, num_nextn_predict_layers=1)
+    every = TextGeneration(whole, initialized(whole, jnp.ones((1, 4), jnp.int32)), sampling=sharing.sampling)
+    with pytest.raises(ValueError):
+        every(prompts, 4, key=0)

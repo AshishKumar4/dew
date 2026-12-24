@@ -161,6 +161,28 @@ def test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for()
     assert previewed > plain, (sorted(previewed - plain), sorted(plain - previewed))
 
 
+def test_a_fit_planned_ahead_with_no_tracker_reads_a_validation_its_previews_alone_consume():
+    """A fit planned ahead (`ahead.fit_plan`) by a trainer holding no tracker, as a run's configuration
+    plans one (`RunConfig.compiled_ahead`), over a validation its previews alone consume (an objective of no
+    validation loss, no metric: Flow-GRPO's), plans the previews' programs and draws none (row 19829: the
+    validation was refused as read by nothing before the plan asked for them)."""
+    from dew.data.sources.memory import Memory
+    from dew.training.ahead import fit_plan
+
+    class PreviewedAlone(LMObjective):
+        @property
+        def validation_loss_refusal(self) -> str | None:
+            return "its validation previews alone"
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+    trainer = Trainer(PreviewedAlone(model, SEQ_LEN, samples=PREVIEW), optax.adam(1e-3),
+                      key=jax.random.key(0), mesh=MeshSpec().build(gpus("sm80")))
+    validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
+    plan = fit_plan(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1),
+                    {"steps": 8, "log_every": 2, "eval_every": 3, "validation": validation, "preview": True})
+    assert (plan.preview_programs, plan.preview) == (True, False)
+
+
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):
     """A custom VJP in the bf16 decoder must not prevent recognition during lowering.
 

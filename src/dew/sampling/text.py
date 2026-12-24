@@ -55,6 +55,7 @@ from dew.nn.block_draft import VISITS_SKIPPED, CheckedPasses
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import answering as program, collected
 from dew.nn.kv_cache import (
+    DRAFT_SELECTION,
     STAGED,
     RegroupedCall,
     deferred_runs,
@@ -89,6 +90,7 @@ from dew.nn.protocols import (
     VisitDrafting,
     logits_width,
     prediction_depths,
+    predicts_sparsely,
     refuse_prefix,
 )
 from dew.nn.scatter import gather_positions
@@ -869,7 +871,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     elif not depths or not exposed:
         made = ops()
     else:
-        made = ops(*_drafting(model, params, pad_id), depths)
+        made = ops(*_drafting(model, params, pad_id), depths, selects=predicts_sparsely(model))
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
 
@@ -1004,12 +1006,15 @@ def _drafting(model: nn.Module, params: Variables, pad_id: int):
         rotary = positions.ndim == 3
         rows, width = valid.shape
         laid = laid_out((rows, width), valid=valid, positions=None if rotary else positions)
+        # What the draft's steps before this one kept of a sparse layer's selection, where they share it.
+        shared = {} if state.selection is None else {DRAFT_SELECTION: state.selection}
         (logits, states), updated = model.apply(
-            {**params, "cache": state.cache}, hidden, ids, depth=depth, coordinates=laid,
+            {**params, "cache": state.cache, **shared}, hidden, ids, depth=depth, coordinates=laid,
             rotary_positions=positions if rotary else None, input_embeddings=embeds, decode=True,
-            mutable=["cache"], rngs=None, prediction_phase=prediction_phase,
+            mutable=["cache", *shared], rngs=None, prediction_phase=prediction_phase,
             method="mtp_step", capture_intermediates=False, **adapter_field(state.adapters))
-        return dataclasses.replace(state, cache=updated["cache"]), logits, states
+        return dataclasses.replace(state, cache=updated["cache"],
+                                   selection=updated.get(DRAFT_SELECTION, state.selection)), logits, states
 
     def embed(tokens: jax.Array, adapters: jax.Array | None = None) -> jax.Array:
         # Under the rows' adapters, as every forward of them (`DecoderState.adapters`).

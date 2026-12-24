@@ -1703,7 +1703,7 @@ def stage_reached(plan: FitPlan, run: FitRun, *, opens: bool = True
         assert run.train is not None and run.partition is not None
         run.train.close()
         run.train = None
-        return plan.dataset.train(run.partition)
+        return stream_reopened(run, plan.dataset, run.partition)
 
     reached = phases_ended(reopened, place, ends, run.clock.read)
     if reached is not None and not opens:
@@ -1872,7 +1872,7 @@ class Start:
         return {index: given for index, given in placing.through.items()
                 if isinstance(leaf := inputs[given], jax.Array)
                 and (leaf.sharding.memory_kind or "device") == "device"
-                and leaf.sharding == placing.shared.get(id(leaf)) == where[index]}
+                and leaf.sharding == placing.shared.get(given) == where[index]}
 
     @functools.cached_property
     def placing(self) -> StartBuild:
@@ -1882,7 +1882,7 @@ class Start:
         (`placed_host`)."""
         from dew.training.distributed import start_build
 
-        return start_build(self.build, self.initializer, self.shardings, self.through, self.built,
+        return start_build(self.build, self.shardings, self.through, self.built,
                            kept=self.kept)
 
 
@@ -1932,10 +1932,24 @@ def source_opened(run: FitRun, dataset: Loader, partition: DataPartition, positi
             return primed[1], (primed[2], primed[3])
         if primed is not None:
             closed(primed[1])
-        run.source = stream = dataset.train(partition)
-        return stream, None
+        return _held_open(run, dataset, partition), None
 
     return agreed("training stream open", chosen)
+
+
+def stream_reopened(run: FitRun, dataset: Loader, partition: DataPartition) -> Iterator[Batch]:
+    """`run`'s training stream of `partition` opened again (a cooldown branch's and the run's after it, a
+    token phase's, a read retimed into its workers), in one round every process enters alike, as its first
+    open is (`source_opened`): held by `run` as it opens (`FitRun.source`), so a share one process fails to
+    open fails every process there, the fit's cleanup closing what its peers opened, none crossing alone into
+    the collectives after it (row 19842)."""
+    return agreed("training stream reopen", functools.partial(_held_open, run, dataset, partition))
+
+
+def _held_open(run: FitRun, dataset: Loader, partition: DataPartition) -> Iterator[Batch]:
+    """`dataset`'s training stream of `partition`, held by `run` as it opens (`FitRun.source`)."""
+    run.source = stream = dataset.train(partition)
+    return stream
 
 
 def handed_start(train: DevicePrefetchIterator | None, dataset: Loader, partition: DataPartition
