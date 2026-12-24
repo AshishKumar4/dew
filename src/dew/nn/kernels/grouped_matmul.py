@@ -85,6 +85,12 @@ class GroupedCase:
         """Its one Rime launch, or why none of Rime's GEMMs takes it (`_rime_admitted`), asked once."""
         return _rime_admitted(self)
 
+    @functools.cached_property
+    def programs(self) -> tuple[str | None, str | None] | str:
+        """Its hooks as Rime's element programs, or the reason Rime's programs do not say one of them
+        (`_rime_programs`), asked once."""
+        return _rime_programs(self)
+
     @property
     def gathered(self) -> bool:
         """Whether its rows are gathered from the tokens by a table (`gmm_call`'s `gather`)."""
@@ -169,10 +175,9 @@ def _rime_unfit(case: GroupedCase) -> str | None:
         return "fp32 sums asked above the default precision (a promoted product's exact sums)"
     if gradient and case.scattered:
         return "a kernel gradient of scattered rows"
-    programs = _rime_programs(case)
-    if isinstance(programs, str):
-        return f"a hook Rime's element programs do not say: {programs}"
-    _, prologue = programs
+    if isinstance(case.programs, str):
+        return f"a hook Rime's element programs do not say: {case.programs}"
+    _, prologue = case.programs
     args, options = case.stated
     hooks = options['hooks']
     if prologue is None and any(args[3]):
@@ -274,7 +279,7 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple) -> list:
 
 def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
     """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's
-    programs do not say one of them, which its refusal states (`RIME`)."""
+    programs do not say one of them, which its refusal states under its own code (`RIME`'s 'program')."""
     from dew._rime import hooks as rime_hooks
 
     try:
@@ -318,10 +323,9 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     if plan is _rime_composites.splitk_gemv:
         return (lambda tokens, other: plan(tokens, other[0], output_dtype=out_dtype)), (tokens, other)
     # Its hooks as programs, their sides the call's epilogue then prologue operands after the product's own.
-    programs = _rime_programs(case)
-    if isinstance(programs, str):
-        raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {programs}")
-    hook, prologue_a = programs
+    if isinstance(case.programs, str):
+        raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {case.programs}")
+    hook, prologue_a = case.programs
     epilogue_sides = tuple(args[4]) if hook is not None else ()
     sides = (*epilogue_sides, *(tuple(args[3]) if prologue_a is not None else ()))
     several = bool(options['hooks'].out_dtypes)
@@ -432,10 +436,14 @@ RIME = selection.Kernel[GroupedCase]('rime', (
           "a derivative Rime's GEMMs do not take (an input gradient reading its matrix the other way, a "
           "kernel gradient) uses the ordinary derivative products", row=INHERENT, kind='handoff'),
     *SUPPORTS,
+    _Need('program', lambda case: not isinstance(case.programs, str),
+          lambda case: f"a hook Rime's element programs do not say: {case.programs}", row='ledger 19967'),
     _Need('rime', lambda case: isinstance(case.rime, RimeLaunch), lambda case: str(case.rime), row=INHERENT),
 ), generic=True)
 """Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where the active JAX lowers its composites
-(`rime_composites_supported`, as every Rime selector reads it) and Rime's own planner takes the launch."""
+(`rime_composites_supported`, as every Rime selector reads it), its hooks are Rime's element programs
+(`GroupedCase.programs`, a hook they do not say refused under its own code, row 19967) and Rime's own
+planner takes the launch."""
 
 PRODUCTS_APART = selection.Kernel[GroupedCase](
     APART.name, (_Need('single', lambda case: case.paired, "the call is one product", row=INHERENT),),

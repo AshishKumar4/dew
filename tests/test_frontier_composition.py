@@ -412,13 +412,16 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
         ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
     assert ahead.starts
     # A reverse pass's derivative products Rime's GEMMs hand to the ordinary ones are the selector's by design
-    # (a handoff); its grouped products whose hooks read a side over whole columns are XLA's until Rime's
-    # element programs name that place (row 19967).
+    # (a handoff); its grouped products whose hooks Rime's element programs do not say (a side read over whole
+    # columns) are XLA's, refused under that code alone, until those programs say them (row 19967). The rest
+    # of its grouped products are Rime's.
     generic = [(route.site, route.kernel, route.preferred, route.refusal) for route in taken
                if route.target == "sm103" and route.kernel != route.preferred
                and (route.refusal is None or route.refusal.kind != "handoff")
-               and not (route.choice == "grouped_matmul" and route.refusal.code == "rime")]
+               and not (route.choice == "grouped_matmul" and route.refusal.code == "program")]
     assert taken and not generic, generic
+    assert any(route.choice == "grouped_matmul" and route.kernel == "rime" for route in taken
+               if route.target == "sm103"), taken
 
 
 RUNS = 72
