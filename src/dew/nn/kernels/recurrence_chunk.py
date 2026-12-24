@@ -1132,14 +1132,15 @@ def _rime_delta_plan(case: PortCase, sm: str) -> bool:
     _, value_heads, width = case.heads
     heads = (value_heads, value_heads, width) if case.turns else case.heads
     return _rime_delta_planned(case.dtype, case.key_width, heads, case.tokens, case.segments,
-                               case.per_key if case.decayed else None,
-                               case.delta and case.erase in ('read', 'untied'), case.product == 'training',
-                               case.slots, case.delta, sm, case.state_read)
+                               per_key=case.per_key if case.decayed else None,
+                               reads=case.delta and case.erase in ('read', 'untied'),
+                               training=case.product == 'training', slots=case.slots, delta=case.delta, sm=sm,
+                               state_read=case.state_read)
 
 
 @functools.lru_cache(maxsize=256)
 def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
-                        segments: int | None, per_key: bool | None, reads: bool, training: bool,
+                        segments: int | None, *, per_key: bool | None, reads: bool, training: bool,
                         slots: tuple[int, int, int] | None, delta: bool, sm: str,
                         state_read: tuple[str, int] = ('after', 1)) -> bool:
     """`_rime_delta_plan` of a call's shapes, a forked call's table of memories its `slots`, the delta rule's
@@ -2528,8 +2529,9 @@ def _rime_scan_plan(case: ScanCase, sm: str) -> bool:
     (`_rime_delta_plan`'s of the delta rule): its decay a head's, its write gate the step, the forward's and
     the backward's where it trains."""
     rows, tokens, key_width, heads = case.shard
-    return _rime_delta_planned(case.dtype, key_width, heads, (rows, tokens), case.segments, False, False,
-                               case.product == 'training', case.slots, False, sm)
+    return _rime_delta_planned(case.dtype, key_width, heads, (rows, tokens), case.segments,
+                               per_key=False, reads=False, training=case.product == 'training',
+                               slots=case.slots, delta=False, sm=sm)
 
 
 RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
