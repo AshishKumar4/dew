@@ -579,11 +579,13 @@ def priced(case: GatedCase) -> str:
     arm: each adds them alike, the fused pair in its epilogue, each projection apart in its own launch's
     (`projections.bias_hook`). A grouped call is priced as its launch runs it: the rows it gathers, every
     expert's matrices read. The price is shared by every layer of one activation, epilogue form, shape, dtype
-    and precision on one target (`_paired_price`)."""
-    if case.packed_mx:
-        return 'fused' if case.launch_refusal() is None else 'apart'
-    operands = _price_operands(case)
-    return 'fused' if operands is not None and _paired_price(*operands) else 'apart'
+    and precision on one target (`_paired_price`). Either way it prefers the fused MLP only where a launch takes
+    the pair (`GatedCase.launch_refusal`): a packed MXFP8 bank's today, Rime's GEMMs taking no pair."""
+    if not case.packed_mx:
+        operands = _price_operands(case)
+        if operands is None or not _paired_price(*operands):
+            return 'apart'
+    return 'fused' if case.launch_refusal() is None else 'apart'
 
 
 def _price_operands(case: GatedCase) -> tuple | None:
