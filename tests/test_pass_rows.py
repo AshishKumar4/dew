@@ -64,8 +64,8 @@ def test_a_times_derivative_at_a_knot_reaches_both_knots_beside_it(read_at, step
 
     for knot in range(knots + 1):
         tau = jnp.float32(knot / knots)
-        found = jax.jvp(lambda tau: contraction(tau, True), (tau,), (jnp.float32(1.0),))[1]
-        whole = jax.jvp(lambda tau: contraction(tau, False), (tau,), (jnp.float32(1.0),))[1]
+        found, whole = (jax.jvp(functools.partial(contraction, cut=cut), (tau,), (jnp.float32(1.0),))[1]
+                        for cut in (True, False))
         np.testing.assert_array_equal(found, whole, err_msg=f"knot {knot}")
 
 
@@ -77,16 +77,23 @@ def test_a_refined_querys_time_derivative_outside_training_is_trainings():
     from dew.nn.protocols import REFINEMENT
 
     model = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(5), adapter_rank=2)))
-    variables, tokens = moved_draw(model)(0)
-    walk = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
-    point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.5))
 
-    def field(tau, train: bool):
-        return model.apply(variables, walk["anchor"][0], point, tau, tokens, train=train, method="refined")
+    def tangent(model, *, train: bool):
+        def at(variables, tokens):
+            walk = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+            point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.5))
 
-    tangents = [jax.jvp(functools.partial(field, train=train), (jnp.float32(0.5),), (jnp.float32(1.0),))[1]
-                for train in (False, True)]
-    np.testing.assert_allclose(tangents[0], tangents[1], rtol=1e-5, atol=1e-5)
+            def field(tau):
+                return model.apply(variables, walk["anchor"][0], point, tau, tokens, train=train,
+                                   method="refined")
+
+            return jax.jvp(field, (0.5,), (1.0,))[1]
+
+        return jax.jit(at)
+
+    assert_as_exact(tangent(model, train=False), dew_path(tangent(model, train=True)), moved_draw(model),
+                    "a refined query's time derivative", seeds=8,
+                    truth_fn=tangent(model.clone(dtype=jnp.float64), train=True))
 
 
 @pytest.mark.parametrize("rule", [
