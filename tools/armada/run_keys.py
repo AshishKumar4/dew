@@ -413,20 +413,32 @@ def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
     return baseline_key(commit, python, place, held)
 
 
+HELD_TO_MAIN = "DEW_OUTBOX_PREPARES"
+"""Set where the controller that plans publishes a kept prepare's baseline from main's: a plan then keeps a
+prepare unchanged since main (`has_prepare_baseline`), as one that publishes none never may."""
+
+
 def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str, *,
-                         until: float | None = None) -> bool:
-    """A reused prepare can consume this commit's own baseline; it cannot establish one."""
+                         until: float | None = None, mains: bool = False) -> bool:
+    """Whether the cells a reused prepare's `row` left unprepared are this commit's baseline, or with `mains`,
+    where it has none, main's (`mainline`), which the controller then publishes for this commit from main's
+    own, checked again (`HELD_TO_MAIN`): a reused prepare establishes none itself."""
     commit = head_commit()
     if commit is None:  # no commit baseline is required outside a checkout
         return True
     if not isinstance(row.get("unprepared"), list):
         return False
-    try:
-        baseline = recorded(baseline_key(commit, python, place, held), token, until=until)
-    except ValueError:  # a malformed baseline establishes no cells
-        return False
-    return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
-            and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
+    for each in (commit, records.mainline() if mains else None):
+        if each is None:
+            continue
+        try:
+            baseline = recorded(baseline_key(each, python, place, held), token, until=until)
+        except ValueError:  # a malformed baseline establishes no cells
+            return False
+        if baseline is not None:
+            return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
+                    and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
+    return False
 
 
 def baselined(python: str, place: str, held: str, ran: dict, *, green: str | None = None) -> bool:
@@ -959,11 +971,12 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
          since: float) -> tuple[list[dict], collections.Counter[str]]:
     """Take what another host's runs of this commit's rows came to, as their own tasks would have. Each red,
     of which `left` holds the row and its Python alone, ends its row's epoch on every class a lookup reads
-    (`classes`). Each green (`left_ran`) is recorded on that host's class: its inputs digested here, but those
-    only that host could tell. One that shared other inputs than this checkout's rows (`shared`, by Python) or
-    ran on others beside its code is not, nor one whose epoch cannot be read or began after `since`, the time
-    of its plan, as a red of it may have begun that. Returns the reds' rows, with what they ask of trainci's
-    outbox (`requested`), and how many greens were kept, and how many not, by why."""
+    (`classes`). Each green (`left_ran`) is recorded on that host's class and named the commit's
+    (`main_key`): its inputs digested here, but those only that host could tell. One that shared other inputs
+    than this checkout's rows (`shared`, by Python) or ran on others beside its code is not, nor one whose
+    epoch cannot be read or began after `since`, the time of its plan, as a red of it may have begun that.
+    Returns the reds' rows, with what they ask of trainci's outbox (`requested`), and how many greens were
+    kept, and how many not, by why."""
     token, reading = os.environ["DEW_XLA_CACHE_TOKEN"], Reading()
     commons = {python: shared(python) for python in {each["python"] for each in left}}
     greens, reds = [], []
@@ -996,6 +1009,10 @@ def keep(left: Sequence[Mapping], shared: Callable[[str], str], classes: Sequenc
         if getattr(current, "at", 0.0) > since:  # One begun here just now is a bare name.
             return "an epoch begun since its plan"
         _, green = recorded_run(python, row_, run, key, each["class"], common, current, token, None)
+        if green and (commit := head_commit()):
+            # Whatever run of the row a later tree records, a plan on this commit finds this one by it.
+            named = main_key(commit, python, row_["name"], each["class"])
+            written(named, token, json.dumps({"key": key}).encode())
         return "kept" if green else "not written"
 
     try:

@@ -74,7 +74,7 @@ from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmas
 from dew.interop.sources import SourceReference
 from dew.interop.weights import Storage, decoding_storage
 from dew.layout import laid_coordinates, token_positions, token_validity
-from dew.nn.backbones.layer_names import scanned_store
+from dew.nn.backbones.layer_names import scanned_store, stacked_by_stage
 from dew.nn.host_memory import fetched_with_layers
 from dew.nn.inputs import (
     Media,
@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from dew.distributed.host import HostPlacement
     from dew.distributed.placement import Layout, MeshSpec
     from dew.interop.decoder_parts import MaskedWalk
+    from dew.nn.backbones.decoder_stages import Stacking
     from dew.objectives.base import Objective
     from dew.quantization import Quantization
     from dew.registry import ModelConfig
@@ -447,10 +448,13 @@ class SavedRun:
         pins = _records.retired_kernels(named_fields(recorded, "kernels"))
         return tuple(sorted((choice, named(kernel, f"kernels.{choice}")) for choice, kernel in pins.items()))
 
-    def formed[TaskT](self, task: TaskT) -> TaskT:
-        """`task`, built from this run (`from_saved`), under the numerics its step trained in and the kernels
-        it pinned where it traces under them (`InItsForm`); a task of another class reads `precision`
-        itself."""
+    def formed[TaskT](self, built: Callable[[], TaskT]) -> TaskT:
+        """The task `built` makes from this run (`from_saved`), under the numerics its step trained in and the
+        kernels it pinned where it traces under them (`InItsForm`); a task of another class reads `precision`
+        itself. The pins hold as it is built, for a load lays the weights it owns out as the kernels its
+        calls trace under read them (`decoder_stages.decoding`, row 20000)."""
+        with pinned_kernels(self.kernels):
+            task = built()
         if not isinstance(task, InItsForm) or (task.precision, task.kernels) == (self.precision,
                                                                                   self.kernels):
             return task
@@ -733,16 +737,19 @@ class InItsForm:
               else generation.run_precision(self.precision)):
             yield
 
-    @contextlib.contextmanager
-    def pinned(self) -> Iterator[None]:
-        """The block its run's kernel pins hold in (`kernels`), a choice the caller names in a block of its
-        own (`dew.kernels.use`) standing over its run's: what a server made from it is made under too
-        (`dew.inference.serving.Server.from_task`)."""
-        from dew import _cache
+    def pinned(self) -> contextlib.AbstractContextManager[None]:
+        """The block its run's kernel pins hold in (`pinned_kernels`): what a server made from it is made
+        under too (`dew.inference.serving.Server.from_task`)."""
+        return pinned_kernels(self.kernels)
 
-        named = dict(_cache.KERNEL_CHOICES.value)
-        with generation.chosen(**{choice: kernel for choice, kernel in self.kernels if choice not in named}):
-            yield
+
+def pinned_kernels(kernels: Iterable[tuple[str, str]]) -> contextlib.AbstractContextManager[None]:
+    """The block a run's kernel pins `kernels` hold in (`SavedRun.kernels`), a choice the caller names in a
+    block of its own (`dew.kernels.use`) standing over its run's."""
+    from dew import _cache
+
+    named = dict(_cache.KERNEL_CHOICES.value)
+    return generation.chosen(**{choice: kernel for choice, kernel in kernels if choice not in named})
 
 
 def traced_in_its_form[TaskT: InItsForm, **P, R](
@@ -864,8 +871,8 @@ class SavedRunTask:
         record may import, and the sources whose own code its load may run (a media processor's,
         `dew.registry.trusts_source`), as `trust_remote_code` does in transformers."""
         run = SavedRun.pinned(directory, step, trust, mesh=mesh, layout=layout)
-        return run.formed(cls.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-                                         param_dtype=param_dtype))
+        return run.formed(lambda: cls.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
+                                                 param_dtype=param_dtype))
 
 
 _EARLIER_AUTOENCODERS = {
@@ -1727,15 +1734,17 @@ def _saved_processor(settings: TaskSettings, config: ModelConfig, run: str) -> P
     return RunProcessor(tokenizer_for(settings.tokenizer, files=settings.tokenizer_files, held=run))
 
 
-def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> Variables:
+def resident(model: nn.Module, variables: Variables, *, split: bool = False,
+             layout: Stacking | None = None) -> Variables:
     """`variables` as decoding reads them (`decoding_storage`), each leaf held in host memory, as
     `Pretrained.load(on_host=True)` returns them, cast on the host and then placed on the device once:
     replicated on the mesh the tree's arrays sit on, or committed to this process's default device as it
     is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
     moving them. A task's generations and a server's steps read their weights so, where a host leaf would
     be copied to the device again at each call. A host store held a layer at a time has each run of like
-    layers stacked on the host, as its decode's scan reads it, stacked by stage (`layer_names.scanned_store`,
-    `decoder_stages.decoding`), its projections packed in those banks alone (`projections.packed_owned`), and
+    layers its decode scans, a looped decoder's or where the run names the scan, stacked on the host as that
+    scan reads it, by stage (`layer_names.scanned_store`, `decoder_stages.decoding`), its projections packed
+    in those banks alone (`projections.packed_owned`), and
     the devices hold the one copy placed: each step reads its runs where they lie, where a scanned run's
     layers were stacked into its bank at each call (row 14219). A borrowed store already on the devices (a
     jitted init's) keeps every array its caller holds, and its layers run apart, each read where it lies:
@@ -1762,9 +1771,7 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
         return held(stored)
     from dew.nn.backbones import decoder_stages
 
-    on_host = all(isinstance(leaf, np.ndarray | np.generic) for leaf in jax.tree.leaves(
-        stored.get('params', {})))
-    with decoder_stages.decoding() if on_host else contextlib.nullcontext():
+    with decoder_stages.decoding(model, _layout(model, variables, split=split) if layout is None else layout):
         scanned = scanned_store(model, stored)
     if scanned is not stored:
         scanned = packed_owned(model, scanned, banks=True)
@@ -1793,11 +1800,16 @@ class _Held:
     copy its generations and a server's steps read (`placed`), a load's placed
     as it restores (`_NativeTextTask._restored`), any other placed at the first of them (`resident`), once
     for every copy, which each copy otherwise placed again (a run of a per-layer device store stacked into
-    banks of its own)."""
+    banks of its own). Calls that read the weights in different layouts (`_layout`) read a copy each: the
+    first call's layout served them all, so a server under a named layer scan, of a task that had drawn
+    without it, stacked its runs again in every step (row 20001)."""
 
     def __init__(self, model: nn.Module, variables: Variables, *, split: bool = False,
-                 placed: Variables | None = None, restored: _Restored | None = None) -> None:
-        self.model, self.variables, self.split, self._placed = model, variables, split, placed
+                 placed: dict[Stacking, Variables] | None = None,
+                 restored: _Restored | None = None) -> None:
+        self.model, self.variables, self.split = model, variables, split
+        self._placed = {} if placed is None else placed
+        """The device copies placed, by the layout each is laid out in (`_layout`)."""
         self.restored = restored
         """How a load placed the device copy apart from the tree it holds on the host, its run's saved
         weights wider than it decodes from (`_NativeTextTask._restored`); None where the device copy is the
@@ -1807,36 +1819,66 @@ class _Held:
         """The weights held over `model`: their placement and split shared where `model` is this one but
         for its cache layout (`Layered.with_kv_cache`: a harness's offloaded cache), which reads the same
         device copy. A load's host-held weights (`restored`) are held over any other model with the device
-        copy they were placed at where `model` decodes from the same storage (a model of other logits'
-        scaling), else placed again for it at the storage it decodes from, on the load's mesh and layout;
-        any other tree is held anew."""
+        copies placed of them where `model` decodes from the same storage and stacks the same runs
+        (`decoder_stages.runs`: a model of other logits' scaling, or of another count of passes), else placed
+        again for it at the storage it decodes from, on the load's mesh and layout. Any other tree is held
+        anew; one that lies stacked in runs `model` does not read, in its own, one copy as a load's is."""
         if isinstance(model, Layered) and isinstance(self.model, Layered) and (
                 model.with_kv_cache(self.model.kv_cache) == self.model):
             return _Held(model, self.variables, split=self.split, placed=self._placed, restored=self.restored)
+        from dew.nn.backbones.decoder_stages import runs
+        from dew.nn.backbones.layer_names import stored_layers
+
+        layered = stored_layers(self.model, self.variables, lazily=True)
+        alike = runs(model, layered) == runs(self.model, layered)
         if self.restored is not None:
             served = Storage.decoded(model, self.restored.saved.param_dtype)
-            same = served == self.restored.served
+            same = served == self.restored.served and alike
             return _Held(model, self.variables, split=self.split, placed=self._placed if same else None,
                          restored=dataclasses.replace(self.restored, served=served))
-        return _Held(model, self.variables, split=self.split)
+        if alike or self.split or layered is self.variables:
+            return _Held(model, self.variables, split=self.split)
+        # Stacked in other runs: cut back onto its layers by the model that stacked it, and laid out for this
+        # one as a load is. A layer outside those runs is still the array the tree held.
+        cut = stored_layers(self.model, self.variables)
+        return _Held(model, _whole(staged_owned(model, cut, borrowed=self.variables)))
 
     @property
     def placed(self) -> Variables:
         """The tree held as its model decodes from it, on the devices, whole and frozen as the tree held is
         (`_whole`), so a program over either traces one structure: a load's placed from the host weights it
         holds, where it placed them (`restored`), any other from the tree held (`resident`)."""
-        if self._placed is None:
-            self._placed = (self.restored.placed(self.variables) if self.restored is not None
-                            else _whole(resident(self.model, self.variables, split=self.split)))
-        return self._placed
+        layout = _layout(self.model, self.variables, split=self.split)
+        if layout not in self._placed:
+            self._placed[layout] = (
+                self.restored.placed(self.model, self.variables, layout) if self.restored is not None else
+                _whole(resident(self.model, self.variables, split=self.split, layout=layout)))
+        return self._placed[layout]
 
     @property
     def mesh(self) -> Mesh | None:
         """The mesh the device copy lies on (`placed`), read without placing it: a load's, where it places
         it (`restored`), else the tree's own, a host tree's none (placed on the default device)."""
-        if self._placed is None and self.restored is not None:
+        if not self._placed and self.restored is not None:
             return self.restored.placement.mesh
-        return mesh_of(self.variables if self._placed is None else self._placed)
+        return mesh_of(next(iter(self._placed.values()), self.variables))
+
+
+def _layout(model: nn.Module, variables: Variables, *, split: bool = False) -> Stacking:
+    """The layout a decode of `model` over `variables` reads here, settled once for what lays them out
+    (`resident`, `_Restored.placed`) and what holds the copy (`_Held`): as they lie where no copy of them is
+    laid out, a `split` tree's or one whose layers are fetched, or a stacked one's on the devices; a store's
+    lent there; else a decode's own (`decoder_stages.stacking`)."""
+    from dew.nn.backbones import decoder_stages
+
+    params = variables.get('params', {})
+    if split or training_split(variables) or fetched_with_layers(params):
+        return decoder_stages.Stacking()
+    if all(isinstance(leaf, np.ndarray | np.generic) for leaf in jax.tree.leaves(params)):
+        return decoder_stages.stacking(model)
+    if stacked_by_stage(params):
+        return decoder_stages.Stacking(layers=True)
+    return decoder_stages.stacking(model, lent=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1845,19 +1887,19 @@ class _Restored:
     (`_NativeTextTask._restored`): the storage it read them onto the host in (`saved`), the one its device
     copy holds them in (`served`), where it placed it (`placement`, resolved off its run as it loaded at the
     run's own paths and collections and projected with the host weights' tree, `SavedRun.placement`), and
-    how the task owns a copy (`owned`: its projections packed, its runs stacked); a copy placed again, at
-    another storage (`_Held.over`), reads nothing but the host weights and these, each leaf where the load's
-    own was placed."""
+    how a task owns a copy (`owned`: its projections packed, its model's runs stacked as a layout says); a
+    copy placed again, for another model (`_Held.over`) or in another layout, reads nothing but the host
+    weights and these, each leaf where the load's own was placed."""
 
     saved: Storage
     served: Storage
     placement: HostPlacement
-    owned: Callable[[Variables], Variables]
+    owned: Callable[[nn.Module, Variables, Stacking], Variables]
 
-    def placed(self, host: Variables) -> Variables:
-        """The task's device copy of the `host` weights it holds, at the storage it serves (`served`), placed
-        and owned as its load placed and owned its own."""
-        return self.owned(self.placement.place(thaw(host), dtypes=read_dtypes(self.served)))
+    def placed(self, model: nn.Module, host: Variables, layout: Stacking) -> Variables:
+        """The device copy of the `host` weights a task over `model` holds, at the storage it serves
+        (`served`), placed and owned as the load placed and owned its own, in `layout`."""
+        return self.owned(model, self.placement.place(thaw(host), dtypes=read_dtypes(self.served)), layout)
 
 
 _UNHELD: Any = object()
@@ -1919,7 +1961,10 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         # whole (`_whole`); a copy over the same model and tree (`replace`) holds them as its source does
         # (`_Held`). A frozen dataclass's field is written through `object.__setattr__`.
         if self._held.variables is self.variables and self._held.model is not self.model:
-            object.__setattr__(self, "_held", self._held.over(self.model))
+            with self.pinned():
+                held = self._held.over(self.model)
+            object.__setattr__(self, "_held", held)
+            object.__setattr__(self, "variables", held.variables)
         elif self._held.variables is not self.variables:
             held = _Held(self.model, _whole(self.variables), split=training_split(self.variables))
             object.__setattr__(self, "variables", held.variables)
@@ -1931,8 +1976,10 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         on the devices: `variables` as it decodes from them (`resident`), placed at the first of them, once
         for every copy of the task over them (`_Held`). A loaded task's are its `variables` themselves, but
         where its run saved them wider than it decodes (`_restored`); host weights stay on the host in
-        `variables`, where an export, an adapter and a quantization read them."""
-        return self._held.placed
+        `variables`, where an export, an adapter and a quantization read them. Under its run's kernel pins
+        (`pinned`), as its calls trace."""
+        with self.pinned():
+            return self._held.placed
 
     @property
     def mesh(self) -> Mesh | None:
@@ -1945,7 +1992,7 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         """The tree a server reloaded with this task's weights takes (`Server.reload`): a load's device copy
         where its run's saved weights are held apart on the host (`placed`), else `variables`, which a server
         places as it reloads them."""
-        return self._held.placed if self._held.restored else self.variables
+        return self.placed if self._held.restored else self.variables
 
     @property
     def borrowed(self) -> bool:
@@ -1994,22 +2041,27 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
         copy itself."""
         saved = Storage.asked(param_dtype) or Storage()
         served = Storage.decoded(self.model, saved.param_dtype)
-        def owned(variables: Variables) -> Variables:
+        from dew.nn.backbones.decoder_stages import stacking
+
+        def owned(model: nn.Module, variables: Variables, stacks: Stacking) -> Variables:
             # A run's tree split for training is read whole, as the task holds it.
-            return _whole(staged_owned(stored, packed_owned(stored, thaw(variables))))
+            return _whole(staged_owned(model, packed_owned(stored, thaw(variables)), layout=stacks))
 
         # Read once: onto the host at the saved storage, the device copy placed from it where the load
         # places it, read off the run with it, where the served storage narrows a parameter; else straight
         # onto the devices.
         if not _narrowed(run.stored(ema=ema), served, saved):
-            placed = owned(run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served))
-            return replace(self, variables=placed, _held=_Held(self.model, placed, placed=placed))
+            placed = owned(self.model, run.variables(ema=ema, mesh=mesh, layout=layout, param_dtype=served),
+                           stacking(self.model))
+            return replace(self, variables=placed,
+                           _held=_Held(self.model, placed, placed={_layout(self.model, placed): placed}))
         host = _whole(run.variables(ema=ema, param_dtype=saved, on_host=True))
         # Placed by the run's own paths and collections, its frozen leaves where its frozen collection keeps
         # them (`Layout.frozen_whole`), merged with them as the host weights held whole are (`_whole`).
         restored = _Restored(saved, served, run.placement(mesh=mesh, layout=layout).projected(thaw), owned)
-        return replace(self, variables=host, _held=_Held(self.model, host, placed=restored.placed(host),
-                                                          restored=restored))
+        read = stacking(self.model)
+        return replace(self, variables=host, _held=_Held(
+            self.model, host, placed={read: restored.placed(self.model, host, read)}, restored=restored))
 
     def _decoded[GenerationT: (Generation, CanvasGeneration)](self, generated: GenerationT) -> GenerationT:
         """`generated` carrying the processor's row decoder, or none without a processor."""
@@ -2162,7 +2214,8 @@ class TextGeneration(_NativeTextTask):
         model, variables = quantize_saved_for_serving(self.model, layered, saved, spec, inputs.tokens,
                                                       **inputs.kwargs())
         if layered is not served:
-            variables = staged_owned(model, variables, borrowed=served)
+            with self.pinned():
+                variables = staged_owned(model, variables, borrowed=served)
         return replace(self, model=model, variables=variables)
 
     @classmethod

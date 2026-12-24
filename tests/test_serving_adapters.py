@@ -75,27 +75,46 @@ def test_a_speculating_server_over_an_adapter_set_reseeds_its_depths_under_each_
 
 
 @pytest.mark.parametrize("media", [False, True], ids=["a decoder", "a media model"])
-def test_a_decode_stacks_no_layers_an_adapter_set_scales_apart(media):
-    """A model of two layers, a decoder or a media model around one, under a set of two adapters at one rank,
-    each adapting one layer: laid out for a decode, its logits are to the bit what it computes over its layers
-    held apart, under each row's adapter. A media model's decoder was asked apart from the adapter, which
-    names it from the whole model: it stacked the two, which its forward then ran apart."""
+@pytest.mark.parametrize(("layers", "modules", "stacked", "loaded"), [
+    (1, ("eh_proj", "eh_proj"), True, False), (1, ("mtp_0.eh_proj", "mtp_1.eh_proj"), False, False),
+    (1, ("mtp_0.eh_proj", "mtp_1.eh_proj"), False, True),
+    (2, ("layers_0.self_attn.q_proj", "layers_1.self_attn.q_proj"), True, False)],
+    ids=["every depth", "a depth each", "a depth each, loaded", "a layer each"])
+def test_a_decode_stacks_an_adapter_sets_layers_and_depths_only_where_it_scales_them_alike(
+        media, layers, modules, stacked, loaded):
+    """A model of two prediction depths, a decoder or a media model around one, under a set of two adapters:
+    each adapting both depths, one depth each, or one layer each, at one rank. Laid out for a scanned decode,
+    its depths are one run where its adapters scale them alike, and its logits and each depth's draft are to
+    the bit what it computes held apart, under each row's adapter. A loop over depths adapted apart ran both
+    at the first's scales, which no store holds, and drafted worse in silence; a media model's decoder was
+    asked apart from the adapter, which names it from the whole model. Where the set is made over a store
+    a decode was `loaded` into, its depths stacked already, those adapted a depth each run apart over it."""
     from dew.lora import AdapterSet
     from dew.nn.backbones.decoder_stages import decoding
-    from dew.nn.backbones.layer_names import scanned_store
+    from dew.nn.backbones.layer_names import scanned_store, stacks_depths
+    from dew.nn.kernels import generation
     from dew.nn.multimodal import MultimodalTransformer
 
-    text = decoder().clone(max_seq_len=32, num_layers=2)
+    text = decoder().clone(max_seq_len=32, num_layers=layers, num_nextn_predict_layers=2)
     model = MultimodalTransformer(text, None, None, family="gemma3", image_token_id=None) if media else text
     tokens = jnp.asarray([[1, 2, 3, 4], [5, 6, 7, 8]], jnp.int32)
     params = nn.unbox(jax.jit(model.init)(jax.random.key(0), tokens[:1]))
-    adapters = AdapterSet.of({name: drawn_adapter(model, params, f"layers_{key}.self_attn.q_proj", key + 1)
-                              for key, name in enumerate("ab")})
-    with decoding():
+
+    def adapted(base):
+        return AdapterSet.of({name: drawn_adapter(model, base, module, key)
+                              for key, (name, module) in enumerate(zip("ab", modules, strict=True), start=1)})
+    apart = adapted(params)
+    with generation.chosen(layer_scan="scanned"), decoding(model):
+        adapters = adapted(scanned_store(model, params)) if loaded else apart
         served = scanned_store(adapters.model, adapters.variables)
-    ours, theirs = (adapters.model.apply(held, tokens, adapters=jnp.asarray([0, 1]))
-                    for held in (served, adapters.variables))
-    np.testing.assert_array_equal(ours, theirs)
+    assert stacks_depths(served, 2) == stacked
+    hidden, rows = jax.random.normal(jax.random.key(3), (2, 3, model.emb_features)), jnp.asarray([0, 1])
+
+    def computed(held):
+        return adapters.model.apply(held, tokens, adapters=rows), [
+            adapters.model.apply(held, hidden, tokens[:, 1:], depth=depth, adapters=rows, method="mtp_step")
+            for depth in range(2)]
+    jax.tree.map(np.testing.assert_array_equal, computed(served), computed(apart.variables))
 
 
 @attending("reference")

@@ -32,6 +32,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding
 from dew import communicators
 from dew._cache import outside_pricing
 from dew._devices import (
+    attached,
     device_memory,
     gpu_free_bytes,
     pool_at,
@@ -47,7 +48,7 @@ from dew.distributed.placement import parameter_axes
 from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
-from dew.nn.kernels.generation import backend, device_generation, gpu_target
+from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
@@ -98,6 +99,7 @@ COLLECTIVES = {
     'xla_disable_hlo_passes': 'rematerialization',
     'xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes': -1,
     'xla_while_loop_all_reduce_dus_code_motion_max_size_bytes': 1 << 30,
+    'xla_gpu_enable_while_loop_reduce_scatter_code_motion': True,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
 each collective with compute, loops pipeline theirs where the plan's place compiles at XLA's effort
@@ -119,7 +121,10 @@ twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_paralle
 A loop storing each trip's all-reduced gradient (a scanned layer's replicated scale's, written into the
 scan's stacked output) reduces the stack once after it, up to 1 GiB of it (XLA's all-reduce code motion,
 whose default of 10 KiB kept a [2560] scale's two trips inside): on 8 x B300 a 4B looped hybrid's sharded
-step moved 51 of them out of its layers' scans (row 16816)."""
+step moved 51 of them out of its layers' scans (row 16816). A loop summing each trip's reduce-scattered
+gradient into its carry (a sharded weight a looped block's every pass reads) reduce-scatters the sum once
+after it (the same code motion's reduce-scatters, off by XLA's default): a K=4 looped MoE step on 2 x H100
+ran twice its reduce-scatters, one a pass (row 19914)."""
 
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
@@ -193,9 +198,19 @@ def layer_gathers(objective, variables: Variables, devices: int, *,
     return gathered_layer_bytes(objective, variables, copies=copies) if collects(devices) else None
 
 
+def xla_gpu() -> bool:
+    """Whether XLA's GPU compiler compiles the step (`generation.xla_lowers`): the one reader of the XLA
+    options a step's plan takes (`step_compiler_options`), its effort (`pipelines`) and the places its
+    ladder asks under them (`FitSearch.own_defaults`). Rime's PJRT plugin reads none of them
+    (rime-pjrt's `Options::read`), so a step it compiles takes none and its ladder asks no place apart by
+    them, where each was another compile of the same plan."""
+    return backend() == 'gpu' and xla_lowers()
+
+
 def collects(devices: int) -> bool:
-    """Whether a step over `devices` takes the collective options (`COLLECTIVES`): a GPU's over several."""
-    return backend() == 'gpu' and devices > 1
+    """Whether a step over `devices` takes the collective options (`COLLECTIVES`): XLA's GPU compiler's
+    (`xla_gpu`) over several."""
+    return xla_gpu() and devices > 1
 
 
 def pipelines(devices: int) -> bool:
@@ -276,14 +291,15 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
     small = tokens <= 128
-    if (backend() == 'gpu' and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
+    xla = xla_gpu()
+    if (xla and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
             and not gpu_target(generation).dot_merger and not (frozen and small)):
         options['xla_gpu_dot_merger_threshold_mb'] = 0
-    if (backend() == 'gpu' and _uses_host_offload(objective)
+    if (xla and _uses_host_offload(objective)
             and xla_flag('xla_gpu_enable_pipelined_host_offloading') is None):
         options['xla_gpu_enable_pipelined_host_offloading'] = True
     modules = [entry.module for entry in objective.program_key()]
-    if (not gpu_target(generation).triton_gemm_fusions
+    if (xla_lowers() and not gpu_target(generation).triton_gemm_fusions
             and xla_flag('xla_gpu_enable_triton_gemm') is None
             and modules and not any(isinstance(module, TritonGemm) and module.keeps_triton_gemm
                                     for module in modules)):
@@ -310,7 +326,7 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
                         refusals: list[Exception], *, relower: Callable[[], jax.stages.Lowered],
                         first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
     """Return `program` compiled under `options`, or None if XLA refuses it for device memory
-    (`compiling.out_of_device_memory`).
+    (`compiling.OutOfDeviceMemory`).
 
     It compiles through the kernel templates' reports (`compiling.compiled`): where a launch's kernel
     spills, its config is refused and the step lowered afresh (`relower`), its derivation taking the
@@ -328,10 +344,8 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     try:
         return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
-    except jax.errors.JaxRuntimeError as error:
-        if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
-            raise
-        _log.info("XLA refused the step for memory: %s", str(error))
+    except compiling.OutOfDeviceMemory as error:
+        _log.info("the step's compiler refused it for memory: %s", str(error))
         refusals.append(error)
         return None
 
@@ -487,7 +501,7 @@ def peak_memory_gib() -> float | None:
     backends and allocators without peak_bytes_in_use report nothing.
     """
     peaks = [stats['peak_bytes_in_use'] for device in jax.local_devices()
-             if (stats := device.memory_stats()) is not None and 'peak_bytes_in_use' in stats]
+             if 'peak_bytes_in_use' in (stats := device_memory(device))]
     return max(peaks) / 1024 ** 3 if peaks else None
 
 
@@ -579,7 +593,7 @@ def first_run_failed(error: BaseException, step: int, fitted: JSON,
     raised it, at its own wait (`first_run`) or at a program's that waits on it before
     (`dew.communicators.called`)."""
     now: list[JSON] = [{"id": device.id, "outside": outside_pool(device),
-                        **{key: value for key, value in (device.memory_stats() or {}).items()
+                        **{key: value for key, value in device_memory(device).items()
                            if key in ('bytes_in_use', 'pool_bytes', 'largest_free_block_bytes')}}
                        for device in local_devices(mesh)]
     return FirstRunFailed(step, error, fitted, now)
@@ -621,7 +635,7 @@ def noted_outside(mesh: Mesh, after: str) -> None:
 def outside_pool(device) -> int | None:
     """The bytes free on a GPU of this process outside XLA's pool, as its CUDA driver reports them
     (`gpu_free_bytes`), every process's allocations counted; None for any other device."""
-    if device.platform != 'gpu' or device not in jax.local_devices():
+    if device.platform != 'gpu' or not attached(device):
         return None
     return gpu_free_bytes(device.local_hardware_id)
 
@@ -1539,10 +1553,9 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
     the memory stated for them (`compile_only`), at the share their loading run takes."""
     limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
-    attached = set(jax.local_devices())
     # Devices this process does not attach plan at the share their loading run states (`stated_share`).
     shares = [pool_share() if (share := stated_share(device)) is None else share
-              for device in devices if device not in attached]
+              for device in devices if not attached(device)]
     stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
     return {"limit": min(limits, default=None), **stated}
 

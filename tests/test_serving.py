@@ -92,6 +92,8 @@ THIRTEEN = tuple(tuple(1 + (at * step + start) % 11 for at in range(13))
                  for start, step in ((0, 1), (3, 2), (7, 5)))
 """Three prompts of three pages and a token, no two of which begin alike."""
 ONE_SLOT = {"slots": 1, "admission": 1}
+SCANNED = {"layer_scan": "scanned"}
+"""A flow's layers stacked, against each request's own draw, whose layers run apart (`drawn_alone`)."""
 FLOWS = {
     # Speculative rows: prompts in pieces, prefixes read from pages, or both, as a whole prefill leaves its
     # drafter's keys and states.
@@ -100,7 +102,7 @@ FLOWS = {
     "pieces, prepared for none": Flow("depths", ((((*SHARED, 9, 4), 12),),), {"cache": PAGES, "chunk": 2},
                                       idle=6),
     "pieces of a token": Flow("depths", (APART[:2],), {"chunk": 1, "cache": unshared(32)}, slots=2),
-    "prefix": Flow("depths", PREFIXED, {"cache": PAGES}, hits=28),
+    "prefix": Flow("depths", PREFIXED, {"cache": PAGES}, hits=28, chosen=SCANNED),
     "prefix, pieces": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 2, "decode_steps": 2}, hits=28,
                            idle=7, prepared=True),
     "recurrent prefix": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=12, idle=3,
@@ -117,7 +119,7 @@ FLOWS = {
         8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
     "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),
     # Prompts prefilled on a mesh of their own, a piece that begins with a page writing behind it.
-    "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28),
+    "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28, chosen=SCANNED),
     "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=12),
     "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
@@ -139,7 +141,8 @@ FLOWS = {
     "tight": Flow("guided", (OUTGROWING,), {"cache": PagedKV(page_size=4, pages=8), "decode_steps": 2},
                   slots=3, preempts=True),
     "tight, drafted": Flow("depths", ((((1, 2, 3, 4, 5, 6, 7), 24), ((1, 2, 3), 24)), OUTGROWING),
-                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg"),
+                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg",
+                           chosen=SCANNED),
     "seated as preempted": Flow("depths", tuple((((1, 2, 3, 4), 14), ((5, 6, 7, 8, 9, 1)[:length], 14))
                                                 for length in range(1, 7)),
                                 {"cache": unshared(26, page_size=1)}, slots=3, preempts=True),
@@ -147,7 +150,7 @@ FLOWS = {
     "to the last slot": Flow("sampled", ((((SHARED * 6)[:64], 1),),), {"cache": unshared(16)}, **ONE_SLOT),
     # A recurrent state kept beside a prefix's pages: where one is kept, by which prompt, and on the host.
     "states": Flow("hybrid", states(TWELVE, (), (9,), (1,), (), (6,)), {"cache": PAGES},
-                   hits=(0, 8, 16, 16, 24, 24)),
+                   hits=(0, 8, 16, 16, 24, 24), chosen=SCANNED),
     "states every page": Flow("hybrid", states(TWELVE, (6,)), {"cache": held(40, prefix_state_every=1)},
                               hits=(0, 4)),
     "states booked twice": Flow("hybrid", (states(TWELVE)[0], states(TWELVE)[0] * 2), {"cache": PAGES},
@@ -172,9 +175,12 @@ FLOWS = {
     # What the weights and the cache are held as.
     "int8 weights": Flow("int8", (SHORT,)), "fp8 weights": Flow("fp8", (SHORT,)),
     "past the default cache": Flow("context", (SHORT,)),
-    "offloaded": Flow("hybrid", (SHORT,), {"cache": DenseKV(KVCache(offloaded=True))}),
+    "offloaded": Flow("hybrid", (SHORT,), {"cache": DenseKV(KVCache(offloaded=True))}, chosen=SCANNED),
     "offloaded, drafted": Flow("depths", (SHORT,), {"cache": PagedKV(
-        layout=KVCache(page_size=16, offloaded=True))}),
+        layout=KVCache(page_size=16, offloaded=True))}, chosen=SCANNED),
+    # Its depths' keys stacked alike on the prefill's mesh, which holds none in host memory, and its own.
+    "apart, offloaded, drafted": Flow("depths", (SHORT,), {"chunk": 5, "cache": PagedKV(
+        layout=KVCache(page_size=16, offloaded=True))}, apart=True, chosen=SCANNED),
 }
 """Each flow, by what it is there for."""
 

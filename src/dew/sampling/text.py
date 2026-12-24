@@ -51,6 +51,7 @@ from dew.layout import (
     valid_order,
     with_validity,
 )
+from dew.nn.backbones.layer_names import Depth, stacks_depths
 from dew.nn.block_draft import VISITS_SKIPPED, CheckedPasses
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import answering as program, collected
@@ -856,7 +857,6 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     def advance(state: DecoderState, token: jax.Array, active: jax.Array) -> DecoderState:
         return run(state, token[:, None], active[:, None])[0]
 
-
     loop = model.loop if isinstance(model, Looped) else None
     regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None,
                                   looped=loop is not None)
@@ -871,7 +871,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     elif not depths or not exposed:
         made = ops()
     else:
-        made = ops(*_drafting(model, params, pad_id), depths, selects=predicts_sparsely(model))
+        made = ops(*_drafting(model, params, pad_id), depths, selects=predicts_sparsely(model),
+                   stacked=stacks_depths(params, depths))
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
 
@@ -999,7 +1000,8 @@ def _drafting(model: nn.Module, params: Variables, pad_id: int):
     """`DecodeOps.propose` and `DecodeOps.embed` over the model's prediction depths."""
     def propose(state: DecoderState, hidden: jax.Array, tokens: jax.Array | None,
                 embeds: jax.Array | None, valid: jax.Array, positions: jax.Array,
-                depth: int, prediction_phase: PredictionPhase) -> tuple[DecoderState, jax.Array, jax.Array]:
+                depth: Depth, prediction_phase: PredictionPhase
+                ) -> tuple[DecoderState, jax.Array, jax.Array]:
         ids = jnp.zeros(valid.shape, jnp.int32) if tokens is None else jnp.where(valid, tokens, pad_id)
         # The step's tokens laid out once (`Coordinates`); multi-axis rotary metadata is not a scalar
         # position, and a depth takes it under its own name.

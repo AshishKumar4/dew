@@ -2020,6 +2020,12 @@ class PoolPrograms(NamedTuple):
     TPU's compiler says so of a program too large for one, a GPU's of a kernel no config of runs in what is
     left. Each by the bytes this process's devices had to give then, which say when it is asked again
     (`Programs.refuses`)."""
+    refused_in: dict[AdmittedSize, int]
+    """The most bytes they had to give as a compile that refused each of those here began."""
+    asked: dict[AdmittedSize, int]
+    """The admitting steps asked for again here (`Programs._asked_again`), none compiled since: the bytes each
+    was refused in, which its compile finds the devices with more than, or waits for (`Programs._gone`). Each
+    pool's own: one that compiles behind the steps takes no turn of the pool they run over."""
     lent: OuterProgram | None
     """The program that lends its rows to a prefill on a mesh of its own (`lending_program`), where the
     server prefills on one."""

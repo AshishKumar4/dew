@@ -1944,10 +1944,11 @@ def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
     """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
     and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import compiling
 
     return (
-        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
+        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, generation.LOWERED_FOR,
         _TracedSelector("dew_reading_picks", _cache.TUNING_READS,
                         lambda raw: None if raw is None else bool(raw)),
         *refusals.price_settings(), *compiling.price_settings(),

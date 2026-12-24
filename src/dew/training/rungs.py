@@ -29,10 +29,10 @@ from jax.sharding import Mesh
 from dew import _cache
 from dew._code import Unscoped, reached, scoped_code, stated_class
 from dew._coordination import agreed_values
-from dew._devices import device_memory
+from dew._devices import FRACTIONS, device_memory, fraction_name
 from dew._records import JSON, json_value, record
 from dew._stated import Unestablished, stated
-from dew.communicators import loaded_program
+from dew.communicators import held as sized_pool, loaded_program
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import compiler_options
 from dew.nn.sharding import trace_context
@@ -84,11 +84,26 @@ def _leaf_identity(leaf, *, device_independent: bool) -> list:
     return [aval, sharding]
 
 
+def _pool_asked(mesh: Mesh) -> list[tuple[str, str]]:
+    """The settings of XLA's memory pool a run asks for on `mesh`'s GPUs, which its plans depend on, its share
+    of each under one name whichever variable names it (`dew._devices.FRACTIONS`); none on other devices,
+    which hold no such pool. A share Dew sized to what this process measured of its own GPUs
+    (`dew.communicators.sized_pool`) is stated by the bound it was sized within: the run's other processes,
+    its next ones and a build for it measure shares of their own."""
+    if next(iter(mesh.devices.flat)).platform != "gpu":
+        return []
+    sized = sized_pool()
+    share = os.environ.get(fraction_name()) if sized is None else str(sized.bound)
+    return sorted([*(("share", held) for held in [share] if held is not None),
+                   *((name, value) for name, value in os.environ.items() if name not in FRACTIONS
+                     and name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR')))])
+
+
 def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                 mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
                 settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
-                gather_rate: float | None = None, target_key: str | None = None,
-                device_independent: bool = False, examples: int | None = None) -> str | None:
+                gather_rate: float | None = None, device_independent: bool = False,
+                examples: int | None = None) -> str | None:
     """Canonical `rime-canon` digest of a step's traced inputs, settings, policy, code closure, and target,
     shared by `rung_key` and `AheadOfTime` pre-trace cache keys (row 18761)."""
     leaves, structure = jax.tree.flatten(arguments)
@@ -97,26 +112,16 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
         _log.info("the step keeps no rung record, its rung decided as it compiles: its objective states no "
                   "trace key")
         return None
-    effective_policy = search_policy() if policy is None else policy
-    if device_independent and effective_policy[-1] is not None:
-        # Normalize `mode`'s `portable` flag as data so canonical compile-ahead (`portable=True`) and live
-        # `handed(ahead)` (`portable=False`) produce the same digest after target validation.
-        gen, interp, _ = effective_policy[-1]
-        effective_policy = (*effective_policy[:-1], (gen, interp, False))
     axis_types = [axis.name for axis in mesh.axis_types] if device_independent else []
     try:
         traced = str(stated([list(modules), list(device), step, structure,
                              [_leaf_identity(leaf, device_independent=device_independent) for leaf in leaves],
-                             trace_context(), configured, effective_policy, gather_rate, axis_types,
-                             examples],
+                             trace_context(), configured, search_policy() if policy is None else policy,
+                             gather_rate, axis_types, examples],
                             "the step a rung record names"))
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", str(unstated))
         return None
-    allocator = [(name, value) for name, value in os.environ.items()
-                 if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR'))]
-    if target_key is None:
-        target_key = generation.target_key()
     try:
         code = _code(settings, [*modules, *device], step)
     except Unestablished as unstated:
@@ -130,19 +135,20 @@ def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], 
         code,
         [int(s) for s in splits],
         mesh_shape,
-        target_key,
+        generation.target_key(),
         runtime_versions,
-        allocator,
+        _pool_asked(mesh),
         remat,
     )
 
 
-def _rung_key_and_record(
+def rung_names(
     modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
     mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
     settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
     gather_rate: float | None = None, examples: int | None = None,
 ) -> tuple[dict[str, JSON], str] | None:
+    """A step's rung key (`rung_key`), and the name its record is kept by; None where nothing states it."""
     digest = step_digest(modules, arguments, splits, mesh, step, remat, settings=settings,
                          device=device, policy=policy, gather_rate=gather_rate, examples=examples)
     if digest is None:
@@ -163,8 +169,8 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
              gather_rate: float | None = None, examples: int | None = None,
              ) -> dict[str, JSON] | None:
     """Identify a search by its program settings, numerical policy, kernel choices and placement."""
-    built = _rung_key_and_record(modules, arguments, splits, mesh, step, remat, settings=settings,
-                                 device=device, policy=policy, gather_rate=gather_rate, examples=examples)
+    built = rung_names(modules, arguments, splits, mesh, step, remat, settings=settings, device=device,
+                       policy=policy, gather_rate=gather_rate, examples=examples)
     return None if built is None else built[0]
 
 
@@ -226,7 +232,7 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
     for another key, a stale or copied file, is a miss its run's rung replaces (`keep_rung`)."""
     def read() -> tuple[Path | None, dict[str, JSON], JSON]:
         directory = rung_records()
-        built = None if directory is None else _rung_key_and_record(
+        built = None if directory is None else rung_names(
             modules, arguments, splits, mesh, step, remat,
             settings=settings, policy=policy, device=device, gather_rate=gather_rate, examples=examples,
         )

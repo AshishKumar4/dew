@@ -4,6 +4,7 @@ their weights, on par from float64 (check 1), and a phased run steps each phase 
 
 import dataclasses
 import itertools
+import shutil
 
 import jax
 import jax.numpy as jnp
@@ -396,8 +397,10 @@ def test_a_phased_runs_later_phase_is_compiled_off_its_loop(monkeypatch, tmp_pat
         with pytest.raises(ValueError):
             phased_params(phased_trainer(looped(), 0, pass_weights={"first": 0.8},
                                          checkpoints=Checkpoints(directory)), tokens)
-        # The resumed run as a process of its own, which plans and compiles its second phase as it resumes.
-        resumed = phased_trainer(looped(), 0, pass_weights=share, checkpoints=Checkpoints(directory))
+        # The resumed run as a process of its own, which plans and compiles its second phase as it resumes:
+        # from a copy of its directory, as a run started again in its own takes the step it kept there.
+        copied = shutil.copytree(directory, tmp_path / "copied")
+        resumed = phased_trainer(looped(), 0, pass_weights=share, checkpoints=Checkpoints(str(copied)))
         planned = phased_params(resumed, tokens)
     assert [probe["ahead"] for probe in resumed.plan["probes"]] == [False]
     for mine, theirs in zip(bits(landed), bits(planned), strict=True):

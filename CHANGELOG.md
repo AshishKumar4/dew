@@ -32,6 +32,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   cursor and page table. Each layer did, a launch or more apiece.
 - A multimodal model or DiffusionGemma under LoRA adapters that differ from layer to layer generates and serves
   over stacked layers. Its layers were stacked as if one adapter covered them all.
+- A server opened under `dew.kernels.use(layer_scan="scanned")` over a task that loaded or drew without it reads
+  a stacked copy of its weights. Each of its steps stacked them again. A run whose record pins the scan loads
+  stacked, in one copy.
+- Under `dew.kernels.use(layer_scan="scanned")`, a server that drafts through several prediction depths compiles
+  one copy of a depth's block for each loop over them. With four depths and blocks of eight, a step held eleven
+  copies, as it still does by default.
 - Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
   place on a GPU. Every decoded token copied every layer's whole cache, and admitting 64 prompts of 512 tokens
   into a cache of 4096 asked for 48 GiB to index the bias.
@@ -46,15 +52,20 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.
   It compiled each of them twice and threw the first away. Its warning names the instruction that moves the
   weight.
-- Generation and serving hold each run of like layers in a step's program once, where every step held every
-  layer apart, so the program a server compiles grows with the pattern that repeats and not with the depth.
-  This covers weights `dew.pipeline` or `from_run` loads, and host arrays. Weights handed in on a device keep
-  running a layer at a time, since stacking them would hold them twice. `dew.kernels.use(layer_scan="plain")`
-  compiles every layer apart as before; training is unchanged.
+- A looped decoder's generation and serving hold each run of like layers in a step's program once, stacked as
+  its weights load, where every step stacked them again. `dew.kernels.use(layer_scan="scanned")` does so for
+  any decoder, so the program a server compiles grows with the pattern that repeats and not with the depth. On a
+  GPU a scan copies each layer's matrices in every step that admits a prompt or runs more than 16 tokens, so
+  other decoders still run a layer at a time by default. This covers weights `dew.pipeline` or `from_run`
+  loads, and host arrays; training is unchanged.
 - A pool whose processes load a remote rollout engine at two versions at once, as threads of each may, is told
   so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
   stamped with the version they had asked for.
 - The `cuda12` and `cuda13` extras no longer install `dew-cutlass`: no kernel of Dew's runs from it.
+- What a server or a training run keeps for its next start is replaced in place, so a full compilation cache or a failed write no
+  longer loses both the old program and the new one. This needs the `replace` of Dew's jax 0.12.2.post41.
+  Machines pinned to an older one (Linux on Arm, a GH200 among them; macOS and Windows) keep nothing for a
+  restart, say so once, and trace a restarted process's programs again.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
@@ -143,6 +154,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   for no other behind them: on a host that compiles one program at a time it queued behind a larger pool's
   steps. Cancelling or preempting a row runs a program compiled with the server, where its first compiled
   three.
+- A training run you resume, or start again in the same checkpoint directory, takes the step its last process
+  compiled, and neither traces nor compiles it: the compilation cache keeps that step for the same run, Dew,
+  packages, devices and settings. A run without checkpoints, a step whose run states no key, and one that runs
+  on the host or under a profile are traced as before.
 - A restarted server, scorer or generation task traces and rewrites no program it ran before, nor the draw a
   checkpoint's load is checked against: the compilation cache keeps each as JAX exports it, beside its
   executable, for the same Dew, packages, device and settings. Programs that hold your own code are traced by

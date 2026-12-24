@@ -44,6 +44,8 @@ from dew.quantization import QUANTIZATION, Quantization, QuantizedClass
 if TYPE_CHECKING:
     from jaxlib._jax import Device
 
+    from dew.nn.backbones.decoder_stages import Stacking
+
 
 def _node(variables: Variables, collection: str, path: Sequence[str]) -> dict:
     node = variables.get(collection, {})
@@ -568,18 +570,19 @@ def packed_like(model: nn.Module, variables: Variables, like: Variables) -> Vari
                                 and group.packed not in _node(whole, "params", group.path)))
 
 
-def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None) -> Variables:
+def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables | None = None,
+                 layout: Stacking | None = None) -> Variables:
     """`variables`, a tree its caller owns and gives up, with each run `model`'s decode scans on one stage
-    (`decoder_stages.decoding`: every run of like layers, unless the run names separate calls) stacked by
-    stage as that scan reads it in place (`layer_names.scanned_store`), through the host (`_banked`), so
-    the devices hold one copy of the weights at most, the host what they have no room for yet, and no call
-    stacks a run again (row 14219: a decode over a store held a layer at a time stacked every run into its
-    bank each step). A bank's rows read as they are read (`StoredRow`), which a quantization leaves as stored,
-    are that bank again; one no run stacks is read where its bank lies (`layer_names.materialized`). A leaf of
-    `borrowed` (the tree a quantization reads, which its task keeps) is never given up: a run holding one
-    stacks where it lies (`layer_names.stacked_rows`). A tree split for training (`dew.batch.freeze`) stays on
-    its layers, its frozen members and their flags held by a layer's paths; a task reads its tree whole
-    (`thaw`) and stacks that."""
+    (`decoder_stages.decoding`: a looped decoder's runs of like layers, or any's where the run names the scan;
+    else as `layout` says) stacked by stage as that scan reads it in place (`layer_names.scanned_store`),
+    through the host (`_banked`), so the devices hold one copy of the weights at most, the host what they have
+    no room for yet, and no call stacks a run again (row 14219: a decode over a store held a layer at a time
+    stacked every run into its bank each step). A bank's rows read as they are read (`StoredRow`), which a
+    quantization leaves as stored, are that bank again; one no run stacks is read where its bank lies
+    (`layer_names.materialized`). A leaf of `borrowed` (the tree a quantization reads, which its task keeps)
+    is never given up: a run holding one stacks where it lies (`layer_names.stacked_rows`). A tree split for
+    training (`dew.batch.freeze`) stays on its layers, its frozen members and their flags held by a layer's
+    paths; a task reads its tree whole (`thaw`) and stacks that."""
     from dew.nn.backbones.decoder_stages import decoding
     from dew.nn.backbones.layer_names import materialized, scanned_store, stacked_rows
 
@@ -591,7 +594,7 @@ def staged_owned(model: nn.Module, variables: Variables, *, borrowed: Variables 
         borrows = any(id(row) in kept for row in rows)
         return stacked_rows(rows, shape) if borrows else _handed_rows(rows, shape)
 
-    with decoding():
+    with decoding(model, layout):
         stored = scanned_store(model, variables, stack=stack)
     leaves, structure = jax.tree.flatten(stored)
     del stored
@@ -723,7 +726,7 @@ def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection
     two (each keyed by its place and its packed name); its runs planned from `planned_from`
     where given (`layer_names.stored_layers`). What an adapter's call splits within it
     (`split_held_groups`)."""
-    from dew.nn.backbones.layer_names import group_layers, stored_layers
+    from dew.nn.backbones.layer_names import group_layers, run_members, stacks, stored_layers
 
     shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), thaw(variables))
     layered = jax.eval_shape(functools.partial(stored_layers, model, planned_from=planned_from), shapes)
@@ -732,14 +735,15 @@ def targeted_groups(model: nn.Module, variables: Variables, targeted: Collection
     for group, _ in _held_sites(model, layered):
         if not any(("params", *group.path, member) in targeted for member in group.members):
             continue
-        at = next((index for index, key in enumerate(group.path) if len(group_layers(key) or ()) == 1), None)
+        at = next((index for index, key in enumerate(group.path)
+                   if run_members(key) is not None and not stacks(key)), None)
         places = [group.path]
-        held_layers = None if at is None else group_layers(group.path[at])
-        if at is not None and held_layers is not None:
-            layer, below = held_layers[0], group.path[at + 1:]
+        member = None if at is None else run_members(group.path[at])
+        if at is not None and member is not None:
+            (prefix, (index, *_)), below = member, group.path[at + 1:]
             staged = _held_node(params, (*group.path[:at], "stages")) or {}
             places += [(*group.path[:at], "stages", name, *below) for name in staged
-                       if layer in (group_layers(name) or ())]
+                       if index in (group_layers(name, prefix) or ())]
         for place in places:
             node = _held_node(params, place)
             if node is not None and isinstance(node.get(group.packed), Mapping):
