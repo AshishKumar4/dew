@@ -162,7 +162,7 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits(gpu: str):
     assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 5 + [(2048, 151936)], shapes
     with generation.chosen(linear_ce="rime"):
         lowered = lowered_for(terms, (states, table, targets), gpu)
-    assert LAUNCHES <= {call.name.split("__")[0] for call in kernel_calls(lowered)}, kernel_calls(lowered)
+    assert {call.name.split("__")[0] for call in kernel_calls(lowered)} >= LAUNCHES, kernel_calls(lowered)
     lowered.compile()
 
 
