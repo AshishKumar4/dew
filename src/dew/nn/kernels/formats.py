@@ -1161,7 +1161,7 @@ class TernaryWeights(_Packed):
         scale = columns_of(self.scale, spans, -1) if held in columned and width != 1 else self.scale
         return dataclasses.replace(self, words=columns_of(self.words, spans, -2), scale=scale)
 
-def unscaled(self, dtype=jnp.bfloat16) -> jax.Array:
+    def unscaled(self, dtype=jnp.bfloat16) -> jax.Array:
         """Decode packed `words` (`[..., width, depth // 16]`) back to `[..., depth, width]` ternary
         `{-1, 0, +1}` in `dtype` (`stage_values`' codes turned)."""
         return jnp.swapaxes(self._codes(dtype), -1, -2)
