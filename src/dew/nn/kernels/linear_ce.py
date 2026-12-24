@@ -32,13 +32,15 @@ class LinearCECase:
     """A head's fused loss as its selector reads it: whether its operands are matching bfloat16 or float16
     (`dtype_ok`), whether its precision is their exact products' with fp32 sums (`exact`), its operands as
     each device's launch reads them (`local`, `_head_plan`'s; None where a mesh splits its contraction or its
-    vocabulary), and why Rime does not run that launch (`declined` of them, asked once and only where the
-    selector weighs it), None where it does."""
+    vocabulary), why Rime does not run that launch (`declined` of them, asked once and only where the
+    selector weighs it), None where it does, and the terms the head computes that Rime's loss does not
+    (`beyond`: an excluded column, a temperature, a column scale or a soft cap)."""
 
     dtype_ok: bool
     exact: bool
     local: tuple | None
     declined: Callable[..., str | None]
+    beyond: tuple[str, ...] = ()
 
     @functools.cached_property
     def refusal(self) -> str | None:
@@ -54,6 +56,10 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
         selection.Requirement(
             "precision", lambda case: case.exact,
             "a precision other than bf16/fp16 exact products with fp32 sums", generation.INHERENT),
+        selection.Requirement(
+            "terms", lambda case: not case.beyond,
+            lambda case: f"Rime's fused loss computes no {', '.join(case.beyond)} of the head",
+            generation.INHERENT),
         selection.Requirement(
             "sharding", lambda case: case.local is not None,
             "a mesh splits the head's contraction or its vocabulary: a device's logits are no row's whole to "
@@ -116,9 +122,10 @@ def _head_plan(x, weight, targets, bias) -> _HeadPlan | None:
 
 
 def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool,
-           plan: _HeadPlan | None) -> generation.Route:
+           plan: _HeadPlan | None, beyond: tuple[str, ...] = ()) -> generation.Route:
     """`LINEAR_CE_OP`'s route for the head, decided unreported (`selection.decided`), Rime's planned at the
-    operands each device's launch reads in `plan` (`_head_plan`, None refusing it)."""
+    operands each device's launch reads in `plan` (`_head_plan`, None refusing it), the head's terms beyond
+    Rime's loss `beyond` (`LinearCECase.beyond`)."""
     from dew._rime import composites as rime
 
     dtype_ok = (jnp.dtype(x.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -126,13 +133,14 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool,
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
                         None if plan is None else plan.local,
-                        lambda *local: rime.declined_here(launch, *_abstract(*local)))
+                        lambda *local: rime.declined_here(launch, *_abstract(*local)), beyond)
     return selection.decided(LINEAR_CE_OP, case)
 
 
 def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None = None, *,
                     precision: jax.lax.PrecisionLike = None, logits: bool = False, best: bool = False,
-                    vocabulary_split: bool = False) -> tuple[jax.Array, ...] | None:
+                    vocabulary_split: bool = False, beyond: tuple[str, ...] = ()
+                    ) -> tuple[jax.Array, ...] | None:
     """The head's fused loss on Rime's launches where `LINEAR_CE_OP` takes it (`_launch`'s outputs: `(loss,
     peak, mass, rest)`, with `best` its rows' predictions, with `logits` the logits it stores after them),
     its route reported and its launches run as the plan it admits says (`_head_plan`: whole, or each device's
@@ -140,10 +148,11 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
     program. A bf16 head (`precision` the `BF16_HEAD` algorithm) rounds each logit to bf16 before its bias
     and softmax, as `chunked._tile_logits` does forward and backward. With `vocabulary_split`, `weight` is
     one device's columns of the rows (`chunked._vocabulary_split`'s shard), refused under `sharding`: its
-    logits are no row's whole to normalize (row 20044)."""
+    logits are no row's whole to normalize (row 20044); `beyond`, the terms the head computes that Rime's loss
+    does not, refused under `terms`."""
     plan = None if vocabulary_split else _head_plan(x, weight, targets, bias)
     route = generation.published(_route(x, weight, targets, bias, precision=precision, logits=logits,
-                                        best=best, plan=plan))
+                                        best=best, plan=plan, beyond=beyond))
     if route.kernel != "rime":
         return None
     assert plan is not None, "a head Rime's selector admits has a plan"

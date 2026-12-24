@@ -492,21 +492,21 @@ def _forward(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int
     # Once, not per token tile: every tile multiplies the same rounded table,
     # and a conversion inside the loop reads the fp32 table once per tile.
     table = table.astype(operands)
-    if (not predict and excluded is None and temperature == 1.0 and columns.scale is None
-            and softcap is None):
-        from dew.nn.kernels import linear_ce
+    from dew.nn.kernels import linear_ce
 
-        # Its selector reads the operands' dtype and a vocabulary shard's columns (`picked`, refused under
-        # `sharding`): an unsupported one keeps this program, or refuses a `linear_ce='rime'` pin (row 20110).
-        ran = linear_ce.fused_linear_ce(
-            flat.astype(operands), table, labels, bias=columns.bias, precision=precision,
-            vocabulary_split=picked)
-        if ran is not None:
-            loss, peak, mass, rests = ran
-            log_z = peak + jnp.log(mass)
-            return ((loss.reshape(targets.shape), None, log_z.reshape(targets.shape)),
-                    (peak.reshape(targets.shape), mass.reshape(targets.shape),
-                     rests.reshape(targets.shape)))
+    # Its selector reads the operands' dtype, a vocabulary shard's columns (`picked`, refused under
+    # `sharding`) and the terms the head computes beyond Rime's loss (refused under `terms`): an unsupported
+    # one keeps this program, or refuses a `linear_ce='rime'` pin (row 20110). Predictions are its launch's
+    # (`best`: each row's first column at its maximum, as `_row_terms` takes them).
+    beyond = tuple(name for name, held in (("excluded column", excluded is not None),
+                                           ("temperature", temperature != 1.0),
+                                           ("column scale", columns.scale is not None),
+                                           ("soft cap", softcap is not None)) if held)
+    ran = linear_ce.fused_linear_ce(flat.astype(operands), table, labels, bias=columns.bias,
+                                    precision=precision, best=predict, vocabulary_split=picked, beyond=beyond)
+    if ran is not None:
+        loss, peak, mass, rests, *best = (value.reshape(targets.shape) for value in ran)
+        return (loss, best[0] if predict else None, peak + jnp.log(mass)), (peak, mass, rests)
 
     def tokens(start, outputs, size):
         states = jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands)

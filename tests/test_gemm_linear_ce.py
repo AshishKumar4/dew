@@ -13,7 +13,7 @@ import pytest
 from generation_support import lowers
 from jax.sharding import PartitionSpec
 from kernel_compile import Expected, lowered_for
-from reference_error import as_given, assert_as_exact
+from reference_error import as_given, assert_as_exact, assert_rows_near
 
 from dew.nn.kernels import generation, linear_ce, selection
 from dew.nn.kernels.lowered import kernel_calls
@@ -26,41 +26,48 @@ LAUNCHES = frozenset({"linear_ce", "linear_ce_merge"})
 merge."""
 
 
-def test_chunked_linear_ce_non_gated_cases_take_existing_path_untouched():
-    """`LINEAR_CE_OP`'s gate, its misses on `chunked._forward`'s XLA path (rows 12136, 12457); an fp32 head,
-    a dtype Rime's fused loss takes none of, refuses a `linear_ce='rime'` pin."""
-    rng = np.random.default_rng(12136)
-    x = jnp.asarray(rng.standard_normal((64, 64)) / 8.0, jnp.bfloat16)
-    w = jnp.asarray(rng.standard_normal((128, 64)) / 8.0, jnp.bfloat16)
-    t = jnp.asarray(rng.integers(0, 128, size=(64,)), jnp.int32)
-    scale = jnp.asarray(rng.uniform(0.8, 1.2, size=(128,)), jnp.float32)
+def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take_it():
+    """`LINEAR_CE_OP`'s gate on `chunked._forward` (rows 12136, 12457): a head's predictions take Rime's fused
+    loss (its launch's `best`, each row's first column at its maximum), its loss, log partitions and
+    predictions the chunked XLA program's for a head of exact logits; an excluded column, a temperature, a
+    column scale or a soft cap, which Rime's loss computes none of, keeps the XLA program unnamed and refuses
+    a `linear_ce='rime'` pin under `terms`, as an fp32 head does under `dtype`."""
+    x, w, t = _drawn_head(12136, 64, 64, 128)
+    scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
+    head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
 
-    cases = [
-        ("predict", x, OutputTable(w, vocab_major=True, precision=chunked.BF16), {"predict": True}),
-        ("excluded", x, OutputTable(w, vocab_major=True, precision=chunked.BF16),
-         {"predict": False, "excluded": 0}),
-        ("temperature", x, OutputTable(w, vocab_major=True, precision=chunked.BF16),
-         {"predict": False, "temperature": 2.0}),
-        ("scaled", x, OutputTable(w, vocab_major=True, scale=scale, precision=chunked.BF16),
-         {"predict": False}),
-        ("softcap", x, OutputTable(w, vocab_major=True, softcap=20.0, precision=chunked.BF16),
-         {"predict": False}),
-    ]
-    for name, hidden, head, kwargs in cases:
-        with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
-            ref_loss, _, ref_log_z = chunked.chunked_cross_entropy(
-                hidden, head, t, chunks=2, tile=(64, 64), **kwargs)
+    def loss(head, x=x, **kwargs):
+        return chunked.chunked_cross_entropy(x, head, t, chunks=2, tile=(64, 64), **kwargs)
+
+    with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
+        want = loss(head, predict=True)
+    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as seen:
+        got = loss(head, predict=True)
+    assert [route.kernel for route in seen if route.choice == generation.Choice.LINEAR_CE] == ["rime"], seen
+    assert_rows_near(got[0], want[0], "a predicting head's losses", scaled=1e-5)
+    assert_rows_near(got[2], want[2], "a predicting head's log partitions", scaled=1e-5)
+    assert np.array_equal(np.asarray(got[1]), np.asarray(want[1])), (got[1], want[1])
+
+    for name, terms, kwargs in [
+        ("excluded column", head, {"excluded": 0}),
+        ("temperature", head, {"temperature": 2.0}),
+        ("column scale", OutputTable(w, vocab_major=True, scale=scale, precision=chunked.BF16), {}),
+        ("soft cap", OutputTable(w, vocab_major=True, softcap=20.0, precision=chunked.BF16), {}),
+    ]:
+        with generation.assumed("sm90"), generation.routes() as unnamed:
+            jax.eval_shape(functools.partial(loss, terms, predict=False, **kwargs))
+        found = {(route.kernel, route.refusal.code) for route in unnamed
+                 if route.choice == generation.Choice.LINEAR_CE}
+        assert found == {("xla", "terms")}, (name, found)
         with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
-              generation.routes() as seen):
-            got_loss, _, got_log_z = chunked.chunked_cross_entropy(
-                hidden, head, t, chunks=2, tile=(64, 64), **kwargs)
-        assert not any(r.kernel == "rime" for r in seen if r.choice == "linear_ce"), (name, seen)
-        np.testing.assert_array_equal(np.asarray(got_loss), np.asarray(ref_loss))
-        np.testing.assert_array_equal(np.asarray(got_log_z), np.asarray(ref_log_z))
-    wide, wide_head = x.astype(jnp.float32), OutputTable(w.astype(jnp.float32), vocab_major=True)
-    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), pytest.raises(
-            selection.KernelRefused):
-        chunked.chunked_cross_entropy(wide, wide_head, t, chunks=2, tile=(64, 64), predict=False)
+              pytest.raises(selection.KernelRefused, match=name) as refused):
+            loss(terms, predict=False, **kwargs)
+        assert refused.value.first.code == "terms", refused.value
+    wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
+    with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
+          pytest.raises(selection.KernelRefused) as refused):
+        loss(wide, x=x.astype(jnp.float32), predict=False)
+    assert refused.value.first.code == "dtype", refused.value
 
     # Unnamed, a bf16 head takes Rime's launches on a GPU, and on a host chunked XLA.
     def bf16_loss(x, w, t):
