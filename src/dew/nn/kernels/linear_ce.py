@@ -89,18 +89,29 @@ def _local_head(x, weight, targets, bias) -> tuple | None:
     """The head's operands as each device's launch reads them: as they are where every device reads them
     whole (`sharding.launched_whole`); each device's rows of `x` and `targets` beside the whole head, as
     `gemm`'s device rows read a matrix, where every automatic mesh axis splits the rows
-    (`projections.rows_split`), each row's loss its own; None where a mesh splits the contraction or the
-    vocabulary, a row's logits then partial sums or a share of them."""
+    (`projections.rows_split`), each row's loss its own; each device's share where Explicit axes split the
+    rows or the vocabulary alone, the launches partitioned as the operands' types place them (a row's terms
+    its own, each vocabulary tile's terms merged once gathered, `rime.linear_ce_merge`). None where a mesh
+    splits the contraction, a row's logits then partial sums, or where an automatic axis splits no rows."""
     from dew.nn.kernels.projections import device_rows, rows_split
-    from dew.nn.sharding import launched_whole
+    from dew.nn.sharding import automatic_axes, explicit_spec, launched_whole
 
-    if launched_whole(x, weight, targets, bias):
-        return x, weight, targets, bias
-    if (split := rows_split(x)) is None:
+    operands = (x, weight, targets, bias)
+    if launched_whole(*operands):
+        return operands
+    if automatic_axes():
+        if (split := rows_split(x)) is None:
+            return None
+        rows = device_rows(x, split).shape[0]
+        return (jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype), weight,
+                jax.ShapeDtypeStruct((rows,), targets.dtype), bias)
+    placed = [None if each is None else explicit_spec(each) for each in operands]
+    # The contraction is each product operand's last dimension.
+    if any(sharding is not None and sharding.spec[-1] is not None for sharding in placed[:2]):
         return None
-    rows = device_rows(x, split).shape[0]
-    return (jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype), weight,
-            jax.ShapeDtypeStruct((rows,), targets.dtype), bias)
+    return tuple(each if sharding is None
+                 else jax.ShapeDtypeStruct(sharding.shard_shape(each.shape), each.dtype)
+                 for each, sharding in zip(operands, placed, strict=True))
 
 
 def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool) -> generation.Route:

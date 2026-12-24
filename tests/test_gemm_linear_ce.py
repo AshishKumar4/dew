@@ -138,23 +138,23 @@ def test_a_meshs_fused_loss_runs_each_devices_rows_and_refuses_a_head_split_othe
 
 def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
     """Whether a bf16 head's gradients take Rime's GEMMs (`linear_ce.takes_head_gradients`) is asked of its
-    states and table where they lie (row 20060): under an Explicit mesh splitting the rows, which no device's
-    fused loss runs whole (`_local_head`), the probe refuses as the forward's route does, where stand-ins of
-    no placement took Rime's launch the forward never ran."""
+    states and table where they lie (row 20060): under an Explicit mesh splitting the head's contraction,
+    which no device's fused loss holds a whole logit of (`_local_head`), the probe refuses as the forward's
+    route does, where stand-ins of no placement took Rime's launch the forward never ran."""
     from jax.sharding import AxisType, NamedSharding
 
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,),
                          devices=generation.compile_only_gpus("sm100", 2, 2**34))
-    rows = NamedSharding(mesh, PartitionSpec("data"))
-    states = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=rows)
-    table = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=NamedSharding(mesh, PartitionSpec()))
-    targets = jax.ShapeDtypeStruct((256,), jnp.int32, sharding=rows)
+    features = NamedSharding(mesh, PartitionSpec(None, "data"))
+    states = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=features)
+    table = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16, sharding=features)
+    targets = jax.ShapeDtypeStruct((256,), jnp.int32, sharding=NamedSharding(mesh, PartitionSpec()))
     with generation.assumed("sm100"), jax.set_mesh(mesh):
         forward = linear_ce._route(states, table, targets, None, precision=linear_ce.BF16_HEAD, logits=False,
                                    best=False).kernel
         probed = linear_ce.takes_head_gradients(states, table, targets, dtype=jnp.bfloat16,
                                                 precision=linear_ce.BF16_HEAD)
-    assert probed == (forward == "rime"), (probed, forward)
+    assert forward == "xla" and not probed, (forward, probed)
 
 
 def _eighths(keys, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array]:
