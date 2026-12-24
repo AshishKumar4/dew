@@ -96,10 +96,10 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
     """A diagonal linear recurrence, `h_t = exp(g_t) h_{t-1} + x_t` a channel, each token's output its state:
     HGRN's (fla's `chunk_hgrn`, fla/ops/hgrn, `x` the layer's write `(1 - a_t) i_t`, `g` its log forget gate)
     and the carry of every recurrence whose state is a vector of channels each decaying alone (RG-LRU's,
-    MinGRU's). `x` `[B, S, D]`, `g` `[B, S, D / G]` (at most zero), a log decay a group of `G` adjacent channels
-    (one, each channel its own; a head's, preconditioned's), `state` `[B, D]` the state entering, zero where
-    None, `starts` `[B, S]` packed documents' first tokens, each from a zero state; `(output [B, S, D] in
-    `x`'s dtype, final state [B, D] in at least fp32)`, on the kernel its selector gives each product
+    MinGRU's). `x` `[B, S, D]`, `g` `[B, S, D / G]` (at most zero), a log decay a group of `G` adjacent
+    channels (one, each channel its own; a head's, preconditioned's), `state` `[B, D]` the state entering,
+    zero where None, `starts` `[B, S]` packed documents' first tokens, each from a zero state; `(output [B, S,
+    D] in `x`'s dtype, final state [B, D] in at least fp32)`, on the kernel its selector gives each product
     (`DIAGONAL_SCAN`, `_per_product`): Rime's channel walk (`_rime_scan`) or the portable math
     (`_diagonal_portable`). A call of no tokens walks none: its final state is the one entering."""
     if x.shape[1] == 0:
@@ -126,9 +126,9 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
 
 def _rime_scan(x, g, state, starts, span_tokens: int):
     """`diagonal_scan` on Rime's walk, its reverse Rime's backward walk (`rime.diagonal_scan_bwd`) from the
-    forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state` `[B, D]`
-    fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span (`rows_dispatch.diagonal_span`). A decay
-    a group's gradient is its channels' shares summed."""
+    forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
+    `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
+    (`rows_dispatch.diagonal_span`). A decay a group's gradient is its channels' shares summed."""
 
     def value(x, g, state, starts):
         return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])

@@ -1,10 +1,9 @@
 """A channel walk on Mosaic GPU, the recurrences whose state is a few values a channel (RWKV4's WKV, `wkv4`;
-the diagonal scan walks on Rime's channel walk, `dew.nn.kernels.diagonal`): a program takes a row, a span
-of its tokens and a block of channels, each thread its channels walking the span's tokens in order, the short conv's layout (`conv`): each token's
-channels read in whole lines, no exchange between threads. A call over several spans summarises each,
-XLA's associative scan joins the summaries for each span's entering state, and a launch walks each span
-from its own.
-"""
+the diagonal scan walks on Rime's channel walk, `dew.nn.kernels.diagonal`): a program takes a row, a span of
+its tokens and a block of channels, each thread its channels walking the span's tokens in order, the short
+conv's layout (`conv`): each token's channels read in whole lines, no exchange between threads. A call over
+several spans summarises each, XLA's associative scan joins the summaries for each span's entering state, and
+a launch walks each span from its own."""
 
 import dataclasses
 from collections.abc import Callable
