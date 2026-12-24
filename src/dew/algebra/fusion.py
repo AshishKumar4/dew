@@ -36,7 +36,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import forms, records, shards, step_ab, views
+from dew.algebra import forms, records, shards, views
 from dew.algebra.terms import LOWERED_AS_REWRITTEN as LOWERED_AS_REWRITTEN  # Its readers' one name.
 from dew.nn import derivative_kinds, precision_values
 from dew.nn.kernels import generation
@@ -143,8 +143,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
-    """A bare product can run the launch selected while pricing it; a region taken past its launch's measured
-    cell (`RegionDecision.candidate`, `_takes`) runs the launch's preferred kernel, named for its call."""
+    """A bare product can run the launch selected while pricing it."""
     from dew.nn.kernels import fused_gemm
 
     launch = None
@@ -155,8 +154,6 @@ def _written_product(index: Index, region: Region, decision: RegionDecision) -> 
             launch = decision.analysis.launch
     mapped = shards.of(index, region)
     call = _fusing(index.jaxpr, region, fused_gemm, launch, mapped)
-    if decision.candidate is not None and decision.analysis is not None:
-        call = step_ab.named_launch(call, decision.analysis.launch)
     # A region on each device's rows traced at its inputs' placements (`_held_trace`), which its map reads.
     return Written(region.places, region.inputs, region.outputs, region.at, call, (
         "product" if mapped is None else "product on shards",
@@ -728,13 +725,10 @@ class _Search(NamedTuple):
 
     selected: tuple[Region, RegionDecision] | None
     denied: fused_gemm.Analysis | None = None
-    candidate: step_ab.Candidate | None = None
 
     def committed(self):
         if self.denied is not None:
             self.denied.raise_refusal()
-        if self.candidate is not None:
-            step_ab.listed(self.candidate)
         return self.selected
 
 
@@ -742,7 +736,7 @@ def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable]) -> _Sea
     """A smaller variant can recover a refused named stage only by running it."""
     from dew.nn.kernels import grouped_matmul
 
-    denied, candidate = None, None
+    denied = None
     required = set()
     for region, decision in _walked(index, found, lambda r: decided(index, r, _base=base)):
         analysis = decision.analysis
@@ -760,10 +754,8 @@ def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable]) -> _Sea
                     stage.choice for stage in (analysis.prologue, analysis.epilogue)
                     if stage is not None and stage.kernel == 'fused'}):
                 continue
-            return _Search((region, decision), candidate=candidate)
-        if region is found:
-            candidate = decision.candidate
-    return _Search(None, denied, candidate)
+            return _Search((region, decision))
+    return _Search(None, denied)
 
 
 def _walked(index: Index, found: Region, decided: Callable[[Region], RegionDecision]
@@ -2263,8 +2255,6 @@ class RegionDecision(NamedTuple):
     launched: bool
     analysis: fused_gemm.Analysis | None = None
     """The recorded decision, absent only during structural enumeration by `fewer`."""
-    candidate: step_ab.Candidate | None = None
-    """A measured cell to compare on a whole step, if its fused price beats the separate programs."""
 
 
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
@@ -2293,8 +2283,7 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
-    """Admit the requested stages of a legal launch. Optional stages must also pay for their work
-    and preserve residency. Measured XLA cells use the whole-step comparison in `step_ab`."""
+    """Admit the requested stages of a legal launch. Optional stages must also pay for their work."""
     from dew.nn.kernels import fused_gemm
 
     if region.narrowed is not None:
@@ -2308,9 +2297,8 @@ def _takes(index: Index, region: Region) -> RegionDecision:
         return route is not None and route.refusal is None and route.kernel != "xla"
 
     launchable = not _xla_whatever_its_prologue(found.launch)
-    # A launch XLA's with its epilogue in it may be the template's without it: an epilogue keys a cell of its
-    # own where a receipt timed it (`grouped_cells.EPILOGUED`), the bare product's cell another. An epilogue
-    # the kernel declined keys no cell: a launch decided XLA's beside it is XLA's without it.
+    # A launch XLA's with its epilogue in it may be a kernel's without it (an epilogue the launch takes no
+    # program of); a launch decided XLA's beside an epilogue the kernel declined is XLA's without it.
     launched = found.launch is None or kernel(found.launch) or (
         kernel(found.epilogue) and found.launch.forced is None)
     routes = [found.launch, *([found.prologue] if region.prologue else [])]
@@ -2327,12 +2315,7 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     if found.prologue is not None and found.prologue.forced == "fused" and found.epilogue is not None:
         named = named or _store_cast(index, region, region.places[-1])
     taken = all(map(kernel, stages)) and (named or found.cheaper)
-    if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
-        return RegionDecision(taken, launchable, launched, found)
-    mapped = shards.of(index, region)
-    candidate = step_ab.candidate(index, region, found, None if mapped is None else mapped.plan.extent)
-    return RegionDecision(candidate is not None and candidate.ratio <= step_ab.BEHIND, launchable, launched,
-                          found, candidate=candidate)
+    return RegionDecision(taken, launchable, launched, found)
 
 
 def _xla_whatever_its_prologue(launch) -> bool:
