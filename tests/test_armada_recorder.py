@@ -558,6 +558,44 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
                                  "tools/armada/session.py::placed"] and record["why"] is None
 
 
+def test_each_start_of_a_followed_child_owes_a_record_of_its_own(tmp_path, monkeypatch):
+    """A file keeps a key only where each start its children made has the log of its own child: the log of
+    what a spawn runs beside its worker (the resource tracker) stands for no other start, one that ran with
+    no recorder (`python -S`); and what a child logs up to its end is read, however late."""
+    followed = load("followed", "tools/armada")
+    log, children = tmp_path / "lifetime.log", tmp_path / "lifetime.log.children"
+    children.mkdir()
+    log.write_text(f"\t{followed.ROOT}7\ntests/a.py\tvisit\ntests/a.py\tstart:followed\n\tclosed\n")
+
+    def child(pid: int, parent: int, *lines: str) -> None:
+        (children / f"{pid}.log").write_text("".join(f"{line}\n" for line in (
+            "owner\ttests/a.py", "began\t0", f"parent\t{parent}", *lines)))
+
+    # A child that spawned a worker, beside its tracker, and ran another Python that logged nothing.
+    child(20, 7, "start\tfollowed", "start\tfollowed", "closed\t1")
+    child(21, 20, "file\tsrc/worker.py", "closed\t1")
+    child(22, 20, "helper\t1", "closed\t1")
+    record = followed.recorded(log, {})["tests/a.py"]
+    assert record["depends"] is None and record["why"] == ["1 child logs for 2 starts of one process"]
+    child(23, 20, "file\tsrc/other.py", "closed\t1")
+    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/other.py", "src/worker.py"]
+    # One still running keeps none; one that ends as it is asked after leaves all it logged by then.
+    child(23, 20, "file\tsrc/other.py")
+    monkeypatch.setattr(followed, "over", lambda pid: False)
+    record = followed.recorded(log, {})["tests/a.py"]
+    assert record["depends"] is None and record["why"] == ["1 of 4 children still running"]
+
+    def ending(pid: int) -> bool:
+        if pid == 23:
+            with (children / "23.log").open("a") as late:
+                late.write("file\tsrc/late.py\n")
+        return True
+
+    monkeypatch.setattr(followed, "over", ending)
+    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/late.py", "src/other.py",
+                                                                    "src/worker.py"]
+
+
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):
     """Sibling hardlinks into a sealed, read-only fetched fixture projection advance st_ctime_ns via
     st_nlink without modifying the file; watched.changed ignores ctime-only shifts on verified

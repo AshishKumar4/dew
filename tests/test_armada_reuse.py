@@ -63,6 +63,8 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     CPU model that offer other vector instructions or another data cache are others, as is one task given
     another instruction set to compile for, but not one given the suite's own. A reused row is none of its
     reader's."""
+    # The runner this test runs on declares its own.
+    monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
     mem_file, cpu_file = "tests/test_mem_env.py", "tests/test_cpu_env.py"
     out, cgroup = cached_cgroup_checkout(
         ci, tmp_path, monkeypatch, cache_worker,
@@ -85,7 +87,6 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     stale_token = ("GenuineIntel-6-143", "a" * 64)
     assert ci.reused("3.12", cpu_file, "", common, kept=stale_token, replacement=True) is None
     both = [(mem_file, ""), (cpu_file, "")]
-    monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
     impact: dict = {}
     assert not ci.reusable("3.12", both, common, {}, impact=impact)
     assert sorted(impact["placement_deferred"]) == [f"3.12:{cpu_file}", f"3.12:{mem_file}"]
