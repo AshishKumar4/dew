@@ -127,8 +127,8 @@ def test_a_step_one_process_of_a_pool_has_no_room_for_is_refused_on_every_one(tm
     another (row 19898); once the devices have more room both compile what was refused, and admit two; and
     each prompt draws what it draws alone."""
     # Within less than the four minutes a process waits for a vote its peer never casts.
-    pool = run_pool("refused_server", tmp_path, 2, timeout=150, script=WORKER, devices=3 if prefill else 1,
-                    prefill=prefill)
+    pool = run_pool("refused_server", tmp_path, 2, timeout=150, script=WORKER,
+                    **({"devices": 3, "prefill": True} if prefill else {"devices": 1}))
     lone = serving_task(capacity=192)
     lone = lone.bind(initialized(lone.model, key=3))
     for rank, report in enumerate(pool):
