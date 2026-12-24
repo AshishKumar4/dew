@@ -51,26 +51,24 @@ def test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_r
     assert transfers(dumped) == gathered
 
 
-def test_a_step_rimes_plugin_compiles_takes_no_xla_option_and_no_place_apart_by_one(monkeypatch):
-    """A step over eight GPUs that Rime's PJRT plugin compiles (`generation.xla_lowers` false: it reads none
-    of XLA's options, rime-pjrt's `Options::read`) takes none of XLA's GPU options (the collectives', the dot
-    merger's, Triton's) and no effort, so its plan's ladder asks no place apart by them (`memory.pipelines`,
-    `FitSearch.own_defaults`): each was another compile of the same plan. On XLA's GPU compiler it takes
-    them."""
+def test_a_step_rimes_plugin_compiles_takes_no_xla_option_and_no_place_apart_by_one():
+    """A step over eight GPUs that Rime's PJRT plugin compiles (`generation.assumed`'s `rime`, `xla_lowers`
+    false: it reads none of XLA's options, rime-pjrt's `Options::read`) takes none of XLA's GPU options (the
+    collectives', the dot merger's, Triton's) and no effort, so its plan's ladder asks no place apart by them
+    (`memory.pipelines`, `FitSearch.own_defaults`): each was another compile of the same plan. On XLA's GPU
+    compiler it takes them."""
     from dew.training import memory
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
                               max_seq_len=16)
     objective = LMObjective(model, 16)
 
-    def stated() -> tuple[dict, bool]:
-        with generation.assumed("sm100"):
+    def stated(*, rime: bool) -> tuple[dict, bool]:
+        with generation.assumed("sm100", rime=rime):
             options = memory.step_compiler_options(objective, 1024, frozen=False, devices=8)
             return dict(options or {}), memory.pipelines(8)
 
-    xla, xla_effort = stated()
-    monkeypatch.setattr(memory, "xla_lowers", lambda: False)
-    rime, rime_effort = stated()
+    (xla, xla_effort), (rime, rime_effort) = stated(rime=False), stated(rime=True)
     assert set(memory.COLLECTIVES) <= set(xla) and xla_effort, xla
     assert rime == dict(memory.compiler_options() or {}) and not rime_effort, rime
 
