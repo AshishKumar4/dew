@@ -1164,3 +1164,22 @@ def test_a_part_moved_onto_another_platforms_devices_is_sent_by_a_device_of_thei
     for sender, taker, part, meet, holder in moves:
         assert (sender.platform, taker.platform, holder.platform) == ("gpu", "gpu", "cpu")
         assert sender.process_index == holder.process_index != taker.process_index and part == meet
+
+
+def test_a_shard_joined_of_parts_it_lands_beside_is_made_on_its_device():
+    """A shard made of parts that two devices hold, and of rows none holds (a padded table's), is made on the
+    device it lands on (`regions.joined_on`), as the host's join makes it (`regions.joined`), none of it
+    read home (row 19920: a serving shard wider than the training FSDP shards round-tripped through host
+    memory)."""
+    import numpy as np
+
+    from dew.distributed.regions import joined, joined_on
+
+    first, second, target = jax.devices()[:3]
+    values = np.arange(24, dtype=np.float32).reshape(6, 4)
+    parts = {((0, 2), (0, 4)): jax.device_put(values[:2], first),
+             ((2, 4), (0, 4)): jax.device_put(values[2:4], second)}
+    region = ((1, 5), (0, 4))
+    made = joined_on(parts, region, np.float32, target)
+    assert made.devices() == {target}
+    np.testing.assert_array_equal(np.asarray(made), joined(parts, region, np.float32))

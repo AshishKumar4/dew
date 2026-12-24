@@ -57,7 +57,7 @@ from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
 from dew.nn.backbones.layer_names import layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
-from dew.objectives.drawn import held_traced
+from dew.objectives.drawn import held_traced, held_untraced
 from dew.training.memory import at_effort, compiled_if_it_fits, step_options
 from dew.training.transaction import Realization, discovered_probes, placed_as_rows, refuse_unread_probes
 
@@ -764,15 +764,17 @@ def held_initializer(objective, placement=None, *, shared: bool = False):
     where `placement` is given, the banks placed there, which a start takes over as they are
     (`dew.training.distributed.placed_start`'s `owned`). A bank its rows are the rows of
     (`host_memory.whole_bank`) is the objective's, its placement perhaps its very buffers, which a start
-    copies. An initializer binding no held tree, or another than the objective's, is the objective's as it is
-    (row 19831: a subclass's own initializer was rebuilt as the base's, which `Trainer.initial_state`
-    honors)."""
+    copies. The operands banked are the ones the initializer binds, whatever tree they hold (a subclass's
+    snapshot of its own beside the objective's held tree, row 19919); an initializer binding no held tree, or
+    one laid out otherwise than the objective's, is the objective's as it is (row 19831: a subclass's own
+    initializer was rebuilt as the base's, which `Trainer.initial_state` honors)."""
     stacked: set[int] = set()
     resolved, held = objective.initializer, objective.held_variables()
     bound = resolved.keywords.get("variables")
     if bound is None or jax.tree.structure(bound) != jax.tree.structure(held_traced(held)):
         return resolved, frozenset()
-    banked = held_traced(held_banks(objective, held, placement, shared=shared, stacked=stacked))
+    operands = held_untraced(bound)
+    banked = held_traced(held_banks(objective, operands, placement, shared=shared, stacked=stacked))
     initializer = type(resolved)(resolved.func, *resolved.args, **{**resolved.keywords, "variables": banked})
     return initializer, frozenset(position for position, leaf in enumerate(jax.tree.leaves(initializer))
                                   if id(leaf) in stacked)

@@ -21,7 +21,7 @@ from dew import Evaluation
 from dew.batch import VALID_ROWS
 from dew.data import Loading
 from dew.data.dataset import DataPartition, rows_of
-from dew.objectives.base import Step
+from dew.objectives.base import Ratio, Step
 from dew.objectives.lm import Perplexity
 from dew.registry import objectives
 
@@ -258,11 +258,13 @@ def named_records(mesh=None) -> list[tuple[str, int, int]]:
     return names.seen
 
 
-def depth_reports(mesh=None) -> list[str]:
+def depth_reports(mesh=None, *, loss: bool = False) -> list[str]:
     """The scores a validation pass names whose host `evaluate` reports a pass's depth of the last process's
-    batch alone (a diagnostic of its own rows), each process scoring a batch of its own on `mesh` (its own
-    devices, in `tests/test_multiprocess.py`'s pool): every process finalizes the depths any one reported, in
-    one order, so the pass ends on each (row 19827), the root scoring the depths it reported."""
+    batch alone (a diagnostic of its own rows), with its loss statistics where the pass asks its `loss`,
+    each process scoring a batch of its own on `mesh` (its own devices, in `tests/test_multiprocess.py`'s
+    pool): every process finalizes the depths any one reported, in one order, and reads each depth's loss
+    home in one round, so the pass ends on each (rows 19827, 19918), the root scoring the depths it
+    reported."""
     from affine_run import FEATURES, Features
 
     from dew import Mean
@@ -275,7 +277,8 @@ def depth_reports(mesh=None) -> list[str]:
             produced = super().evaluate(params, batch, step)
             if jax.process_index() < jax.process_count() - 1:
                 return produced
-            return produced, PassReports(((None, produced),), depths=(3,))
+            statistics = Ratio(jnp.asarray(1.0), jnp.asarray(1.0)) if loss else None
+            return produced, PassReports(((statistics, produced),), depths=(3,))
 
     rows = Mean(lambda artifact, batch: (float(len(artifact.labels)), 1.0), reads=Representations,
                 name="rows", better="higher")
@@ -284,4 +287,4 @@ def depth_reports(mesh=None) -> list[str]:
     objective = Diagnosed()
     stream = replayed(lambda _: iter([batch]))
     return sorted(Evaluation.run(objective, objective.init(jax.random.key(0)), stream, key=0, metrics=(rows,),
-                                 mesh=mesh).scalars)
+                                 mesh=mesh, loss=loss).scalars)
