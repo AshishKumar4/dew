@@ -77,13 +77,13 @@ INDEXER_SCORES: Op[LaunchCase] = Op(Choice.INDEXER_SCORES, (
     Kernel('triton', (*_TRITON_LAUNCH, Requirement(
         'dtypes', lambda case: case.narrow, "the launch reads 16-bit queries and keys; others' agreements "
         "are summed in XLA's program (`index_agreements`, `index_scores`)", row=INHERENT, kind='handoff'))),
-    Kernel('xla', (), generic=True)))
+    Kernel('xla', (), generic=True, portable=True)))
 """The summed agreements' selector (`summed_agreements`): Pallas Triton's launch (`indexer_scores`) of 16-bit
 operands on a GPU, its heads' agreements never in memory; else, and in a model's draw of its variables
 (`generation.drawing`, `selection.select`), XLA's program of them."""
 
 SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (Kernel('triton', _TRITON_LAUNCH),
-                                                          Kernel('xla', (), generic=True)))
+                                                          Kernel('xla', (), generic=True, portable=True)))
 """The selected keys' packing's selector (`selected_bits`): Pallas Triton's launch (`packed_bits`) on a GPU;
 else, and in a model's draw of its variables (`generation.drawing`, `selection.select`), XLA's, each row by
 its own."""
@@ -242,7 +242,8 @@ TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
 """What the top-k mask kernel needs: a GPU it compiles for and 32-bit order keys; a row of any width and any
 k (`_top_k_found`: one its threads hold whole in their registers, a wider one walked in tiles)."""
 
-TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS), Kernel('xla', (), generic=True)),
+TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS),
+                                        Kernel('xla', (), generic=True, portable=True)),
                          lambda case: 'mosaic' if backend() == 'gpu' else 'xla')
 """The top-k mask's selector (`top_k_keys`): on a GPU one warpgroup a row searching its keys' bits
 (`_top_k_rows`), no sort; elsewhere XLA's `top_k` of the keys (`_top_k_xla`)."""
@@ -690,7 +691,7 @@ SPARSE: Op[SparseCase] = Op(Choice.SPARSE_ATTENTION, (
         'tiles', _template_tiles, lambda case: f"the attention template's decode derives no launch over "
                                                f"{case.top_k} selected latents {case.rank + case.rope} wide "
                                                "on this GPU", row=INHERENT)),
-    Kernel('xla', (), generic=True),
+    Kernel('xla', (), generic=True, portable=True),
 ), _sparse_preferred)
 """The sparse latent attention's selector: on a GPU the attention template's decode loads each query's
 selected latents into its key tiles (`templated_context`), where its requirements hold

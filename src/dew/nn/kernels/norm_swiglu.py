@@ -541,7 +541,7 @@ def _refused(reason: str) -> Callable[[str], selection.KernelRefused]:
 
 
 NORM: Op[NormCase] = Op(
-    Choice.RMS_NORM, (RIME_NORM, FUSED_NORM, Kernel('xla', (), generic=True)),
+    Choice.RMS_NORM, (RIME_NORM, FUSED_NORM, Kernel('xla', (), generic=True, portable=True)),
     lambda case: ('xla' if not case.received else FUSED_NORM.name if case.supplied_total
                   else RIME_NORM.name if _rime_rows.rime_planned(case, _rime_rows.plan_norm_case)
                   else FUSED_NORM.name))
@@ -553,7 +553,7 @@ WRITTEN_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
 )
 FUSED_WRITTEN = Kernel[NormCase]('pallas', WRITTEN_SUPPORTS)
-WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_WRITTEN, Kernel('xla', (), generic=True)),
+WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_WRITTEN, Kernel('xla', (), generic=True, portable=True)),
                            lambda case: 'pallas')
 """A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused norm's
 requirements hold, a run's norms' choice (`rms_norm`) naming it alike: it writes the streams once, where XLA
@@ -624,7 +624,7 @@ RIME_SWIGLU = _rime_rows.rime_kernel(
     "rime.swiglu's native planner admits no launch of these gate and up dtypes")
 
 SWIGLU: Op[SwigluCase] = Op(
-    Choice.SWIGLU, (RIME_SWIGLU, Kernel('xla', (), generic=True)),
+    Choice.SWIGLU, (RIME_SWIGLU, Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
 """The SwiGLU selector: Rime's launch (`rime.swiglu`) on a GPU, else XLA's product; a GPU's call Rime's launch
 refuses (its planner's refusal, or a jaxlib lowering no Rime composite) XLA's with that refusal on its
@@ -1800,7 +1800,7 @@ RIME_SINKHORN = _rime_rows.rime_kernel(
     SINKHORN_SUPPORTS, _rime_rows.plan_sinkhorn_case,
     lambda case: f"rime.sinkhorn declined [{case.size}, {case.size}] at {case.iters} iters")
 SINKHORN: Op[SinkhornCase] = Op(
-    Choice.SINKHORN, (RIME_SINKHORN, Kernel('xla', (), generic=True)),
+    Choice.SINKHORN, (RIME_SINKHORN, Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
 """The Sinkhorn selector: Rime's launch (`rime.sinkhorn`) on a GPU, else XLA's loop; a GPU's call Rime's
 launch refuses (its planner's, or a jaxlib lowering no Rime composite) XLA's with that refusal on its
@@ -1869,7 +1869,7 @@ RIME_BLEND = _rime_rows.rime_kernel(
     skip=("capability", "lanes"))
 MEMORY_BLEND: Op[BlendCase] = Op(
     Choice.MEMORY_BLEND, (RIME_BLEND, Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
-                          Kernel('xla', (), generic=True)),
+                          Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if _rime_rows.rime_planned(case, _rime_rows.plan_blend_case) else 'pallas')
 
 

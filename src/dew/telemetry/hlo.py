@@ -459,8 +459,11 @@ def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | N
     """For each entry parameter of `compiled`'s module, by its number, the flat index among the call's
     arguments of the one it holds, None for one holding none (an effect's token, a constant JAX hoisted, a
     mutable array's state): JAX's `Compiled.entry_arguments`, which counts the module's entry parameters in
-    the module itself. None where the executable states no such map, or its entry takes its arguments as one
-    tuple (a TPU's call of many), which the map does not count."""
+    the module itself. None where the executable states no such map: its entry takes its arguments as one
+    tuple (a TPU's call of many), which the map does not count, or Rime compiled it (`rime_compiled`), to a
+    plan of which no module is."""
+    if rime_compiled(compiled):
+        return None
     try:
         return compiled.entry_arguments()
     except ValueError as unmapped:  # Its entry parameters are not its tokens, kept arguments and mutables.
