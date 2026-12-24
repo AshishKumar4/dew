@@ -23,7 +23,7 @@ from jax.core import ShapedArray
 
 from dew.distributed.placement import placed_shapes
 from dew.nn import programs
-from dew.nn.programs import computed, inlined, purely_called
+from dew.nn.programs import called, computed, inlined
 
 CHUNKS = 16
 """The most chunks the fields' bytes are cut into where no group of leaves read together is larger
@@ -32,8 +32,8 @@ cut one leaf a chunk would pay that wait thousands of times for no device memory
 
 
 def flattened(program: jcore.Jaxpr, operands: Sequence, consts: Sequence = ()) -> tuple[list, list]:
-    """`program`'s equations over `operands`, each call that does nothing but run its program
-    (`dew.nn.programs.purely_called`) and places nothing replaced by that program's (`inlined`, fresh values
+    """`program`'s equations over `operands`, each call that runs its program on its operands
+    (`dew.nn.programs.called`) and places nothing replaced by that program's (`inlined`, fresh values
     for each), and its results: an optax helper's `jit` over a whole tree reads each leaf apart from the rest
     within it. Opened as every flattening is (`dew.nn.programs.flattened`), by the calls `_purely_run`
     opens."""
@@ -43,14 +43,16 @@ def flattened(program: jcore.Jaxpr, operands: Sequence, consts: Sequence = ()) -
 
 
 def _purely_run(equation: jcore.JaxprEqn) -> tuple | None:
-    """`flattened`'s opening: a call that does nothing but run its program (`purely_called`) and places
-    nothing (no sharding among its `in_shardings` or `out_shardings`), its program's constants its own; a Rime
-    composite (`programs.is_rime_composite`) by its decomposition, the value it stands for, so a stack's
-    composite (batched over its layers, `jax.vmap`) reads row by row as its layer's does."""
+    """`flattened`'s opening: a call that places nothing (no sharding among its `in_shardings` or
+    `out_shardings`) by the program it runs on its operands (`called`: a `jit`'s, a checkpoint's, a custom
+    derivative's primal, a marked span's), its program's constants its own, and a Rime composite
+    (`programs.is_rime_composite`) by its decomposition: what a stage reads is an update's value, never its
+    derivative, so a stack's call (a launch's custom derivative or composite batched over its layers,
+    `jax.vmap`) reads row by row as its layer's does."""
     if programs.is_rime_composite(equation):
         closed = equation.params["call_jaxpr"]
         return closed, tuple(closed.consts), list(equation.invars), None
-    body = purely_called(equation)
+    body = called(equation)
     placing = any(isinstance(sharding, jax.sharding.Sharding) for key in ("in_shardings", "out_shardings")
                   for sharding in equation.params.get(key, ()))
     return None if body is None or placing else (body, tuple(body.consts), list(equation.invars), None)

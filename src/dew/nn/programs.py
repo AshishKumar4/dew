@@ -905,7 +905,7 @@ def _program(primitive: jcore.Primitive, params: Mapping) -> jcore.Jaxpr | None:
 
 def purely_called(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     """The program `equation` runs (`called`) where its call does nothing else, else None: what a reader that
-    runs a call in its caller reads (staging's `flattened`, a template layout's `_call`, torchax's evaluator).
+    runs a call in its caller reads (a template layout's `_call`, torchax's evaluator).
     The pure calls are a `jit`'s and an evaluated jaxpr's (`is_transparent_call`; an optax helper's `jit`
     over a whole tree, `jnp.einsum`'s). A checkpoint's, a custom
     derivative's and a custom batching rule's call do more than their program, a rule of their own, and a
