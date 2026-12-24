@@ -326,7 +326,7 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
                         refusals: list[Exception], *, relower: Callable[[], jax.stages.Lowered],
                         first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
     """Return `program` compiled under `options`, or None if XLA refuses it for device memory
-    (`compiling.out_of_device_memory`).
+    (`compiling.OutOfDeviceMemory`).
 
     It compiles through the kernel templates' reports (`compiling.compiled`): where a launch's kernel
     spills, its config is refused and the step lowered afresh (`relower`), its derivation taking the
@@ -344,10 +344,8 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     try:
         return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
-    except jax.errors.JaxRuntimeError as error:
-        if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
-            raise
-        _log.info("XLA refused the step for memory: %s", str(error))
+    except compiling.OutOfDeviceMemory as error:
+        _log.info("the step's compiler refused it for memory: %s", str(error))
         refusals.append(error)
         return None
 

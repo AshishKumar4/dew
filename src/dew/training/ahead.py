@@ -254,12 +254,14 @@ class Executable:
     def loaded(self, devices: Sequence) -> jax.stages.Compiled:
         """The executable, loaded onto `devices` (the ones it was compiled for, which its loader checks:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
-        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`)."""
+        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`). Devices with no memory
+        for it refuse it as they do one compiled (`compiling.OutOfDeviceMemory`)."""
         with measured("deserialized"):
             _wheel_targets_registered()
             in_tree, out_tree = self.trees
-            loaded = serialize_executable.deserialize_and_load(
-                self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
+            with compiling.refusals_told(devices):
+                loaded = serialize_executable.deserialize_and_load(
+                    self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
         communicators.admit(loaded)
         return loaded
 
