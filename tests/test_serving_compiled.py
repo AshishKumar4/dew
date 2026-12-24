@@ -24,7 +24,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import leaf_name
 from dew.nn.sharding import FORWARD, placing, whole
-from dew.sampling import Sampling, Speculative
+from dew.sampling import Sampling
 from dew.telemetry import hlo
 from dew.training import MeshSpec
 
@@ -131,26 +131,6 @@ def test_a_prefill_on_a_mesh_of_its_own_reads_its_weights_ahead_of_its_waits():
             model, placed(variables), pad_id, placement, slots, placed(admission), progress, None))
 
 
-def test_a_prefill_states_the_rows_it_leaves_with_no_trace_of_its_own():
-    """The rows a prefill on a mesh of its own leaves, whose shapes the step that seats them compiles from:
-    its lowering states them, in the block that compiles both, and then its executable (`Dispatched.left`), so
-    its function is traced once. Each size of an admission traced the model again for them."""
-    traced = []
-
-    def prefill(weights, rows, settled=False):
-        traced.append(settled)
-        return {"rows": rows @ weights, "first": rows[:, 0]}
-
-    shapes = jax.ShapeDtypeStruct((4, 8), jnp.float32), jax.ShapeDtypeStruct((2, 4), jnp.float32)
-    program = serving_kernel.Dispatched(options.answering(prefill, static_argnums=(2,)), varying=(1,))
-    with options.compiled_together():
-        beside = program.left(*shapes)
-    program.prepared(*shapes)
-    for left in (beside, program.left(*shapes)):
-        assert {name: leaf.shape for name, leaf in left.items()} == {"rows": (2, 8), "first": (2,)}
-    assert traced == [True]
-
-
 @pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
     """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
@@ -176,6 +156,8 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
     the keys or values of every row (row 19915: each layer copied them, and sorted each slot's document to
     find which a query sees). Nor does it copy a pool of pages to hold it as it was before the draft wrote
     them. It writes the tokens a row keeps into its history once, where no criterion reads one between."""
+    from dew.sampling import Speculative
+
     decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=1)
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           initialized(decoder, jnp.ones((1, 4), jnp.int32)))
@@ -287,6 +269,51 @@ def test_a_servers_step_keeps_no_leaf_no_step_reads_and_norms_its_heads_in_one_l
 
 
 # --- stored picks and refusals ------------------------------------------------------------------------------
+
+def test_a_prefill_states_the_rows_it_leaves_with_no_trace_of_its_own():
+    """The rows a prefill on a mesh of its own leaves, whose shapes the step that seats them compiles from:
+    its lowering states them, in the block that compiles both, and then its executable (`Dispatched.left`), so
+    its function is traced once. Each size of an admission traced the model again for them."""
+    traced = []
+
+    def prefill(weights, rows, settled=False):
+        traced.append(settled)
+        return {"rows": rows @ weights, "first": rows[:, 0]}
+
+    shapes = jax.ShapeDtypeStruct((4, 8), jnp.float32), jax.ShapeDtypeStruct((2, 4), jnp.float32)
+    program = serving_kernel.Dispatched(options.answering(prefill, static_argnums=(2,)), varying=(1,))
+    with options.compiled_together():
+        beside = program.left(*shapes)
+    program.prepared(*shapes)
+    for left in (beside, program.left(*shapes)):
+        assert {name: leaf.shape for name, leaf in left.items()} == {"rows": (2, 8), "first": (2,)}
+    assert traced == [True]
+
+
+class Unread:
+    """A compile that holds no executable, a compile-only client's, so none of its settled reads is known."""
+
+    def runtime_executable(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(("learns", "stated"), [(True, [True, False, False]),
+                                                (False, [True, False, True, False])], ids=["alone", "pooled"])
+def test_a_step_refused_its_settled_reads_has_the_next_of_its_kind_compile_once(learns, stated):
+    """Two steps of a server's kind whose compile stating their weights settled is refused: the second
+    compiles once, stating none, but on a server over several processes, whose compiles must not hang on
+    which ended first."""
+    refused, tried = Unread(), []
+
+    def compiled(settled: bool) -> Unread:
+        tried.append(settled)
+        return refused
+
+    settling = serving_kernel.Settling(learns=learns)
+    for _ in range(2):
+        assert serving_kernel.settled_executable(compiled, (), settling=settling) == (refused, False)
+    assert tried == stated
+
 
 def carried(compiled) -> set[tuple[str, str | None]]:
     """The kernels an executable carries, each with the launch it was made for."""

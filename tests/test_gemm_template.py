@@ -749,29 +749,8 @@ def test_a_swapped_dense_product_lowers_for_cuda(generation_name, transpose_rhs)
             compiling.settled_reads(looped.trace(*placed).lower().compile())
             donated = jax.jit(lambda x, matrix, sizes: (stated(x, matrix, sizes), matrix * 2),
                               donate_argnums=1)
-            refused = donated.trace(*placed).lower().compile()
             with pytest.raises(compiling.SettledWritten):
-                compiling.settled_reads(refused)
-        assert _tried(refused, learns=True) == [True, False, False]
-        assert _tried(refused, learns=False) == [True, False, True, False]
-
-
-def _tried(refused, *, learns: bool) -> list[bool]:
-    """Whether each compile of two steps of a server's kind states its weights settled, where a compile
-    stating them writes one first (`refused`): the second step's compiles once, stating none, but on a server
-    over several processes, whose compiles must not hang on which ended first."""
-    from dew.inference import serving_kernel
-
-    tried: list[bool] = []
-
-    def compiled(settled):
-        tried.append(settled)
-        return refused
-
-    settling = serving_kernel.Settling(learns=learns)
-    for _ in range(2):
-        assert serving_kernel.settled_executable(compiled, (), settling=settling) == (refused, False)
-    return tried
+                compiling.settled_reads(donated.trace(*placed).lower().compile())
 
 
 def _copied_ahead(jaxpr) -> int:
