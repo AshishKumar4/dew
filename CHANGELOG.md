@@ -78,6 +78,9 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   drafted layer's keys and values to keep them as they were before the draft.
 - A served speculative block checks its drafts over the cache where it lies. Each layer copied every row's pages
   first, and sorted their slots to find what each draft reads.
+- A mixture of experts finds how many tokens each expert takes in the ids it sorted them by, with no gather of
+  the ids and no atomic count. On an H100 a speculative server's step over a looped mixture of 128 experts
+  compiles to 920 launches a block where it took 962, 28 of them copies where it took 58.
 - A Markov block drafter reads its target's head twice a block, for the block's places and for its own head's
   rows, where it read it again for each token drafted.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates

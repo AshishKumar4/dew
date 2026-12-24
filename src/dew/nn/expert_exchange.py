@@ -21,7 +21,7 @@ from jax.sharding import PartitionSpec as P
 from dew.mesh import EXPERT_AXIS, batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
 from .derivatives import Realization, Statement, bind
-from .expert_routes import _inverted, expert_order
+from .expert_routes import ExpertOrder, _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
 from .sharding import placed_back, rows_over, varying_like
@@ -328,12 +328,13 @@ def _token_pairs(experts: jax.Array, per_shard: int, shards: int, share: int, ro
     lead = (first == jnp.arange(top_k, dtype=jnp.int32)) & (shard < shards)
     token = jnp.arange(count, dtype=jnp.int32)[:, None]
     places = jnp.arange(slots, dtype=jnp.int32)
-    order = expert_order(jnp.where(lead, shard * count + token, shards * count + places.reshape(count, top_k))
-                         .ravel(), shards * count + slots)
+    order, keys = expert_order(
+        jnp.where(lead, shard * count + token, shards * count + places.reshape(count, top_k)).ravel(),
+        shards * count + slots)
     inverse = _inverted(order)
-    peer = jnp.where(lead, shard, shards).ravel()[order]
-    held = jnp.bincount(peer, length=shards + 1)[:shards].astype(jnp.int32)
-    base = jnp.cumsum(held) - held
+    # A pair's key is its shard's token, each other slot's past every shard's.
+    peer = jnp.minimum(jax.lax.div(keys, jnp.asarray(count, keys.dtype)), shards)
+    base, _ = ExpertOrder(order, peer).runs(shards)
     kept = jnp.minimum(peer, shards - 1)
     # Each pair's slots, and its peer's slots in the pairs before it: the peer's past its run's start.
     many = jnp.where(lead, jnp.sum(same, axis=-1), 0).astype(jnp.int32).ravel()[order]
