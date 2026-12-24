@@ -580,7 +580,9 @@ class Timed:
     packed: bool | None = None
 
     def holds(self, case: AttentionCase) -> bool:
-        if case.separable_bias:
+        # No receipt timed a separable bias or visibility of spans alone (block groups, key validity,
+        # counted places), which jax.nn's attention takes as a dense mask of every query's keys.
+        if case.separable_bias or case.spans_only:
             return False
         if case.documents is not None and not isinstance(self.documents, bool):
             return self.documents.holds(case)
