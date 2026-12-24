@@ -828,8 +828,9 @@ class BuildTarget:
         """The build for `devices` devices of the GPU `target` (its generation and multiprocessors), each
         holding the `memory` its plan states, over the serialized `topology` of a host's own GPUs where it
         was given one, under this process's JAX, jaxlib, computing XLA flags and host, and for a CUDA GPU
-        (one of a compute capability) its CUDA plugin and libraries: the one place a build's environment is
-        read. Publishing a new TPU build requires a verifiable `libtpu` compiler identity (row 18876)."""
+        (one of a compute capability) its CUDA plugin and libraries, compiled by `compiler` (`compiler_of` its
+        devices): the one place a build's environment is read. Publishing a new TPU build requires a
+        verifiable `libtpu` compiler identity (row 18876)."""
         cuda = capability(target.generation) is not None
         tpu_compiler = tpu_compiler_identity() if tpu(target) else None
         if require_tpu_compiler and tpu(target) and tpu_compiler is None:
