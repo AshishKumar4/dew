@@ -1306,9 +1306,11 @@ def _rime_step_local(hooks: Hooks, local_operands: Step, *, dtype):
     formed = dataclasses.replace(hooks, l2norm=False, scale=None, gates=None, rated=False)
     decays, gated = log_g is not None, hooks.delta and beta is not None
 
-    def meaning(query, key, value, state, *extra):
+    def meaning(query, key, value, state, *extra, **form):
         # The step's own arithmetic (`step_reference`) of the formed operands: its prologue taken, its decay
-        # given (base 2 here) and its write gate formed.
+        # given (base 2 here) and its write gate formed; its attributes state `formed`'s form, as the
+        # composite hands them to its decomposition.
+        del form
         rest = iter(extra)
         given = {'log_decay': next(rest) * math.log(2) if decays else None,
                  'beta': next(rest) if gated else None, 'skip': next(rest) if hooks.skip else None,
