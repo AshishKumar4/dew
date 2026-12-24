@@ -2,10 +2,8 @@
 record keys the file's row in the test cache (tools/armada/ci.py's `cache_key`): the code its run executed,
 read, imported and started, for the process's whole life, and its children's."""
 
-import importlib.util
 import json
 import time
-from pathlib import Path
 
 import pytest
 import wheels
@@ -192,16 +190,14 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     assert rerun() == ["gpu", "named", "rime", "vars"]
     released()
     lock.write_text(pinned.format(1, 1, 1))
-    installed = importlib.util.find_spec("rime")
-    assert installed is not None and installed.origin is not None
-    library = Path(installed.origin).with_name("librime_xla.so").read_bytes()
-    named = tmp_path / "librime_xla.so"
+    named, keys = tmp_path / "librime_xla.so", []
     monkeypatch.setenv("RIME_XLA_LIB_PATH", str(named))
-    for build in (library, library + b"\0"):
+    for build, shipped in ((b"one", "a"), (b"two", "a"), (b"two", "b")):
         named.write_bytes(build)
+        released(**{"librime_xla.so": shipped})
         assert rerun() == ["gpu"]
-    released(**{"librime_xla.so": "c"})
-    assert rerun() == ["vars"]
+        keys.append(ci.digests.contents(ci.digests.followed.RIME_LIBRARY))
+    assert keys[0] != keys[1] == keys[2]
     released()
     monkeypatch.delenv("RIME_XLA_LIB_PATH")
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
