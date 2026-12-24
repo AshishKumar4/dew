@@ -259,7 +259,7 @@ FLASH_SUPPORTS = (
           lambda case: flash_architectures() is not None or generation.assumption() is not None,
           "dew_flash_attn is not installed", row=INHERENT),
     _Need('binary_arch',
-          lambda case: ((archs := flash_architectures()) is None or generation.assumption() is not None
+          lambda case: (flash_architectures() is None or generation.assumption() is not None
                         or _flash_built()),
           lambda case: f"the installed dew_flash_attn holds no code for {generation.lowering_generation()}",
           row='roadmap: flash wheel architectures'),

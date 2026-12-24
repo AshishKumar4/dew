@@ -107,7 +107,6 @@ if TYPE_CHECKING:
     from dew._rime import composites
 
     from .activations import Gated
-
     from .rope import RimePrologued
 
 AttentionImpl = Literal["auto", "reference", "xla", "cudnn", "triton", "flash", "tpu", "rime",
