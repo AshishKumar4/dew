@@ -673,15 +673,22 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    # Every other launch a decode token runs, the verify runs: the same kernel over the same arrays, but a
-    # launch over the call's token rows (a layer's SiLU product on Rime), which reads its `block` tokens a
-    # row where the token read one, the same kernel.
+    # Every other launch a decode token runs, the verify runs: the same kernel over the same arrays, a launch
+    # reading the call's token rows (a layer's SiLU product on Rime) over its `block` tokens a row where the
+    # token's read one, each of the token's launches matched by its own one of the verify's.
+    def per_call(call):
+        name, ir, (reads, writes) = call
+
+        def tokens_of(arrays):
+            return tuple(((rows * block, *shape[1:]) if shape[:1] == (rows,) else shape, dtype)
+                         for shape, dtype in arrays)
+
+        return name, ir, (tokens_of(reads), tokens_of(writes))
+
     others = token - collections.Counter(reading(token, states | histories | filters))
-    rowed = collections.Counter(call for call in others.elements()
-                                if any(shape[0] == rows for shape, _ in call[2][0]))
-    assert staged >= others - rowed, listed
-    assert (collections.Counter(name for name, _, _ in staged.elements())
-            >= collections.Counter(name for name, _, _ in rowed.elements())), listed
+    expected = collections.Counter(per_call(call) if any(shape[:1] == (rows,) for shape, _ in call[2][0])
+                                   else call for call in others.elements())
+    assert staged >= expected, listed
 
 
 @pytest.mark.parametrize("valid, segments", [
