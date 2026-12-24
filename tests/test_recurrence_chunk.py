@@ -536,9 +536,9 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     (given,) = draw(hooks, packed=False, seed=8281, value_width=16)
     (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=8282, value_width=16,
                       length=given.query.shape[1] * 2)
-    given = dataclasses.replace(given, query=given.query.astype(jnp.bfloat16),
-                                key=updates.key.astype(jnp.bfloat16), value=updates.value.astype(jnp.bfloat16),
-                                beta=updates.beta)
+    sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
+    given = dataclasses.replace(given, query=sixteen(given.query), key=sixteen(updates.key),
+                                value=sixteen(updates.value), beta=updates.beta)
     query, g, *_ = recurrence_chunk._substeps_laid(2, given.query, given.log_decay, None, None, None)
     laid = dataclasses.replace(given, query=query, log_decay=g)
     with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
