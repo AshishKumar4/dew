@@ -406,6 +406,7 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
     priced as its others."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     assert target.kernel_step_seconds is not None
+    kernel_step = target.kernel_step_seconds
 
     def plan(spec, slices):
         launch = _state_launch(spec, slices, 64, batch=1, heads=1, queries=1, rows=1)
@@ -416,17 +417,27 @@ def test_a_gh200s_triton_merge_prices_its_slots_at_its_own_step():
 
     single_passes, multi_passes = 1, 2
     chunk = merged_mosaic.TRITON_SLICES
-    for spec in (SPECS["fold"], SPECS["natural"]):
-        block = plan(spec, 2 * chunk).block
+
+    def step_of(block: int) -> float:
         held = block * chunk / merged.TRITON_THREADS
-        step = target.kernel_step_seconds * (held / 4 if held >= 4 else (held / 4) ** 0.27)
-        jump = np.float64((2 * chunk * multi_passes - chunk * single_passes) * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 2 * chunk) - waited(spec, chunk)), jump,
-                                   f"two chunks' slots vs one's ({single_passes}->{multi_passes} passes)",
-                                   roundings=8)
-        further = np.float64(chunk * multi_passes * step)
-        assert_computes_the_oracle(np.float64(waited(spec, 3 * chunk) - waited(spec, 2 * chunk)), further,
-                                   f"a further chunk's slots' steps ({multi_passes} passes)", roundings=8)
+        return kernel_step * (held / 4 if held >= 4 else (held / 4) ** 0.27)
+    for spec in (SPECS["fold"], SPECS["natural"]):
+        p1, p2, p3 = plan(spec, chunk), plan(spec, 2 * chunk), plan(spec, 3 * chunk)
+        w1, w2, w3 = (cost.chained(p.work, target) for p in (p1, p2, p3))
+        jump = np.float64(
+            2 * chunk * multi_passes * step_of(p2.block) - chunk * single_passes * step_of(p1.block)
+        )
+        assert_computes_the_oracle(
+            np.float64(w2 - w1), jump,
+            f"two chunks' slots vs one's ({single_passes}->{multi_passes} passes)", roundings=8,
+        )
+        further = np.float64(
+            3 * chunk * multi_passes * step_of(p3.block) - 2 * chunk * multi_passes * step_of(p2.block)
+        )
+        assert_computes_the_oracle(
+            np.float64(w3 - w2), further,
+            f"a further chunk's slots' steps ({multi_passes} passes)", roundings=8,
+        )
     # Slices short of a whole chunk fill it (`merged_mosaic.chunk_slices`), their padded slots priced as the
     # others: the same slot-bound wait as the slots that chunk holds.
     width = merged_mosaic.chunk_slices(chunk + 1, mosaic=False)
@@ -472,7 +483,6 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
 
     # Row 18914/18917 review: `launch_work` and `priced_launch` honor Mosaic pins, in-process refusals,
     # persisted certification verdicts (zero in-process refusals), and explicit exhaustion (`None`).
-    from dew._rime import facts as cost
     from dew.nn import programs
     from dew.nn.kernels import tuning, verdict_store
     from dew.nn.kernels.templates import assembled, refusals, report
@@ -481,11 +491,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     alt_block = 64 if base_block == 128 else 128
     alt_work, _, _ = merged._block_work(launch, alt_block, mosaic, "tcgen05", None)
     alt_warps = float(merged.merged_mosaic.THREADS // merged.mgpu_utils.WARP_SIZE)
-    alt_cand = merged._candidate_for_block(
-        launch, alt_block, mosaic, "tcgen05", None,
-        calibrated=cost.calibration_active(mosaic, "rows"), warps=alt_warps)
-    alt_analytical = merged._candidate_for_block(
-        launch, alt_block, mosaic, "tcgen05", None, calibrated=False, warps=alt_warps)
+    alt_cand = merged._candidate_for_block(launch, alt_block, mosaic, "tcgen05", None, warps=alt_warps)
     with generation.assumed(mosaic):
         traced = jax.make_jaxpr(lambda p, s: merged.merged_padded(
             SPECS["fold"], p, s, queries=1, width=128))(launch.padded, launch.stacked).jaxpr
@@ -493,7 +499,6 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     with tuning.pinned({merged.MergedPadded: merged.MergeConfig(alt_block)}):
         assert merged.launch_work(eq, mosaic) == alt_work
         assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
-        assert merged.priced_launch(launch, mosaic, calibrated=False) == alt_analytical.seconds
     with generation.assumed(mosaic):
         op = merged._mosaic_op(launch, mosaic)
         ba = op.bind(launch.padded, launch.stacked, ())
@@ -746,7 +751,9 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
             work, launched = fresh
             assert work.span == float(pass_count * chunks), (target_name, slices, work.span)
             launch = launch_of(slices)
-            quoted = merged.priced_launch(launch, target, calibrated=False)
+            selected = merged._selected_candidate(launch, target, merge=None)
+            assert selected is not None, (target_name, slices)
+            quoted = cost.launch_seconds(selected.work, selected.programs, target)
             assert quoted is not None and quoted > 0.0, (target_name, slices, quoted)
             quotes[slices] = quoted
             # Dependent waited-copy / slot-path chains must actively contribute to `launch_seconds`

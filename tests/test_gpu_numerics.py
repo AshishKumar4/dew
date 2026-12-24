@@ -6,7 +6,7 @@
   tensor cores (test_fp8_base).
 - The audio encoders compile with their mask built in the same jit, no strided slice on a dot's operands
   (test_audio).
-- Every config of the norm and SwiGLU kernels holds the float64 gate (test_norm_swiglu), and every tile
+- Every config of the norm kernels holds the float64 gate (test_norm_swiglu), and every tile
   of the grouped matmuls, the Mosaic ones on an H100 (test_moe_precision).
 - A GPU host's CPU runs the seams its placement chooses and a projection without the Triton kernels
   (test_norm_swiglu, test_moe_precision).
@@ -118,7 +118,7 @@ def _quad_sums_on_gpu() -> None:
 
 
 def norm_cells(_) -> list[Cell]:
-    """Every config of the norm and SwiGLU kernels."""
+    """Every config of the norm kernels."""
     return [
         *(Cell(f"every config of {kernel.__name__} holds the float64 gate: {dtype.__name__} {operands}",
                functools.partial(norm_swiglu_tests.every_config_of_the_norm_kernels_holds_the_float64_gate,
@@ -128,10 +128,6 @@ def norm_cells(_) -> list[Cell]:
                native={"kernel": kernel.__name__, "dtype": dtype.__name__, "operands": operands})
           for kernel in (norm_swiglu.RmsForward, norm_swiglu.RmsBackward) for dtype in DTYPES
           for operands in ("full step", "wide rows", "narrow rows")),
-        *(Cell(f"every config of {kernel.__name__} holds the float64 gate: {dtype.__name__}",
-               functools.partial(norm_swiglu_tests.every_config_of_the_swiglu_kernels_holds_the_float64_gate,
-                                 kernel, dtype), native={"kernel": kernel.__name__, "dtype": dtype.__name__})
-          for kernel in (norm_swiglu.SwigluForward, norm_swiglu.SwigluBackward) for dtype in DTYPES),
         Cell("a norm with Dew's silu after it holds the float64 gate",
              norm_swiglu_tests.a_norm_with_dews_silu_after_it_holds_the_float64_gate),
         Cell("an anchored residual read preserves exact unit shares under default hardware reciprocal",

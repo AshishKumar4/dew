@@ -181,6 +181,8 @@ class Epoch(str):
     base: str | None = None
     reds: tuple[str, ...] = ()
     outbox_gens: tuple[int, ...] = ()
+    at: float = 0.0
+    """When it began, by its writer's clock: before every other where it does not say, as the oldest do."""
 
 
 RED_CHAIN = 16
@@ -226,6 +228,8 @@ def epoch(python: str, row_name: str, held: str, common: str, token: str,
     if isinstance(reds, list) and reds and all(isinstance(red, str) for red in reds) and (
             found.get("base") is None or isinstance(found.get("base"), str)):
         current.base, current.reds = found.get("base"), tuple(reds)
+    if isinstance(at := found.get("at"), int | float):
+        current.at = at
     outbox_gens = found.get("outbox_gens")
     if isinstance(outbox_gens, list) and all(isinstance(g, int) and not isinstance(g, bool) for g in outbox_gens):
         current.outbox_gens = tuple(outbox_gens)
@@ -273,7 +277,7 @@ def begun(python: str, row_name: str, held: str, common: str, token: str, after:
                 return UNREAD
             time.sleep(min(2 ** attempt, 8) / 4)
         condition = {"If-Match": after} if after is not None else {"If-None-Match": "*"}
-        body: dict[str, object] = {"epoch": name}
+        body: dict[str, object] = {"epoch": name, "at": time.time()}
         if not fresh_only and prior is not None:
             reds = [*prior.reds, name]
             base = prior.base if prior.reds else str(prior)

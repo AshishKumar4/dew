@@ -415,10 +415,9 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
         ("first",), ("second",), (), ("aux",)]
 
 
-def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> list:
-    """The buffers `fn`'s Mosaic GPU launches make, compiled for a compile-only H100 with `chosen` named,
-    whose provenance leaves unknown whether they scale with `rows` (`LiveInterval.scales` None): each with its
-    instruction, shape and dimensions."""
+def _launch_intervals(fn, specs, **chosen) -> list:
+    """The buffers `fn`'s Mosaic GPU and Rime launches make, compiled for a compile-only H100 with `chosen`
+    named (`LiveInterval`s)."""
     from kernel_compile import lowered_for
 
     with generation.chosen(**chosen), uncached():
@@ -428,11 +427,22 @@ def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> l
     module = hlo.walk(hlo_module(compiled))
     launches = {instruction.name for computation in module.computations
                 for instruction in computation.instructions if instruction.opcode == "custom-call"
-                and instruction.custom_call_target.startswith("mosaic_gpu")}
+                and instruction.custom_call_target.startswith(("mosaic_gpu", "__rime$kernel"))}
     made = [interval for interval in intervals if interval.instruction in launches]
     assert made, sorted(launches)
-    return [(interval.instruction, interval.shape, interval.dims) for interval in made
-            if interval.scales(rows) is None]
+    return made
+
+
+def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> list:
+    """The buffers of `fn`'s launches (`_launch_intervals`) whose provenance leaves unknown whether they scale
+    with `rows` (`LiveInterval.scales` None): each with its instruction, shape and dimensions."""
+    return [(interval.instruction, interval.shape, interval.dims)
+            for interval in _launch_intervals(fn, specs, **chosen) if interval.scales(rows) is None]
+
+
+def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[int, ...], bool | None]]:
+    """Each buffer of `fn`'s launches (`_launch_intervals`), its shape and whether it scales with `rows`."""
+    return [(tuple(interval.shape), interval.scales(rows)) for interval in _launch_intervals(fn, specs)]
 
 
 def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed():
@@ -470,6 +480,56 @@ def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed(
              jax.ShapeDtypeStruct((96,), jnp.int32))
     assert _kernels_unknown(scattered, specs, frozenset({(0, 0), (3, 0), (4, 0)}),
                             grouped_matmul="mosaic") == []
+
+
+def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_states():
+    """Each buffer a Rime launch makes (`__rime$kernel`, a composite Rime's lowering takes) scales with the
+    step's rows as its kernel's contract states its outputs' dimensions (Rime's output dims, which `_emit`
+    states on the launch): a SwiGLU's output with them; a weighted RMSNorm backward's input gradient with
+    them, its weight's partial sums, 128 groups of rows at most however many rows it reads, not, as a finer
+    split keeps them. Lowered for a CPU, which inlines the decomposition, no op states the composite's
+    dimensions."""
+    from dew._rime import composites
+
+    rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
+
+    def gated(gate, up):
+        (out,) = jax.tree.leaves(composites.swiglu(gate, up, layout="apart"))
+        return jnp.sum(out.astype(jnp.float32), axis=-1)
+
+    assert _launched(gated, (rows_spec, rows_spec), frozenset({(0, 0), (1, 0)})) == [((1024, 512), True)]
+
+    def normed(x, dy, stat, weight):
+        dx, partials = composites.row_norm_bwd(x, dy, stat, weight=weight)
+        return jnp.sum(dx.astype(jnp.float32), axis=-1), jnp.sum(partials, axis=-1)
+
+    specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((1024,), jnp.float32),
+             jax.ShapeDtypeStruct((512,), jnp.bfloat16))
+    found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
+    assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
+    inlined = hlo.walk(hlo_module(jax.jit(gated).lower(rows_spec, rows_spec).compile()))
+    assert not [instruction.name for computation in inlined.computations
+                for instruction in computation.instructions
+                if "output_dims" in instruction.frontend_attributes.map]
+
+
+def test_a_launchs_stated_output_it_updates_in_place_is_what_it_states():
+    """A launch's output it states (`output_dims`) and updates in place (a Rime launch's accumulator: its
+    queries' gradient added into the zeros it is handed) is what it states, its rows the call's argument's,
+    not the zeros' it starts from, whose own provenance is a constant's."""
+    from live_buffers_support import descended
+
+    found = descended(
+        "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->f32[8,4]{1,0}}\n\n"
+        "ENTRY e {\n"
+        "  p0 = f32[8,4]{1,0} parameter(0)\n"
+        "  c = f32[] constant(0)\n"
+        "  z = f32[8,4]{1,0} broadcast(c), dimensions={}\n"
+        "  ROOT k = f32[8,4]{1,0} custom-call(p0, z), custom_call_target=\"__rime$kernel\",\n"
+        "    output_to_operand_aliasing={{}: (1, {})},\n"
+        "    frontend_attributes={output_dims=\"[[[[0,0],[1,0]],[[0,1],[1,1]]]]\"}\n"
+        "}\n")
+    assert found["k"] == (frozenset({(0, 0)}), frozenset({(0, 1)})), found
 
 
 def test_a_lone_output_a_launch_updates_in_place_is_the_fill_it_updates():

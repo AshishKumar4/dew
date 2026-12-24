@@ -69,8 +69,7 @@ def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_pat
         [config] = timings
         assert config == ba.heuristics_config and timings.fastest_config == config
         assert timings[config] == timing
-        assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
-                               norm_swiglu.SwigluBackward))
+        assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))
 
 
 def _timed(ms):
@@ -709,14 +708,12 @@ def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritt
     assert inventory(moved) != held
 
     import importlib
-    import importlib.util
     import platform
-    import subprocess
     import sys
 
     import compile_records
 
-    from dew import _builds
+    from dew import _builds, _devices
     from dew.nn.kernels import verdict_store
 
     monkeypatch.delenv("XLA_RENDEZVOUS_STALL_FD", raising=False)
@@ -724,29 +721,16 @@ def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritt
     monkeypatch.setenv("XLA_RENDEZVOUS_STALL_FD", "9")
     assert verdict_store._keyed_environment() == base_env
 
-    rime_ver, rime_digest = _builds.rime_compiler_identity()
-    assert rime_ver is not None
-    assert rime_ver in _cache.plugin_builds()
-    assert rime_ver in compile_records.builds()
-    if importlib.util.find_spec("jax._src.lib.rime_xla") is not None:
-        rime_xla = importlib.import_module("jax._src.lib.rime_xla")
-        pinned = vars(rime_xla)["rime_xla_digest"]()
-        expected = None if pinned == "none" else pinned
-        assert rime_digest == expected
-        if sys.platform == "linux" and platform.machine() == "x86_64":
-            assert rime_digest is not None
-            assert rime_digest[:16] in _cache.plugin_builds()
-            assert rime_digest in compile_records.builds()
-            missing = tmp_path / "missing_librime_xla.so"
-            env = {k: v for k, v in os.environ.items() if k != "_JAX_RIME_XLA_LOADED_PATH"}
-            env["RIME_XLA_LIB_PATH"] = str(missing)
-            probe = subprocess.run(
-                [sys.executable, "-c",
-                 "import sys; from dew._builds import rime_compiler_identity\n"
-                 "try:\n"
-                 "    rime_compiler_identity()\n"
-                 "except RuntimeError:\n"
-                 "    sys.exit(42)\n"],
-                capture_output=True, text=True, env=env, timeout=60,
-            )
-            assert probe.returncode == 42, probe.stderr
+    # The library of Rime's that XLA's CUDA builds call names what they compile, and nothing where none is.
+    assert _builds.rime_xla_digest() is None or _devices.cuda_plugin()
+    if sys.platform == "linux" and platform.machine() == "x86_64":
+        library = importlib.import_module("jax._src.lib.rime_xla").rime_xla_digest()
+        plugin, about = tmp_path / "jax_plugins/xla_cuda13", tmp_path / "jax_cuda13_pjrt-1.0.dist-info"
+        plugin.mkdir(parents=True)
+        about.mkdir()
+        (plugin / "__init__.py").touch()
+        (about / "METADATA").write_text("Metadata-Version: 2.1\nName: jax-cuda13-pjrt\nVersion: 1.0\n")
+        monkeypatch.syspath_prepend(tmp_path)
+        assert _builds.rime_xla_digest() == library != "none"
+        assert library[:16] in _cache.plugin_builds.__wrapped__()
+        assert library in compile_records.builds.__wrapped__()

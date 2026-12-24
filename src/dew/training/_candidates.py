@@ -882,11 +882,17 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
 def prepare_split_batch(device: tuple[DeviceStep, ...], objective, batch: Batch,
                         split: int) -> tuple[tuple[Batch, ...], jax.Array | None]:
     """Transform each of `batch`'s `split` microbatches once through `device` and compute one logical
-    step admission verdict across all parts (`Objective.admit_device`, row 18804)."""
-    prepared = tuple(model_inputs(device, microbatch(batch, index, split)) for index in range(split))
-    verdicts = [verdict for micro in prepared if (verdict := objective.admit_device(micro)) is not None]
-    admitted = jnp.all(jnp.stack(verdicts)) if verdicts else None
-    return prepared, admitted
+    step admission verdict across all parts (`Objective.admit_device`, row 18804): one body mapped over the
+    parts (`jax.lax.map`, each its own rows, `microbatch`), traced, lowered and compiled once, where a
+    part apiece traced the device steps and the admission `split` times over for the plan and again for
+    the lowering."""
+    def part(index: jax.Array) -> tuple[Batch, jax.Array | None]:
+        micro = model_inputs(device, microbatch(batch, index, split))
+        return micro, objective.admit_device(micro)
+
+    parts, verdicts = jax.lax.map(part, jnp.arange(split))
+    prepared = tuple(jax.tree.map(lambda leaf, at=index: leaf[at], parts) for index in range(split))
+    return prepared, None if verdicts is None else jnp.all(verdicts)
 
 
 def prepare_program(stepping: Stepping, placement, split: int):

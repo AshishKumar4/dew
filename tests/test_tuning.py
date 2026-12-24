@@ -45,9 +45,9 @@ def seam(x, branch, scale):
 
 def loss(x, branch, scale, gate, up):
     stream, normed = seam(x, branch, scale)
-    # The product feeds the rest of the step, as a down projection reads it: a step whose gradient
-    # never reads a fused kernel's output drops its forward launch (`derivatives.linear_tangent`).
-    product = norm_swiglu.swiglu(gate, up, gated_product("swiglu", implementation="xla"))
+    # The seam's outputs and an MLP's product (XLA's) feed the rest of the step: a step whose gradient never
+    # reads a fused kernel's output drops its forward launch (`derivatives.linear_tangent`).
+    product = gated_product("swiglu", implementation="xla")(gate, up)
     return jnp.sum(stream * normed) + jnp.sum(product * product)
 
 
@@ -127,16 +127,15 @@ print(json.dumps([found, settled, path]))
 
 
 def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
-    """A norm seam and SwiGLU step's four launches are recorded as it traces (`tuning.seen`), keyed at a
-    power-of-two token axis. Each takes its heuristic, a pinned config of its type (another type raises,
+    """A norm seam step's two launches are recorded as it traces (`tuning.seen`), keyed at a power-of-two
+    token axis. Each takes its heuristic, a pinned config of its type (another type raises,
     naming why, or is set aside within `pinned_where_taken`), and in a fresh process reading picks
     (`tuning.reading`) its device's stored picks for every token count in the bucket, a bucket nothing
     stores its heuristic, beside another checkout's kernel. Nothing measures on a CPU or beside other work;
     under deterministic ops a process reads none and launches its heuristics."""
     found, thirteen = recorded(step(), *_shapes(15)), recorded(step(), *_shapes(13))
     ops = {type(ba.op): ba for ba in found}
-    assert set(ops) == {norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
-                        norm_swiglu.SwigluBackward}
+    assert set(ops) == {norm_swiglu.RmsForward, norm_swiglu.RmsBackward}
     # A norm launch refused at its heuristic takes twice the warps; refused at each step down, its last, kept.
     with refusals.scope():
         for ba in (ops[norm_swiglu.RmsForward], ops[norm_swiglu.RmsBackward]):
@@ -150,19 +149,18 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     keys = {kind: dict(ba.autotuning_cache_key) for kind, ba in ops.items()}
     assert keys[norm_swiglu.RmsForward]["x"].shape == (16, 64)
     assert keys[norm_swiglu.RmsBackward]["dy"].shape == (16, 64)
-    assert keys[norm_swiglu.SwigluBackward]["gate"].shape == (16, 96)
     assert keys == {type(ba.op): dict(ba.autotuning_cache_key) for ba in thirteen}
 
     heuristics = {str(rows): launches(rows) for rows in (13, 15, 40)}
     usual = heuristics["15"]
     # A pinned config of the launch's type wins; one of another type raises.
     with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 1),
-                        norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2),
-                        norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}):
+                        norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2)}):
         pinned = launches(15)
     # The reverse's pinned grid launches whole, its programs past the 15 rows walking none (row 17622).
     assert pinned["rms_norm_forward"] == [[15], 1] and pinned["rms_norm_backward"] == [[256], 2]
-    assert pinned["swiglu_forward"] == [[1, 1], 8] and pinned["swiglu_backward"] == usual["swiglu_backward"]
+    with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 1)}):
+        assert launches(15)["rms_norm_backward"] == usual["rms_norm_backward"]
     with (tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.BlockConfig(1024, 4)}),
           pytest.raises(tuning.Unpinnable) as refused):
         launches(15)
@@ -173,10 +171,10 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     for pin, rows in ((norm_swiglu.BlockConfig(1024, 4), usual["rms_norm_forward"]),
                       (norm_swiglu.RowsConfig(1, 1), [[15], 1])):
         with (tuning.pinned({norm_swiglu.RmsForward: pin,
-                             norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}),
+                             norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2)}),
               tuning.pinned_where_taken(rms.op, rms)):
             taken = launches(15)
-        assert taken["rms_norm_forward"] == rows and taken["swiglu_forward"] == [[1, 1], 8]
+        assert taken["rms_norm_forward"] == rows and taken["rms_norm_backward"] == [[256], 2]
     # The op's own config (a measured candidate's) likewise: kept where it can take it, else its own.
     for own, kept in ((norm_swiglu.BlockConfig(1024, 4), None), (norm_swiglu.RowsConfig(1, 1),
                                                                  norm_swiglu.RowsConfig(1, 1))):
@@ -184,11 +182,9 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
             assert taken_op.config == kept
 
     # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch's
-    # variant beside its heuristic (16 rows and 4 warps a norm program, 4096 elements and 4 warps a SwiGLU's).
+    # variant beside its heuristic (16 rows and 4 warps a norm program).
     picked = {norm_swiglu.RmsForward: norm_swiglu.RowsConfig(8, 4),
-              norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(16, 1, 8),
-              norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 2),
-              norm_swiglu.SwigluBackward: norm_swiglu.BlockConfig(4096, 8)}
+              norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(16, 1, 8)}
     assert all(picked[type(ba.op)] in ba.op.keyed(ba).autotuning_configs for ba in found)
     timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
                                    metadata={})
@@ -202,8 +198,6 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
     for rows in ("13", "15"):
         assert stored[rows]["rms_norm_forward"] == [[-(-int(rows) // 8)], 4]
-        assert stored[rows]["swiglu_forward"] == [[1, 1], 2]
-        assert stored[rows]["swiglu_backward"] == [[1, 1], 8]
         assert stored[rows]["rms_norm_backward"] == [[1], 8]
     assert stored["40"] == heuristics["40"]
     assert tuned is True
@@ -1572,7 +1566,7 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
         assert fb_idle is not None and fb_idle.clock_scale == 1.0
 
 
-def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
+def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     """A 100 us launch timed at 200 us on a B300 at half its clock is kept as 100 us: rows of it predict 200
     us there, never 400, and 100 us at full clock. Its own clock is what it is kept by, not the profile the
     sweep began with; reclocking a probed profile keeps its DRAM; and at half clock, in a cell its rows
@@ -1630,7 +1624,7 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
     local_rows = [
         (B300, "gemm", row[2], row[3], comp_f, None, f"g_{i}") for i in range(12)
     ]
-    local_cal = tuning_run._Calibration(local_rows, baseline=shipped).fitted()
+    local_cal = tuning_run._Calibration(local_rows).fitted()
     pred_half = tuning_run._estimate_priced(
         local_cal, priced_entry, "b300", "gemm", use_features=False, profile=half_b300,
     )
@@ -1645,7 +1639,7 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
     dearer = tuning_run._Priced(1.2e-4, 1.2e-4, 0.0, dram_f, 1)
     ranked, _ = tuning_run._ranked(
         ["tensor", "dram"], {"tensor": priced_entry, "dram": dearer}, "tensor",
-        tuning_run._Calibration(local_rows, baseline=shipped), B300, "gemm", profile=half_b300,
+        tuning_run._Calibration(local_rows), B300, "gemm", profile=half_b300,
     )
     assert ranked[0] == "dram", ranked
 
@@ -2103,6 +2097,7 @@ def test_a_step_tuned_off_its_gpu_lowers_with_the_oracles_pick(nvgpu_home, monke
         mp.setattr(tuning_run, "materialized", lambda *_a, **_kw: pytest.fail("must not allocate"))
         mp.setattr(silicon_cal, "oracle_time_finalists", _fake_oracle_time)
         mp.setattr(tuning_run, "_TIMINGS", {})
+        mp.setattr(tuning_run, "_calibration", lambda *_a, **_kw: tuning_run._Calibration([]))
         mp.setattr(tuning_run, "_oracle_measured", _spy_oracle_measured)
         mp.setattr(
             tuning_run, "_priced",

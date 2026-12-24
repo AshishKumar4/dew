@@ -281,23 +281,25 @@ def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afr
 def test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines(ci, tmp_path, monkeypatch):
     """The digests a plan's and a task's keys read are seeded from the table kept of this checkout's commit
     (`read_tables`), which holds its mainline's entries a task of it read, else, before any task of it kept
-    one, from its mainline's."""
+    one, from its mainline's; a task's as it looks its rows up, before a key digests anything."""
     monkeypatch.setenv("DEW_XLA_CACHE_URL", f"file://{tmp_path / 'store'}")
     monkeypatch.setenv(ci.run_keys.records.MAINLINE, "b" * 40)
     monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
     store = ci.run_keys.store("token")
 
-    def seeded() -> tuple[dict, dict]:
+    def seeded(read=lambda: ci.run_keys.read_tables("token")) -> tuple[dict, dict]:
         monkeypatch.setattr(ci.digests, "UNITS", {})
         monkeypatch.setattr(ci.digests, "CODES", {})
-        ci.run_keys.read_tables("token")
+        read()
         return ci.digests.UNITS, ci.digests.CODES
 
     store.put(ci.run_keys.digest_key("b" * 40), json.dumps({"units": {"3" * 64: None}, "codes": {}}).encode())
     assert seeded() == ({bytes.fromhex("3" * 64): None}, {})
     head = {"units": {}, "codes": {"1" * 64: "2" * 64}}
     store.put(ci.run_keys.digest_key("a" * 40), json.dumps(head).encode())
-    assert seeded() == ({}, {bytes.fromhex("1" * 64): bytes.fromhex("2" * 64)})
+    held = ({}, {bytes.fromhex("1" * 64): bytes.fromhex("2" * 64)})
+    monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "token")
+    assert seeded() == held == seeded(lambda: ci.reused_rows("3.12", [], "", "", network=False))
 
 
 def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(ci, tmp_path, monkeypatch):

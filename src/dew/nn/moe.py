@@ -652,12 +652,10 @@ class Router(nn.Module):
         case = RouterCase(whole=rows is not None or not automatic_axes(),
                           plain=self._plain(tokens, media, routes, blocks),
                           experts=self.num_experts, top_k=self.top_k, dtype=jnp.dtype(logits.dtype))
-        chosen = select(ROUTER, case).kernel
-        if chosen in ('rime', 'fused'):
+        if select(ROUTER, case).kernel == 'rime':
             # Counts are group sizes for a single token globally, never for each shard's first token.
             local = functools.partial(routed, top_k=self.top_k, normalized=self.normalize_weights,
-                                      counted=counting and math.prod(logits.shape[:-1]) == 1,
-                                      kernel=chosen)
+                                      counted=counting and math.prod(logits.shape[:-1]) == 1)
             weights, indices, scores, *counts = (local(logits) if rows is None else
                                                  on_shards(local, rows, (logits,)))
             # Selection captures and the auxiliary loss both read the assembled scores.
