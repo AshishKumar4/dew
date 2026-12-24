@@ -449,17 +449,17 @@ class Programs:
         return len(moving)
 
     def _refused(self, over: PoolPrograms, size: AdmittedSize | None, compiling: Callable, *, apart: bool
-                 ) -> tuple[bool, int]:
-        """Whether this process's devices refuse `compiling`, a program of `over`'s admitting step of `size`,
-        `apart` on the mesh its prompts prefill on, for their memory, and the bytes they had to give as it
-        began, 0 where it compiles: they have no room for that step then (`PoolPrograms.refused`), as for one
-        compiled that does not fit, so a step takes fewer rows. Any other failure raises, as a decoding
-        step's (`size` None) does, or one of a step whose `StepSizes.whole` program compiled."""
+                 ) -> Shortage:
+        """What this process's devices had to give as `compiling`, a program of `over`'s admitting step of
+        `size`, `apart` on the mesh its prompts prefill on, began, where they refuse it for their memory: they
+        have no room for that step then (`PoolPrograms.refused`), as for one compiled that does not fit, so a
+        step takes fewer rows. No room stated where it compiles (`Shortage.room`). Any other failure raises,
+        as a decoding step's (`size` None) does, or one of a step whose `StepSizes.whole` program compiled."""
         from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
         if size is None:
             compiling()
-            return False, 0
+            return Shortage(apart)
         room = self._spare(apart=apart)
         try:
             compiling()
@@ -467,8 +467,8 @@ class Programs:
             if self.sizes.whole in over.admits.get(size, ()):
                 raise
             _log.info("a server admits no %s: %s", size, str(refused))
-            return True, room
-        return False, 0
+            return Shortage(apart, room)
+        return Shortage(apart)
 
     def _compiled_in_turn(self, over: PoolPrograms, call: Call) -> None:
         """Compile what `call` runs over `over` (`_programs`), the processes of a pool agreeing after each
@@ -482,19 +482,20 @@ class Programs:
         then = None if size is None else over.asked.pop(repr(size), None)
         if size is not None and then is not None:
             _, gone = self.agreed("a refused step's room", functools.partial(self._spare, apart=then.apart),
-                                  lambda spare, room=then.room: spare <= room)
+                                  then.lasts)
             if any(gone):
                 over.refused[size] = then
                 return
         for compiling, dropped, apart in self._programs(over, call):
-            (refused, room), said = self.agreed("a program of a step", functools.partial(
-                self._refused, over, size, compiling, apart=apart), lambda ended: ended[0])
+            here, said = self.agreed("a program of a step", functools.partial(
+                self._refused, over, size, compiling, apart=apart), lambda here: here.room is not None)
             if size is not None and any(said):
-                before = then.room if then is not None and then.apart == apart else 0
-                over.refused[size] = Shortage(apart, max(before, room))
-                over.placed.pop(size, None)
-                if not refused:
+                if here.room is None:
                     dropped()
+                elif then is not None and then.apart == apart and then.room is not None:
+                    here = here._replace(room=max(then.room, here.room))
+                over.refused[size] = here
+                over.placed.pop(size, None)
                 return
 
     def _programs(self, over: PoolPrograms, call: Call) -> Iterator[tuple[Callable, Callable, bool]]:
@@ -743,9 +744,8 @@ class Programs:
             call = self._call(size, self.sizes.whole)
             assert call.admission is not None
             for compiling, _, apart in self._programs(over, call):
-                refused, room = self._refused(over, size, compiling, apart=apart)
-                if refused:
-                    over.refused[size] = Shortage(apart, room)
+                if (here := self._refused(over, size, compiling, apart=apart)).room is not None:
+                    over.refused[size] = here
                     return None
             if self.apart is not None:
                 terms.append(placed_after(*self.apart.prepared(*self._prefill(size, call.admission))))
@@ -812,7 +812,7 @@ class Programs:
         come (row 20035)."""
         refused = list(self.over.refused.items())
         spare = {apart: self._spare(apart=apart) for apart in {held.apart for _, held in refused}}
-        return {repr(size): spare[held.apart] <= held.room for size, held in refused}
+        return {repr(size): held.lasts(spare[held.apart]) for size, held in refused}
 
     def _asked_again(self, said: Sequence[Mapping]) -> None:
         """Forget each admitting step some process `said` it was refused, once every one that was has more to

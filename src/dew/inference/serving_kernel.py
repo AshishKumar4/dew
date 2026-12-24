@@ -1990,9 +1990,14 @@ class Shortage(NamedTuple):
 
     apart: bool
     """Whether those were the mesh its prompts prefill on (`Server.from_task`), or the server's own."""
-    room: int = 0
-    """The bytes this process's of them had as that compile began, the most of any it refused there; none
-    where a peer's alone refused it, which waits for no room here."""
+    room: int | None = None
+    """The bytes this process's of them had as that compile began, the most of any it refused there; None
+    where a peer's alone refused it, which waits for no room here, however little these have."""
+
+    def lasts(self, spare: int) -> bool:
+        """Whether this process's devices, with `spare` bytes to give now, still have no more than they
+        refused it in."""
+        return self.room is not None and spare <= self.room
 
 
 class PoolPrograms(NamedTuple):

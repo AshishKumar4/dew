@@ -277,7 +277,7 @@ if sys.argv[1:]:
     jax.config.update("jax_platforms", sys.argv[1])
 opened = jax.devices()
 pooled(joins=False)
-print(json.dumps([cuda_plugin(), pool_statement(opened[0].platform), warned]))
+print(json.dumps([cuda_plugin(), pool_statement(opened[0]), warned]))
 """
 """A process whose backend opened before Dew prepared it, on the platform it names by argument or its
 environment's, printing what it says of its GPU pool and what Dew warned of."""
@@ -293,22 +293,27 @@ class Kept(logging.Handler):
     def emit(self, record):
         warned.append(record.getMessage())
 logging.getLogger("dew").addHandler(Kept(logging.WARNING))
+# JAX opens no backend of this name on a host whose GPUs it sees none of.
+xla_bridge.hardware_utils.has_visible_nvidia_gpu = lambda: True
 xla_bridge.register_backend_factory("cuda", xla_bridge.make_cpu_client)
 jax.config.update("jax_platforms", sys.argv[1])
 opened = jax.devices()
 class Gpu:
-    platform, runtime_type = "gpu", "stand-in"
+    platform, device_kind, runtime_type = "gpu", "a stand-in", "stand-in"
     client = property(lambda self: self)
+    def __init__(self, built):
+        self.platform_version = built
     def local_devices(self):
         return [self]
     def memory_stats(self):
         return {"bytes_limit": 8, "bytes_in_use": 0}
 pooled(joins=False)
-print(json.dumps([pool_record([Gpu()]), pool_record(opened[:1]), len(warned)]))
+print(json.dumps([*(pool_record([Gpu(built)]) for built in ("cuda 13", "rocm 60400")),
+                  pool_record(opened[:1]), len(warned)]))
 """
 """A process that opened a CUDA backend, here a stand-in, beside the CPU's before Dew prepared it, in the
-order its argument names them, printing what a plan over a GPU and one over the CPU record of their pool, and
-how often Dew warned."""
+order its argument names them, printing what a plan over a GPU of CUDA's, one over a GPU of ROCm's and one
+over the CPU record of their pool, and how often Dew warned."""
 
 
 @pytest.mark.parametrize("named", [True, False], ids=["by its environment", "by JAX's own setting"])
@@ -325,9 +330,11 @@ def test_a_plan_states_the_pool_of_its_own_devices_whichever_backend_is_the_defa
     """A plan over CUDA's devices in a process whose default backend is another it opened beside CUDA's
     states the share of each GPU JAX's pool took, and the process is warned its plans are held to it: read
     from the default backend, it stated the CPU's and no share, and warned of nothing (row 20098). A plan
-    over the CPU's devices there states no pool of CUDA's."""
-    gpus, cpus, warnings = with_cuda_plugin(tmp_path, BESIDE, platforms)
+    over the CPU's devices there, or over ROCm's, which JAX calls `gpu` too (row 20104), states no pool of
+    CUDA's, though its plugin is installed."""
+    gpus, rocm, cpus, warnings = with_cuda_plugin(tmp_path, BESIDE, platforms)
     assert gpus == {"limit": 8, "share": 0.75, "source": "jax"} and warnings == 1
+    assert rocm == {"limit": 8, "share": None, "source": "rocm"}
     assert cpus == {"limit": None, "share": None, "source": "cpu"}
 
 

@@ -318,16 +318,21 @@ def write_share(share: float, by: str) -> None:
     os.environ[WRITTEN] = f"{share}:{by}"
 
 
-def pool_statement(platform: str) -> dict[str, JSON]:
-    """The pool's share this process planned against on its devices of `platform` (`Device.platform`) and its
-    source, which a plan records: `named`, a fraction the run named; `dew` or `sized`, Dew's share written
-    as Dew prepared the process (`write_share`); `jax`, JAX's default, where the backend opened before
-    anything wrote one; `platform`, the platform's allocator, which holds no pool and no share; and of
-    devices that are not XLA's CUDA ones, which hold no such share, their platform's name (a CPU's, a TPU's,
-    ROCm's, Rime's plugin's), whatever other backend the process opened beside theirs."""
-    # JAX says 'gpu' of ROCm's devices too.
-    if platform != "gpu" or not cuda_plugin():
-        return {"share": None, "source": platform}
+def pool_statement(device) -> dict[str, JSON]:
+    """The pool's share this process planned against on `device` and its source, which a plan records: XLA's
+    CUDA pool's (`cuda_pool`) on a device of its CUDA backend; no share, and the platform it lowers for, on
+    any other (a CPU's, a TPU's, ROCm's, Rime's plugin's), whatever other backend the process opened beside
+    its own and whatever plugins are installed."""
+    # JAX says 'gpu' of CUDA's devices and ROCm's alike; the client says whose they are.
+    platform = _lowering_target(device)[0] or device.platform
+    return cuda_pool() if platform == "cuda" else {"share": None, "source": platform}
+
+
+def cuda_pool() -> dict[str, JSON]:
+    """The share of each GPU this process's CUDA pool takes, and its source: `named`, a fraction the run
+    named; `dew` or `sized`, Dew's share written as Dew prepared the process (`write_share`); `jax`, JAX's
+    default, where the backend opened before anything wrote one; `platform`, the platform's allocator, which
+    holds no pool and no share."""
     if allocator() == "platform":
         return {"share": None, "source": "platform"}
     named = next((os.environ[name] for name in FRACTIONS if name in os.environ), None)

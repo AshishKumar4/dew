@@ -1559,8 +1559,8 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     # Devices this process does not attach plan at the share their loading run states (`stated_share`).
     shares = [pool_share() if (share := stated_share(device)) is None else share
               for device in devices if not attached(device)]
-    platform = next((device.platform for device in devices), None) or jax.default_backend()
-    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement(platform)
+    stated = ({"share": min(shares), "source": "compile_only"} if shares else
+              pool_statement(next(iter(devices or jax.local_devices()))))
     return {"limit": min(limits, default=None), **stated}
 
 def rewrite_record(made) -> dict[str, JSON]:

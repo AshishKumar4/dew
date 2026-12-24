@@ -139,8 +139,9 @@ def test_a_step_one_process_of_a_pool_has_no_room_for_is_refused_on_every_one(tm
     shape, before it: both hold the steps that admit one and have the narrower of those refused, before
     either compiles another (row 19898), and ask for no wider one of two. Where the second's room comes, and
     is gone as the step is asked for again in it, neither compiles it: the first waited in its compile's votes
-    for one that had skipped it. Once the room stays both compile what was refused, and admit two; and each
-    prompt draws what it draws alone."""
+    for one that had skipped it. Once the room stays both compile what was refused, and admit two, though the
+    first, which refused nothing, has no byte to spare: held as a shortage of none, it kept the step refused
+    (row 20105). Each prompt draws what it draws alone."""
     # Within less than the four minutes a process waits for a vote its peer never casts.
     pool = run_pool("refused_server", tmp_path, 2, timeout=150, script=WORKER,
                     **({"devices": 3, "prefill": True} if prefill else {"devices": 1}))
