@@ -163,8 +163,46 @@ def form_version(encoder: str, order: np.ndarray) -> bytes:
 FORM = form_version(hashlib.sha256(b"dew:nvfp4:natural-nibbles").hexdigest()[:16], staged_rows(NVFP4_STAGE))
 """The version of the form an `NvFp4`'s words are packed by (`form_version`: OCP's natural nibble order and
 its depth order, `staged_rows`), as the bytes a matrix states beside its words (`NvFp4.form`): words packed
-by another form (an earlier Dew's staged, bit-scrambled one) decode wrong by this one, so a load refuses them
-and asks for them repacked from the source weights (`NvFp4.checked`; rows 6101, 8662)."""
+by another form decode wrong by this one, so a load refuses them and asks for them repacked from the source
+weights (`NvFp4.checked`; rows 6101, 8662), but an earlier Dew's staged one (`STAGED_FORM`), whose words a
+restore repacks (`restored`)."""
+
+STAGED_GROUP = formats_of.NVFP4.depth * 32 // bits.E2M1.width
+"""The depths an earlier Dew's staged NVFP4 order grouped (`staged_depth`): a block's depth of word rows
+(sixteen), decoded code by code (eight a word) into as many block-deep slices, 128."""
+
+
+def staged_depth(group, word, code):
+    """The depth an earlier Dew's staged order gave word `word`'s code `code` of group `group`: each code's
+    sixteen-depth slice (an NVFP4 block's) held the group's words in order, as its mainloop decoded them."""
+    return STAGED_GROUP * group + formats_of.NVFP4.depth * code + word
+
+
+def staged_form_rows(depth: int) -> np.ndarray:
+    """The depth each code of an earlier Dew's staged words held (`staged_depth`), word `w`'s code `j` at
+    position `8w + j`."""
+    return _staged_rows(depth, STAGED_GROUP, bits.E2M1.width, staged_depth, "NVFP4")
+
+
+STAGED_FORM = form_version(bits.NVFP4_BFLOAT16_FORM.version, staged_form_rows(NVFP4_STAGE))
+"""The form an earlier Dew packed an `NvFp4`'s words by, before OCP's natural order (`FORM`): each word
+`bits.NVFP4_BFLOAT16_FORM`'s encoder of its eight codes, in the staged depth order (`staged_depth`). A
+checkpoint of it restores, its words repacked in natural order (`natural_words`), each code its own."""
+
+
+def natural_words(words: jax.Array | np.ndarray) -> jax.Array:
+    """An `NvFp4`'s words packed by `STAGED_FORM` (`[..., width, depth / 8]`) packed again in OCP's natural
+    order (`FORM`): each code decoded where its staged order put it (`bits.nvfp4_codes`, its depth's by
+    `_unstaged`) and packed at its own depth (`_staged_words`), every code the same; its block scales lie in
+    the depths' own order under either form."""
+    staged = jnp.swapaxes(jnp.asarray(words, jnp.uint32), -1, -2)
+    decode = functools.partial(_unstaged, codes_of=functools.partial(bits.nvfp4_codes, dtype=jnp.float32),
+                               group=STAGED_GROUP, code_width=bits.E2M1.width, depth_fn=staged_depth,
+                               label="NVFP4")
+    # Each matrix's own, over every leading axis: a bank's groups, a stack of banks' layers before them.
+    for _ in range(staged.ndim - 2):
+        decode = jax.vmap(decode)
+    return jnp.swapaxes(_staged_words(decode(staged)), -1, -2)
 
 
 def _checked_form(found: set[bytes], expected: bytes, label: str, factory: str) -> None:
@@ -1606,9 +1644,15 @@ def restored(template, record):
     """The packed matrix of `template`'s type and static fields a checkpoint's `record` (`stored`'s, read
     back) holds: refused where a row of its digest this process holds (an earlier Dew's stack, a row a
     layer; none where its words lie on other processes' devices alone) is not this Dew's form, or the matrix
-    fails its own check (`checked`), before any product reads its words."""
+    fails its own check (`checked`), before any product reads its words; an NVFP4 matrix an earlier Dew
+    packed in its staged form (`STAGED_FORM`, a pre-cutover checkpoint with no source weights beside it) its
+    words repacked in this Dew's natural order (`natural_words`), its scales as stored."""
     name = type(template).__name__
-    if found := _digests(record.form, len(template.form)):
-        _checked_form(found, template.FORM_OF, name, template.FACTORY)
     leaves = {name: getattr(record, name) for name in RECORDS[type(template)].leaves}
+    if found := _digests(record.form, len(template.form)):
+        if isinstance(template, NvFp4) and found == {STAGED_FORM}:
+            # An earlier Dew's staged words (`STAGED_FORM`), repacked in this Dew's order, each code its own.
+            leaves["words"] = natural_words(leaves["words"])
+        else:
+            _checked_form(found, template.FORM_OF, name, template.FACTORY)
     return dataclasses.replace(template, **leaves).checked()

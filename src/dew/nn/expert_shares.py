@@ -11,6 +11,7 @@ its one rounding (`summed_shares`), as a product on one device rounds once.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
@@ -30,6 +31,9 @@ from .sharding import automatic_axes, manual_map
 
 type Bank = jax.Array | formats.NvFp4 | formats.MxFp8Bank | Layered
 
+PACKED_BANKS = (formats.NvFp4, formats.MxFp8Bank)
+"""The packed banks a map hands each device its share of, each leaf as its matrix lies (`leaf_axes`)."""
+
 
 class Shares(NamedTuple):
     """The mesh axes splitting each matrix of an expert bank `[experts, depth, width]`, its experts whole on
@@ -38,30 +42,56 @@ class Shares(NamedTuple):
     depth: tuple[str, ...]
     width: tuple[str, ...]
 
-    def placed(self, bank: Bank) -> P | Layered:
-        """`bank` as the map takes it, a stack's at its layer where it is one."""
-        matrix = self.depth or None, self.width or None
-        if isinstance(bank, Layered):
-            return bank.replace(stack=P(None, None, *matrix), layer=P())
-        return P(None, *matrix)
+    def placed(self, bank: Bank) -> P | Layered | formats.NvFp4 | formats.MxFp8Bank:
+        """`bank` as the map takes it, a stack's at its layer where it is one: a packed bank's each leaf split
+        as its matrix's depth and width lie in it (`leaf_axes`: its codes' and block scales' `[..., width,
+        depth / n]`, a tensor scale a column's width)."""
+        stack = bank.stack if isinstance(bank, Layered) else bank
+        if isinstance(stack, PACKED_BANKS):
+            mesh = {"depth": self.depth or None, "width": self.width or None}
+            leaves = stack.leaf_axes((*(None,) * (len(stack.shape) - 2), "depth", "width"))
+            placed = dataclasses.replace(stack, **{name: P(*(mesh.get(axis) for axis in axes))
+                                                   for name, axes in leaves.items()})
+        else:
+            placed = P(*(None,) * (stack.ndim - 2), self.depth or None, self.width or None)
+        return bank.replace(stack=placed, layer=P()) if isinstance(bank, Layered) else placed
 
 
 def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
     """How the mesh axes left to the partitioner split `bank`, of logical `axes`, where a map over them can
     hand each device its share: as its type places it on an Explicit mesh, else as the rule table does
-    (`_parameter_specs`). None where no axis is left, so a launch reads the bank whole already; where one
-    splits its experts, which a launch reads together; and for a packed bank or one a run's recipe takes,
-    whose products map themselves."""
+    (`_parameter_specs`); a packed bank's as each of its leaves lies (`leaf_axes`), its codes and block scales
+    split alike, so each device's share is a packed bank of its own. None where no axis is left, so a launch
+    reads the bank whole already; where one splits its experts, which a launch reads together; where a packed
+    bank's codes and scales split apart, or a matrix padded past its codes' depth (`NvFp4.depth`) splits
+    along it; and for a bank a run's recipe takes, whose products map themselves."""
     automatic = set(automatic_axes())
     stack = bank.stack if isinstance(bank, Layered) else bank
-    if not automatic or not isinstance(stack, jax.Array) or recipe_takes_experts(stack):
+    if not automatic or not isinstance(stack, (jax.Array, *PACKED_BANKS)) or recipe_takes_experts(stack):
         return None
     explicit = automatic <= set(jax.sharding.get_abstract_mesh().explicit_axes)
-    (spec, *_), _ = _parameter_specs(bank, (axes,), automatic, explicit=explicit)
-    experts, depth, width = spec_partitions(spec, stack.ndim)[-3:]
-    if mesh_axes(experts) or spec.reduced or spec.unreduced:
-        return None
-    return Shares(mesh_axes(depth), mesh_axes(width))
+    if isinstance(stack, PACKED_BANKS):
+        leaves = stack.leaf_axes(((None,) if isinstance(bank, Layered) else ()) + tuple(axes))
+        codes, scales = (_split(getattr(stack, name), leaves[name], automatic, explicit)
+                         for name in list(leaves)[:2])
+        experts, width, depth = codes
+        if codes != scales or (depth and getattr(stack, "depth", None) is not None):
+            return None
+    else:
+        experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
+                                       explicit)
+    return None if experts is None or experts else Shares(depth, width)
+
+
+def _split(leaf, axes: LogicalAxes, automatic: set[str], explicit: bool) -> tuple:
+    """The mesh axes `automatic` holds that split each of `leaf`'s last three dimensions, as it lies along
+    logical `axes` (`_parameter_specs`: its type's placement on an Explicit mesh, else the rule table's);
+    its first None where a sum over them is still to take (`reduced`, `unreduced`), which no map hands a
+    device a share of."""
+    (spec, *_), _ = _parameter_specs(leaf, (axes,), automatic, explicit=explicit)
+    if spec.reduced or spec.unreduced:
+        return None, (), ()
+    return tuple(mesh_axes(part) for part in spec_partitions(spec, len(axes))[-3:])
 
 
 def gated_shares(gate: Bank, up: Bank, down: Bank) -> tuple[Shares, ...] | None:

@@ -128,16 +128,17 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
     reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
     `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
-    read = [entry for tile, axes in sides for entry in _entries(tile, axes, tile_axes)]
-    tiles = [jax.ShapeDtypeStruct(TILE, jnp.uint32 if lane in unsigned else tile_dtype)
-             for lane in range(lanes)]
-    traced = jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
+    entries = [entry for tile, axes in sides for entry in _entries(tile, axes, tile_axes)]
+    traced = _traced(fn, lanes, sides, tile_dtype, unsigned)
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    for (tile, place), var in zip(read, traced.jaxpr.invars[lanes:], strict=True):
-        env[var] = builder.side(tag(tile.dtype), *place)
+    # An entry `fn` does not read is no operand of the program (`sides_read`), its launch passing it none.
+    read = _read_vars(traced.jaxpr)
+    for (tile, place), var in zip(entries, traced.jaxpr.invars[lanes:], strict=True):
+        if var in read:
+            env[var] = builder.side(tag(tile.dtype), *place)
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
@@ -147,6 +148,31 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
     for var, dtype in zip(outs, out_dtypes, strict=True):
         builder.output(_read(builder, env, var), tag(dtype))
     return builder.finish()
+
+
+def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
+               tile_dtype, *, unsigned: Sequence[int] = ()) -> tuple[bool, ...]:
+    """Whether `fn` reads each of `sides` (`program`'s arguments), each entry of a side held whole its own
+    (`_entries`, as `side_operands` lays them): a hook need not read every side its call holds (a cotangent's
+    term a constant folds away), and its element program declares only those it reads, so a launch passes
+    only those, in order."""
+    jaxpr = _traced(fn, lanes, sides, tile_dtype, unsigned).jaxpr
+    read = _read_vars(jaxpr)
+    return tuple(var in read for var in jaxpr.invars[lanes:])
+
+
+def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
+            tile_dtype, unsigned: Sequence[int]):
+    """`fn` traced at `lanes` tiles of `tile_dtype` (those `unsigned` names uint32) then each side's tile."""
+    tiles = [jax.ShapeDtypeStruct(TILE, jnp.uint32 if lane in unsigned else tile_dtype)
+             for lane in range(lanes)]
+    return jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
+
+
+def _read_vars(jaxpr) -> set:
+    """The variables `jaxpr`'s equations or outputs read."""
+    return {var for eqn in jaxpr.eqns for var in eqn.invars if isinstance(var, jax_core.Var)} | {
+        var for var in jaxpr.outvars if isinstance(var, jax_core.Var)}
 
 
 def _constant(builder, value) -> int:
