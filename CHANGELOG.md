@@ -9,6 +9,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 - A run or release saved pinning the grouped matmul's `cutlass` kernel, or the retired `syrk` choice, loads
   as unpinned, its products taking Rime's GEMMs. Such records failed to load.
+- Dew's grouped and dense products run on Rime's GEMMs; the Mosaic GPU and routed-vector launches are gone. A
+  saved run or release pinning `Kernels(grouped_matmul="mosaic")` or `"vector"`, or `"mosaic"` for
+  `blockwise_fp8`, `mxfp8` or `nvfp4_block`, loads as no pin, and its calls select as an unpinned run's; a
+  live `Kernels` naming one is refused. The blockwise FP8, MXFP8 and NVFP4 recipes' products run Rime's
+  step-scaled and block-scaled launches (`"rime"`).
+- NVFP4 weights are stored with each word's eight codes in OCP's natural order, as Rime reads them in place.
+  An `NvFp4` bank saved by an earlier Dew holds them in the staged order it decoded and must be packed again
+  from its source weights (`dew.quantization`).
+- An NVFP4 or ternary bank decodes in one pass, its codes made where the depths' order lays them; a ternary
+  bank's codes were turned twice and an E2M1 code's value read from a table, each written whole between
+  launches.
 - Routed experts split over a tensor axis run the grouped matmul kernels on every device, each over its share
   of the hidden features. They fell to XLA's ragged product, which multiplies a layer's experts one at a time.
 - NVFP4 expert banks serve packed at a decode's rows a matrix (32 a matrix in a 4096-row block over 128

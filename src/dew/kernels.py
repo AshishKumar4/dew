@@ -52,7 +52,7 @@ class Kernels:
     gated_read: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
-    grouped_matmul: Literal['apart', 'rime', 'vector', 'xla'] | None = None
+    grouped_matmul: Literal['apart', 'rime', 'xla'] | None = None
     indexer_scores: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['mosaic', 'xla'] | None = None
