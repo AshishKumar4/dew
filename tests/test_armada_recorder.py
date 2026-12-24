@@ -416,6 +416,40 @@ def test_each_files_record_is_its_own_where_files_share_a_process(ci, tmp_path, 
     assert found == [f"3.12:{name}" for name in names]
 
 
+def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(ci, tmp_path, monkeypatch,
+                                                                               cache_worker):
+    """A public runner's green rows are reused as a fleet task's are, once a task that holds the cache's
+    token keeps what they left (`left_ran`, `keep`): by what each executed and read, with what only its host
+    can tell as that host found it; a red leaves nothing, and one whose shared inputs are not this checkout's,
+    or that does not state an input its key names, is not kept."""
+    monkeypatch.delenv("DEW_XLA_CACHE_TOKEN", raising=False)
+    monkeypatch.delenv("DEW_RECORDS", raising=False)
+    monkeypatch.setenv(ci.run_keys.RAN, str(tmp_path / "ran"))
+    written(tmp_path, {
+        "test_m.py": ON_SRC + "import os, m\ndef test_m():\n    assert m.one() == 1\n"
+                              "    assert not os.path.exists('tests/fixtures/f.txt')\n",
+        "test_red.py": "def test_red():\n    assert False\n"})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/m.py").write_text("def one():\n    return 1\n\n\ndef two():\n    return 2\n")
+    interpreter(tmp_path, "3.12")
+    tests = ["tests/test_m.py", "tests/test_red.py"]
+    ci.task("3.12", tests, "", tmp_path / "verdict.json", 600.0, "off")
+    left, = [json.loads(path.read_text()) for path in (tmp_path / "ran").iterdir()]
+    cached(monkeypatch, cache_worker[0])
+    assert reusable_now(ci, tests) == [False, False]
+    unstated = {**left, "stated": {}}
+    assert ci.run_keys.keep([{**left, "common": "0" * 64}, unstated], ci.shared)["kept"] == 0
+    assert ci.run_keys.keep([left], ci.shared) == {"kept": 1} and reusable_now(ci, tests) == [True, False]
+    module = (tmp_path / "src/m.py").read_text()
+    for old, new, reused in (("return 2", "return 3", True), ("return 1", "return 0", False)):
+        (tmp_path / "src/m.py").write_text(module.replace(old, new))
+        assert reusable_now(ci, tests) == [reused, False], new
+    (tmp_path / "src/m.py").write_text(module)
+    (tmp_path / "tests/fixtures").mkdir()
+    (tmp_path / "tests/fixtures/f.txt").write_text("")
+    assert reusable_now(ci, tests) == [False, False]
+
+
 def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_path, monkeypatch,
                                                                          cache_worker):
     """`dew._code.whole_digest` names the records Dew's caches look for (the rung cache's, a verified

@@ -126,6 +126,7 @@ import functools
 import hashlib
 import importlib.util
 import json
+import lzma
 import os
 import re
 import sys
@@ -528,6 +529,12 @@ def main() -> int:
         return pythons(check=args.check)
     if args.operation == "gangs":
         print(json.dumps(gangs()))
+        return 0
+    if args.operation == "keep":
+        with given_mainline(args.main), lzma.open(args.ran, "rt") as left:
+            kept = run_keys.keep([json.loads(line) for line in left], shared)
+        print("green runs of other hosts:",
+              ", ".join(f"{count} {why}" for why, count in kept.most_common()) or "none")
         return 0
     if args.operation == "slow":
         return flagged(args.verdict, args.new)

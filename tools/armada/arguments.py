@@ -107,6 +107,10 @@ def parser(pythons: Sequence[str], deadline: float) -> argparse.ArgumentParser:
                       help="whole-lane deadline in seconds; each unit receives only remaining time")
     lane.add_argument("--expected-rows", default=None,
                       help="space-separated planned row names emitted stale if deadline expires pre-run")
+    keeping = operations.add_parser("keep", help="record the green runs of this commit another host left "
+                                                 "(run_keys.py's `left_ran`)")
+    keeping.add_argument("ran", type=Path, help="them, a line each, xz-compressed")
+    keeping.add_argument("--main", help="main's commit, whose digests are read where this one's are not kept")
     operations.add_parser("gangs")
     versions = operations.add_parser("pythons")
     versions.add_argument("--check", action="store_true",
