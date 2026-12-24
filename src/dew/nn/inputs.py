@@ -909,23 +909,40 @@ class LayerInputs:
     `MIXER_ROUTES`, and a composed mixer's sites below it
     (`mixer/<branch>`, nested by `/`). Each layer reads the paths of its own
     sites; a stack whose layers route at different sites holds every path.
-    `depth` is each layer's index in the stack, for a mixer that computes by
-    it (`MixerBase.reads_depth`, MiniMax's lightning rates).
+    A looped stack's record holds an entry each time a layer runs, its later
+    passes' blocks after the stack's own layers
+    (`dew.nn.backbones.looping.routed_layers`), each pass reading its own
+    (`passed`). `depth` is each layer's index in the stack, for a mixer that
+    computes by it (`MixerBase.reads_depth`, MiniMax's lightning rates).
     """
 
     embeddings: jax.Array | None = None
     experts: jax.Array | Mapping[str, jax.Array] | None = None
     routed: jax.Array | None = None
     depth: jax.Array | None = None
+    origin: int = struct.field(pytree_node=False, default=0)
+    """The stack's layer its layer axis starts at: 0, or a later pass's block's first (`passed`)."""
 
     def span(self, first: int, count: int) -> LayerInputs:
-        """Return layers `first` through `first + count - 1`, keeping the layer axis."""
-        return jax.tree.map(lambda leaf: leaf[:, :, first:first + count], self)
+        """Return the stack's layers `first` through `first + count - 1`, keeping the layer axis."""
+        start = first - self.origin
+        spanned = jax.tree.map(lambda leaf: leaf[:, :, start:start + count], self)
+        return dataclasses.replace(spanned, origin=first)
 
     def layer(self, index) -> LayerInputs:
         """Return one layer's slice without the layer axis; `index` may be traced."""
         return jax.tree.map(
             lambda leaf: jax.lax.dynamic_index_in_dim(leaf, index, 2, keepdims=False), self)
+
+    def passed(self, first: int, count: int, offset) -> LayerInputs:
+        """A looped stack's later pass's inputs over its block, the stack's layers `first` through
+        `first + count - 1` (`span`'s window): the routing record's the entries the pass keeps its own at,
+        `offset` on (static or traced, `dew.nn.backbones.looping.pass_offset`), every other leaf the
+        block's own, one a layer whichever pass."""
+        spanned = self.span(first, count)
+        own = jax.tree.map(lambda record: jax.lax.dynamic_slice_in_dim(record, offset, count, axis=2),
+                           self.experts)
+        return dataclasses.replace(spanned, experts=own)
 
 
 def generation_signature(inputs: InputTree, controls: tuple) -> np.ndarray:
