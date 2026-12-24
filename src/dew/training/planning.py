@@ -2378,7 +2378,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return None
         least = {pair: min(margin for each in margins for *at, margin in each if tuple(at) == pair)
                  for pair in pairs}
-        return max(sorted(pairs), key=lambda pair: (places[pair[0]] not in self.asked, least[pair]))
+        # Of places priced alike, the start's copies kept first, as `jumped` orders the places that fit: their
+        # release frees no more than their casts' buffers (`priced`), the bank held again by the reads in
+        # their place, so a place and its copy-free twin are often priced alike.
+        return max(sorted(pairs), key=lambda pair: (places[pair[0]] not in self.asked, least[pair],
+                                                    places[pair[0]].narrow == start.narrow))
 
     def stated_place(self, place: Rung) -> dict[str, JSON]:
         """`place` as a record states a rung (`current`), the search left where it stood."""

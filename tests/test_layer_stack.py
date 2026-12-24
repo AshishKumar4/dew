@@ -1044,10 +1044,11 @@ def test_a_trainers_programs_scan_their_decoders_like_layers():
 
 
 def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_back_by_layer(tmp_path):
-    """A run under a trainer's default scan, its state's runs stacked (`decoder_stages.stored_scanned`),
-    resumes a checkpoint a run saved on its layers (an unrolled run's, as every run saved before the
-    default) and trains on as that run does, to two programs' rounding; its state read back by layer
-    (`Trainer.stored`, what an export writes) is that run's tree."""
+    """A run under a trainer's default scan, its step's state holding its runs stacked
+    (`decoder_stages.stored_scanned`), resumes a checkpoint a run saved on its layers (an unrolled run's, as
+    every run saved before the default) and trains on as that run does, to two programs' rounding, the state
+    it returns on its layers (`Trainer.stored`, what an export writes) that run's tree; and an unrolled run
+    resumes the checkpoint it saves to the same state."""
     import optax
     from model_support import stacked
     from reference_error import assert_rows_near
@@ -1070,11 +1071,14 @@ def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_b
         run(tmp_path / "run").fit(batch, steps=1, checkpoint_every=1, log_every=100)
         laid = run().fit(batch, steps=2, log_every=100)
     resumed = run(tmp_path / "run")
-    state = resumed.fit(batch, steps=2, resume="require", log_every=100)
-    assert int(state.step) == 2 and "stages" in state.variables["params"]
-    stored = resumed.stored(state).variables["params"]
-    assert jax.tree.structure(stored) == jax.tree.structure(laid.variables["params"])
-    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(stored),
-                                 jax.tree.leaves(laid.variables["params"]), strict=True):
-        assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
-                         jax.tree_util.keystr(path), scaled=2.0 ** -14)
+    state = resumed.fit(batch, steps=2, resume="require", checkpoint_every=1, log_every=100)
+    assert int(state.step) == 2 and "stages" in resumed._as_step(state).variables["params"]
+    with stacked(scanned=False):
+        back = run(tmp_path / "run").fit(batch, steps=2, resume="require", log_every=100)
+    stored = state.variables["params"]
+    for read in (laid, back):
+        assert jax.tree.structure(stored) == jax.tree.structure(read.variables["params"])
+        for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(stored),
+                                     jax.tree.leaves(read.variables["params"]), strict=True):
+            assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
+                             jax.tree_util.keystr(path), scaled=2.0 ** -14)
