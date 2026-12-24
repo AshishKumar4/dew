@@ -34,7 +34,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew._rime import facts as unit_cost
-from dew.nn.kernels import generation, grouped_launch, tuning
+from dew.nn.kernels import generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import axes, mosaic, outputs, rings, tail as tail_of
 from dew.nn.kernels.templates.gemm import row_tiles, rows_padded, sides_padded, step_scales as scales_of
 from dew.nn.kernels.templates.gemm.allocations import (
@@ -125,7 +125,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         prologue, step_scales, mx_scales, k_major or None, beside or None))
     _layout_refused(tiles, family, k_major=k_major, prologue=prologue, scales=(step_scales, mx_scales),
                     exact_sums=exact_sums, apart=(gather, beside), ranged=(lhs, ranges))
-    tables = (None, None) if (gather := grouped_launch.tgmm_gather(gather)) is None else gather
+    tables = (None, None) if (gather := grouped_matmul.tgmm_gather(gather)) is None else gather
     _tgmm_tables_refused(tables, tiles, family, dense=dense, k_major=k_major,
                          step_scaled=step_scales is not None)
     (m, k), (n, k2) = (lhs.shape, rhs.shape) if k_major else (lhs.shape[::-1], rhs.shape[::-1])

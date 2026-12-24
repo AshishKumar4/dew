@@ -44,7 +44,7 @@ from sharded import collective_axes
 from dew import _cache
 from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvdisasm, nvidia_gpus
-from dew.nn.kernels import grouped_matmul, verdict_store
+from dew.nn.kernels import verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
@@ -200,7 +200,6 @@ def reports(scratch: Mapping[str, tuple[int | None, int | None]], binaries: list
             kind=binary.kind, planned=not triton, index=binary.index if triton else None,
             spilled_in=binary.spilled_in))
     return found
-
 
 
 UNIQUIFIED = re.compile(r"__\d+$")
@@ -1052,8 +1051,6 @@ def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | No
     return None if judge.unjudged or judge.rejected else alike
 
 
-
-
 def _header(case, generation: str) -> dict:
     """A case's record before it compiles: its name, generation, block limit and the models it states."""
     models = getattr(case, "models", None) or {}
@@ -1405,8 +1402,6 @@ def _unjudged(run: dict) -> list[str]:
               for kernel, text in run.get("rejected", {}).items())]
 
 
-
-
 def _report(kernel: dict) -> Report:
     stated = {field.name: kernel[field.name] for field in dataclasses.fields(Report)
               if field.name in kernel}
@@ -1470,43 +1465,3 @@ def compile_tpu_kernels(cases, generation: str) -> list[dict]:
     return found
 
 
-def paired_projection(launch, x, gate, up, sizes=None):
-    """The same paired SwiGLU in a trained layer, a certification probe and a concurrent compile."""
-    from dew.nn.kernels.templates.gemm.hooks import Hooks
-
-    if sizes is None:
-        sizes = jnp.full((gate.shape[0],), x.shape[0] // gate.shape[0], jnp.int32)
-    return launch(x, gate, sizes, paired=up, out_dtype="bfloat16", trans_rhs=False,
-                  hooks=Hooks(epilogue=lambda g, u: jax.nn.silu(g) * u), interpret=False)
-
-
-def paired_inputs(mesh, rows: int, depth: int, width: int, groups: int):
-    """A tile's tokens and both expert banks on one compiler device."""
-    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16,
-                               sharding=NamedSharding(mesh, PartitionSpec()))
-    weights = shaped((groups, depth, width))
-    return shaped((rows, depth)), weights, weights
-
-
-class Uncounted(grouped_matmul.MosaicGmm):
-    """The grouped forward with a register model that counts nothing until a compile has refused `misses` of
-    its configs, so its derivation takes a tile its registers do not hold: a launch whose model misses. Its
-    first tiles are a paired product's widest, 256 columns, two accumulators each a thread's 128 registers
-    or more, which spill in every compile whatever its walk's addresses take (the paired 128 x 128 tile this
-    launch took first spilled 16 bytes in the process's own compile only while its walk held a stage's
-    addresses in registers, and none since the walk forms them where it uses them: `rings.opaque`); past
-    them (`refusals.refused_launches`, the relowering's proposals included), any tile, its registers counted
-    as the launch's own model counts them, so the tile it steps to holds them (a derivation pricing the
-    uncounted tiles alone took a 128 x 128 tile of four stages there, which spilled too)."""
-
-    misses = 1
-    """The refusals its model misses until."""
-
-    def _registers(self, ba, config, *, merging, target):
-        if len(refusals.refused_launches()) < self.misses:
-            return 0
-        return super()._registers(ba, config, merging=merging, target=target)
-
-    def candidate(self, ba, config, target):
-        return super().candidate(ba, config, target) and (
-            config.block_n == 256 or len(refusals.refused_launches()) >= self.misses)

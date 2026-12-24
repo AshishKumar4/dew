@@ -105,8 +105,8 @@ def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, 
     among `rest`), held as given, grouped by the launch alone (`as_groups`, row 14220), which callers bind by
     its meaning (`derivatives.bind`: `portable`, its launch `value` stating its own pullback `pulled`). Its
     rows' cotangent is the decoded matrix's products of the cotangent's bfloat16 parts (`wide_transpose`)."""
-    def decoded(*bank) -> jax.Array:
-        return decoded_matrix(make_bank(*bank))
+    def decoded(rows: jax.Array, *bank) -> jax.Array:
+        return decoded_matrix(make_bank(*bank), rows)
 
     def kernel(r: jax.Array, w: jax.Array, s: jax.Array, *rest, interpret: bool) -> jax.Array:
         bank = make_bank(*map(as_groups, (w, *rest)))
@@ -114,7 +114,7 @@ def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, 
                       interpret=interpret, dense=dense, exact_sums=False)
 
     def portable(r: jax.Array, w: jax.Array, s: jax.Array, *rest) -> jax.Array:
-        return xla_products.decoded_dot(r, decoded(w, *rest), None if dense else s)
+        return xla_products.decoded_dot(r, decoded(r, w, *rest), None if dense else s)
 
     def value(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
         if _UNBUILT.get():
@@ -126,7 +126,7 @@ def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, 
         del saved
         r, w, s, *rest = operands
         with xla_products.interpreted_context(interpret):
-            d_rows = wide_transpose(cotangent, decoded(w, *rest), None if dense else s,
+            d_rows = wide_transpose(cotangent, decoded(cotangent, w, *rest), None if dense else s,
                                     interpret_on_cpu=interpret)
         leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
         return tuple(leaves[index] for index in live)

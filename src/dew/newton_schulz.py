@@ -547,7 +547,7 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
     def stepped(matrices: jax.Array, a: jax.Array, triple: jax.Array) -> jax.Array:
         # One product (the docstring's): the iterate's term on the Gram side.
         # `a` is a Gram, symmetric by construction (the AOL scale kept bitwise symmetric, row 12024).
-        return applied(symmetric_polynomial(a, triple, symmetric=True), matrices)
+        return applied(symmetric_polynomial(a, triple), matrices)
 
     def base(matrices: jax.Array, triple: jax.Array) -> jax.Array:
         return stepped(matrices, gram(matrices), triple)
@@ -565,7 +565,7 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
 
     def frobenius(matrices: jax.Array, triple: jax.Array) -> jax.Array:
         scale = 1 / (jnp.linalg.norm(matrices, axis=(-2, -1), keepdims=True) + eps)
-        polynomial = symmetric_polynomial(gram(matrices) * scale ** 2, triple, symmetric=True)
+        polynomial = symmetric_polynomial(gram(matrices) * scale ** 2, triple)
         return applied(polynomial * scale, matrices)
 
     # The two passes over a short-side square cost less than the one over the stack where it is the longer;

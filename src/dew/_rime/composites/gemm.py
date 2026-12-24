@@ -87,12 +87,6 @@ def _apply_gemm_epilogue(acc: jax.Array, epilogue: str, bias: jax.Array | None,
     return _apply_gemm_epilogue_f32(acc, epilogue, bias, residual, out_dtype, round_pre_act).astype(out_dtype)
 
 
-_E2M1_LUT: tuple[float, ...] = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-)
-
-
 def _untile_scales_32x4(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
     """Invert Blackwell 128×4 scale tiling to `[..., rows, k_blocks]`."""
     if scales.ndim == 2 or (scales.ndim == 3 and scales.shape[-1] == k_blocks):
@@ -107,7 +101,11 @@ def _untile_scales_32x4(scales: jax.Array, rows: int, k_blocks: int) -> jax.Arra
 
 
 def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
-    """Dequantize a block-scaled or step-scaled GEMM operand (`[M, K]` or `[G, N, K]`) to FP32."""
+    """Dequantize a block-scaled or step-scaled GEMM operand (`[M, K]` or `[G, N, K]`) to FP32: E8M0 scales as
+    `bits.e8m0_decoded` reads them, E2M1 codes from `fake_quant.E2M1`'s table."""
+    from dew.algebra import bits
+    from dew.nn import fake_quant
+
     if scale_mode in ("step_scales_1x128", "step128"):
         xf = x.astype(jnp.float32)
         sf = scales.astype(jnp.float32)
@@ -119,16 +117,11 @@ def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
         xf = x.astype(jnp.float32)
         rows, cols = xf.shape[-2], xf.shape[-1]
         sb = _untile_scales_32x4(lax.bitcast_convert_type(scales, jnp.uint8), rows, cols // 32)
-        s_u32 = sb.astype(jnp.uint32)
-        sf = jnp.where(
-            s_u32 == jnp.uint32(0xFF), jnp.float32(jnp.nan),
-            jnp.where(s_u32 == jnp.uint32(0), jnp.float32(2.0 ** -127),
-                      lax.bitcast_convert_type(s_u32 << jnp.uint32(23), jnp.float32)),
-        )
+        sf = bits.e8m0_decoded(sb)
         return (xf.reshape(*xf.shape[:-1], cols // 32, 32) * sf[..., None]).reshape(xf.shape)
     if scale_mode in ("nvfp4", "block_scaled_nvfp4"):
         raw = lax.bitcast_convert_type(x, jnp.uint8)
-        lut = jnp.asarray(_E2M1_LUT, dtype=jnp.float32)
+        lut = jnp.asarray(fake_quant.E2M1, dtype=jnp.float32)
         lo = lut[raw & jnp.uint8(0x0F)]
         hi = lut[(raw >> jnp.uint8(4)) & jnp.uint8(0x0F)]
         xf = jnp.stack([lo, hi], axis=-1).reshape(*raw.shape[:-1], raw.shape[-1] * 2)
@@ -296,34 +289,6 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
     )
 
 
-def _ragged_out_sharding(
-    a: jax.Array, w: jax.Array, sizes: jax.Array, *, w_col_axis: int = 1,
-) -> jax.sharding.NamedSharding | None:
-    """Derive `lax.ragged_dot` `out_sharding` on an Explicit mesh (JAX does not infer it)."""
-    shardings = [jax.typeof(arr).sharding for arr in (a, w, sizes)]
-    named = [s for s in shardings if isinstance(s, jax.sharding.NamedSharding) and s.mesh.explicit_axes]
-    if named:
-        mesh = named[0].mesh
-    else:
-        mesh = jax.sharding.get_abstract_mesh()
-        if mesh.empty or not mesh.explicit_axes:
-            return None
-    a_sh, w_sh = shardings[0], shardings[1]
-    row_ax = (a_sh.spec[0] if isinstance(a_sh, jax.sharding.NamedSharding) and len(a_sh.spec) > 0
-              else None)
-    col_ax = (w_sh.spec[w_col_axis]
-              if isinstance(w_sh, jax.sharding.NamedSharding) and len(w_sh.spec) > w_col_axis
-              else None)
-    if col_ax is not None and row_ax is not None:
-        used = {row_ax} if isinstance(row_ax, str) else set(row_ax)
-        if isinstance(col_ax, str):
-            col_ax = None if col_ax in used else col_ax
-        else:
-            kept = tuple(ax for ax in col_ax if ax not in used)
-            col_ax = kept[0] if len(kept) == 1 else (kept or None)
-    return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(row_ax, col_ax))
-
-
 def _row_groups(offsets: jax.Array, rows: int) -> tuple[jax.Array, jax.Array]:
     """Each of `rows` rows' group under half-open bounds (`offsets[g] <= row < offsets[g + 1]`), a valid
     index for every row, and whether a group holds it: a row before the first bound or past the last is
@@ -340,6 +305,8 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
                         b_layout: str = "nk", output_dtype: str | None = None, hook: str | None = None,
                         prologue_a: str | None = None, prologue_b: str | None = None,
                         first: bool = False, scatter: bool = False) -> CompositeOut:
+    from dew.nn.kernels.xla_products import ragged_placement
+
     del tiled_scales, persistent, uses_clc, uses_pdl, accurate
     offsets = operands[2]
     e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
@@ -364,17 +331,12 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
     acc = lax.ragged_dot(
         a_eff, jnp.swapaxes(w, 1, 2), sizes,
         preferred_element_type=jnp.float32,
-        out_sharding=_ragged_out_sharding(a_eff, w, sizes, w_col_axis=1),
+        out_sharding=ragged_placement(((a_eff, 0), (w, 1)), sizes),
     )
     if hook is not None:
+        # A row outside every group runs the program at a zero sum (the product's rows there), its sides the
+        # nearest group's (`_row_groups`), as the kernel runs it.
         made = _epilogue_through(acc, epilogue, hook, e_sides, accum, group_ids[:, None])
-        # A row outside every group runs no program: its output is the one it accumulates into, or zero, and
-        # each further output zero, as the kernel writes them.
-        outside = [jnp.zeros((), value.dtype) for value in made]
-        if accum is not None:
-            outside[0] = accum.astype(made[0].dtype)
-        pairs = zip(made, outside, strict=True)
-        made = tuple(jnp.where(routed[:, None], value, rest) for value, rest in pairs)
         made = _scattered(made, rows_at)
         return made[0] if len(made) == 1 else made
     if bias is not None:
@@ -510,46 +472,6 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
         epilogue=epilogue, routed=routed, accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
-
-
-def _splitk_gemv_merge_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,
-                              round_pre_act: bool, uses_pdl: bool, accurate: bool,
-                              output_dtype: str, io_dtype: str | None = None,
-                              groups: int | None = None) -> jax.Array:
-    del uses_pdl, accurate, io_dtype, groups
-    partials = operands[0]
-    out_dt = _dtype_from_tag(output_dtype)
-    paired = _is_swiglu_epilogue(epilogue) or _is_geglu_epilogue(epilogue)
-    summed = jnp.sum(partials.astype(jnp.float32), axis=1)
-    acc = jnp.concatenate([summed[:, 0, :], summed[:, 1, :]], axis=-1) if paired else summed
-    has_bias = _has_bias_epilogue(epilogue)
-    (routes, raw_bias, residual, accum), _ = _take_optional(
-        operands, 1, has_bias and routed, has_bias, _has_residual_epilogue(epilogue), accumulate)
-    bias = None
-    if raw_bias is not None:
-        if routes is not None:
-            valid = (routes >= 0) & (routes < raw_bias.shape[0])
-            safe_r = jnp.where(valid, routes, jnp.int32(0))
-            bias = jnp.where(valid[:, None], raw_bias[safe_r], jnp.float32(0.0))
-        else:
-            bias = raw_bias
-    if accum is not None:
-        acc = acc + accum.astype(jnp.float32)
-    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt, round_pre_act=round_pre_act)
-
-
-def splitk_gemv_merge(partials: jax.Array, *extra: jax.Array, output_dtype: jnp.dtype,
-                      epilogue: str = "plain", routed: bool = False, accumulate: bool = False,
-                      round_pre_act: bool = False, io_dtype: jnp.dtype | None = None,
-                      groups: int | None = None, uses_pdl: bool = False,
-                      accurate: bool = False) -> jax.Array:
-    """Emit `rime.splitk_gemv_merge` reducing FP32 split-K GEMV partials."""
-    return _emit(
-        "rime.splitk_gemv_merge", _splitk_gemv_merge_decomp, partials, *extra,
-        epilogue=epilogue, routed=routed, accumulate=accumulate, round_pre_act=round_pre_act,
-        uses_pdl=uses_pdl, accurate=accurate, output_dtype=_dtype_tag(output_dtype),
-        io_dtype=_dtype_tag(io_dtype) if io_dtype is not None else None,
-        groups=groups if routed else None)
 
 
 def _linear_ce_decomp(*operands: jax.Array, has_bias: bool, round_logits: bool, emit_best: bool,

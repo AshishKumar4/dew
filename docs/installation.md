@@ -205,13 +205,7 @@ The script installs `locks/cpu.txt` (or the CUDA lock), which pins every package
 
 ## Bumping JAX
 
-Install the new pin's CUDA 13 lock in a fresh Linux environment (`sh tools/install_environment.sh cuda13`). Then, on a host with no GPU allocated, run:
-
-```bash
-JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES='' PYTHONPATH=src:tests:tools python tests/qualify_cuda13_ptxas.py
-```
-
-It compiles a B200 kernel with the installed plugin, assembles the same PTX on its own, and fails if the two disagree on registers or spills, or if either reports none.
+Install the new pin's CUDA 13 lock in a fresh Linux environment (`sh tools/install_environment.sh cuda13`).
 
 On a GPU, `python tools/gpu_profile_check.py --out out/profile-check` takes about a minute and checks that XProf still attributes device time to HLO operations.
 

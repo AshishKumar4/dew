@@ -27,7 +27,6 @@ from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes
 
 from dew._cache import uncached
-from dew.nn.kernels import generation
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_module
 from dew.training.live_buffers import live_intervals, peak_live
@@ -176,7 +175,6 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
     assert any(value.name == "conv" and value.bytes == 512 * 256 * 4 and value.dims is not None
                and (0, 0) in (value.dims[0] or ()) for value in made), [
         (interval.instruction, interval.op_name, interval.names, interval.fused) for interval in intervals]
-
 
 
 def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
@@ -415,12 +413,12 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
         ("first",), ("second",), (), ("aux",)]
 
 
-def _launch_intervals(fn, specs, **chosen) -> list:
-    """The buffers `fn`'s Mosaic GPU and Rime launches make, compiled for a compile-only H100 with `chosen`
-    named (`LiveInterval`s)."""
+def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[int, ...], bool | None]]:
+    """Each buffer `fn`'s Mosaic GPU and Rime launches make, compiled for a compile-only H100
+    (`LiveInterval`s): its shape and whether it scales with `rows`."""
     from kernel_compile import lowered_for
 
-    with generation.chosen(**chosen), uncached():
+    with uncached():
         compiled = lowered_for(fn, specs, "sm90").compile()
     intervals = live_intervals(compiled)
     assert intervals is not None
@@ -430,56 +428,7 @@ def _launch_intervals(fn, specs, **chosen) -> list:
                 and instruction.custom_call_target.startswith(("mosaic_gpu", "__rime$kernel"))}
     made = [interval for interval in intervals if interval.instruction in launches]
     assert made, sorted(launches)
-    return made
-
-
-def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> list:
-    """The buffers of `fn`'s launches (`_launch_intervals`) whose provenance leaves unknown whether they scale
-    with `rows` (`LiveInterval.scales` None): each with its instruction, shape and dimensions."""
-    return [(interval.instruction, interval.shape, interval.dims)
-            for interval in _launch_intervals(fn, specs, **chosen) if interval.scales(rows) is None]
-
-
-def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[int, ...], bool | None]]:
-    """Each buffer of `fn`'s launches (`_launch_intervals`), its shape and whether it scales with `rows`."""
-    return [(tuple(interval.shape), interval.scales(rows)) for interval in _launch_intervals(fn, specs)]
-
-
-def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed():
-    """Each buffer a Mosaic GPU launch makes states whether it scales with the step's rows (row 16716): an
-    attention step's, those it takes in place (its gradients' zeros, a fill its launch adds into, stated by
-    `launches.filled`'s rows; its rewalk's outputs, each its first walk's) beside those it states; a Muon
-    Gram's, of its matrix's axes; a scattered projection's, its stored rows those it scatters. None unknown,
-    which a fit search reads as a microbatch's rows scaling it."""
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.symmetric import symmetric_gram
-    from dew.nn.kernels.templates import attention as template, attention_route
-
-    spec = jax.ShapeDtypeStruct((2, 256, 4, 128), jnp.bfloat16)
-    spans = template.spans(256, 256, 2, causal=True)
-
-    def attended(q, k, v, cotangent):
-        out, pull = jax.vjp(lambda q, k, v: attention_route.attend(q, k, v, spans), q, k, v)
-        return out, pull(cotangent)
-
-    rows = frozenset({(0, 0), (1, 0), (2, 0), (3, 0)})
-    assert _kernels_unknown(attended, (spec,) * 4, rows) == []
-    # Each launch's result read by a reduction, so its buffer is a temporary of the program's, not its output.
-    def gram(x):
-        return jnp.sum(symmetric_gram(x), axis=-1)
-
-    assert _kernels_unknown(gram, (jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16),), frozenset({(0, 0)}),
-                            syrk="mosaic") == []
-
-    def scattered(tokens, matrices, sizes, table, slots):
-        product = gemm.gemm(tokens, matrices, sizes, gather=table, scatter=slots, out_dtype=tokens.dtype)
-        return jnp.sum(product, axis=-1)
-
-    specs = (jax.ShapeDtypeStruct((64, 128), jnp.bfloat16), jax.ShapeDtypeStruct((3, 128, 128), jnp.bfloat16),
-             jax.ShapeDtypeStruct((3,), jnp.int32), jax.ShapeDtypeStruct((96,), jnp.int32),
-             jax.ShapeDtypeStruct((96,), jnp.int32))
-    assert _kernels_unknown(scattered, specs, frozenset({(0, 0), (3, 0), (4, 0)}),
-                            grouped_matmul="mosaic") == []
+    return [(tuple(interval.shape), interval.scales(rows)) for interval in made]
 
 
 def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_states():

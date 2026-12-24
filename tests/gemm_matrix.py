@@ -1,6 +1,8 @@
 """GEMM's check-1 matrix (tests/kernel_matrix.py): each grouped-matmul kernel's training step on par with the
-reference: the template's Mosaic GPU launches, Dew's Triton launch, CUTLASS's grouped GEMM on Hopper (the GPU
-tier's dew-cutlass) and the TPU's Mosaic launches (the TPU tier), a case's `kernel` (`KERNELS`).
+reference: Rime's launches on a CUDA GPU, and the word-packed matrices' Mosaic launch, which decodes a
+lossless bf16 window's or ternary weights' words in its stages (`WORDS`), a case's `kernel` (`KERNELS`). A
+TPU's grouped and dense products are XLA's (`ragged_dot`, `dot`), the reference itself, so the TPU tier has no
+GEMM cells.
 
 Each cell runs `gemm.gemm` as a user's training step does, the forward and its reverse mode in one program,
 so the products' launches and the hooks' VJPs run in the program a step builds around them. The output and
@@ -11,15 +13,16 @@ formula in float64: a product masked by each row's group, its hook applied. The 
 arguments, not `gemm_epilogue`, which is the fuser route's (`fused_gemm`).
 
 The route is the case's kernel where it takes every product of the step, named
-(`generation.chosen(grouped_matmul=kernel)`: the selector's own pick of a dense product is XLA's dot where it
-measured faster, and of an H100's grouped one CUTLASS's, so the default route would hold those against XLA);
+(`generation.chosen(grouped_matmul=kernel)`: the selector's own pick of a draw's decode rows is XLA's dot,
+so the default route would hold those against XLA);
 a named kernel that refuses any product raises, so where one does (a hook whose cotangent is wider than the
 rows, a row scale's or a SwiGLU's, whose input and kernel gradients multiply it by the matrix in fp32, which
-no Mosaic launch takes) the selector's own pick is the route, and the case is served where its forward is the
+no Rime launch takes) the selector's own pick is the route, and the case is served where its forward is the
 kernel's. What the route serves is read from the selector, not listed (`supported`): the step traced
-abstractly as the generation a case names, which the selector's requirements of each product answer; for
-CUTLASS, whose library only the Hopper node installs, from the support table's declared cells and its
-kernels' contract (`_cutlass_takes`).
+abstractly as the generation a case names, which the selector's requirements of each product answer. A
+word-packed matrix is multiplied by its own op's product (`gemm.window_product`,
+`gemm.ternary_weight_product`), whose kernels are its launch and XLA's, on the selector's own route: its rows'
+gradient is a plain product of the step's, which no word launch takes.
 """
 
 import contextlib
@@ -34,7 +37,9 @@ from kernel_matrix import AXES, matrix_cell, ran_alone
 from reference_error import assert_as_exact, with_gradients
 
 from dew.mesh import DEFAULT_RULES
-from dew.nn.kernels import gemm, generation, grouped_cutlass, grouped_matmul, selection, targets
+from dew.nn.kernels import gemm, generation, grouped_matmul, selection, targets
+from dew.nn.kernels.formats import Bf16Window, TernaryWeights
+from dew.nn.kernels.templates.gemm import ternary, window
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.sharding import placing
 
@@ -47,10 +52,38 @@ REFERENCE = "xla"
 CHOICES = frozenset({"grouped_matmul"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that its routes run its case's kernel
 (`KERNELS`) and that any choice outside `CHOICES` runs at XLA, which none does."""
-KERNELS = {"grouped_matmul": frozenset({"mosaic", "cutlass"})}
-"""The kernels under test of each choice the cells run, a cell its case's `kernel`: the template's Mosaic GPU
-launches, CUTLASS's grouped GEMM (the Hopper GPU tier's dew-cutlass) and the TPU's Mosaic launches (the TPU
-tier)."""
+KERNELS = {"grouped_matmul": frozenset({"rime", "mosaic"})}
+"""The kernels under test of each choice the cells run, a cell its case's `kernel`: Rime's launches, and the
+word-packed matrices' Mosaic launch (`WORDS`)."""
+WORDS = {"window": window.WINDOW, "ternary": ternary.TERNARY_WEIGHT}
+"""The word-packed matrices a case's `matrix` names beside the layouts, by their products' op: a lossless bf16
+window (`Bf16Window`) and ternary weights (`TernaryWeights`), each a dense `[depth, width]` matrix its own op
+multiplies (`_words`), whose launch takes no hook."""
+WORD_CASE = ("dense", "plain", "bfloat16")
+"""The form, hook and dtype of a word-packed matrix's case: a dense call of bfloat16 rows, no hook."""
+
+
+def _op(case: dict[str, str]) -> selection.Op:
+    """The selector of `case`'s product: its word-packed matrix's op, else the grouped selector."""
+    return WORDS.get(case["matrix"], grouped_matmul.GROUPED)
+
+
+@functools.cache
+def _words(matrix: str):
+    """The word-packed `matrix`'s product of the rows, its packed matrix one draw's (a frozen weight, held
+    across the cells' draws), and its values in float64."""
+    weights = np.random.default_rng(5387).normal(size=(DEPTH, WIDTH)) / np.sqrt(DEPTH)
+    if matrix == "window":
+        packed = Bf16Window.of(np.asarray(weights, jnp.bfloat16))
+
+        def product(x, **options):
+            return gemm.window_product(x, packed, **options)
+    else:
+        packed = TernaryWeights.of(jnp.asarray(weights, jnp.float32), scale=jnp.float32(0.5))
+
+        def product(x, **options):
+            return gemm.ternary_weight_product(x, packed, quantize_activations=False, **options)
+    return product, np.asarray(packed.decoded(jnp.float32), np.float64)
 
 
 def _matrices(case: dict[str, str]) -> tuple[int, ...]:
@@ -101,6 +134,14 @@ def _call(case: dict[str, str], kernel: str | None):
     """`case`'s `gemm.gemm` call as a function of its operands (the rows, the matrix, then the hook's), its
     grouped selector named `kernel` (the template's or the reference's route), or deciding where None."""
     dtype = jnp.dtype(case["dtype"])
+    if case["matrix"] in WORDS:
+        product, _ = _words(case["matrix"])
+
+        def words(x):
+            with generation.chosen(grouped_matmul=kernel) if kernel else contextlib.nullcontext():
+                return product(x, out_dtype=dtype)
+
+        return words
 
     def call(x, matrix, *extras):
         sizes = jnp.asarray(SIZES, jnp.int32) if case["form"] == "grouped" else None
@@ -121,6 +162,10 @@ def _plain(case: dict[str, str]):
     """`case`'s call as the plain formula: each row's product with its group's matrix, by a mask over the
     groups (a dense call's one matrix whole), then the hook. Its operands are the draws' own dtype's values,
     so a float64 run of it needs no rounding first."""
+    if case["matrix"] in WORDS:
+        _, values = _words(case["matrix"])
+        return lambda x: x @ jnp.asarray(values, x.dtype)
+
     def product(x, matrix):
         matrix = jnp.swapaxes(matrix, -1, -2) if case["matrix"] == "k-major" else matrix
         return x @ matrix if case["form"] == "dense" else grouped_product(x, matrix)
@@ -146,12 +191,15 @@ def _groups() -> jax.Array:
 
 def _spec(case: dict[str, str]) -> tuple[jax.ShapeDtypeStruct, ...]:
     """The shapes and dtypes of `case`'s operands: the rows, the matrix, the hook's (a paired one's matrix in
-    the dtype, a bias and a scale fp32), and the output's cotangent last."""
+    the dtype, a bias and a scale fp32), and the output's cotangent last; a word-packed matrix's product's the
+    rows and the cotangent alone, its matrix its own (`_words`)."""
     dtype = jnp.dtype(case["dtype"])
+    rows, cotangent = jax.ShapeDtypeStruct((ROWS, DEPTH), dtype), jax.ShapeDtypeStruct((ROWS, WIDTH), dtype)
+    if case["matrix"] in WORDS:
+        return rows, cotangent
     hooked = [jax.ShapeDtypeStruct(shape, dtype if case["hook"] == "paired" else jnp.float32)
               for shape in _hook_shapes(case)]
-    return (jax.ShapeDtypeStruct((ROWS, DEPTH), dtype), jax.ShapeDtypeStruct(_matrices(case), dtype), *hooked,
-            jax.ShapeDtypeStruct((ROWS, WIDTH), dtype))
+    return rows, jax.ShapeDtypeStruct(_matrices(case), dtype), *hooked, cotangent
 
 
 def _drawn(case: dict[str, str]):
@@ -159,10 +207,13 @@ def _drawn(case: dict[str, str]):
     scaled to unit sums, and a scale positive, between a half and two."""
     def draw(seed: int):
         rng = np.random.default_rng(seed)
-        x, matrix, *hooked, dout = _spec(case)
 
         def normal(spec, scale: float = 1.0):
             return jnp.asarray(rng.normal(size=spec.shape) * scale, spec.dtype)
+
+        if case["matrix"] in WORDS:
+            return tuple(map(normal, _spec(case)))
+        x, matrix, *hooked, dout = _spec(case)
 
         if case["hook"] == "row-scale":
             hooks = [jnp.asarray(rng.uniform(0.5, 2.0, size=spec.shape), spec.dtype) for spec in hooked]
@@ -198,34 +249,13 @@ def _reported(case: dict[str, str], kernel: str | None, *,
     return [route.kernel for route in routes if route.choice == "grouped_matmul"]
 
 
-def _cutlass_takes(case: dict[str, str]) -> bool:
-    """Whether CUTLASS's launches take each product of `case`'s training step (`_Cutlass.in_contract`: its
-    kernels' contract, wherever dew-cutlass holds them) on a generation that declares a CUTLASS cell
-    (`grouped_matmul.DECLARED`): read from that table and contract, since only the GPU tier's Hopper node
-    installs the library a selection would ask for."""
-    declared = grouped_matmul.DECLARED.items()
-    if not any(cell[0] == case["generation"] and kernel is grouped_matmul.CUTLASS
-               for cell, (kernel, _) in declared):
-        return False
-    if case["form"] != "grouped":
-        return False
-    x, matrix, *_, dout = _spec(case)
-    sizes = jax.ShapeDtypeStruct((len(SIZES),), jnp.int32)
-    transposed = case["matrix"] == "k-major"
-    options = {"out_dtype": case["dtype"], "interpret": False}
-    binds = (grouped_cutlass.CutlassGmm().bind(x, matrix, sizes, trans_rhs=transposed, **options),
-             grouped_cutlass.CutlassGmm().bind(dout, matrix, sizes, trans_rhs=not transposed, **options),
-             grouped_cutlass.CutlassTgmm().bind(x, dout, sizes, **options))
-    return case["hook"] == "plain" and all(grouped_cutlass.CutlassGmm.in_contract(ba) for ba in binds)
-
-
 def route_of(case: dict[str, str]) -> str | None:
     """The kernel the cell names for `case`'s route (its `kernel`), or None where the selector decides: the
     case's kernel where it takes every product of the training step, the forward, the input gradient and the
-    kernel gradient (one that does not, named, raises); CUTLASS's where its contract takes them
-    (`_cutlass_takes`)."""
-    if case["kernel"] == "cutlass":
-        return "cutlass" if _cutlass_takes(case) else None
+    kernel gradient (one that does not, named, raises); a word-packed matrix's the selector's own (`WORDS`):
+    naming its launch would name it for its rows' gradient's plain product too, which no word launch takes."""
+    if case["matrix"] in WORDS:
+        return None
     reported = _reported(case, case["kernel"], forward=False)
     return case["kernel"] if isinstance(reported, list) and set(reported) == {case["kernel"]} else None
 
@@ -233,28 +263,28 @@ def route_of(case: dict[str, str]) -> str | None:
 def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its forward is a launch of its kernel's
     (`route_of`: the whole step's, or the selector's own pick of the forward, which is no declared cell's old
-    route, and not the paired product's two apart); CUTLASS's wherever its contract takes the whole step."""
-    if case["kernel"] == "cutlass":
-        return _cutlass_takes(case)
+    route, and not the paired product's two apart). A case's kernel is one of its product's selector's
+    (`_op`), so a word-packed matrix's op serves no layout's matrix and the grouped selector no word-packed
+    one; and a word product rounds its rows to bfloat16, a dense call's, its launch taking no hook."""
+    if case["kernel"] not in {kernel.name for kernel in _op(case).kernels}:
+        return False
+    if case["matrix"] in WORDS and (case["form"], case["hook"], case["dtype"]) != WORD_CASE:
+        return False
     forward = _reported(case, route_of(case), forward=True)
     return isinstance(forward, list) and forward[:1] == [case["kernel"]]
 
 
 CASES = (
-    ('sm80', 'mosaic', 'grouped', 'n-major', 'row-scale', 'float16'),
-    ('sm90', 'mosaic', 'dense', 'n-major', 'plain', 'bfloat16'),
-    ('v5e', 'mosaic', 'grouped', 'k-major', 'bias', 'bfloat16'),
-    ('sm90', 'mosaic', 'dense', 'k-major', 'bias', 'float16'),
-    ('sm80', 'cutlass', 'grouped', 'k-major', 'plain', 'bfloat16'),
-    ('sm80', 'mosaic', 'dense', 'n-major', 'paired', 'float16'),
-    ('sm90', 'mosaic', 'dense', 'k-major', 'row-scale', 'bfloat16'),
-    ('sm90', 'mosaic', 'grouped', 'k-major', 'paired', 'bfloat16'),
-    ('sm80', 'mosaic', 'dense', 'n-major', 'bias', 'bfloat16'),
-    ('v5e', 'mosaic', 'dense', 'n-major', 'plain', 'bfloat16'),
-    ('sm90', 'mosaic', 'dense', 'n-major', 'plain', 'float16'),
-    ('sm80', 'cutlass', 'grouped', 'n-major', 'plain', 'bfloat16'),
-    ('v5e', 'mosaic', 'grouped', 'n-major', 'row-scale', 'bfloat16'),
-    ('v5e', 'mosaic', 'grouped', 'n-major', 'paired', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'n-major', 'plain', 'bfloat16'),
+    ('sm80', 'rime', 'grouped', 'k-major', 'bias', 'float16'),
+    ('sm80', 'mosaic', 'dense', 'ternary', 'plain', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'k-major', 'row-scale', 'float16'),
+    ('sm80', 'rime', 'grouped', 'n-major', 'row-scale', 'bfloat16'),
+    ('sm90', 'mosaic', 'dense', 'window', 'plain', 'bfloat16'),
+    ('sm90', 'rime', 'dense', 'n-major', 'bias', 'bfloat16'),
+    ('sm90', 'rime', 'grouped', 'n-major', 'plain', 'float16'),
+    ('sm90', 'rime', 'dense', 'k-major', 'plain', 'bfloat16'),
+    ('sm90', 'mosaic', 'dense', 'ternary', 'plain', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("gemm")`, regenerated where the axes or the route's support change)."""
@@ -291,7 +321,7 @@ def _launches_here(name: str, kernel: str) -> bool:
     shard: the case's training step, traced as an H100's (`generation.assumed`) over two of this process's
     devices in a run's mesh splitting its axis, the kernel named, in the projections' scope
     (`_projection_scope`), launches it (`generation.routes`): none where the kernel refuses the case by its
-    own requirements (`selection.KernelRefused`, CUTLASS's depth a multiple of eight among them) or where no
+    own requirements (`selection.KernelRefused`) or where no
     launch takes the product per shard (a tensor axis's, the partitioner's; a weight stored in fp32, which the
     layer rounds once); one this host cannot lower for the GPU (`selection.Unlowerable`) decided there,
     launched."""
@@ -317,12 +347,13 @@ def _launches_here(name: str, kernel: str) -> bool:
 
 
 def launched_here() -> list[list[str]]:
-    """Every `[case, kernel]` of the projection cases and the GEMM kernels whose case the kernel takes per
-    shard (`_launches_here`), in this process."""
+    """Every `[case, kernel]` of the projection cases and the grouped selector's kernels whose case the kernel
+    takes per shard (`_launches_here`), in this process: a projection's matrix is no word-packed one."""
     import test_projection_shards as projections
 
+    taken = {kernel.name for kernel in grouped_matmul.GROUPED.kernels}
     return [[name, kernel] for name in projections.CASES for named in KERNELS.values()
-            for kernel in sorted(named) if _launches_here(name, kernel)]
+            for kernel in sorted(named & taken) if _launches_here(name, kernel)]
 
 
 LAUNCHED = """import json

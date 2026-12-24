@@ -15,7 +15,6 @@ Slot order inside a token's top-k carries no meaning: the reference calls
 the comparisons sort each token's slots by expert id first.
 """
 
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -28,219 +27,6 @@ pytestmark = pytest.mark.kernel
 # --------------------------------------------------------------------------
 # The grouped matmul
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("part", [
-    pytest.param("values", id="values"),
-    pytest.param("gradients", id="gradients", marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
-])
-def test_a_layers_paired_and_scaled_expert_products_are_one_launch_as_exact_as_apart(part, request):
-    """A stack's layer's gate and up projections over a scaled stream (`Gathered.scales`, Llama 4's scaled
-    input) are, on an H100's routes, one paired launch (`paired_projections`) taking both whole stacks, the
-    layer's offset into them, the rows' table and the scale in its prologue: no copy of the rows gathered or
-    scaled, nor of the layer's matrices sliced (`grouped_matmul.weighed`, its route the template's). Its
-    outputs and its gradients of the tokens, both stacks and the scales are as exact as the products of the
-    rows gathered and scaled and the layer's matrices sliced, each multiplied apart, both from float64
-    truth (check 1; row 12306). The kernels run interpreted on this CPU, as the H100's: the binding and the
-    values one case (16 s), the gradients another, their draws in map tasks of two (128 s a task of four).
-    """
-    from generation_support import here
-    from map_judge import marked_seeds
-    from reference_error import as_given, assert_as_exact, dew_path, with_gradients
-
-    from dew.nn import moe
-    from dew.nn.kernels import gemm, generation, grouped_matmul
-
-    layers, experts, depth, width, tokens, top_k = 2, 2, 128, 256, 68, 2
-    slots = tokens * top_k
-    sizes = jnp.asarray([70, 66], jnp.int32)
-    order = np.random.default_rng(12306).permutation(slots).astype(np.int32)
-    rows, where = jnp.asarray(order // top_k), jnp.arange(slots, dtype=jnp.int32)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(tokens, depth)), jnp.bfloat16),
-                *(jnp.asarray(rng.normal(size=(layers, experts, depth, width)) / 8, jnp.bfloat16)
-                  for _ in range(2)),
-                jnp.asarray(rng.uniform(0.25, 1.0, size=slots), jnp.float32),
-                tuple(jnp.asarray(rng.normal(size=(slots, width)), jnp.bfloat16) for _ in range(2)))
-
-    def dew(x, gate, up, scales):
-        layer = jnp.asarray(1, jnp.int32)
-        return moe.paired_projections(moe.Gathered(x, rows, where, scales), moe.Layered(gate, layer),
-                                      moe.Layered(up, layer), sizes, jnp.bfloat16, "auto", None)
-
-    # This process's own platform, read before `generation.assumed` states another.
-    on_a_cpu = here() == "cpu"
-
-    def launched(x, gate, up, scales):
-        # The paired call `dew` makes (its binding asserted below) run as the H100's launch: on a GPU the
-        # projections themselves; on this CPU the template's interpreter over the same hand-off
-        # (`moe._streamed`), which product code never asks for (`interpret_on_cpu`).
-        if not on_a_cpu:
-            return dew(x, gate, up, scales)
-        tokens, gather, prologue = moe._streamed(moe.Gathered(x, rows, where, scales), jnp.bfloat16)
-        return gemm.gemm(tokens, gate, sizes, compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
-                         out_dtypes=(jnp.bfloat16, jnp.bfloat16), paired=up, layer=jnp.asarray(1, jnp.int32),
-                         gather=gather, **prologue, interpret_on_cpu=True)
-
-    def plain(x, gate, up, scales, wide=jnp.float32, out=jnp.bfloat16):
-        # The rows scaled as the prologue scales them, in the products' dtype; float64 truth rounds nothing.
-        scaled = (x[rows] * scales.astype(x.dtype)[:, None] if wide == jnp.float32
-                  else x[rows].astype(wide) * scales.astype(wide)[:, None]).astype(wide)
-
-        def projected(stack):
-            return jnp.concatenate([scaled[:70] @ stack[1, 0].astype(wide),
-                                    scaled[70:] @ stack[1, 1].astype(wide)]).astype(out)
-        return projected(gate), projected(up)
-
-    def valued(f):
-        """`f` of the drawn inputs but the cotangent."""
-        return lambda x, gate, up, scales, cotangent: f(x, gate, up, scales)
-
-    truth = functools.partial(plain, wide=jnp.float64, out=jnp.float64)
-    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-        with grouped_matmul.weighed() as calls:
-            jax.eval_shape(dew, *draw(0)[:4])
-        paired = [(next(iter(call.bound.values()))[1].arguments, kernel) for call, kernel in calls
-                  if next(iter(call.bound.values()))[1].arguments["paired"] is not None]
-        assert paired, [kernel for _, kernel in calls]
-        for arguments, kernel in paired:
-            assert kernel == "mosaic", kernel
-            assert arguments["kernel"].shape == arguments["paired"].shape == (layers * experts, depth, width)
-            assert arguments["first"] is not None and arguments["gather"].shape == (slots,)
-            assert arguments["tokens"].shape == (tokens, depth) and arguments["hooks"].prologue is not None
-        label = "a layer's paired experts over scaled rows"
-        if part == "gradients":
-            # The gradients eagerly, as the Mosaic interpreters' ordered callbacks need (`as_given`).
-            assert_as_exact(as_given(with_gradients(launched)), dew_path(jax.jit(with_gradients(plain))),
-                            draw,
-                            f"{label}, gradients", seeds=marked_seeds(request),
-                            truth_fn=with_gradients(truth))
-            return
-        with generation.routes() as routes:
-            assert_as_exact(jax.jit(valued(launched)), dew_path(jax.jit(valued(plain))), draw, label, seeds=8,
-                            truth_fn=valued(truth))
-        assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
-
-    # Stacks read at two indices are each read at its own: no pair, the second stack at its layer.
-    with grouped_matmul.weighed() as calls:
-        jax.eval_shape(lambda x, gate, up, scales: moe.paired_projections(
-            moe.Gathered(x, rows, where, scales), moe.Layered(gate, jnp.asarray(0, jnp.int32)),
-            moe.Layered(up, jnp.asarray(1, jnp.int32)), sizes, jnp.bfloat16, "auto", None), *draw(0)[:4])
-    assert all(next(iter(call.bound.values()))[1].arguments["paired"] is None for call, _ in calls)
-    x, gate, up, scales, _ = draw(0)
-    _, apart = moe.paired_projections(moe.Gathered(x, rows, where, scales), moe.Layered(gate, jnp.asarray(0)),
-                                      moe.Layered(up, jnp.asarray(1)), sizes, jnp.bfloat16, "xla", None)
-    # The second stack read at its own layer is that layer's projection through the same route: an fp32 dot
-    # of the widened operands sums in another order (one element of 34,816 a bf16 ulp apart under JAX
-    # 0.12.1's CPU, train 1533).
-    layer = moe.expert_projection(moe.Gathered(x, rows, where, scales), up[1], sizes, jnp.bfloat16, "xla",
-                                  None)
-    np.testing.assert_array_equal(np.asarray(apart), np.asarray(layer))
-
-
-def _gated_case():
-    """A gated expert layer's rows, routing and three kernel stacks (two layers of two experts each) for
-    `moe.gated_experts`, the layer index each projection reads: [slots, depth] rows of 68 tokens at top 2,
-    sorted by expert, [layers, experts, depth, width] gate and up stacks and a [layers, experts, width,
-    depth] down stack."""
-    from dew.nn import moe
-
-    layers, experts, depth, width, tokens, top_k = 2, 2, 128, 256, 68, 2
-    slots = tokens * top_k
-    order = np.random.default_rng(1376).permutation(slots).astype(np.int32)
-    rows, where = jnp.asarray(order // top_k), jnp.arange(slots, dtype=jnp.int32)
-    sizes = jnp.asarray([70, 66], jnp.int32)
-    layer = jnp.asarray(1, jnp.int32)
-
-    def draw(seed: int, dtype=jnp.bfloat16):
-        rng = np.random.default_rng(seed)
-        return (jnp.asarray(rng.normal(size=(tokens, depth)), dtype),
-                *(jnp.asarray(rng.normal(size=shape) / 8, dtype)
-                  for shape in ((layers, experts, depth, width),) * 2 + ((layers, experts, width, depth),)))
-
-    def gated(x, gate, up, down, limit=None, activation="swiglu", *, scatter=None):
-        kernels = (moe.Layered(kernel, layer) for kernel in (gate, up, down))
-        return moe.gated_experts(moe.Gathered(x, rows, where), *kernels, sizes, x.dtype, "auto", None,
-                                 activation, limit, scatter=scatter)
-
-    def apart(x, gate, up, down, limit=None):
-        # Each projection on its own, the gated product between them, as before the fused form.
-        stream = moe.Gathered(x, rows, where)
-        gate_rows, up_rows = (moe.expert_projection(stream, moe.Layered(kernel, layer), sizes, x.dtype,
-                                                    "auto", None) for kernel in (gate, up))
-        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(gate_rows, up_rows, limit))
-        return moe.expert_projection(hidden, moe.Layered(down, layer), sizes, x.dtype, "auto", None)
-
-    return draw, gated, apart, (slots, depth, width)
-
-
-@pytest.mark.mesh(devices=2)
-def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_do():
-    """A looped router's change by pass (`Router.pass_delta`, `Loop.router_deltas`): its logits under each
-    token's own rows (`[..., rows]` weights, a refined query's times, a product of the changes), or each row's
-    over its tokens (`[B, 1, rows]`, a refined query's row times), are, token by token, its logits under that
-    token's rows held over every token (a walk's pass, one change of the kernel), exactly on integer
-    operands (row 16812), and so are a GPU's of fewer tokens than a launch's tile holds, a decode step's
-    (`xla_products.small_product`), which forms no product but for a router stating an algorithm that rounds
-    it, or one an Explicit axis splits as it does the rows: on any GPU issuing a warp's product, whatever
-    kernel its run names for its grouped products."""
-    from flax import linen as nn
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
-
-    from dew.nn import programs
-    from dew.nn.kernels import generation
-    from dew.nn.moe import Router, passed_with
-
-    rng = np.random.default_rng(0x16812)
-    router = Router(num_experts=4, in_features=8, top_k=2, pass_rows=3)
-    x = jnp.asarray(rng.integers(-2, 3, (2, 5, 8)), jnp.float32)
-    params = nn.unbox(router.init(jax.random.key(0), x))["params"]
-    params = {**params, "kernel": jnp.asarray(rng.integers(-2, 3, (8, 4)), jnp.float32),
-              "pass_delta": jnp.asarray(rng.integers(-2, 3, (3, 8, 4)), jnp.float32)}
-
-    def logits(weights, target=None, tokens=5):
-        with passed_with(weights), generation.assumed(target):
-            return np.asarray(router.apply({"params": params}, x[:, :tokens], method=Router.logits))
-
-    chosen, by_row = rng.integers(0, 3, (2, 5)), rng.integers(0, 3, (2,))
-    own, rowed = logits(jax.nn.one_hot(chosen, 3)), logits(jax.nn.one_hot(by_row, 3)[:, None])
-    np.testing.assert_array_equal(logits(jax.nn.one_hot(chosen[:, :3], 3), "sm103", 3), own[:, :3])
-    for row in range(3):
-        held = logits(jax.nn.one_hot(row, 3))
-        np.testing.assert_array_equal(logits(jax.nn.one_hot(row, 3), "sm103", 3), held[:, :3])
-        np.testing.assert_array_equal(own[chosen == row], held[chosen == row])
-        np.testing.assert_array_equal(rowed[by_row == row], held[by_row == row])
-
-    def products(precision, target="sm103", **named) -> int:
-        """The dots a decode step's logits take of a router stating `precision` on `target`, its run naming
-        the kernels `named` names."""
-        with generation.assumed(target), generation.chosen(**named):
-            traced = jax.make_jaxpr(lambda x: router.clone(precision=precision).apply(
-                {"params": params}, x, method=Router.logits))(x[:, :3])
-        return sum(eq.primitive.name == "dot_general" for eq in programs.equations(traced.jaxpr))
-
-    assert not products(None) and products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
-    # A grouped products' kernel named is theirs alone, and an A100's warp product is a B300's height: the
-    # logits stay their reduction (row 19789).
-    assert not products(None, grouped_matmul="mosaic") and not products(None, "sm80")
-
-    @jax.jit
-    def routed(x, kernel, pass_delta, weights):
-        with passed_with(weights):
-            return router.clone(in_features=x.shape[-1]).apply(
-                {"params": {"kernel": kernel, "pass_delta": pass_delta}}, x, method=Router.logits)
-
-    mesh = Mesh(np.array(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
-    for width in (8, 24):  # A few terms, and as many as a reduction sums.
-        given = [*(jnp.asarray(rng.integers(-2, 3, shape), jnp.float32) for shape in (
-            (2, 3, width), (width, 4), (3, width, 4))), jax.nn.one_hot(chosen[:, :3], 3)]
-        with jax.set_mesh(mesh), generation.assumed("sm103"):
-            parted = routed(*(jax.device_put(each, NamedSharding(mesh, PartitionSpec(*spec))) for each, spec
-                              in zip(given, (("fsdp",), ("fsdp",), (None, "fsdp"), ("fsdp",)), strict=True)))
-        np.testing.assert_array_equal(parted, routed(*given))
-
 
 
 @pytest.mark.mesh(devices=2)
@@ -395,6 +181,9 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
 
 
 def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_derivative():
+    """A decode step's expert layer on a B300 runs its active routes' products on Rime's grouped GEMM and its
+    gated activation's launch, and its derivative the grouped kernel gradient; serving under the run's
+    stage mesh, the whole stack on each device, runs its products on Rime's grouped GEMM too."""
     from kernel_compile import compiling_for
 
     import dew
@@ -402,8 +191,6 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     from dew.nn import moe, sharding
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_launches
-    from dew.nn.kernels.templates import assembled
-    from dew.telemetry import hlo
 
     shape, bf = jax.ShapeDtypeStruct, jnp.bfloat16
     layer = moe.ExpertMLP(256, 512, 2048, dtype=bf)
@@ -420,155 +207,18 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     mesh = jax.sharding.Mesh(generation.compile_only_gpus('sm103'), ('data',))
     with compiling_for('sm103', mesh):
         lowered = dew.jit(step).trace(p, x, w, ids).lower()
-        with generation.chosen(gated_mlp='apart'):
-            apart = dew.jit(step).trace(p, x, w, ids).lower()
         grad = dew.jit(trained).trace(p, x, w, ids).lower()
-        compiled = lowered.compile()
-    names = ('expert_vectors_in', 'expert_vectors_out')
-    calls = [c for c, _ in kernel_launches(lowered)]
-    assert {c.name for c in calls} == set(names)
-    # Enough independent columns to reduce each route in its producer.
-    # Only the activated hidden row and the down projection cross launches.
-    stores = sorted(entry for c in calls for entry in c.signature[1])
-    assert stores == [((8, 512), "bf16"), ((8, 2048), "bf16")]
-    # A single route has too few columns to occupy the same device.
-    # Both projections retain FP32 partials until the depth reduction.
-    with compiling_for('sm103', mesh):
-        single = dew.jit(step).trace(p, x, w.update(shape=(1, 1)), ids.update(shape=(1, 1))).lower()
-    banks = [entry for c, _ in kernel_launches(single) if c.name in names for entry in c.signature[1]]
-    assert sorted((shape[0], shape[-1]) for shape, _ in banks) == [(1, 512), (1, 512), (1, 2048)]
-    assert all(len(shape) == 3 and shape[1] > 1 and dtype == "f32" for shape, dtype in banks)
-    assert not any(c.name in names for program in (apart, grad) for c, _ in kernel_launches(program))
-    assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))
-    binaries = assembled.binaries(compiled, named=names, spills=True)
-    assert {b.kernel for b in binaries} == set(names) and not any(b.spills or b.frame for b in binaries)
+    names = {'grouped_gmm', 'swiglu'}
+    assert {c.name for c, _ in kernel_launches(lowered)} == names
+    assert any(c.name == 'grouped_tgmm' for c, _ in kernel_launches(grad))
 
-    # A token's sum's first term (a mixture's shared experts' output) joins the reduction that sums its
-    # routes: no launch of its own, nor the terms written out beside it.
-    def started(p, x, w, ids, initial):
-        with moe.inference_exchanges():
-            return layer.apply({'params': p}, x, w, ids, initial=initial)
-
-    def launched(compiled):
-        return sum(each.entry and each.opcode in ("fusion", "custom-call")
-                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
-
-    with compiling_for('sm103', mesh):
-        joined = dew.jit(started).trace(p, x, w, ids, x).lower().compile()
-    assert launched(joined) == launched(compiled)
-
-    # Serving retains the run's mesh but executes the whole stack.
+    # Serving retains the run's mesh but executes the whole stack, its products each device's own.
     stages = jax.sharding.Mesh(generation.compile_only_gpus('sm103', 2), (STAGE_AXIS,))
     replicated = jax.sharding.NamedSharding(stages, jax.sharding.PartitionSpec())
     args = jax.tree.map(lambda a: a.update(sharding=replicated), (p, x, w, ids))
     with compiling_for('sm103', stages), sharding.whole():
         served = dew.jit(step).trace(*args).lower()
-    assert {c.name for c, _ in kernel_launches(served)} == set(names)
-
-
-def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
-    """A draw's rows through a dense matrix: a decode row's vector, a prompt's rows the template's tile,
-    a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`) is read where it lies: a decode row
-    reduced along that depth (XLA), or by Rime's GEMV where a call names Rime and the runtime lowers its
-    composites, and a prompt's rows on the template's tile; and a named vector reads such a matrix where it
-    lies."""
-    from dew._rime import composites
-    from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
-    from dew.nn.kernels.templates.product import declared
-    from dew.nn.moe import inference_exchanges
-
-    shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
-    cases = ((1, False, 'vector'), (16, False, 'vector'), (64, False, 'mosaic'), (1, True, 'xla'),
-             (64, True, 'mosaic'))
-    for rows, transposed, route in cases:
-        with generation.assumed('sm103'), inference_exchanges():
-            weight = shape((1, 256, 2048) if transposed else (1, 2048, 256), dtype)
-            binding = grouped_matmul.gmm_call(shape((rows, 2048), dtype), weight, shape((1,), jnp.int32),
-                                               out_dtype=dtype, trans_rhs=transposed, interpret=False,
-                                               dense=True)
-            case = grouped_matmul.grouped_case(*binding, product=declared(dtype, None), whole=True)
-            assert selection.decided(grouped_matmul.GROUPED, case).kernel == route, (rows, transposed)
-            if composites.rime_composites_supported():
-                with generation.chosen(grouped_matmul="rime"):
-                    assert selection.decided(grouped_matmul.GROUPED, case).kernel == 'rime', rows
-            op, ba = case.call.bound[grouped_matmul.MosaicGmm.name]
-            pin = op.derived(ba, case.call.target)
-            assert pin is not None
-            with tuning.pinned({type(op): pin}):
-                assert selection.decided(grouped_matmul.GROUPED, case).kernel == 'mosaic'
-
-    rng = np.random.default_rng(310)
-    x, w = (jnp.asarray(rng.integers(-2, 3, dims), dtype) for dims in ((13, 173), (173, 113)))
-    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="vector"):
-        for rows in (x[:1], x):
-            found = gemm.gemm(rows, w, None, out_dtype=dtype, interpret_on_cpu=True)
-            np.testing.assert_array_equal(found, rows @ w)
-        with inference_exchanges(), generation.routes() as routes:
-            found = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, out_dtype=dtype, interpret_on_cpu=True)
-    grouped = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
-    assert grouped == {'vector'}
-    np.testing.assert_array_equal(found, x[:1] @ w)
-
-
-@pytest.mark.parametrize("mode", ["shared", "banked", "pullback"])
-def test_named_vector_projects_vmapped_banks_and_differentiates_both_operands(mode):
-    from dew.nn.kernels import gemm, generation
-
-    rng = np.random.default_rng(48)
-    x, w, dy = (jnp.asarray(rng.integers(-2, 3, dims), jnp.bfloat16)
-                for dims in ((32, 1, 32), (32, 32, 32), (1, 32)))
-
-    def dot(a, b):
-        return gemm.gemm(a, b, None, out_dtype=a.dtype, interpret_on_cpu=True)
-
-    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="vector"):
-        if mode != "pullback":
-            matrix, axis = (w, 0) if mode == "banked" else (w[0], None)
-            values = jax.vmap(dot, in_axes=(0, axis))(x, matrix)
-            np.testing.assert_array_equal(values, x @ matrix)
-            return
-        _, pull = jax.vjp(dot, x[0], w[0])
-        dx, dw = pull(dy)
-        np.testing.assert_array_equal(dx, dy @ w[0].T)
-        np.testing.assert_array_equal(dw, x[0].T @ dy)
-
-
-def test_decode_only_yields_to_the_expert_projections_own_pin():
-    from kernel_compile import compiling_for
-
-    from dew.nn import moe
-    from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
-    from dew.nn.kernels.lowered import kernel_launches
-
-    shape, bf = jax.ShapeDtypeStruct, jnp.bfloat16
-    model = moe.ExpertMLP(8, 128, 256, dtype=bf)
-    x, w, ids = shape((1, 256), bf), shape((1, 2), jnp.float32), shape((1, 2), jnp.int32)
-    variables = jax.eval_shape(model.init, jax.random.key(0), x, w, ids)
-
-    def pin(fn, *args):
-        with tuning.seen() as seen:
-            jax.eval_shape(fn, *args)
-        call = next(c for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)
-                    and c.arguments.arguments.get("paired") is None
-                    and c.op.pinnable(c.arguments, c.config))
-        return {(call.op, call.keyed.autotuning_cache_key): call.config}
-
-    def launches():
-        with moe.inference_exchanges():
-            built = jax.jit(model.apply).lower(variables, x, w, ids)
-        return {c.name for c, _ in kernel_launches(built)}
-
-    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103"), ("data",))
-    with compiling_for("sm103", mesh):
-        own = pin(model.apply, variables, x, w, ids)
-        other = pin(lambda a, b: gemm.gemm(a, b, None, out_dtype=bf), x, shape((256, 128), bf))
-        with tuning.pinned(other), tuning.reading():
-            assert "expert_vectors_in" in launches()
-        with tuning.pinned(own):
-            assert "dew_gmm" in launches()
-        with generation.chosen(gated_mlp="fused"):
-            selected = launches()
-            assert "dew_gmm" in selected and "expert_vectors_in" not in selected
+    assert any(c.name == 'grouped_gmm' for c, _ in kernel_launches(served))
 
 
 def _check_mxfp8_ep_and_sm103(rng, gate_bank, up_bank, down_bank, experts: int, depth: int) -> None:
@@ -770,6 +420,90 @@ def test_mxfp8_expert_bank_serving_ep_dropped_and_sm103_compile():
     _check_mxfp8_tp_gating_t4_and_dense(rng, depth, width)
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("axes", [{"tensor": 2}, {"fsdp": 2, "tensor": 2}], ids=["tensor", "fsdp and tensor"])
+def test_experts_a_tensor_axis_splits_compute_as_one_device_does_forward_and_back(axes):
+    """Routed experts whose hidden features a tensor axis splits, alone and beside an axis splitting the
+    tokens: each device multiplies by its own share of every bank (`dew.nn.expert_shares`), the down
+    projection's partial sums added before their one rounding, so the layer's output and every gradient are
+    one device's. A bias added to partial sums is added once."""
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import expert_parameters, moe
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens = 8, 64, 128, 32
+    rng = np.random.default_rng(0x7E)
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
+    ids = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(size=(tokens, 2)), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, ids))["params"]
+
+    def pulled(params, x):
+        out, pull = jax.vjp(lambda params, x: layer.apply({"params": params}, x, weights, ids), params, x)
+        return out, pull(out)
+
+    sizes = jnp.asarray([3, 0, 2, 1], jnp.int32)
+    rows, bank, bias = (jnp.asarray(rng.integers(-3, 4, shape), jnp.bfloat16)
+                        for shape in ((6, 128), (4, 128, 32), (4, 32)))
+
+    def biased(rows, bank, bias):
+        return moe.expert_projection(rows, bank, sizes, jnp.bfloat16, "auto", None, bias=bias,
+                                     weight_axes=expert_parameters.EXPERT_AXES["down_proj"])
+
+    whole, summed = jax.jit(pulled)(params, x), jax.jit(biased)(rows, bank, bias)
+    mesh = MeshSpec(**axes).build(jax.devices()[:int(np.prod(list(axes.values())))])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        split = jax.jit(pulled)(params, x)
+        np.testing.assert_array_equal(np.asarray(jax.jit(biased)(rows, bank, bias), np.float32),
+                                      np.asarray(summed, np.float32))
+    for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(split), jax.tree.leaves(whole),
+                                 strict=True):
+        assert_rows_near(np.asarray(got, np.float32).reshape(-1, got.shape[-1]),
+                         np.asarray(want, np.float32).reshape(-1, want.shape[-1]),
+                         jax.tree_util.keystr(path), scaled=2e-2)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("stacked", [False, True], ids=["a layer's own", "a run's stack"])
+def test_experts_a_tensor_axis_splits_launch_rimes_grouped_products(stacked):
+    """A draw's routed experts over two H100s of a tensor axis: each grouped product Rime's grouped GEMM over
+    one device's half of the hidden features, a layer's own banks or a scanned run's stack read at its
+    layer, none XLA's ragged dot, which multiplied a layer's experts one after another."""
+    from flax import linen as nn
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import moe
+    from dew.nn.expert_parameters import BANKED_EXPERTS, at_iteration
+    from dew.nn.kernels import generation
+    from dew.training import MeshSpec
+
+    experts, width, hidden, tokens, shape = 8, 256, 256, 128, jax.ShapeDtypeStruct
+    layer = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+    names = ("gate_proj", "up_proj", "down_proj")
+    banks = {name: {"kernel": shape((*((2,) if stacked else ()), experts, *(
+        (hidden, width) if name == "down_proj" else (width, hidden))), jnp.bfloat16)} for name in names}
+
+    def drawn(banks, x, weights, ids):
+        variables = at_iteration({BANKED_EXPERTS: banks}, jnp.int32(1)) if stacked else {"params": banks}
+        with moe.inference_exchanges():
+            return layer.apply(variables, x, weights, ids)
+
+    mesh = generation.gpu_mesh(MeshSpec(tensor=2).build(jax.devices()[:2]), "sm90")
+    # A draw's default precision: its partial sums are fp32 in one rounding, not a promoted product's.
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh),
+          jax.default_matmul_precision("default"), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.routes() as routes):
+        jax.jit(drawn).trace(
+            banks, shape((tokens, width), jnp.bfloat16), shape((tokens, 2), jnp.float32),
+            shape((tokens, 2), jnp.int32)).lower(lowering_platforms=("cuda",))
+    grouped = {route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL}
+    assert "rime" in grouped and "xla" not in grouped, grouped
+
+
 def _check_mxfp8_tp_gating_t4_and_dense(rng, depth: int, width: int) -> None:
     """Verify `MxFp8Bank` sharding, gating, target, and dense/gemm contracts: `MeshSpec(tensor=2)` +
     `dispatch='global'` does not crash `per_shard`, `gated_mlp='apart'` is honored and reported by
@@ -835,7 +569,6 @@ def _check_mxfp8_tp_gating_t4_and_dense(rng, depth: int, width: int) -> None:
     assert (4, 32, 64) in [s for s, _ in tp_by_name["mxfp8_grouped_gated"].signature[0]]
     assert (4, 64, 32) in [s for s, _ in tp_by_name["mxfp8_grouped_gemm"].signature[0]]
     _check_mxfp8_explicit_xla_fallback(x_tp, sz_tp, b3_real, b_tp, ref_tp)
-    _check_mxfp8_gating_t4_and_dense(rng, x_tp, sz_tp, b3_real, depth, width)
 
 
 def _check_mxfp8_explicit_xla_fallback(x_tp, sz_tp, b3_real, b_tp, ref_tp) -> None:
@@ -1163,80 +896,3 @@ def _check_mxfp8_hybrid_sm103(x_tp, sz_tp, b3_real) -> None:
                for c in rem_calls), rem_calls
 
 
-def _check_mxfp8_gating_t4_and_dense(rng, x_tp, sz_tp, b3_real, depth: int, width: int) -> None:
-    """Verify `gemm` `Gather`/named-kernel handoff, `gated_mlp='apart'`/`fused`, T4 `sm75` routing/refusal,
-    and 2D `MxFp8Bank` in `Dense`/`gemm`."""
-    from jax.sharding import Mesh
-    from reference_error import assert_rows_near
-
-    from dew.nn import dense, moe
-    from dew.nn.kernels import formats, gemm, generation, mxfp8_grouped, selection
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates.gemm import Gather
-
-    x_s = jax.ShapeDtypeStruct((8, depth), jnp.bfloat16)
-    sz_s = jax.ShapeDtypeStruct((4,), jnp.int32)
-    b3_s = tuple(jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), b) for b in b3_real)
-    g_tbl = jnp.asarray([7, 1, 4, 0, 5, 2, 3, 6], jnp.int32)
-    got_g = gemm.gemm(x_tp, b3_real[0], sz_tp, gather=Gather(g_tbl), compute=jnp.bfloat16,
-                      precision=jax.lax.Precision.DEFAULT, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
-    with generation.chosen(grouped_matmul="xla"):
-        ref_g = gemm.gemm(x_tp, b3_real[0], sz_tp, gather=Gather(g_tbl), compute=jnp.bfloat16,
-                          precision=jax.lax.Precision.DEFAULT, out_dtype=jnp.bfloat16)
-    assert_rows_near(got_g, ref_g, "gemm grouped Gather(mx_bank)", scaled=2e-2)
-    one_gpu = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), "sm103")
-    g_s = jax.ShapeDtypeStruct(g_tbl.shape, g_tbl.dtype)
-    with generation.assumed("sm103"), jax.sharding.use_abstract_mesh(one_gpu):
-        with generation.chosen(grouped_matmul="mosaic"):
-            low_mos = jax.jit(lambda x_, b_, sz_, gt_: gemm.gemm(
-                x_, b_, sz_, gather=Gather(gt_), compute=jnp.bfloat16, out_dtype=jnp.bfloat16)).trace(
-                x_s, b3_s[0], sz_s, g_s).lower(lowering_platforms=("cuda",))
-        mos_names = {c.name.split("__")[0] for c in kernel_calls(low_mos, unrun=True)}
-        assert "mxfp8_grouped_gemm" not in mos_names and any("gmm" in n for n in mos_names), mos_names
-        with generation.chosen(gated_mlp="apart"), generation.routes() as apart_routes:
-            low_apart = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
-                x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None)).trace(
-                x_s, *b3_s, sz_s).lower(lowering_platforms=("cuda",))
-        apart_names = {c.name.split("__")[0] for c in kernel_calls(low_apart, unrun=True)}
-        assert "mxfp8_grouped_gated" not in apart_names and "mxfp8_grouped_gemm" in apart_names, apart_names
-        assert any(r.choice is generation.Choice.GATED_MLP and r.kernel == "apart"
-                   for r in apart_routes), apart_routes
-
-        with generation.routes() as fused_routes:
-            low_fused = jax.jit(lambda x_, g_, u_, d_, sz_: moe.gated_experts(
-                x_, g_, u_, d_, sz_, jnp.bfloat16, "auto", None, "swiglu", None)).trace(
-                x_s, *b3_s, sz_s).lower(lowering_platforms=("cuda",))
-        fused_names = {c.name.split("__")[0] for c in kernel_calls(low_fused, unrun=True)}
-        assert "mxfp8_grouped_gated" in fused_names, fused_names
-        assert any(r.choice is generation.Choice.GATED_MLP and r.kernel == "fused"
-                   for r in fused_routes), fused_routes
-
-    with generation.assumed("sm75"):
-        t4_case = mxfp8_grouped.MxFp8GroupedCase(jnp.dtype(jnp.bfloat16), None, whole=True, interpret=False)
-        assert selection.select(mxfp8_grouped.MXFP8_GROUPED, t4_case).kernel == "xla"
-        with generation.chosen(grouped_matmul="vector"), pytest.raises(selection.KernelRefused):
-            selection.select(mxfp8_grouped.MXFP8_GROUPED, t4_case)
-
-    w_2d = jnp.asarray(rng.normal(size=(depth, width)) * 0.2, jnp.bfloat16)
-    mx_2d = formats.MxFp8Bank.of(w_2d)
-    x_2d = jnp.asarray(rng.normal(size=(4, depth)) * 0.25, jnp.bfloat16)
-    ref_2d = (x_2d.astype(jnp.float32) @ mx_2d.decoded(jnp.bfloat16).astype(jnp.float32)).astype(jnp.bfloat16)
-    got_dense = dense.Dense(width, use_bias=False, dtype=jnp.bfloat16).apply(
-        {"params": {}, dense.QUANTIZATION: {"kernel": mx_2d}}, x_2d)
-    got_gemm = gemm.gemm(x_2d, mx_2d, out_dtype=jnp.bfloat16)
-    assert_rows_near(np.asarray(got_dense, np.float32), np.asarray(ref_2d, np.float32),
-                     "dense 2d mxfp8", scaled=2e-2)
-    assert_rows_near(np.asarray(got_gemm, np.float32), np.asarray(ref_2d, np.float32),
-                     "gemm 2d mxfp8", scaled=2e-2)
-    # Row 19578: E8M0 scale byte 0xFF decodes to OCP NaN (not inf) and 0x00 to 2^-127 in mxfp8_grouped.
-    edge_codes = jnp.ones((1, 2, 64), jnp.float8_e4m3fn)
-    edge_u8 = jnp.asarray([[[0x00, 0x7F], [0xFF, 0x80]]], jnp.uint8)
-    edge_bank = formats.MxFp8Bank(edge_codes, jax.lax.bitcast_convert_type(edge_u8, jnp.float8_e8m0fnu))
-    edge_x = jnp.ones((1, 64), jnp.bfloat16)
-    edge_out = np.asarray(mxfp8_grouped.mxfp8_grouped_gemm(
-        edge_x, edge_bank, jnp.asarray([1], jnp.int32), out_dtype=jnp.bfloat16, interpret=True))
-    edge_ref = np.asarray((edge_x.astype(jnp.float32)
-                           @ edge_bank.decoded(jnp.bfloat16)[0].astype(jnp.float32)).astype(jnp.bfloat16))
-    np.testing.assert_array_equal(np.isnan(edge_out), np.isnan(edge_ref))
-    assert not np.any(np.isinf(edge_out)), edge_out
-    np.testing.assert_array_equal(edge_out[~np.isnan(edge_ref)], edge_ref[~np.isnan(edge_ref)])

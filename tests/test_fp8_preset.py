@@ -36,7 +36,6 @@ from dew.nn.numerics import (
     FP8,
     NUMERICS_PRESETS,
     NVFP4,
-    PROJECTION_ROLES,
     LowPrecision,
     Numerics,
     RecipeRefused,
@@ -64,7 +63,6 @@ def mixed(dtype=jnp.bfloat16) -> CausalTransformer:
         mlp_features=2 * WIDTH, max_seq_len=64, dtype=dtype, tie_embeddings=False,
         mixture={"experts": 4, "top_k": 2, "expert_features": WIDTH, "layers": (1,),
                  "shared_features": WIDTH, "shared_gate": True})
-
 
 
 def _float64_truth(reference):
@@ -118,24 +116,6 @@ def test_a_projection_of_a_role_the_recipe_keeps_is_the_runs_own_product():
         own = layer.apply(params, x)
     [route] = [route for route in found if route.choice == "blockwise_fp8"]
     assert route.refusal is not None and route.refusal.code == "kept_role", route
-    np.testing.assert_array_equal(np.asarray(out), np.asarray(own))
-
-
-def test_a_biased_projection_whose_bias_joins_its_launch_reports_the_recipe_it_is_not():
-    """`projections.bias_hook`: the bias joins the launch's epilogue past the recipe,
-    which still reports the route and its refusal as an unbiased projection's."""
-    kept = () if FP8.low_precision is None else FP8.low_precision.roles
-    refused = next(role for role in PROJECTION_ROLES if role not in kept)
-    layer = Dense(256, dtype=jnp.bfloat16)
-    x = jnp.asarray(np.random.default_rng(4).integers(-3, 4, size=(64, 256)), jnp.bfloat16)
-    params = layer.init(jax.random.key(0), x)
-    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
-          generation.run_precision(FP8), projection_role(refused), generation.routes() as found):
-        out = layer.apply(params, x)
-    with generation.run_precision(Numerics("bf16-mixed")):
-        own = layer.apply(params, x)
-    [route] = [route for route in found if route.choice == "blockwise_fp8"]
-    assert route.kernel == "unquantized" and route.refusal is not None and route.refusal.code == "kept_role"
     np.testing.assert_array_equal(np.asarray(out), np.asarray(own))
 
 

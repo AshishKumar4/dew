@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Routed experts split over a tensor axis run the grouped matmul kernels on every device, each over its share
+  of the hidden features. They fell to XLA's ragged product, which multiplies a layer's experts one at a time.
+- NVFP4 expert banks serve packed at a decode's rows a matrix (32 a matrix in a 4096-row block over 128
+  experts), and a matrix decoded whole lives for its one product: served steps held every layer's decoded
+  bank at once and ran out of memory.
 - A served or generating model whose steps loop over its layers, or bring them from host memory or disk one at a
   time, works out what the layers share once a step: its tokens' positions, their rotary angles and its cache's
   cursor and page table. Each layer did, a launch or more apiece.

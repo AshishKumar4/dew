@@ -822,10 +822,9 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once():
 def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its_base_does(trained):
     """A draw's scanned decode step of an adapter training one expert's gate or down matrix whole in each
     layer, compiled for a B300: the launches reading the layers' stacks where they lie are the base step's,
-    its routed vectors, and its grouped products where the fused one is named, and no instruction makes a
-    layer's bank (setting the trained expert into its layer's bank copied every expert of it a token; an
-    update of one projection's rows ran the layer's three apart, the routed vectors and a named fused product
-    refused)."""
+    its grouped products on Rime's, the fused one named or not, and no instruction makes a layer's bank
+    (setting the trained expert into its layer's bank copied every expert of it a token; an update of one
+    projection's rows ran the layer's three apart, a named fused product refused)."""
     from kernel_compile import _device, compiling_for
     from model_support import allocated_cache
 
@@ -867,48 +866,8 @@ def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its
                 if each.opcode not in views and sorted(size for size in each.proto.shape.dimensions
                                                        if size > 1) == [experts, width, hidden]]
         assert not made, [each.name for each in made]
-    # The routed vectors no grouped product stands for.
-    assert found[1] != found[0]
-
-
-@pytest.mark.parametrize("stacked", [False, True])
-def test_routed_vectors_read_an_adapters_own_experts_as_a_bank_holding_them_does(stacked):
-    """A draw's routed vectors over banks beside the experts an adapter trains whole, two experts' gates, one
-    of them its up too, and no down: each route through its own expert's matrices is what banks holding those
-    matrices give, a route dropped among them, interpreted for a B300 (a kept expert sent every route of its
-    layer to the grouped products)."""
-    from dew.nn.kept_slices import Kept, KeptSite
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates.gemm import routed_vectors
-
-    experts, width, hidden, bf = 8, 32, 48, jnp.bfloat16
-    rng = np.random.default_rng(19323)
-
-    def drawn(*shape):
-        return jnp.asarray(rng.integers(-2, 3, shape), bf)
-
-    lead = (2,) if stacked else ()
-    banks = (*(drawn(*lead, experts, width, hidden) for _ in range(2)), drawn(*lead, experts, hidden, width))
-    kept = (Kept((1, 5), drawn(2, width, hidden)), Kept((5,), drawn(1, width, hidden)), None)
-    site = KeptSite.of(kept, experts)
-    layer = jnp.int32(1) if stacked else None
-    own = [bank[1] if stacked else bank for bank in banks]
-    held = tuple(bank if each is None else bank.at[jnp.asarray(each.indices)].set(each.values)
-                 for bank, each in zip(own, kept, strict=True))
-    trained = site.banks(own, [each.values for each in kept if each is not None], experts)
-    tokens, weights = drawn(1, width), jnp.asarray(rng.integers(1, 4, (1, 4)), jnp.float32)
-
-    def rows(ids, banks, layer, **own):
-        launch = routed_vectors.plan(tokens, banks, jnp.asarray([ids]), weights, None, layer,
-                                     activation="swiglu", limit=None, dropped=True, dtype=bf, precision=None,
-                                     **own)
-        assert launch is not None
-        return launch()
-
-    for ids in ([0, 1, 5, 8], [5, 2, 7, 1], [3, 4, 6, 0]):
-        with generation.assumed("sm103", interpreted=True):
-            np.testing.assert_array_equal(rows(ids, banks, layer, kept=(site, trained)),
-                                          rows(ids, held, None))
+    # The fused product named runs the same grouped products: Rime's take the gated MLP apart.
+    assert found[1] == found[0]
 
 
 @attending("reference")

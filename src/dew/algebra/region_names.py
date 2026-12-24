@@ -48,17 +48,14 @@ def declined(index: Index, products: Sequence[Region], held: Collection[int],
 
 def _verdict(decision: RegionDecision) -> str:
     """Why `decision` leaves its region as written, as `fusion._takes` decides it: a kernel the call names
-    refusing it (`named`); a whole step's A/B to decide (`step_ab`); the first of its launch, prologue and
-    epilogue no kernel of Dew's takes, by its refusal's code (`launch.<code>`) or XLA's being chosen for it
-    (`epilogue.xla`); its price (`dearer`); its launch's residency (`resident`); none (`unweighed`) where no
-    analysis reached it."""
+    refusing it (`named`); the first of its launch, prologue and epilogue no kernel of Dew's takes, by its
+    refusal's code (`launch.<code>`) or XLA's being chosen for it (`epilogue.xla`); its price (`dearer`); none
+    (`unweighed`) where no analysis reached it."""
     found = decision.analysis
     if found is None:
         return "unweighed"
     if found.refused is not None:
         return "named"
-    if decision.candidate is not None:
-        return "step_ab"
     stages = {"launch": found.launch, "prologue": found.prologue, "epilogue": found.epilogue}
     for stage, route in stages.items():
         if route is not None and route.refusal is not None:
@@ -67,4 +64,4 @@ def _verdict(decision: RegionDecision) -> str:
             return f"{stage}.xla"
     if not found.cheaper:
         return "dearer"
-    return "resident" if not found.resident else "taken"
+    return "taken"

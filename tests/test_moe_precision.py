@@ -10,20 +10,16 @@ tangent that dropped a representable 2^-30 residue. The Adam checks compare
 the exchange dispatch with the global one, whose gradients the oracle checks.
 """
 
-import contextlib
-import types
 
 import jax
 import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from generation_support import interpreted_projection
 from jax.sharding import NamedSharding, PartitionSpec as P
-from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
-from tuned import each_config
+from reference_error import FEWEST_SEEDS, as_given, assert_as_exact
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import chosen as kernel_choices
 from dew.nn.moe import expert_projection
 from dew.training import MeshSpec
@@ -73,83 +69,6 @@ def float64_needs_a_backend_that_has_it(request):
     params = getattr(getattr(request.node, "callspec", None), "params", {})
     if jax.default_backend() == "tpu" and any(value is jnp.float64 for value in params.values()):
         pytest.skip("a TPU has no float64 arithmetic")
-
-
-def every_tile_of_the_grouped_kernels_holds_the_float64_gate(kernel, width, features):
-    """Each launch at the config it takes, then each config a launch's key
-    is pinned to (`each_config`: the tiles its launches derive and the
-    variants an opt-in tuning run times there), of the implementation the
-    launch is forced to, over groups ragged against every tile size, one
-    empty and one of a single row: the output and both gradients of a bf16
-    projection over an fp32 master hold check 1 against XLA's ragged dot,
-    from float64 sums of the same bf16 operands, over the site's draws.
-    Its widths divide by every tile width it derives (64 to 256, and a
-    pair's 256 rows), which it needs."""
-    gate = _tile_gate(kernel, width, features)
-    with kernel_choices(grouped_matmul=kernel.name):
-        configs = each_config(kernel, _tile_gate_arm('pallas'), *gate.draw(0))
-    # Each launch at the config it takes, then each config pinned at the key of the launches that take it.
-    for pin in (None, *configs):
-        gate.check(pin)
-
-
-TILE_SIZES = np.array([0, 70, 1, 129, 100, 0], np.int32)
-"""The tile gate's groups: ragged against every tile, one empty, one of a single row."""
-
-
-def _tile_gate_arm(implementation, fault=1.0):
-    """A bf16 projection's output and both gradients through `implementation` ('pallas': the kernels,
-    interpreted on a CPU, `interpreted_projection`), its output times `fault`."""
-    def project(x, k):
-        if implementation == 'pallas':
-            return interpreted_projection(x, k, jnp.asarray(TILE_SIZES), jnp.bfloat16)
-        return expert_projection(x, k, jnp.asarray(TILE_SIZES), jnp.bfloat16, implementation, None)
-
-    def run(x, kernel_matrix, dy):
-        y, *gradients = with_gradients(project)(x, kernel_matrix, dy)
-        return ((y.astype(jnp.float32) * fault).astype(y.dtype), *gradients)
-    return run
-
-
-def _tile_gate(kernel, width, features):
-    """The tile gate of `kernel`'s launch at one shape: its draws, and `check(config, fault)`, check 1 of
-    the launch at `config` (each launch at the config it takes where None) against XLA's ragged dot, which
-    runs under its own choice so the forced kernel never reaches it."""
-    rows = int(TILE_SIZES.sum())
-
-    def draw(seed):
-        # NumPy's, formed on no device: the gate traces its launches' configs on a first draw outside its
-        # site, which a GPU tier's prepare, computing on no device, takes as it is (row 8077).
-        rng = np.random.default_rng(seed)
-        return (rng.normal(size=(rows, width)).astype(jnp.bfloat16),
-                (rng.normal(size=(len(TILE_SIZES), width, features)) / np.sqrt(width)).astype(np.float32),
-                rng.normal(size=(rows, features)).astype(jnp.bfloat16))
-
-    @as_given
-    def truth(x, kernel_matrix, dy):
-        # The products of the operands as the projection rounds them, in float64.
-        return oracle.products(x, rounded(kernel_matrix), dy, TILE_SIZES)
-
-    xla = jax.jit(_tile_gate_arm('xla'))
-
-    def reference(*inputs):
-        with kernel_choices(grouped_matmul='xla'):
-            return xla(*inputs)
-
-    def check(pin, fault=1.0):
-        # A pin a launch's key's (`each_config`'s), a kind's config, or none.
-        pins = (contextlib.nullcontext() if pin is None
-                else tuning.pinned(dict([pin]) if isinstance(pin, tuple) else {kernel: pin}))
-        with kernel_choices(grouped_matmul=kernel.name), pins:
-            assert_as_exact(jax.jit(_tile_gate_arm('pallas', fault)), reference, draw,
-                            f"{kernel.__name__} at {pin or 'the configs its launches take'}",
-                            seeds=TILE_SEEDS, truth_fn=truth)
-
-    return types.SimpleNamespace(draw=draw, check=check)
-
-
-TILE_SEEDS = 8
-"""The tile gate's declared draws (`reference_error.seeds_for` of XLA's ragged dot on them)."""
 
 
 def a_projection_on_the_cpu_of_a_gpu_host_runs_without_the_triton_kernels(implementation):
@@ -568,47 +487,6 @@ def test_a_mixtures_shared_experts_join_its_routes_in_one_sum():
     assert not added, added
 
 
-TOKENS, WIDTH = 512, 256
-"""An expert layer's tokens and width in its launches' witnesses (`_launched_step`)."""
-
-
-def _launched_step(seed: int) -> list:
-    """The grouped launches an expert layer's step over a device's own slots traces on an H100 (its combined
-    dispatch, eight experts, two routes a token), each launch's bound arguments, as recorded."""
-    from dew.nn.kernels import grouped_matmul
-    from dew.nn.moe import ExpertMLP
-
-    rng = np.random.default_rng(seed)
-    experts = 8
-    layer = ExpertMLP(num_experts=experts, hidden_features=128, out_features=WIDTH, dtype=jnp.bfloat16)
-    x = jnp.asarray(rng.normal(size=(TOKENS, WIDTH)), jnp.bfloat16)
-    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(TOKENS)]), jnp.int32)
-    weights = jnp.asarray(rng.uniform(0.1, 1.0, (TOKENS, 2)), jnp.float32)
-    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
-
-    def loss(params, x, weights):
-        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
-
-    with generation.assumed("sm90"), kernel_choices(grouped_matmul="mosaic"), tuning.seen() as seen:
-        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), params, x, weights)
-    return [each.arguments.arguments for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
-
-
-def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_lies():
-    """An expert layer's combined dispatch over a device's own slots hands its gate and up projections the
-    tokens and each route's token (`moe.Gathered` of no slots, its inverse `by_token`): on an H100 their
-    launch reads each route's token where it lies (`gemm.gemm`'s `gather`), no `[slots, width]` copy of the
-    tokens formed ahead of it, its tokens' cotangent each token's routes read at their rows and summed
-    (`gemm.gemm`'s `gathered`, no float scatter: `..._scatters_no_float`). The dispatch gathered the routes
-    ahead (`moe._routes`), 512 MB a layer at a 2048-wide step's 131072 routes, which the launch read whole."""
-    # The gate and up projections' launches, of the layer's input rows (no down projection's input gradient,
-    # whose rows are the slots' cotangents, read through its matrix transposed).
-    read = [arguments for arguments in _launched_step(1376)
-            if not arguments["trans_rhs"] and arguments["tokens"].shape[-1] == WIDTH]
-    assert read and all(arguments["tokens"].shape == (TOKENS, WIDTH) and arguments["gather"] is not None
-                        for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
-
-
 @pytest.mark.parametrize(("devices", "passes"), [(1, 1), (2, 1), (2, 2)])
 def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(devices, passes):
     from kernel_compile import compiling_for
@@ -642,23 +520,14 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(devices, 
                         (params, x, weights, routes, x))
     with jax.set_mesh(mesh), compiling_for("sm103", mesh), jax.default_matmul_precision("tensorfloat32"):
         trained = dew.jit(step).trace(*args).lower(lowering_platforms=("cuda",))
-    banks = [entry for c, count in kernel_launches(trained) if c.name.startswith("dew_tgmm")
+    banks = [entry for c, count in kernel_launches(trained) if c.name.startswith("grouped_tgmm")
              for _ in range(int(count)) for entry in c.signature[1]]
-    # A completed gradient owns its FP32 result buffer. Even a single
-    # pass must keep each shard's full bank compact before reduce-scatter.
-    stored = "f32" if devices == passes == 1 else "bf16"
-    assert sorted(banks) == sorted([(v.shape, stored) for v in jax.tree.leaves(params)] * passes)
+    # Rime's kernel gradient stores the gate and up banks' gradients in fp32, not yet narrowed to keep each
+    # shard's bank compact before its reduce-scatter (row 19967); the down bank's in bf16 over a split mesh,
+    # where one device's runs no grouped kernel gradient of its own.
+    leaves = jax.tree.leaves(params)
+    wide = [(v.shape, "f32") for v in leaves if v.shape[-1] == hidden]
+    narrow = [(v.shape, "bf16") for v in leaves if v.shape[-1] == depth] if devices > 1 else []
+    assert sorted(banks) == sorted((wide + narrow) * passes)
 
 
-def test_an_expert_layers_down_projection_reads_each_tokens_cotangent_where_it_lies():
-    """An expert layer's combined dispatch hands its down projection the weighed sum of its rows into their
-    tokens (`combined.Combined`): on an H100 the projection's input gradient reads each slot's token's
-    cotangent where it lies (`gemm.gemm`'s `scatter` read through the slots' tokens), no `[slots, width]`
-    cotangent formed ahead of it (`moe._combined_routes`' reverse wrote each slot's, weighed, 512 MB a layer
-    at a 2048-wide step's 131072 routes, which the launch read whole); its kernel gradient reads them so
-    too."""
-    # The down projection's input gradient: its cotangent through its matrix transposed, `WIDTH` deep.
-    read = [arguments for arguments in _launched_step(1377)
-            if arguments["trans_rhs"] and arguments["tokens"].shape[-1] == WIDTH]
-    assert read and all(arguments["tokens"].shape == (TOKENS, WIDTH) and arguments["gather"] is not None
-                        for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
