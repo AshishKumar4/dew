@@ -262,7 +262,7 @@ def run(installed=lambda: None) -> None:
     import site
 
     passed = vars(subprocess)[followed.PASSED_ON]
-    vars(subprocess)[followed.PASSED_ON] = lambda: [flag for flag in passed() if flag != "-S"]
+    setattr(subprocess, followed.PASSED_ON, lambda: [flag for flag in passed() if flag != "-S"])
     site.main()
     installed()
     module, *arguments = sys.argv[1:]

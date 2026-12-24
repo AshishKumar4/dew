@@ -8,16 +8,7 @@ import sys
 import time
 
 import pytest
-from armada_support import (
-    ON_SRC,
-    cached,
-    commit,
-    interpreter,
-    lifetime_task,
-    loaded,
-    reusable_now,
-    written,
-)
+from armada_support import ON_SRC, cached, commit, interpreter, lifetime_task, loaded, reusable_now, written
 
 
 @pytest.fixture
