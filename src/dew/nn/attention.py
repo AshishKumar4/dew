@@ -1499,13 +1499,14 @@ def forward_mode_attention():
         yield
 
 
-def _named_context(out, attended: bool, output_hook, dropout_seed, mask_fill, quantized: str | None):
+def _named_context(out, route: Route, output_hook, dropout_seed, mask_fill, quantized: str | None):
     """Tag attention `out` with `Residual.CONTEXT` unless Rime's differentiated forward
-    (`attention_rime.attend`, which ran where `attended`: Rime's attention, no decode step's launches) already
-    tagged it `ATTENTION_KEPT` in the active rung's matching save/offload tier: an ungated call Rime's
-    attention runs as its own attention, not a quantized model's (`quantized`, `quantized_rule`:
+    (`attention_rime.attend`, which `route` ran: Rime's attention, no decode step's launches) already tagged
+    it `ATTENTION_KEPT` in the active rung's matching save/offload tier: an ungated call Rime's attention
+    runs as its own attention, not a quantized model's (`quantized`, `quantized_rule`:
     `attention_quantized.attend`, whose forward keeps no `ATTENTION_KEPT`, its context the rung's to save or
     offload as named, row 19290)."""
+    attended = route.kernel == 'rime' and route.choice is not generation.Choice.DECODE
     coalesced = (attended and not quantized and output_hook is None and dropout_seed is None
                  and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
                  and coalesced_context())
@@ -1630,8 +1631,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                       softcap=softcap, precision=precision, dropping=dropout_seed is not None)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
-    attended = resolved == 'rime' and route.choice is not generation.Choice.DECODE
-    return _named_context(out, attended, output_hook, dropout_seed, mask_fill,
+    return _named_context(out, route, output_hook, dropout_seed, mask_fill,
                           quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
 
 
@@ -1839,22 +1839,20 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                       scale_logits: bool = False, mask_fill: float | None = None, in_key: bool = False,
                       prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
                       decoding: bool = False):
-    """Run one whole-sequence attention call on the kernel `attention_kernel` resolved, a decode step's
-    where the decode selector chose it (`decoding`, `attention_kernels.DECODE`).
+    """Run one whole-sequence attention call on the kernel `attention_kernel` resolved, a decode step's where
+    the decode selector chose it (`decoding`, `attention_kernels.DECODE`).
 
-    `masked` is `mask` with the key `lengths` and `starts` in it. Splash takes sinks, a
-    softcap and packed segment ids itself, flash and cudnn take a call's own ids as their packed sequences
-    given `max_segments`, and Rime's attention reads the ids (`CrossDocuments` included) as its spans;
-    elsewhere segment ids become the document mask, and sinks and a softcap run
-    `reference_attention`, since `jax.nn.dot_product_attention` has neither. The rest goes to
-    `_fused_attention`. Key lengths reach
-    cudnn, xla and Rime's attention as they are and every other path as the mask they mean, which
-    splash cannot describe, so 'auto' never picks 'tpu' for them. Key starts reach the decode
-    kernel and Rime's attention as they are and every other path as the mask they mean. Block and image
-    groups, key validity and counted places reach Rime's attention alone; every other path takes the call's
-    spans as the mask they mean (`visibility_mask`). A `mask_fill` reaches the reference and Rime's attention,
-    which weighs it as its `fill`; the other kernels weigh a masked key nothing
-    (`_filled`).
+    `masked` is `mask` with the key `lengths` and `starts` in it. Splash takes sinks, a softcap and packed
+    segment ids itself, flash and cudnn take a call's own ids as their packed sequences given `max_segments`,
+    and Rime's attention reads the ids (`CrossDocuments` included) as its spans; elsewhere segment ids become
+    the document mask, and sinks and a softcap run `reference_attention`, since `jax.nn.dot_product_attention`
+    has neither. The rest goes to `_fused_attention`. Key lengths reach cudnn, xla and Rime's attention as
+    they are and every other path as the mask they mean, which splash cannot describe, so 'auto' never picks
+    'tpu' for them. Key starts reach the decode kernel and Rime's attention as they are and every other path
+    as the mask they mean. Block and image groups, key validity and counted places reach Rime's attention
+    alone; every other path takes the call's spans as the mask they mean (`visibility_mask`). A `mask_fill`
+    reaches the reference and Rime's attention, which weighs it as its `fill`; the other kernels weigh a
+    masked key nothing (`_filled`).
     """
     if implementation != 'rime':
         # A separable bias reaches Rime's attention as its two terms alone, a band as its band
@@ -1944,12 +1942,11 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                 dropout_places=dropout_places, mask_fill=mask_fill, in_key=in_key,
                                 tpu_descriptor=tpu_descriptor, prologues=prologues, output=output,
                                 decoding=decoding)
-    # A kernel whose products take no precision of their own (jax.nn's xla attention, Pallas dots: splash
-    # and its flash fallback) multiplies at the call's stated
-    # precision: a reverse-only kernel's backward, traced after the call, held at it too (`at_precision`),
-    # and JAX's own products by the forward's scope alone, which their tangents and transposes keep, so
-    # forward mode differentiates them as written. A stated default is a floor the run's configured
-    # precision meets, and a kernel that states its own keeps it.
+    # A kernel whose products take no precision of their own (jax.nn's xla attention, Pallas dots: splash and
+    # its flash fallback) multiplies at the call's stated precision: a reverse-only kernel's backward, traced
+    # after the call, held at it too (`at_precision`), and JAX's own products by the forward's scope alone,
+    # which their tangents and transposes keep, so forward mode differentiates them as written. A stated
+    # default is a floor the run's configured precision meets, and a kernel that states its own keeps it.
     if reverse_only(implementation) and implementation != 'tpu' and not asks_default_precision(precision):
         return at_precision(precision, parameters=(3, 4))(fused)(query, key, value, bias, sinks)
     with configured_precision(precision):
