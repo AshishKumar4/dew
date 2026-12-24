@@ -543,8 +543,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         wide, own = _read_once(value, work)
         # A token's reading update its last laid one (`_laid`), which the portable math alone reads where it
         # walks an unforked, unturned call; every other kernel's output its updates' all.
-        strided = (stride > 1 and kernel not in ('mosaic_gpu', 'fla', 'tpu') and carried is None
-                   and turn is None)
+        strided = stride > 1 and kernel == 'xla' and carried is None and turn is None
         reading = slice(stride - 1, None, stride) if strided else slice(None)
         if g.ndim == 1 and kernel != 'mosaic_gpu':
             g = jnp.broadcast_to(g, value.shape[:3])
