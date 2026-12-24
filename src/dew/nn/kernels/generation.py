@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, deviceless, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
     Architecture,
@@ -677,14 +677,16 @@ def device_generation() -> str:
     every choice keyed on the target follows it there; one placed on a GPU its
     GPU's own, where the default backend is a GPU's too (XLA's CUDA backend or
     Rime's plugin, which one process may hold both of), the GPU is Rime's
-    plugin's, or an abstract mesh states it.
+    plugin's or a compile-only one (`deviceless`: a step compiled ahead on a
+    CPU host), or an abstract mesh states it.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
     platform, default = placed_platform(), jax.default_backend()
     on_its_gpu = is_gpu(platform) and (is_gpu(default) or platform in RIME_PLATFORMS
-                                       or jax.sharding.get_abstract_mesh().abstract_device is not None)
+                                       or jax.sharding.get_abstract_mesh().abstract_device is not None
+                                       or deviceless(placed_devices()[0]))
     if platform != default and not on_its_gpu:
         return platform
     return _generation(placed_device())

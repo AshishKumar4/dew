@@ -230,6 +230,18 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
                     seeds=FEWEST_SEEDS)
 
 
+def test_a_call_placed_on_a_compile_only_gpu_reads_that_gpus_generation():
+    """A call a CPU process places on a compile-only GPU (`jax.default_device`: a step compiled ahead on a CPU
+    host) reads that GPU's generation (`generation.device_generation`), the one it lowers for
+    (`lowering_generation`), its attention's declared cell (`AttentionCase.cell`) among its readers."""
+    from dew.nn.attention import attention_case
+
+    query = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
+    with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]):
+        assert generation.device_generation() == generation.lowering_generation() == "sm90"
+        assert attention_case(query, query).cell[0] == "sm90"
+
+
 def _scaled_output(out, scale):
     """An output hook declared entrywise that is no gate: the output scaled by its side."""
     return out * scale
@@ -356,11 +368,13 @@ def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_mo
     np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
 
 
-@pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8)], ids=["heads", "grouped heads"])
+@pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8), (48, 1)],
+                         ids=["heads", "grouped heads", "one key head"])
 def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads, kv_heads):
     """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), its query
-    heads its key heads' or grouped over them past what XLA's folded attention takes (`FOLDED_PAIRS`), the
-    decode selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys
+    heads its key heads' or grouped over them past what XLA's folded attention takes (`FOLDED_PAIRS`), or over
+    one key head as StarCoder's (routed as the call holds its heads, not as query positions), the decode
+    selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys
     as a dense cache (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's
     decode (check 1)."""
     with ahead_on_the_host(wherever=True):

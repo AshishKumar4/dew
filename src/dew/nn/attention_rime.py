@@ -312,12 +312,19 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
                   value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
                   accurate: bool) -> int:
     """The splits Rime's plan takes a decode step's keys in on `sm` (`codegen_plan_attention_launch`'s
-    `kv_splits`, the count left to it), raising where it admits no launch."""
-    plan = _rime.codegen_plan_attention_launch(
-        sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind="decode_split",
-        dtype=dtype, page_size=page_size, mask="full", softcap=softcap, has_sinks=sinks, has_doc_ids=ids,
-        accurate=accurate, requested_splits=0)
-    return plan["kv_splits"]
+    `kv_splits`, the count left to it), raising where it admits no launch. A split's sinks join at its merge
+    (`attention_decode_merge`, `decode`), so its parts are planned without them; one split is the direct
+    launch, which takes them itself, as its own plan admits."""
+    def planned(kind: str, has_sinks: bool) -> dict:
+        return _rime.codegen_plan_attention_launch(
+            sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind=kind, dtype=dtype,
+            page_size=page_size, mask="full", softcap=softcap, has_sinks=has_sinks, has_doc_ids=ids,
+            accurate=accurate, requested_splits=0)
+
+    splits = planned("decode_split", has_sinks=False)["kv_splits"]
+    if splits == 1 and sinks:
+        planned("decode_direct", has_sinks=True)
+    return splits
 
 
 def decode_planned(sm: str, *geometry: int | str, **flags: bool) -> bool:
