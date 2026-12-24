@@ -394,7 +394,8 @@ def contents(name: str) -> bytes:
     reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
     finds there (`looked_up`). An installed distribution a run imported a module of (followed.py's `DIST`)
     is its pins in the locks (`distribution`), and a name it took of rime (`RIME`), that name's part of the
-    wheel (`rime_part`)."""
+    wheel (`rime_part`), but for the library XLA calls (`RIME_LIBRARY`) where the environment names another
+    file for JAX's loader to take in its place (`jax._src.lib.rime_xla`): that file's bytes."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
     if name.startswith(followed.LINKER_CACHE):
@@ -405,6 +406,8 @@ def contents(name: str) -> bytes:
         return looked_up(Path(name.removeprefix(followed.LOOKUP)))
     if name.startswith(followed.DIST):
         return distribution(name.removeprefix(followed.DIST))
+    if name == followed.RIME_LIBRARY and (library := os.environ.get("RIME_XLA_LIB_PATH")):
+        return contents(os.path.abspath(library))
     if name.startswith(followed.RIME):
         return rime_part(name.removeprefix(followed.RIME))
     if followed.CODE in name:

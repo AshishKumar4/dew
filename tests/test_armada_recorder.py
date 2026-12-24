@@ -2,8 +2,10 @@
 record keys the file's row in the test cache (tools/armada/ci.py's `cache_key`): the code its run executed,
 read, imported and started, for the process's whole life, and its children's."""
 
+import importlib.util
 import json
 import time
+from pathlib import Path
 
 import pytest
 import wheels
@@ -123,7 +125,8 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     A bump of rime's reruns the file that took a name whose sources it changed (its wheel's
     `rime/parts.json`), by an attribute or by `getattr`, and the one that listed the module, no other that
     imported it (row 19743: each reran the suite); of its library for XLA, the one that compiled for a GPU,
-    not one that listed JAX's devices, which loads it too; a wheel that carries no table, every file that
+    not one that listed JAX's devices, which loads it too, and so another build of it named in the wheel's
+    place (`RIME_XLA_LIB_PATH`), the wheel's then no input; a wheel that carries no table, every file that
     imported it; each though another interpreter's environment keeps its own.
     pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
     of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
@@ -189,6 +192,18 @@ def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_confi
     assert rerun() == ["gpu", "named", "rime", "vars"]
     released()
     lock.write_text(pinned.format(1, 1, 1))
+    installed = importlib.util.find_spec("rime")
+    assert installed is not None and installed.origin is not None
+    library = Path(installed.origin).with_name("librime_xla.so").read_bytes()
+    named = tmp_path / "librime_xla.so"
+    monkeypatch.setenv("RIME_XLA_LIB_PATH", str(named))
+    for build in (library, library + b"\0"):
+        named.write_bytes(build)
+        assert rerun() == ["gpu"]
+    released(**{"librime_xla.so": "c"})
+    assert rerun() == ["vars"]
+    released()
+    monkeypatch.delenv("RIME_XLA_LIB_PATH")
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
     assert rerun() == []
     (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
