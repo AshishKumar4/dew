@@ -21,7 +21,7 @@ from generation_support import COMPILES_ON_CPU
 from reference_error import assert_computes_the_oracle, assert_rows_near
 
 from dew._rime import composites
-from dew.nn.kernels.lowered import kernel_calls
+from dew.nn.kernels.lowered import kernel_calls, kernel_launches
 from dew.telemetry import hlo
 
 NATIVE_RIME = pytest.mark.skipif(not composites.rime_composites_supported(),
@@ -781,7 +781,8 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
 
 
 def _check_gdn64_model_decode(supported: bool) -> None:
-    """Verify FP32 64-wide GatedDeltaNet decode selects Rime and matches XLA."""
+    """An FP32 64-wide GatedDeltaNet decode on Rime's staged step against XLA's; a Mamba-2 step against
+    XLA's."""
     from dew.nn import linear
     from dew.nn.inputs import MixerCall
     from dew.nn.kernels import generation
@@ -806,7 +807,7 @@ def _check_gdn64_model_decode(supported: bool) -> None:
     if supported:
         chosen = {(r.choice, r.kernel) for r in gdn_routes}
         assert (generation.Choice.DELTA_DECODE, "rime") in chosen, gdn_routes
-        assert "recurrence_step" in {call.name for call in kernel_calls(gdn_lowered)}
+        assert "recurrence_step_staged" in {call.name for call in kernel_calls(gdn_lowered)}
     assert_rows_near(
         np.asarray(gdn_out, np.float32), np.asarray(ref_out, np.float32), "gdn64_out", scaled=2e-2)
     assert_rows_near(
@@ -1037,8 +1038,9 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
 @COMPILES_ON_CPU
 def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     """Two-device compile-only CUDA witness for `delta_decode_matrix.per_shard('delta_decode', 'rime')`:
-    verifies shard-local rows (`SHARDED_ROWS // 2`), zero cross-device collectives, and zero-spill native
-    `rime.recurrence_step` cubins."""
+    each of its `DECODED` tokens one launch of `rime.recurrence_step_staged` (one lowering, `kernel_launches`)
+    over shard-local rows (`SHARDED_ROWS // 2`), zero cross-device collectives, and zero-spill native
+    cubins."""
     if not composites.rime_composites_supported():
         pytest.skip("rime composites require post34+ runtime")
 
@@ -1058,11 +1060,10 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
         frozenset(),
     )
     lowered = lowered_for(shard.call, args, shard.target, placed)
-    rime_steps = [
-        call for call in kernel_calls(lowered)
-        if call.kind == "rime" and call.name == "recurrence_step"
-    ]
-    assert len(rime_steps) == delta_decode_matrix.DECODED, kernel_calls(lowered)
+    launches = [(call, times) for call, times in kernel_launches(lowered)
+                if call.kind == "rime" and call.name == "recurrence_step_staged"]
+    assert sum(times for _, times in launches) == delta_decode_matrix.DECODED, kernel_launches(lowered)
+    rime_steps = [call for call, _ in launches]
     expected_rows = delta_decode_matrix.SHARDED_ROWS // 2
     for call in rime_steps:
         in_types, out_types = call.signature
@@ -1072,7 +1073,7 @@ def test_delta_decode_rime_per_shard_compiles_with_shard_local_rows():
     compiled = lowered.compile()
     mesh = jax.sharding.Mesh(np.asarray(generation.compile_only_gpus(shard.target, 2)), ("data",))
     assert not collective_axes(compiled, mesh), collective_axes(compiled, mesh)
-    bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_step" in b.kernel]
+    bins = [b for b in assembled.binaries(compiled) if b.kind == "rime" and "rec_staged" in b.kernel]
     assert bins and all(b.spills == 0 for b in bins), assembled.binaries(compiled)
 
 
