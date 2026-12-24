@@ -382,7 +382,8 @@ class RolloutServer(Protocol):
     (`NativeRolloutServer`) frees its slot and its pages, and
     `VLLMGenerateServer` disconnects its request, which vLLM aborts. `load`
     replaces the served weights and sets `version`, and draws submitted
-    after it report that version or a later one.
+    after it report that version or a later one. `drawing` says which one a
+    pending draw reports, None while it waits for its engine.
     """
 
     @property
@@ -393,6 +394,8 @@ class RolloutServer(Protocol):
 
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None) -> Future[Draw]: ...
+
+    def drawing(self, draw: Future[Draw]) -> int | None: ...
 
     def load(self, variables: Variables, version: int) -> None: ...
 
@@ -445,7 +448,8 @@ class NativeRolloutServer:
         self._served(server, version)
         self._loading = threading.Lock()
         self._futures = threading.Lock()
-        self._outstanding: set[Future[Draw]] = set()
+        self._outstanding: dict[Future[Draw], Ticket | None] = {}
+        """Each unfinished draw's request, None until the server has taken it."""
         self._reported: dict[Ticket, int] = {}
         """The version each request still drawing reports: the one served as it took its slot."""
         self._closed = False
@@ -460,7 +464,7 @@ class NativeRolloutServer:
         server._build, server._sampling, server._server, server._engine = build, sampling, None, None
         server._version, server._failure, server._woken = -1, None, threading.Event()
         server._loading, server._futures = threading.Lock(), threading.Lock()
-        server._outstanding, server._reported = set(), {}
+        server._outstanding, server._reported = {}, {}
         server._closed, server._started = False, False
         return server
 
@@ -534,7 +538,7 @@ class NativeRolloutServer:
             if self._engine is not None and not self._started:
                 self._engine.start()
                 self._started = True
-            self._outstanding.add(future)
+            self._outstanding[future] = None
             server = self._server
         try:
             with self._loading:
@@ -542,6 +546,8 @@ class NativeRolloutServer:
                                        loop_passes=loop_passes)
                 with self._futures:
                     self._reported[ticket] = self._version
+                    if future in self._outstanding:
+                        self._outstanding[future] = ticket
         except BaseException:
             self._claimed(future)
             raise
@@ -578,8 +584,13 @@ class NativeRolloutServer:
         with self._futures:
             if future not in self._outstanding:
                 return False
-            self._outstanding.remove(future)
+            del self._outstanding[future]
             return True
+
+    def drawing(self, draw: Future[Draw]) -> int | None:
+        with self._futures:
+            ticket = self._outstanding.get(draw)
+            return None if ticket is None or ticket.admitted is None else self._reported.get(ticket)
 
     def load(self, variables: Variables, version: int) -> None:
         if self._server is None:
@@ -1003,7 +1014,8 @@ class _RequestServer:
         """Set but while `load` pushes new weights."""
         self._sends.set()
         self._futures = threading.Lock()
-        self._outstanding: set[Future[Draw]] = set()
+        self._outstanding: dict[Future[Draw], int | None] = {}
+        """The version each unfinished draw was sent under, None for one still queued."""
 
     @property
     def sampling(self) -> Sampling:
@@ -1026,10 +1038,12 @@ class _RequestServer:
 
         def drawn() -> Draw:
             self._sends.wait()
-            if request.aborted:
-                raise CancelledError
+            with self._futures:
+                if future not in self._outstanding:
+                    raise CancelledError
+                version = self._outstanding[future] = self._version
             with request:
-                return self._draw(ids, budget, seed, self._version, request)
+                return self._draw(ids, budget, seed, version, request)
 
         def ended(sent: Future[Draw]) -> None:
             if sent.cancelled():
@@ -1042,19 +1056,29 @@ class _RequestServer:
 
         def finished(done: Future[Draw]) -> None:
             with self._futures:
-                self._outstanding.remove(done)
+                del self._outstanding[done]
             if done.cancelled() and not sending.cancel():
                 request.abort()
 
-        sending = self._pool.submit(drawn)
         with self._futures:
-            self._outstanding.add(future)
+            self._outstanding[future] = None
+        # Outside the lock: the pool holds its own as it cancels the queued, each of which takes this one.
+        try:
+            sending = self._pool.submit(drawn)
+        except RuntimeError:
+            with self._futures:
+                del self._outstanding[future]
+            raise
         sending.add_done_callback(ended)
         future.add_done_callback(finished)
         return future
 
     def _draw(self, prompt: tuple[int, ...], budget: int, seed: int, version: int, request: _Request) -> Draw:
         raise NotImplementedError
+
+    def drawing(self, draw: Future[Draw]) -> int | None:
+        with self._futures:
+            return self._outstanding.get(draw)
 
     def load(self, variables: Variables, version: int) -> None:
         self._sends.clear()
@@ -1066,11 +1090,12 @@ class _RequestServer:
 
     def close(self) -> None:
         """Cancel every draw still outstanding, those in flight with the queued."""
+        self._pool.shutdown(wait=False, cancel_futures=True)
         with self._futures:
             outstanding = list(self._outstanding)
         for future in outstanding:
             future.cancel()
-        self._pool.shutdown(wait=True, cancel_futures=True)
+        self._pool.shutdown(wait=True)
 
 
 class OpenAIRolloutServer(_RequestServer):

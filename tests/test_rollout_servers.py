@@ -7,10 +7,12 @@ import ctypes
 import itertools
 import json
 import math
+import sys
 import threading
 import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import jax
@@ -525,36 +527,23 @@ def a_push_whose_replica_refuses_its_join_aborts_its_group_rather_than_waiting()
                                                    lambda ordinal: Worker(nccl_library(), ordinal))
 
 
-def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_weights_it_meets():
-    """vLLM's token route, each draw held until the test has it answer, behind a server of one request thread.
-    A draw cancelled in flight, by its caller or with the episode it serves (`EnvironmentSource.cancel`),
-    hangs up on the engine and leaves the thread to the next, its episode cancelled, no failure of its engine.
-    Of two rollouts of a prompt, new weights pushed while the first draws, as vLLM takes them, once it has
-    finished, the second was queued behind it: it is sent once they serve and reports their version, and its
-    prompt source takes it. A server closed with a draw in flight hangs up on it."""
-    import contextlib
+@pytest.fixture
+def token_route():
+    """vLLM's token route, each draw waiting until `answers` has it answered, or held until its client hangs
+    up (`"hold"`): its `url`, what `arrived`, and what each client held `left` it."""
     import queue
-    from concurrent.futures import wait
 
-    from dew.data.prompts import PromptRecord
-    from dew.inference.rollouts import VLLMGenerateServer
-    from dew.objectives.rl import EnvironmentSource, Task
-    from dew.objectives.rl.episodes import Observation
-    from dew.objectives.rl.sessions import Status
-    from dew.objectives.rl.sources import PromptSource
-    from dew.sampling.text import Sampling
-
-    arrived, answers, left, rollouts = queue.Queue(), queue.Queue(), queue.Queue(), []
+    held = SimpleNamespace(arrived=queue.Queue(), answers=queue.Queue(), left=queue.Queue())
     drawn = {"token_ids": [5, 2], "logprobs": {"content": [{"logprob": -0.5}, {"logprob": -0.25}]},
              "finish_reason": "stop", "stop_reason": 2, "sampling_mask": [[5, 6], [2, 3]]}
 
     class Engine(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            arrived.put(self.path)
-            if answers.get(timeout=60) == "hold":
+            held.arrived.put(self.path)
+            if held.answers.get(timeout=60) == "hold":
                 # What its client sends next: nothing, once it has hung up.
-                left.put(self.rfile.read(1))
+                held.left.put(self.rfile.read(1))
                 return
             body = json.dumps({"choices": [drawn]}).encode()
             self.send_response(200)
@@ -565,6 +554,41 @@ def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_we
 
         def log_message(self, *args):
             pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    held.url = f"http://127.0.0.1:{httpd.server_port}"
+    yield held
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def token_server(route, pushes=lambda variables, version: None):
+    """A server of one request thread over `route`, whose weights `pushes`."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    return VLLMGenerateServer(route.url, Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), pushes,
+                              version=1, workers=1, timeout=60.0)
+
+
+def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_weights_it_meets(token_route):
+    """A draw cancelled in flight, by its caller or with the episode it serves (`EnvironmentSource.cancel`),
+    hangs up on the engine and leaves the thread to the next, its episode cancelled, no failure of its engine.
+    Of two rollouts of a prompt, new weights pushed while the first draws, as vLLM takes them, once it has
+    finished, the second was queued behind it: it is sent once they serve and reports their version, and its
+    prompt source takes it."""
+    import contextlib
+    import queue
+    from concurrent.futures import wait
+
+    from dew.data.prompts import PromptRecord
+    from dew.objectives.rl import EnvironmentSource, Task
+    from dew.objectives.rl.episodes import Observation
+    from dew.objectives.rl.sessions import Status
+    from dew.objectives.rl.sources import PromptSource
+
+    arrived, answers, left, rollouts = token_route.arrived, token_route.answers, token_route.left, []
 
     def pushed(variables, version):
         # Paused until the draws in flight finish; a draw sent meanwhile arrives, and waits here.
@@ -577,11 +601,7 @@ def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_we
         def reset(self):
             return Observation((1, 3))
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    server = VLLMGenerateServer(f"http://127.0.0.1:{httpd.server_port}",
-                                Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
-                                pushed, version=1, workers=1, timeout=60.0)
+    server = token_server(token_route, pushed)
     episodes = EnvironmentSource(server, lambda task, identity: contextlib.nullcontext(Asking()),
                                  lambda task, episode: 0.0, max_prompt_tokens=8, max_new_tokens=4,
                                  max_turns=1)
@@ -596,28 +616,53 @@ def test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_we
         answers.put("hold")
         (episode,) = episodes.submit(Task("episode"), 1, version=1, key=jax.random.key(0))
         arrived.get(timeout=30)
+        assert episodes.oldest(episode) == 1
         episodes.cancel([episode])
         assert left.get(timeout=30) == b"" and episode.result(timeout=30).status is Status.CANCELLED
 
         rollouts += prompts.submit(Task("prompt", {"prompt": (1, 3), "record": PromptRecord()}), 2, version=1,
                                    key=jax.random.key(1))
         arrived.get(timeout=30)
+        assert [prompts.oldest(rollout) for rollout in rollouts] == [1, None]
         server.load({}, 2)
         answers.put("answer")
         sessions = [rollout.result(timeout=30) for rollout in rollouts]
-
-        while not arrived.empty():
-            arrived.get()
-        answers.put("hold")
-        last = server.submit((1, 3), 4, key=2)
-        arrived.get(timeout=30)
-        server.close()
-        assert last.cancelled() and left.get(timeout=30) == b""
     finally:
         episodes.close()
         prompts.close()
         server.close()
-        httpd.shutdown()
-        httpd.server_close()
     assert [session.status for session in sessions] == [Status.COMPLETED] * 2
     assert [call.version for session in sessions for call in session.calls] == [1, 2]
+
+
+def test_a_server_that_closes_as_another_thread_submits_cancels_every_draw_it_took(token_route):
+    """A server closed with a draw in flight, two hundred queued and more still submitted by another thread:
+    it hangs up on the one, both threads end, and every draw it took is cancelled, its waiters told."""
+    import contextlib
+    import time
+    from concurrent.futures import wait
+
+    server, taken = token_server(token_route), []
+
+    def asks():
+        with contextlib.suppress(RuntimeError):
+            while True:
+                taken.append(server.submit((1, 3), 4, key=1))
+
+    token_route.answers.put("hold")
+    threads = [threading.Thread(target=run, daemon=True) for run in (asks, server.close)]
+    turns = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads[0].start()
+        token_route.arrived.get(timeout=30)
+        while len(taken) < 200:
+            time.sleep(0.001)
+        threads[1].start()
+        for thread in threads:
+            thread.join(30)
+    finally:
+        sys.setswitchinterval(turns)
+    assert not any(thread.is_alive() for thread in threads)
+    assert token_route.left.get(timeout=30) == b""
+    assert not wait(taken, timeout=30).not_done and all(draw.cancelled() for draw in taken)

@@ -49,9 +49,10 @@ rollout is admitted or replaced according to its status:
   failures of one sample, the scheduler abandons the whole group instead of
   training it incomplete.
 - A rollout whose oldest call is more than `max_lag` updates behind is
-  discarded and resubmitted. A rollout still running when its submission
-  falls past that bound is cancelled without waiting for it to finish,
-  because its first call was made under the submission's version.
+  discarded and resubmitted. One still running once its oldest call falls
+  past that bound (`SessionSource.oldest`) is cancelled without waiting for
+  it to finish; one whose first call still waits for the engine is drawn by
+  the weights served then, however long ago it was submitted.
 
 The scheduler keeps no clock of its own: a deadline belongs to the
 operation that can stop when it passes. The remote rollout servers bound
@@ -566,7 +567,8 @@ class Asynchronous:
             self.source.cancel([sample.future for sample in samples])
 
     def stale(self, sample: _Sample, updates: int) -> bool:
-        return updates - sample.submitted > self.lag
+        oldest = self.source.oldest(sample.future)
+        return oldest is not None and updates - oldest > self.lag
 
     def waited(self, pending: Callable[[], Sequence[Future[Session]]]) -> None:
         """Return once `pending`, read afresh as rollouts finish, gives none. Every process calls it at

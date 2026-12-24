@@ -451,6 +451,7 @@ def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
         while inner.steps < 2:
             time.sleep(0.001)
         server.load(lone.variables, 1)
+        assert [source.oldest(rollout) for rollout in rollouts] == [0, None]
         sessions = [rollout.result() for rollout in rollouts]
     finally:
         source.close()
