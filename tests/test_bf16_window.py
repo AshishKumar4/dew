@@ -45,11 +45,11 @@ def test_a_bf16_window_decodes_every_weight_to_its_bits():
 
 
 def test_a_window_codec_at_another_meta_layout_decodes_in_its_stages_and_reads_as_anothers():
-    """`packed.WindowLayout`, the one descriptor its encoder, its decode, its stage reader and its stream
+    """`formats.WindowLayout`, the one descriptor its encoder, its decode, its stage reader and its stream
     read (row 13707); this Dew serves its own."""
     drawn = _two_steps()
     depth, width = drawn.shape
-    moved = packed.WindowLayout(meta_words=8, base_word=5, escape_words=(6, 2))
+    moved = formats.WindowLayout(meta_words=8, base_word=5, escape_words=(6, 2))
     _, default = formats.window_planes(drawn)
     words, meta = formats.window_planes(drawn, moved)
     relocated = np.zeros((width, depth // moved.group, 8), np.uint32)
@@ -73,7 +73,7 @@ def test_a_window_codec_at_another_meta_layout_decodes_in_its_stages_and_reads_a
             held = drawn[at:at + 16].T
             np.testing.assert_array_equal(np.asarray(lane).view(np.uint16), held.view(np.uint16))
     # Its digest folds its meta's placement in, not its width alone: another eight-word layout's differs too.
-    other = packed.WindowLayout(meta_words=8, base_word=0, escape_words=(1, 2))
+    other = formats.WindowLayout(meta_words=8, base_word=0, escape_words=(1, 2))
     for digest in (formats.window_form_version(), formats.window_form_version(other)):
         assert formats.window_form_version(moved) != digest
     with pytest.raises(ValueError):
@@ -91,7 +91,7 @@ def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
 
 
 def test_a_group_past_its_escapes_is_refused():
-    """`packed.WindowLayout.escapes`: 2^-20 beside 0.25 lies below the group's window and takes an escape;
+    """`formats.WindowLayout.escapes`: 2^-20 beside 0.25 lies below the group's window and takes an escape;
     past the last escape, no window holds it."""
     weights = np.full((128, 4), 0.25, jnp.bfloat16)
     weights[:WINDOW.escapes, 3] = np.asarray(2.0 ** -20, jnp.bfloat16)

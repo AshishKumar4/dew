@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import jax
 import jax.numpy as jnp
@@ -78,15 +80,51 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
     raise TypeError(f"Unsupported Rime composite attribute type: {type(value).__name__}")
 
 
+_PLANNING: contextvars.ContextVar[tuple[str, list[tuple[str, str | None]]] | None] = contextvars.ContextVar(
+    "rime_planning", default=None)
+
+
+@contextlib.contextmanager
+def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
+    """Rime's own planner's verdict on each composite traced within, as XLA's pass plans it at its operands
+    (`codegen_plan_xla_composite`): `(name, None)` where it takes the call, else `(name, its reason)`. Each
+    composite traces its decomposition alone, so a caller asks the planner by tracing its launch abstractly
+    (`jax.eval_shape`) with the very operands and attributes it would emit."""
+    verdicts: list[tuple[str, str | None]] = []
+    token = _PLANNING.set((target_sm, verdicts))
+    try:
+        yield verdicts
+    finally:
+        _PLANNING.reset(token)
+
+
+def _verdict(target_sm: str, name: str, args: tuple, made, attrs: dict) -> str | None:
+    """The planner's reason for refusing composite `name` at `args`, making `made`; None where it takes it."""
+    from rime import _rime
+
+    def described(values):
+        return [(jnp.dtype(value.dtype).name, tuple(value.shape)) for value in jax.tree.leaves(values)]
+
+    plan = _rime.codegen_plan_xla_composite(target_sm, name, described(args), described(made), attrs)
+    return None if plan["admitted"] else (plan["reason"] or "declined")
+
+
 def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
     """Emit a version-1 `stablehlo.composite` op with normalized attributes, its value the composite's (Rime's
     launch where the lowering takes it) and its tangent its decomposition's (`declared_tangent`): every
     transformation differentiates the meaning the launch holds to, whatever stages the call (a jit's, a
-    remat's), and reverse mode transposes that tangent."""
+    remat's), and reverse mode transposes that tangent. Within `planned`, its decomposition and the planner's
+    verdict on it instead."""
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
 
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
+    planning = _PLANNING.get()
+    if planning is not None:
+        out = decomposition(*args, **clean)
+        target_sm, verdicts = planning
+        verdicts.append((name, _verdict(target_sm, name, args, out, clean)))
+        return out
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
 
     # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.

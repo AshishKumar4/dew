@@ -27,6 +27,7 @@ from .common import (
     DEFAULT_SCAN_THREADS,
     SCAN_TILE_ELEMS,
     CompositeOut,
+    planned,
     rime_composites_supported,
 )
 from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, splitk_gemv, splitk_gemv_merge
@@ -82,6 +83,7 @@ __all__ = [
     "mhc_collapsed_norm",
     "mhc_stream_mix",
     "mixed_sources",
+    "planned",
     "qsa_attention_bwd",
     "qsa_attention_fwd",
     "recurrence",
