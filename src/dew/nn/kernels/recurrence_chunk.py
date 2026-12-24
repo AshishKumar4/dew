@@ -866,14 +866,16 @@ def upstream_precision(dtype) -> bool:
 
 
 def _port_precision(case) -> bool:
-    """Whether the run's declaration admits a port's products for a call of `case.dtype`
-    (`upstream_precision`). Off a CUDA GPU (`cuda_at_least(8, 0)`) its kernels interpret, their products exact
-    under any declaration (`fla_gdn._dot`'s `exact`: an fp32 product summed in float64 and rounded once)."""
+    """Whether the run's declaration admits a port's products for a call of `case.dtype`, or Rime's chunked
+    launches', which multiply as the upstream does (16-bit operands whole into fp32 sums, fp32 ones in TF32)
+    (`upstream_precision`). Off a CUDA GPU (`cuda_at_least(8, 0)`) the port's kernels interpret and Rime's
+    launches lower to their meaning, their products exact under any declaration (`fla_gdn._dot`'s `exact`:
+    an fp32 product summed in float64 and rounded once)."""
     return not cuda_at_least(8, 0) or upstream_precision(case.dtype)
 
-_PORT_PRECISION = ("a product precision the run declares that the port's products do not compute: above "
-                   "the default for fp32 operands, whose products it takes in TF32, or a dot algorithm that "
-                   "narrows 16-bit ones")
+_PORT_PRECISION = ("a product precision the run declares that the port's products, or Rime's chunked "
+                   "launches', do not compute: above the default for fp32 operands, whose products they take "
+                   "in TF32, or a dot algorithm that narrows 16-bit ones")
 
 
 READOUT_HANDOFF = ("a readout of the state entering its token, weighing its token's own write "
@@ -1077,6 +1079,7 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     _varying(),
+    Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('form', lambda case: (case.readout and not (case.apart or case.turns)
                                       and (case.erase in ('tied', 'read', 'untied') if case.delta
                                            else not case.transition)
@@ -1090,9 +1093,9 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "an output its caller reads wider than the operands, which Rime's output launch writes in "
                 "the tokens' dtype", row=INHERENT, kind='handoff'),
 )
-"""What Rime's chunked delta rule needs of a call (`rime_delta.rule`): the form its launches compute and an
-output in the tokens' dtype; Rime's own planner admits the rest at the call's operands
-(`_rime_delta_plan`)."""
+"""What Rime's chunked delta rule needs of a call (`rime_delta.rule`): products at the run's declared
+precision, the form its launches compute and an output in the tokens' dtype; Rime's own planner admits the
+rest at the call's operands (`_rime_delta_plan`)."""
 
 
 def _rime_delta_plan(case: PortCase, sm: str) -> bool:
@@ -2481,16 +2484,23 @@ def _rime_scan_plan(case: ScanCase, sm: str) -> bool:
                                case.product == 'training', case.slots, False, sm)
 
 
-RIME_SCAN = rime_kernel(
-    (_varying(), Requirement('form', lambda case: (case.readout and not (case.apart or case.turns)
-                                                   and (not case.forked or case.slots is not None)),
-                             "a readout other than after the update, a group's or turns', or documents "
-                             "entering more than one slot each: Rime's linear rule computes the rest",
-                             row=INHERENT, kind='handoff'),
-     Requirement('wide', lambda case: not case.wide,
-                 "an output its caller reads wider than the operands, which Rime's output launch writes in "
-                 "the tokens' dtype", row=INHERENT, kind='handoff')),
-    _rime_scan_plan, "Rime's chunked launches' planner refuses the rated scan on this target")
+RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
+    _varying(),
+    Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
+    Requirement('form', lambda case: (case.readout and not (case.apart or case.turns)
+                                      and (not case.forked or case.slots is not None)),
+                "a readout other than after the update, a group's or turns', or documents entering more "
+                "than one slot each: Rime's linear rule computes the rest", row=INHERENT, kind='handoff'),
+    Requirement('wide', lambda case: not case.wide,
+                "an output its caller reads wider than the operands, which Rime's output launch writes in "
+                "the tokens' dtype", row=INHERENT, kind='handoff'),
+)
+"""What Rime's linear rule needs of a rated scan (`RIME_SUPPORTS`' of the delta rule's call): products at the
+run's declared precision, a readout after the update and an output in the tokens' dtype; Rime's own planner
+admits the rest at the scan's shard (`_rime_scan_plan`)."""
+
+RIME_SCAN = rime_kernel(RIME_SCAN_SUPPORTS, _rime_scan_plan,
+                        "Rime's chunked launches' planner refuses the rated scan on this target")
 """Rime's chunked launches of the linear rule for the rated scan (`rime_delta.rule` without the delta rule:
 its values `x`, keys `B`, queries `C`, write gate the step and its decay the rate's), the skip added after."""
 

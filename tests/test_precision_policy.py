@@ -1222,7 +1222,8 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         return requirement.analysis(SimpleNamespace(dtype=np.dtype(dtype))) is None
 
     query = jnp.ones((1, 4, 2, 8), jnp.float32)
-    ports = (recurrence_chunk.PORT_SUPPORTS, recurrence_chunk.SSD_SUPPORTS)
+    ports = (recurrence_chunk.PORT_SUPPORTS, recurrence_chunk.SSD_SUPPORTS, recurrence_chunk.RIME_SUPPORTS,
+             recurrence_chunk.RIME_SCAN_SUPPORTS)
     # The suite's lanes configure 'highest' (lane_environment); the run here declares the default.
     with generation.run_precision(Numerics("32-true")), jax.default_matmul_precision("default"):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
@@ -1239,8 +1240,8 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         assert recurrence_chunk.chunk_rounding(delta=True, dtype=jnp.bfloat16)
     with generation.run_precision(Numerics("32-true", forms="accurate", matmul="default")):
         assert not recurrence_chunk.fast_rounding(jnp.bfloat16)
-        # Where CUDA Triton runs the ports, their fp32 products are TF32; off one they interpret, exact under
-        # any declaration (`recurrence_chunk._port_precision`).
+        # Where CUDA Triton runs the ports (and Rime's launches), their fp32 products are TF32; off one they
+        # interpret (Rime's lower to their meaning), exact under any declaration (`_port_precision`).
         with generation.assumed("sm90"):
             assert not any(admits(supports, np.float32) for supports in ports)
             assert all(admits(supports, jnp.bfloat16) for supports in ports)
@@ -1275,10 +1276,10 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     """An fp32 gated delta rule's forward, routed for an H100 under the run's fast forms at each declared
     product precision, takes a route that computes the declaration: at the default, any (the port's TF32
     products, the template's two bf16 parts an operand: `fast_rounding`); at 'highest' and F32_F32_F32 no
-    route that narrows them (the port refuses, `_port_precision`), the template's launches multiplying
-    whole (its three parts an operand, twice the default's two parts' products, by the FLOPs each launch
-    states) where it takes the call; and under a TF32 algorithm XLA alone, which computes it (the template's
-    and the port's 'precision' requirements)."""
+    route that narrows them (the port and Rime's launches refuse, `_port_precision`), the template's launches
+    multiplying whole (its three parts an operand, twice the default's two parts' products, by the FLOPs each
+    launch states) where it takes the call; and under a TF32 algorithm XLA alone, which computes it (the
+    template's and the port's 'precision' requirements)."""
     from dew.nn.kernels import recurrence
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
@@ -1309,7 +1310,7 @@ def test_an_fp32_delta_rules_route_computes_the_runs_declared_products():
     rounded_terms = len(product.terms(mainloop.FAST_PARTS, mainloop.FAST_PARTS))
     for matmul in ("highest", "F32_F32_F32"):
         kernels, flops = routed(matmul)
-        assert "fla" not in kernels, matmul
+        assert kernels.isdisjoint({"fla", "rime"}), (matmul, kernels)
         if kernels == {"mosaic_gpu"} and fast == {"mosaic_gpu"}:
             assert flops == [held * whole_terms / rounded_terms for held in fast_flops], matmul
     assert routed("TF32_TF32_F32") == ({"xla"}, [])
