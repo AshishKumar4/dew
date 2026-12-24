@@ -1046,7 +1046,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
             assert selection.select(router.ROUTER, big_router).kernel == "rime"
             narrow_conv = short_conv.ConvCase(
                 whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
-                taps=4, parts=((24, None),))
+                taps=4, taps_dtype=np.dtype(jnp.float32), parts=((24, None),))
             assert selection.select(short_conv.CONV, narrow_conv).kernel == "rime"
             lanes12 = jax.ShapeDtypeStruct((12, 8, 64), jnp.bfloat16)
             mix12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)

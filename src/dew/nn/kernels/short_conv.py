@@ -169,9 +169,9 @@ def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bo
         bias=bias, valid=valid, documents=documents,
         pieces=conv_pieces_form(parts, dtype), has_silu=activation, norm_eps=eps,
         accurate=generation.numerics().forms == "accurate")
-    # The taps' and bias's gradients, written in float32 and taken to their operands' dtype, formed before the
-    # input's cotangent leaves (row 6027).
-    summed = (dw.astype(taps.dtype), None if bias is None else rest[0].astype(bias.dtype))
+    # The taps' and bias's gradients, written in their own dtypes, formed before the input's cotangent leaves
+    # (row 6027).
+    summed = (dw, None if bias is None else rest[0])
     dx, (d_taps, d_bias) = with_gradients_formed(dx, summed)
     return dx, d_taps, d_bias
 
