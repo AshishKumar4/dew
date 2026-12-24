@@ -139,6 +139,36 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
     assert not looped, looped
 
 
+def test_a_steps_collective_options_reduce_scatter_a_loops_summed_gradient_once_after_it():
+    """A loop over two compile-only H100s summing into its carry each trip's gradient of a weight split over
+    the devices (its rows split too: each trip's sum reduce-scattered to the weight's split) reduce-scatters
+    the sum once after the loop under the step's collective options (`memory.COLLECTIVES`' reduce-scatter
+    code motion), where XLA's default reduce-scattered it every trip inside the loop (row 19914: a looped
+    block's every pass reduce-scattered its weights' gradients, twice a K=1 step's)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from sharded import between_devices
+
+    from dew.telemetry.trace import collective
+    from dew.training.memory import COLLECTIVES
+
+    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
+
+    def summed(rows, weight):
+        def trip(carry, row):
+            return carry + jax.grad(lambda held: jnp.sum(jnp.tanh(row @ held)))(weight), None
+        return jax.lax.scan(trip, jnp.zeros_like(weight), rows)[0]
+
+    split, rowed = NamedSharding(mesh, P("fsdp", None)), NamedSharding(mesh, P(None, "fsdp", None))
+    lowered = jax.jit(summed, in_shardings=(rowed, split), out_shardings=split).lower(
+        jax.ShapeDtypeStruct((4, 16, 256), jnp.float32), jax.ShapeDtypeStruct((256, 512), jnp.float32))
+
+    def looped(options) -> list:
+        return [(op.op, op.runs) for op in between_devices(lowered.compile(options))
+                if collective(op.op) in ("all-reduce", "reduce-scatter") and op.runs > 1]
+
+    assert looped({}) and not looped(dict(COLLECTIVES)), (looped({}), looped(dict(COLLECTIVES)))
+
+
 
 def test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for():
     """A fit compiled ahead asking for a preview (`previewing_fit`) compiles its previews' sampling with its
