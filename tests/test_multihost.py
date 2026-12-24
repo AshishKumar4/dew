@@ -12,7 +12,6 @@ gang the module is skipped: CI's multihost job runs it on a gang of four.
 import contextlib
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -21,15 +20,7 @@ from itertools import count
 from pathlib import Path
 
 import pytest
-import test_multiprocess as single
 from process_support import output, relayed, spawn, terminate, worker_env
-
-test_a_real_token_budget_agrees_across_processes_after_logging_ticks = (
-    single.test_a_real_token_budget_agrees_across_processes_after_logging_ticks)
-test_four_processes_build_the_same_mesh_as_two = single.test_four_processes_build_the_same_mesh_as_two
-test_processes_read_disjoint_shards_that_cover_the_corpus = (
-    single.test_processes_read_disjoint_shards_that_cover_the_corpus)
-test_the_mesh_covers_every_process_in_the_pool = single.test_the_mesh_covers_every_process_in_the_pool
 
 RANK, WORLD = int(os.environ.get("ARMADA_RANK", "0")), int(os.environ.get("ARMADA_WORLD", "1"))
 MODELS = ("dense", "moe")
@@ -202,7 +193,7 @@ def gang_run(command: list[str], *, devices: int, timeout: float = 1800) -> str:
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("model", MODELS)
-def test_layouts_across_hosts_split_only_data_and_fsdp_and_run_as_one_device_does(model):
+def test_layouts_across_hosts_split_only_data_and_fsdp_and_run_as_one_device_does(model, tmp_path):
     """The parity tool's dense decoder or mixture of experts over one device on each of four hosts:
     the data, fsdp and replica layouts, whose sums cross the relay between containers, each take their
     first step there, its sample one device's and every value finite where one device's is (the tool's
@@ -213,13 +204,11 @@ def test_layouts_across_hosts_split_only_data_and_fsdp_and_run_as_one_device_doe
     takes a fraction of its time here. One model a test, so CI's gangs run them side by side."""
     if WORLD != 4:
         pytest.skip("one device on each of four hosts")
-    output = gang_run([sys.executable, "tools/layout_parity.py", "--models", model,
-                       "--seeds", "0", "--layouts", "data4", "fsdp4", "replicas4",
-                       "replicas2_fsdp2", "tensor4", "stage4"], devices=1)
+    rows = tmp_path / "rows.json"
+    gang_run([sys.executable, "tools/layout_parity.py", "--models", model, "--seeds", "0", "--out", str(rows),
+              "--layouts", "data4", "fsdp4", "replicas4", "replicas2_fsdp2", "tensor4", "stage4"], devices=1)
     if RANK == 0:
-        summary = next(line for line in output.splitlines() if re.fullmatch(r"\w+ \d+(, \w+ \d+)*", line))
-        counts = {status: int(count) for status, count in re.findall(r"(\w+) (\d+)", summary)}
-        refusals = re.findall(r"^refused (\S+): (.*)$", output, re.M)
-        assert counts == {"works": 4, "refused": 2}, output[-4000:]
-        assert sorted(name for name, _ in refusals) == [f"{model}/stage4", f"{model}/tensor4"]
-        assert all("granules" in reason for _, reason in refusals), refusals
+        # The tool's rows, its first process's (`--out`): each layout's status.
+        statuses = {row["layout"]: row["status"] for row in json.loads(rows.read_text())}
+        assert statuses == {**dict.fromkeys(("data4", "fsdp4", "replicas4", "replicas2_fsdp2"), "works"),
+                            **dict.fromkeys(("tensor4", "stage4"), "refused")}, statuses

@@ -107,7 +107,7 @@ class Flow:
     -SM90, 2026-11-14)."""
     apart: bool = False
     """Whether each of its kinds prepares in a process of its own (`prepares`): its kinds' prepares, one
-    after another, would near a dry prepare's bound (`tools/armada/prepares.py`'s `budget`) on a busy CPU."""
+    after another, would near a prepare's bound on a busy CPU."""
     @property
     def precision(self) -> str | None:
         """The default matmul precision its programs trace at (`jax_default_matmul_precision`): the lane's,

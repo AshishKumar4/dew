@@ -41,7 +41,7 @@ def training_draw(length: int, parts, dtype, seed: int):
     the host, so the gate widens them there for the truth (`row_truth`) and the arms take them to the device
     each call. Two rows: a row's tokens are the distances' terms, and the float64 truth of more rows outgrew
     a GPU's memory. Drawn by JAX's generator, which `jax.eval_shape` traces without drawing: a GPU
-    tier's dry prepare learns each staged draw's shapes so (`arm_store._first_draws`), where NumPy's drew
+    tier's prepare learns each staged draw's shapes so (`arm_store._first_draws`), where NumPy's drew
     every seed's model-width rows in full, the short conv matrix's prepare spent on them."""
     channels = sum(width for width, _ in parts)
     with jax.default_device(jax.devices("cpu")[0]):

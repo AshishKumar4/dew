@@ -39,9 +39,9 @@ def test_ternary_weights_pack_decode_and_stage_match_bitwise():
     np.testing.assert_array_equal(np.asarray(out.arr.T, np.float32), vals)
 
     # Code 3 (0b11) decodes cleanly to 0.0.
-    all_threes = jnp.full((16, 64), jnp.uint32(0xFFFFFFFF))
-    np.testing.assert_array_equal(np.asarray(formats.ternary_codes(all_threes, jnp.float32)),
-                                  np.zeros((256, 64), np.float32))
+    all_threes = jnp.full((64, 16), jnp.uint32(0xFFFFFFFF))
+    np.testing.assert_array_equal(np.asarray(formats.ternary_word_codes(all_threes, axis=1)),
+                                  np.zeros((64, 16, 16), np.float32))
     bad = dataclasses.replace(packed_w, form=bytes(8))
     with pytest.raises(ValueError):
         bad.checked()

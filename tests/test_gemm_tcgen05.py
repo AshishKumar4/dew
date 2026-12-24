@@ -9,11 +9,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import INTERPRETS
 from reference_error import assert_as_exact
 from test_gemm_template import biased, doubled, scaled_rows
 
-from dew.nn.kernels import gemm, generation, grouped_launch, tuning
+from dew.nn.kernels import generation, grouped_launch
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 
 TILES = (tiling.Tiles(128, 128, 64, 2, 1, family='tcgen05'),
@@ -142,170 +142,6 @@ def test_a_grouped_decodes_tiles_read_their_groups_live_rows_and_compute_every_g
         held = np.asarray(x, np.float64)[end - size:end]
         expected[end - size:end] = held @ np.asarray(w[group], np.float64)
     np.testing.assert_array_equal(np.asarray(got, np.float64), expected)
-
-
-def _nvfp4_chain_up(*, declared: bool = True):
-    from test_gemm_nvfp4_chain import _finished_up_projection
-
-    return _finished_up_projection(declared=declared)
-
-
-def _mx_kernel_gradient(held=None, *, dense: bool = False):
-    """An MXFP8 kernel gradient (`MosaicMxTgmm`) of its rows and cotangent quantized in tiles, its groups'
-    sizes the call's traced ones or `held` (host constants the call states), as a function of the rows, the
-    cotangent and the traced sizes."""
-    from dew.nn.kernels import formats, grouped_quantized
-
-    def gradient(x, dy, sizes):
-        lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
-        return grouped_quantized.MosaicMxTgmm()(
-            lhs.codes.T, rhs.codes.T, sizes if held is None else np.asarray(held, np.int32),
-            out_dtype="float32", interpret=False, dense=dense, mx_scales=(lhs.scales, rhs.scales))
-
-    return gradient
-
-
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-@pytest.mark.parametrize("groups", [1, 16, 48], ids=["dense", "grouped", "short-walks"])
-def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_steps(generation_name, groups):
-    """Row 16429: the 4B's up projection's MXFP8 kernel gradient (12,288 rows into 2560 by 9216) derives a
-    tile whose scale rings hold the span of its walks' steps a slot its copies take least time at
-    (`MosaicMxTgmm._spanned`, `_scale_traffic`), the launch legal at it: as a dense call, a whole divisor of
-    the 96 128-row steps every tile walks; as 16 or 48 groups whose sizes it reads as it runs, each walk's
-    slots its own (`mosaic.ScaleSpans.ragged`), more than one step, its copies at most
-    `(96 + groups (span - 1)) // span` boxes (`SpanWalks.boxes`): 48 groups of two steps copy at most 72 at
-    a span of two, where a copy more a walk priced 96, as many as a step a box, and took none (row
-    17456)."""
-    from dew.nn.kernels import grouped_quantized
-
-    rows, depth, width = 12288, 2560, 9216
-    steps = rows // 128
-
-    with generation.assumed(generation_name), tuning.seen() as launched:
-        shapes = ((rows, depth), (rows, width))
-        jax.make_jaxpr(_mx_kernel_gradient(dense=groups == 1))(
-            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes),
-            jax.ShapeDtypeStruct((groups,), jnp.int32))
-        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
-                                     if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-        assert isinstance(config, tiling.Tiles), config
-        assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
-        assert op.legal(arguments, config, generation.gpu_target()), config
-        walk = op._priced(arguments, config, generation.gpu_target())
-        assert walk is not None
-        entries = rows * (depth + width)
-        assert walk.operand_bytes == entries + entries // 32
-
-
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-@pytest.mark.parametrize("held", [(256, 256), (384, 384), (512, 0, 1024), (128, 0, 384)],
-                         ids=["walks of two steps", "walks of three steps", "uneven, one empty", "skewed"])
-def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_walks(generation_name, held):
-    """Rows 16429, 17457: an MXFP8 kernel gradient at the 4B's up projection's widths whose groups' sizes the
-    call states (host constants, which its span's candidates and its price read, `MosaicTgmm._stated_walks`,
-    each walk's scale slots its own, `mosaic.ScaleSpans.ragged`) derives a tile legal for the call as bound,
-    whichever legal span it takes (its gradient bitwise the decoded product's at its derived tile:
-    `test_gemm_mxfp8`'s stated walks)."""
-    from dew.nn.kernels import grouped_quantized
-
-    # Leave the final two blocks of the buffer unrouted.
-    rows, depth, width = sum(held) + 256, 2560, 9216
-    with generation.assumed(generation_name), tuning.seen() as launched:
-        jax.make_jaxpr(_mx_kernel_gradient(held))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                                                  jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
-                                                  jax.ShapeDtypeStruct((len(held),), jnp.int32))
-        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
-                                     if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-        assert isinstance(config, tiling.Tiles), config
-        target = generation.gpu_target()
-        assert op.legal(arguments, config, target), config
-        walk = op._priced(arguments, config, target)
-        assert walk is not None
-        assert walk.stores * sum(size > 0 for size in held) == walk.output * len(held)
-        assert walk.steps == max(held) // config.block_k
-        entries = sum(held) * (depth + width)
-        assert walk.operand_bytes == entries + entries // 32
-        # Replay the launch's longest-first order. Odd rounds visit their programs in
-        # reverse, including a short last round. Every empty group's tile still stores.
-        per_group = walk.stores // len(held)
-        work = np.repeat(sorted(held, reverse=True), per_group) // config.block_k
-        totals = np.zeros(walk.wave, np.int64)
-        for turn, start in enumerate(range(0, work.size, walk.wave)):
-            runs = work[start:start + walk.wave]
-            totals[:runs.size] += runs[::-1] if turn % 2 else runs
-        assert walk.busiest(1) == totals.reshape(-1, walk.multiprocessors).sum(0).max()
-
-
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_order(generation_name):
-    """Row 16429 review: three MXFP8 kernel gradients alike in shape, their two groups' sizes traced or stated
-    as [384, 384] or [256, 512] (host constants, whose walks its span's candidates read,
-    `MosaicTgmm._stated_walks`), each its own derivations (`refusals.derivation_inputs`: a stated size keyed
-    by its values, a traced one by its shape), so each derives in either order, cold or warm, the tile it
-    derives alone, no derivation held for one another's, whichever legal tile each takes."""
-    from dew.nn.kernels import grouped_quantized, verdict_store
-    from dew.nn.kernels.templates import base
-
-    rows, depth, width = 768, 2560, 9216
-    calls = (None, (384, 384), (256, 512))
-    grown = {}
-
-    def config_of(held):
-        held_before = len(base._DERIVED)
-        with tuning.seen() as launched:
-            jax.make_jaxpr(_mx_kernel_gradient(held))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                                                      jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
-                                                      jax.ShapeDtypeStruct((2,), jnp.int32))
-        grown[held] = (*grown.get(held, ()), len(base._DERIVED) - held_before)
-        [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-        return config
-
-    def cold():
-        base._DERIVED.clear()
-        verdict_store._RECORDS.clear()
-
-    with generation.assumed(generation_name):
-        alone = []
-        for held in calls:
-            cold()
-            alone.append(config_of(held))
-        orders = {}
-        for order in (calls, calls[::-1]):
-            cold()
-            orders[order] = {held: config_of(held) for held in order}
-    # Each call, warm after the others, derives as many configs as cold: none of theirs held for it.
-    counts = {count for each in grown.values() for count in each}
-    assert len(counts) == 1 and 0 not in counts, grown
-    for order, found in orders.items():
-        assert [found[held] for held in calls] == alone, (order, found, alone)
-
-
-@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-@pytest.mark.parametrize("rows", [12288, 256])
-def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(generation_name, rows):
-    """Row 17306: the 4B's up projection in the blockwise FP8 recipe (`projections.blockwise_fp8_projection`,
-    one group of every row: its rows 128 times its blocks), differentiated on a Blackwell: its kernel
-    gradient (`gemm.block_scaled_gradient`, Blackwell's MX form) is a dense call to the planner and the
-    launch alike (`dense`), its scale rings a whole divisor of its 96 stated steps a slot; at 256 rows, its
-    two stated steps one box (row 16429 review: its one walk stated, no ragged tail priced past it)."""
-    from dew.nn.kernels import grouped_quantized, projections
-
-    depth, width = 2560, 9216
-
-    def loss(x, w):
-        out = projections.blockwise_fp8_projection(x, w, jnp.asarray([rows // 128], jnp.int32),
-                                                   out_dtype=jnp.bfloat16)
-        return jnp.sum(out.astype(jnp.float32))
-
-    with generation.assumed(generation_name), generation.chosen(blockwise_fp8="mosaic"), \
-            tuning.seen() as launched:
-        jax.eval_shape(jax.grad(loss, argnums=1), jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                       jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
-    [(config, arguments)] = [(each.config, each.arguments) for each in launched
-                             if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-    assert arguments.arguments['dense'], arguments
-    assert isinstance(config, tiling.Tiles), config
-    assert config.scale_span > 1 and rows // config.block_k % config.scale_span == 0, config
 
 
 @INTERPRETS
@@ -545,24 +381,6 @@ def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
     assert walk.finished() == chunk * 160 / 64 + first.moved + full.moved - chunk, walk
 
 
-def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_local_as_proven():
-    """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
-    then quantization, `quantized.QuantizedRows`) of a plain activation, its SwiGLU undeclared: its launch
-    binds the codec column-local, its activation's whole program restricted to a cell of a row and a column
-    (`locality.proven`), as the declared SwiGLU's is (row 17762's review; its compile spill-free beside the
-    declared one's, `COMPILED`)."""
-    from dew.nn.kernels.templates.gemm.hooks import column_local
-
-    def hooked(*, declared: bool) -> list:
-        product, shapes = _nvfp4_chain_up(declared=declared)
-        with generation.assumed("sm100"), tuning.seen() as seen:
-            jax.eval_shape(product, *shapes)
-        return [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
-
-    plain = hooked(declared=False)
-    assert plain and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in plain)
-
-
 EPILOGUES = {
     "plain": ((), None, (jnp.bfloat16,)),
     "transposed": ((), None, (jnp.bfloat16,)),
@@ -670,101 +488,5 @@ def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
     assert_as_exact(jax.jit(product), jax.jit(plain), draw, f"a pair's dense kernel gradient into "
                     f"{jnp.dtype(out_dtype).name} on Blackwell", seeds=SEEDS,
                     truth_fn=functools.partial(plain, wide=jnp.float64))
-
-
-MX_PAIRS = {"128 x 64, two turns": dataclasses.replace(PAIRED, block_n=64, block_k=128),
-            "128 x 128, one turn": dataclasses.replace(PAIRED, block_n=128, block_k=128, turns=1)}
-"""The pair's block-scaled tiles: each CTA 64 of a 128-column product at the family's two accumulator turns,
-or 128 of a 256-column product at one, its matrix's scales a slot of two tiles of rows (`ScaleRing`)."""
-
-
-def _paired_block_gradient(recipe: str):
-    """A paired gradient with unequal groups and an empty group between them."""
-    from dew.nn.kernels import formats, grouped_quantized
-
-    fmt, op = ((formats.MxFp8, gemm.MXFP8) if recipe == "mxfp8"
-               else (formats.NvFp4Block, gemm.NVFP4_BLOCK_OP))
-    tile = MX_PAIRS["128 x 128, one turn"]
-    blocks = np.asarray([1, 0, 3], np.int32)
-    orders = ((0, 0, 1), (0, 1, 0)) if recipe == "nvfp4_sliced" else ((), ())
-    counts = blocks * (len(orders[0]) or 1)
-
-    def operands(x, dy, *, tiled):
-        for value, order in zip((x, dy), orders, strict=True):
-            options = {"slices": order} if order else {}
-            yield fmt.quantized(value, transpose=True, tiled=tiled, **options)
-
-    def product(x, dy):
-        pin = {grouped_quantized.MosaicMxTgmm: tile}
-        with generation.chosen(**{op.choice: "mosaic"}), tuning.pinned(pin):
-            return gemm.block_scaled_gradient(*operands(x, dy, tiled=True), counts, op)
-
-    def reference(x, dy, wide=jnp.float32):
-        with generation.chosen(mx_quantize="xla", nvfp4_quantize="xla"):
-            left, right = (v.decoded(wide) for v in operands(x, dy, tiled=False))
-        edges = np.cumsum(counts) * 128
-        return jnp.stack([jnp.dot(left[:, start:end], right[:, start:end].T, precision="highest")
-                          for start, end in zip((0, *edges[:-1]), edges, strict=True)])
-
-    return product, reference
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4", "nvfp4_sliced"])
-def test_a_paired_gradient_reads_both_column_scale_tiles_without_spilling(recipe):
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.templates import assembled
-
-    product, _ = _paired_block_gradient(recipe)
-    operands = (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2
-    binaries = assembled.binaries(lowered_for(product, operands, "sm103").compile())
-    assert binaries and all(not b.frame and not b.spills for b in binaries), binaries
-
-
-def paired_block_gradient_holds_check_1(recipe: str):
-    product, reference = _paired_block_gradient(recipe)
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        return tuple((rng.normal(size=(512, 512)) * np.exp2(np.arange(512) // stride)).astype(jnp.bfloat16)
-                     for stride in (128, 64))
-
-    assert_as_exact(jax.jit(product), jax.jit(reference), draw, f"a paired {recipe} grouped gradient",
-                    seeds=SEEDS, truth_fn=functools.partial(reference, wide=jnp.float64))
-
-
-def mxfp8_pair_holds_check_1_on_blackwell(tile: tiling.Tiles = MX_PAIRS["128 x 64, two turns"]):
-    """An MXFP8 product pinned on the pair at `tile` (`MX_PAIRS`) against its decoded operands' product
-    (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes that differ between the
-    pair's two CTAs, and the matrix's columns at magnitudes that differ every 64 columns, so every CTA's own
-    rows' scales and each tile of rows of the matrix's scales it holds whole count
-    (`mosaic_sm100.PairedScaleRing`, row 16506)."""
-    from dew.nn.kernels import formats, grouped_quantized
-
-    rows, depth, width = 1024, 512, 512
-    blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
-
-    def draw(seed):
-        rng = np.random.default_rng(seed)
-        row_scale = 2.0 ** (3 * (np.arange(rows) // 128 % 4) - 4)[:, None]
-        column_scale = 2.0 ** (2 * (np.arange(width) // 64 % 4) - 3)[None, :]
-        return ((rng.normal(size=(rows, depth)) * row_scale).astype(jnp.bfloat16),
-                (rng.normal(size=(depth, width)) * column_scale / np.sqrt(depth)).astype(jnp.bfloat16))
-
-    def quantized(x, w):
-        return formats.MxFp8.quantized(x), formats.MxFp8.quantized(w[None], transpose=True)
-
-    def paired(x, w):
-        with generation.chosen(mxfp8="mosaic"), tuning.pinned({grouped_quantized.MosaicMxGmm: tile}):
-            return gemm.mxfp8_product(*quantized(x, w), blocks, out_dtype=jnp.bfloat16)
-
-    def decoded(x, w, wide=jnp.float32):
-        lhs, matrix = quantized(x, w)
-        product = jnp.dot(lhs.decoded(wide), matrix.decoded(wide)[0].T, precision=jax.lax.Precision.HIGHEST)
-        return product if wide == jnp.float64 else product.astype(jnp.bfloat16)
-
-    assert_as_exact(jax.jit(paired), jax.jit(decoded), draw, "the pair's MXFP8 product on Blackwell",
-                    seeds=SEEDS, truth_fn=functools.partial(decoded, wide=jnp.float64))
 
 

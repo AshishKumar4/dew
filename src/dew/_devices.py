@@ -24,7 +24,7 @@ from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
-from dew._pool import answered, cuda_driver, runs_on_gpu, slurm_tasks_here
+from dew._pool import RIME_PLATFORMS, XLA_GPU_PLATFORMS, answered, cuda_driver, runs_on_gpu, slurm_tasks_here
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -136,8 +136,12 @@ def deviceless(device) -> bool:
     return device.client.runtime_type == "compile_only_runtime"
 
 
-RIME_PLATFORMS = ('rime_cuda',)
-"""The platforms of Rime's PJRT plugins, which compile StableHLO to plans of their own, not XLA."""
+def attached(device) -> bool:
+    """Whether this process runs programs on `device`: addressable on its own client, JAX's default backend's
+    or another's (Rime's PJRT plugin's beside XLA's CUDA backend, which JAX's default device list leaves
+    out), and no compile-only target (`deviceless`)."""
+    return not deviceless(device) and device in device.client.local_devices()
+
 
 CUDA_LOWERINGS = ('cuda', *RIME_PLATFORMS)
 """The platforms JAX lowers programs for that run on a CUDA GPU: XLA's CUDA backend's, and Rime's PJRT
@@ -318,12 +322,15 @@ def pool_statement() -> dict[str, JSON]:
     """The pool's share this process planned against and its source, which a plan records: `named`, a
     fraction the run named; `dew` or `sized`, Dew's share written as Dew prepared the process
     (`write_share`); `jax`, JAX's default, where the backend opened before anything wrote one; `platform`,
-    the platform's allocator, which holds no pool and no share; and a process without JAX's CUDA plugin
-    (a TPU's, a CPU's, ROCm's), whose devices hold no such share, its platform's name."""
-    if not cuda_plugin():
-        import jax
+    the platform's allocator, which holds no pool and no share; and a process whose backend is not XLA's CUDA
+    one, whose devices hold no such share, its platform's name: one without JAX's CUDA plugin (a TPU's, a
+    CPU's, ROCm's), or one JAX opened another backend for beside it (the CPU of a host with no GPU, or asked
+    for; Rime's plugin). Asked once the backend is open, which it opens otherwise."""
+    import jax
 
-        return {"share": None, "source": jax.default_backend()}
+    # JAX says 'gpu' of ROCm's backend too.
+    if (opened := jax.default_backend()) != "gpu" or not cuda_plugin():
+        return {"share": None, "source": opened}
     if allocator() == "platform":
         return {"share": None, "source": "platform"}
     named = next((os.environ[name] for name in FRACTIONS if name in os.environ), None)
@@ -397,12 +404,11 @@ def device_memory(device, arguments: int = 0) -> Mapping[str, int]:
     BFC pool at its allocator's limit at its stated share (`allocator_limit`) with `arguments` resident:
     its free block is read exactly as for that allocator. An attached
     device states its own, empty where it states nothing (a CPU's), as does a compile-only GPU whose memory
-    no one stated."""
-    import jax
-
+    no one stated; a figure a plugin's allocator leaves unstated, which JAX gives as -1, is none of them."""
     stated = STATED_GPUS.get(device)
     if stated is None:
-        return (device.memory_stats() or {}) if device in jax.local_devices() else {}
+        said = (device.memory_stats() or {}) if attached(device) else {}
+        return {name: figure for name, figure in said.items() if figure >= 0}
     return fresh_pool(stated.memory, arguments, stated.share)
 
 
@@ -631,9 +637,9 @@ def cpu_only_refusal(env: Mapping[str, str], gpus: tuple[str, tuple[int, int]] |
     (`cuda_builds`) and `cuda` the CUDA version the user-mode driver reports
     (`cuda_driver_version`), None where no driver library loads. A build runs
     where that version and the GPUs' least SM are the build's or newer, as its
-    plugin's start checks. JAX_PLATFORMS naming no GPU asks for the CPU, and
-    is not refused."""
-    if gpus is None or not runs_on_gpu(env):
+    plugin's start checks. JAX_PLATFORMS naming no GPU of XLA's asks for the CPU
+    or another platform (Rime's), and is not refused: XLA's CUDA builds are its own."""
+    if gpus is None or not runs_on_gpu(env, XLA_GPU_PLATFORMS):
         return None
     driver, sm = gpus
     on_cpu = "To run on the CPU instead, set JAX_PLATFORMS=cpu."
@@ -672,7 +678,7 @@ def refuse_cpu_only_jax() -> None:
     naming no GPU asks for the CPU, and is not refused."""
     import jax
 
-    if not runs_on_gpu(os.environ) or any(device.platform == "gpu" for device in jax.devices()):
+    if not runs_on_gpu(os.environ) or any(is_gpu(device.platform) for device in jax.devices()):
         return
     gpus = nvidia_gpus()
     if gpus is None:

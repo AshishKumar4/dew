@@ -14,6 +14,7 @@ import itertools
 import json
 import logging
 import struct
+import types
 import weakref
 from collections.abc import Callable, Iterator
 
@@ -481,6 +482,29 @@ def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplace
     plan = trainer.plan
     assert isinstance(plan, dict) and any(probe["fits"] for probe in plan["probes"]), plan
     assert int(trained.step) == 1 and INITIALIZED
+
+
+@pytest.mark.parametrize("peak, logged", [(-1, None), (3 << 30, 3.0)], ids=["no peak", "a peak"])
+def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkeypatch, peak, logged):
+    """CUDA's own pool, which Rime's plugin allocates from, states its size and not its largest free block,
+    which JAX gives as -1: its free bytes hold a program that takes all of them, one allocation or several,
+    where a block of -1 left it under half of what the pool may grow by. A peak it does not state is no
+    peak a run logs."""
+    from dew._devices import device_memory
+    from dew.telemetry.room import placeable, placeable_in_turn
+    from dew.training.memory import admitted, peak_memory_gib
+
+    limit, used, beside = 64 << 30, 8 << 30, 6 << 30
+    monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30, "peak_bytes_in_use": peak,
+        "largest_free_block_bytes": -1, "bytes_reserved": -1})
+    spare = limit - used
+    assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0
+    memory = device_memory(jax.devices()[0])
+    assert placeable(memory) == spare
+    assert placeable_in_turn(memory, None, [spare - beside, beside])
+    assert not placeable_in_turn(memory, None, [spare - beside, beside + 1])
+    assert peak_memory_gib() == logged
 
 
 def needs(monkeypatch, trainer, run=None):
@@ -1813,6 +1837,45 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     assert ahead1.artifact_key() != alt_bundle.artifact_key()
 
 
+def test_a_build_states_the_compiler_that_made_it_and_one_an_earlier_dew_saved_was_xlas():
+    """Programs XLA's CUDA backend compiled are refused on Rime's plugin for the same GPU, and Rime's on XLA's
+    (`BuildTarget.compiler`), though both read one generation; a build an earlier Dew pickled, which states no
+    compiler, was XLA's and loads as one."""
+    import copy
+    import pickle
+
+    from dew.nn.kernels.generation import built_target
+    from dew.training.ahead import BuildTarget, compiler_of
+
+    class Device:
+        def __init__(self, platform: str):
+            self.platform = platform
+
+    xla = BuildTarget.built(built_target("sm100"), 1, compiler=compiler_of([Device("gpu")]))
+    rime = BuildTarget.built(built_target("sm100"), 1, compiler=compiler_of([Device("rime_cuda")]))
+    assert xla.differences(rime) == ["compiler 'xla', not 'rime'"] and rime.differences(xla)
+    assert xla.compatibility_digest() != rime.compatibility_digest()
+    earlier = copy.copy(xla)
+    vars(earlier).pop("compiler")
+    earlier = pickle.loads(pickle.dumps(earlier))
+    assert earlier.compiler == "xla" and not xla.differences(earlier) and earlier.differences(rime)
+
+
+@pytest.mark.parametrize("default", ["rime_cuda", "cpu"])
+def test_a_build_loads_onto_the_devices_of_the_backend_that_compiled_it(monkeypatch, default):
+    """A process holding both CUDA backends, Rime's plugin or the host's CPU its default, loads XLA's build
+    onto its CUDA devices and Rime's onto the plugin's (`BuildTarget.own_devices`)."""
+    from dew.nn.kernels.generation import built_target
+    from dew.training.ahead import BuildTarget
+
+    target = built_target("sm100")
+    xla, rime = (BuildTarget.built(target, 1, compiler=compiler) for compiler in ("xla", "rime"))
+    found = {"cpu": ["a CPU"], "cuda": ["a CUDA device"], "rime_cuda": ["a device of Rime's plugin"]}
+    monkeypatch.setattr(jax, "devices", lambda backend=None: found[backend or default])
+    monkeypatch.setattr(jax, "default_backend", lambda: default)
+    assert (xla.own_devices(), rime.own_devices()) == (found["cuda"], found["rime_cuda"])
+
+
 SCALE = 2
 """A module setting the wrapped function below reads."""
 
@@ -1853,10 +1916,12 @@ OUT_OF_MEMORY = ("EXECUTION_FAILED", True)
 """A GPU GEMM autotuner's config that ran out of device memory as it ran."""
 
 
-@pytest.mark.parametrize("backend, code, payloads, refused", [
+@pytest.mark.parametrize("platform, code, payloads, refused", [
     ("gpu", "RESOURCE_EXHAUSTED", allocation(host=False), True),
     ("gpu", "NOT_FOUND", autotuned(OUT_OF_MEMORY, OUT_OF_MEMORY), True),
     ("tpu", "RESOURCE_EXHAUSTED", {}, True),
+    ("rime_cuda", "RESOURCE_EXHAUSTED", {}, True),
+    ("rime_cuda", "UNIMPLEMENTED", {}, False),
     ("gpu", "RESOURCE_EXHAUSTED", {}, False),
     ("gpu", "RESOURCE_EXHAUSTED", allocation(host=True), False),
     ("gpu", "RESOURCE_EXHAUSTED", block_exceeded(), False),
@@ -1865,20 +1930,23 @@ OUT_OF_MEMORY = ("EXECUTION_FAILED", True)
     ("gpu", "NOT_FOUND", autotuned(), False),
     ("gpu", "NOT_FOUND", {}, False),
 ], ids=["the device's allocation", "every autotuned config out of memory", "a TPU past its HBM",
+        "Rime's plugin past the device's memory", "an operation Rime's plugin lacks",
         "a GPU kernel's registers", "the host's allocation", "a kernel past a block",
         "an autotuned config that failed to compile", "a backend excluded", "no config tried",
         "no autotuner's"])
 def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_not(
-        backend, code, payloads, refused):
-    """A fit candidate's compile XLA refuses for device memory is a miss, which the search keeps and goes on
+        platform, code, payloads, refused):
+    """A fit candidate's compile refused for device memory is a miss, which the search keeps and goes on
     from (`compiled_if_it_fits`): an allocation of the device that failed, a GPU GEMM autotuner whose every
-    config ran out of it, or a TPU's RESOURCE_EXHAUSTED, whose runtime states no cause. Any other failure is
-    raised: a GPU kernel's registers (RESOURCE_EXHAUSTED, no allocation stated), the host's allocation, a
-    kernel asking more of a block than its GPU holds. Each is read from the causes XLA states beside its
-    message (`JaxRuntimeError.payloads`), never the message."""
+    config ran out of it, or a TPU's or Rime's plugin's RESOURCE_EXHAUSTED, whose runtimes state no cause. Any
+    other failure is raised: a GPU kernel's registers (RESOURCE_EXHAUSTED, no allocation stated), the host's
+    allocation, a kernel asking more of a block than its GPU holds. Each is read from the causes XLA states
+    beside its message (`JaxRuntimeError.payloads`), never the message, and from the refused program's own
+    devices."""
     from dew.nn.kernels.templates import compiling
 
-    assert compiling.out_of_device_memory(code, payloads, backend=backend) is refused
+    devices = [types.SimpleNamespace(platform=platform)]
+    assert compiling.out_of_device_memory(code, payloads, devices) is refused
 
 
 @pytest.mark.parametrize("width, between", [

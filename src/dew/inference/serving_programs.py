@@ -422,7 +422,7 @@ class Programs:
         of those that admit; whether each kind then states its weights settled (`Settling`). A pool's
         processes compile in turn; so does a server where one of several is refused for the devices'
         memory."""
-        from dew.nn.kernels.templates.compiling import out_of_device_memory
+        from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
         try:
             with compiled_together():
@@ -432,9 +432,7 @@ class Programs:
                     if (isinstance(step, Dispatched) and call.size not in over.refused
                             and not self._gone(over, call.size)):
                         step.lowered(*self._arguments(over, call))
-        except jax.errors.JaxRuntimeError as refused:
-            if not out_of_device_memory(refused.error_code_string, refused.payloads):
-                raise
+        except OutOfDeviceMemory as refused:
             _log.info("a server's steps compile one at a time: %s", str(refused))
         return tuple(kind.stated for kind in self._settling)
 
@@ -463,7 +461,7 @@ class Programs:
         memory: they have no room for that step then (`PoolPrograms.refused`), as for one compiled that does
         not fit, so a step takes fewer rows. Any other failure raises, as a decoding step's (`size` None)
         does, or one of a step whose `StepSizes.whole` program compiled."""
-        from dew.nn.kernels.templates.compiling import out_of_device_memory
+        from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
         if size is None:
             compiling()
@@ -471,9 +469,8 @@ class Programs:
         room = self._spare()
         try:
             compiling()
-        except jax.errors.JaxRuntimeError as refused:
-            if (self.sizes.whole in over.admits.get(size, ())
-                    or not out_of_device_memory(refused.error_code_string, refused.payloads)):
+        except OutOfDeviceMemory as refused:
+            if self.sizes.whole in over.admits.get(size, ()):
                 raise
             _log.info("a server admits no %s: %s", size, str(refused))
             over.refused[size] = over.refused_in[size] = max(room, over.refused_in.get(size, 0))
