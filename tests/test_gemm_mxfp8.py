@@ -13,7 +13,7 @@ import pytest
 from blockwise_matrix import step_operands
 from generation_support import INTERPRETS
 from low_precision_support import split_and_alone
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, assert_fp32_reduction_bound, with_gradients
 
 import dew
 from dew.nn.kernels import formats, gemm, generation, projections
@@ -362,11 +362,11 @@ def test_an_mxfp8_banks_product_runs_the_grouped_kernel_and_precision_its_call_a
         out = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32, precision=precision)
     grouped = {route.kernel for route in routes if route.choice == generation.Choice.GROUPED_MATMUL}
     assert grouped == ({"rime"} if asked == "unnamed" else {"xla"}), routes
-    matrices = bank.decoded(jnp.float32)
-    owner = np.repeat(np.arange(2), np.asarray(sizes))
-    want = jnp.einsum("rk,rkn->rn", rows.astype(jnp.float32), matrices[owner],
-                      precision=jax.lax.Precision.HIGHEST)
-    np.testing.assert_allclose(np.asarray(out), np.asarray(want), rtol=2e-6, atol=2e-5)
+    # Each row's float64 product with its group's decoded matrix, bf16 products exact in fp32.
+    matrices = np.asarray(bank.decoded(jnp.float32), np.float64)[np.repeat(np.arange(2), np.asarray(sizes))]
+    held = np.asarray(rows.astype(jnp.float32), np.float64)
+    want = np.einsum("rk,rkn->rn", held, matrices)
+    assert_fp32_reduction_bound(out, want, np.einsum("rk,rkn->rn", np.abs(held), np.abs(matrices)), 128)
 
 
 def test_a_block_scaled_projection_runs_rime_unnamed_on_a_blackwell():
