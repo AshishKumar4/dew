@@ -928,13 +928,14 @@ class BuildTarget:
     def own_devices(self) -> list:
         """This process's devices of the build's platform, which its loaders load onto and check (`held`):
         the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs; else those
-        of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's the process's
-        own, its CUDA backend's where that process's default is Rime's plugin, which holds both."""
+        of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's its CUDA
+        backend's for a CUDA GPU's build (one of a compute capability), whichever backend is the process's
+        default, else the process's own."""
         if self.cpu is not None:
             return jax.devices("cpu")
         if self.compiler == "rime":
             return jax.devices(RIME_PLATFORMS[0])
-        return jax.devices("cuda") if jax.default_backend() in RIME_PLATFORMS else jax.devices()
+        return jax.devices("cuda") if capability(self.generation) is not None else jax.devices()
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` under this process's JAX, XLA flags and host are not
