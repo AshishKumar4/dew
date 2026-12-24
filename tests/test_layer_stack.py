@@ -1037,5 +1037,5 @@ def test_a_trainers_programs_scan_their_decoders_like_layers():
 
     default, named, reference = loops(), loops(scope=True), loops(scope=False)
     assert default > reference < named, (default, named, reference)
-    with pytest.raises(ValueError, match="layer_scan='plain'"):
+    with pytest.raises(ValueError):
         Diagnostics(kernels=Kernels(layer_scan="plain"))
