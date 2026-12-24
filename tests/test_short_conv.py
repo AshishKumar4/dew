@@ -325,8 +325,8 @@ def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
     mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Auto,), devices=jax.devices()[:2])
 
     def run(conv, dtype):
-        return with_gradients(lambda x, taps, bias: conv(x.astype(dtype), taps.astype(dtype), True,
-                                                         bias.astype(dtype), dtype=dtype))
+        return with_gradients(lambda x, taps, bias: conv(x.astype(dtype), taps.astype(dtype), activation=True,
+                                                         bias=bias.astype(dtype), dtype=dtype))
 
     def draw(seed):
         rng = np.random.default_rng(np.random.SeedSequence([seed, 20480]))

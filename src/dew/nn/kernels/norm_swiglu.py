@@ -55,13 +55,7 @@ from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_
 from dew.nn.kernels import launches
 
 from .. import programs
-from ..precision import (
-    EXACT_FLOAT32,
-    activation_and_slope,
-    float32_dot_general,
-    rms_weighted,
-    rounded_to,
-)
+from ..precision import EXACT_FLOAT32, activation_and_slope, float32_dot_general, rms_weighted, rounded_to
 from ..sharding import (
     automatic_axes,
     excess_axes,
