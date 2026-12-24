@@ -426,8 +426,9 @@ def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_togethe
 
     reports = run_pool("served_kept_parts", tmp_path, 2, timeout=300,
                        script=Path(__file__).with_name("serving_pool_worker.py"))
+    # Each computes its own misses alone: its first state, then the second where its order meets it new.
+    assert [report["computed"] for report in reports] == [[1, 1, 2], [1, 2, 2]], reports
     for report in reports:
-        assert report["computed"] == [1, 1, 2], report
         for numbers, alone in zip(report["numbers"], report["alone"], strict=True):
             assert_rows_near(np.asarray(numbers), np.asarray(alone), "kept", scaled=1e-5)
 
