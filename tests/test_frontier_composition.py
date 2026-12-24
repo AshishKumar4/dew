@@ -427,6 +427,7 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     hands its attention kernels those bits as it writes them (`bits_words`, `KeyBits.bounded`: no pad or
     clip of them between), a word to 32 keys of each query, never runs' bounds, which a walk would stream
     from memory every step, forward and back (row 16618)."""
+    from dew.nn.attention_masks import bits_words
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
     from dew.training import MeshSpec
 
@@ -445,13 +446,14 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
         return typed(operation.operands)[0][1], "stablehlo.or" in update
 
     assert ("ui32", True) not in read_operations(lowered, ored), read_operations(lowered, ored)
-    # The attention launches, forward and back, each reading the keys' bits, `[B, W, Q]` words of 32 keys over
-    # every key tile and one past (`_spans_of`), and none the runs' bounds.
-    launches = [call for call in kernel_calls(lowered)
-                if call.kind == "mosaic_gpu" and "attention" in call.name]
-    forward = [call for call in launches if "forward" in call.name]
-    backward = [call for call in launches if "forward" not in call.name]
-    bits = ((4, keys // 32 + 1, keys), "i32")
+    # Rime's attention launches, forward and back (`rime.attention`'s directions), each reading the keys'
+    # bits, `[B, W, Q]` words of 32 keys over every key and one past (`attention_masks.bits_words`), and none
+    # the runs' bounds.
+    attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
+    forward, backward = ([call for call in attending if f'direction = "{direction}"' in call.config]
+                         for direction in ("forward", "backward"))
+    launches = forward + backward
+    bits = ((4, bits_words(keys), keys), "i32")
 
     def rewritten(operation):
         # A pass over a value of the bits' shape: a pad growing it, or an and narrowing it (`clipped_bits`).
