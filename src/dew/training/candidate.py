@@ -17,6 +17,7 @@ from dew.nn.kernels.templates import compiling
 from dew.state import Accumulation, TrainState, kept_window
 
 if TYPE_CHECKING:
+    from dew.newton_schulz import JoinedSet
     from dew.training._lowering import KernelReport
 
 
@@ -84,8 +85,9 @@ class Candidate:
     """Lower whole-step `DeviceStep` + admission preparation when `split > 1` (row 18804)."""
     spread: tuple[str, ...] = ()
     """Spread restored on links when reusing a trace."""
-    joined: int = 0
-    """Bytes of joined Newton-Schulz stacks, used to order grouping trials only."""
+    joined: tuple[JoinedSet, ...] = ()
+    """The Newton-Schulz stacks its updates join, a set each (`dew.newton_schulz.JoinedSet`), which order a
+    plan's release and the stacks it joins at a time (`dew.training.planning.Parting`)."""
     head_product: jax.lax.PrecisionLike | None = None
     """The precision of the head's table product, when known and unique."""
     resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)

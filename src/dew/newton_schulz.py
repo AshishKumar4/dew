@@ -11,7 +11,7 @@ import inspect
 import itertools
 import math
 from collections.abc import Callable, Iterator, Sequence
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -69,10 +69,28 @@ _RELEASED: contextvars.ContextVar[int | None] = _cache.outside_pricing(
 them all. A context every trace reads, so a trace kept outside the compile point keys on it
 (`dew.nn.kernels.options.trace_context`)."""
 
-_JOINED: contextvars.ContextVar[list[int] | None] = _cache.untraced(
+class JoinedSet(NamedTuple):
+    """A set of stacks of one matrix shape and dtype an iteration traced joined, as a release parts it
+    (`joining`): the bytes one matrix of it holds on a device as joined (`joined_bytes`), the devices its
+    matrices spread over, and each stack's matrices, in the order `spread_stacks` takes them."""
+
+    matrix_bytes: int
+    devices: int
+    counts: tuple[int, ...]
+
+    def held(self, group: int | None) -> int:
+        """What a device holds at most at once of the set's joined copies where it joins `group` stacks at a
+        time (all where None, `spread_stacks`): the largest join's share, a stack iterating alone none."""
+        size = group or len(self.counts)
+        joins = [self.counts[start:start + size] for start in range(0, len(self.counts), size)]
+        return max((-(-sum(join) // self.devices) * self.matrix_bytes for join in joins if len(join) > 1),
+                   default=0)
+
+
+_JOINED: contextvars.ContextVar[list[JoinedSet] | None] = _cache.untraced(
     contextvars.ContextVar("dew_newton_schulz_joined", default=None))
-"""Where a trace within `joining` notes the bytes a device's share of the stacks it joined, which a release
-could part, holds at most at once (`joining`)."""
+"""Where a trace within `joining` notes the sets of stacks it joined, which a release could part
+(`joining`)."""
 
 
 @contextlib.contextmanager
@@ -115,13 +133,12 @@ def released(group: int | None) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def joining() -> Iterator[list[int]]:
-    """Within the block, a list holding, for each iteration traced that joined two or more stacks of one
-    shape where its run states no group (`spread_stacks`), what a device's share of its joined sets holds
-    at once by count (`joined_bytes`), read off the program the step traced: a step whose updates join none
-    asks no release (`released(1)`), and the count orders where one asks it
-    (`dew.training.planning.Parting`)."""
-    joined: list[int] = []
+def joining() -> Iterator[list[JoinedSet]]:
+    """Within the block, a list of the sets of two or more stacks of one shape each iteration traced joined
+    where its run states no group (`spread_stacks`, `JoinedSet`), read off the program the step traced: a
+    step whose updates join none asks no release (`released(1)`), and what they hold orders where one asks
+    it and how many stacks it joins at a time (`dew.training.planning.Parting`)."""
+    joined: list[JoinedSet] = []
     token = _JOINED.set(joined)
     try:
         yield joined
@@ -129,13 +146,13 @@ def joining() -> Iterator[list[int]]:
         _JOINED.reset(token)
 
 
-def joined_held[T](trace: Callable[[], T]) -> tuple[T, int]:
-    """`trace()`'s result, and what the Newton-Schulz stacks it joined hold at once by count, summed over
-    every iteration it traced (each of a run's Muon transforms, a param group's its own; `joined_bytes`):
-    0 where it joined none, or traced nothing anew (JAX's trace cache)."""
+def joined_held[T](trace: Callable[[], T]) -> tuple[T, tuple[JoinedSet, ...]]:
+    """`trace()`'s result, and the Newton-Schulz stacks it joined, a set each of every iteration it traced
+    (each of a run's Muon transforms, a param group's its own; `JoinedSet`): none where it joined none, or
+    traced nothing anew (JAX's trace cache)."""
     with joining() as joined:
         traced = trace()
-    return traced, sum(joined)
+    return traced, tuple(joined)
 
 
 def muon_leaf(node) -> bool:
@@ -274,7 +291,6 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
     done: list[jax.Array | None] = [None] * len(leaves)
     sets = spread_stacks([stack for stack, _ in stacks], group)
     joined = None if stated else _JOINED.get()
-    sizes: list[int] = []
     for members in sets:
         parts = [stacks[index][0] for index in members]
         if algorithm is not None and jnp.iscomplexobj(parts[0]):
@@ -297,8 +313,9 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
         even = [index for index in even if index not in alone]
         if joined is not None:
             # A joined stack's share a device of the devices it spreads over: its replicas' and theirs.
-            sizes.extend(joined_bytes([stacks[index][0] for index in together], apart * within, work)
-                         for together in (even, uneven) if len(together) > 1)
+            joined.extend(JoinedSet(matrix_bytes(stacks[together[0]][0], work), apart * within,
+                                    tuple(stacks[index][0].shape[0] for index in together))
+                          for together in (even, uneven) if len(together) > 1)
         spec = jax.sharding.PartitionSpec(lying or None, over or None)
         for together in [[index] for index in alone] + ([even] if even else []):
             for index, orthogonal in zip(together, _in_place([mine[index] for index in together], spec, axes,
@@ -314,8 +331,6 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
             for index, (start, end) in zip(uneven, itertools.pairwise(starts), strict=True):
                 part = orthogonal[:, start:end].reshape(stacks[index][0].shape)
                 done[index] = stacks[index][1](part.astype(stacks[index][0].dtype))
-    if joined is not None and sizes:
-        joined.append(sum(sizes))
     return jax.tree.unflatten(structure, done)
 
 
@@ -437,11 +452,16 @@ def joined_bytes(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], devices: in
     (`dew.training.planning.Parting`) and rules none out, as XLA's buffers can hold more (a spectral
     preconditioning's SVD writes its whole U and V under NVIDIA's Jacobi lowering, eighty times this count
     on two 2 x 1024 float32 stacks; layout copies; a portable SYRK's wider intermediates)."""
-    matrices = sum(stack.shape[0] for stack in stacks)
-    rows, columns = stacks[0].shape[1:]
+    return -(-sum(stack.shape[0] for stack in stacks) // devices) * matrix_bytes(stacks[0], work)
+
+
+def matrix_bytes(stack: jax.Array | jax.ShapeDtypeStruct, work) -> int:
+    """The bytes one matrix of `stack` holds joined and iterated in `work` (`joined_bytes`): its joined copy,
+    its padding and its result in the dtype they move in, its operand, iterate and product in `work`, and
+    three Gram-side squares of its shorter side in `work`."""
+    rows, columns = stack.shape[1:]
     side, wide = min(rows, columns), jnp.dtype(work).itemsize
-    each = rows * columns * (3 * moved_in(stacks[0].dtype, work).itemsize + 3 * wide) + 3 * side * side * wide
-    return -(-matrices // devices) * each
+    return rows * columns * (3 * moved_in(stack.dtype, work).itemsize + 3 * wide) + 3 * side * side * wide
 
 
 def newton_schulz_flops(matrices: int, rows: int, columns: int, steps: int) -> float:
