@@ -560,27 +560,33 @@ def mode_refused_server(args) -> dict:
 
 
 def mode_crossed_loads(args) -> dict:
-    """A remote rollout server of each process, loaded at one version by both, then by each at a version of
-    its own, then by both again: the versions pushed, what the crossed load raised, and what was served after
-    it and at the end."""
+    """A remote rollout server of each process, then a publication, each loaded at one version by both, then
+    by each at a version of its own, then by both again: the versions pushed, what the crossed load raised,
+    and what was served after it and at the end."""
     import jax
 
-    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.inference.rollouts import Publication, VLLMGenerateServer
     from dew.sampling import Sampling
 
-    pushed: list[int] = []
+    def crossed(served: VLLMGenerateServer | Publication, pushed: list[int]) -> dict:
+        served.load({}, 1)
+        try:
+            served.load({}, 2 + jax.process_index())
+            raised = None
+        except ValueError as error:
+            raised = type(error).__name__
+        after = served.version
+        served.load({}, 4)
+        return {"pushed": pushed, "raised": raised, "served": [after, served.version]}
+
+    by_server: list[int] = []
+    by_publication: list[int] = []
     server = VLLMGenerateServer("http://localhost", Sampling(top_k=2),
-                                lambda variables, version: pushed.append(version), workers=1)
-    server.load({}, 1)
-    try:
-        server.load({}, 2 + jax.process_index())
-        raised = None
-    except ValueError as error:
-        raised = type(error).__name__
-    served = [server.version]
-    server.load({}, 4)
+                                lambda variables, version: by_server.append(version), workers=1)
+    publication = Publication(lambda variables, version: by_publication.append(version))
+    found = {"server": crossed(server, by_server), "publication": crossed(publication, by_publication)}
     server.close()
-    return {"pushed": pushed, "raised": raised, "served": [*served, server.version]}
+    return found
 
 
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,

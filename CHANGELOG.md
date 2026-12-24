@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A server that drafts through several prediction depths compiles one copy of a depth's block for each loop over
+  them. With four depths and blocks of eight, a step held eleven copies.
 - Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
   place on a GPU. Every decoded token copied every layer's whole cache, and admitting 64 prompts of 512 tokens
   into a cache of 4096 asked for 48 GiB to index the bias.

@@ -758,4 +758,5 @@ def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_pat
 
     pool = run_pool("crossed_loads", tmp_path, 2, script=Path(__file__).with_name("serving_worker.py"),
                     devices=1, timeout=150)
-    assert pool == [{"pushed": [1, 4], "raised": "PoolDiffers", "served": [1, 4]}] * 2
+    crossed = {"pushed": [1, 4], "raised": "PoolDiffers", "served": [1, 4]}
+    assert pool == [{"server": crossed, "publication": crossed}] * 2

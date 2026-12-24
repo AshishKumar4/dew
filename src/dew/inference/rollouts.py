@@ -964,7 +964,8 @@ class Publication:
     version is first read, which a scheduler does before it submits a draw
     under it, so a gateway left at a higher version by an earlier run cannot
     mislabel this run's first calls, and constructing the publication touches
-    no gateway. Every process calls `load`, and process 0 stamps.
+    no gateway. Every process calls `load` at one version, else each raises and
+    `version` stays, and process 0 stamps.
     """
 
     def __init__(self, weights: WeightSync, *, version: int = 0, stamp: Callable[[int], None] | None = None):
@@ -986,6 +987,7 @@ class Publication:
 
     def load(self, variables: Variables, version: int) -> None:
         with self._published:
+            agreed_same("version a publication loads", lambda: version)
             self._weights(variables, version)
             self._stamped(version)
             self._launch = None
