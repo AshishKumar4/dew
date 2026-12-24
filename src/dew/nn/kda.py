@@ -337,9 +337,10 @@ class KimiDeltaAttention(nn.Module):
         `sides`), the conv of `parts` in `wide`; a row `starts` marks enters a zero memory and history."""
         def built(sides, valid, starts):
             gates = {'log_decay': sides['g'], 'beta': sides['beta']}
-            return SteppedToken(KEY_STEP, taps, gates, valid, starts, parts=parts,
-                                heads=(self.num_heads,) * 3, widths=(self.head_dim,) * 3,
-                                dtype=jnp.dtype(wide), several=is_staged(), kernel='rime')
+            heads, width = self.num_heads, self.head_dim
+            return SteppedToken(KEY_STEP, taps, gates, valid, starts, parts=parts, heads=(heads, heads, heads),
+                                widths=(width, width, width), dtype=jnp.dtype(wide), several=is_staged(),
+                                kernel='rime')
         return built
 
     def _fused_token(self, taps, operand):

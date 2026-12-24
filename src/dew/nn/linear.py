@@ -1194,7 +1194,8 @@ def stepped_per_shard(hooks: recurrence.Hooks, state: jax.Array, query: jax.Arra
     return manual_map(local, (memory, P(rows), specs), (three, memory))(state, active, given)
 
 
-def steps_per_shard(hooks: recurrence.Hooks, state: jax.Array, given: dict, active: jax.Array | None, *,
+def steps_per_shard(hooks: recurrence.Hooks, state: jax.Array, given: dict[str, jax.Array],
+                    active: jax.Array | None, *,
                     last: bool, outputs: bool) -> tuple[jax.Array | None, jax.Array]:
     """`recurrence.steps`' `(output [B, S, Hv, Dv] or None, state)` of a call's decode tokens, `given` the
     step's operands of each `[B, S, ...]` (its queries, keys and values, log decay and write gate) over
@@ -1368,22 +1369,24 @@ class SteppedToken:
             fresh = jnp.asarray(self.starts, bool)[:, 0]
             held = jnp.where(fresh[:, None, None, None], jnp.zeros((), held.dtype), held)
             history = jnp.where(fresh[:, None, None], jnp.zeros((), history.dtype), history)
+        # The conv's queries, keys and values, each its own piece (`causal_conv1d`'s `parts`).
         convolved, moved = held_conv1d(mixed, self.taps, valid, history.astype(mixed.dtype), parts=self.parts,
                                        dtype=self.dtype, each=self.several and not last)
-        sizes = np.cumsum([heads * width for heads, width in zip(self.heads, self.widths, strict=True)])
-        query, key, value = (part.reshape(batch, count, heads, width) for part, heads, width in zip(
-            jnp.split(convolved, sizes[:-1].tolist(), axis=-1), self.heads, self.widths, strict=True))
+        query, key, value = (jnp.asarray(part).reshape(batch, count, heads, width) for part, heads, width in zip(
+            convolved, self.heads, self.widths, strict=True))
         query, key = (repeat_kv_heads(x, self.heads[2]) for x in (query, key))
-        work = at_least_fp32(convolved.dtype)
-        given = {'query': query.astype(work) * self.widths[0] ** -0.5, 'key': key.astype(work),
-                 'value': value.astype(work), **{name: x.astype(work) for name, x in self.per_row.items()}}
+        work = at_least_fp32(value.dtype)
+        given: dict[str, jax.Array] = {
+            'query': query.astype(work) * self.widths[0] ** -0.5, 'key': key.astype(work),
+            'value': value.astype(work), **{name: x.astype(work) for name, x in self.per_row.items()}}
         active = None if valid is None else jnp.asarray(valid, bool)
         if self.several:
             out, state = steps_per_shard(self.hooks, held, given, active, last=last, outputs=outputs)
         else:
-            token = (given[name][:, 0] for name in ('query', 'key', 'value', 'log_decay', 'beta'))
-            out, state = stepped_per_shard(self.hooks, held, *token, None if active is None else active[:, 0],
-                                           kernel=self.kernel)
+            query, key, value, log_decay, beta = (given[name][:, 0] for name in
+                                                  ('query', 'key', 'value', 'log_decay', 'beta'))
+            out, state = stepped_per_shard(self.hooks, held, query, key, value, log_decay, beta,
+                                           None if active is None else active[:, 0], kernel=self.kernel)
             out = out[:, None]
         return None if out is None else out.reshape(batch, count, -1), moved, state
 
