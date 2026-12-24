@@ -181,6 +181,30 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
     assert pools and not kept, (pools, kept)
 
 
+@pytest.mark.parametrize("admitting", [False, True], ids=["decoding", "admitting"])
+def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting):
+    """A server over weights loaded on the host, whose runs of like layers its steps scan, compiled for an
+    H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
+    loop's own counter. By an index fetched from an array each layer's page pool was copied out every step,
+    however few tokens the step drew (row 19928)."""
+    decoder = wide_decoder(num_layers=3, max_seq_len=1024)
+    loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
+    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,
+                              admission=1, cache=PagedKV(page_size=16, prefix_cache=False))
+    banks = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in ("cached_key", "cached_value")}
+    assert banks and all(shape[0] == 3 for shape in banks), banks
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm90", admitting=admitting))
+    every = list(hlo.instructions(module))
+    fused = {name for each in every if each.opcode == "fusion" for name in each.called}
+    layers = {math.prod(shape[1:]) for shape in banks}
+    copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
+              and each.opcode in ("copy", "dynamic-slice", "fusion")
+              for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+              if math.prod(part.dimensions) in layers]
+    assert not copied, copied
+
+
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
     """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its forward's
     derivation passes over a key tile deeper than a page that two consumers would walk, whose rows mma.sync's
