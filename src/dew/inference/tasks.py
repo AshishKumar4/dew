@@ -1734,8 +1734,9 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
     is now (`jax.default_device`), so a later call made elsewhere runs where the weights are rather than
     moving them. A task's generations and a server's steps read their weights so, where a host leaf would
     be copied to the device again at each call. A host store held a layer at a time has each run of like
-    layers stacked on the host, as its decode's scan reads it, stacked by stage (`layer_names.scanned_store`,
-    `decoder_stages.decoding`), its projections packed in those banks alone (`projections.packed_owned`), and
+    layers its decode scans, a looped decoder's or where the run names the scan, stacked on the host as that
+    scan reads it, by stage (`layer_names.scanned_store`, `decoder_stages.decoding`), its projections packed
+    in those banks alone (`projections.packed_owned`), and
     the devices hold the one copy placed: each step reads its runs where they lie, where a scanned run's
     layers were stacked into its bank at each call (row 14219). A borrowed store already on the devices (a
     jitted init's) keeps every array its caller holds, and its layers run apart, each read where it lies:
@@ -1764,7 +1765,7 @@ def resident(model: nn.Module, variables: Variables, *, split: bool = False) -> 
 
     on_host = all(isinstance(leaf, np.ndarray | np.generic) for leaf in jax.tree.leaves(
         stored.get('params', {})))
-    with decoder_stages.decoding() if on_host else contextlib.nullcontext():
+    with decoder_stages.decoding(model) if on_host else contextlib.nullcontext():
         scanned = scanned_store(model, stored)
     if scanned is not stored:
         scanned = packed_owned(model, scanned, banks=True)

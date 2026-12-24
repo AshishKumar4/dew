@@ -35,11 +35,12 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.
   It compiled each of them twice and threw the first away. Its warning names the instruction that moves the
   weight.
-- Generation and serving hold each run of like layers in a step's program once, where every step held every
-  layer apart, so the program a server compiles grows with the pattern that repeats and not with the depth.
-  This covers weights `dew.pipeline` or `from_run` loads, and host arrays. Weights handed in on a device keep
-  running a layer at a time, since stacking them would hold them twice. `dew.kernels.use(layer_scan="plain")`
-  compiles every layer apart as before; training is unchanged.
+- A looped decoder's generation and serving hold each run of like layers in a step's program once, stacked as
+  its weights load, where every step stacked them again. `dew.kernels.use(layer_scan="scanned")` does so for
+  any decoder, so the program a server compiles grows with the pattern that repeats and not with the depth. On a
+  GPU a scan copies each layer's matrices in every step that admits a prompt or runs more than 16 tokens, so
+  other decoders still run a layer at a time by default. This covers weights `dew.pipeline` or `from_run`
+  loads, and host arrays; training is unchanged.
 - A pool whose processes load a remote rollout engine at two versions at once, as threads of each may, is told
   so on every process (`PoolDiffers`) and pushes neither. Process 0 pushed its own, and the others' draws were
   stamped with the version they had asked for.
