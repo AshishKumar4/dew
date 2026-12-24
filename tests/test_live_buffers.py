@@ -457,11 +457,24 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
     assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
     # The composite states them, and no operation of the decomposition beside it.
+    from jax.extend.mlir import ir
     from kernel_compile import lowered_for
 
-    text = lowered_for(normed, specs, "sm90").as_text()
-    stated = [line for line in text.splitlines() if "output_dims" in line]
-    assert stated and all("stablehlo.composite" in line for line in stated), stated
+    def operations(block):
+        for each in block.operations:
+            yield each.operation
+            for region in each.operation.regions:
+                for inner in region.blocks:
+                    yield from operations(inner)
+
+    def states(operation) -> bool:
+        attributes = operation.attributes
+        return "mhlo.frontend_attributes" in attributes and any(
+            named.name == "output_dims" for named in ir.DictAttr(attributes["mhlo.frontend_attributes"]))
+
+    module = lowered_for(normed, specs, "sm90").compiler_ir("stablehlo")
+    stated = [operation.name for operation in operations(module.body) if states(operation)]
+    assert stated and set(stated) == {"stablehlo.composite"}, stated
     inlined = hlo.walk(hlo_module(jax.jit(gated).lower(rows_spec, rows_spec).compile()))
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions
