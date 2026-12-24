@@ -492,6 +492,18 @@ def standing(name: str, recorded: Mapping[str, float]) -> dict[str, float]:
             if node.partition("::")[2].split("[")[0].split("::")[0] in names}
 
 
+def rewritten(name: str, recorded: Mapping[str, float]) -> bool:
+    """Whether test file `name` holds tests its `recorded` ones do not name, and most of their seconds are of
+    tests it holds no more (`standing`): what is left of its record then says nothing of what the file takes
+    (2026-12-23: tests/test_distillation.py, 19 of its 21 tests new, read as 49 s of tests and 170 s of setup
+    a group, ran whole for 1,707 s)."""
+    kept = standing(name, recorded)
+    if 2 * sum(kept.values()) >= sum(recorded.values()):
+        return False
+    named = {node.partition("::")[2].split("[")[0].split("::")[0] for node in kept}
+    return any(test.lower().startswith("test") for test in bound(Path(name).read_text()) - named)
+
+
 def own(recorded: Mapping[str, float], sites: Container[str]) -> dict[str, float]:
     """Of a test file's `recorded` tests (node id to seconds, in node-id order), those but its `sites'`
     (`declared_marks`, `site_name`), which run apart: what the plan cuts the file by (ci.py's `own_tests`)

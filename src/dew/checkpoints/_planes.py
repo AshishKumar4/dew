@@ -138,17 +138,41 @@ def sample_compressible(plane: np.ndarray, codec: PlaneCodec) -> bool:
     return len(compressed) < codec.compress_threshold * len(sample)
 
 
+DEVICE_MEMORY = (None, "device")
+"""The memory kinds of a device's own memory, where its programs read and write; any other (`pinned_host`,
+`unpinned_host`) is the host's (`on_host_memory`)."""
+
+
+def on_host_memory(array: jax.Array | np.ndarray) -> bool:
+    """Whether `array` lies in host memory: a host array, or a device's array in a host memory space (an
+    optimizer state or EMA copy a host layout keeps in `pinned_host`), which no device computation may read:
+    a GPU's compiler refuses a program whose operand or result lies there unstated (E1200,
+    `CompileTimeHostOffloadOutputLocationMismatch`)."""
+    return not isinstance(array, jax.Array) or array.sharding.memory_kind not in DEVICE_MEMORY
+
+
+def host_values(shard: jax.Array | np.ndarray, index: tuple[slice, ...] | None = None) -> np.ndarray:
+    """`shard[index]` (whole where None), one device's array or a host one, as a host array: sliced on its
+    device first where it lies there, so only those elements cross its link; where it lies in host memory
+    (`on_host_memory`), read where it lies and sliced on the host, no device program over it."""
+    if on_host_memory(shard):
+        held = np.asarray(shard)
+        return held if index is None else held[index]
+    return np.asarray(jax.device_get(shard if index is None else shard[index]))
+
+
 def decide_compress_device(value: jax.Array, codec: PlaneCodec, *,
                            replica_id: int | None = None) -> dict[str, bool]:
-    """Choose Zstd vs raw per plane by transferring only a bounded `sample_bytes` prefix from one shard."""
+    """Choose Zstd vs raw per plane by transferring only a bounded `sample_bytes` prefix from one shard, read
+    where it lies (`host_values`)."""
     pnames = plane_names_for(value.dtype)
     shard = next((s for s in value.addressable_shards
                   if replica_id is None or s.replica_id == replica_id), None)
     if shard is None or shard.data.size == 0:
         return dict.fromkeys(pnames, True)
-    elem_cap = max(1, codec.sample_bytes // max(1, np.dtype(value.dtype).itemsize))
-    flat = shard.data.reshape(-1)
-    prefix = np.asarray(jax.device_get(flat[:min(elem_cap, int(flat.size))]))
+    count = min(max(1, codec.sample_bytes // max(1, np.dtype(value.dtype).itemsize)), int(shard.data.size))
+    prefix = (host_values(shard.data).reshape(-1)[:count] if on_host_memory(shard.data)
+              else host_values(shard.data.reshape(-1), (slice(0, count),)))
     return {name: sample_compressible(plane, codec) for name, plane in split_planes(prefix)}
 
 
@@ -388,7 +412,9 @@ class _LocalByteLimiter:
 class PlaneWriteEntry:
     """One plane-encoded tensor write scheduled chunk-by-chunk under a bounded byte budget."""
 
-    shards: tuple[tuple[tuple[slice, ...], jax.Array], ...]
+    shards: tuple[tuple[tuple[slice, ...], jax.Array | np.ndarray], ...]
+    """Each shard's global index and its values: a device's array, or a host one where a replica split took a
+    part of a shard in host memory on the host (`submesh._replica_plane_shards`)."""
     shape: tuple[int, ...]
     shard_shape: tuple[int, ...]
     dtype: np.dtype
@@ -451,7 +477,7 @@ async def write_plane_arrays(
         for entry in entries:
             await entry.param.await_path_creation()
             copied = [
-                (g_idx, await asyncio.to_thread(lambda s=shard_arr: np.asarray(jax.device_get(s))))
+                (g_idx, await asyncio.to_thread(host_values, shard_arr))
                 for g_idx, shard_arr in entry.shards
             ]
             hosted_entries.append((entry, copied))
@@ -509,11 +535,10 @@ async def write_plane_arrays(
         max_raw = max(1, (entry_cap - 1) // 4) if entry_cap > 1 else 0
         itemsize = int(entry.dtype.itemsize)
 
-        async def write_chunk(shard_arr: jax.Array, g_idx: tuple[slice, ...], l_idx: tuple[slice, ...],
-                              chunk_bytes: int) -> None:
+        async def write_chunk(shard_arr: jax.Array | np.ndarray, g_idx: tuple[slice, ...],
+                              l_idx: tuple[slice, ...], chunk_bytes: int) -> None:
             async with _reserved_bytes(param.byte_limiter, 4 * chunk_bytes, concurrent_bytes):
-                raw_chunk = await asyncio.to_thread(
-                    lambda shard=shard_arr, sl=l_idx: np.asarray(jax.device_get(shard[sl])))
+                raw_chunk = await asyncio.to_thread(host_values, shard_arr, l_idx)
                 planes = dict(await asyncio.to_thread(split_planes, raw_chunk))
                 del raw_chunk
                 await asyncio.gather(*(stores[pname][g_idx].write(planes[pname]) for pname in pnames))
@@ -700,7 +725,8 @@ async def place_plane_slice(
 ) -> dict[Device, jax.Array]:
     """Read and place one shard slice onto `devices` under a single atomic non-nested `byte_limiter`
     reservation held until H2D transfer completes (`block_until_ready`). Oversized shards stage directly to
-    device in bounded host tiles and concatenate on device so host memory never exceeds `cap` (row 19134)."""
+    device in bounded host tiles and concatenate on device so host memory never exceeds `cap` (row 19134);
+    one placed in host memory (`memory_kind`) is gathered there, its own tiles decoded under `cap`."""
     from jax.sharding import make_single_device_sharding
 
     read = await _opened_read(param, desc, target_dtype, concurrent_bytes, opened)
@@ -717,8 +743,16 @@ async def place_plane_slice(
         async with read.reserved(shard_raw):
             return await put_ready(await read.decoded(shard_slices))
 
-    # Oversized shard: stage bounded host tiles directly to device and concatenate on device.
     chunks = read.chunks(shard_slices)
+    if memory_kind not in DEVICE_MEMORY:
+        # Oversized shard placed in host memory: its tiles gathered on the host, where it lies, and put once:
+        # no device program may concatenate tiles in host memory (`on_host_memory`).
+        whole = np.empty(shard_shape, dtype=read.out_dtype)
+        for g_idx, l_idx, raw_bytes in chunks:
+            async with read.reserved(raw_bytes):
+                whole[l_idx] = await read.decoded(g_idx)
+        return await put_ready(whole)
+    # Oversized shard: stage bounded host tiles directly to device and concatenate on device.
     split_axis = next((ax for ax, s in enumerate(chunks[0][1])
                        if (s.stop or 0) - (s.start or 0) < shard_shape[ax]), 0)
     dev_tiles: dict[Device, list[jax.Array]] = {dev: [] for dev in devices}

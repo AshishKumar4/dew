@@ -914,9 +914,8 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      issued: bool = False) -> float | None:
-        """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`),
-        applying `scaled_calibrated_seconds` only when Layer 2 calibration is active for `(sku, attention)`
-        (rows 18913, 18914)."""
+        """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`), as its
+        quote scales it (`scaled_calibrated_seconds`)."""
         scheduled = self._scheduled_launches(ba, config, target, issued=issued)
         if scheduled is None:
             return None
