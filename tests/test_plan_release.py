@@ -94,8 +94,10 @@ def test_a_release_joins_as_many_stacks_at_a_time_as_cover_its_miss():
     assert [parting.group(short) for short in (100, 400, 600, 800, None)] == [7, 4, 2, 1, 1]
     rung = Rung.of(muon_lm().objective, xla_defaults=False, narrow=False)
     assert parting.after(rung, 400) == dataclasses.replace(rung, ns_group=4)
-    # A rung a plan left joining seven at a time parts on to fewer; one at a time parts no further.
+    # A rung a plan left joining seven at a time parts on to fewer; one at a time parts no further. What a
+    # fewer frees is what it holds less than the rung's own group: from four, two free 200 and three 100.
     assert parting.after(dataclasses.replace(rung, ns_group=7), 100) == dataclasses.replace(rung, ns_group=6)
+    assert parting.after(dataclasses.replace(rung, ns_group=4), 150) == dataclasses.replace(rung, ns_group=2)
     assert parting.after(dataclasses.replace(rung, ns_group=1), 100) is None
 
 

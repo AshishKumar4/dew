@@ -636,14 +636,16 @@ class Parting:
     sets: tuple[newton_schulz.JoinedSet, ...] = ()
     """The stacks the step joins (`FitSearch.stacks_agreed`), which say what joining fewer at a time frees."""
 
-    def frees(self, group: int) -> int:
-        """What joining `group` stacks at a time frees of what the joined stacks hold (`estimate`, a count or
-        a parted rung's measure): the share of the joins' copies a join of `group` holds no more
-        (`JoinedSet.held`), all of them one at a time."""
+    def frees(self, group: int, current: int | None = None) -> int:
+        """What joining `group` stacks at a time frees, where the step joins `current` at a time (all where
+        None, a resumed plan's partial group else), of what the joined stacks hold (`estimate`, a count or a
+        parted rung's measure): the share of the joins' copies a join of `current` holds and one of `group`
+        no more (`JoinedSet.held`), none where it holds as much."""
         whole = sum(joined.held(None) for joined in self.sets)
-        if group == 1 or not whole:
+        if not whole:
             return self.estimate
-        return self.estimate - self.estimate * sum(joined.held(group) for joined in self.sets) // whole
+        held = [sum(joined.held(at) for joined in self.sets) for at in (current, group)]
+        return max(0, self.estimate * (held[0] - held[1]) // whole)
 
     def group(self, shortfall: int | None, below: int | None = None) -> int:
         """The most stacks joined at a time, fewer than `below` (all where None), whose release covers
@@ -655,7 +657,7 @@ class Parting:
             return 1
         short = max(shortfalls)
         most = max((joined.stacks for joined in self.sets), default=1) if below is None else below
-        return next((group for group in range(most - 1, 1, -1) if self.frees(group) >= short), 1)
+        return next((group for group in range(most - 1, 1, -1) if self.frees(group, below) >= short), 1)
 
     def after(self, rung: Rung, shortfall: int | None, updating: int | None = None) -> Rung | None:
         """Only the update's buffers at the peak can shrink when the optimizer parts its stacks: `rung` with
@@ -665,7 +667,8 @@ class Parting:
             return None
         group = self.group(shortfall, rung.ns_group)
         parted = dataclasses.replace(rung, ns_group=group)
-        frees = self.frees(group) if updating is None else min(self.frees(group), updating)
+        frees = self.frees(group, rung.ns_group)
+        frees = frees if updating is None else min(frees, updating)
         if self.futile or any(self.gather(shortfall is None or shortfall > frees)):
             self.deferred.append(dataclasses.replace(rung, ns_group=1))
             return None
