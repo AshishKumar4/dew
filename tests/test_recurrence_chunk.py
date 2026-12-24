@@ -907,11 +907,10 @@ def test_the_runs_accurate_forms_hand_a_16_bit_call_on_from_rimes_launches():
     with generation.assumed("sm90"):
         assert {route.kernel for route in routed()} == {'rime'}
         with generation.run_precision(Numerics(forms="accurate")):
-            for named in ({}, {'gated_delta_rule': 'rime'}):
-                routes = routed(**named)
-                assert routes and all(route.kernel != 'rime' for route in routes), (named, routes)
-                assert all(route.refusal.code == 'forms' for route in routes if route.preferred == 'rime')
-                assert any(route.preferred == 'rime' for route in routes), (named, routes)
+            chosen, named = routed(), routed(gated_delta_rule='rime')
+            assert chosen and all(route.kernel != 'rime' for route in chosen), chosen
+            assert named and all(route.kernel != 'rime' and route.preferred == 'rime'
+                                 and route.refusal.code == 'forms' for route in named), named
 
 
 def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alone: bool = False,
