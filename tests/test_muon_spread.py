@@ -236,7 +236,7 @@ def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_joi
     import numpy as np
     import optax
 
-    from dew.newton_schulz import NEWTON_SCHULZ, joined_bytes, joined_held, ns_operands, orthogonalized
+    from dew.newton_schulz import NEWTON_SCHULZ, joined_bytes, joined_held, ns_operands, orthogonalized, released
     from dew.nn.kernels import generation
 
     bank = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2)
@@ -245,15 +245,19 @@ def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_joi
               "shared1": (512, 2048)}
     updates = {name: jax.ShapeDtypeStruct(shape, jnp.bfloat16) for name, shape in shapes.items()}
     numbers = {name: bank if len(shape) == 3 else plain for name, shape in shapes.items()}
-    with generation.assumed("sm90"):
-        _, held = joined_held(lambda: jax.make_jaxpr(lambda update: orthogonalized(
-            update, numbers, np.asarray(NEWTON_SCHULZ), 5, 1e-8))(updates))
+    def traced(group):
+        with generation.assumed("sm90"), released(group):
+            return joined_held(lambda: jax.make_jaxpr(lambda update: orthogonalized(
+                update, numbers, np.asarray(NEWTON_SCHULZ), 5, 1e-8))(updates))[1]
+
     shared = [jax.ShapeDtypeStruct((1, 512, 2048), jnp.bfloat16)] * 2
     want = joined_bytes(shared, 1, ns_operands(jnp.bfloat16))
-    (joined,) = held
     # Priced off the cut the iteration runs at each group (`spread_stacks`, then its kinds): two at a time
-    # still join the shared experts, three at a time cut them apart, so nothing joins (row 19914).
-    assert [joined.held(group) for group in (1, 2, 3, None)] == [0, want, 0, want], held
+    # still join the shared experts, three at a time cut them apart, so nothing joins, whatever group the
+    # trace itself ran (a plan resumed at two; row 19914).
+    for held in (traced(None), traced(2)):
+        (joined,) = held
+        assert [joined.held(group) for group in (1, 2, 3, None)] == [0, want, 0, want], held
 
 
 @pytest.mark.mesh(devices=8)
