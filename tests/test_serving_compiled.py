@@ -2,8 +2,10 @@
 weights, and which stored picks and refusals they take."""
 
 import contextlib
+import dataclasses
 import functools
 import itertools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -22,7 +24,7 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import leaf_name
 from dew.nn.sharding import FORWARD, placing, whole
-from dew.sampling import Sampling
+from dew.sampling import Sampling, Speculative
 from dew.telemetry import hlo
 from dew.training import MeshSpec
 
@@ -60,8 +62,9 @@ def step_rest(server: Server) -> tuple:
     return held.transforms, held.stopping, server.grammar, server.progress, server.sampling.head
 
 
-def admitting_compiled(server: Server, target: str) -> jax.stages.Compiled:
-    """`server`'s step that admits a prompt piece of up to 128 tokens, compiled for `target`."""
+def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax.stages.Compiled:
+    """`server`'s step that admits a prompt piece of up to 128 tokens, or the one that admits none, compiled
+    for `target`."""
     mesh, _, placed = on_gpus(target)
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
@@ -69,10 +72,11 @@ def admitting_compiled(server: Server, target: str) -> jax.stages.Compiled:
         formats, _ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
             serving_kernel.state_shardings(mesh, shapes), None, *rest)
-        _, admitting = serving_kernel.decode_programs(formats, None, options.compiler_options())
-        call = server.programs.admitting_calls({serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)): [
-            server.sizes.whole]})[0]
-        compiled, _ = serving_kernel.settled_executable(admitting.executable, (
+        programs = serving_kernel.decode_programs(formats, None, options.compiler_options())
+        size, held = serving_kernel.AdmittedSize(1, serving_kernel.Piece(128)), server.sizes.whole
+        (call,) = (server.programs.admitting_calls({size: [held]}) if admitting
+                   else [server.programs.decoding_call(held)])
+        compiled, _ = serving_kernel.settled_executable(programs[admitting].executable, (
             model, variables, server.pad_id, call.placement, 1, *serving_kernel.split_donated(shapes),
             placed(call.admission), *rest))
     return compiled
@@ -136,13 +140,38 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
                          admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
     # The forward reading the pool through its table takes each row's keys' slots, 1024 a row of five.
-    (module,) = hlo.compiled_modules(admitting_compiled(server, target))
+    (module,) = hlo.compiled_modules(step_compiled(server, target))
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
              for each in ops}
     table = (4, (5, 1024))  # XLA's S32 (`PrimitiveType`) of five rows' 1024 slots
     launches = [call for call in ops if (call.custom_call_target or "").startswith("mosaic_gpu")]
     assert any(table in [shape[call.computation, at] for at in call.operands] for call in launches), target
+
+
+@pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
+def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(target):
+    """A server's decoding step that drafts and verifies blocks of four over 16-key pages, compiled for
+    `target`: its verify's queries read the pool through their rows' table, and nothing in the step gathers
+    the keys or values of every row (row 19915: each layer copied them, and sorted each slot's document to
+    find which a query sees). It writes the tokens a row keeps into its history once, where no criterion reads
+    one between them."""
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=1)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          initialized(decoder, jnp.ones((1, 4), jnp.int32)))
+    policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))
+    server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
+                              cache=PagedKV(page_size=16, prefix_cache=False))
+    (module,) = hlo.compiled_modules(step_compiled(server, target, admitting=False))
+    slots = 4 * 1024
+    least = {"sort": slots, "gather": slots * decoder.num_kv_heads * decoder.head_dim}
+    copied = [(each.name, tuple(part.dimensions)) for each in hlo.instructions(module) if each.opcode in least
+              for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+              if math.prod(part.dimensions) >= least[each.opcode]]
+    assert not copied, copied
+    written = [each.name for each in hlo.instructions(module)
+               if each.opcode == "scatter" and tuple(each.proto.shape.dimensions) == (4, 2 * 1024)]
+    assert 0 < len(written) <= 2, written
 
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
@@ -153,7 +182,7 @@ def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    (module,) = hlo.compiled_modules(admitting_compiled(server, "sm80"))
+    (module,) = hlo.compiled_modules(step_compiled(server, "sm80"))
     assert any((each.custom_call_target or "").startswith("mosaic_gpu")
                for each in hlo.instructions(module))
 

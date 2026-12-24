@@ -1400,19 +1400,21 @@ def _committed(block_size: int, step: StepState, emitted: jax.Array, terminated:
 
     A row keeps its accepted prefix and the token after it, within its
     budget, but the first slot of a row whose pending token it holds (`held`),
-    which the row emitted and committed last block. The slots are committed
-    one at a time, so every criterion sees the history it would have seen in
-    an ordinary loop, and the row stops at the first slot one fires on. A row
-    that ended or ran out of budget stops being active.
+    which the row emitted and committed last block. The criteria see the slots
+    one at a time, each over the history it would have seen in an ordinary
+    loop, and the row stops at the first slot one fires on. A row that ended or
+    ran out of budget stops being active. The slots a row keeps are committed at
+    once: no history between them is written where no criterion reads one.
     """
     active = step.active
     limit = jnp.where(active, jnp.minimum(matched + 1, budget - step.step + held.astype(jnp.int32)), 0)
-    walked, live, ended = step, active, terminated
+    walked, live, ended, keeping = step, active, terminated, []
     for at in range(block_size + 1):
-        kept = live & (at < limit) & ((at > 0) | ~held)
-        walked = walked.commit(emitted[:, at], kept)
+        keeping.append(live & (at < limit) & ((at > 0) | ~held))
+        walked = walked.commit(emitted[:, at], keeping[at])
         fired = stopping(walked, emitted[:, at])
-        ended, live = ended | (fired.ended & kept), live & ~(fired.done & kept)
+        ended, live = ended | (fired.ended & keeping[at]), live & ~(fired.done & keeping[at])
+    walked = step.commit(emitted, jnp.stack(keeping, axis=1))
     walked = dataclasses.replace(walked, active=live & ~ended & (walked.step < budget))
     return walked, walked.step - step.step, ended, active & ~live
 

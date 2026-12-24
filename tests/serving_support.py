@@ -125,10 +125,13 @@ def flow_task(kind: str) -> TextGeneration:
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
             experts=4, top_k=2, dispatch="global")),
         "context": lambda: plain.clone(max_seq_len=32, context_length=256),
-        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_layers=2)}
+        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_layers=2),
+        "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
+                                           num_nextn_predict_layers=1)}
     models["priced"] = models["depths"]
     model = models.get(kind, lambda: plain)()
     plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},
+            "wide depths": {},
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
     policy = alternating() if kind == "guided" else Sampling(

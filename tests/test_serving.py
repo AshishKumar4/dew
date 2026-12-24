@@ -118,6 +118,9 @@ FLOWS = {
     "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
     "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
+    # A block's verify over pages, whose queries read them where they lie (`CausalSelfAttention._verifies`).
+    "drafted, launched": Flow("wide depths", (LAUNCHED[:3],), {"cache": unshared(16, page_size=16)},
+                              slots=2, target="sm90"),
     # Weights on a mesh, a group of rows a device.
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
     "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),

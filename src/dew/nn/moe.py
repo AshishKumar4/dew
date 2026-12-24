@@ -102,6 +102,7 @@ from .expert_routes import (
     expert_order,
     expert_sizes,
     gathered,
+    slot_tokens,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
@@ -1767,10 +1768,10 @@ def _sorted_locally[Parameters](
             # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
             combine = Combined(order, table, weights, jax.lax.stop_gradient(weights.ravel()[order]),
                                None if initial is None else initial.reshape(-1, initial.shape[-1]))
-            summed, observed = gathered_project(Gathered(tokens, order // top_k, combine, by_token=table),
-                                                sizes, experts[order], parameters)
+            rows = Gathered(tokens, slot_tokens(order, top_k), combine, by_token=table)
+            summed, observed = gathered_project(rows, sizes, experts[order], parameters)
             return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
-        rows = Gathered(tokens, order // top_k, None, by_token=table)
+        rows = Gathered(tokens, slot_tokens(order, top_k), None, by_token=table)
         if gathered_project is None:
             projected, observed = project(gathered(rows), sizes, experts[order], parameters)
         else:
@@ -1781,13 +1782,13 @@ def _sorted_locally[Parameters](
         return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
     weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
     if gathered_project is not None:
-        rows = Gathered(tokens, order // top_k, order, weights)
+        rows = Gathered(tokens, slot_tokens(order, top_k), order, weights)
         projected, observed = gathered_project(rows, sizes, experts[order], parameters)
         projected = kept(projected, experts)
         return projected.reshape(*indices.shape, projected.shape[-1]), observed
     # A token's routes gathered in the experts' order, their reverse reading each route's cotangent at its
     # slot and summing a token's routes wide (`_routes`): no scatter of them (row 16826).
-    grouped = _routes(tokens, order // top_k, inverse().reshape(-1, top_k))
+    grouped = _routes(tokens, slot_tokens(order, top_k), inverse().reshape(-1, top_k))
     if weights is not None:
         grouped = grouped * weights[:, None].astype(grouped.dtype)
     projected, observed = project(grouped, sizes, experts[order], parameters)
@@ -1952,7 +1953,7 @@ def _exchange_combined[Parameters](
     def routed() -> jax.Array:
         # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
         # reverse sums a token's routes wide (`_routes`).
-        return _routes(tokens, paired.order // top_k, paired.inverse.reshape(count, top_k))
+        return _routes(tokens, slot_tokens(paired.order, top_k), paired.inverse.reshape(count, top_k))
 
     # Each slot by its round, then by expert, as `_landed` moves a round's: its pair's peer, its pair's place
     # in the peer's run, and its weight.

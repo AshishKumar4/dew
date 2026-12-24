@@ -93,6 +93,7 @@ from dew.nn.kv_cache import (
     compute_dtype,
     cursor,
     filled_slots,
+    is_staged,
     kept,
     mixed_counts,
     mixed_positions,
@@ -1758,6 +1759,16 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         return self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
 
+    def _verifies(self, masking: _Masking, store: KVStore) -> bool:
+        """Whether a cached call is a speculative block's verify (`staged`: a few queries a row, each over its
+        row's one document to its own slot) that the attention template's decode takes as a mixed step's rows
+        (`_one_work_list`), each row's keys read where they lie (`_spanned`). Its forward read a dense copy of
+        every row's pages a layer, and found by a sort of each slot's document which its queries see."""
+        return (is_staged() and masking.query.shape[1] > 1 and self._ordinary(masking)
+                and not any(field is not None for field in masking.groups)
+                and not (self.projected_sinks or self._reads_places or self.ctx.kv_cache.documents)
+                and self._one_work_list(store, masking.query))
+
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
         """Whether a cached call's queries see their own documents' keys alone (a speculative block, a
@@ -1949,6 +1960,12 @@ class CausalSelfAttention(nn.Module):
             else:
                 attention = step(self, starts)
             return attention
+        if (append is not None and bias is None and not (dropping or sowing or prologues)
+                and self._verifies(masking, append.store)):
+            attention = self._spanned(append.store, query, append.positions, None, window)
+            if gate is not None:
+                attention = gated(attention, gate, self.ctx.output_gate_activation)
+            return checkpoint_name(attention, Residual.CONTEXT)
         extra = ({"dropout_rate": self.ctx.attention_dropout_rate, "dropout_rng": self.make_rng("dropout"),
                   "deterministic": False} if dropping else
                  {"implementation": implementation, "max_segments": max_segments})
@@ -2183,11 +2200,9 @@ class CausalSelfAttention(nn.Module):
 
     def _worked(self, store: KVStore, query, live, prompt, layout: AdmittedRows, window: int | None
                 ) -> jax.Array:
-        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list: each query at its
-        slot (`live` `[rows, fed]`, `prompt` `[A, W]`) over its row's keys up to it, under its `window`."""
-        from dew.nn.kernels.templates import attention as template
-
-        rows, slots, longest = layout.rows, layout.admitted.slots, max(layout.fed, layout.width)
+        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list (`_spanned`), each
+        at its slot, `live` `[rows, fed]` and `prompt` `[A, W]`."""
+        rows, admitted, longest = layout.rows, layout.admitted.slots, max(layout.fed, layout.width)
 
         def padded(x: jax.Array, fill: int) -> jax.Array:
             return jnp.pad(x, ((0, 0), (0, longest - x.shape[1]), *((0, 0),) * (x.ndim - 2)),
@@ -2195,13 +2210,24 @@ class CausalSelfAttention(nn.Module):
 
         # A padding piece's row is past the cache's; it reads row 0 over no key, as a padding query does its
         # own.
-        sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32), jnp.where(slots < rows, slots, 0)])
+        sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32),
+                                   jnp.where(admitted < rows, admitted, 0)])
         queries = jnp.concatenate([padded(side, 0) for side in layout.apart(query)])
-        ends = jnp.maximum(jnp.concatenate([padded(live, -1), padded(prompt, -1)]) + 1, 0)
+        slots = jnp.concatenate([padded(live, -1), padded(prompt, -1)])
+        out = self._spanned(store, queries, slots, sources, window)
+        return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
+
+    def _spanned(self, store: KVStore, query, slots: jax.Array, sources: jax.Array | None,
+                 window: int | None) -> jax.Array:
+        """`query` `[B, T, heads, width]`, each at its slot of `slots` `[B, T]` (-1 a padding one's, which
+        reads no key), over the keys of row `sources[b]`, or its own where None, up to it, under its `window`:
+        read where they lie in one launch (`KVStore.attend_rows`), no copy of the rows' keys made."""
+        from dew.nn.kernels.templates import attention as template
+
+        ends = jnp.maximum(slots + 1, 0)
         firsts = jnp.zeros_like(ends) if window is None else jnp.maximum(ends - window, 0)
         spans = template.KeySpans(firsts, ends, None, None, keys=store.keys_read)
-        out = store.attend_rows(queries, spans, sources, self.ctx.attn_logit_softcap, self.sinks)
-        return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
+        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, self.sinks)
 
     def _decode_call(self, reads, starts, sinks) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
