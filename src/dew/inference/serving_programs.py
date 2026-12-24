@@ -330,7 +330,8 @@ class Programs:
         """Make the programs over the server's first pool, whose state is of `shapes`, each weight read as a
         checkpoint stores it: laid with its depth contiguous for Rime's decode GEMV, a dense decoder's 16-row
         step took 3.71 ms on an H100 against 2.40 to 2.55 so stored."""
-        self.over = self.made(model, shapes, variables)
+        self.over, _ = self.agreed(
+            "a server's first step", functools.partial(self.made, model, shapes, variables), lambda _: None)
 
     def open_movers(self, states: Variables | None) -> None:
         """Make the programs that move the pool's pages and tables and its rows' states, the last to and from
@@ -617,7 +618,8 @@ class Programs:
         model = self.over.model.with_kv_cache(dataclasses.replace(
             self.over.model.kv_cache, pages=laid(part) * self.groups))
         weights = self.over.weights
-        over = self.made(model, self.shapes(model, weights), weights)
+        over, _ = self.agreed("a pool's first step", functools.partial(
+            self.made, model, self.shapes(model, weights), weights), lambda _: None)
         over.refused.update(refused)
         self.compile(over, calls, movers=True)
         for count, held in smaller.items():
@@ -627,9 +629,11 @@ class Programs:
     def _move_onto(self, over: PoolPrograms, held: PoolPrograms) -> Callable:
         """The program that moves the state over `held`'s pool onto `over`'s larger one (`grown_program`),
         compiled: it takes the weights and the state."""
-        return compiled_for(grown_program(over.formats), over.model, over.weights, self.pad_id,
-                            self.slots, self.sizes.capacity, self.rows.placement.plan, self.prng, self.types,
-                            self.groups, joined(*held.state))
+        move, _ = self.agreed("a pool's move", functools.partial(
+            compiled_for, grown_program(over.formats), over.model, over.weights, self.pad_id, self.slots,
+            self.sizes.capacity, self.rows.placement.plan, self.prng, self.types, self.groups,
+            joined(*held.state)), lambda _: None)
+        return move
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
         """Compile the decoding step at every reach and width a row takes and every count of rows
