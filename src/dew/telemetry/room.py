@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
-from dew._devices import gpu_free_bytes
+from dew._devices import gpu_free_bytes, is_gpu
 from dew.telemetry.instrumentation import CompiledMemory
 
 
@@ -97,11 +97,11 @@ def available(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
 def unclaimed(device, memory: Mapping[str, int]) -> int | None:
     """Return the bytes free on a GPU whose pool grows (`gpu_free_bytes`), or None for any other device.
 
-    That is the most a new region of the pool can take.
+    That is the most a new region of the pool can take, whichever plugin runs the GPU: a limit read as it
+    opened says nothing of what another process, or this one's other plugin, has taken since.
     """
-    if device.platform != 'gpu' or memory.get('pool_bytes', memory['bytes_limit']) >= memory['bytes_limit']:
-        return None
-    return gpu_free_bytes(device.local_hardware_id)
+    grows = memory.get('pool_bytes', memory['bytes_limit']) < memory['bytes_limit']
+    return gpu_free_bytes(device.local_hardware_id) if grows and is_gpu(device.platform) else None
 
 
 BFC_SPLIT = 128 << 20
@@ -138,9 +138,9 @@ def placeable_beside(memory: Mapping[str, int], unclaimed: int | None, beside: i
     what the growth leaves, `G - 2B` at least, lies in at most the last region's rest and the growth past
     it, so half of it is one block: `(G - 2B) / 2`. `B` is what the pool charges, each request rounded up to
     its allocation unit (`dew.distributed.placement.allocated_bytes`, as a step's held bytes count them)."""
-    free = memory['bytes_limit'] - memory['bytes_in_use'] - reserved(memory)
     if not _in_blocks(memory):
-        return free - beside
+        return available(memory, unclaimed) - beside
+    free = memory['bytes_limit'] - memory['bytes_in_use'] - reserved(memory)
     largest = memory['largest_free_block_bytes']
     growth = memory['bytes_limit'] - memory['pool_bytes']
     if unclaimed is not None:

@@ -704,10 +704,12 @@ _TOGETHER: contextvars.ContextVar[_Batch | None] = _cache.untraced(
 
 
 class CompiledCall(NamedTuple):
-    """One warmed invocation, with the objects its neighbouring calls receive as inputs."""
+    """One warmed invocation, with the objects its neighbouring calls receive as inputs, and the program that
+    keeps its executable (`OuterProgram.forgotten`)."""
     executable: jax.stages.Compiled
     inputs: tuple
     outputs: object
+    program: OuterProgram
 
 
 _REQUESTED: contextvars.ContextVar[list[Callable[[], CompiledCall]] | None] = _cache.untraced(
@@ -1234,7 +1236,7 @@ class OuterProgram:
                                 executable = context.run(self.resolved, *args, **kwargs)[0]
                             else:
                                 executable = context.run(self._joined, shapes, answer, joined, args, kwargs)
-                    return CompiledCall(executable, (dynamic, named), values)
+                    return CompiledCall(executable, (dynamic, named), values, self)
 
                 requested.append(resolved)
             return values
