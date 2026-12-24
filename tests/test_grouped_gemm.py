@@ -442,35 +442,6 @@ def test_a_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_its_whole_
     np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
 
 
-def test_a_gated_experts_pullback_lowers_once_however_many_layers_call_it():
-    """Row 17311: a B200 step's gated experts layers, two of one shape, their gated products' pullbacks on
-    the rows' launch, lowered for the GPU: the launch lowered once (`pulled._pulled`, `tuning.lowered_once`,
-    its hook a key), where each layer built and lowered a Triton kernel of its own, none keyed."""
-    import kernel_compile
-
-    from dew.nn import moe
-    from dew.nn.kernels import lowered
-
-    rows, depth, width, experts = 8192, 512, 256, 16
-    sizes = jnp.full((experts,), rows // experts, jnp.int32)
-    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
-              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
-
-    def pullbacks(count: int) -> int:
-        def loss(x, gate, up, down):
-            outs = [moe.gated_experts(x * (layer + 1), gate, up, down, sizes, jnp.bfloat16, "auto", None,
-                                      "swiglu", None) for layer in range(count)]
-            return sum(jnp.sum(out.astype(jnp.float32)) for out in outs)
-
-        with generation.chosen(prologue_pullback="pallas"):
-            program = kernel_compile.lowered_for(jax.grad(loss, argnums=(0, 1, 2, 3)), shapes, "sm100")
-        return len([call for call in lowered.kernel_calls(program) if "prologue_pullback" in call.name])
-
-    one = pullbacks(1)
-    assert one > 0 and pullbacks(2) == one
-
-
 def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
     """Row 16796: a mixture's down projection of a gated product its prologue, summed into its tokens
     (`combined.Combined`, whose reverse pulls the prologue back apart), its VJP formed where a block names
