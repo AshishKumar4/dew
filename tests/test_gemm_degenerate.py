@@ -255,7 +255,8 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
     them (`precision.FP32_SUMS`: the read's own transposes, which form the stack's gradient in its own order,
     row 19496) or as a CPU summing wide does (the float64 sum's): the stack's gradient placed as the stack is,
     a depth of 3 its axis does not divide, both gradients each bit the swapped stack's read gives, and the
-    stack's each bit the unsplit stack's read gives (each device's width its own sum over the rows)."""
+    stack's the unsplit stack's read within fp32's bound on its sums (each device's width its own sum over the
+    rows, in the order the processor's blocks of that width take)."""
     mesh = jax.make_mesh((2,), ("tensor",), (AxisType.Explicit,), devices=jax.devices()[:2])
     sizes = jnp.asarray([5, 0, 7], jnp.int32)
     rng = np.random.default_rng(19496)
@@ -287,8 +288,11 @@ def test_a_split_transposed_stacks_second_derivative_is_formed_where_the_stack_l
         assert d_stack.sharding.is_equivalent_to(split.sharding, 3), d_stack.sharding
         np.testing.assert_array_equal(d_rows, swapped[0], err_msg=f"{summed} {compute}")
         np.testing.assert_array_equal(d_stack, jnp.swapaxes(swapped[1], 1, 2), err_msg=f"{summed} {compute}")
-        # Each device's width its own sum over the rows: the stack's gradient the unsplit stack's, every bit.
-        np.testing.assert_array_equal(d_stack, whole[1], err_msg=f"{summed} {compute} unsplit")
+        # Each device's width its own sum over the rows: the stack's gradient the unsplit stack's, within
+        # fp32's bound on a sum of the 12 rows (a CPU's blocks, so its sums' order, follow a product's width).
+        bound = rows.shape[0] * np.finfo(np.float32).eps * np.abs(np.asarray(whole[1])).max()
+        np.testing.assert_allclose(d_stack, whole[1], rtol=0, atol=bound,
+                                   err_msg=f"{summed} {compute} unsplit")
 
 
 def _placed(placement: str, operands: tuple) -> tuple[tuple, object, set]:
