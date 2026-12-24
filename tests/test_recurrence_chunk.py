@@ -1030,8 +1030,8 @@ def _bf16(operands, *extra):
 
 
 def narrowed_draw(hooks, seed: int, entries: bool = False, value_width: int | None = None):
-    """`entered_draw`'s operands (its entry writes where `entries`, values `value_width` wide where given) with
-    their queries, keys, values and write gate in bf16, a 16-bit call as the recurrence template's fast
+    """`entered_draw`'s operands (its entry writes where `entries`, values `value_width` wide where given)
+    with their queries, keys, values and write gate in bf16, a 16-bit call as the recurrence template's fast
     backward trains it (`mainloop_backward.fast_backward_form`)."""
     operands, seeded = entered_draw(hooks, seed, entries=entries, value_width=value_width)
     return _bf16(operands, 'beta'), seeded
