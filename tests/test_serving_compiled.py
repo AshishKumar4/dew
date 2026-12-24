@@ -23,7 +23,7 @@ from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.host_memory import on_host
 from dew.nn.kernels import generation, options, tuning
-from dew.nn.kv_cache import KVCache, leaf_name
+from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling import Sampling
 from dew.telemetry import hlo
@@ -189,7 +189,8 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     """A server over weights loaded on the host, whose runs of like layers its steps scan, compiled for an
     H100: no launch writes one layer's keys or values whole, which each kernel reads in the run's bank at the
     loop's own counter. By an index fetched from an array each layer's page pool was copied out every step,
-    however few tokens the step drew (row 19928)."""
+    however few tokens the step drew (row 19928). Nor does the loop over its layers write their cursors or
+    page tables, one for them all, which each layer sliced out and wrote back."""
     decoder = wide_decoder(num_layers=3, max_seq_len=1024)
     loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
     server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=4, capacity=1024,
@@ -206,6 +207,15 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
               if math.prod(part.dimensions) in layers]
     assert not copied, copied
+    alike = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+             if leaf_name(path) in (CURSOR, TABLE)}
+    bodies = {name for each in every if each.opcode == "while" for name in each.called
+              if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
+    assert bodies and alike
+    written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
+               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
+               if tuple(part.dimensions) in alike]
+    assert not written, written
 
 
 def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100():

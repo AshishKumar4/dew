@@ -89,6 +89,7 @@ from dew.nn.kv_cache import (
     KVSpec,
     KVStore,
     SlotLeaf,
+    cache_leaf,
     cached_validity,
     compute_dtype,
     cursor,
@@ -2047,8 +2048,7 @@ class CausalSelfAttention(nn.Module):
         live, prompt = layout.apart(positions)
         if admitted.tables is not None:
             # A paged row reads and writes through the pages its admission assigned.
-            self.put_variable("cache", TABLE, layout.seated(self.get_variable("cache", TABLE),
-                                                            admitted.tables))
+            self.put_variable("cache", TABLE, layout.seated(cache_leaf(self, TABLE), admitted.tables))
         token_rows = layout.token_rows()
         # The call's tokens' groups of the fields the layer reads whole, kept beside their keys (`GROUPS`).
         groups = {name: jnp.asarray(getattr(metadata, name), jnp.int32) for name in self._group_fields()

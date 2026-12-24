@@ -1,20 +1,24 @@
 """A bound module applied at its own scope over variables and streams a caller supplies (Flax's `lift.pack`):
 a row of a scanned run's stacked weights (`backbones.spanned`, `backbones.decoder_stack`), a token's own
 network (`memory.InContextMemory`). Each call meets the caller's method interceptors and watches at the
-module's own path, and draws from its own streams alone."""
+module's own path, and draws from its own streams alone. And an unbound model read as its own `apply` binds
+it over a store's shapes (`read_over`)."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import jax
+import jax.numpy as jnp
 from flax import linen as nn
 from flax.core import lift
 from flax.linen.transforms import lift_direct_transform
+from jax.extend import core as jcore
 
 from dew._cache import outside_pricing
+from dew.nn.programs import interpreted
 
 _FANNED: contextvars.ContextVar[set[str] | None] = outside_pricing(
     contextvars.ContextVar("dew_fanned_streams", default=None))
@@ -81,6 +85,47 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[..., Value], *, wr
         return run(None)
     with fanned_streams(module, rows) as streams:
         return run(streams)
+
+
+def read_over[Model: nn.Module, Read](model: Model, store: Mapping, read: Callable[[Model], Read]) -> Read:
+    """`read` of `model` bound to the shapes of the variables `store`: through its own `apply`, which an
+    adapted model runs under its interceptor, so what it reads of its layers is what its forward meets (a run
+    split where its adapter's targets differ, `CausalTransformer.scanned_like`), a model within
+    it at the path the forward runs it at; of a model already bound, as it is. It comes back as `read` returns
+    it: Flax types `apply`'s result as anything or a pair."""
+    if model.scope is not None:
+        return read(model)
+    found: list[Read] = []
+    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(jnp.shape(x), jnp.result_type(x)), store)
+    model.apply(shapes, method=lambda bound: found.append(read(bound)))
+    (held,) = found
+    return held
+
+
+def staged_scan(scan: Callable, bind: Callable[[jcore.JaxprEqn, list], Sequence]) -> Callable:
+    """Flax's `nn.scan` of a function, `scan(module, carry, xs)`, staged before any transformation reads it
+    and replayed with each of its own program's equations bound by `bind`, its loop's among them
+    (`dew.nn.programs.interpreted`): Flax's own splitting of its streams, counters, broadcast checks, stacking
+    of collections and carried cache stand as they are, and `bind` says how the loop runs."""
+    def transform(fn, scope, carry, xs):
+        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
+            def pure(v_groups, r_groups, c_in, xs_in):
+                s = scope_fn(v_groups, r_groups)
+                out = fn(s, c_in, xs_in)
+                return out, repack_fn(s)
+
+            closed, out_shape = jax.make_jaxpr(pure, return_shape=True)(
+                variable_groups, rng_groups, carry, xs)
+            flat_in = jax.tree.leaves((variable_groups, rng_groups, carry, xs))
+            flat_out = interpreted(closed.jaxpr, closed.consts, flat_in, bind)
+            return jax.tree.unflatten(jax.tree.structure(out_shape), flat_out)
+
+        return lift.pack(inner, (True,), (True,), (True,), name='staged_scan')(scope)
+
+    def run(module, carry, xs):
+        return lift_direct_transform(transform, (scan,), module, carry, xs)
+
+    return run
 
 
 def split_rng(module: nn.Module, name: str, shape: int | tuple[int, ...]) -> jax.Array:

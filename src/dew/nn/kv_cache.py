@@ -53,7 +53,7 @@ from dew.layout import Forks, prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
-from dew.nn.host_memory import fetched, fetched_at, on_host, placed_like, stored_at
+from dew.nn.host_memory import Index, fetched, fetched_at, on_host, placed_like, stored_at
 from dew.nn.kernels import decode_attention, generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided, forced
@@ -96,6 +96,9 @@ CURSOR = "cache_index"
 POSITION = "next_position"
 """A wrapper's per-row next position, past the last its row holds (`dew.nn.inputs.next_position`),
 which for a text row is its cursor's count of tokens."""
+LAYERS_ALIKE = frozenset({TABLE, CURSOR})
+"""The leaves every layer of a run holds alike, whatever it holds of its own: a call gives each its same
+tokens, and an admission its same pages (`cache_at_layer`'s `entering`)."""
 ROW_CURSORS = frozenset({CURSOR, POSITION})
 """The per-row cursors a paged server seats a row at, from the row's own place in its pages."""
 PLACES = "cached_places"
@@ -729,20 +732,24 @@ class Banked(struct.PyTreeNode):
 
 
 def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None, *,
-                   hosted: jax.Array | None = None) -> dict:
+                   hosted: jax.Array | None = None, entering: Mapping | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
-    storage leaf (`POOLED`) the run's bank with the layer (`Banked`), which the layer's `KVStore` reads
-    and writes in place, one in host memory at the layer as `hosted` counts it where a loop counts its layers
-    twice (`decoder_stack._scanned_run`); every other leaf (a cursor, a recurrent state) the layer's slice.
+    storage leaf (`POOLED`), and a page table, written as a prompt is admitted alone, the run's bank with the
+    layer (`Banked`), read and written in place, one in host memory at the layer as `hosted` counts it where a
+    loop counts its layers twice (`decoder_stack._scanned_run`); every other leaf (a cursor) that layer's.
     With `rows` (a call's regrouping, `regrouping`), each leaf the layer holds by row first holds the rows
     `rows` names of its own: a bank's layer slice gathered and written back where it lies, a layer's slice
-    gathered, a paged store's leaves as they are (regrouped by their pages before the call,
-    `deferred_runs`)."""
+    gathered, a paged store's leaves as they are (regrouped by page before the call, `deferred_runs`).
+    `entering`, the run's cache as the call entered it, hands every layer its first layer's cursor and page
+    table (`LAYERS_ALIKE`), from which a loop works out the tokens' places once (`programs.hoisted`)."""
     paged = _paged_stores(cache)
 
-    def at(path, leaf):
-        pooled = leaf_name(path) in POOLED
-        held = None if pooled else jax.lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False)
+    def at(path, leaf, entered):
+        name = leaf_name(path)
+        bank, place = (entered, 0) if entering is not None and name in LAYERS_ALIKE else (leaf, layer)
+        if name == TABLE:
+            return Banked(bank, place)
+        held = None if name in POOLED else jax.lax.dynamic_index_in_dim(bank, place, 0, keepdims=False)
         if rows is not None and path[:-1] not in paged:
             if held is not None:
                 return jnp.take(held, rows, axis=0)
@@ -751,7 +758,7 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
         return held if held is not None else Banked(leaf, hosted if hosted is not None and on_host(leaf)
                                                     else layer)
 
-    return jax.tree_util.tree_map_with_path(at, cache)
+    return jax.tree_util.tree_map_with_path(at, cache, cache if entering is None else entering)
 
 
 @dataclasses.dataclass
@@ -836,11 +843,17 @@ def pooled_in(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
     return lambda path: leaf_name(path) in POOLED and path[:-1] in paged
 
 
-def cache_from_layer(cache: Mapping, written: Mapping, layer: jax.Array | int) -> dict:
+def cache_from_layer(cache: Mapping, written: Mapping, layer: Index, *, alike: bool = False) -> dict:
     """The run's cache after its layer `layer`, handed it as `cache_at_layer` hands it, left `written`: each
-    bank as the layer wrote it in place, and every other leaf's slice written back at the layer."""
-    return jax.tree.map(lambda leaf, value: value.bank if isinstance(value, Banked)
-                        else jax.lax.dynamic_update_index_in_dim(leaf, value, layer, 0), cache, written)
+    bank as written in place, every other leaf's slice written back at the layer, and where the layers were
+    handed one cursor and table (`alike`, `entering`'s), what the layer left of them as every layer's."""
+    def left(path, leaf, value):
+        if isinstance(value, Banked):
+            return value.bank
+        if alike and leaf_name(path) in LAYERS_ALIKE:
+            return jnp.broadcast_to(value, leaf.shape)
+        return jax.lax.dynamic_update_index_in_dim(leaf, value, layer, 0)
+    return jax.tree_util.tree_map_with_path(left, cache, written)
 
 
 def on_device(fn: Callable[..., jax.Array], leaf: jax.Array, *others: jax.Array, banked: bool = False

@@ -7,6 +7,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A served or generating model whose steps scan its layers works out what the layers share once a step: its tokens'
+  positions, their rotary angles and its cache's cursor and page table. Each layer did, a launch or more apiece.
+- A multimodal model or DiffusionGemma under LoRA adapters that differ from layer to layer generates and serves
+  over stacked layers. Its layers were stacked as if one adapter covered them all.
 - Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
   place on a GPU. Every decoded token copied every layer's whole cache, and admitting 64 prompts of 512 tokens
   into a cache of 4096 asked for 48 GiB to index the bias.

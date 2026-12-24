@@ -25,7 +25,7 @@ block, and that is where a linear-attention mixer goes.
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from typing import ClassVar, Literal, Self
 
 import jax
@@ -90,6 +90,7 @@ from ..protocols import (
 )
 from ..qsa import pass_selection
 from ..rope import Scaling
+from ..scoped import read_over
 from ..sharding import RESIDUAL, constrain, looked_up
 from ..value_experts import ValueExperts
 from . import (
@@ -707,21 +708,7 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def _planned_view(self, store: Variables) -> StackView:
         """The runs a decoder bound to `store`'s shapes plans (`groups`), as its banks hold them."""
-        return self._view_of(store, lambda module: StackView(module.groups))
-
-    @nn.nowrap
-    def _view_of(self, store: Variables, read: Callable[[Self], StackView]) -> StackView:
-        """`read` of this decoder bound to `store`'s shapes: through the model's own `apply`, which an
-        adapted model runs under its interceptor, so its runs split where its adapter's targets do
-        (`scanned_like`), as its forward splits them. The view comes back as `read` returns it: Flax types
-        `apply`'s result as anything or a pair."""
-        if self.scope is not None:
-            return read(self)
-        views: list[StackView] = []
-        shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(jnp.shape(x), jnp.result_type(x)), store)
-        self.apply(shapes, method=lambda module: views.append(read(module)))
-        (view,) = views
-        return view
+        return read_over(self, store, lambda module: StackView(module.groups))
 
     def layer_kinds(self, types: Sequence[str]) -> dict[str, "ResolvedKind"]:
         """Resolve every kind the pattern names, plus the kinds of the prediction depths and the drafter.
@@ -1755,7 +1742,7 @@ class CausalTransformer(LinearProducts):
         held = 'stages' in dict(dict(store).get('params', {}))
         scans = decoder_stages.scanned() or (stages == 1 and held)
         with generation.chosen(layer_scan="scanned" if scans else "plain"):
-            view = self._view_of(store, lambda module: decoder_stages.stage_view(module, stages))
+            view = read_over(self, store, lambda module: decoder_stages.stage_view(module, stages))
         if stages == 1 and not (scans and view.repeats):
             return ()
         frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))
