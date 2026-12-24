@@ -1010,6 +1010,15 @@ class Banded(FieldHook):
         return self.score_mod(logits, q_pos, k_pos, band)
 
 
+def biased(score_mod: Callable | None, sides: tuple[Side, ...]) -> Hook:
+    """The score hook of `score_mod` (None for none), then the bias `sides` hold added: each a term, or a band
+    and the origins it is read by (`Kind.BAND`); of `score_mod` alone without any."""
+    if not sides:
+        return Hook(score_mod)
+    added = Biased(score_mod)
+    return Hook(Banded(added) if kind_of(sides[0]) is Kind.BAND else added, sides)
+
+
 @dataclasses.dataclass(frozen=True)
 class Filled(FieldHook):
     """Score hook replacing hidden span entries with a finite `fill` value."""

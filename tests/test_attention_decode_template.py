@@ -16,6 +16,7 @@ from test_attention_mosaic import _sd
 
 from dew._rime import facts as cost
 from dew.nn import programs
+from dew.nn.attention_terms import RelativeTerms
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention as template,
@@ -105,7 +106,8 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted():
 def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_steps():
     """`attention_decode.priced_step`: bytes and span grow with keys, and seconds never fall (a step whose
     grid leaves the GPU idle splits more keys over more programs at a launch's latency); a paged pool walks
-    no fewer steps than a dense cache."""
+    no fewer steps than a dense cache; and a step on a mesh, whose axis is automatic, costs what it does off
+    one."""
     target = generation.gpu_target("sm90")
 
     def priced(keys, page_size=None):
@@ -117,6 +119,9 @@ def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_ste
     assert dense.kernels >= 1 and dense.device_bytes > 0
     assert longer.device_bytes > dense.device_bytes and longer.span >= dense.span and paged.span >= dense.span
     assert cost.seconds(longer, target) >= cost.seconds(dense, target) > 0
+    mesh = jax.sharding.AbstractMesh((2,), ("tensor",), axis_types=(jax.sharding.AxisType.Auto,))
+    with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, target)):
+        assert priced(1024) == dense
 
 
 def _split_work(form: str, queries: int, keys: int, consumers: int, splits: int):
@@ -233,6 +238,46 @@ def test_a_decode_step_past_its_cache_reads_its_keys_alone_interpreted():
     draw = functools.partial(qkv, (2, 1, 8, 64), jnp.float32, kv_shape=(2, keys, 2, 64))
     assert_as_exact(jax.jit(_interpreted_step(spans)), jax.jit(lambda q_in, k_in, v_in: template.reference(
         q_in, k_in, v_in, spans)), draw, "template decode of lengths past its keys", seeds=SEEDS)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("keys", [128, 1536], ids=["written out", "a band"])
+def test_a_cached_calls_relative_bias_is_packed_with_its_rows_interpreted(keys):
+    """A cached call's relative bias (`RelativeTerms.sides`) through the packed decode: three query heads a
+    key head, each row's queries at slots of their own over the row `sources` names, one a padding query's
+    that reads no key, under a window and each query's own sinks; its bias written out in a cache of no more
+    slots than a band's columns, else a band about each query. On par with the reference over it written
+    out."""
+    extent = 64
+    slots = jnp.asarray([[-1, keys - 2, keys - 1], [6, 7, 8]], jnp.int32)
+    sources = jnp.asarray([1, 0], jnp.int32)
+    ends = slots + 1
+    spans = template.KeySpans(jnp.maximum(ends - 100, 0), ends, None, None, keys=keys)
+
+    def terms(states, bank):
+        return RelativeTerms(states, bank, slots, jnp.arange(keys))
+
+    def step(q, k, v, states, bank, sinks, *, launched):
+        sides = (terms(states, bank).sides() if launched
+                 else (Side(terms(states, bank).dense(keys), template.Kind.TILE),))
+        hooks = template.Hooks(score=template.biased(None, sides), initial=template.sinks(sinks, 2, 3, 64))
+        with generation.assumed("sm90"), jax.default_matmul_precision("default"):
+            out = (attention_decode.attend(q, k, v, spans, hooks, sources=sources, interpret=True) if launched
+                   else template.reference(q, k[sources], v[sources], spans, hooks))
+        return jnp.where((slots >= 0)[..., None, None], out, 0)
+
+    def draw(seed):
+        rng = np.random.default_rng([0xB1A5, seed])
+        normal = [jnp.asarray(rng.normal(size=size), jnp.float32) for size in ((2, 3, 6, 4), (4, extent),
+                                                                              (2, 3, 6))]
+        return (*qkv((2, 3, 6, 64), jnp.bfloat16, seed, (2, keys, 2, 64)), *normal)
+
+    sides = jax.eval_shape(lambda *args: terms(*args).sides(), *draw(0)[3:5])
+    assert template.kinds_of(sides) == ((template.Kind.TILE,) if keys == 128
+                                        else (template.Kind.BAND, template.Kind.QUERY))
+    assert_as_exact(jax.jit(functools.partial(step, launched=True)),
+                    jax.jit(functools.partial(step, launched=False)), draw,
+                    f"a relative-biased cached call over {keys} keys", seeds=SEEDS)
 
 
 @COMPILES_ON_CPU

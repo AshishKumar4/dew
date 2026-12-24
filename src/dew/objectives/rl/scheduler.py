@@ -49,9 +49,11 @@ rollout is admitted or replaced according to its status:
   failures of one sample, the scheduler abandons the whole group instead of
   training it incomplete.
 - A rollout whose oldest call is more than `max_lag` updates behind is
-  discarded and resubmitted. A rollout still running when its submission
-  falls past that bound is cancelled without waiting for it to finish,
-  because its first call was made under the submission's version.
+  discarded and resubmitted. One still running once its oldest call falls
+  past that bound (`DatedSessions.oldest_version`) is cancelled without waiting for
+  it to finish; one whose first call still waits for the engine is drawn by
+  the weights served then, however long ago it was submitted. A source that
+  says no such version has its rollouts count from their submission.
 
 The scheduler keeps no clock of its own: a deadline belongs to the
 operation that can stop when it passes. The remote rollout servers bound
@@ -171,6 +173,7 @@ from .sessions import (
     SUPPORT_KEY,
     TOKEN_REWARDS_KEY,
     Collector,
+    DatedSessions,
     Moments,
     Planned,
     SampledCalls,
@@ -564,7 +567,10 @@ class Asynchronous:
             self.source.cancel([sample.future for sample in samples])
 
     def stale(self, sample: _Sample, updates: int) -> bool:
-        return updates - sample.submitted > self.lag
+        source, oldest = self.source, sample.submitted
+        if isinstance(source, DatedSessions):
+            oldest = source.oldest_version(sample.future)
+        return oldest is not None and updates - oldest > self.lag
 
     def waited(self, pending: Callable[[], Sequence[Future[Session]]]) -> None:
         """Return once `pending`, read afresh as rollouts finish, gives none. Every process calls it at
@@ -587,17 +593,60 @@ class Asynchronous:
         return True
 
 
+def _by_chunk(score: Callable[[Mapping[str, np.ndarray]], tuple[np.ndarray, ...]],
+              packed: Mapping[str, np.ndarray], chunk_rows: int | None,
+              mesh: jax.sharding.Mesh | None) -> tuple[np.ndarray, ...]:
+    """The columns `score` gives `packed`'s rows, scored `chunk_rows` at a time in their order, each written
+    into its place in one column of every row; all at once where None or where the batch holds no more rows.
+    Over `mesh` a chunk is whole rows on each of this process's row shards (`DataPartition.row_multiple`),
+    `chunk_rows` rounded up to them. Every chunk is one shape, which one compiled program scores: the whole
+    chunks are views of the rows, and a short last chunk is filled with copies of the last row training no
+    token (`RESPONSE_MASK_KEY` zero), whose scores are dropped. The rows are this process's data share's, as
+    many on every process, so a pool's processes score the same chunks in the same order, each chunk placed
+    over the mesh as a batch of its own."""
+    rows = rows_of(packed)
+    if chunk_rows is not None and mesh is not None:
+        shards = DataPartition.of(mesh).row_multiple
+        chunk_rows = -(-chunk_rows // shards) * shards
+    if chunk_rows is None or rows <= chunk_rows:
+        return score(packed)
+    scored: list[np.ndarray] = []
+
+    def placed(start: int, chunk: tuple[np.ndarray, ...]) -> None:
+        if not scored:
+            scored.extend(np.empty((rows, *values.shape[1:]), values.dtype) for values in chunk)
+        for column, values in zip(scored, chunk, strict=True):
+            column[start:start + chunk_rows] = values[:rows - start]
+
+    whole = rows - rows % chunk_rows
+    for start in range(0, whole, chunk_rows):
+        placed(start, score({name: column[start:start + chunk_rows] for name, column in packed.items()}))
+    if whole < rows:
+        filled = chunk_rows - (rows - whole)
+        last = {name: np.concatenate([column[whole:], np.repeat(column[-1:], filled, axis=0)])
+                for name, column in packed.items()}
+        last[RESPONSE_MASK_KEY][rows - whole:] = 0
+        placed(whole, score(last))
+    return tuple(scored)
+
 def scored_rows(objective: GRPOObjective, variables: Variables, packed: Mapping[str, np.ndarray],
-                progress: Progress, *, subtree: str | None = None) -> np.ndarray:
+                progress: Progress, *, subtree: str | None = None,
+                chunk_rows: int | None = None) -> np.ndarray:
     """This process's packed rows' sampled ids' log-probabilities under `variables` (`packed_log_probs`)
     at the run's `progress`, over a mesh scored once over the pool's rows, placed as the step places the
-    batch, in float32 or the scores' own wider dtype (a float64 truth's twin keeps its float64)."""
+    batch, in float32 or the scores' own wider dtype (a float64 truth's twin keeps its float64);
+    `chunk_rows` of this process's rows at a time where given (`_by_chunk`)."""
     held = variables if subtree is None else part(variables, subtree)
     mesh = mesh_of(held)
     rescore = objective.program("packed log probs", objective.packed_log_probs)
-    placed = packed if mesh is None else shard_batch(mesh, dict(packed))
-    scored = local_rows(rescore(held, placed, progress=progress))
-    return scored.astype(at_least_fp32(scored.dtype)) * packed[RESPONSE_MASK_KEY]
+
+    def score(rows: Mapping[str, np.ndarray]) -> tuple[np.ndarray, ...]:
+        placed = rows if mesh is None else shard_batch(mesh, dict(rows))
+        scored = local_rows(rescore(held, placed, progress=progress))
+        return (scored.astype(at_least_fp32(scored.dtype)) * rows[RESPONSE_MASK_KEY],)
+
+    (scored,) = _by_chunk(score, packed, chunk_rows, mesh)
+    return scored
 
 
 def _within[T](mesh, phase: str, operation: Callable[[], T]) -> T:
@@ -676,6 +725,10 @@ class RolloutScheduler:
       as each chain's own, as each call packs them (`shares_prefixes(train=True)`), the prompt a group's
       chains begin with is packed once (`pack`'s `share`); None packs each chain whole. `sampled`,
       `served` and `episodes` name their objective, `PPORollout` its own.
+    - `rescore_chunk` is the rows of this process's a call scores at a time wherever it scores its packed
+      rows: the proximal rescoring and the reward's reference penalty, the last chunk filled to one shape;
+      over a mesh a chunk splits over the process's devices as a batch does, whole rows on each
+      (`_by_chunk`). None scores the rows at once.
 
     `metrics` holds the latest call's numbers, which the trainer logs as
     `rollout/<name>`.
@@ -694,7 +747,8 @@ class RolloutScheduler:
                  credit: str = "session", support_capacity: int | None = None,
                  log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                  overlong: tuple[int, int] | None = None, generation_batches: int = 1,
-                 scorer: Scorer | None = None, estimates_advantages: bool = True):
+                 scorer: Scorer | None = None, estimates_advantages: bool = True,
+                 rescore_chunk: int | None = None):
         for name, value, least in (("groups", groups, 2), ("oversample", oversample, 0),
                                    ("generation_batches", generation_batches, 1)):
             if type(value) is not int or value < least:
@@ -704,6 +758,8 @@ class RolloutScheduler:
         check_estimator(estimator)
         if admit is not None and (type(admit) is not int or admit < 1):
             raise ValueError("admit must be a positive number of groups, or None to admit every task")
+        if rescore_chunk is not None and (type(rescore_chunk) is not int or rescore_chunk < 1):
+            raise ValueError("rescore_chunk must be a positive number of rows, or None to score them at once")
         self.acquisition, self.tasks_of = acquisition, tasks
         self.groups, self.oversample, self.admit = groups, oversample, admit
         self.estimator, self.truncation, self.credit, self.log = estimator, truncation, credit, log
@@ -723,6 +779,7 @@ class RolloutScheduler:
                              "step's own")
         self.scorer = scorer
         self.estimates_advantages = estimates_advantages
+        self.rescore_chunk = rescore_chunk
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
         self._owned: tuple[Callable[[], None], ...] = ()
@@ -746,6 +803,13 @@ class RolloutScheduler:
         hands it a read of (`dew.training.rollout.Rollout`)."""
         return self.generation_batches > 1
 
+    @property
+    def splits_rows(self) -> bool:
+        """True: every array `pack` lays, and every one a call adds to them, holds one entry a packed row, a
+        chain and its engine records whole in its row, each loss term weighed by its own tokens
+        (`dew.training.rollout.RowSplit`)."""
+        return True
+
     @classmethod
     def sampled(cls, objective: TokenScorer, reward: Reward, *,
                 decode: Callable[[Sequence[int]], str] = lambda ids: " ".join(str(token) for token in ids),
@@ -753,11 +817,12 @@ class RolloutScheduler:
                 truncation: str = "score", sampling: Sampling | None = None,
                 log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                 overlong: tuple[int, int] | None = None, admit: int | None = None,
-                generation_batches: int = 1) -> RolloutScheduler:
+                generation_batches: int = 1, rescore_chunk: int | None = None) -> RolloutScheduler:
         """Draw `groups` completions of each prompt row from `objective`'s policy at every call and
         train on them (`PolicyCollector` over `prompt_tasks`; GRPO's synchronous loop). A completion
         that runs out of `max_new_tokens` trains on its reward, as `truncation='score'` says. A reward-side
-        reference penalty (`GRPOObjective.reward_kl`) is `objective`'s own (`reference`).
+        reference penalty (`GRPOObjective.reward_kl`) is `objective`'s own (`reference`). Its calls score
+        their packed rows `rescore_chunk` at a time where given (`RolloutScheduler`).
 
         The calls' raw likelihoods are the proximal policy's, the policy at temperature 1 over the whole
         vocabulary; a GRPO objective whose ratio reads its policy at another `sampling_temperature` has
@@ -768,7 +833,7 @@ class RolloutScheduler:
         return cls(Synchronous(collector),
                    tasks=prompt_tasks, groups=groups, estimator=estimator, truncation=truncation, log=log,
                    varied=varied, overlong=overlong, admit=admit, generation_batches=generation_batches,
-                   scorer=objective)
+                   scorer=objective, rescore_chunk=rescore_chunk)
 
     @classmethod
     def served(cls, objective: GRPOObjective, reward: Reward, *, tasks: int, slots: int,
@@ -778,7 +843,7 @@ class RolloutScheduler:
                page_size: PageSize = None,
                log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                overlong: tuple[int, int] | None = None, admit: int | None = None,
-               generation_batches: int = 1) -> RolloutScheduler:
+               generation_batches: int = 1, rescore_chunk: int | None = None) -> RolloutScheduler:
         """Draw `groups` completions of each of a batch's `tasks` prompt rows ahead of the trainer from
         Dew's own server over `objective`'s policy, `slots` rows decoding at once, and train on them
         (`Asynchronous` over a `PromptSource` of a `NativeRolloutServer`, its first weights the run's
@@ -793,7 +858,8 @@ class RolloutScheduler:
         group's samples of one prompt prefill it once (`dew.inference.pages.Pages.waits`). A run over
         several processes serves from one server over its mesh, each process's rows seated on its own
         devices, which every process steps together as it admits each call's groups and reloads at each
-        push (`NativeRolloutServer.waited`): its draws run between the trainer's steps, not beside them."""
+        push (`NativeRolloutServer.waited`): its draws run between the trainer's steps, not beside them.
+        Its calls score their packed rows `rescore_chunk` at a time where given (`RolloutScheduler`)."""
         from dew.inference.rollouts import NativeRolloutServer
         from dew.inference.serving import Server
         from dew.inference.serving_caches import named_cache
@@ -814,7 +880,7 @@ class RolloutScheduler:
                                    max_lag=max_lag, sync_every=sync_every)
         scheduler = cls(acquisition, tasks=prompt_tasks, groups=groups, estimator=estimator,
                         truncation=truncation, log=log, varied=varied, overlong=overlong, admit=admit,
-                        generation_batches=generation_batches, scorer=objective)
+                        generation_batches=generation_batches, scorer=objective, rescore_chunk=rescore_chunk)
         # The source and the server it built end with it: the reward pool, then the engine.
         scheduler._owned = (source.close, server.close)
         return scheduler
@@ -1128,7 +1194,7 @@ class RolloutScheduler:
         if rescores and actor is not None:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
-                                                    subtree=subtree)
+                                                    subtree=subtree, chunk_rows=self.rescore_chunk)
         else:
             packed = _within(mesh, "rollout packing", lambda: (
                 {**packed, OLD_LOG_PROBS_KEY: sampled_values(
@@ -1236,7 +1302,8 @@ class RolloutScheduler:
                              "state holds none; build it from the objective that names the penalty")
         frozen = state.averaged
         # At the progress the proximal column is read at, so the penalty is nil where the weights are alike.
-        reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree)
+        reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree,
+                                chunk_rows=self.rescore_chunk)
 
         def priced(rollouts: Sequence[Session], calls: SampledCalls, ratios: np.ndarray
                    ) -> dict[str, np.ndarray]:

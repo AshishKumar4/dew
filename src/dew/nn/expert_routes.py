@@ -59,6 +59,12 @@ def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:
     return jnp.argsort(keys, **sort).astype(jnp.int32)
 
 
+def slot_tokens(order: jax.Array, top_k: int) -> jax.Array:
+    """The token of each slot of `order`, `top_k` slots a token. A slot is no negative number, whose floor XLA
+    would find by a comparison launched on its own."""
+    return jax.lax.div(order, jnp.asarray(top_k, order.dtype))
+
+
 def _inverted(order: jax.Array) -> jax.Array:
     """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once."""
     return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True)
@@ -134,8 +140,8 @@ def capacity_positions(indices: jax.Array, num_experts: int,
 
 
 def _routes(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
-    """Each slot's token row (`tokens[rows]`: `rows` the slots' tokens in the experts' order, `order // top_k`
-    of the sorted slots `order`, and `table` each token's `top_k` slots, `[tokens, top_k]`, the order's
+    """Each slot's token row (`tokens[rows]`: `rows` the slots' tokens in the experts' order (`slot_tokens`
+    of the sorted slots `order`), and `table` each token's `top_k` slots, `[tokens, top_k]`, the order's
     inverse), bound with a reverse that reads each route's cotangent at its slot (`table`) and sums a
     token's `top_k` in at least fp32, rounded once: no scatter, where JAX's transpose of the gather adds
     every route's row into its token atomically."""
@@ -227,7 +233,7 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
 
     def cotangent_of(index: int):
         if index == 0:
-            return (summed[order // top_k] * weights.astype(wide).ravel()[order][:, None]).astype(
+            return (summed[slot_tokens(order, top_k)] * weights.astype(wide).ravel()[order][:, None]).astype(
                 projected.dtype)
         if index == 1:
             table = inverse.reshape(rows, top_k)

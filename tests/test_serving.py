@@ -34,10 +34,12 @@ from serving_support import (
     flow_task,
     hybrid_model,
     hybrid_task,
+    narrowing,
     paged_rows,
     parallel_hybrid_model,
     placed,
     served,
+    stepped,
     submitted,
 )
 from sharded import assert_sharded
@@ -109,6 +111,8 @@ FLOWS = {
     # prefix's rows from the state its prompt left, and sent to the host and back.
     "ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, admission=1, hits=24,
                          prepared=True),
+    "drafters, a few rows at a time": Flow("drafter", (APART,), {"cache": DenseKV()}, admission=1),
+    "ring drafter, dense": Flow("ring drafter", (APART,), {"cache": DenseKV()}, admission=1),
     "ring drafter, spilled": Flow("ring drafter", states(TWELVE, (1,), ()), {"cache": held(
         8, prefix_states=1, host_pages=6)}, hits=(0, 0, 8), **ONE_SLOT),
     "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),
@@ -118,6 +122,11 @@ FLOWS = {
     "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
     "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
+    # A block's verify over pages, whose queries read them where they lie (`CausalSelfAttention._lists`).
+    "drafted, launched": Flow("wide depths", (LAUNCHED[:3],), {"cache": unshared(16, page_size=16)},
+                              slots=2, target="sm90"),
+    # A step and an admission under a relative bias, whose queries read a dense cache's rows where they lie.
+    "biased, launched": Flow("biased", (LAUNCHED[:3],), {"cache": DenseKV()}, slots=2, target="sm90"),
     # Weights on a mesh, a group of rows a device.
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
     "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
@@ -188,7 +197,7 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     tier, which reads nothing back without its pages."""
     flow = FLOWS[name]
     server = assert_flows(flow)
-    if "weights" not in name and not flow.apart:
+    if "weights" not in name and flow.kind != "biased" and not flow.apart:
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
     if name.startswith("offloaded"):
@@ -207,7 +216,7 @@ def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     draws, whose every block is as wide as the plan's."""
     requests = (((*SHARED, 4, 5, 6), 24), ((9, 8), 24), ((5, 6, 7, 1), 24))
     server = assert_flows(Flow("priced", (requests,), {"cache": unshared(12), "chunk": 8}, slots=3,
-                               admission=1, preempts=True, prepared=True))
+                               admission=1, preempts=True, prepared=True, narrows=True))
     calls = [call for call in server.programs.calls.values() if (call.placement.width or 6) < 6]
     assert {call.size is not None for call in calls} == {True, False}
     alone = {each for size, compiled in server.programs.over.admits.items() if size.alone
@@ -225,20 +234,40 @@ def test_a_schedule_narrows_the_blocks_as_rows_join_and_widens_them_as_they_leav
     lone = dataclasses.replace(lone, sampling=dataclasses.replace(
         lone.sampling, temperature=0.0, strategy=Speculative(block=4, schedule=((2, 2), (4, 1)))))
     requests = [((5, 6, 7), 100), ((9, 8, 1), 8), ((1, 2, 3), 8), ((4, 4, 2), 20)]
-    server = Server.from_task(lone, slots=4, capacity=128, cache=DenseKV())
-    server.prepare([3])
+    server = narrowing(Server.from_task(lone, slots=4, capacity=128, cache=DenseKV()))
 
     def widths() -> set[int]:
         return {call.placement.width or 4 for call in server.programs.calls.values() if call.size is None}
 
     tickets = submitted(server, requests[:1])
     for _ in range(3):
-        server.step()
+        stepped(server)
     assert widths() == {4}
     tickets += submitted(server, requests[1:], first=1)
-    server.run()
+    while server.busy:
+        stepped(server)
     assert widths() == {4, 2, 1}
     assert_drawn_alone(tickets, lone, requests)
+
+    # Steps as wide as the plan's block, over weights whose every draft is kept: each block feeds a row as
+    # many tokens as the schedule gives the rows that draw in it, one more drawn as the row begins.
+    server = Server.from_task(lone.bind(jax.tree.map(jnp.zeros_like, lone.variables)), slots=4, capacity=64,
+                              cache=DenseKV())
+    reads, budgets = list[dict[int, int]](), (8, 12, 20, 36)
+    for key, budget in enumerate(budgets):
+        server.submit((5, 6, 7), budget, key=key).add_tokens_callback(
+            lambda ticket, key=key: reads[-1].update({key: len(ticket.tokens)}))
+    while server.busy:
+        reads.append({})
+        server.step()
+    held = dict.fromkeys(range(4), 0)
+    for read in reads:
+        for key, drawn in read.items():
+            most = {1: 4, 2: 2, 3: 2, 4: 1}[len(read)] + (held[key] == 0)
+            assert drawn - held[key] == most or drawn == budgets[key] < held[key] + most, reads
+            held[key] = drawn
+    assert {len(read) for read in reads} >= {1, 2, 3, 4}, reads
+    assert {call.placement.width for call in server.programs.calls.values()} == {None}
     for schedule in (((1, 2),), ((4, 2), (2, 1)), ((2, 2), (2, 1)), ((2, 5),), ((2, 0),)):
         with pytest.raises(ValueError):
             Speculative(block=4, schedule=schedule)
@@ -287,13 +316,11 @@ def test_a_reload_under_running_rows_draws_on_as_the_new_weights_read_all_before
     old = dataclasses.replace(old, sampling=dataclasses.replace(old.sampling, temperature=0.0))
     new = old.bind(initialized(old.model, jnp.ones((1, 4), jnp.int32), key=1))
     requests = [((*SHARED, 4, 5, 6), 20), ((*SHARED, 9), 20), ((5, 6), 20)]
-    server = Server.from_task(old, slots=2, capacity=64, admission=2, **options)
+    server = narrowing(Server.from_task(old, slots=2, capacity=64, admission=2, **options))
     tickets = submitted(server, requests)
     # Until the first prompt draws, each step that takes a piece of it compiled before the next step looks.
     while not tickets[0].tokens:
-        server.step()
-        if server.programs.behind is not None:
-            server.programs.behind[1].result()
+        stepped(server)
     server.reload(new.variables)
     before = [list(ticket.tokens) for ticket in tickets]
     # Over shared pages the second prompt waits for the first one's, and the third takes its slot.
@@ -488,6 +515,78 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
         policy = Sampling(eos_token_ids=(1, 2), stopping=(EndOfSequence(jnp.asarray([also], jnp.int32)),))
         with contextlib.nullcontext() if also == 1 else pytest.raises(ValueError):
             NativeRolloutServer(Server.from_task(task(policy), slots=2, capacity=128))
+
+
+def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
+    """A server built at its first load, a second thread loading a later version as the first still builds:
+    one server is built, and the later version is the one it serves and its draws report (row 19921)."""
+    import threading
+
+    from dew.inference.rollouts import NativeRolloutServer
+
+    lone, building, built = task(Sampling(temperature=0.0)), threading.Event(), []
+
+    def build(variables, version):
+        building.set()
+        built.append(version)
+        threading.Event().wait(0.5)  # The second load begins meanwhile.
+        return Server.from_task(lone.bind(variables), slots=1, capacity=128)
+
+    server = NativeRolloutServer.deferred(build, lone.sampling)
+    first = threading.Thread(target=server.load, args=(lone.variables, 0))
+    first.start()
+    try:
+        assert building.wait(60)
+        server.load(lone.variables, 1)
+        first.join(60)
+        assert (built, server.version) == ([0], 1)
+        assert server.submit((1, 2, 3), 2, key=0).result(timeout=120).version == 1
+    finally:
+        server.close()
+
+
+def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
+    """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
+    first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
+    no rollout of either refused by its prompt source. So does a long prompt whose slot it had, its pieces
+    still prefilling as the weights load, which prefills again under them (row 19887)."""
+    import time
+
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.objectives.rl.sessions import Status, Task
+    from dew.objectives.rl.sources import PromptSource
+
+    lone = task(Sampling(temperature=0.0))
+    inner = Server.from_task(lone, slots=1, capacity=128)
+    server = NativeRolloutServer(inner)
+    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=96)
+    try:
+        rollouts = source.submit(Task("both", {"prompt": (1, 2, 3), "record": PromptRecord()}), 2, version=0,
+                                 key=jax.random.key(0))
+        while inner.steps < 2:
+            time.sleep(0.001)
+        server.load(lone.variables, 1)
+        assert [source.oldest_version(rollout) for rollout in rollouts] == [0, None]
+        sessions = [rollout.result() for rollout in rollouts]
+    finally:
+        source.close()
+        server.close()
+    assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
+    assert [call.version for session in sessions for call in session.calls] == [0, 1]
+
+    lone = task(Sampling(temperature=0.0), 1024)
+    inner = Server.from_task(lone, slots=1, capacity=1024, chunk=2)
+    server = NativeRolloutServer(inner)
+    try:
+        draw = server.submit([1 + at % 9 for at in range(800)], 2, key=1)
+        while inner.steps < 2:
+            time.sleep(0.001)
+        server.load(lone.variables, 1)
+        assert server.drawing_version(draw) is None
+        assert draw.result().version == 1
+    finally:
+        server.close()
 
 
 # --- the weights a server draws with ------------------------------------------------------------------------
@@ -732,6 +831,34 @@ def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(c
         measured_task(measured_decoder()), requests, f"served arithmetic: a quantized cache, {cell}",
         serving={"slots": 2, "capacity": 64, **serving}, budget=8, seeds=marked_seeds(request), hits=hits)
 
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("spec", [MeshSpec(tensor=2), MeshSpec(fsdp=2)], ids=["tensor", "fsdp"])
+def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_keys(spec):
+    """A server over FP8 pages on a two-device mesh types its rows' states as it starts
+    (`serving_kernel.admitted_types`), tracing a prefill whose attention asks the paged selector for an H100's
+    launch under the server's mesh, its axis automatic: the template takes the step, its split walks' merge
+    priced there with no mesh in context (`launches.priced_trace`), and the states are typed as on any
+    device. The merge's launch traced under the server's mesh was refused (`sharding.per_shard`), so no such
+    server started (row 19910)."""
+    from dew.inference.serving_kernel import admitted_types
+    from dew.nn.kernels import generation
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_layers=1, num_heads=4, num_kv_heads=2,
+                              head_dim=64, mlp_features=128, max_seq_len=4096, dtype="bfloat16")
+    bound = placed(TextGeneration(model, initialized(model), sampling=GREEDY), spec.build(jax.devices()[:2]))
+    server = Server.from_task(bound, slots=2, capacity=4096, cache=PagedKV(
+        layout=KVCache(page_size=64, quantized="float8_e4m3fn")))
+    programs = server.programs
+    # Inside the server's context, which holds the devices its programs were made for.
+    with programs.context(), generation.assumed("sm90"), generation.routes() as routes:
+        types = admitted_types(server.model, server.variables, server.pad_id,
+                               programs.blank(programs.sizes.share, 1, ()), programs.rows.placement,
+                               server.progress)
+    assert types == programs.types
+    assert {route.kernel for route in routes
+            if route.choice is generation.Choice.PAGED_DECODE} == {"template"}, routes
 
 @pytest.mark.mesh(devices=4)
 def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():

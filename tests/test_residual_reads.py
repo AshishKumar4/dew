@@ -1283,11 +1283,17 @@ def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_nam
     _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
     """An adapted read of one token on an H100, a decode step's, launches no template product: its departure
     is XLA's, formed in its adapters' reduction (`attention_residuals._under_a_tile`: the shift's launch
     padded every source and side to its tile's rows, three launches a read of a looped decode's step). A
-    read of a tile's tokens keeps the launch, as does one token's where the grouped launches are named."""
+    read of a tile's tokens keeps the launch, as does one token's where the grouped launches are named. Its
+    tokens are those each shard of its map holds (`mixed_sources.shard_rows`): two rows of 8 over an Auto
+    data axis of two are 8 a shard, no launch, where the whole 16 launched one (row 19845)."""
+    from jax.sharding import AxisType, Mesh
+
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
     width, knots, rank = 128, 2, 8
@@ -1296,8 +1302,8 @@ def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
                         jax.ShapeDtypeStruct((knots, width, rank), jnp.float32),
                         jax.ShapeDtypeStruct((knots, rank, width), jnp.float32))
 
-    def launches(tokens, **named):
-        values = tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(3))
+    def launches(tokens, rows=1, **named):
+        values = tuple(jax.ShapeDtypeStruct((rows, tokens, width), jnp.bfloat16) for _ in range(3))
         with generation.assumed("sm90"), generation.chosen(**named), tuning.seen() as launched:
             jax.eval_shape(lambda values, at, tables: anchored_departure(
                 values, (1.0, 0.5, 0.5), at, tables, norm_eps=1e-6, state=values[0]),
@@ -1306,6 +1312,9 @@ def test_a_decode_steps_adapted_read_launches_no_tile_its_token_does_not_fill():
 
     assert not launches(1)
     assert launches(16) and launches(1, grouped_matmul="mosaic")
+    mesh = Mesh(np.array(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        assert not launches(8, rows=2) and launches(16, rows=2)
 
 
 def test_an_adapted_mixtures_read_by_each_tokens_time_shifts_on_a_tpus_launch_as_one_group():

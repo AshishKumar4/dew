@@ -7,6 +7,34 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- Models whose attention adds a relative position bias (Inkling 2) read each row's cached keys and values in
+  place on a GPU. Every decoded token copied every layer's whole cache, and admitting 64 prompts of 512 tokens
+  into a cache of 4096 asked for 48 GiB to index the bias.
+- A GPU server whose heads split over devices runs its mixed and speculative steps a device at a time. Models of
+  plain attention took a launch there that raises on a split mesh.
+- A program that ends while a server still compiles a step behind the ones it runs waits for that compile to
+  finish. The compile failed with `cannot schedule new futures`, which the exit logged.
+- A load whose weights fill most of a GPU no longer runs out of memory as it stacks its layers: every layer
+  leaves the device before the first stack is placed, where each run's left gaps no stack fitted. The host
+  holds the stacked layers meanwhile, so it needs room for nearly all the weights.
+- A server whose step moves a weight before its kernels read it compiles its later steps of that kind once.
+  It compiled each of them twice and threw the first away. Its warning names the instruction that moves the
+  weight.
+- Generation and serving hold each run of like layers in a step's program once, where every step held every
+  layer apart, so the program a server compiles grows with the pattern that repeats and not with the depth.
+  This covers weights `dew.pipeline` or `from_run` loads, and host arrays. Weights handed in on a device keep
+  running a layer at a time, since stacking them would hold them twice. `dew.kernels.use(layer_scan="plain")`
+  compiles every layer apart as before; training is unchanged.
+- Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
+  weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
+  its budget's end.
+- A rollout draw that has not begun when new weights load, behind other requests or in Dew's own server,
+  reports the version that drew it. It reported the one it was submitted under, so an asynchronous scheduler
+  could replace a fresh rollout as stale. A load waits until its engine has every draw sent before it, and for
+  a load another thread began. Once a push of weights has failed, no draw is sent until one succeeds. A rollout
+  still running is stale by the weights that drew its first call too. A session source of your own may state
+  their version (`oldest_version`), and a rollout server of your own a pending draw's (`drawing_version`);
+  without them a rollout counts from the version it was submitted under.
 - A served request names the conversation or agent it goes on (`Server.submit(session_id=...)`): the prefix
   pages its requests read and wrote stay, on the device and in the host tier, after every other's, until
   `Server.close_session`, or `PagedKV(session_ttl=...)` seconds with no request. `Server.sleep_session` moves
@@ -30,6 +58,23 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - A cold server on a device that states its memory compiles the one step that takes its first prompts, where it
   compiled two smaller ones first to judge its room by. Later, a prompt whose own step is not compiled yet runs
   at once in a compiled one, padded to its width or in pieces of it.
+- A server that prefills on a mesh of its own compiles its prefills beside its steps, and traces its model once
+  for each. It compiled them one after another, and traced the model again at each size of an admission for the
+  shapes of the rows it leaves.
+- A server compiles a step for fewer rows, shorter rows, or another number or width of prompts only once
+  running a larger one in its place has cost as long as the compile takes. It compiled each size as its traffic
+  first came to it, every product of the three. `Server.prepare` compiles the steps your prompts would
+  otherwise wait for, not every size they could run in.
+- A speculative server's step wider than `Speculative.schedule` gives its rows, run while the narrower one
+  compiles, feeds each no more than the schedule does. It drafted the plan's whole block.
+- A session put to sleep (`Server.sleep_session`) gives its idle pages up at once: a request seated beside it
+  took other prefixes' first. Over several processes a server waited for a page's copy to the host it took to
+  have landed.
+- A speculative block's program holds each prediction depth, or the loop's passes that draft, once, however
+  many tokens it drafts. It held one for every token drafted, each traced and compiled apart. A block copies no
+  drafted layer's keys and values to keep them as they were before the draft.
+- A served speculative block checks its drafts over the cache where it lies. Each layer copied every row's pages
+  first, and sorted their slots to find what each draft reads.
 - A Markov block drafter reads its target's head twice a block, for the block's places and for its own head's
   rows, where it read it again for each token drafted.
 - A checkpoint lands where an update commits. With `accumulation` above one, or an optimizer that holds updates
@@ -78,10 +123,6 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   on the first pass alone; each later pass reads that choice over keys and values of its own and runs no
   indexer. It approximates the loop that chooses on every pass, and computes the same where no query sees more
   keys than its layer's budget.
-||||||| base
-- `Loop.share_selection` has a looped block's QSA layers choose the keys their queries read on the first pass
-  alone, every later pass reading that choice over keys and values of its own. It is off by default: it
-  computes what the loop computes where a query sees no more than its budget, and approximates it past that.
 - A decision task whose rows lie in blocks (`block_bidirectional` attention) reads a request's state once for
   all its questions, where it read it once a question: the shared part ends where the question's block begins,
   and each question's own part is a block of its own. A run trains such rows a question a row, as it did,
@@ -92,10 +133,6 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   backbone's of every pass, so the next request over one of them runs its questions alone.
 - A looped decision model whose exit gate pools whole rows (`Loop.exit_by='row'`) lays its requests a question
   a row; a request of several questions over one state failed as its pass ran.
-||||||| base
-- `Loop.share_selection` has a looped block's QSA layers choose the keys their queries read on the first pass
-  alone, every later pass reading that choice over keys and values of its own. It is off by default: it
-  computes what the loop computes where a query sees no more than its budget, and approximates it past that.
 - `examples/serve_decisions.py` takes the pass shapes to compile (`--batch-options`, `--batch-lengths`,
   `--batch-counts`), `--ahead` to compile them before it listens, `--passes`, `--confidence-exit` with
   `--exit-after`, `--shared-state`, `--kept-parts` and `--quantization mxfp8`. It pads a run's passes to the

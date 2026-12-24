@@ -409,8 +409,9 @@ class Host:
     """How long a loading worker takes to start here, in seconds; measured on this process's host where
     None (`worker_start`)."""
     worker_bytes: int | None = None
-    """The bytes a loading worker holds alone before it holds a batch; measured on this process's host where
-    None (`worker_start`)."""
+    """The bytes a loading worker holds alone before it holds a batch; where None, measured on this process's
+    host, at the least importing alone (`worker_start`), then of a read's first real worker once it has read
+    (`dew.data.workers.first_worker_bytes`)."""
 
     @property
     def started(self) -> float:
@@ -419,7 +420,8 @@ class Host:
 
     @property
     def worker_held(self) -> int:
-        """A loading worker's own bytes here, as stated or as this process's host measures them."""
+        """A loading worker's own bytes here, as stated or, at the least, as this process's host measures
+        them importing alone (`worker_start`)."""
         return worker_start()[1] if self.worker_bytes is None else self.worker_bytes
 
     @classmethod
@@ -544,7 +546,9 @@ class Loading:
         the read, times the `batches` the run reads (its planned steps), over a worker's start there
         (`Host.started`), at most as many as the CPUs and the memory hold. A short run, one whose batches
         take no Python to speak of, or one whose length nothing states (None), which no measure shows they
-        pay for, reads in the process. No sizing runs the main module again (`worker_start`).
+        pay for, reads in the process, as does one the least a worker holds fits none of; no sizing runs the
+        main module again (`worker_start` imports alone). The reader that owns the read's workers starts its
+        first, a real one, as it opens, and keeps the rest to its bytes once it has read (`fitted`).
 
         Each worker holds as many batches ahead (`worker_buffer`, where none is asked) as its slowest
         sampled batch takes mean ones to make (`_ahead`), within the memory its share of the budget
@@ -585,9 +589,11 @@ class Loading:
         budget = host.memory // 2 if self.ram_budget_mb is None else self.ram_budget_mb * 2**20
         read_buffer = min(self.read_buffer, budget // read)
         ahead = WORKER_BUFFER if self.worker_buffer is None else self.worker_buffer
+        # A worker's own bytes at the least (stated, or measured importing alone), which no real worker's are
+        # under: a read the floor fits no worker of, or no worker pays for, starts none.
         process = host.worker_held if batches is not None and cpus else WORKER_PROCESS_BYTES
-        held = process + ahead * batch + read_buffer * read
-        workers = 0 if batches is None else max(0, min(cpus, budget // held))
+        buffers = ahead * batch + read_buffer * read
+        workers = 0 if batches is None else max(0, min(cpus, budget // (process + buffers)))
         if workers and batches is not None and (started := host.started) > 0:
             # W workers started one after another, then reading P seconds of Python a batch over B batches,
             # cost W + R / W starts where the run waits on them, R = B * P / start: least at the integer
@@ -604,7 +610,8 @@ class Loading:
         _log.info("automatic loading reads in %d workers holding %d reads and %d batches ahead, sized for %d "
                   "CPUs and %.2f GiB", workers, read_buffer, ahead, host.cpus, budget / 2**30)
         sized = Sized(sampled=len(sampled), python=python, slowest=slowest, batch_bytes=batch, cpus=host.cpus,
-                      budget=budget, batches=batches)
+                      budget=budget, batches=batches, worker_bytes=process,
+                      buffers=ahead * batch + read_buffer * read, stated=host.worker_bytes is not None)
         return dataclasses.replace(self, workers=workers, read_buffer=read_buffer, worker_buffer=ahead,
                                    sized=sized)
 
@@ -619,6 +626,19 @@ class Loading:
             return self
         kept = min(self.worker_count, math.ceil(self.sized.python / step) + 1)
         return self if kept == self.worker_count else dataclasses.replace(self, workers=kept)
+
+    def fitted(self, held: int) -> Loading:
+        """These settings with automatic workers (`sized`) kept to as many as the memory holds of `held` bytes
+        each, a read's first real worker's once it has read (`dew.data.workers.first_worker_bytes`: its main
+        module run as Grain runs it, its module tables and the corpus it reads among them, rows 19872, 19891),
+        beside each worker's buffers, none where it holds none (19892); measured by the reader that owns the
+        pool as it opens, not as the read compiles, where a script's module scope compiling it runs again in
+        the worker (row 19916)."""
+        if self.sized is None or not self.worker_count:
+            return self
+        sized = dataclasses.replace(self.sized, worker_bytes=held, stated=True)
+        workers = min(self.worker_count, sized.budget // (held + sized.buffers))
+        return dataclasses.replace(self, workers=workers, sized=sized)
 
     def unsized(self) -> Loading:
         """This loading for a read automatic loading sizes nothing for, a pass that is no run's training

@@ -416,6 +416,22 @@ def test_a_pool_refuses_serving_from_one_processs_engine_before_it_compiles(tmp_
 
 
 @pytest.mark.distributed
+def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_together(tmp_path):
+    """A decision server over weights two processes hold keeps one shared part a process (`kept_parts`),
+    each process asking over its states in its own order, so the second and third passes find one process's
+    part held and the other's not: both fill together, every pass computing each process's own part, and
+    each answers as a server keeping none does (row 19871: a pool's server kept none)."""
+    from reference_error import assert_rows_near
+
+    reports = run_pool("served_kept_parts", tmp_path, 2, timeout=300,
+                       script=Path(__file__).with_name("serving_pool_worker.py"))
+    for report in reports:
+        assert report["computed"] == [1, 2, 3], report
+        for numbers, alone in zip(report["numbers"], report["alone"], strict=True):
+            assert_rows_near(np.asarray(numbers), np.asarray(alone), "kept", scaled=1e-5)
+
+
+@pytest.mark.distributed
 def test_a_pool_draws_its_rollouts_ahead_from_one_server_it_steps_together(tmp_path):
     """A GRPO run over two processes whose rollouts are served (`RolloutScheduler.served`) draws them from
     one server over both processes' devices, which every process steps together on its run's own thread
@@ -617,10 +633,13 @@ def test_a_metric_reads_the_host_fields_of_every_process_share(tmp_path):
 @pytest.mark.distributed
 def test_a_depth_one_processs_evaluate_reports_alone_is_finalized_by_every_process(tmp_path):
     """`tests/test_whole_validation.py`'s pass whose host `evaluate` reports a depth on the last of a pool of
-    two alone, each process scoring its own devices' batch: both meet the depth's finalizing agreements
-    and end the pass, the root scoring its own rows (row 19827: the last process alone walked into them)."""
+    two alone, with its loss, each process scoring its own devices' batch: both meet the depth's finalizing
+    agreements and its loss's read home and end the pass, the root scoring its own rows and loss (rows 19827,
+    19918: the last process alone walked into them)."""
     reports = run_pool("host_depths", tmp_path / "out", 2)
-    assert "val/rows" in reports[0]["scores"] and "val/pass_3/rows" not in reports[0]["scores"], reports
+    scores = reports[0]["scores"]
+    assert "val/rows" in scores and "val/loss" in scores, reports
+    assert not any("pass_3" in name for name in scores), reports
 
 
 # --------------------------------------------------------------------------

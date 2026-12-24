@@ -1,13 +1,13 @@
 """Every script under tools/ type-checked by pyright in the environment it runs in (row 7933).
 
-A tool runs in Dew's own environment unless it names the reference releases it records against: a module-level
-`COHORTS` (tools/reference_releases.py's RELEASES names: one or a list, run in together, or a mapping of the
-tool's variants to them, each variant run in its own), or a PEP 723 header, which `uv run` reads
-(tools/xla_protos.py). Each cohort set's tools are checked in a virtual environment holding exactly
-its pins, built here by uv and kept under `ENVIRONMENTS` by its pins' digest, so a reference library's types
-are its own release's: with its import unresolved, pyright reads its every use as Unknown and finds none of
-the tool's errors. Cohorts run in together that pin one distribution at two releases make no one
-environment, and are refused: the tool is split into a file a cohort.
+A tool runs in Dew's own environment unless it names the reference releases it records against: a
+module-level `COHORTS` (tools/reference_releases.py's RELEASES names: one or a list, run in together, or a
+mapping of the tool's variants to them, each variant run in its own), or a PEP 723 header, which `uv run`
+reads (tools/xla_protos.py). Each cohort set's tools are checked in a virtual environment holding exactly its
+pins (`made`), so a reference library's types are its own release's: with its import unresolved, pyright
+reads its every use as Unknown and finds none of the tool's errors. Cohorts run in together that pin one
+distribution at two releases make no one environment, and are refused: the tool is split into a file a
+cohort.
 
 A tool's verdict is kept by its key (`key`): pyright's release and configuration, the stubs, its environment's
 pins and the code of every module it imports from the checkout, followed through their own imports
@@ -46,7 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYRIGHT = "pyright@1.1.406"
 """The release tools/check_gates' pyright gate runs, so both read types alike."""
 ENVIRONMENTS = Path(".venv-tools")
-"""Each cohort set's environment, `<digest>` under it, made once and read by every run after."""
+"""This checkout's side of each cohort set's environment, `<digest>` under it, read by every run after."""
 DEW = "dew"
 """The environment of a tool that names no cohort: Dew's own, locks/cpu.txt's."""
 STORE = "tools-types"
@@ -247,36 +247,26 @@ published."""
 
 
 def made(requirements: list[str]) -> Path:
-    """The interpreter of the environment holding `requirements` over Dew's own (`beneath`), made
-    once under `ENVIRONMENTS` by their digest (a torch from its CPU index, a CUDA extension's build skipped,
-    as pyright reads only its Python); a failed install raises CalledProcessError. A repository pin (`SOURCE`)
-    is never built: it is fetched at its commit beside the environment and put on its path by a .pth file,
-    as its site puts the checkout on its worker's path, which pyright reads as the environment's own; its
-    own dependencies are the cohort's other pins."""
+    """The interpreter of the environment holding `requirements` over Dew's own (`beneath`), under
+    `ENVIRONMENTS` by their digest: a path file alone, its releases installed once a machine (`installed`). A
+    repository pin (`SOURCE`) is never built: it is fetched at its commit beside the environment and put on
+    its path, as its site puts the checkout on its worker's path, which pyright reads as the environment's
+    own; its own dependencies are the cohort's other pins. A failed install raises CalledProcessError."""
     where = ROOT / ENVIRONMENTS / hashlib.sha256(json.dumps(requirements).encode()).hexdigest()[:16]
     python = where / "bin" / "python"
-    # The pins alone do not identify an overlay: .pth and beneath point at absolute checkout/install paths.
-    # The same physical worker slot can next be mounted below a different environment root.
+    where.parent.mkdir(exist_ok=True)
+    releases = installed([each for each in requirements if not SOURCE.match(each)], where)
+    # The pins alone do not identify an overlay: its path file and `beneath` name absolute checkout/install
+    # paths. The same physical worker slot can next be mounted below a different environment root.
     marker = where / "made"
-    identity = json.dumps([str(ROOT), sysconfig.get_paths()["purelib"], requirements])
+    identity = json.dumps([str(ROOT), sysconfig.get_paths()["purelib"], str(releases), requirements])
     if python.is_file() and marker.is_file() and marker.read_text() == identity:
         return python
     subprocess.run(["uv", "venv", "--quiet", "--clear", "--python", PYTHON, str(where)], check=True)
-    released = [each for each in requirements if not SOURCE.match(each)]
-    if released:
-        # The pins are the versions the reference's environment held, over what a release of them declares
-        # (Kimi K3's: compressed-tensors 0.17.1, which declares torch>=2.10, beside torch 2.8.0).
-        (where / "pins.txt").write_text("".join(f"{each}\n" for each in released))
-        subprocess.run(["uv", "pip", "install", "--quiet", "--python", str(python), "--extra-index-url",
-                        TORCH_CPU, "--index-strategy", "unsafe-best-match", "--override",
-                        str(where / "pins.txt"), *released], check=True, env={**os.environ, **SKIPPED_BUILDS})
-    purelib = "import sysconfig; print(sysconfig.get_paths()['purelib'])"
-    site = subprocess.run([str(python), "-c", purelib], capture_output=True, text=True,
-                          check=True).stdout.strip()
-    # One .pth, read after the environment's own packages, its lines in order: each repository pin's checkout
-    # (a src layout's packages under its src/, as an editable install puts them on the path), then Dew's
-    # environment beneath them all (`beneath`).
-    paths = []
+    site = purelib(python)
+    # One path file, its lines in order: the releases, each repository pin's checkout (a src layout's packages
+    # under its src/, as an editable install puts them on the path), then Dew's environment beneath them all.
+    paths = [] if releases is None else [releases]
     for source in filter(None, map(SOURCE.match, requirements)):
         checkout = where / "sources" / source["name"]
         # Its Python alone, as pyright reads no other file: a sparse checkout of a blobless fetch, so a
@@ -290,10 +280,37 @@ def made(requirements: list[str]) -> Path:
                         "origin", source["sha"]], check=True)
         subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "FETCH_HEAD"], check=True)
         paths.append(checkout / "src" if (checkout / "src").is_dir() else checkout)
-    paths.append(beneath(Path(site), where / "beneath"))
-    Path(site, "_tool_types.pth").write_text("".join(f"{path}\n" for path in paths))
+    paths.append(beneath(releases or site, where / "beneath"))
+    (site / "_tool_types.pth").write_text("".join(f"{path}\n" for path in paths))
     marker.write_text(identity)
     return python
+
+
+def installed(released: list[str], where: Path) -> Path | None:
+    """The packages of `released`, installed over Dew's Python once a machine (tools/environments.py's
+    `reference`, in Dew's cache), or None where there are none: torch from its CPU index and a CUDA
+    extension's build skipped, as pyright reads only their Python. In the checkout `where` is in, uv could
+    not link its cache's files, a CI task's checkout and home being two mounts, and copied them whole: 25
+    environments in each of a node's 31 checkouts filled 700 GB of its disk (2026-12-24)."""
+    if not released:
+        return None
+    # The pins are the versions the reference's environment held, over what a release of them declares (Kimi
+    # K3's: compressed-tensors 0.17.1, which declares torch>=2.10, beside torch 2.8.0).
+    pins = where.with_name(f"{where.name}-pins.txt")
+    pins.write_text("".join(f"{each}\n" for each in released))
+    python = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("environments.py")), "--reference", "tool-types",
+         "--python", PYTHON, "--", "--extra-index-url", TORCH_CPU, "--index-strategy", "unsafe-best-match",
+         "--override", str(pins), *released],
+        stdout=subprocess.PIPE, text=True, check=True, env={**os.environ, **SKIPPED_BUILDS}).stdout.strip()
+    return purelib(Path(python))
+
+
+def purelib(python: Path) -> Path:
+    """Where interpreter `python`'s environment holds its packages."""
+    asked = "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+    return Path(subprocess.run([str(python), "-c", asked], capture_output=True, text=True,
+                               check=True).stdout.strip())
 
 
 def beneath(site: Path, where: Path) -> Path:

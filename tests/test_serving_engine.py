@@ -697,12 +697,15 @@ def test_a_thread_that_serves_is_given_pythons_lock_soon_while_programs_compile_
 
 
 ENDS = """
-import contextlib, json, time
+import contextlib, json, threading
+from concurrent.futures import ThreadPoolExecutor
 from dew.inference.engine import compiled_behind
 
 def compiling():
-    time.sleep(1.0)
-    print(json.dumps("compiled"), flush=True)
+    # The main thread is ending by now: the launches certified beside a trace go to a pool of their own.
+    threading.main_thread().join(1.0)
+    with ThreadPoolExecutor(1) as pool:
+        print(json.dumps(pool.submit(lambda: "compiled").result()), flush=True)
 
 compiled_behind(contextlib.nullcontext, compiling, name="behind")
 """
@@ -710,8 +713,33 @@ compiled_behind(contextlib.nullcontext, compiling, name="behind")
 
 def test_a_program_ending_waits_for_what_it_compiles_behind():
     """A program that ends with programs still compiling behind its steps (`compiled_behind`) exits once they
-    end, and cleanly: a thread still inside XLA as Python finalizes aborts the process."""
+    end, and cleanly: a thread still inside XLA as Python finalizes aborts the process, and one whose compile
+    submits to a thread pool still may (`finish_at_exit`), where Python had closed every pool first."""
     assert fresh(ENDS) == "compiled"
+
+
+SERVES = """
+import json, threading
+from dew.inference import Engine, ScoringServer
+from test_serving_engine import Named, weights
+
+server = ScoringServer(Named("a"), weights(1.0))
+engine = Engine(server)
+engine.start()
+
+def asks():
+    threading.main_thread().join()
+    print(json.dumps(server.submit("ab").result(60)), flush=True)
+
+threading.Thread(target=asks).start()
+"""
+
+
+def test_a_program_ending_serves_the_clients_it_left_running():
+    """A program whose main thread returns with a client on another thread, which asks its engine after that:
+    Python waits for the client, and the engine answers it before the program's end stops it
+    (`stop_at_exit`)."""
+    assert fresh(SERVES) == ["a", "a", "ab", 1.0]
 
 
 def test_a_warm_up_behind_that_fails_raises_from_run_and_a_failed_step_leaves_it_settled():

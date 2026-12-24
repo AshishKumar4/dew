@@ -157,6 +157,10 @@ def bound_replays(admission: Admission | None):
 
 
 def candidate(op, bucket, config):
+    """`op`'s launch at `config` over the shapes `bucket` keys it by, traced with no mesh in context
+    (`launches.priced_trace`). A plan reads a stored pick under its caller's mesh and the launch reads it
+    again inside the map that runs it: both fingerprint one program."""
+    from dew.nn.kernels import launches
     from dew.nn.kernels.templates import report
 
     configured = op.replace(config=config)
@@ -169,7 +173,7 @@ def candidate(op, bucket, config):
     with generation.probing(), refusals.unblocked():
         # Trace the complete configured launch, including rewalks, deferred hooks and pulled products,
         # not merely the hook's nominal tile or the name carried by its kernel.
-        return jax.make_jaxpr(report.reversed_run(run) if op.pulled else run)(*specs)
+        return launches.priced_trace(report.reversed_run(run) if op.pulled else run, *specs)
 
 
 def _captures_tracer(body):

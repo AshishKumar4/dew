@@ -511,6 +511,7 @@ def mode_refused_server(args) -> dict:
     import jax
     import pytest
     from model_support import initialized, serving_task
+    from serving_support import narrowing
     from test_serving_room import admits, refused_for_memory, sizes_run
 
     from dew.inference.loading import place
@@ -541,8 +542,9 @@ def mode_refused_server(args) -> dict:
         if rank == processes - 1:
             refused_for_memory(patch, lambda lowered: any(
                 admits(lowered, 2 * processes, width) for width in (64, 128)))
-        server = Server.from_task(bound, slots=2 * processes, capacity=192,
-                                  prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None)
+        server = narrowing(Server.from_task(
+            bound, slots=2 * processes, capacity=192,
+            prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None))
         server.prepare([40, 100])
         held, refused = (sorted((size.rows, size.piece.width) for size in sizes) for sizes in (
             [size for size, steps in server.programs.over.admits.items() if steps],

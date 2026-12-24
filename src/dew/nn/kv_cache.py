@@ -71,9 +71,10 @@ from dew.nn.paged_entries import (
 from dew.nn.precision import declares_fp32_products
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import manual_map, sequence_shards
+from dew.nn.sharding import automatic_axes, manual_map, sequence_shards
 
 if TYPE_CHECKING:
+    from dew.nn.attention_terms import RelativeTerms
     from dew.nn.inputs import Admitted
 
 _log = logging.getLogger(__name__)
@@ -1383,11 +1384,12 @@ class KVStore:
     def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
         """Whether the fast mixed work list reads this cache for `query`: its rows' keys as the template reads
         them (`_template_reads`), a paged pool's pages each whole tiles or tiles of whole pages
-        (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on."""
+        (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on, no mesh axis left to XLA to
+        split them around its one launch (`sharding.per_shard`)."""
         from dew.nn.kernels.templates import attention as template, attention_mosaic_program
 
         pool = self._get(self.payloads[0][0])
-        if not (template.on_gpu() and decode_attention.fast_form()
+        if not (template.on_gpu() and decode_attention.fast_form() and not automatic_axes()
                 and _template_reads(query.dtype, pool.dtype, self.layout.quantized)):
             return False
         if self.layout.page_size is None:
@@ -1400,20 +1402,20 @@ class KVStore:
                          named='auto', rows=query.shape[0], queries=query.shape[1], keys=self.keys_read)
         return PAGED.kernel('template').refused(case) is None
 
-    def attend_rows(self, query: jax.Array, spans, sources: jax.Array, softcap: float | None,
-                    sinks: jax.Array | None = None) -> jax.Array:
+    def attend_rows(self, query: jax.Array, spans, sources: jax.Array | None, softcap: float | None,
+                    sinks: jax.Array | None = None, bias: RelativeTerms | None = None) -> jax.Array:
         """`query` `[B, T, H, D]` through the attention template's decode over this cache's rows
-        (`attends_rows`):
-        batch row `b` over row `sources[b]`'s keys under `spans` (`attention.KeySpans`), read where they
-        lie: a dense cache's rows by `sources`, a paged pool's by those rows' tables, each query head from
-        its sink's value-free logit where the layer has `sinks` `[H]`. One call over a serving step's work
-        list (ledger 3623)."""
+        (`attends_rows`): batch row `b` over row `sources[b]`'s keys, its own where None, under `spans`
+        (`attention.KeySpans`), read where they lie: a dense cache's rows by `sources`, a paged pool's by
+        their tables, each query head from its sink's value-free logit where the layer has `sinks` (`[H]`, or
+        each query's own `[B, T, H]`), its logits plus the relative `bias` of `query` at its slots where it
+        has one (`RelativeTerms.sides`). One call over a serving step's work list (ledger 3623)."""
         from dew.nn.kernels.templates import attention as template, attention_decode
 
         initial = None if sinks is None else template.sinks(sinks, query.shape[0], query.shape[1],
                                                              self._value_width())
-        hooks = template.Hooks(score=Hook(None if softcap is None else template.Capped(softcap)),
-                               initial=initial)
+        hooks = template.Hooks(score=template.biased(None if softcap is None else template.Capped(softcap),
+                                                     () if bias is None else bias.sides()), initial=initial)
         interpret = generation.placed_platform() != "gpu"
         pools = [self._get(name) for name, _ in self.payloads]
         # A quantized cache's codes read as they lie, dequantized in the walk by their scales (`scale_shape`):
@@ -1425,7 +1427,9 @@ class KVStore:
             keys, values = (pools[0], pools[-1]) if held is not None else self.read()
             return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
                                            sources=sources, scales=held)
-        table = self._absolute(self._table())[sources]
+        table = self._absolute(self._table())
+        if sources is not None:
+            table = table[sources]
         # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
         scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
         return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
