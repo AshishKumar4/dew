@@ -72,7 +72,7 @@ from jaxlib import xla_client
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
-from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
+from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory
 from dew._records import JSON, boolean, record
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
@@ -254,12 +254,14 @@ class Executable:
     def loaded(self, devices: Sequence) -> jax.stages.Compiled:
         """The executable, loaded onto `devices` (the ones it was compiled for, which its loader checks:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
-        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`)."""
+        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`). Devices with no memory
+        for it refuse it as they do one compiled (`compiling.OutOfDeviceMemory`)."""
         with measured("deserialized"):
             _wheel_targets_registered()
             in_tree, out_tree = self.trees
-            loaded = serialize_executable.deserialize_and_load(
-                self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
+            with compiling.refusals_told(devices):
+                loaded = serialize_executable.deserialize_and_load(
+                    self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
         communicators.admit(loaded)
         return loaded
 
@@ -830,19 +832,26 @@ class BuildTarget:
     """The mapped TPU compiler identity (`dew._builds.tpu_compiler_identity`) a TPU build compiled under,
     enforced at `BuildTarget.differences` across every executable load boundary (`loaded`, `taken`, `taking`,
     `runnable`, `pretrace_admits`; row 18876). None for non-TPU builds or unsealed legacy files."""
+    compiler: str = "xla"
+    """What compiled the programs (`compiler_of`): 'xla', any of XLA's backends, or 'rime', Rime's PJRT
+    plugin (`RIME_PLATFORMS`), which serializes executables of its own. A CUDA GPU's programs read the same
+    generation under both, so this alone keeps one's executables from the other's loader. A file an earlier
+    Dew saved, which states none, was XLA's: the class's default reads for it."""
 
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
               topology: bytes | None = None, chips: str | None = None,
-              device_kind: str | None = None, require_tpu_compiler: bool = True) -> BuildTarget:
+              device_kind: str | None = None, require_tpu_compiler: bool = True,
+              compiler: str = "xla") -> BuildTarget:
         """The build for `devices` devices of the GPU `target` (its generation and multiprocessors), each
         holding the `memory` its plan states, over the serialized `topology` of a host's own GPUs where it
         was given one, under this process's JAX, jaxlib, computing XLA flags and host, and for a CUDA GPU
-        (one of a compute capability) its CUDA plugin and libraries: the one place a build's environment is
-        read. Publishing a new TPU build requires a verifiable `libtpu` compiler identity (row 18876)."""
+        (one of a compute capability) its CUDA plugin and libraries, compiled by `compiler` (`compiler_of` its
+        devices): the one place a build's environment is read. Publishing a new TPU build requires a
+        verifiable `libtpu` compiler identity (row 18876)."""
         cuda = capability(target.generation) is not None
-        compiler = tpu_compiler_identity() if tpu(target) else None
-        if require_tpu_compiler and tpu(target) and compiler is None:
+        tpu_compiler = tpu_compiler_identity() if tpu(target) else None
+        if require_tpu_compiler and tpu(target) and tpu_compiler is None:
             raise ValueError(f"cannot publish a {target.generation} TPU ahead-of-time build without "
                              "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
@@ -850,7 +859,7 @@ class BuildTarget:
                            computation_flags(), platform.machine(), memory,
                            plugin=plugin_builds() if cuda else "", libraries=cuda_libraries() if cuda else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
-                           device_kind=device_kind, tpu_compiler=compiler)
+                           device_kind=device_kind, tpu_compiler=tpu_compiler, compiler=compiler)
 
     @staticmethod
     def of(devices: Sequence) -> BuildTarget:
@@ -869,7 +878,8 @@ class BuildTarget:
         own = targets[0]
         # No topology: the attached GPUs' serialization differs call to call (`topology`).
         built = BuildTarget.built(own, len(devices), min(limits, default=None), chips=tpu_chips(devices),
-                                  device_kind=held_kind(devices), require_tpu_compiler=False)
+                                  device_kind=held_kind(devices), require_tpu_compiler=False,
+                                  compiler=compiler_of(devices))
         # A CPU's program is its host's code (`cpu`).
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
@@ -913,7 +923,7 @@ class BuildTarget:
         flags = tuple(span for span in self.flags if span.startswith("-"))
         libraries = {name: version for name, version in self.libraries if version is not None}
         return _stated.config_key(
-            "dew.ahead.build_target.v1",
+            "dew.ahead.build_target.v2",
             {
                 "generation": self.generation,
                 "multiprocessors": self.multiprocessors,
@@ -928,15 +938,21 @@ class BuildTarget:
                 "chips": self.chips,
                 "device_kind": self.device_kind,
                 "tpu_compiler": self.tpu_compiler,
+                "compiler": self.compiler,
             },
             "BuildTarget",
         )
 
     def own_devices(self) -> list:
         """This process's devices of the build's platform, which its loaders load onto and check (`held`):
-        the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs, else the
-        process's own."""
-        return jax.devices("cpu") if self.cpu is not None else jax.devices()
+        the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs; else those
+        of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's the process's
+        own, its CUDA backend's where that process's default is Rime's plugin, which holds both."""
+        if self.cpu is not None:
+            return jax.devices("cpu")
+        if self.compiler == "rime":
+            return jax.devices(RIME_PLATFORMS[0])
+        return jax.devices("cuda") if jax.default_backend() in RIME_PLATFORMS else jax.devices()
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` under this process's JAX, XLA flags and host are not
@@ -944,6 +960,12 @@ class BuildTarget:
         if differences := self.differences(BuildTarget.of(devices)):
             raise ValueError(f"these programs were compiled for another target than this process's: "
                              f"{'; '.join(differences)}")
+
+
+def compiler_of(devices: Sequence) -> str:
+    """What compiles programs for `devices` (`BuildTarget.compiler`): 'rime' on Rime's PJRT plugin
+    (`RIME_PLATFORMS`), else 'xla'."""
+    return "rime" if devices[0].platform in RIME_PLATFORMS else "xla"
 
 
 def tpu_chips(devices: Sequence) -> str | None:
@@ -1416,8 +1438,8 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     need = programs_need(gpus[0], [(executable.memory, 0, 0) for executable in built.values()])
     left = tuple(name for name, compiled in zip(programs, executables, strict=True)
                  if compiling.left_at_run(compiled))
-    return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind), built, tuned=tuned,
-                         at_run=left)
+    return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
+                         built, tuned=tuned, at_run=left)
 
 
 def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
@@ -2172,7 +2194,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
     except Unlowerable as refused:
         raise refused.refusing("step") from refused
     built = BuildTarget.built(target, len(devices), None, topology=topology, chips=tpu_chips(devices),
-                              device_kind=targeted.kind)
+                              device_kind=targeted.kind, compiler=compiler_of(devices))
     return _packaged(trainer, targeted, planned, starts, built, target, began)
 
 

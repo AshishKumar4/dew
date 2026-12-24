@@ -477,3 +477,21 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
     del left[2], left[4]
     told(kept)
     assert said("find") == ["left=[]"]
+
+
+def test_a_lint_shards_gates_run_beside_each_other_and_each_answers(tmp_path: Path) -> None:
+    """The lint shard's step runs its gates at once (each of two here waits until the other has begun) and
+    keeps each one's exit and output, in the shard's order."""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]
+    [script] = [step["run"] for step in jobs["lint-shard"]["steps"] if step.get("name") == "Run shard gates"]
+    laid(tmp_path, {".python-version": "3.12\n", "tools/check.sh": (
+        'touch "$2.began"\n'
+        'for _ in $(seq 100); do [ -e one.began ] && [ -e two.began ] && break; sleep 0.1; done\n'
+        '[ -e one.began ] && [ -e two.began ] || exit 9\n'
+        'echo "$2 read $BASE"; [ "$2" = one ] || exit 3\n')})
+    env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "INPUT_BASE": "abc", "INPUT_LINT_SCOPE": "",
+           "SHARD_NAME": "pair", "SHARD_GATES_JSON": '["one", "two"]', "SHARD_PYTHON": ""}
+    subprocess.run(["bash", "-c", script], cwd=tmp_path, check=True, env=env)
+    kept = json.loads((tmp_path / "shard-out/pair.json").read_text())
+    assert [(each["gate"], each["exit"], each["tail"]) for each in kept] == [
+        ("one", 0, "one read abc"), ("two", 3, "two read abc")]

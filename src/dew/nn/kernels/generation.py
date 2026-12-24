@@ -12,6 +12,7 @@ generations.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import enum
 import functools
@@ -47,15 +48,16 @@ _log = logging.getLogger(__name__)
 @dataclasses.dataclass(frozen=True)
 class Assumption:
     """The device `assumed` stands in for the default device's: its generation, its facts (`target`)
-    where it was given them, whether its kernels are `interpreted` on this process's platform, and whether
-    the program is compiled for any GPU of its generation (`portable`). Equal wherever the generation,
-    every fact and the modes are (`stated`), as JAX's trace key reads it, not by a target's identity or
-    its partial hash."""
+    where it was given them, whether its kernels are `interpreted` on this process's platform, whether
+    the program is compiled for any GPU of its generation (`portable`), and whether Rime's PJRT plugin
+    compiles it (`rime`), not XLA (`xla_lowers`). Equal wherever the generation, every fact and the modes
+    are (`stated`), as JAX's trace key reads it, not by a target's identity or its partial hash."""
     generation: str
     target: GpuTarget | None = dataclasses.field(default=None, compare=False, hash=False)
     facts: Hashable = None
     interpreted: bool = False
     portable: bool = False
+    rime: bool = False
 
 
 def assumption() -> Assumption | None:
@@ -68,7 +70,7 @@ def assumption() -> Assumption | None:
 
 @contextlib.contextmanager
 def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
-            portable: bool = False) -> Iterator[None]:
+            portable: bool = False, rime: bool = False) -> Iterator[None]:
     """Within the block, choose kernels as on a device of `generation` ('sm80'), whatever device this
     process has: `device_generation`, `bf16_dot_runs` and `triton_runs` answer for it, so every
     kernel choice and refusal acts as on that GPU while a step traces and lowers for one on
@@ -79,17 +81,18 @@ def assumed(generation: str | GpuTarget | None, *, interpreted: bool = False,
     (`interpreted_target`): an interpreted check of that device's route on a CPU. `portable`, the program
     is compiled for any GPU of the generation (a canonical target's compile-only devices,
     `compile_only_gpus`), not one host's own: a kernel whose compiled plan holds to its
-    GPU's model alone (cuDNN's) does not lower in it. None assumes nothing. JAX keys its trace and compile
+    GPU's model alone (cuDNN's) does not lower in it. `rime`, Rime's PJRT plugin compiles the program for
+    that generation (`xla_lowers` false), not XLA. None assumes nothing. JAX keys its trace and compile
     caches on the device assumed (`dew._cache.KERNEL_ASSUMED`), so a function jitted for one traces again
     for another."""
     from dew import _facts
 
     if isinstance(generation, GpuTarget):
         value = Assumption(generation.generation, generation, _facts.stated(generation), interpreted,
-                           portable)
+                           portable, rime)
     else:
         value = None if generation is None else Assumption(generation, interpreted=interpreted,
-                                                           portable=portable)
+                                                           portable=portable, rime=rime)
     with reassumed(value):
         yield
 
@@ -676,14 +679,16 @@ def device_generation() -> str:
     TPU v6e, and the platform's name otherwise; within `assumed`, the one it
     names. A call placed off the process's default backend (`placed_platform`),
     as a host-layout run's on a GPU host's CPU, takes its platform's name, so
-    every choice keyed on the target follows it there.
+    every choice keyed on the target follows it there; one placed on Rime's
+    plugin (`RIME_PLATFORMS`), its GPU's own whichever backend is the default, so
+    a CUDA process's arrays on Rime's plugin read their GPU's.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
     platform = placed_platform()
-    if platform != jax.default_backend() and (platform != 'gpu' or
-                                               jax.sharding.get_abstract_mesh().abstract_device is None):
+    if platform != jax.default_backend() and platform not in RIME_PLATFORMS and (
+            platform != 'gpu' or jax.sharding.get_abstract_mesh().abstract_device is None):
         return platform
     return _generation(placed_device())
 
@@ -1432,15 +1437,53 @@ def backend() -> str:
     return generation
 
 
+LOWERED_FOR: contextvars.ContextVar[str | None] = contextvars.ContextVar('LOWERED_FOR', default=None)
+"""The platform a branch traces for (`lowered_by_each`), whose compiler its kernels' choices are for in place
+of the placed platform's; None outside every such branch. A kernel's price states it
+(`options.price_context`), as the two compilers' kernels differ."""
+
+
+def lowered_by_each[**P, R](branch: Callable[P, R]) -> dict[str, Callable[P, R]]:
+    """`branch` for each platform of `CUDA_LOWERINGS`, as `jax.lax.platform_dependent` takes branches by name.
+    Where this process opened both XLA's CUDA backend and Rime's plugin, either may lower the call (arrays
+    committed to Rime's plugin in a CUDA process), so each platform's branch traces as its own compiler
+    lowers it (`xla_lowers`): Rime's chooses no kernel in XLA's languages, XLA's any. Elsewhere one branch,
+    which JAX joins for both (`on_cuda`): the placed platform's compiler is the only one."""
+    from jax._src import xla_bridge
+
+    if not set(CUDA_LOWERINGS) <= set(xla_bridge.backends()):
+        return dict.fromkeys(CUDA_LOWERINGS, branch)
+
+    def lowered_by(platform: str) -> Callable[P, R]:
+        @functools.wraps(branch)
+        def traced(*args: P.args, **kwargs: P.kwargs) -> R:
+            token = LOWERED_FOR.set(platform)
+            try:
+                return branch(*args, **kwargs)
+            finally:
+                LOWERED_FOR.reset(token)
+
+        return traced
+
+    return {platform: lowered_by(platform) for platform in CUDA_LOWERINGS}
+
+
+def _rime_lowers(platform: str | None) -> bool:
+    """Whether Rime's plugin compiles what a call traces where it is placed on `platform`: the platform its
+    branch traces for (`lowered_by_each`), else `platform`'s."""
+    return (LOWERED_FOR.get() or platform) in RIME_PLATFORMS
+
+
 def xla_lowers() -> bool:
     """Whether XLA compiles the programs a call traces into, and so lowers its kernel languages (Pallas's
     Mosaic GPU, Triton and TPU, cuDNN, CUTLASS): every backend's but Rime's PJRT plugin's (`RIME_PLATFORMS`),
     which compiles StableHLO itself and runs Rime's composites, within a non-interpreted `assumed` the
-    assumed target's, which XLA compiles for. A selector refuses a kernel of those languages where it does
-    not (`selection.Kernel`)."""
+    assumed target's, which XLA compiles for unless Rime's plugin is assumed to (`assumed`'s `rime`), and
+    within a platform's branch (`lowered_by_each`) that platform's. A selector refuses a kernel of those
+    languages where it does not (`selection.Kernel`)."""
     if (found := assumption()) is not None and not found.interpreted:
-        return True
-    return placed_platform() not in RIME_PLATFORMS
+        return not found.rime
+    return not _rime_lowers(placed_platform())
 
 
 def lowering_capability() -> tuple[int, int] | None:
@@ -1462,7 +1505,7 @@ def rime_capability() -> tuple[int, int] | None:
     if (found := lowering_capability()) is not None or assumption() is not None:
         return found
     platform, cc = _lowering_target(placed_device())
-    return capability('sm' + cc.replace('.', '')) if platform in RIME_PLATFORMS and cc is not None else None
+    return capability('sm' + cc.replace('.', '')) if _rime_lowers(platform) and cc is not None else None
 
 
 def lowering_architecture() -> Architecture | None:
@@ -1478,6 +1521,9 @@ def _lowering_generation() -> str | None:
     if (found := assumption()) is not None:
         return None if found.interpreted else found.generation
     device = placed_device()
+    # Within a platform's branch (`lowered_by_each`), the GPU's own where XLA's CUDA backend lowers it.
+    if (lowered := LOWERED_FOR.get()) is not None:
+        return None if lowered in RIME_PLATFORMS else _generation(device)
     return _generation(device) if device.platform in ('gpu', 'cuda', 'rocm') else None
 
 
@@ -1493,7 +1539,7 @@ def lowering_platform() -> str | None:
         return platform
     if (found := assumption()) is not None and not found.interpreted:
         return 'cuda'
-    return programs.lowering_platform(placed_device())
+    return LOWERED_FOR.get() or programs.lowering_platform(placed_device())
 
 
 def cuda_at_least(major: int, minor: int) -> bool:
