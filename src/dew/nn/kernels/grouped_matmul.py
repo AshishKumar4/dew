@@ -284,6 +284,8 @@ def read_sides(hooks: Hooks, name: str, sides: tuple, dtype) -> tuple:
     from dew._rime import hooks as rime_hooks
 
     fn, lanes = (hooks.after(), hooks.accumulators) if name == 'epilogue' else (hooks.before(), 1)
+    if fn is None:
+        return ()
     read = rime_hooks.sides_read(fn, lanes, _side_tiles(hooks, name, sides), dtype)
     return tuple(side for side, kept in zip(sides, read, strict=True) if kept)
 
