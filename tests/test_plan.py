@@ -483,6 +483,29 @@ def test_a_fresh_fit_whose_placed_devices_hold_its_step_trains_after_its_unplace
     assert int(trained.step) == 1 and INITIALIZED
 
 
+@pytest.mark.parametrize("peak, logged", [(-1, None), (3 << 30, 3.0)], ids=["no peak", "a peak"])
+def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkeypatch, peak, logged):
+    """CUDA's own pool, which Rime's plugin allocates from, states its size and not its largest free block,
+    which JAX gives as -1: its free bytes hold a program that takes all of them, one allocation or several,
+    where a block of -1 left it under half of what the pool may grow by. A peak it does not state is no
+    peak a run logs."""
+    from dew._devices import device_memory
+    from dew.telemetry.room import placeable, placeable_in_turn
+    from dew.training.memory import admitted, peak_memory_gib
+
+    limit, used, beside = 64 << 30, 8 << 30, 6 << 30
+    monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": 10 << 30, "peak_bytes_in_use": peak,
+        "largest_free_block_bytes": -1, "bytes_reserved": -1})
+    spare = limit - used
+    assert admitted(jax.devices()[:1], 0, beside, spare - beside) == 0
+    memory = device_memory(jax.devices()[0])
+    assert placeable(memory) == spare
+    assert placeable_in_turn(memory, None, [spare - beside, beside])
+    assert not placeable_in_turn(memory, None, [spare - beside, beside + 1])
+    assert peak_memory_gib() == logged
+
+
 def needs(monkeypatch, trainer, run=None):
     """The bytes the step `trainer` compiles first needs beside what a device holds: the headroom that
     compile left of all of LIMIT free, taken from LIMIT. `run` compiles it; None compiles it for BATCH."""

@@ -397,12 +397,13 @@ def device_memory(device, arguments: int = 0) -> Mapping[str, int]:
     BFC pool at its allocator's limit at its stated share (`allocator_limit`) with `arguments` resident:
     its free block is read exactly as for that allocator. An attached
     device states its own, empty where it states nothing (a CPU's), as does a compile-only GPU whose memory
-    no one stated."""
+    no one stated; a figure a plugin's allocator leaves unstated, which JAX gives as -1, is none of them."""
     import jax
 
     stated = STATED_GPUS.get(device)
     if stated is None:
-        return (device.memory_stats() or {}) if device in jax.local_devices() else {}
+        said = (device.memory_stats() or {}) if device in jax.local_devices() else {}
+        return {name: figure for name, figure in said.items() if figure >= 0}
     return fresh_pool(stated.memory, arguments, stated.share)
 
 

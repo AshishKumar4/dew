@@ -491,7 +491,7 @@ def peak_memory_gib() -> float | None:
     backends and allocators without peak_bytes_in_use report nothing.
     """
     peaks = [stats['peak_bytes_in_use'] for device in jax.local_devices()
-             if (stats := device.memory_stats()) is not None and 'peak_bytes_in_use' in stats]
+             if 'peak_bytes_in_use' in (stats := device_memory(device))]
     return max(peaks) / 1024 ** 3 if peaks else None
 
 
@@ -583,7 +583,7 @@ def first_run_failed(error: BaseException, step: int, fitted: JSON,
     raised it, at its own wait (`first_run`) or at a program's that waits on it before
     (`dew.communicators.called`)."""
     now: list[JSON] = [{"id": device.id, "outside": outside_pool(device),
-                        **{key: value for key, value in (device.memory_stats() or {}).items()
+                        **{key: value for key, value in device_memory(device).items()
                            if key in ('bytes_in_use', 'pool_bytes', 'largest_free_block_bytes')}}
                        for device in local_devices(mesh)]
     return FirstRunFailed(step, error, fitted, now)

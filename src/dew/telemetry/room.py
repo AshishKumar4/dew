@@ -105,6 +105,14 @@ def _splits(block: int, request: int) -> bool:
     return 2 * request <= block or block - request >= BFC_SPLIT
 
 
+def _in_blocks(memory: Mapping[str, int]) -> bool:
+    """Whether an allocator's free bytes lie in blocks, as XLA's BFC pool's do, which states its size and its
+    largest free block. Any other gives its free bytes as one allocation: one that states no pool (a TPU's,
+    cuda_async), or its pool and no block of it (CUDA's own pool under Rime's plugin, which maps what it holds
+    free wherever an allocation takes it)."""
+    return 'pool_bytes' in memory and 'largest_free_block_bytes' in memory
+
+
 def placeable_beside(memory: Mapping[str, int], unclaimed: int | None, beside: int) -> int:
     """The largest allocation a device can satisfy, its `memory` read, once `beside` bytes more are placed
     wherever its allocator may put them, a BFC pool's rules bounding where (`placeable`, none beside). A BFC
@@ -119,7 +127,7 @@ def placeable_beside(memory: Mapping[str, int], unclaimed: int | None, beside: i
     it, so half of it is one block: `(G - 2B) / 2`. `B` is what the pool charges, each request rounded up to
     its allocation unit (`dew.distributed.placement.allocated_bytes`, as a step's held bytes count them)."""
     free = memory['bytes_limit'] - memory['bytes_in_use']
-    if 'pool_bytes' not in memory:
+    if not _in_blocks(memory):
         return free - beside
     largest = memory['largest_free_block_bytes']
     growth = memory['bytes_limit'] - memory['pool_bytes']
@@ -139,8 +147,8 @@ def placeable(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
     XLA's GPU pool, its BFC allocator, reports its size (pool_bytes) and its
     largest free block. A pool that grows (XLA_PYTHON_CLIENT_PREALLOCATE=false) can
     also take a new block from the part of its limit it has not taken yet, up to
-    the GPU's `unclaimed` free bytes. cuda_async and a TPU's allocator report no
-    pool, so their free bytes are all there is to read.
+    the GPU's `unclaimed` free bytes. Of any other allocator its free bytes are
+    all there is to read (`_in_blocks`).
     """
     return placeable_beside(memory, unclaimed, 0)
 
@@ -148,11 +156,12 @@ def placeable(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
 def placeable_in_turn(memory: Mapping[str, int], unclaimed: int | None, requests: Iterable[int]) -> bool:
     """Whether a device gives each of `requests`, its `memory` read, one after another: each from its largest
     free block while that holds it, less by the request or gone whole (`_splits`), else from the growth of its
-    pool, or the free bytes of an allocator that reports none, beside those that took of it before
+    pool, or the free bytes of an allocator of no blocks, beside those that took of it before
     (`placeable_beside`). One the pool finds a smaller block for leaves the largest at least as large. Each is
     what the pool charges it (`dew.distributed.placement.allocated_bytes`)."""
-    largest = memory['largest_free_block_bytes'] if 'pool_bytes' in memory else 0
-    beside, elsewhere = 0, {**memory, 'largest_free_block_bytes': 0}
+    beside = 0
+    largest, elsewhere = ((memory['largest_free_block_bytes'], {**memory, 'largest_free_block_bytes': 0})
+                          if _in_blocks(memory) else (0, memory))
     for request in requests:
         if request <= largest:
             largest = largest - request if _splits(largest, request) else 0
