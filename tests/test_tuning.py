@@ -2100,6 +2100,7 @@ def test_a_step_tuned_off_its_gpu_lowers_with_the_oracles_pick(nvgpu_home, monke
         mp.setattr(tuning_run, "materialized", lambda *_a, **_kw: pytest.fail("must not allocate"))
         mp.setattr(silicon_cal, "oracle_time_finalists", _fake_oracle_time)
         mp.setattr(tuning_run, "_TIMINGS", {})
+        mp.setattr(tuning_run, "_calibration", lambda *_a, **_kw: tuning_run._Calibration([]))
         mp.setattr(tuning_run, "_oracle_measured", _spy_oracle_measured)
         mp.setattr(
             tuning_run, "_priced",
