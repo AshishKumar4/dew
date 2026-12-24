@@ -288,6 +288,13 @@ jobs:
             git update-ref refs/remotes/origin/main "$(git rev-parse "$INPUT_BASE^{commit}")"
             # What the gates read of the base, the files changed since as it has them, all fetched here.
             git diff "$INPUT_BASE" HEAD > /dev/null
+            # And what each commit since changed, which one of them reads a commit at a time: fetched by it, a
+            # request a commit beside the others' own, it took 135 s and lost its connection.
+            git rev-list "$INPUT_BASE..HEAD" |
+              git diff-tree --stdin --no-commit-id --diff-merges=first-parent -r |
+              awk '{ for (side = 3; side < 5; side++) if ($side !~ /^0+$/) print $side }' | sort -u |
+              git -c fetch.negotiationAlgorithm=noop fetch -q origin --no-tags --no-write-fetch-head \
+                --filter=blob:none --stdin
           fi
       - uses: astral-sh/setup-uv@v6
         with: *uv
@@ -378,6 +385,7 @@ jobs:
           out_dir = runner_tmp / "shard-out"
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / f"{os.environ['SHARD_NAME']}.json").write_text(json.dumps(results, indent=1) + "\n")
+          raise SystemExit(any(each["exit"] for each in results))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
