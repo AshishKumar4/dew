@@ -72,7 +72,7 @@ from jaxlib import xla_client
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
-from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory
+from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
 from dew._records import JSON, boolean, record
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
@@ -2075,7 +2075,9 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     devices = list(trainer.device_mesh.devices.flat)
     generations = {gpu_target(device.device_kind).generation for device in devices}
     found = frozenset(device.platform for device in devices)
-    if found not in platforms or len(generations) != 1:
+    # GPUs of XLA's backend or of Rime's plugin (`is_gpu`), one compiler's for all (`compiler_of`).
+    kinds = frozenset("gpu" if is_gpu(platform) else platform for platform in found)
+    if kinds not in platforms or len(found) != 1 or len(generations) != 1:
         raise ValueError(f"{what} compiles for the compile-only devices of one generation a trainer's mesh "
                          "is built over (MeshSpec.build(compile_only_gpus(generation, count)), or a TPU "
                          f"topology's, compile_only_tpus(topology)); this mesh holds "
