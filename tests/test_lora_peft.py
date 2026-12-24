@@ -822,10 +822,9 @@ def test_a_dispatchs_rows_part_by_group_each_projected_once():
 def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its_base_does(trained):
     """A draw's scanned decode step of an adapter training one expert's gate or down matrix whole in each
     layer, compiled for a B300: the launches reading the layers' stacks where they lie are the base step's,
-    its routed vectors, and its grouped products where the fused one is named, and no instruction makes a
-    layer's bank (setting the trained expert into its layer's bank copied every expert of it a token; an
-    update of one projection's rows ran the layer's three apart, the routed vectors and a named fused product
-    refused)."""
+    its grouped products on Rime's, the fused one named or not, and no instruction makes a layer's bank
+    (setting the trained expert into its layer's bank copied every expert of it a token; an update of one
+    projection's rows ran the layer's three apart, a named fused product refused)."""
     from kernel_compile import _device, compiling_for
     from model_support import allocated_cache
 
@@ -867,8 +866,8 @@ def test_a_scanned_decode_of_trained_experts_launches_its_layers_products_as_its
                 if each.opcode not in views and sorted(size for size in each.proto.shape.dimensions
                                                        if size > 1) == [experts, width, hidden]]
         assert not made, [each.name for each in made]
-    # The routed vectors no grouped product stands for.
-    assert found[1] != found[0]
+    # The fused product named runs the same grouped products: Rime's take the gated MLP apart.
+    assert found[1] == found[0]
 
 
 @attending("reference")

@@ -278,12 +278,13 @@ PACKED_COMPILES = {
 in place, at a Qwen3-4B projection's shape (row 5387)."""
 
 
-@pytest.mark.parametrize("product", PACKED_COMPILES)
-@pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
-                                 pytest.param("sm90", marks=lowers("sm90"))])
+@pytest.mark.parametrize(("gpu", "product"), [
+    pytest.param("sm80", "ternary", marks=lowers("sm80")),
+    *(pytest.param("sm90", product, marks=lowers("sm90")) for product in PACKED_COMPILES)])
 def test_a_packed_products_launch_compiles_spill_free(gpu: str, product: str):
-    """A packed product's Mosaic launch (`PACKED_COMPILES`) compiles spill-free on a compile-only sm80 and
-    sm90."""
+    """A packed product's Mosaic launch (`PACKED_COMPILES`) compiles spill-free on a compile-only GPU whose
+    route launches it: the ternary one's on an sm80 and sm90, a window's on an sm90 (an sm80's window is no
+    Mosaic launch's)."""
     if not generation.compile_only_gpus(gpu):
         return
     sample, shape, run = PACKED_COMPILES[product]

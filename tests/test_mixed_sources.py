@@ -19,6 +19,12 @@ from dew.nn.kernels import generation, mixed_sources
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, compiling, refusals
 
+RIME_PRODUCTS = frozenset({"gemm", "grouped_gmm"})
+"""Rime's GEMM launches of a product, by their composites' names (`lowered.kernel_call`)."""
+RIME_GRADIENTS = frozenset({"gemm", "grouped_tgmm"})
+"""Rime's GEMM launches of a kernel gradient."""
+
+
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
 WIDTH = 256
@@ -695,9 +701,9 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
     """Packed-document per-token weights (`12,288` local tokens, width `2,560`, 4 sources, `r` table rows)
     compiled for a compile-only B200/B300 (row 17767): unadapted `_row_forward` runs one unspilled row walk
     with `< 2 MiB` temp, and real adapted `anchored_departure` (`adapter_rank=4`, `[1, 12288, r]`) runs
-    `mixed_anchored_adapted` + tensor-core `dew_gmm` (with packed `('whole', 'columns')` / `('whole', 'rows')`
-    bias/shift epilogue, never `mixed_anchored_adapted_shift`) unspilled with `< 75 MiB` forward temp and
-    bounded backward temp."""
+    `mixed_anchored_adapted` + Rime's tensor-core GEMM (with packed `('whole', 'columns')` /
+    `('whole', 'rows')` bias/shift epilogue, never `mixed_anchored_adapted_shift`) unspilled with `< 75 MiB`
+    forward temp and bounded backward temp."""
     from dew.nn import attention_residuals
     from dew.nn.pass_rules import TimeReads
 
@@ -736,19 +742,16 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
                 else [] if adapted else ["mixed_anchored"])
     assert calls == expected, (calls, all_calls)
     if adapted:
-        padded_k = ((rows * rank + 63) // 64) * 64
-        if sparse:
-            assert any(call.name.split("__")[0] == "dew_gmm"
-                       and any(op[0][-1] == padded_k for op in call.signature[0])
-                       and call.signature[1][0][1] == "f32"
-                       for call in raw_calls), raw_calls
-        else:
-            assert any(call.name.split("__")[0] == "dew_gmm" and any(
-                op[0] == (rows, tokens) for op in call.signature[0]) for call in raw_calls), raw_calls
+        # The adapter's forward product is XLA's, no Rime GEMM taking its packed bias/shift epilogue yet (row
+        # 19967).
         assert not any(name.startswith("mixed_anchored_adapted") for name in all_calls), all_calls
-    assert binaries and not any(spills or frame for _, _, spills, frame in binaries), binaries
+    # A dense adapted forward launches no kernel of its own.
+    assert (binaries or (adapted and not sparse)) and not any(
+        spills or frame for _, _, spills, frame in binaries), binaries
     temp = executable.memory_analysis().temp_size_in_bytes
-    limit = (175 if sparse else 75 if adapted else 2) * 1024 * 1024
+    # A dense adapted forward's XLA product materializes its tables: 190 MiB until row 19967's epilogue, 75
+    # after.
+    limit = (175 if sparse else 190 if adapted else 2) * 1024 * 1024
     assert temp < limit, (temp, limit)
     if adapted:
         def training_step(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b):
@@ -768,18 +771,19 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
             assert not refusals.misses()
             vag_bins = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
                         for b in assembled.binaries(vag_exe)]
-        want_vag = {"dew_gmm", "dew_tgmm"}
+        want_vag = set()
         if sparse:
             want_vag |= {"mixed_anchored_shift", "mixed_anchored_tile_betas",
                          "mixed_anchored_bgrad", "mixed_anchored_swgrad"}
-        assert want_vag <= vag_calls, (vag_calls, list(vag_routes))
+        assert want_vag <= vag_calls and vag_calls & RIME_PRODUCTS and vag_calls & RIME_GRADIENTS, (
+            vag_calls, list(vag_routes))
         assert "mixed_anchored_shift_reverse" not in vag_calls, vag_calls
         assert not any(name.startswith("mixed_anchored_adapted") for name in vag_calls), vag_calls
-        # Qualify adapter dB launch at default precision: both matrix operands (`signature[0][1:3]`, after
-        # stacked group tables) stay BF16 on tensor cores rather than promoting to FP32 / XLA (row 18028).
-        assert any(call.name.split("__")[0] == "dew_tgmm"
+        # Qualify adapter dB launch at default precision: both matrix operands (`signature[0][:2]`) stay BF16
+        # on tensor cores rather than promoting to FP32 / XLA (row 18028).
+        assert any(call.name.split("__")[0] in RIME_GRADIENTS
                    and any(op[0][-1] == width for op in call.signature[1])
-                   and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
+                   and call.signature[0][0][1] == "bf16" and call.signature[0][1][1] == "bf16"
                    for call in vag_raw), vag_raw
         assert vag_bins and not any(spills or frame for _, _, spills, frame in vag_bins), vag_bins
         vag_temp = vag_exe.memory_analysis().temp_size_in_bytes
@@ -912,13 +916,14 @@ def _check_wave_tiled_pullback(forward, n: int, rows: int, width: int, rank: int
 def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: int, rows: int,
                                             rank: int) -> None:
     """Width 576 is not divisible by warpgroup row-walk tile widths, so 64-knot packed adapted reads stay
-    on one fused whole-axis `dew_gmm` epilogue with BF16 `dew_tgmm` dB and zero spills instead of writing a
-    wide FP32 intermediate and falling back to dense portable bias contractions (row 18031); unconstrained
-    `active_rows=None` also stays fused on one `dew_gmm` epilogue (row 18029)."""
+    on one fused whole-axis Rime GEMM epilogue with BF16 Rime kernel-gradient dB and zero spills instead of
+    writing a wide FP32 intermediate and falling back to dense portable bias contractions (row 18031);
+    unconstrained `active_rows=None` takes no sparse shift (row 18029), its forward's product XLA's until a
+    Rime GEMM takes its packed epilogue (row 19967)."""
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
         dense_low = lowered_for(functools.partial(forward, active=None), specs, "sm103")
         dense_calls = {call.name.split("__")[0] for call in kernel_calls(dense_low, unrun=True)}
-    assert "mixed_anchored_shift" not in dense_calls and "dew_gmm" in dense_calls, dense_calls
+    assert "mixed_anchored_shift" not in dense_calls, dense_calls
     w576 = 576
     specs_576 = (
         tuple(jax.ShapeDtypeStruct((1, 2048, w576), jnp.bfloat16) for _ in range(n + 1)),
@@ -940,12 +945,12 @@ def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: in
         bins576 = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
                    for b in assembled.binaries(exe576)]
     assert "mixed_anchored_shift" not in calls576, calls576
-    assert any(call.name.split("__")[0] == "dew_gmm"
+    assert any(call.name.split("__")[0] in RIME_PRODUCTS
                and any(op[0] == (rows, 2048) for op in call.signature[0])
                for call in raw576), raw576
-    assert any(call.name.split("__")[0] == "dew_tgmm"
+    assert any(call.name.split("__")[0] in RIME_GRADIENTS
                and any(op[0][-1] == w576 for op in call.signature[1])
-               and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
+               and call.signature[0][0][1] == "bf16" and call.signature[0][1][1] == "bf16"
                for call in raw576), raw576
     assert bins576 and not any(spills or frame for _, _, spills, frame in bins576), bins576
     _check_sparse_reverse_single_pass(rows)
@@ -955,7 +960,7 @@ def _check_sparse_reverse_single_pass(rows: int) -> None:
     """Rows 18799, 19479: 6-source, width-2560, 64-knot sparse packed `ResidualReads` reverse folds its knots
     once, in the shared source pullback's tile betas (`mixed_anchored_tile_betas`: one `TableMix.fold` in
     forward and one in reverse, never two in reverse, no `mixed_anchored_shift_reverse` walk), compiles
-    unspilled on `sm103` with BF16 `dew_tgmm` dB, and matches float64 gradients."""
+    unspilled on `sm103` with BF16 Rime kernel-gradient dB, and matches float64 gradients."""
     from dew.nn import attention_residuals
     from dew.nn.kernels.templates import rows as row_templates
 
@@ -1020,11 +1025,12 @@ def _check_sparse_reverse_single_pass(rows: int) -> None:
         assert not refusals.misses()
         bins = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame) for b in assembled.binaries(exe)]
     names = {call.name.split("__")[0] for call in raw}
-    assert {"mixed_anchored_shift", "mixed_anchored_tile_betas", "dew_gmm", "dew_tgmm"} <= names, names
+    assert {"mixed_anchored_shift", "mixed_anchored_tile_betas"} <= names and names & RIME_PRODUCTS and (
+        names & RIME_GRADIENTS), names
     assert "mixed_anchored_shift_reverse" not in names, names
-    assert any(call.name.split("__")[0] == "dew_tgmm"
+    assert any(call.name.split("__")[0] in RIME_GRADIENTS
                and any(op[0][-1] == width for op in call.signature[1])
-               and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
+               and call.signature[0][0][1] == "bf16" and call.signature[0][1][1] == "bf16"
                for call in raw), raw
     assert bins and not any(spills or frame for _, _, spills, frame in bins), bins
     _check_sparse_reverse_parity(n)

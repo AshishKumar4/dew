@@ -204,7 +204,7 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
         return sorted(call.name.split("__l")[0] for call in calls)
 
     whole = launches(None)
-    assert {"rms_norm_forward", "rms_norm_backward", "dew_gmm"} <= set(whole), whole
+    assert {"rms_norm_forward", "rms_norm_backward", "gemm"} <= set(whole), whole
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 

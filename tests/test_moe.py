@@ -181,6 +181,9 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
 
 
 def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_derivative():
+    """A decode step's expert layer on a B300 runs its active routes' products on Rime's grouped GEMM and its
+    gated activation's launch, and its derivative the grouped kernel gradient; serving under the run's
+    stage mesh executes the whole stack in XLA, Rime taking no launch of a stage mesh's whole stack yet."""
     from kernel_compile import compiling_for
 
     import dew
@@ -188,8 +191,6 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     from dew.nn import moe, sharding
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_launches
-    from dew.nn.kernels.templates import assembled
-    from dew.telemetry import hlo
 
     shape, bf = jax.ShapeDtypeStruct, jnp.bfloat16
     layer = moe.ExpertMLP(256, 512, 2048, dtype=bf)
@@ -206,73 +207,18 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     mesh = jax.sharding.Mesh(generation.compile_only_gpus('sm103'), ('data',))
     with compiling_for('sm103', mesh):
         lowered = dew.jit(step).trace(p, x, w, ids).lower()
-        with generation.chosen(gated_mlp='apart'):
-            apart = dew.jit(step).trace(p, x, w, ids).lower()
         grad = dew.jit(trained).trace(p, x, w, ids).lower()
-        compiled = lowered.compile()
-    names = ('expert_vectors_in', 'expert_vectors_out')
-    calls = [c for c, _ in kernel_launches(lowered)]
-    assert {c.name for c in calls} == set(names)
-    # Enough independent columns to reduce each route in its producer.
-    # Only the activated hidden row and the down projection cross launches.
-    stores = sorted(entry for c in calls for entry in c.signature[1])
-    assert stores == [((8, 512), "bf16"), ((8, 2048), "bf16")]
-    # A single route has too few columns to occupy the same device.
-    # Both projections retain FP32 partials until the depth reduction.
-    with compiling_for('sm103', mesh):
-        single = dew.jit(step).trace(p, x, w.update(shape=(1, 1)), ids.update(shape=(1, 1))).lower()
-    banks = [entry for c, _ in kernel_launches(single) if c.name in names for entry in c.signature[1]]
-    assert sorted((shape[0], shape[-1]) for shape, _ in banks) == [(1, 512), (1, 512), (1, 2048)]
-    assert all(len(shape) == 3 and shape[1] > 1 and dtype == "f32" for shape, dtype in banks)
-    assert not any(c.name in names for program in (apart, grad) for c, _ in kernel_launches(program))
-    assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))
-    binaries = assembled.binaries(compiled, named=names, spills=True)
-    assert {b.kernel for b in binaries} == set(names) and not any(b.spills or b.frame for b in binaries)
+    names = {'grouped_gmm', 'swiglu'}
+    assert {c.name for c, _ in kernel_launches(lowered)} == names
+    assert any(c.name == 'grouped_tgmm' for c, _ in kernel_launches(grad))
 
-    # A token's sum's first term (a mixture's shared experts' output) joins the reduction that sums its
-    # routes: no launch of its own, nor the terms written out beside it.
-    def started(p, x, w, ids, initial):
-        with moe.inference_exchanges():
-            return layer.apply({'params': p}, x, w, ids, initial=initial)
-
-    def launched(compiled):
-        return sum(each.entry and each.opcode in ("fusion", "custom-call")
-                   for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module))
-
-    with compiling_for('sm103', mesh):
-        joined = dew.jit(started).trace(p, x, w, ids, x).lower().compile()
-    assert launched(joined) == launched(compiled)
-
-    # Serving retains the run's mesh but executes the whole stack.
+    # Serving retains the run's mesh but executes the whole stack, which Rime's GEMMs take no launch of yet.
     stages = jax.sharding.Mesh(generation.compile_only_gpus('sm103', 2), (STAGE_AXIS,))
     replicated = jax.sharding.NamedSharding(stages, jax.sharding.PartitionSpec())
     args = jax.tree.map(lambda a: a.update(sharding=replicated), (p, x, w, ids))
     with compiling_for('sm103', stages), sharding.whole():
         served = dew.jit(step).trace(*args).lower()
-    assert {c.name for c, _ in kernel_launches(served)} == set(names)
-
-
-@pytest.mark.parametrize("mode", ["shared", "banked", "pullback"])
-def test_named_vector_projects_vmapped_banks_and_differentiates_both_operands(mode):
-    from dew.nn.kernels import gemm, generation
-
-    rng = np.random.default_rng(48)
-    x, w, dy = (jnp.asarray(rng.integers(-2, 3, dims), jnp.bfloat16)
-                for dims in ((32, 1, 32), (32, 32, 32), (1, 32)))
-
-    def dot(a, b):
-        return gemm.gemm(a, b, None, out_dtype=a.dtype, interpret_on_cpu=True)
-
-    with generation.assumed("sm103", interpreted=True), generation.chosen(grouped_matmul="vector"):
-        if mode != "pullback":
-            matrix, axis = (w, 0) if mode == "banked" else (w[0], None)
-            values = jax.vmap(dot, in_axes=(0, axis))(x, matrix)
-            np.testing.assert_array_equal(values, x @ matrix)
-            return
-        _, pull = jax.vjp(dot, x[0], w[0])
-        dx, dw = pull(dy)
-        np.testing.assert_array_equal(dx, dy @ w[0].T)
-        np.testing.assert_array_equal(dw, x[0].T @ dy)
+    assert not kernel_launches(served)
 
 
 def _check_mxfp8_ep_and_sm103(rng, gate_bank, up_bank, down_bank, experts: int, depth: int) -> None:

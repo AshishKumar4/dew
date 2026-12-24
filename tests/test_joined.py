@@ -314,7 +314,8 @@ def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kerne
         chained = any(observed.arguments.arguments.get("chained") for observed in launches)
         return {route.kernel for route in routes if route.choice == "gate_up"}, chained, shapes & stacked
 
-    assert step() == ({"joined"}, True, set())
+    # Rime's GEMMs take the gate and up apart, the selector's pick too (row 19966).
+    assert step() == ({"apart"}, False, set())
     assert step(("gate_up", "apart")) == ({"apart"}, False, set())
 
 
@@ -415,6 +416,7 @@ def test_projections_whose_kernels_vary_over_a_checked_shard_map_run_side_by_sid
         mapped = jax.shard_map(applied, mesh=mesh, in_specs=(PartitionSpec(), PartitionSpec()),
                                out_specs=PartitionSpec("data") if varying else PartitionSpec())
         under = (generation.assumed("sm90"), generation.chosen(attention="xla"))
-        assert _qkv_routes(layer, params, x, *under, apply=mapped)[:1] == ["joined"], varying
+        # Rime's GEMMs take the query, key and value apart (row 19966).
+        assert _qkv_routes(layer, params, x, *under, apply=mapped)[:1] == ["apart"], varying
 
 

@@ -171,7 +171,7 @@ def _encode_cells() -> tuple[Cell, ...]:
     return (
         Cell("an NVFP4 launch writes its quantizer's bytes, div.rn.f32 holding them",
              functools.partial(gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes, interpret=False),
-             "sm90", at_run=EXACT_CODES, native={"launch": "nvfp4 quantize", "division": "div.rn.f32"}))
+             "sm90", at_run=EXACT_CODES, native={"launch": "nvfp4 quantize", "division": "div.rn.f32"}),)
 
 
 def _syrk_and_tail_cells():

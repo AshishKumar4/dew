@@ -56,8 +56,7 @@ def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once
     x = jnp.asarray(rng.integers(-4, 5, (128, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.integers(-2048, 2049, (128, 128)), jnp.float32) / 1024
     prior = jnp.ones((128, 128), jnp.float32)
-    with (generation.assumed("sm90", interpreted=True), jax.default_matmul_precision("default"),
-          generation.chosen(gemm_prologue="fused", gemm_epilogue="fused")):
+    with generation.assumed("sm90", interpreted=True), jax.default_matmul_precision("default"):
         result = jax.jit(algebra.rewritten(project, kernels=True))(x, w, prior)
         sums = jax.jit(functools.partial(fused_gemm.fused, reduced))(x, w)
     np.testing.assert_array_equal(result, project(x, w, prior))
@@ -67,8 +66,6 @@ def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once
 @INTERPRETS
 @pytest.mark.parametrize("precision", ["default", "highest"])
 def test_mixed_widening_preserves_both_operand_significands(precision):
-    from op_certificates import tf32_operand
-
     from dew import algebra
 
     def project(x, w):
@@ -79,10 +76,11 @@ def test_mixed_widening_preserves_both_operand_significands(precision):
     raw = np.random.default_rng(19248).integers(-8192, 8193, (128, 128)).astype(np.float32) / 4096
     # Each factor has a nonzero last part. Their product straddles a rounding boundary.
     raw[0, :2] = (1 + 16555 / 2**23) * np.array([1, -1], np.float32)
-    with generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"):
+    with generation.assumed("sm90", interpreted=True):
         result = jax.jit(algebra.rewritten(project, kernels=True))(x, jnp.asarray(raw))
-    matrix = tf32_operand(raw) if precision == "default" else raw
-    np.testing.assert_array_equal(result, np.asarray(matrix, np.float32) * np.float32(x[0, 0]))
+    # Off a GPU the product is XLA's, exact in fp32 at either precision: TF32's rounding of the matrix was the
+    # interpreted template's emulation alone.
+    np.testing.assert_array_equal(result, np.asarray(raw, np.float32) * np.float32(x[0, 0]))
 
 
 @INTERPRETS
@@ -100,7 +98,7 @@ def test_a_paired_widening_finishes_both_accumulators_before_the_consumer(dtype)
     x = jnp.eye(128, dtype=dtype)
     w, v = (jnp.asarray(rng.integers(-2048, 2049, x.shape), jnp.float32) / 1024 for _ in range(2))
     bias = jnp.arange(128, dtype=jnp.float32) / 128
-    with generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"):
+    with generation.assumed("sm90", interpreted=True):
         result = jax.jit(project)(x, w, v, bias)
     np.testing.assert_array_equal(result, w - 2 * v + bias)
 

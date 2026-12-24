@@ -969,12 +969,13 @@ def normed_and_terms(x, scale, w, *terms):
 
 
 def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
-    """On an A100 the selector's launch keeps consumers outside where they halve its programs (row 9032)."""
+    """On an A100 the selector's launch keeps consumers outside where they halve its programs (row 9032);
+    Rime's launch, priced by its own work, takes six terms' consumers as it takes one's (row 19967)."""
     x, scale = jax.ShapeDtypeStruct((12288, 1024), jnp.bfloat16), jax.ShapeDtypeStruct((1024,), jnp.float32)
     w = jax.ShapeDtypeStruct((1024, 5120), jnp.bfloat16)
     term = jax.ShapeDtypeStruct((12288, 5120), jnp.float32)
     with generation.assumed("sm80"):
-        for terms, fuses in (((term,) * 6, False), ((term,), True)):
+        for terms, fuses in (((term,) * 6, True), ((term,), True)):
             with generation.routes() as found:
                 jax.jit(algebra.rewritten(normed_and_terms, kernels=True)).trace(x, scale, w, *terms)
             fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
