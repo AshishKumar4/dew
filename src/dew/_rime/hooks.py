@@ -130,6 +130,22 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
     `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
     entries = [entry for tile, axes in sides for entry in _entries(tile, axes, tile_axes)]
     traced = _traced(fn, lanes, sides, tile_dtype, unsigned)
+    outs = traced.jaxpr.outvars
+    if len(outs) != len(out_dtypes):
+        raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
+    try:
+        return _built(traced, lanes, unsigned, entries, out_dtypes)
+    except Untranslatable:
+        raise
+    except ValueError as refused:
+        # Rime's builder refuses what no element program states (`hooks::HookError`: an operation of a kind
+        # it does not take, a program past its nodes or sides, a side held whole of too many entries).
+        raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
+
+
+def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtypes: Sequence) -> str:
+    """`program`'s canonical text of `traced` (its lanes, then each entry of its sides, `_entries`), built by
+    Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
@@ -142,10 +158,7 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
-    outs = traced.jaxpr.outvars
-    if len(outs) != len(out_dtypes):
-        raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
-    for var, dtype in zip(outs, out_dtypes, strict=True):
+    for var, dtype in zip(traced.jaxpr.outvars, out_dtypes, strict=True):
         builder.output(_read(builder, env, var), tag(dtype))
     return builder.finish()
 
