@@ -1569,7 +1569,7 @@ def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_pa
         assert fb_idle is not None and fb_idle.clock_scale == 1.0
 
 
-def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
+def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     """A 100 us launch timed at 200 us on a B300 at half its clock is kept as 100 us: rows of it predict 200
     us there, never 400, and 100 us at full clock. Its own clock is what it is kept by, not the profile the
     sweep began with; reclocking a probed profile keeps its DRAM; and at half clock, in a cell its rows
@@ -1627,7 +1627,7 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
     local_rows = [
         (B300, "gemm", row[2], row[3], comp_f, None, f"g_{i}") for i in range(12)
     ]
-    local_cal = tuning_run._Calibration(local_rows, baseline=shipped).fitted()
+    local_cal = tuning_run._Calibration(local_rows).fitted()
     pred_half = tuning_run._estimate_priced(
         local_cal, priced_entry, "b300", "gemm", use_features=False, profile=half_b300,
     )
@@ -1642,7 +1642,7 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis(shipped):
     dearer = tuning_run._Priced(1.2e-4, 1.2e-4, 0.0, dram_f, 1)
     ranked, _ = tuning_run._ranked(
         ["tensor", "dram"], {"tensor": priced_entry, "dram": dearer}, "tensor",
-        tuning_run._Calibration(local_rows, baseline=shipped), B300, "gemm", profile=half_b300,
+        tuning_run._Calibration(local_rows), B300, "gemm", profile=half_b300,
     )
     assert ranked[0] == "dram", ranked
 
