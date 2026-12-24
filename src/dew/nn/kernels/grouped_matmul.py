@@ -57,7 +57,7 @@ from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, _Mosaic
 from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates import base
-from .templates.gemm import tiling
+from .templates.gemm import gather_rows, tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
 
@@ -698,7 +698,7 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         def gradient(tokens, cotangent, sizes, steps):
             if steps is None:
                 return plan(tokens, cotangent, offsets_of(sizes), output_dtype=out_dtype)
-            return plan(tokens, cotangent, offsets_of(sizes), jnp.asarray(steps, jnp.int32),
+            return plan(tokens, cotangent, offsets_of(sizes), jnp.asarray(gather_rows(steps), jnp.int32),
                         gather_mode='gathered_steps', output_dtype=out_dtype)
 
         return gradient, (tokens, other, args[2], steps)
@@ -706,7 +706,8 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 
     def grouped(tokens, other, sizes, gather, sides, first, scatter):
-        gathered = () if gather is None else (jnp.asarray(gather, jnp.int32),)
+        # A table of a mixture's slots reads each slot's row (`Gather.rows`).
+        gathered = () if gather is None else (jnp.asarray(gather_rows(gather), jnp.int32),)
         return as_stated(plan(tokens, other, offsets_of(sizes), *gathered, *sides, output_dtype=out_dtype,
                               b_layout=b_layout, gather_mode='gathered_rows' if gathered else 'none',
                               first=first, scatter=scatter, hook=hook, prologue_a=prologue_a))
