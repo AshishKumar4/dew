@@ -906,26 +906,32 @@ def test_the_linear_rule_on_rimes_launches_is_as_exact_as_on_the_template(hooks)
 
     from dew.nn.kernels import rime_delta
 
+    # The packed documents' first tokens, each arm's alike and none of the drawn operands.
+    starts = jnp.asarray(marked(PACKED_DOCUMENTS, LENGTH))
+
     def ours(operands):
         out, final = rime_delta.local_rule(
             operands.query, operands.key, operands.value, operands.log_decay, operands.beta, operands.state,
-            operands.starts, segments=MOST_DOCUMENTS, scale=1.0, delta=False)
+            starts, segments=MOST_DOCUMENTS, scale=1.0, delta=False)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
     def theirs(operands):
         fast = dataclasses.replace(generation.numerics(), forms='fast')
         with (generation.assumed("sm90" if interprets() else None, interpreted=interprets()),
               generation.run_precision(fast)):
-            out, final = chunk_on('mosaic_gpu', hooks, operands, max_segments=MOST_DOCUMENTS)
+            out, final = chunk_on('mosaic_gpu', hooks, dataclasses.replace(operands, starts=starts),
+                                  max_segments=MOST_DOCUMENTS)
         return out.astype(jnp.float32), final.astype(jnp.float32)
 
+    def truth(operands):
+        return token_by_token(hooks, dataclasses.replace(operands, starts=starts))
+
     def drawn(seed):
-        (operands,) = draw(hooks, packed=True, seed=seed)
+        (operands,) = draw(hooks, packed=False, seed=seed)
         return _bf16(operands), cotangents(operands, seed)
 
     assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)), drawn,
-                    f"rime {hooks} the linear rule", seeds=8,
-                    truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
+                    f"rime {hooks} the linear rule", seeds=8, truth_fn=jax.jit(with_gradients(truth)))
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
