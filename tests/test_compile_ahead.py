@@ -1489,6 +1489,39 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
     empty_ckpt.close()
 
 
+@pytest.mark.parametrize("platform, code, told", [
+    ("tpu", "RESOURCE_EXHAUSTED", True), ("rime_cuda", "RESOURCE_EXHAUSTED", True),
+    ("tpu", "INVALID_ARGUMENT", False), ("gpu", "RESOURCE_EXHAUSTED", False)])
+def test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is(
+        monkeypatch, platform, code, told):
+    """A program an earlier process kept, loaded onto devices whose runtime refuses it, no cause stated: on a
+    TPU, or a GPU Rime's plugin runs, for the device's memory, which a server and a scoring warm-up take as
+    the room it has (`compiling.OutOfDeviceMemory`), as of a program compiled there. Another failure of
+    theirs, or a GPU's of XLA's, which states a refusal for memory as one, is raised as it is."""
+    from types import SimpleNamespace
+
+    from jax.experimental import serialize_executable
+
+    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+    from dew.training.ahead import Executable
+
+    kept = Executable.of(jax.jit(jnp.sin).lower(1.0).compile())
+
+    class Refused(jax.errors.JaxRuntimeError):
+        """The runtime's refusal, as it states it."""
+
+        error_code_string = code
+        payloads = property(lambda self: {})
+
+    def refusing(*args, **options):
+        raise Refused("no memory for its workspace")
+
+    monkeypatch.setattr(serialize_executable, "deserialize_and_load", refusing)
+    with pytest.raises(OutOfDeviceMemory if told else Refused) as refused:
+        kept.loaded([SimpleNamespace(platform=platform, client=None)])
+    assert refused.value.error_code_string == code
+
+
 def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(
         tmp_path, monkeypatch):
     """Size the step on roomy devices, admit it on tight ones and replay the recorded plan.

@@ -237,6 +237,36 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
     assert not compiles(0, scratch=(target.vmem_bytes + 2 * 2 ** 20) // row_bytes, **unbounded)
 
 
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_program_past_its_devices_memory_is_refused_as_such_in_a_process_of_another_platforms():
+    """A program for a v5e that sorts 64 GiB, past its memory, compiled in a process of the CPU's: libtpu's
+    refusal, a RESOURCE_EXHAUSTED that states no cause, is one for its device's memory
+    (`compiling.OutOfDeviceMemory`), read from the program's own devices (row 20071: from the platform of
+    whoever met it, a server's prefill refused so on a mesh of another platform's stopped the server). A
+    smaller one compiles."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_tpus
+
+    device = compile_only_tpus(TPU_TOPOLOGIES["v5e"])[0]
+    placed = NamedSharding(Mesh(np.array([device]), ("x",)), PartitionSpec())
+
+    def compiled(rows: int) -> jax.stages.Compiled:
+        def program(x):
+            held = jnp.sort(jnp.outer(x, x), axis=0)
+            return jnp.vdot(held, held[::-1])
+
+        operand = jax.ShapeDtypeStruct((rows,), jnp.float32, sharding=placed)
+        lowered = jax.jit(program).trace(operand).lower(lowering_platforms=("tpu",))
+        return compiling.xla_compiled(lowered, None)
+
+    assert compiled(1 << 10).memory_analysis().temp_size_in_bytes > 0
+    with pytest.raises(compiling.OutOfDeviceMemory) as refused:
+        compiled(1 << 17)
+    assert refused.value.error_code_string == "RESOURCE_EXHAUSTED"
+
+
 TPU_STATED = {f"{tpu} {name} {role}": (tpu, role, depth, width, None, None)
               for tpu in ("v5e", "v6e")
               for name, (depth, width) in (("up", (2560, 9216)), ("down", (9216, 2560)))

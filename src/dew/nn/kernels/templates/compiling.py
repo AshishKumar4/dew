@@ -26,7 +26,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew import _cache, _records, communicators
-from dew._devices import deviceless, xla_flag
+from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 from dew.telemetry import hlo
@@ -222,23 +222,56 @@ def _payload(payloads: Mapping[str, bytes], key: str):
     return payload_type(key).FromString(payloads[key]) if key in payloads else None
 
 
-def out_of_device_memory(code: str, payloads: Mapping[str, bytes]) -> bool:
+def out_of_device_memory(code: str, payloads: Mapping[str, bytes], devices: Sequence) -> bool:
     """Whether a refusal, by its status `code` and the causes it states beside its message (`payloads`,
-    `JaxRuntimeError.payloads`), is the device's memory run out: an allocation failure of the device
-    (`MEMORY_ALLOCATION_FAILURE`, not the host's), wherever XLA met it, the CUDA driver's among them; a GPU
-    autotuner that found no config to pick (NOT_FOUND, `AUTOTUNE_EXHAUSTED`) where it tried configs and every
-    one ran out of the device's memory as it ran; or, of a program a TPU or Rime's PJRT plugin compiles
-    (`generation.xla_lowers`), whose runtimes state no cause, its status RESOURCE_EXHAUSTED. A kernel's
-    refusal by XLA for registers or for a block's resources states none, and is no memory refusal; nor is an
-    autotuner's config that failed to compile, failed its redzone check or gave wrong results, or a backend
-    excluded beside them."""
+    `JaxRuntimeError.payloads`), is the memory of the `devices` it was on run out: an allocation failure of a
+    device (`MEMORY_ALLOCATION_FAILURE`, not the host's), wherever XLA met it, the CUDA driver's among them; a
+    GPU autotuner that found no config to pick (NOT_FOUND, `AUTOTUNE_EXHAUSTED`) where it tried configs and
+    every one ran out of the device's memory as it ran; or, on a TPU or a GPU Rime's PJRT plugin runs, whose
+    runtimes state no cause, its status RESOURCE_EXHAUSTED. XLA's refusal of a kernel on a GPU for registers
+    or for a block's resources states none, and is no memory refusal; nor is an autotuner's config that
+    failed to compile, failed its redzone check or gave wrong results, or a backend excluded beside them. The
+    devices are the refused program's own: a server may prefill on one platform's beside another's."""
     if (failure := _payload(payloads, MEMORY_ALLOCATION_FAILURE)) is not None:
         return not failure.host
     if code == "NOT_FOUND" and (exhausted := _payload(payloads, AUTOTUNE_EXHAUSTED)) is not None:
         return bool(exhausted.candidates) and all(
             candidate.outcome == exhausted.EXECUTION_FAILED and candidate.out_of_memory
             for candidate in exhausted.candidates)
-    return code == "RESOURCE_EXHAUSTED" and (generation.backend() == "tpu" or not generation.xla_lowers())
+    # A program runs on one platform's devices.
+    return code == "RESOURCE_EXHAUSTED" and any(
+        device.platform in ("tpu", *RIME_PLATFORMS) for device in devices)
+
+
+class OutOfDeviceMemory(jax.errors.JaxRuntimeError):
+    """A program its devices refused for their memory (`out_of_device_memory`) as it was compiled for them or
+    loaded onto them, said where the program is at hand (`refusals_told`), for a caller of several, over
+    several meshes, to take as the room it has: raised from the runtime's own error, whose status `code` and
+    causes (`payloads`) it states."""
+
+    def __init__(self, said: str, code: str, payloads: Mapping[str, bytes]) -> None:
+        super().__init__(said)
+        self._stated = code, payloads
+
+    @property
+    def error_code_string(self) -> str:
+        return self._stated[0]
+
+    @property
+    def payloads(self) -> Mapping[str, bytes]:
+        return self._stated[1]
+
+
+@contextlib.contextmanager
+def refusals_told(devices: Sequence) -> Iterator[None]:
+    """A block that compiles one program for `devices`, or loads it onto them: their refusal of it for their
+    memory is raised as one (`OutOfDeviceMemory`)."""
+    try:
+        yield
+    except jax.errors.JaxRuntimeError as error:
+        if not out_of_device_memory(error.error_code_string, error.payloads, devices):
+            raise
+        raise OutOfDeviceMemory(str(error), error.error_code_string, error.payloads) from error
 
 
 def resources_asked(payloads: Mapping[str, bytes]) -> dict[str, int]:
@@ -486,8 +519,9 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     over several processes, whose compile waits for each of them to enter it (JAX asks whether every one's
     persistent cache holds it): of two threads' programs, one held the only slot of one process and the other
     that of its peer, and neither compile ended. Dew's one call of XLA's compile, where an instruction no
-    device run has tuned yet is said so (`Untuned`), and a choice only the device makes, for a device to run,
-    is refused before XLA compiles (`CompiledOnDevice`). Within `compiled_once`, a program it compiled there
+    device run has tuned yet is said so (`Untuned`), a program refused for its devices' memory so
+    (`OutOfDeviceMemory`), and a choice only the device makes, for a device to run, is refused before XLA
+    compiles (`CompiledOnDevice`). Within `compiled_once`, a program it compiled there
     already is its executable then."""
     devices = target_devices(lowered)
     if devices is not None and not offline(devices) and at_run_time(lowered):
@@ -501,7 +535,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
         waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
         slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
         try:
-            with slot, _IN_FLIGHT.compiling(lowered, compiled_with):
+            with refusals_told(devices_of(lowered) or ()), slot, _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
             if untuned(error.error_code_string, error.payloads):
