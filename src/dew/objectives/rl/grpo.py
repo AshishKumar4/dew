@@ -21,6 +21,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax import struct
 
 from dew.artifacts import TokenScores
 from dew.batch import SEGMENTS_FIELD, Batch, Variables, loop_passes_given, thaw
@@ -49,11 +50,13 @@ from dew.rl.surrogate import (
     behavior_band_weights,
     cispo_terms,
     clipped_surrogate_terms,
+    effective_size,
     gmpo_terms,
     mismatch_metrics,
     reinforce_terms,
     sequence_rejection_mask,
     sequence_sum,
+    weight_sums,
 )
 
 from ..lm.objective import Scores, TokenScorer, _unpadded
@@ -128,6 +131,27 @@ def onto_ids(batch, scores: jax.Array) -> jax.Array:
     shifted = jnp.concatenate([jnp.zeros_like(slice_sequence(scores_whole, None, 1), wide),
                                scores_whole.astype(wide)], axis=1)
     return jnp.where(mask != 0, token_placed(shifted, mask), 0.0)
+
+
+@struct.dataclass
+class EffectiveSize(Pooled):
+    """The importance weights' effective sample size (`dew.rl.surrogate.effective_size`) kept as the sums it
+    reads (`weight_sums`), which a step read in microbatches adds up before reading it: the whole batch's,
+    no microbatch's alone."""
+
+    total: jax.Array
+    squares: jax.Array
+    count: jax.Array
+
+    def mean(self) -> tuple[jax.Array, jax.Array]:
+        return effective_size(self.total, self.squares, self.count), self.count > 0
+
+
+def _over_tokens(means: Mapping[str, jax.Array], mask: jax.Array) -> dict[str, Ratio]:
+    """`means`, each over the tokens `mask` keeps, as the ratios they are of a total to a count of tokens, so
+    a step read in microbatches logs its whole batch's mean, each microbatch weighed by its own tokens."""
+    count = jax.lax.stop_gradient(jnp.sum(mask))
+    return {name: Ratio(mean * count, count) for name, mean in means.items()}
 
 
 def _band(name: str, band) -> tuple[float, float] | None:
@@ -513,7 +537,7 @@ class GRPOObjective(TokenScorer):
             if band is not None:
                 rejected = sequence_rejection_mask(proximal, terms.behavior, mask, *band,
                                                    geometric=geometric, segments=terms.segments)
-                metrics[f"masked/{name}"] = masked_mean(1 - rejected, mask)
+                metrics.update(_over_tokens({f"masked/{name}": masked_mean(1 - rejected, mask)}, mask))
                 keep = keep * rejected
         # Weights and diagnostics read every trainable token, as verl's do;
         # rejection reaches the loss through `effective` alone.
@@ -522,10 +546,11 @@ class GRPOObjective(TokenScorer):
             importance = behavior_importance_weights(proximal, terms.behavior, mask, correction)
         elif isinstance(correction, tuple):
             importance = behavior_band_weights(proximal, terms.behavior, mask, *correction)
-            metrics["masked/band"] = masked_mean(importance == 0, mask)
+            metrics.update(_over_tokens({"masked/band": masked_mean(importance == 0, mask)}, mask))
         cap = correction[1] if isinstance(correction, tuple) else correction
-        mismatch = mismatch_metrics(proximal, terms.behavior, mask, importance, cap)
-        metrics.update({f"mismatch/{key}": value for key, value in mismatch.items()})
+        mismatch = mismatch_metrics(proximal, terms.behavior, mask)
+        metrics.update(_over_tokens({f"mismatch/{key}": value for key, value in mismatch.items()}, mask))
+        metrics["mismatch/ess"] = EffectiveSize(*weight_sums(proximal, terms.behavior, mask, importance, cap))
         if importance is not None and not terms.proximal:
             # The ratio already carries current over behavior, so the band
             # acts as a keep mask and applies no weight.
@@ -533,7 +558,7 @@ class GRPOObjective(TokenScorer):
             importance = None
         effective = mask * keep
         pg, weights, mass, aux = self.policy_ratio(terms, effective, keep, importance)
-        metrics = {"pg": pg, **{f"actor/{k}": v for k, v in aux.items()}, **metrics}
+        metrics = {"pg": pg, **_over_tokens({f"actor/{k}": v for k, v in aux.items()}, effective), **metrics}
         objective = pg
         if self.beta > 0:
             if step.ema is None:
@@ -552,7 +577,9 @@ class GRPOObjective(TokenScorer):
             distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
                                                                 importance)
             weight = self.oprd_weight(step.updates)
-            metrics.update({"oprd": Ratio(distilled, mass), "oprd/lambda": weight, **distillation})
+            # One weight a step, whichever of its microbatches reads it.
+            stated = Ratio(weight, jnp.ones_like(weight))
+            metrics.update({"oprd": Ratio(distilled, mass), "oprd/lambda": stated, **distillation})
             objective = Ratio(objective.total + weight * distilled, mass)
         statistics, effects = objective, None
         if self.balance is not None:

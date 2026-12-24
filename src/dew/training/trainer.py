@@ -582,7 +582,7 @@ class Trainer(Generic[Loss, Effects]):
         self._shape = dataclasses.replace(
             self._shape, prefetch=prefetch, rows=loader.batches or (loader.batch,), ramp=(),
             stage_starts=frozenset(), split=self._given_split if self._shape.ramp else self._shape.split,
-            examples=examples)
+            examples=examples, made=self.rollout is not None)
         # A read counting its passes for a cadence (`Loader.pass_examples`, no epochs bound), on the host.
         self._counting = (self._shape.examples is None and loader.epochs is None
                           and loader.pass_examples is not None)
@@ -1910,7 +1910,7 @@ class Trainer(Generic[Loss, Effects]):
     def _fitting(self, state: TrainState, batch: Batch) -> Validation:
         """The report of the whole state (`_whole_validated`) in the first split its devices hold."""
         refusals = []
-        for split in splits(self._shape.rows, batch, self.device_mesh, self.microbatches, self._shape.split):
+        for split in splits(self._shape.cut, batch, self.device_mesh, self.microbatches, self._shape.split):
             try:
                 return self._whole_validated(state, batch, split)
             except LayoutRefused as refused:

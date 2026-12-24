@@ -331,6 +331,11 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             # checkpoint resumed drawing, its record naming no law, differed on no key both held).
             if now.get("sampled_passes") and "sampled_passes" not in training:
                 dropped.append("training.sampled_passes")
+            match training.get("sampled_passes"), now.get("sampled_passes"):
+                # A law records its hold past one position alone (`SampledPasses.record`): stated on one side,
+                # it is another schedule of counts.
+                case dict() as was, dict() as law if ("hold" in was) != ("hold" in law):
+                    dropped.append("training.sampled_passes.hold")
             dropped.extend(_missing_adaptation_weighted(training, now, "training"))
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:

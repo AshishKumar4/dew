@@ -351,31 +351,46 @@ def sequence_rejection_mask(old_log_probs: jax.Array, behavior_log_probs: jax.Ar
 
 
 def mismatch_metrics(proximal_log_probs: jax.Array, behavior_log_probs: jax.Array,
-                     mask: jax.Array, weights: jax.Array | None = None,
-                     cap: float | None = None) -> dict[str, jax.Array]:
+                     mask: jax.Array) -> dict[str, jax.Array]:
     """Trainer-versus-engine diagnostics over the trainable tokens.
 
     verl 12ebe0c `compute_offpolicy_metrics`: `kl` is the direct estimate
     `mean(log behavior - log proximal)` and `k3_kl` the mean of
     `r - log r - 1` for `r = proximal / behavior`, the quantity prime-rl logs
-    as `mismatch_kl`. `ess` is verl's `rollout_is_eff_sample_size`, one over
-    the mean square of the applied weights clamped to `[0, cap]` and divided
-    by their mean plus 1e-8; without applied `weights` it reads the raw
-    token ratios. A value of one means every token weighs alike.
+    as `mismatch_kl`. Its effective sample size is `effective_size` of
+    `weight_sums`.
     """
     proximal = jnp.asarray(proximal_log_probs, jnp.float32)
     behavior = jnp.asarray(behavior_log_probs, jnp.float32)
-    log_ratio = proximal - behavior
+    keep = mask.astype(jnp.float32)
+    return {"kl": masked_mean(behavior - proximal, keep),
+            "k3_kl": masked_mean(sampled_kl(proximal - behavior), keep)}
+
+
+def weight_sums(proximal_log_probs: jax.Array, behavior_log_probs: jax.Array, mask: jax.Array,
+                weights: jax.Array | None = None, cap: float | None = None
+                ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """The applied importance weights' sum, their squares' sum and the trainable tokens' count, which
+    `effective_size` reads, as parts of a batch add up to the whole's: the `weights` applied, else the raw
+    token ratios, clamped to `[0, cap]` where `cap` is given."""
     keep = mask.astype(jnp.float32)
     if weights is None:
+        log_ratio = (jnp.asarray(proximal_log_probs, jnp.float32)
+                     - jnp.asarray(behavior_log_probs, jnp.float32))
         weights = jnp.exp(jnp.clip(log_ratio, -LOG_RATIO_CLAMP, LOG_RATIO_CLAMP)) * keep
     if cap is not None:
         weights = jnp.clip(weights, 0.0, cap)
-    normalized = weights / (masked_mean(weights, keep) + MEAN_EPS)
-    spread = masked_mean(jnp.square(normalized), keep)
-    return {"kl": masked_mean(behavior - proximal, keep),
-            "k3_kl": masked_mean(sampled_kl(log_ratio), keep),
-            "ess": jnp.where(spread > 0, 1.0 / jnp.where(spread > 0, spread, 1.0), 0.0)}
+    total, count = weighted_total(weights, keep)
+    return total, weighted_total(jnp.square(weights), keep)[0], count
+
+
+def effective_size(total: jax.Array, squares: jax.Array, count: jax.Array) -> jax.Array:
+    """verl 12ebe0c's `rollout_is_eff_sample_size` of the weights `weight_sums` gives: one over the mean
+    square of the weights divided by their mean plus 1e-8, each mean over the tokens plus 1e-8 as
+    `masked_mean`'s. A value of one means every token weighs alike; none weighing anything gives zero."""
+    mean = total / (count + MEAN_EPS)
+    spread = squares / (jnp.square(mean + MEAN_EPS) * (count + MEAN_EPS))
+    return jnp.where(spread > 0, 1.0 / jnp.where(spread > 0, spread, 1.0), 0.0)
 
 
 def clipped_value_loss_terms(predicted: jax.Array, returns: jax.Array, old_values: jax.Array,

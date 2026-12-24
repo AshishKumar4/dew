@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from arm_arithmetic import float64_held
 from model_support import attending
-from reference_error import assert_as_exact, dew_path
+from reference_error import assert_as_exact, assert_rows_near, dew_path
 
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.objectives.base import Step
@@ -141,6 +141,36 @@ def test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains(policy_loss):
         assert_as_exact(lambda params, reference: _step(objective, params, packed, reference),
                         dew_path(lambda params, reference: _step(objective, params, unmerged, reference)),
                         draw, f"packed {policy_loss}", seeds=PACKED_SEEDS, truth_fn=truth)
+
+
+@attending("xla")
+def test_a_split_steps_mismatch_diagnostics_pool_into_the_whole_batchs():
+    """The importance diagnostics of rows read in two parts, each part's statistics joined as a split step
+    joins its microbatches' (`Pooled.pooled`), are the whole batch's: the effective sample size, which no
+    mean of the parts' sizes is, from its summed weights, squares and tokens (`EffectiveSize`), and the
+    token means each weighed by its part's tokens. The parts hold the batch's tokens unevenly."""
+    from dew.objectives.base import Pooled
+
+    packed = pack(_rollouts(), WIDTH)
+    model = _model()
+    params = GRPOObjective(model, WIDTH - 1).init(jax.random.key(3))
+    behaved = GRPOObjective(model, WIDTH - 1, behavior_importance=(0.5, 5.0))
+    packed[OLD_LOG_PROBS_KEY] = np.asarray(behaved.packed_log_probs(params, packed))
+    # Behavior likelihoods off the proximal ones by a row's own amount, so the weights vary.
+    packed[BEHAVIOR_LOG_PROBS_KEY] = np.asarray(packed[OLD_LOG_PROBS_KEY]) - 0.3 * np.arange(
+        len(packed[OLD_LOG_PROBS_KEY]))[:, None] * np.asarray(packed[RESPONSE_MASK_KEY])
+    step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=None)
+    rows = len(packed[OLD_LOG_PROBS_KEY])
+    parts = [{name: np.asarray(column)[cut] for name, column in packed.items()}
+             for cut in (slice(0, 1), slice(1, rows))]
+    whole = behaved.loss(params, packed, step)[1]
+    joined = [behaved.loss(params, part, step)[1] for part in parts]
+    tokens = [float(np.asarray(part[RESPONSE_MASK_KEY]).sum()) for part in parts]
+    assert tokens[0] != tokens[1]
+    for key in ("mismatch/ess", "mismatch/kl", "mismatch/k3_kl", "masked/band"):
+        pooled = Pooled.pooled([aux.pooled[key] for aux in joined]).mean()[0]
+        assert_rows_near(np.atleast_1d(pooled), np.atleast_1d(whole.metrics[key]), key, scaled=1e-5)
+    assert len({round(float(aux.metrics["mismatch/ess"]), 4) for aux in (whole, *joined)}) == 3
 
 
 @attending("xla")

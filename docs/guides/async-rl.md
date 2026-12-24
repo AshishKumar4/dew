@@ -143,6 +143,8 @@ Train on `scheduler.tasks(dataset)`, which lets the scheduler see each batch bef
 
 A first submission can be `ahead + sync_every - 1` updates old, so `max_lag` must be at least that.
 
+Long rows can need more memory than one forward over the whole batch leaves. `Trainer(split=S)` trains the `N` packed rows in `S` microbatches with the same update, and `RolloutScheduler(..., rescore_chunk=C)` scores them `C` rows at a time wherever a call scores its rows: the proximal rescoring and the reward's reference penalty. `C` counts one process's rows. One compiled program scores every chunk, the last filled to `C` rows with copies of a row that trains no token.
+
 ### Which rollouts train
 
 Each task becomes a group of `G` rollouts. What happens to a rollout depends on how it ended:

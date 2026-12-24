@@ -268,6 +268,32 @@ def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisso
             SampledPasses(**{**dataclasses.asdict(DISCRETE), **stated})
 
 
+@pytest.mark.parametrize("law", [LAWS[0], DISCRETE], ids=["log-normal Poisson", "discrete"])
+def test_a_held_pass_count_draws_once_for_each_block_of_its_positions(law):
+    """A law that holds its draw over four positions runs one count over steps 0 to 3 and another draw over 4
+    to 7, each block's the unheld law's at the block's place, so a run's counts keep the law's shares. Its
+    record adds the hold alone and reads back as the law, a resume under another hold is another
+    computation, and a law that states none draws and records as before it could hold any."""
+    from dew.training.startup import training_differs
+
+    held, key = dataclasses.replace(law, hold=4), [0, 5]
+    drawn = [held.count(key, position) for position in range(4 * 32)]
+    assert drawn == [law.count(key, position // 4) for position in range(4 * 32)]
+    assert drawn[:8] == [drawn[0]] * 4 + [drawn[4]] * 4 and len(set(drawn)) > 1
+    record = held.record()
+    assert record == {**law.record(), "hold": 4} and "hold" not in law.record()
+    assert SampledPasses.normalize_saved(record) == record
+    assert SampledPasses(**{name: tuple(value) if isinstance(value, list) else value
+                            for name, value in record.items()}) == held
+    assert dataclasses.replace(law, hold=1) == law
+    laws = [{"sampled_passes": each.record()} for each in (law, held, dataclasses.replace(law, hold=2))]
+    for saved in laws:
+        assert [bool(training_differs(saved, now)) for now in laws] == [now is not saved for now in laws]
+    for refused in (0, -1, 2.0, True):
+        with pytest.raises(ValueError):
+            dataclasses.replace(law, hold=refused)
+
+
 def test_a_discrete_law_of_large_finite_weights_draws_each_choice_at_its_share():
     """A discrete law whose weights are finite but sum past float64's largest draws each choice at its share,
     their sum taken over the largest (row 17413: the sum overflowed, every chance 0, and the law drew its last
