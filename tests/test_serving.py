@@ -9,6 +9,7 @@ likelihoods are held to a full forward's by check 1, over each arithmetic a serv
 import contextlib
 import dataclasses
 import functools
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -527,8 +528,6 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
 def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
     """A server built at its first load, a second thread loading a later version as the first still builds:
     one server is built, and the later version is the one it serves and its draws report (row 19921)."""
-    import threading
-
     from dew.inference.rollouts import NativeRolloutServer
 
     lone, building, built = task(Sampling(temperature=0.0)), threading.Event(), []
@@ -552,48 +551,62 @@ def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
         server.close()
 
 
+def loading_as_it_draws(lone: TextGeneration, reading, **options):
+    """A rollout server of `lone` that waits for `ready` before its first step and takes version 1 after its
+    second, and the list it then puts what `reading` says in. Both are on the thread that steps it, so no step
+    falls between, however late the test's own thread runs, which found a draw it asked after ended."""
+    from dew.inference.rollouts import NativeRolloutServer
+
+    ready, said = threading.Event(), []
+
+    class Loading(Server):
+        def step(self) -> None:
+            ready.wait()
+            super().step()
+            if self.steps >= 2 and not said:
+                server.load(lone.variables, 1)
+                said.append(reading())
+
+    server = NativeRolloutServer(Loading.from_task(lone, slots=1, **options))
+    return server, ready, said
+
+
 def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
     """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
     first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
     no rollout of either refused by its prompt source. So does a long prompt whose slot it had, its pieces
     still prefilling as the weights load, which prefills again under them (row 19887)."""
-    import time
-
     from dew.data.prompts import PromptRecord
-    from dew.inference.rollouts import NativeRolloutServer
     from dew.objectives.rl.sessions import Status, Task
     from dew.objectives.rl.sources import PromptSource
 
-    lone = task(Sampling(temperature=0.0))
-    inner = Server.from_task(lone, slots=1, capacity=128)
-    server = NativeRolloutServer(inner)
+    server, ready, said = loading_as_it_draws(
+        task(Sampling(temperature=0.0)), lambda: [source.oldest_version(rollout) for rollout in rollouts],
+        capacity=128)
     source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=96)
     try:
         rollouts = source.submit(Task("both", {"prompt": (1, 2, 3), "record": PromptRecord()}), 2, version=0,
                                  key=jax.random.key(0))
-        while inner.steps < 2:
-            time.sleep(0.001)
-        server.load(lone.variables, 1)
-        assert [source.oldest_version(rollout) for rollout in rollouts] == [0, None]
+        ready.set()
         sessions = [rollout.result() for rollout in rollouts]
     finally:
+        ready.set()
         source.close()
         server.close()
+    assert said == [[0, None]]
     assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
     assert [call.version for session in sessions for call in session.calls] == [0, 1]
 
-    lone = task(Sampling(temperature=0.0), 1024)
-    inner = Server.from_task(lone, slots=1, capacity=1024, chunk=2)
-    server = NativeRolloutServer(inner)
+    server, ready, said = loading_as_it_draws(
+        task(Sampling(temperature=0.0), 1024), lambda: server.drawing_version(draw), capacity=1024, chunk=2)
     try:
         draw = server.submit([1 + at % 9 for at in range(800)], 2, key=1)
-        while inner.steps < 2:
-            time.sleep(0.001)
-        server.load(lone.variables, 1)
-        assert server.drawing_version(draw) is None
+        ready.set()
         assert draw.result().version == 1
     finally:
+        ready.set()
         server.close()
+    assert said == [None]
 
 
 # --- the weights a server draws with ------------------------------------------------------------------------
