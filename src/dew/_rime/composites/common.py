@@ -104,6 +104,15 @@ def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
         _PLANNING.reset(token)
 
 
+def declined(target_sm: str, launch: Callable, *operands) -> str | None:
+    """Why Rime's own planner declines a composite `launch` makes at `operands` (traced abstractly within
+    `planned`), its verdicts' reasons; None where it takes every one, "no composite" where it makes none."""
+    with planned(target_sm) as verdicts:
+        jax.eval_shape(launch, *operands)
+    reasons = [f"{name}: {reason}" for name, reason in verdicts if reason is not None]
+    return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
+
+
 def _verdict(plan: XlaCompositePlanDict) -> str | None:
     """The planner's reason for refusing a composite's `plan` (`composite_plan`); None where it takes it."""
     return None if plan["admitted"] else (plan["reason"] or "declined")

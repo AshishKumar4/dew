@@ -284,12 +284,9 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | str:
     plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
     launch, operands = _rime_launch(case, plan)
-    with _rime_composites.planned(sm) as verdicts:
-        jax.eval_shape(launch, *operands)
-    if verdicts and all(reason is None for _, reason in verdicts):
+    if (reason := _rime_composites.declined(sm, launch, *operands)) is None:
         return RimeLaunch(plan, launch, operands)
-    reasons = [f"{name}: {reason}" for name, reason in verdicts if reason is not None]
-    return "Rime's own planner declines the launch the call makes: " + ("; ".join(reasons) or "no composite")
+    return f"Rime's own planner declines the launch the call makes: {reason}"
 
 
 def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:

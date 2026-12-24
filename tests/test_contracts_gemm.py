@@ -581,7 +581,7 @@ def test_a_ternary_weight_product_holds_every_order():
     fwd_oracle = prec.twice_scaled(prod_int, peak[:, None], weights.scale)
     x_tan_oracle = (np.asarray(lattice, np.float64) @ np.asarray(w_bf16, np.float64)) * 0.75
     s_tan_oracle = prec.twice_scaled(prod_int, peak[:, None], jnp.float32(1.0))
-    for kernel in ("mosaic", "xla"):
+    for kernel in ("rime", "xla"):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
               generation.routes() as seen):
             def fn(a, s):
@@ -1788,8 +1788,8 @@ def test_a_cpu_channel_blocked_convolution_holds_every_order():
 
 
 def test_an_fp8_codes_product_holds_every_order():
-    """`gemm.fp8_codes_product` through the template's converting launch on an A100,
-    `linear_tangent` (row 8548)."""
+    """`gemm.fp8_codes_product` through Rime's read of the codes on an A100, `linear_tangent` (row
+    8548)."""
     (raw,) = normal_draw(8548, (128, 256), scale=1.0)
     matrix = raw.astype(jnp.float8_e4m3fn)
     (x,) = normal_draw(8552, (64, 256), scale=1.0)
@@ -1811,8 +1811,8 @@ def test_an_fp8_codes_product_holds_every_order():
 
 
 def test_a_window_product_holds_every_order():
-    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window decoded in the
-    template's stages; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
+    """`gemm.window_product` (`linear_tangent`, row 5387), a lossless bfloat16 window read where it lies by
+    Rime's GEMM; grouped on XLA, `xla_products.decoded_dot`'s ragged dot and declared transpose."""
     from dew.nn.kernels import formats
 
     depth = 256

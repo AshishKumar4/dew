@@ -137,17 +137,6 @@ seams: "port-cells": {
 	}
 }
 
-seams: "nvfp4-cells": {
-	kind:    "declared-set"
-	purpose: "each cell runs an NVFP4 product's packed kernel on a receipt that shows it faster than decoding the matrix once a call"
-	paths:   ["src/dew/nn/kernels/grouped_cells.py"]
-	entries: "NVFP4_CELLS"
-	declared: {
-		"(sm80, PackedRows.DECODE)": "the packed kernel at 1-64 rows on an A100 (PACKED_FASTER, W13-a100-4-M-NS-8b-a100)"
-		"(sm90, PackedRows.DECODE)": "the packed kernel at 1-64 rows on a GH200 (PACKED_FASTER_SM90, W7-gh200-8-M-NS-8-h100)"
-	}
-}
-
 seams: "kernel-choices": {
 	kind:    "declared-set"
 	purpose: "each choice is a kernel a dispatch reports and a run may pin, a name users' configs hold"

@@ -4,9 +4,11 @@ the program a GEMM composite's `hook`, `prologue_a` or `prologue_b` attribute ca
 
 A site's tile is its lanes (an epilogue's accumulators, a prologue's operand element); each side is a value
 read at the element's place, by the axes it lies on (its rows', its columns' or depth's, its group's); every
-primitive of the function is one of the program's entrywise operations. A function that reads anything else (a
-reduction, a product, a slice across its tile, an integer) has no program: `Untranslatable` names what it
-read, and its call keeps XLA's route for it, reported where its route is chosen."""
+primitive of the function is one of the program's entrywise operations, its values FP32, predicates or
+unsigned 32-bit words (a packed operand's codes, `program`'s `unsigned` lanes, and the bits a program takes of
+them). A function that reads anything else (a reduction, a product, a slice across its tile, a signed integer)
+has no program: `Untranslatable` names what it read, and its call keeps XLA's route for it, reported where its
+route is chosen."""
 
 from collections.abc import Callable, Sequence
 
@@ -27,13 +29,16 @@ _UNARY = {
 _BINARY = {"add": "add", "sub": "sub", "mul": "mul", "div": "div", "max": "max", "min": "min"}
 _COMPARE = {"lt": "lt", "le": "le", "gt": "gt", "ge": "ge", "eq": "eq", "ne": "ne"}
 _LOGIC = {"and": "and", "or": "or"}
+_BITS = {"and": "band", "or": "bor", "xor": "bxor", "shift_left": "shl", "shift_right_logical": "shr",
+         "add": "iadd", "sub": "isub", "mul": "imul"}
+"""An unsigned word's operations, by the primitive that makes them (`Bits`): wrapping as uint32's do."""
 _SHAPING = frozenset({"broadcast_in_dim", "reshape", "squeeze", "expand_dims", "stop_gradient", "copy",
                       "copy_p", "reduce_precision_none"})
-_INLINED = frozenset({"pjit", "closed_call", "custom_jvp_call", "custom_vjp_call", "custom_vjp_call_jaxpr",
-                      "remat", "checkpoint", "marked_call"})
+_INLINED = frozenset({"jit", "pjit", "closed_call", "custom_jvp_call", "custom_vjp_call",
+                      "custom_vjp_call_jaxpr", "remat", "checkpoint", "marked_call"})
 _TAGS = {jnp.dtype(jnp.float32): "f32", jnp.dtype(jnp.bfloat16): "bf16", jnp.dtype(jnp.float16): "f16",
          jnp.dtype(jnp.float8_e4m3fn): "f8e4m3", jnp.dtype(jnp.float8_e5m2): "f8e5m2",
-         jnp.dtype(jnp.bool_): "pred"}
+         jnp.dtype(jnp.bool_): "pred", jnp.dtype(jnp.uint8): "u8", jnp.dtype(jnp.uint32): "u32"}
 
 
 class Untranslatable(ValueError):
@@ -70,16 +75,19 @@ def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple
 
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
-            tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence) -> str:
-    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`) and of
-    each side's tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of
-    one and blocks of the depth one value wide, and the launch axes the side lies on, which say where each
-    element reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
+            tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
+            unsigned: Sequence[int] = ()) -> str:
+    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`; those
+    `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
+    tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
+    blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
+    reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
     `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
     places = [_side_index(axes, tile_axes) for _, axes in sides]
-    tiles = [jax.ShapeDtypeStruct(TILE, tile_dtype)] * lanes
+    tiles = [jax.ShapeDtypeStruct(TILE, jnp.uint32 if lane in unsigned else tile_dtype)
+             for lane in range(lanes)]
     traced = jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
-    builder = _rime.HookBuilder(lanes)
+    builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
@@ -97,10 +105,13 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
 
 
 def _constant(builder, value) -> int:
-    """A constant the program holds: one value, broadcast however its function laid it."""
+    """A constant the program holds: one value, broadcast however its function laid it; an unsigned word's
+    an unsigned constant (`int`)."""
     values = np.unique(np.asarray(value))
     if values.size != 1 or not (np.issubdtype(values.dtype, np.number) or values.dtype == np.bool_):
         raise Untranslatable("a constant array of several values, which an element's program does not hold")
+    if np.issubdtype(values.dtype, np.unsignedinteger):
+        return builder.integer(int(values[0]))
     return builder.constant(float(values[0]))
 
 
@@ -137,6 +148,11 @@ def _walk(builder, jaxpr, env: dict) -> None:
         env.update(zip(eqn.outvars, made, strict=True))
 
 
+def _unsigned(dtype) -> bool:
+    """Whether `dtype` is an unsigned word's (an element program holds uint32, a packed code's widened)."""
+    return jnp.issubdtype(jnp.dtype(dtype), jnp.unsignedinteger)
+
+
 def _narrowed(builder, value: int, dtype) -> int:
     """`value`, held as FP32, rounded to `dtype` where that is a narrower float (its program's `round`)."""
     dtype = jnp.dtype(dtype)
@@ -149,6 +165,10 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
     """The values one equation makes, each an entrywise operation of the program."""
     if name in _SHAPING:
         return [args[0]]
+    if name in _BITS and _unsigned(eqn.outvars[0].aval.dtype):
+        return [builder.binary(_BITS[name], args[0], args[1])]
+    if name == "bitcast_convert_type":
+        return [_bitcast(builder, args[0], eqn.invars[0].aval.dtype, eqn.params["new_dtype"])]
     if name in _UNARY:
         return [builder.unary(_UNARY[name], args[0])]
     if name in _BINARY:
@@ -185,17 +205,40 @@ def _power(builder, value: int, exponent: int, dtype) -> int:
 
 def _converted(builder, value: int, source, target) -> int:
     """A conversion between element types: rounding to a narrower float, a predicate's 1 or 0, a float's
-    truth; widening is the value itself, as every value a program holds is FP32 or a predicate."""
+    truth, an unsigned word's value as FP32 (`to_f32`) or a float's as one (`to_u32`, toward zero) and a
+    narrower word's low bits; widening is the value itself, as every value a program holds is FP32, a
+    predicate or a 32-bit word."""
     source, target = jnp.dtype(source), jnp.dtype(target)
     if target == jnp.bool_:
-        return value if source == jnp.bool_ else builder.binary("ne", value, builder.constant(0.0))
+        zero = builder.integer(0) if _unsigned(source) else builder.constant(0.0)
+        return value if source == jnp.bool_ else builder.binary("ne", value, zero)
     if source == jnp.bool_:
+        if _unsigned(target):
+            return builder.select(value, builder.integer(1), builder.integer(0))
         return builder.select(value, builder.constant(1.0), builder.constant(0.0))
+    if _unsigned(source) and _unsigned(target):
+        if target.itemsize >= source.itemsize:
+            return value
+        return builder.binary("band", value, builder.integer((1 << 8 * target.itemsize) - 1))
+    if _unsigned(source) and jnp.issubdtype(target, jnp.floating):
+        return _narrowed(builder, builder.convert("to_f32", value), target)
+    if jnp.issubdtype(source, jnp.floating) and target == jnp.uint32:
+        return builder.convert("to_u32", value)
     if not (jnp.issubdtype(source, jnp.floating) and jnp.issubdtype(target, jnp.floating)):
         raise Untranslatable(f"a conversion from {source} to {target}, which no element program holds")
     if target.itemsize >= 4:
         return value
     return builder.round(tag(target), value)
+
+
+def _bitcast(builder, value: int, source, target) -> int:
+    """A word's bits read as an FP32 value (`from_bits`), or an FP32 value's bits as a word (`to_bits`)."""
+    source, target = jnp.dtype(source), jnp.dtype(target)
+    if source == jnp.uint32 and target == jnp.float32:
+        return builder.convert("from_bits", value)
+    if source == jnp.float32 and target == jnp.uint32:
+        return builder.convert("to_bits", value)
+    raise Untranslatable(f"bits of {source} read as {target}, which no element program holds")
 
 
 def _activations():
@@ -219,7 +262,26 @@ _JNP_BINARY = {
     "eq": jnp.equal, "ne": jnp.not_equal, "and": jnp.logical_and, "or": jnp.logical_or,
 }
 _JNP_TYPES = {"f32": jnp.float32, "bf16": jnp.bfloat16, "f16": jnp.float16, "f8e4m3": jnp.float8_e4m3fn,
-              "f8e5m2": jnp.float8_e5m2, "pred": jnp.bool_}
+              "f8e5m2": jnp.float8_e5m2, "pred": jnp.bool_, "u8": jnp.uint8, "u32": jnp.uint32}
+_SIDE_TYPES = {"pred": jnp.bool_, "u8": jnp.uint32, "u32": jnp.uint32}
+"""The type a side of each tag is read as: a predicate's, a word's; every other's FP32."""
+_JNP_BITS = {
+    "band": jnp.bitwise_and, "bor": jnp.bitwise_or, "bxor": jnp.bitwise_xor, "shl": jnp.left_shift,
+    "shr": jnp.right_shift, "iadd": jnp.add, "isub": jnp.subtract, "imul": jnp.multiply,
+}
+
+
+def _to_u32(value: jax.Array) -> jax.Array:
+    """An FP32 value as an unsigned word toward zero, clamped to the word's range, NaN zero (`to_u32`)."""
+    clamped = jnp.clip(jnp.trunc(value), 0.0, np.float32(np.iinfo(np.uint32).max))
+    return jnp.where(jnp.isnan(value), jnp.uint32(0), clamped.astype(jnp.uint32))
+
+
+_JNP_CONVERT = {
+    "to_f32": lambda value: value.astype(jnp.float32), "to_u32": _to_u32,
+    "from_bits": lambda value: jax.lax.bitcast_convert_type(value, jnp.float32),
+    "to_bits": lambda value: jax.lax.bitcast_convert_type(value, jnp.uint32),
+}
 
 
 def _spanned(index: jax.Array, axis: str) -> jax.Array | None:
@@ -241,6 +303,9 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
     coordinates, broadcast to the tile), each output in FP32 (a predicate's as a bool), rounded where the
     program rounds. A composite's decomposition: Rime's kernel runs the same program."""
     statements = text.split(";")
+    # Its unsigned lanes (`h1 lN uA,B`), a packed operand's codes, read as words; the rest as FP32.
+    opening = statements[0].split(" u")
+    unsigned = {int(lane) for lane in opening[1].split(",")} if len(opening) > 1 else set()
     values: list[jax.Array] = []
     side_index = 0
     side_values: list[jax.Array] = []
@@ -254,7 +319,8 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
             row = row[1:] if grouped else row
             indices = (groups if grouped else None, _spanned(rows, row), _spanned(cols, col))
             at = tuple(index for index in indices if index is not None)
-            side = sides[side_index].astype(jnp.float32) if dtype != "pred" else sides[side_index]
+            side = sides[side_index]
+            side = side.astype(_SIDE_TYPES.get(dtype, jnp.float32))
             side_values.append(side[at] if at else jnp.broadcast_to(side, jnp.broadcast_shapes(rows.shape,
                                                                                                cols.shape)))
             side_index += 1
@@ -263,21 +329,29 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
             outputs.append(values[int(fields[1])])
             continue
         if head == "lane":
-            made = lanes[int(fields[1])].astype(jnp.float32)
+            lane = int(fields[1])
+            made = lanes[lane].astype(jnp.uint32 if lane in unsigned else jnp.float32)
         elif head == "side":
             made = side_values[int(fields[1])]
-        elif head == "coord":
-            made = {"row": rows, "col": cols, "group": groups}[fields[1]].astype(jnp.float32)
+        elif head in ("coord", "at"):
+            made = {"row": rows, "col": cols, "group": groups}[fields[1]]
+            made = made.astype(jnp.float32 if head == "coord" else jnp.uint32)
         elif head == "const":
             made = jnp.float32(np.uint32(int(fields[1], 16)).view(np.float32))
+        elif head == "int":
+            made = jnp.uint32(int(fields[1], 16))
         elif head == "not":
             made = jnp.logical_not(values[int(fields[1])])
         elif head == "select":
             made = jnp.where(values[int(fields[1])], values[int(fields[2])], values[int(fields[3])])
         elif head == "round":
             made = values[int(fields[2])].astype(_JNP_TYPES[fields[1]]).astype(jnp.float32)
+        elif head in _JNP_CONVERT:
+            made = _JNP_CONVERT[head](values[int(fields[1])])
         elif len(fields) == 2:
             made = _JNP_UNARY[head](values[int(fields[1])])
+        elif head in _JNP_BITS:
+            made = _JNP_BITS[head](values[int(fields[1])], values[int(fields[2])]).astype(jnp.uint32)
         else:
             made = _JNP_BINARY[head](values[int(fields[1])], values[int(fields[2])])
         values.append(made)

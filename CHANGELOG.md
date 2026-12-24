@@ -14,6 +14,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 - NVFP4 expert banks serve packed at a decode's rows a matrix (32 a matrix in a 4096-row block over 128
   experts), and a matrix decoded whole lives for its one product: served steps held every layer's decoded
   bank at once and ran out of memory.
+- A prompt's rows over NVFP4 experts read each layer's bank in the order it is decoded in. Every call past a
+  decode's rows an expert also transposed the whole bank, the largest single cost of admitting prompts.
 - Cancelling a draw that runs on `VLLMGenerateServer` disconnects its request, so vLLM stops drawing it and no
   weight push waits for it; `OpenAIRolloutServer` ends a cancelled SGLang draw at its next chunk. Either ran to
   its budget's end.
