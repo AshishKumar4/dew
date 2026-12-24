@@ -148,17 +148,23 @@ def test_split_arrays_of_every_width_read_back_whole_and_split_otherwise(tmp_pat
     assert all(read[name].sharding == template[name].sharding for name in tree)
 
 
-def test_a_replicated_arrays_planes_are_split_between_the_hosts_that_hold_it():
-    """Two hosts holding one replicated array each write half its rows (row 19135)."""
+@pytest.mark.parametrize("memory", ["device", "pinned_host"])
+def test_a_replicated_arrays_planes_are_split_between_the_hosts_that_hold_it(memory):
+    """Two hosts holding one replicated array each write half its rows (row 19135), an array in host memory
+    (an optimizer state a host layout keeps there) its half taken on the host, where it lies: no device
+    program may slice it (`_planes.host_values`, row 19929)."""
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
-    array = jax.device_put(normal(256, 128), NamedSharding(mesh, P()))
+    values = normal(256, 128)
+    array = jax.device_put(values, NamedSharding(mesh, P(), memory_kind=memory))
     for host, rows in enumerate((slice(0, 128), slice(128, 256))):
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(submesh, "pool_size", lambda: 2)
             mp.setattr(jax, "process_index", lambda host=host: host)
-            [(index, *_)], chunk = submesh._replica_plane_shards(
+            [(index, part)], chunk = submesh._replica_plane_shards(
                 array, replica_id=0, parallel=True, min_slice=1024, host_of=lambda device: device.id)
         assert (index, chunk) == ((rows, slice(None)), (128, 128))
+        assert isinstance(part, np.ndarray) == (memory == "pinned_host")
+        assert np.array_equal(np.asarray(part), np.asarray(values)[rows])
 
 
 @pytest.mark.mesh(devices=4)
@@ -205,6 +211,15 @@ def test_arrays_larger_than_the_memory_a_transfer_may_hold_move_in_tiles(tmp_pat
     assert whole > limit and len(staged) > 1 + 4 and max(peak for _, peak in staged) <= limit, staged
     same(read, tree)
     assert read["whole"].sharding.memory_kind == "pinned_host"
+    # Saved again from host memory, as a host layout keeps an optimizer state (row 19929): its shard sampled
+    # and written in chunks under the limit where it lies, no device program over it (`_planes.host_values`),
+    # and read back the same.
+    with ocp.Checkpointer(handler) as checkpointer:
+        checkpointer.save(str(tmp_path / "again"), args=ocp.args.PyTreeSave(read))
+    with ocp.Checkpointer(handler) as checkpointer:
+        again = checkpointer.restore(str(tmp_path / "again"), args=ocp.args.PyTreeRestore(restore_args={
+            name: ocp.ArrayRestoreArgs(sharding=sharding) for name, sharding in onto.items()}))
+    same(again, tree)
 
 
 def damaged_text(step: Path) -> None:
