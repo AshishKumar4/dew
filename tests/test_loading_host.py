@@ -327,31 +327,31 @@ def test_a_fit_reopens_its_automatic_read_in_the_workers_that_keep_up_with_its_t
 
 
 
-def test_automatic_loading_sizes_its_workers_by_its_first_real_workers_bytes(main_module):
-    """A read that would start workers starts its first, a real one, and sizes the rest by the bytes it holds
-    once it has read (`dew.data.workers.first_worker_bytes`): its main module run as Grain runs it, here a
+def test_automatic_loading_keeps_its_workers_to_its_first_real_workers_bytes(main_module):
+    """A read that would start workers keeps them to the bytes its first real worker holds once it has read
+    (`dew.data.workers.first_worker_bytes`, `Loading.fitted`): its main module run as Grain runs it, here a
     module table of 192 MiB (row 19872), and the corpus its records carry, 64 MiB read from memory (row
     19891), as many as the memory holds; none where it holds none though it holds the least a worker holds
-    (row 19892)."""
+    (row 19892). Sizing alone starts no worker (row 19916)."""
     import grain.python as pygrain
     import numpy as np
 
     from dew.data import Loading
+    from dew.data.workers import first_worker_bytes
 
     main_module("held = bytearray(b'\\x01') * (192 * 2**20)\n")
     records = pygrain.MapDataset.source(np.ones((64, 2**18), np.float32)).to_iter_dataset()
     host = Host(8, 64 * 2**30, worker_start=1e-6)
-
-    def sized(budget: int) -> Loading:
-        loading = Loading(workers="auto", host=host, ram_budget_mb=budget)
-        return loading.resolved(records, reads=1, batches=10**6)
-
-    spread = sized(1024)
-    assert spread.sized is not None
-    held, buffers = spread.sized.worker_bytes, spread.sized.buffers
+    before = len(psutil.Process().children(recursive=True))
+    sized = Loading(workers="auto", host=host, ram_budget_mb=1024).resolved(records, reads=1, batches=10**6)
+    assert len(psutil.Process().children(recursive=True)) == before
+    assert sized.worker_count == 8 and sized.sized is not None and not sized.sized.stated
+    held = first_worker_bytes(records)
     assert held >= (192 + 48) * 2**20, held
-    assert 0 < spread.worker_count == spread.sized.budget // (held + buffers) < 8, (spread.worker_count, held)
+    spread = sized.fitted(held)
+    assert spread.sized is not None and spread.sized.stated and spread.sized.worker_bytes == held
+    assert 0 < spread.worker_count == spread.sized.budget // (held + spread.sized.buffers) < 8, held
     # Room for the least a worker holds, which imports alone, and none for the first real one.
-    tight = sized((held + buffers) // 2**20 - 96)
-    assert tight.sized is not None and tight.worker_count == 0
-    assert tight.sized.worker_bytes + tight.sized.buffers > tight.sized.budget
+    tight = dataclasses.replace(sized, sized=dataclasses.replace(
+        sized.sized, budget=held + sized.sized.buffers - 96 * 2**20))
+    assert tight.fitted(held).worker_count == 0
