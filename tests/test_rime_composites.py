@@ -1644,11 +1644,11 @@ def test_the_intra_chunk_solve_decomposes_to_the_inverse_of_each_chunks_unit_low
 @COMPILES_ON_CPU
 def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_its_last_the_template():
     """A gated delta net's fused decode token (`_fused_decode_operands`), lowered for an sm103, steps in one
-    `rime.recurrence_step_staged` launch of that token, its conv, update and gated norm in it, as a staged
-    call keeping each token's state steps its three (`recurrence._rime_staged`), each compiled to Rime's
-    native kernel, unspilled; a staged call keeping its last state alone (a verify's and a commit's,
-    `last`) steps its tokens in the template's one launch (`recurrence_steps`), as Rime's staged step writes
-    the state after each token where that call writes it once (row 19341)."""
+    `rime.recurrence_step_staged` launch of that token, its conv, update and gated norm in it, its state
+    written once, as a staged call keeping each token's state steps its three (`recurrence._rime_staged`),
+    each compiled to Rime's native kernel, unspilled; a staged call keeping its last state alone (a verify's
+    and a commit's, `last`) steps its tokens in the template's one launch (`recurrence_steps`), as Rime's
+    staged step writes the state after each token where that call writes it once (row 19341)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence
@@ -1661,14 +1661,15 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_a_verify_keeping_
     hooks, token = _fused_decode_operands(None)
     _, call = _fused_decode_operands(3)
     rows, channels = token.token.shape
-    for stepped, operands, count in (
-            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1),
-            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3)):
+    held = token.state.shape
+    for stepped, operands, count, left in (
+            (lambda o: recurrence.step(hooks, o, dtype=jnp.bfloat16), token, 1, held),
+            (lambda o: recurrence.steps(hooks, o, dtype=jnp.bfloat16), call, 3, (3, *held))):
         lowered = lowered_for(stepped, (operands,), "sm103")
         calls = kernel_calls(lowered)
         ((reads, writes),) = staged(calls)
         assert ((rows, count, channels), "bf16") in reads, reads
-        assert (count, *token.state.shape) in {shape for shape, _ in writes}, writes
+        assert left in {shape for shape, _ in writes}, writes
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         native = [each for each in assembled.binaries(lowered.compile())
                   if each.kind == "rime" and "rec_staged" in each.kernel]
