@@ -131,15 +131,17 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool,
 
 
 def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None = None, *,
-                    precision: jax.lax.PrecisionLike = None, logits: bool = False, best: bool = False
-                    ) -> tuple[jax.Array, ...] | None:
+                    precision: jax.lax.PrecisionLike = None, logits: bool = False, best: bool = False,
+                    vocabulary_split: bool = False) -> tuple[jax.Array, ...] | None:
     """The head's fused loss on Rime's launches where `LINEAR_CE_OP` takes it (`_launch`'s outputs: `(loss,
     peak, mass, rest)`, with `best` its rows' predictions, with `logits` the logits it stores after them),
     its route reported and its launches run as the plan it admits says (`_head_plan`: whole, or each device's
     rows beside the whole head); else None, `dew.objectives.lm.chunked._forward` then running its chunked XLA
     program. A bf16 head (`precision` the `BF16_HEAD` algorithm) rounds each logit to bf16 before its bias
-    and softmax, as `chunked._tile_logits` does forward and backward."""
-    plan = _head_plan(x, weight, targets, bias)
+    and softmax, as `chunked._tile_logits` does forward and backward. With `vocabulary_split`, `weight` is
+    one device's columns of the rows (`chunked._vocabulary_split`'s shard), refused under `sharding`: its
+    logits are no row's whole to normalize (row 20044)."""
+    plan = None if vocabulary_split else _head_plan(x, weight, targets, bias)
     route = generation.published(_route(x, weight, targets, bias, precision=precision, logits=logits,
                                         best=best, plan=plan))
     if route.kernel != "rime":

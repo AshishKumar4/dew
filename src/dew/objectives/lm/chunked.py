@@ -493,13 +493,14 @@ def _forward(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int
     # and a conversion inside the loop reads the fp32 table once per tile.
     table = table.astype(operands)
     if (not predict and excluded is None and temperature == 1.0 and columns.scale is None
-            and not picked and softcap is None):
+            and softcap is None):
         from dew.nn.kernels import linear_ce
 
-        # Its selector reads the operands' dtype: an unsupported one keeps this program, or refuses a
-        # `linear_ce='rime'` pin (`LINEAR_CE_OP`'s `dtype`).
+        # Its selector reads the operands' dtype and a vocabulary shard's columns (`picked`, refused under
+        # `sharding`): an unsupported one keeps this program, or refuses a `linear_ce='rime'` pin (row 20110).
         ran = linear_ce.fused_linear_ce(
-            flat.astype(operands), table, labels, bias=columns.bias, precision=precision)
+            flat.astype(operands), table, labels, bias=columns.bias, precision=precision,
+            vocabulary_split=picked)
         if ran is not None:
             loss, peak, mass, rests = ran
             log_z = peak + jnp.log(mass)

@@ -159,6 +159,30 @@ def test_an_explicit_meshs_loss_runs_rimes_launches_beside_the_whole_head(split)
             lowering_platforms=("cuda",))
     _assert_each_devices_rows_or_refused(routes, lowered, rows=128, head=(512, 256))
 
+
+def test_a_vocabulary_split_heads_fused_loss_is_refused_and_refuses_its_pin():
+    """A bf16 head whose vocabulary a two-device FSDP mesh splits, its loss taken on each device's columns of
+    the rows (`chunked._vocabulary_split`, row 20110): its fused loss is refused under `sharding`, the
+    shards' chunked XLA program running it with no Rime launch, and a `linear_ce='rime'` pin refuses it."""
+    from jax.sharding import NamedSharding
+
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=2).build(generation.compile_only_gpus("sm100", 2, 2**34))
+    split = NamedSharding(mesh, PartitionSpec("fsdp"))
+    given = (jax.ShapeDtypeStruct((2, 64, 256), jnp.bfloat16, sharding=split),
+             jax.ShapeDtypeStruct((4096, 256), jnp.bfloat16, sharding=split),
+             jax.ShapeDtypeStruct((2, 64), jnp.int32, sharding=split))
+    traced = jax.jit(functools.partial(_bf16_loss, tile=(64, 512))).trace
+    with generation.assumed("sm100"), jax.set_mesh(mesh), generation.routes() as routes:
+        lowered = traced(*given).lower(lowering_platforms=("cuda",))
+    _assert_each_devices_rows_or_refused(routes, lowered, rows=None)
+    with (generation.assumed("sm100"), jax.set_mesh(mesh), generation.chosen(linear_ce="rime"),
+          pytest.raises(selection.KernelRefused) as refused):
+        traced(*given)
+    assert refused.value.first.code == "sharding", refused.value
+
+
 def _bf16_loss(a, weight, targets, *, tile=(256, 256)):
     """The public chunked loss of a bf16 head of `weight` `[vocab, features]` over `a`'s rows in two chunks of
     `tile` `(rows, vocabulary)`."""
@@ -172,7 +196,7 @@ def _assert_each_devices_rows_or_refused(routes, lowered, *, rows: int | None,
                                          head: tuple[int, int] | None = None) -> None:
     """Where `rows`, the fused loss's route takes Rime and a launch of a vocabulary tile's terms reads that
     many rows of one device's (and `head`, its matrix, where given); else no Rime launch of the head is
-    compiled and none reported, its fused loss refused under `sharding` where the loss asks it."""
+    compiled, its fused loss reported refused under `sharding`."""
     found = {(route.kernel, None if route.refusal is None else route.refusal.code) for route in routes
              if route.choice == generation.Choice.LINEAR_CE}
     calls = kernel_calls(lowered)
@@ -181,7 +205,7 @@ def _assert_each_devices_rows_or_refused(routes, lowered, *, rows: int | None,
         assert any(call.name.split("__")[0] == "linear_ce" and (rows, 256) in call.operands
                    and (head is None or head in call.operands) for call in calls), calls
     else:
-        assert found <= {("xla", "sharding")}, found
+        assert found == {("xla", "sharding")}, found
         assert not {call.name.split("__")[0] for call in calls} & LAUNCHES, calls
 
 def _eighths(keys, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array]:
