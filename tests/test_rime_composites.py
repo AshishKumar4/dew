@@ -826,7 +826,8 @@ def _check_gdn64_model_decode(supported: bool) -> None:
     ssd_d = jnp.full((2,), 0.4, jnp.float32)
     ssd_h = jax.random.normal(jax.random.fold_in(prng, 3), (2, 2, 16, 16), jnp.float32) * 0.1
     with jax.set_mesh(mesh), generation.assumed("sm103"):
-        assert linear.decode_kernel(ssd_h, groups=1, fuses=False, hooks=mamba2.SSD) != "rime"
+        # Mamba-2's rated step (a head's rate times its write gate, no delta rule) on Rime's staged launch.
+        assert linear.decode_kernel(ssd_h, groups=1, fuses=False, hooks=mamba2.SSD) == "rime"
         got_ssd, got_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
     with jax.set_mesh(mesh), generation.assumed("sm103"), generation.chosen(delta_decode="xla"):
         ref_ssd, ref_ssd_h = mamba2.decoded_ssd(ssd_x, ssd_dt, ssd_a, ssd_b, ssd_c, ssd_d, held=ssd_h)
