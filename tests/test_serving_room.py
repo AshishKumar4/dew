@@ -906,10 +906,11 @@ def test_a_server_prices_a_draft_by_the_time_its_own_steps_take():
 
         def watched(call, variables, resident, carried):
             first = np.array(joined(resident, carried).decoder.acceptance)[None]
-            failed, (*state, draws) = ran(call, variables, resident, carried)
-            blocks = np.concatenate([first, np.asarray(draws.acceptance)[:-1]])
+            failed, (*state, told) = ran(call, variables, resident, carried)
+            _, drawn = told.read(np.asarray(told.words))
+            blocks = np.concatenate([first, drawn.acceptance[:-1]])
             depths[call.placement.width or 3] = blocks[..., 2].tolist()
-            return failed, (*state, draws)
+            return failed, (*state, told)
 
         server.programs.run = watched
         server.draft_price()
