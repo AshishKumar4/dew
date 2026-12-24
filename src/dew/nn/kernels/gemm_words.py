@@ -19,7 +19,6 @@ from dew.nn.kernels.gemm import (
     _abstract,
     decoded_matrix,
     rime_read,
-    rime_refusal,
     wide_transpose,
 )
 from dew.nn.kernels.grouped_rows import grouped_spec, product_sizes
@@ -38,9 +37,12 @@ class WordPackedCase:
 
     @functools.cached_property
     def rime(self) -> str | None:
-        """Why Rime's GEMM does not read the matrix where it lies (`gemm.rime_refusal`), None where it
+        """Why Rime's GEMM does not read the matrix where it lies (`composites.declined_here`), None where it
         does."""
-        return rime_refusal(functools.partial(rime_read, read=self.read, dense=self.dense), self.operands)
+        from dew._rime import composites as rime
+
+        launch = functools.partial(rime_read, read=self.read, dense=self.dense)
+        return rime.declined_here(launch, *self.operands)
 
 
 def word_packed_op(reference: str, row: str) -> selection.Op[WordPackedCase]:

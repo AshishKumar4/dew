@@ -1058,20 +1058,6 @@ def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax
     return rime_read(rows, codes, sizes, scales, read=MXFP8_READ, dense=dense, gather=gather, first=first)
 
 
-def rime_refusal(launch: Callable, operands: tuple) -> str | None:
-    """Why Rime does not run `launch` at its abstract `operands`: no Rime composites on the active JAX, no
-    target naming Rime's GPU, or Rime's own planner declining a composite it makes (`composites.declined`);
-    None where it takes them."""
-    from dew._rime import composites as rime, rows_dispatch
-
-    if not rime.rime_composites_supported():
-        return "the active JAX build does not support Rime composites across vmap/checkify"
-    if (sm := rows_dispatch.target_sm()) is None:
-        return "no target names Rime's GPU"
-    reason = rime.declined(sm, launch, *operands)
-    return None if reason is None else f"Rime's own planner declines the launch: {reason}"
-
-
 @dataclasses.dataclass(eq=False)
 class PackedCase:
     """A packed matrix's product as its selector reads it (`NVFP4`, `MXFP8_BANK`): Rime's `launch` of it
@@ -1089,8 +1075,10 @@ class PackedCase:
 
     @functools.cached_property
     def rime(self) -> str | None:
-        """Why Rime's GEMM does not run the launch (`rime_refusal`), None where it takes it."""
-        return rime_refusal(functools.partial(self.launch, dense=self.dense), self.operands)
+        """Why Rime's GEMM does not run the launch (`composites.declined_here`), None where it takes it."""
+        from dew._rime import composites as rime
+
+        return rime.declined_here(functools.partial(self.launch, dense=self.dense), *self.operands)
 
     @property
     def decode_sized(self) -> bool:
