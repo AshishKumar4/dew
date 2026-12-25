@@ -6,6 +6,7 @@ inputs a row is keyed by, which a planner's clean checkout and a task's carried 
 import json
 import os
 import shutil
+import subprocess
 import sys
 import urllib.parse
 from collections.abc import Callable
@@ -719,3 +720,11 @@ def test_site_classes_keeps_eager_cell_draw_cpu_classes_while_site_costs_exclude
         "site": site_id, "cell": "big", "task_start": 0, "task_stop": 8, "before": 5.0, "draws": 80.0,
     }))
     assert ci.planning.site_classes("3.12", file, "test_site") == []
+
+
+def test_the_modules_an_environment_installs_are_owned_as_importlib_tells(ci):
+    """The owners that a row's key names its packages by, read without looking for each of their files, are
+    those `importlib.metadata.packages_distributions` finds by all of them, in its order."""
+    listing = "import importlib.metadata as read, json; print(json.dumps(read.packages_distributions()))"
+    told = subprocess.run([sys.executable, "-c", listing], check=True, capture_output=True)
+    assert ci.run_keys._installed(Path(sys.prefix)) == json.loads(told.stdout)
