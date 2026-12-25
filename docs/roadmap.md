@@ -24,7 +24,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
-- P1 findings. [19588, 19665, 19759, 19773, 19868, 20044]
+- P1 findings. [19588, 19665, 19759, 19773, 19868, 20044, 20181]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
@@ -72,6 +72,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Serving and RL measured where users run them. [5315, 5568, 20108, 20153, 20155]
 - P0 findings. [16709]
+- P1 findings. [20180]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -79,6 +80,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
+- P1 findings. [20183]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
@@ -94,12 +96,12 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - XLA:CPU edges. [14456, 14606]
-- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 19469]
-- P0 findings. [16588, 20067]
+- dew-ops: the land queue, the GPU fleet and its tier. [15400, 19469]
+- P0 findings. [16588, 20067, 20177]
 - Final post18 native wheels and Python correction. [19945]
 - The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
-- Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
-- Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
+- Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
-- P1 findings. [19770, 19771, 20142, 20144, 20167]
+- P1 findings. [19770, 19771, 20142, 20144, 20167, 20178, 20184]
+- Dew's CI, test cache and compile-ahead tests. [11756, 5670, 14356]
 - Other findings. [19664]
