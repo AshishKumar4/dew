@@ -16,14 +16,13 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19914, 19956, 19967, 19980, 20007]
 - P0 findings. [16706, 20045, 20046, 20063]
-- The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733]
+- The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19728, 19729, 19730, 19733]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
-- The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - P1 findings. [19588, 19665, 19759, 19773, 19868, 20044, 20181, 20191]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084]
@@ -53,12 +52,12 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
-- Serving and RL measured where users run them. [5568, 20108, 20223, 20224]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]
 - P1 findings. [19525]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
+- Serving and RL measured where users run them. [5568, 20108, 20246]
 - Diffusion solvers on par with their sources under check 1. [13657]
 
 ## Data
@@ -95,7 +94,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- P0 findings. [16588, 20067, 20177]
+- P0 findings. [16588]
 - Final post18 native wheels and Python correction. [19945]
 - The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
