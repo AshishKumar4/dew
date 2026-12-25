@@ -14,6 +14,8 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._rime import composites as _rime_composites
 from dew._rime.composites import chunked
 from dew.nn import derivative_kinds, derivatives
+from dew.nn.documents import within_documents
+from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked
 from dew.nn.residuals import Residual, recomputed_memory
 
 RCP_LN2 = 1.4426950408889634
@@ -37,42 +39,27 @@ def chunk_table(starts):
     return chunked.dense_table(batch, length).at[..., 2].set(low).at[..., 3].set(high)
 
 
-def document_tables(firsts, loads, stores, length: int, *, entered: bool = False):
+def document_tables(forked: Forked, length: int, *, entered: bool = False):
     """A forked call's chunk table `int32 [B, NC, 4]` (each chunk's mask its first row's alone) and forks
-    table `int32 [B, NC, 2]` (`composites.chunked`), laid from its documents' first slots (`firsts` `[B, D]`,
-    the row's first slot first and `S` past its last, `dew.layout.document_firsts`) and their slots (`loads`,
-    `stores` `[B, D]`, `recurrence_chunk.Chunk.loads`): each document's chunks `CHUNK` tokens from its first,
-    its last a tail, at most `ceil(T / C) + D` a row, the rest of no tokens at the row's first; a document's
-    first chunk starts it and enters its table slot (`loads`'), its last leaves its final in its held slot
-    (`stores`'), -1 and zero at every other chunk. Where its documents add entry writes (`entered`), the forks
-    table `[B, NC, 3]`: each document's first chunk the document, -1 at every other."""
-    firsts = jnp.asarray(firsts, jnp.int32)
-    documents = firsts.shape[1]
-    ends = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
-    tokens = jnp.maximum(jnp.minimum(ends, length) - firsts, 0)
-    sizes = -(-tokens // chunked.CHUNK)
-    begun = jnp.cumsum(sizes, axis=1) - sizes
-    chunk = jnp.arange(-(-length // chunked.CHUNK) + documents, dtype=jnp.int32)
-
-    def row(firsts, tokens, sizes, begun, loads, stores):
-        # Each chunk's document: the last whose chunks begin at or before it (an empty one's begin with the
-        # next's), and its place among that document's chunks.
-        document = jnp.clip(jnp.searchsorted(begun, chunk, side="right", method="compare_all") - 1, 0,
-                            documents - 1)
-        within = chunk - begun[document]
-        real = within < sizes[document]
-        opens, closes = real & (within == 0), real & (within == sizes[document] - 1)
-        start = jnp.where(real, firsts[document] + within * chunked.CHUNK, 0)
-        taken = jnp.where(real, jnp.minimum(tokens[document] - within * chunked.CHUNK, chunked.CHUNK), 0)
-        opened = opens.astype(jnp.int32)
-        table = jnp.stack([start, taken, opened, jnp.zeros_like(opened)], axis=-1)
-        words = [jnp.where(opens, loads[document], -1), jnp.where(closes, stores[document], 0)]
-        if entered:
-            words.append(jnp.where(opens, document, -1))
-        return table, jnp.stack(words, axis=-1)
-
-    return jax.vmap(row)(firsts, tokens, sizes, begun, jnp.asarray(loads, jnp.int32),
-                         jnp.asarray(stores, jnp.int32))
+    table `int32 [B, NC, 2]` (`composites.chunked`), of its documents laid from chunks' edges
+    (`AlignedDocuments`, `forked`'s firsts and slots, `recurrence_chunk.Chunk.loads`): each document's chunks
+    `CHUNK` tokens from its first, its last a tail, at most `ceil(T / C) + D` a row, the rest of no tokens at
+    the row's first; a document's first chunk starts it and enters its table slot (`loads`'), its last leaves
+    its final in its held slot (`stores`'), -1 and zero at every other chunk. Where its documents add entry
+    writes (`entered`), the forks table `[B, NC, 3]`: each document's first chunk the document, -1 at every
+    other."""
+    aligned = AlignedDocuments.of(forked, length, chunked.CHUNK)
+    firsts = jnp.asarray(forked.firsts, jnp.int32)
+    ends = jnp.minimum(jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1), length)
+    # Each chunk's first token's place within its document, and the chunk's tokens: its document's from there.
+    within = aligned.within[:, ::chunked.CHUNK]
+    start = jnp.where(aligned.alive, jnp.take_along_axis(firsts, aligned.document, axis=1) + within, 0)
+    taken = jnp.where(aligned.alive, jnp.minimum(jnp.take_along_axis(ends, aligned.document, axis=1) - start,
+                                                 chunked.CHUNK), 0)
+    opens = aligned.alive & (within == 0)
+    table = jnp.stack([start, taken, opens.astype(jnp.int32), jnp.zeros_like(start)], axis=-1)
+    words = [aligned.loads, aligned.stores, *((jnp.where(opens, aligned.document, -1),) if entered else ())]
+    return table, jnp.stack(words, axis=-1)
 
 
 def _segment_begins(table, length: int):
@@ -91,15 +78,8 @@ def _segment_begins(table, length: int):
 
 def _cumulated(g, begins):
     """`g` `[B, T, Hv(, Dk)]`, a natural log decay a token, cumulated in base 2 within each chunk (`begins`
-    its first tokens'), in fp32."""
-    def joined(a, b):
-        (sum_a, open_a), (sum_b, open_b) = a, b
-        return jnp.where(open_b, sum_b, sum_a + sum_b), open_a | open_b
-
-    flags = begins.reshape(*begins.shape, *([1] * (g.ndim - 2)))
-    total, _ = jax.lax.associative_scan(joined, (g.astype(jnp.float32) * RCP_LN2,
-                                                 jnp.broadcast_to(flags, g.shape)), axis=1)
-    return total
+    its first tokens', `within_documents`), in fp32."""
+    return within_documents(g.astype(jnp.float32) * RCP_LN2, begins)
 
 
 def _uncumulated(dg, begins):
@@ -107,8 +87,7 @@ def _uncumulated(dg, begins):
     the later tokens' of its chunk summed and scaled into base 2 as the forward's were (`begins` their first
     tokens')."""
     ends = jnp.concatenate([begins[:, 1:], jnp.ones_like(begins[:, :1])], axis=1)
-    flipped = _cumulated(jnp.flip(dg, axis=1), jnp.flip(ends, axis=1))
-    return jnp.flip(flipped, axis=1)
+    return jnp.flip(_cumulated(jnp.flip(dg, axis=1), jnp.flip(ends, axis=1)), axis=1)
 
 
 def _by_key_heads(x, key_heads: int):
@@ -250,7 +229,9 @@ def local_rule(query, key, value, g, beta, state, starts=None, reads=None, first
     if loads is None:
         chunks, forks = (None if starts is None else chunk_table(starts)), None
     else:
-        chunks, forks = document_tables(firsts, loads, stores, value.shape[1], entered=entries is not None)
+        assert firsts is not None and stores is not None, "a forked call gives its documents' slots"
+        chunks, forks = document_tables(Forked(firsts, loads, stores, None, held), value.shape[1],
+                                        entered=entries is not None)
     wide = (None if x is None else x.astype(jnp.float32) for x in (g, beta, state))
     reads = None if reads is None else reads.astype(key.dtype)
     entries = None if entries is None else entries.astype(jnp.float32)
