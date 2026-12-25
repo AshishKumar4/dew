@@ -38,6 +38,7 @@ from dew.nn.kernels import (
     recurrence,
     recurrence_chunk,
     recurrence_inner,
+    recurrence_mainloop,
     recurrence_selective,
     rwkv4,
     ssd,
@@ -232,9 +233,9 @@ def _chunked_delta_arms(packed: bool) -> tuple:
               if packed else None)
 
     def rule(query, key, value, g, beta):
-        return recurrence_chunk.xla_mainloop(recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta,
-                                             None, starts, scale=width ** -0.5, delta=True,
-                                             dtype=jnp.float32)[0]
+        return recurrence_mainloop.xla_mainloop(recurrence_mainloop.Tiles(16), query, key, value, g[..., 0],
+                                                beta, None, starts, scale=width ** -0.5, delta=True,
+                                                dtype=jnp.float32)[0]
 
     def recurrence(query, key, value, g, beta):
         return recurrence_chunk.recurrent_delta_rule(query, key, value, g, beta, starts=starts)[0]
@@ -1023,6 +1024,71 @@ def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds:
     assert_drawn_contract(ported, draw, SCALES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
                           truth_fn=recurrent, plain_fn=recurrent, taking=PRODUCT_ORDER_SETS[taken],
                           seeds=seeds)
+
+
+RIME_DELTA_UNITS = tuple(itertools.product((False, True), (False, True), PRODUCT_ORDER_SETS))
+"""The Rime delta rule's cells: a head's decay or a key dimension's, a row whole or packed documents, over the
+order sets a rule bound per product runs (`PRODUCT_ORDER_SETS`)."""
+
+RIME_DELTA_CUTS = (0, 30, 101)
+"""The packed cells' documents' first tokens over 130: a tail alone, a chunk and a tail, a tail; the row's
+first continuing its entering state."""
+
+
+@pytest.mark.shards(units=8, per_task=2)
+def test_the_rime_delta_rule_holds_its_orders():
+    """The chunked delta rule on Rime's launches (`rime_delta.rule`; its composites' decompositions off a GPU,
+    lowered for an H100) as a layer's route reaches it (`recurrence_chunk.chunk_gated_delta_rule`, the route
+    named, its queries, keys and values handed over in bf16 as a layer rounds them for a kernel): two value
+    heads reading one key head of 64, from an entering state, over 130 tokens (two chunks and a tail), whole
+    or as packed documents each a chunk table's chunks of its own (`RIME_DELTA_CUTS`), a head's decay or a
+    key dimension's; its output and final state against the token recurrence, beside the portable route's
+    on the same operands, at unit inputs and near float32's least normal."""
+    def check(per_key, packed, taken):
+        for edge in ("normal", "near the least normal"):
+            assert_rime_delta_contract(per_key, packed, edge, taken, SIZED_SEEDS)
+
+    _order_cells("the Rime delta rule's units", RIME_DELTA_UNITS, check)
+
+
+def assert_rime_delta_contract(per_key: bool, packed: bool, edge: str, taken: str, seeds: int) -> None:
+    def draw(seed, scale):
+        primals, direction, cotangent = delta_rule_draw(
+            2690 + 2 * per_key + packed, seed, scale, key_heads=1, value_heads=2, width=64, length=130,
+            per_key=per_key)
+        return primals, direction, jnp.concatenate([part.ravel() for part in cotangent])
+
+    rule, portable, recurrent = _rime_delta_arms(packed)
+    label = f"the rime {'kda' if per_key else 'gdn'} rule{' of packed documents' if packed else ''} {edge}"
+    assert_drawn_contract(rule, draw, SCALES[edge], label, truth_fn=recurrent, plain_fn=portable,
+                          taking=PRODUCT_ORDER_SETS[taken], seeds=seeds)
+
+
+@functools.cache
+def _rime_delta_arms(packed: bool) -> tuple:
+    """The Rime delta rule's arms, `(rule, portable, recurrence)`, each its output and final state flattened,
+    made once a process for its documents (`packed`: a site constant), so the order programs
+    `contract_support` makes once a function serve every edge and order set: Rime's route and the portable
+    one on the queries, keys and values a layer hands a kernel, in bf16, and the token recurrence. The routes
+    unjitted: a derivative traces each through its Python, its launches' rules selecting within the target
+    it assumes, where a jitted arm's jaxpr would run them after the assumption has closed."""
+    starts = (jnp.zeros((1, 130), bool).at[0, list(RIME_DELTA_CUTS[1:])].set(True) if packed else None)
+
+    def routed(kernel):
+        def run(query, key, value, *rest):
+            tokens = (x.astype(jnp.bfloat16) for x in (query, key, value))
+            with (generation.assumed("sm90" if INTERPRETED else None),
+                  generation.chosen(gated_delta_rule=kernel)):
+                out, final = recurrence_chunk.chunk_gated_delta_rule(
+                    *tokens, *rest, starts=starts, max_segments=len(RIME_DELTA_CUTS) if packed else None)
+            return out.astype(jnp.float32), final
+
+        return flattened(run)
+
+    def recurrent(*operands):
+        return delta_rule_support.recurrence(*operands, cuts=(RIME_DELTA_CUTS,) if packed else None)
+
+    return routed("rime"), routed("xla"), jax.jit(flattened(recurrent))
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)

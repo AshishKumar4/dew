@@ -180,7 +180,7 @@ class Hooks:
     `write_bound` (which its chunks' forms are bounded by, `dew.algebra.coupled_scan`), and its erase key `p`
     the keys (`erase` 'tied') or its own (`erase` 'untied', `Gated.erase_key`, its caller's to normalize and
     to scale, fla's by alpha); the state `[..., 2, Dk, Dv]`, the memory then the momentum. Its forms are the
-    portable math's alone, derived from the pair's token update (`recurrence_chunk._delta_forms`)."""
+    portable math's alone, derived from the pair's token update (`recurrence_mainloop._delta_forms`)."""
 
     @property
     def inverse_bound(self) -> float | None:

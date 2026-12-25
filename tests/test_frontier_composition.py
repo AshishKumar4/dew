@@ -834,6 +834,7 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
     zero spills, and bounded compiled temporary memory."""
     import math
 
+    from dew.nn.pass_rules import READ_SITES
     from dew.telemetry.instrumentation import hlo_instructions
 
     global_rows = batch * seq_len * 4
@@ -843,16 +844,18 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
         lowered, launched_calls, calls, local_rows=local_rows, global_rows=global_rows,
         knots=knots, rank=rank, width=width)
     insts = list(hlo_instructions(compiled).values())
-    local_adapted = [inst for inst in insts
-                     if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == local_rows
-                         and inst.dims[-2:] == (knots, rank))
-                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == local_rows
-                         and inst.dims[-1] == depth)]
-    replicated_adapted = [inst for inst in insts
-                          if (len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == global_rows
-                              and inst.dims[-2:] == (knots, rank))
-                          or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == global_rows
-                              and inst.dims[-1] == depth)]
+
+    def adapted(inst, rows: int) -> bool:
+        # The adapted reads' own instructions (traced in a layer's read, `READ_SITES`) over `rows` rows, not a
+        # mixer's of the same shape (a gated delta net's per-shard chunk states on Rime's route).
+        return (any(READ_SITES in traced.op_name for traced in inst.traced)
+                and ((len(inst.dims) >= 3 and math.prod(inst.dims[:-2]) == rows
+                      and inst.dims[-2:] == (knots, rank))
+                     or (len(inst.dims) >= 2 and math.prod(inst.dims[:-1]) == rows
+                         and inst.dims[-1] == depth)))
+
+    local_adapted = [inst for inst in insts if adapted(inst, local_rows)]
+    replicated_adapted = [inst for inst in insts if adapted(inst, global_rows)]
     assert local_adapted and not replicated_adapted, (local_adapted[:4], replicated_adapted[:4])
     singleton_scatters = [inst for inst in insts
                           if ("scatter" in inst.op or "scatter" in inst.fused)

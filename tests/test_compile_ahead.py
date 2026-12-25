@@ -1698,16 +1698,16 @@ asks it, in a process of its own (`process_support.fresh`): its directory is its
 saved step's generation and every kernel its routes took."""
 
 
-def test_a_gated_delta_steps_mosaic_kernels_compile_ahead_for_the_gpu_it_targets(tmp_path):
+def test_a_gated_delta_steps_rime_kernels_compile_ahead_for_the_gpu_it_targets(tmp_path):
     """A bf16 gated-delta decoder's run compiled ahead for a compile-only A100 by its command
     (`AheadTarget(generation="sm80")`, rows 3916, 3977) saves a step for sm80 whose gated delta
-    rule runs its Mosaic GPU recurrence, lowered for the architecture its trace's abstract device states,
-    the A100's 8.0 (row 3885): a mesh's abstract device stated none, so Mosaic lowered for an H100's, and
-    its `nvvm.elect.sync` failed sm80's LLVM instruction selection and aborted the process, every A100
-    prepare of a model with a Mosaic route among them. A process of its own, which such an abort ends."""
+    rule runs on Rime's chunked launches, lowered for the architecture its trace's abstract device states,
+    the A100's 8.0 (row 3885): a mesh's abstract device once stated none, so a native route lowered for an
+    H100's and aborted every A100 prepare of a model holding it. A process of its own, which such an abort
+    ends."""
     found = process_support.fresh(GATED_DELTA_AHEAD, str(tmp_path), platforms="cpu")
     assert found["generation"] == "sm80"
-    assert ("gated_delta_rule", "mosaic_gpu") in {tuple(kernel) for kernel in found["kernels"]}, found
+    assert ("gated_delta_rule", "rime") in {tuple(kernel) for kernel in found["kernels"]}, found
     # Its state checked once, by the start its step is built over (row 16562: checked twice, traced twice).
     assert found["validated"] == 1, found
 
@@ -1750,8 +1750,8 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed experts'
     feed-forward under RMS norms and SwiGLU, its dense feed-forward wide enough that a kernel gradient's last
     wave balances (`tail.balanced`), compiled ahead for two compile-only GPUs of `generation` over an FSDP
-    mesh: every template it runs (the attention template's mainloop, the gated delta rule's Mosaic GPU
-    recurrence) derives, lowers and compiles there, one generation of those whose launches take the same
+    mesh: every native route it runs (attention's and the gated delta rule's Rime launches) derives, lowers
+    and compiles there, one generation of those whose launches take the same
     bundles at the same shared memory (`gate_generations`' `by_facts`), whose templates compile alike: no
     kernel's own gate composes them under an FSDP mesh in the memory each leaves the others. A derivation, a
     selector or a rewrite that computes a constant eagerly under the step's mesh places it on devices that run
@@ -1759,7 +1759,7 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     6be12fce5b1; the algebra's masks, b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
-    assert {("attention", "rime"), ("gated_delta_rule", "mosaic_gpu")} <= kernels, kernels
+    assert {("attention", "rime"), ("gated_delta_rule", "rime")} <= kernels, kernels
 
 
 @pytest.mark.usefixtures("libtpu_shared")

@@ -30,6 +30,14 @@ from .attention import (
     attention_surface_delta,
     initial_gradients,
 )
+from .chunked import (
+    recurrence_chunk_bwd_dq_dh,
+    recurrence_chunk_bwd_wy_key,
+    recurrence_chunk_h,
+    recurrence_chunk_o,
+    recurrence_chunk_wu,
+    recurrence_chunk_wu_bwd,
+)
 from .common import (
     COMPOSITE_VERSION,
     DEFAULT_NORM_BWD_GROUPS,
@@ -56,8 +64,6 @@ from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
     recurrence,
-    recurrence_chunk_bwd_dq_dh,
-    recurrence_chunk_bwd_wy_key,
     recurrence_step,
     recurrence_step_staged,
 )
@@ -123,6 +129,10 @@ __all__ = [
     "recurrence",
     "recurrence_chunk_bwd_dq_dh",
     "recurrence_chunk_bwd_wy_key",
+    "recurrence_chunk_h",
+    "recurrence_chunk_o",
+    "recurrence_chunk_wu",
+    "recurrence_chunk_wu_bwd",
     "recurrence_step",
     "recurrence_step_staged",
     "reduction",

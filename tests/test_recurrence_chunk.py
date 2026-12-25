@@ -32,7 +32,7 @@ from reference_error import (
 )
 
 from dew.nn import norms
-from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
+from dew.nn.kernels import generation, recurrence, recurrence_chunk, recurrence_mainloop, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kernels.templates import bundles
 from dew.nn.precision import l2norm
@@ -480,8 +480,8 @@ def test_a_strided_walk_reads_every_strided_update_alone(stride, delta):
     (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK)
 
     def walked(query, readout_stride):
-        return recurrence_chunk.xla_mainloop(
-            recurrence_chunk.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
+        return recurrence_mainloop.xla_mainloop(
+            recurrence_mainloop.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
             scale=hooks.scale, delta=delta, readout_stride=readout_stride)
 
     out, final = walked(given.query, 1)
@@ -522,6 +522,32 @@ def test_a_strided_call_on_the_portable_walk_is_as_exact_as_its_tokens(case, pac
     truth = jax.jit(with_gradients(documented(functools.partial(token_by_token, hooks))))
     assert_as_exact(ours, truth, drawn, f"the portable walk of a strided call, {case}", seeds=8,
                     truth_fn=truth)
+
+
+def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
+    """A DeltaProduct call of two updates a token (`Hooks.substeps`) named onto Rime's chunked launches, its
+    token's updates laid in turn (`recurrence_chunk._laid`), at an H100's facts: its output each token's last
+    update's, the same launches' over the laid updates read at every second one bit for bit, and its final
+    memory theirs; Rime's launches read every update, the op dropping the rest."""
+    from generation_support import interprets
+
+    hooks = recurrence.Hooks(decay='scalar', substeps=2, scale=KEY_WIDTH ** -0.5, write_bound=1.0)
+    # Values 16 wide, the narrowest Rime's launches lay; 16-bit tokens, as a layer hands them over.
+    (given,) = draw(hooks, packed=False, seed=8281, value_width=16)
+    (updates,) = draw(dataclasses.replace(hooks, substeps=1), packed=False, seed=8282, value_width=16,
+                      length=given.query.shape[1] * 2)
+    sixteen = functools.partial(jnp.asarray, dtype=jnp.bfloat16)
+    given = dataclasses.replace(given, query=sixteen(given.query), key=sixteen(updates.key),
+                                value=sixteen(updates.value), beta=updates.beta)
+    query, g, *_ = recurrence_chunk._substeps_laid(2, given.query, given.log_decay, None, None, None)
+    laid = dataclasses.replace(given, query=query, log_decay=g)
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
+    with generation.assumed("sm90" if interprets() else None):
+        out, final = chunk_on('rime', hooks, given, chunk_size=CHUNK)
+        every, last = chunk_on('rime', dataclasses.replace(hooks, substeps=1), laid, chunk_size=CHUNK)
+    assert out.shape == given.query.shape[:2] + given.value.shape[2:]
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(every[:, 1::2]))
+    np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
 
 def transitioned(hooks: recurrence.Hooks, operands, seed: int):
@@ -723,11 +749,12 @@ DOCUMENTS = ((0, 23, 40), (0, 9, 48))
 """Each row's packed documents' first tokens under `draw`'s `packed`."""
 
 
-def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH):
-    """`draw`'s packed operands of `length` tokens over a table of `GIVEN` memories a row, with `entries` an
-    entry write a document (`Chunk.entry_key`: two terms a document, a weight a value head), and cotangents
-    of the output and the row's last memory."""
-    (operands,) = draw(hooks, packed=True, seed=seed, length=length)
+def entered_draw(hooks, seed: int, entries: bool = False, length: int = LENGTH,
+                 value_width: int | None = None):
+    """`draw`'s packed operands of `length` tokens (values `value_width` wide where given) over a table of
+    `GIVEN` memories a row, with `entries` an entry write a document (`Chunk.entry_key`: two terms a document,
+    a weight a value head), and cotangents of the output and the row's last memory."""
+    (operands,) = draw(hooks, packed=True, seed=seed, length=length, value_width=value_width)
     keys = jax.random.split(jax.random.fold_in(jax.random.key(seed), 9), 6)
     given = 0.3 * jax.random.normal(keys[0], (ROWS, GIVEN, *operands.state.shape[1:]))
     out = jax.random.normal(keys[1], operands.value.shape)
@@ -862,6 +889,30 @@ def test_fla_refuses_a_forked_call_named_or_handed_to_it():
     assert handed.value.refusals == [recurrence_chunk.PORT_FORKED]
 
 
+def test_the_runs_accurate_forms_hand_a_16_bit_call_on_from_rimes_launches():
+    """Rime's chunked launches round a call's states and scores at the upstream's points, the run's fast
+    forms' numbers (`recurrence_chunk._rime_forms`): a 16-bit forked delta rule at an H100's facts that its
+    selector gives Rime's launches under the fast forms is handed on from them under the accurate forms,
+    named or not, to a kernel that keeps them whole, the forms its route's refusal."""
+    from dew.nn.numerics import Numerics
+
+    hooks = HOOKS[4]
+    operands = entering_documents(narrowed_draw(hooks, 0, value_width=16)[0])
+
+    def routed(**named):
+        with generation.routes() as found, generation.chosen(**named):
+            jax.eval_shape(lambda: chunk(hooks, operands, chunk_size=CHUNK))
+        return [route for route in found if route.choice == 'gated_delta_rule']
+
+    with generation.assumed("sm90"):
+        assert {route.kernel for route in routed()} == {'rime'}
+        with generation.run_precision(Numerics(forms="accurate")):
+            chosen, named = routed(), routed(gated_delta_rule='rime')
+            assert chosen and all(route.kernel != 'rime' for route in chosen), chosen
+            assert named and all(route.kernel != 'rime' and route.preferred == 'rime'
+                                 and route.refusal.code == 'forms' for route in named), named
+
+
 def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alone: bool = False,
                          documents=DOCUMENTS, by_firsts: bool = False, added: bool = False) -> None:
     """A forked call on `kernel` (`entering_documents` of `draw`'s operands; `Chunk.loads`: a request's
@@ -893,6 +944,61 @@ def assert_forked_on_par(kernel: str, hooks, draw, site: str, *, seeds: int, alo
                     truth_fn=wide)
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks):
+    """A forked call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off a GPU):
+    each document entering its slot of the table of memories (`Chunk.loads`; the forks table its walks read,
+    `rime_delta.fork_table`) and a storing one leaving its final in a held slot, its output, the row's last
+    memory and every operand's gradient, the given memories' included, a 16-bit call's (`narrowed_draw`), on
+    par from float64 with each document a call of its own on the same rule from its slot's memory (check 1,
+    the truth each alone the recurrence a token at a time): the states' walk taking up a slot, and the
+    gradient's walk adding a document's entering gradient to its slot's and a held slot's to its leaver's
+    final, the same launches' arithmetic."""
+    from dew.nn.kernels import rime_delta
+
+    def ours(operands):
+        forked = entering_documents(operands)
+        out, final = rime_delta.local_rule(
+            forked.query, forked.key, forked.value, forked.log_decay, forked.beta, forked.state,
+            forked.starts,
+            None, forked.loads, forked.stores, scale=hooks.scale, held=HELD)
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    def alone(hooks, piece):
+        return rime_delta.local_rule(piece.query, piece.key, piece.value, piece.log_decay, piece.beta,
+                                     piece.state, scale=hooks.scale)
+
+    def theirs(operands):
+        out, final = document_by_document(hooks, operands, jax.jit(alone, static_argnums=0))
+        return out.astype(jnp.float32), final.astype(jnp.float32)
+
+    # The gate widens the truth's inputs (`reference_error._truth_and_terms`), its outputs theirs.
+    truth = jax.jit(with_gradients(lambda operands: document_by_document(hooks, operands)))
+    assert_as_exact(jax.jit(with_gradients(ours)), jax.jit(with_gradients(theirs)),
+                    ShapedAlike(functools.partial(narrowed_draw, hooks)),
+                    f"rime {hooks} a forked call's documents, against each alone", seeds=8, truth_fn=truth)
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('by_firsts', [False, True], ids=["by starts", "by firsts alone"])
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+def test_a_forked_call_named_onto_rime_takes_its_launches_as_each_document_alone(hooks, by_firsts):
+    """A forked call with the delta rule's kernel named Rime's (`RIME_DELTA`, its selector admitting a call
+    whose documents each enter one slot, `PortCase.slots`) at an H100's facts, a 16-bit call: its output, the
+    row's last memory and every gradient on par from float64 with each document alone on Rime's route
+    (`assert_forked_on_par`, check 1); its documents given by their starts or by their first slots alone
+    (`by_firsts`: no `Chunk.starts`, its rows packed by the documents' firsts, `Forked.starts`)."""
+    from generation_support import interprets
+
+    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's; its values 16 wide,
+    # the narrowest its launches lay.
+    with generation.assumed("sm90" if interprets() else None):
+        drawn = ShapedAlike(functools.partial(narrowed_draw, hooks, value_width=16))
+        assert_forked_on_par('rime', hooks, drawn, f"rime {hooks} a forked call's documents on its route",
+                             seeds=8, alone=True, by_firsts=by_firsts)
+
+
 @pytest.mark.check1_shards(seeds=80, per_task=40)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[9], HOOKS[6], FORMED[0], *FORMED[9:12]], ids=str)
 def test_documents_entering_memories_of_their_own_are_as_exact_as_each_alone(hooks):
@@ -915,10 +1021,10 @@ def _bf16(operands, *extra):
                                             if getattr(operands, name) is not None})
 
 
-def narrowed_draw(hooks, seed: int):
+def narrowed_draw(hooks, seed: int, value_width: int | None = None):
     """`entered_draw`'s operands with their queries, keys, values and write gate in bf16, a 16-bit call as the
     recurrence template's fast backward trains it (`mainloop_backward.fast_backward_form`)."""
-    operands, seeded = entered_draw(hooks, seed)
+    operands, seeded = entered_draw(hooks, seed, value_width=value_width)
     return _bf16(operands, 'beta'), seeded
 
 
@@ -1034,13 +1140,13 @@ ALIGNED_LENGTH = 4 * CHUNK
 """Rows of whole chunks, which a packed call lays on its own chunks (`chunk_forward.resets`)."""
 
 
-def documents_alone(hooks, kernel: str, documents):
-    """`chunk_on(kernel, hooks, ...)` of packed rows with each of `documents`' documents (and a row's tokens
-    before its first, which continue its given memory) a row of its own, unpacked, padded with tokens that
-    leave a memory as it is (`stacked_documents`, `_neutral`): each document from a chunk's first token, the
-    layout a packed call took before its rows kept their own chunks. Returns the rows' outputs in bf16, each
-    row's final memory its last document's."""
-    def run(operands):
+def documents_alone(hooks, run, documents):
+    """`run(operands)` (`(out, final)` of a call's operands) of packed rows with each of `documents`'
+    documents (and a row's tokens before its first, which continue its given memory) a row of its own,
+    unpacked, padded with tokens that leave a memory as it is (`stacked_documents`, `_neutral`): each document
+    from a chunk's first token, the layout a packed call took before its rows kept their own chunks. Returns
+    the rows' outputs, each row's final memory its last document's."""
+    def laid_alone(operands):
         rows, length = operands.query.shape[:2]
         pieces = document_spans(documents, length)
         longest = max(end - begin for _, begin, end in pieces)
@@ -1049,10 +1155,10 @@ def documents_alone(hooks, kernel: str, documents):
         entering = jnp.stack([operands.state[row] if begin == 0 and 0 not in documents[row]
                               else jnp.zeros_like(operands.state[row]) for row, begin, _ in pieces])
         alone = dataclasses.replace(operands, **laid, state=entering, starts=None)
-        out, final = chunk_on(kernel, hooks, alone, chunk_size=CHUNK, dtype=jnp.bfloat16)
+        out, final = run(alone)
         return joined_documents(out, final, pieces, rows)
 
-    return run
+    return laid_alone
 
 
 @pytest.mark.parametrize(('hooks', 'seeds'), [
@@ -1084,9 +1190,40 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
     with chunk_forward.observed() as calls:
         aligned.trace(*drawn(0))
     assert calls and all(call.runs and call.rows == 2 * ALIGNED_LENGTH for call in calls), calls
-    assert_as_exact(aligned, restarted(documents_alone(hooks, 'mosaic_gpu', ALIGNED_DOCUMENTS)), drawn,
+    on_template = functools.partial(chunk_on, 'mosaic_gpu', hooks, chunk_size=CHUNK, dtype=jnp.bfloat16)
+    assert_as_exact(aligned, restarted(documents_alone(hooks, on_template, ALIGNED_DOCUMENTS)), drawn,
                     f'{hooks} over whole-chunk packed rows, against each document alone', seeds=seeds,
                     truth_fn=truth)
+
+
+RIME_DOCUMENTS = ((0, 23, 24, 40, 64, 101), (9, 48, 130))
+"""Packed rows of `RIME_LENGTH` tokens' documents' first tokens on Rime's chunks (`chunked.CHUNK`, 64 tokens):
+three starting within one chunk, one a token long, one on a chunk's first token, one in a tail chunk, and a
+row's first continuing its given memory past its first token into its second chunk."""
+
+RIME_LENGTH = 160
+"""Rows of two whole chunks of Rime's and a tail."""
+
+
+@pytest.mark.check1_shards(seeds=8, per_task=8)
+@pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
+def test_a_packed_call_on_rimes_launches_lays_its_rows_on_their_own_chunks(hooks):
+    """A 16-bit packed call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off
+    a GPU) laid on its rows' own chunks however many documents they hold (`rime_delta.chunk_table`: `ceil(T /
+    C)` chunks a row, each marking the documents starting at its rows, so its per-chunk states never grow
+    with its documents): its output, final memory and every operand's gradient on par from float64 (check 1)
+    with each document a call of its own on the same rule (`documents_alone`), the truth the recurrence a
+    token at a time, over `RIME_DOCUMENTS`."""
+    from dew.nn.kernels import rime_delta
+
+    def on_rime(operands):
+        return rime_delta.local_rule(operands.query, operands.key, operands.value, operands.log_decay,
+                                     operands.beta, operands.state, operands.starts, scale=hooks.scale)
+
+    drawn, restarted, truth = _gradient_arms(hooks, marked(RIME_DOCUMENTS, RIME_LENGTH), length=RIME_LENGTH,
+                                             value_width=16)
+    assert_as_exact(restarted(on_rime), restarted(documents_alone(hooks, on_rime, RIME_DOCUMENTS)), drawn,
+                    f'rime {hooks} over packed rows, against each document alone', seeds=8, truth_fn=truth)
 
 
 def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does():
@@ -1273,7 +1410,7 @@ def test_a_rated_scan_traced_for_a_jvp_on_a_tpu_gives_its_tangent():
 @pytest.mark.parametrize("replicated", [(), (2, 5)], ids=["every operand split", "values and memory whole"])
 @pytest.mark.parametrize("entering", [False, True], ids=["zero memory", "a memory entering"])
 def test_the_derived_rule_runs_in_a_shard_map_that_checks_varying_axes(entering, replicated):
-    """The portable math's forms derived from the token update (`recurrence_chunk.xla_mainloop`, a CPU's
+    """The portable math's forms derived from the token update (`recurrence_mainloop.xla_mainloop`, a CPU's
     route, named `generation.chosen(gated_delta_rule='xla')`) inside a `shard_map` that checks varying
     axes over operands that vary by row, or with the values and the entering memory whole beside split keys
     and gates, from a zero memory and from one that enters: its carries vary as its operands do, and its
@@ -1358,8 +1495,8 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
         draws = (rng.standard_normal(shape, np.float32) for shape in [(1, 64, 2, 8)] * 3 + [(1, 2, 8, 8)])
         return (*draws, np.full((1, 64, 2), -100 * np.log(2) / 64, np.float32))
 
-    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.xla_mainloop(
-        recurrence_chunk.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
+    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_mainloop.xla_mainloop(
+        recurrence_mainloop.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
     tokens = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.recurrent_delta_rule(
         q, k, v, g[..., None], 0 * g, memory)[0])
     assert_as_exact(chunked, tokens, drawn, "a read through -100 log 2, no write", seeds=FEWEST_SEEDS)
