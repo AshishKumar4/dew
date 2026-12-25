@@ -684,11 +684,16 @@ class Trainer(Generic[Loss, Effects]):
                         self._validation, _cache.carried())
 
     @functools.cached_property
+    @in_trainer_scope
     def _staging(self) -> StageLocal:
         """Where the step keeps each pipelined run stacked by stage (`StageLocal.of`); none for a CPU-owned
         state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart. An
         optimizer read layer by layer (`OptimConfig.stacked`, `layerwise`) is trusted to; any other is read as
-        its commit calls it, handed the run's progress where it is bounded in examples."""
+        its commit calls it, handed the run's progress where it is bounded in examples. Decided in the
+        trainer's scope wherever it is first read (`trainer_scope`: a one-stage state's runs stacked as their
+        scan reads them), so a caller placing its state before any entry point (`_as_step`) holds it as
+        `fit` does (the scanned default's train: a draw placed first stepped its layers apart, its fit
+        scanned them, and their states parted bit for bit)."""
         built = self._config.stacked() if self._config is not None else self._layerwise
         local = self.layout.stage_local and self.diloco is None and not self.host_master
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
