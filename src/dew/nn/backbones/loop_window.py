@@ -702,7 +702,8 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         forward = functools.partial(_window_dedup_forward, staged)
         pulled = functools.partial(_window_dedup_pulled, staged, window)
         bound = bind(
-            Statement("test_a_cut_residual_read_window_keeps_one_history_of_endpoints", meaning=value),
+            Statement("test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does",
+                      meaning=value),
             Realization(value, forward=forward, nested=False, pulled=pulled))
         return bound(active_params, static_params, others, streams, x, bank, buffers, rows, steps, cut,
                      op_arrays, hoisted_all)

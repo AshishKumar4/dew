@@ -229,19 +229,23 @@ def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="
                    "mixture": Mixture(experts=4, top_k=2), **fields})
 
 
-def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
+def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does():
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
-    4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward; and it stacks
-    one `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start,
-    where two adjacent banks a pass kept them twice."""
+    4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward."""
     recomputed, kept = _window(remat=True), _window(remat=False)
-    draws = _draws(kept)
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
-                    _windows(draws, lambda place: (2, 4, 6)[place % 3]),
+                    _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
                     "a window's one history of endpoints",
                     seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
-    variables, tokens, *rest = _first_window(draws)
+
+
+def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
+    """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts stacks one
+    `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start, where
+    two adjacent banks a pass kept them twice: traced, never compiled."""
+    recomputed = _window(remat=True)
+    variables, tokens, *rest = jax.eval_shape(lambda: _first_window(_draws(_window(remat=False))))
     program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
     assert _histories(program, (4, 2, *tokens.shape, recomputed.emb_features)) == 1
 
@@ -388,22 +392,36 @@ SAVED_PULLBACK_SEEDS = 512
 (armada, 12-21)."""
 
 
-def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
-    """With `Loop.remat` off and a rung that saves (`RematPolicy`), later residual-read passes keep their
-    sub-blocks' pullbacks (`jax.vjp(..., saveable_args=False)`), stacking no bank of the pass's finished
-    offsets a sub-block: at two passes on par with the layers traced one by one, its derivative forward and
-    back (check 1); at six, two of whose gradients' float32 errors resolve no paired ratio within 512 seeds,
-    it computes that reference's function in float64 (`_assert_one_function`)."""
+def _saved_later_passes():
+    """A loop of six of its eight layers, its later passes reading their residuals, with `Loop.remat` off:
+    under a rung that saves (`RematPolicy`), and keeping every residual."""
     from test_loop import tiny
 
     loop = Loop(6, layers=(1, 7), step_norm=False, backprop_steps=4, sampler="exp", rule=WINDOW_READS)
     saved = tiny(**NARROW, dtype="float32", loop=loop,
                  remat=REMAT_POLICIES["save_dot_with_context_except_mlp"])
-    kept = saved.clone(remat=None)
-    draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
+    return saved, saved.clone(remat=None)
+
+
+def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
+    """With `Loop.remat` off and a rung that saves (`RematPolicy`), later residual-read passes keep their
+    sub-blocks' pullbacks (`jax.vjp(..., saveable_args=False)`): at two passes on par with the layers traced
+    one by one, its derivative forward and back (check 1)."""
+    saved, kept = _saved_later_passes()
+    draw = _drawn(kept)
     assert_as_exact(_step(saved, scan="scanned", forward=True), dew_path(_step(kept, scan="plain")),
                     lambda seed: (*draw(seed), jnp.int32(2)), "saved later-pass pullbacks at two passes",
-                    seeds=SAVED_PULLBACK_SEEDS, terms=False, truth_fn=truth)
+                    seeds=SAVED_PULLBACK_SEEDS, terms=False,
+                    truth_fn=_step(kept.clone(dtype=jnp.float64), scan="plain"))
+
+
+def test_a_later_pass_without_loop_remat_at_six_passes_is_its_references_function():
+    """`test_a_later_pass_without_loop_remat_reuses_saved_pullbacks`'s loop at six passes, two of whose
+    gradients' float32 errors resolve no paired ratio within 512 seeds, computes the layers traced one by
+    one's function in float64 (`_assert_one_function`), stacking no bank of the pass's finished offsets a
+    sub-block."""
+    saved, kept = _saved_later_passes()
+    draw, truth = _drawn(kept), _step(kept.clone(dtype=jnp.float64), scan="plain")
     with jax.enable_x64(new_val=True):
         draws = [(*widened(draw(seed)), jnp.int32(6)) for seed in range(2)]
         theirs = [jax.jit(truth)(*given) for given in draws]
@@ -516,15 +534,12 @@ def _offloading_window():
 
 
 @pytest.mark.mesh(devices=2)
-def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
+def test_an_unrolled_offloaded_pass_scan_matches_device():
     """With `Loop.remat` off and a rung that offloads (`RematPolicy.offload`), a loop unrolls its scan of
     passes alone before it differentiates (`_Passes.scan`), computing what the rung that saves the residual on
     the device does: over a cut window of experts at a skipped and a full count (check 1), and under a
-    `shard_map` whose Manual axis it checks. A B300 compiles it with no while loop of its passes, its
-    sub-blocks' own kept, and offloads. A count of its passes that cuts nothing and draws dropout masks:
+    `shard_map` whose Manual axis it checks. A count of its passes that cuts nothing and draws dropout masks:
     `test_an_unrolled_offloaded_counts_dropout_draws_what_the_saving_rungs_do`."""
-    from dew.telemetry.instrumentation import hlo_instructions
-
     window, saving, offloading = _offloading_window()
     draws = _draws(window, (4, 8))
     assert_as_exact(_each(_step(window.clone(remat=offloading), scan="scanned")),
@@ -535,7 +550,15 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
                     examples=True)
     offloaded = window.clone(remat=offloading)
     assert np.isfinite(np.asarray(_manual_step(offloaded, _first_window(draws), passes=4))).all()
-    compiled = _on_a_b300(offloaded, (4, 8))
+
+
+def test_an_unrolled_offloaded_pass_scan_compiles_for_gpu():
+    """`test_an_unrolled_offloaded_pass_scan_matches_device`'s loop compiled for a B300: with no while loop of
+    its passes, its sub-blocks' own kept, and offloading."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    window, _, offloading = _offloading_window()
+    compiled = _on_a_b300(window.clone(remat=offloading), (4, 8))
     instructions = hlo_instructions(compiled).values()
     whiles = [each for each in instructions if each.op == "while"]
     assert whiles and not [each for each in whiles if any("window_passes" in at for at in each.traced)]
@@ -544,7 +567,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
 
 def test_an_unrolled_offloaded_counts_dropout_draws_what_the_saving_rungs_do():
     """An offloading rung's unrolled scan of passes
-    (`test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu`) over a count that cuts
+    (`test_an_unrolled_offloaded_pass_scan_matches_device`) over a count that cuts
     nothing, whose passes draw dropout masks, a draw after the loop from the same stream among them: its
     logits and gradients are the saving rung's (check 1)."""
     window, saving, offloading = _offloading_window()

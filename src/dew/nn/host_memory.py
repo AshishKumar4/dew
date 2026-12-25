@@ -675,7 +675,7 @@ def host_switch(index: jax.Array, branches: Sequence[Callable], *operands):
     if staged is None:
         return meaning(index, operands, unified)
     bound = bind(
-        Statement("test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu",
+        Statement("test_an_unrolled_offloaded_pass_scan_matches_device",
                   meaning=meaning),
         Realization(meaning, forward=functools.partial(_host_switch_forward, staged), nested=False,
                     pulled=functools.partial(_host_switch_pulled, staged)))
