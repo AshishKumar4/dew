@@ -70,7 +70,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- Serving and RL measured where users run them. [5315, 5568, 20108, 20153, 20219]
 - P0 findings. [16709]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
@@ -80,7 +79,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
 - P0 findings. [20211]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [20183]
+- P1 findings. [20183, 20220]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - P2 findings. [20216]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
@@ -96,6 +95,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
+- Serving and RL measured where users run them. [5568, 20108, 20153, 20219]
 - XLA:CPU edges. [14456, 14606]
 - P0 findings. [16588, 20067, 20177]
 - Final post18 native wheels and Python correction. [19945]
