@@ -587,16 +587,6 @@ def test_each_start_of_a_followed_child_owes_a_record_of_its_own(tmp_path, monke
     assert record["depends"] is None and record["why"] == ["1 child logs for 2 starts of one process"]
     child(23, 20, "file\tsrc/other.py", "closed\t1")
     assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/other.py", "src/worker.py"]
-    # uv's child is told by who launched uv: a child of what uv ran, itself with no recorder, is not it.
-    shutil.rmtree(children)
-    children.mkdir()
-    log.write_text(log.read_text().replace("start:followed", "start:launched"))
-    child(30, 29, "file\tsrc/deep.py", "closed\t1")
-    record = followed.recorded(log, {})["tests/a.py"]
-    assert record["depends"] is None and record["why"] == [
-        "0 child logs for 1 launches of one process", "1 child logs for 0 starts of one process"]
-    (children / "30.log").write_text((children / "30.log").read_text().replace("parent\t29", "launcher\t7"))
-    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/deep.py"]
     # One still running keeps none; one that ends as it is asked after leaves all it logged by then.
     child(23, 20, "file\tsrc/other.py")
     monkeypatch.setattr(followed, "over", lambda pid: False)
@@ -612,6 +602,16 @@ def test_each_start_of_a_followed_child_owes_a_record_of_its_own(tmp_path, monke
     monkeypatch.setattr(followed, "over", ending)
     assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/late.py", "src/other.py",
                                                                     "src/worker.py"]
+    # uv's child is told by who launched uv: a child of what uv ran, itself with no recorder, is not it.
+    shutil.rmtree(children)
+    children.mkdir()
+    log.write_text(log.read_text().replace("start:followed", "start:launched"))
+    child(30, 29, "file\tsrc/deep.py", "closed\t1")
+    record = followed.recorded(log, {})["tests/a.py"]
+    assert record["depends"] is None and record["why"] == [
+        "0 child logs for 1 launches of one process", "1 child logs for 0 starts of one process"]
+    (children / "30.log").write_text((children / "30.log").read_text().replace("parent\t29", "launcher\t7"))
+    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/deep.py"]
 
 
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):
