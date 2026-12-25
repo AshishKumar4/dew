@@ -1978,7 +1978,7 @@ class Append:
 def unpaged(layout: KVCache) -> KVCache:
     """`layout` unpaged, each row's cache whole in its own slots (`page_size`, `pages` and `groups` dropped),
     its format kept: a server's 'whole' rows (`dew.inference.serving`), and the cache a strategy that
-    regroups its rows decodes over where its pool is split among groups (`regrouped_layout`)."""
+    regroups its rows decodes over where its model rebuilds it past a position (`regrouped_layout`)."""
     return dataclasses.replace(layout, page_size=None, pages=None, groups=1)
 
 
@@ -1988,11 +1988,12 @@ def regrouped_layout(layout: KVCache, prompts: int, width: int, prompt: int, new
     `prompts` rows of `prompt` slots prefilled, then `width` rows each, `new_tokens` more tokens apiece (the
     steps its loop advances them, past its budget too).
 
-    A pool split among groups (`KVCache.groups`) decodes unpaged (`unpaged`), said in the log: a regrouped
-    row's parent may lie in another group's part (row 8493); so does a model that rebuilds its cache past a
-    position (`rebuilds`, LongRoPE's), whose rebuild opens every row its own block and picks its leaves by
-    row (row 8494). An undivided pool keeps its pages, a regrouped row sharing its parent's
-    written ones (`gather_cache_rows`), sized for both phases: the prefill's tables give each prompt row
+    A model that rebuilds its cache past a position (`rebuilds`, LongRoPE's) decodes unpaged (`unpaged`), said
+    in the log: its rebuild opens every row its own block and picks its leaves by row (row 8494). Any other
+    keeps its pages, a regrouped row sharing its parent's written ones (`gather_cache_rows`): a pool split
+    among groups (`KVCache.groups`) within each group's part, which holds a prompt's rows whole and so every
+    parent of theirs, undivided where the prompts do not split evenly among them. The pool is sized for both
+    phases: the prefill's tables give each prompt row
     its whole block (`default_page_table`, `refuse_unassigned`), `prompts * per_row` pages; past the branch,
     a prompt of `f` whole pages, which its rows share, holds at most `f + width * min(own, per_row - f)`,
     each row's own pages past them at most `own = ceil(new_tokens / page_size) + 1` (the prompt's last part
@@ -2001,15 +2002,15 @@ def regrouped_layout(layout: KVCache, prompts: int, width: int, prompt: int, new
     prompt of at most `prompt // page_size` whole pages holds the most at the least of that and
     `per_row - own`; never more than its rows' whole blocks, the dense cache's slots. A layout naming a
     smaller pool is refused, with the least it can be. A dense layout is the layout."""
-    if layout.page_size is None:
-        return layout
-    if layout.groups > 1 or rebuilds:
-        row = 8494 if rebuilds else 8493
-        _log.info("a search that regroups its rows decodes its paged cache unpaged, each row's cache "
-                  "whole: %s (row %d)", "its model rebuilds its cache past a position" if rebuilds
-                  else f"its pool is split among {layout.groups} groups", row, extra={"row": row})
-        return unpaged(layout)
     size = layout.page_size
+    if size is None:
+        return layout
+    if rebuilds:
+        _log.info("a search that regroups its rows decodes its paged cache unpaged, each row's cache "
+                  "whole: its model rebuilds its cache past a position (row 8494)", extra={"row": 8494})
+        return unpaged(layout)
+    if prompts % layout.groups:
+        layout = dataclasses.replace(layout, groups=1)
     per_row, own = capacity // size, -(-new_tokens // size) + 1
     whole = min(prompt // size, max(0, per_row - own))
     least = max(prompts * per_row, prompts * (whole + width * min(own, per_row - whole)))
@@ -2045,7 +2046,8 @@ def _banked_page_copies(bank: jax.Array, own: jax.Array, parents: jax.Array) -> 
     return jax.lax.fori_loop(0, layers, layer_copies, bank)
 
 
-def gather_cache_rows(cache, rows, *, deferred: frozenset[tuple[str, ...]] = frozenset()):
+def gather_cache_rows(cache, rows, *, groups: int = 1,
+                      deferred: frozenset[tuple[str, ...]] = frozenset()):
     """A decode cache reindexed on its batch axis, one gather per leaf; the leaves by row of the scanned
     runs `deferred` names (`deferred_runs`) left as they are, which the call after it gathers a layer at a
     time (`RegroupedCall`).
@@ -2058,7 +2060,8 @@ def gather_cache_rows(cache, rows, *, deferred: frozenset[tuple[str, ...]] = fro
     state, a permutation reparents rows, a different length changes the row
     count; beam branching and speculative rollback are both this. A paged
     store's rows share their parents' pages instead (`_regrouped_pages`), its
-    pool (`POOLED`) never gathered by row.
+    pool (`POOLED`) never gathered by row; one split among `groups` of rows
+    (`KVCache.groups`) takes each row's parent from the row's own group.
     """
     leaves, structure = jax.tree_util.tree_flatten_with_path(cache)
     # Each paged store, by its path, its leaves by their names and their places among the cache's.
@@ -2077,14 +2080,15 @@ def gather_cache_rows(cache, rows, *, deferred: frozenset[tuple[str, ...]] = fro
             regrouped.append(on_device(lambda held: jnp.take(held, rows, axis=0), leaf,
                                        banked=bool(row_axis(path))))
     for path, named in stores.items():
-        written = _regrouped_pages({name: leaf for name, (_, leaf) in named.items()}, rows,
-                                   bool(row_axis((*path, jax.tree_util.DictKey(TABLE)))))
+        written = _regrouped_pages({name: leaf for name, (_, leaf) in named.items()}, rows, groups,
+                                   banked=bool(row_axis((*path, jax.tree_util.DictKey(TABLE)))))
         for name, (index, _) in named.items():
             regrouped[index] = written[name]
     return jax.tree_util.tree_unflatten(structure, regrouped)
 
 
-def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, banked: bool) -> dict[str, jax.Array]:
+def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, groups: int, *, banked: bool
+                     ) -> dict[str, jax.Array]:
     """One paged store's leaves (`TABLE`'s and its siblings', by name) reindexed on its rows by `rows`,
     as `gather_cache_rows` reindexes a dense one, each new row reading as its parent read: its per-row
     leaves (its table, its cursor) gathered, and the pages its parent wrote whole (before the parent's
@@ -2095,22 +2099,27 @@ def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, banked: bo
     whole tiles of past a row's length and every reader masks: a regrouped row writes into its cursor's
     page alone before it is regrouped again, as a beam's step does. A pool too small for every new row's
     page drops the writes of those past it, as a write past any paged pool does; `generate` sizes the pool
-    for its search. Under a bank (`banked`) each layer's store alike; an offloaded pool
+    for its search. A pool split among `groups` is so many, each group's rows and the part its tables name
+    pages of apart. Under a bank (`banked`) each layer's store alike; an offloaded pool
     (`KVCache.offloaded`) unbanked moves the pages copied alone, a banked one a layer at a time."""
     cursor_name = next(name for name in store if name in ROW_CURSORS)
     payload = store["cached_key"]
     axis = 2 if banked else 1
-    pages, size = payload.shape[axis], payload.shape[axis + 1]
-    columns = store[TABLE].shape[-1]
+    # Of one group: its part's pages, its rows and its new ones.
+    pages, size = payload.shape[axis] // groups, payload.shape[axis + 1]
+    held, children = store[TABLE].shape[-2] // groups, rows.shape[0] // groups
+    columns, group = store[TABLE].shape[-1], jnp.arange(groups)[:, None]
 
-    parents_of = jnp.where(rows < 0, rows + store[TABLE].shape[-2], rows)
-    # Each new row is its parent's first where it is the least new row of that parent.
-    least = jnp.full(store[TABLE].shape[-2], rows.shape[0]).at[parents_of].min(jnp.arange(rows.shape[0]))
-    first = least[parents_of] == jnp.arange(rows.shape[0])
+    # Each new row's parent, by its place in their group.
+    parents_of = grouped(jnp.where(rows < 0, rows + store[TABLE].shape[-2], rows), 0, groups) - group * held
 
-    def placed(table: jax.Array, cursor: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """A layer's new table, and the pages its copies read (`parents`) and write (`own`), the pool's size
-        where a row copies nothing."""
+    def placed(table: jax.Array, cursor: jax.Array, parents_of: jax.Array
+               ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """A group's new table of a layer, and the pages of its part its copies read (`parents`) and write
+        (`own`), the part's size where a row copies nothing."""
+        # Each new row is its parent's first where it is the least new row of that parent.
+        least = jnp.full(held, children).at[parents_of].min(jnp.arange(children))
+        first = least[parents_of] == jnp.arange(children)
         table, cursor = table[parents_of], cursor[parents_of]
         tail = cursor // size
         written = jnp.arange(columns)[None, :] < tail[:, None]
@@ -2119,9 +2128,9 @@ def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, banked: bo
         parent = jnp.where(writes, jnp.take_along_axis(table, jnp.minimum(tail, columns - 1)[:, None],
                                                         axis=1)[:, 0], pages)
         keep = first & (parent < pages) & ~read[jnp.minimum(parent, pages - 1)]
-        held = read.at[jnp.where(keep, parent, pages)].set(True, mode="drop")
+        taken = read.at[jnp.where(keep, parent, pages)].set(True, mode="drop")
         fresh = writes & ~keep
-        free = jnp.nonzero(~held, size=rows.shape[0], fill_value=pages)[0]
+        free = jnp.nonzero(~taken, size=children, fill_value=pages)[0]
         own = jnp.where(fresh, free[jnp.cumsum(fresh) - 1], pages)
         tail_page = jnp.where(keep, parent, own)
         table = jnp.where(written, table, tail_page[:, None])
@@ -2130,26 +2139,38 @@ def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, banked: bo
         copies = fresh & (parent < pages) & (cursor % size > 0)
         return table, jnp.where(copies, parent, pages), jnp.where(copies, own, pages)
 
-    allot = jax.vmap(placed) if banked else placed
-    table, parents, own = allot(store[TABLE], store[cursor_name])
+    def allot(table: jax.Array, cursor: jax.Array) -> list[jax.Array]:
+        return [leaf.reshape(-1, *leaf.shape[2:]) for leaf in jax.vmap(placed)(
+            grouped(table, 0, groups), grouped(cursor, 0, groups), parents_of)]
+
+    table, parents, own = (jax.vmap(allot) if banked else allot)(store[TABLE], store[cursor_name])
 
     def copied(pool: jax.Array, own: jax.Array, parents: jax.Array) -> jax.Array:
         # Every parent's page read before any is written: a row's own page may be another's parent's.
-        return pages_written(pool, own, pages_read(pool, parents, 1), 1)
+        return in_groups(
+            lambda part, own, parents: pages_written(part, own, pages_read(part, parents, 1), 1),
+            (pool,), (own, parents), groups, 1)
+
+    def of_pool(places: jax.Array) -> jax.Array:
+        """`places` in each group's part as pages of the whole pool, its size for none."""
+        starts = jnp.broadcast_to(group * pages, (groups, children)).reshape(-1)
+        return jnp.where(places < pages, places + starts, pages * groups)
 
     regrouped = {}
     for name, leaf in store.items():
         if name == TABLE:
             regrouped[name] = table
         elif name in POOLED:
-            # An offloaded pool's pages move a page at a time (`pages_read`, `pages_written`; a bank's,
-            # `_banked_page_copies`), a resident bank's layers mapped.
-            if not banked:
-                regrouped[name] = copied(leaf, own, parents)
+            # An offloaded pool's pages move a page at a time (`pages_read`, `pages_written`; a
+            # bank's, `_banked_page_copies`), named in the whole pool; a resident one's within
+            # each group's part, which a mesh holds where the group's rows are, a bank's layers
+            # mapped.
+            if on_host(leaf) and banked:
+                regrouped[name] = _banked_page_copies(leaf, of_pool(own), of_pool(parents))
             elif on_host(leaf):
-                regrouped[name] = _banked_page_copies(leaf, own, parents)
+                regrouped[name] = pages_written(leaf, of_pool(own), pages_read(leaf, of_pool(parents), 1), 1)
             else:
-                regrouped[name] = jax.vmap(copied)(leaf, own, parents)
+                regrouped[name] = (jax.vmap(copied) if banked else copied)(leaf, own, parents)
         else:
             regrouped[name] = on_device(lambda held: jnp.take(held, rows, axis=0), leaf, banked=banked)
     return regrouped
