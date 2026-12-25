@@ -404,6 +404,13 @@ def paces(timings: Mapping[str, float]) -> dict[str, float]:
                                            if {host, common} <= held.keys()])}}
 
 
+def site_most(target: float, ceiling: float | None = None) -> float:
+    """The most seconds one task of a check-1 site may take: `SITE_TARGETS` of `target`, as a map task's
+    draws are cut, and before the site run whole in one (planning.py's `inline_entry`) is slow; no more
+    than `ceiling`, where given."""
+    return target * SITE_TARGETS if ceiling is None else min(target * SITE_TARGETS, ceiling)
+
+
 def slowest(timings: Mapping[str, float]) -> float:
     """How many times its measured seconds a site's map task takes on the slowest CPU class that served the
     sites' map tasks (`paces`); 1 where no class ran slower or none beside it. A task drawing past its
@@ -536,7 +543,7 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
     converges on the one that fills them. A cut that would pass what its judges' job takes (`MAX_INPUTS`, the
     two kinds' tasks together) keeps the finest within it, its tasks at least so many units each. No task
     fills more than `ceiling` seconds, where given (the wall cap's budget, planning.py's `wall_budget`)."""
-    most = target * SITE_TARGETS if ceiling is None else min(target * SITE_TARGETS, ceiling)
+    most = site_most(target, ceiling)
     stages = [(start, end, False) for start, end in waves_of(mark, stop)]
     stages += [(mark.units, mark.units + mark.weighed, True)] if mark.weighed else []
 

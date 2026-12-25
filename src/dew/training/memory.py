@@ -45,14 +45,16 @@ from dew._records import JSON, integer, integers, json_value, listed, record
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import EXPERT_AXIS, batch_axes, mesh_axes
+from dew.mesh import LogicalAxes, batch_axes, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
-from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
+from dew.nn.backbones.layer_names import LAYERS, StoredRow, group_layers, stored_layers
+from dew.nn.expert_parameters import over_experts
+from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
-from dew.nn.sharding import boxed, looked_up, spec_partitions
+from dew.nn.sharding import declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import compiled_memory
@@ -130,8 +132,10 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     """The bytes a device gathers for the largest layer's split parameters (`splits_parameter`), every
     collection's (a frozen split's too) but a table its layer reads rows of (`looked_up`, which no step
     gathers whole: row 16550, a layer's lookup table larger than every layer's weights had all of a step's
-    layers' gathers combined into one), sized at each leaf's canonical gathered dtype: when `copies` gives
-    the traced per-leaf compute-copy dtypes (`narrow.program_reads` / `Candidate.copies`), each copied leaf
+    layers' gathers combined into one) and a bank its dispatch exchanges rows over, split along its experts
+    alone (`_split_along_experts`, read where its experts lie: row 16509), sized at each leaf's canonical
+    gathered dtype: when `copies` gives the traced per-leaf compute-copy dtypes (`narrow.program_reads` /
+    `Candidate.copies`), each copied leaf
     is sized at its narrowed copy dtype before `stored_layers` unfolds stacked layers, while leaves read as
     stored (norms, biases, FP32 routers, Mamba `A_log`, frozen masters) stay at their stored dtype. A layer
     is a stack module's `layers_N`, every run the objective's networks store stacked (a
@@ -142,13 +146,15 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     Qwen3.5-4B's 1 GiB combined about 4.7 layers' 215 MiB each in its forward and held 5 GiB more at its
     peak than 128 MiB did, in the same time (IG-SCALING-2XH100), and a Llama-3.1-8B's 128 MiB split its 0.44
     GB layers and lost 2.6% (docs/performance.md)."""
-    def layered(tree):
-        # A bank's rows are read where they lie (`StoredRow`): their shapes and dtypes are what is sized.
-        return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype) if isinstance(leaf, StoredRow)
-                            else leaf, stored_layers(objective, tree, banks=True))
-
-    def gathered(path, leaf) -> bool:
-        return splits_parameter(leaf) and not looked_up(path, leaf.ndim)
+    def marked(path, leaf) -> jnp.dtype:
+        # uint8: no step gathers it (unsplit, or a table read by its rows); int16: a bank split along its
+        # experts alone over its exchange's axes; int32: split where its declared axes are unread (a run
+        # banked under a name no declaration holds), a bank among them read off the per-layer view
+        # (`exchanged_banks`); int8: gathered whole for each use.
+        if not splits_parameter(leaf) or looked_up(path, leaf.ndim):
+            return jnp.dtype(jnp.uint8)
+        laid = _split_along_experts(path, leaf)
+        return jnp.dtype(jnp.int32 if laid is None else jnp.int16 if laid else jnp.int8)
 
     def leaf_dtype(path, leaf) -> jnp.dtype:
         if copies:
@@ -162,16 +168,20 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     # where each is stored, as its placement read its axes.
     sized = jax.tree_util.tree_map_with_path(
         lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, leaf_dtype(path, leaf)), variables)
-    with boxed(objective.parameter_axes):
-        marks = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.ShapeDtypeStruct(
-            leaf.shape, jnp.int8 if gathered(path, leaf) else jnp.uint8), variables)
-    sized, marks = jax.eval_shape(lambda sized, marks: (layered(sized), layered(marks)), sized, marks)
+    with objective.boxes():
+        marks = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, marked(path, leaf)), variables)
+    sized, marks = jax.eval_shape(lambda sized, marks: (layer_view(objective, sized),
+                                                        layer_view(objective, marks)), sized, marks)
+    meshes = {leaf.sharding.mesh for leaf in jax.tree.leaves(variables)
+              if isinstance(getattr(leaf, "sharding", None), NamedSharding)}
+    exchanged = frozenset().union(*(exchanged_banks(objective, sized, mesh) for mesh in meshes))
     layers: dict[tuple[str, ...], int] = {}
     for (path, leaf), mark in zip(jax.tree_util.tree_flatten_with_path(sized)[0], jax.tree.leaves(marks),
                                   strict=True):
         names = [str(key.key) for key in path[1:] if isinstance(key, jax.tree_util.DictKey)]
         found = [index for index, name in enumerate(names) if group_layers(name) is not None]
-        if found and mark.dtype == jnp.int8:
+        if found and (mark.dtype == jnp.int8 or (mark.dtype == jnp.int32 and _keys(path) not in exchanged)):
             layer = tuple(names[:found[-1] + 1])
             layers[layer] = layers.get(layer, 0) + leaf.size * leaf.dtype.itemsize
     return max(layers.values(), default=None)
@@ -184,6 +194,66 @@ def splits_parameter(leaf) -> bool:
     return isinstance(sharding, NamedSharding) and any(
         sharding.mesh.shape[axis] > 1 for assignment in spec_partitions(sharding.spec)
         for axis in parameter_axes(mesh_axes(assignment)))
+
+
+def _split_along_experts(path, leaf) -> bool | None:
+    """Whether `leaf`, a placed parameter a parameter axis splits, is a bank split along its experts alone
+    (its leading declared dimension past its stack's, `expert_parameters.over_experts`), over the axes its
+    dispatch exchanges rows over (`expert_routes.exchange_axes`, its mixture's stated dispatch,
+    `declared_dispatch`, resolved by its placement as the dispatch resolves it): its rows read where they lie,
+    none gathered. A bank the rules split on another dimension too (six experts on two expert devices by two
+    fsdp, its width over fsdp), or one its mixture dispatches globally (row 19577), is gathered for each use
+    (`dew.nn.expert_parameters._read_parameter`). None where its declared axes are unread here
+    (`declared_axes`, a run banked under a name no declaration holds)."""
+    axes = declared_axes(path, leaf.ndim)
+    if axes is None:
+        return None
+    stacked = _expert_dimension(axes)
+    if stacked is None:
+        return False
+    mesh, partitions = leaf.sharding.mesh, spec_partitions(leaf.sharding.spec, leaf.ndim)
+    split = [index for index, assignment in enumerate(partitions) if index >= stacked
+             and any(mesh.shape[axis] > 1 for axis in parameter_axes(mesh_axes(assignment)))]
+    placed = mesh_axes(partitions[stacked])
+    exchanged = exchange_axes(declared_dispatch(path), leaf.shape[stacked], placed, mesh)
+    return split == [stacked] and placed == exchanged
+
+
+def _expert_dimension(axes: LogicalAxes) -> int | None:
+    """The dimension of a parameter of declared `axes` that holds a bank's experts, its leading one past its
+    stack's (`declared_axes` names no stacked dimension; `expert_parameters.over_experts`), of a matrix's
+    two or more; None for any other parameter."""
+    stacked = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
+    return stacked if len(axes) - stacked >= 2 and over_experts(axes[stacked:]) else None
+
+
+def layer_view(objective, tree):
+    """`tree` as the objective's networks read each layer (`stored_layers`, its stacked runs and banks
+    unfolded onto their layers), a bank's rows sized where they lie (`StoredRow`): traced abstractly
+    (`jax.eval_shape`)."""
+    return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype) if isinstance(leaf, StoredRow)
+                        else leaf, stored_layers(objective, tree, banks=True))
+
+
+def _keys(path) -> tuple[str, ...]:
+    """A tree path's dictionary keys, its collection's first."""
+    return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
+
+
+def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> frozenset[tuple[str, ...]]:
+    """The paths (`_keys`) of `layers`' banks, a tree as its networks read each layer (`layer_view`), whose
+    experts' rows a step exchanges on `mesh`: a parameter its modules declare an entry of each expert leads
+    (`expert_parameters.over_experts`; a router's per-expert bias, which the router reads whole, none),
+    whose experts the rules split over axes of more than one device (`expert_routes.expert_axes`), which its
+    mixture's dispatch exchanges them over (`expert_routes.exchange_axes`, its stated dispatch read as
+    `declared_dispatch` reads it, row 19577): each device reads its own experts where they lie, no step
+    gathers them (rows 16442, 16509). Read per layer, as a run stacked or banked holds a layer's experts past
+    its stack's dimensions."""
+    with objective.boxes():
+        return frozenset(
+            _keys(path) for path, leaf in jax.tree_util.tree_flatten_with_path(layers)[0]
+            if leaf.ndim > 1 and over_experts(declared_axes(path, leaf.ndim) or ())
+            and exchange_axes(declared_dispatch(path), leaf.shape[0], expert_axes(leaf.shape[0], mesh), mesh))
 
 
 def layer_gathers(objective, variables: Variables, devices: int, *,
@@ -245,8 +315,8 @@ def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, 
     many the step spans: over several GPUs it takes `COLLECTIVES`, its
     all-gathers combined up to the `gathered` bytes of its largest layer in
     whole MiB where it gathers its layers (`layer_gathers`, the plan's), its
-    collectives one at a time where its mesh splits experts (`experts`,
-    `OVERLAP_LIMIT`).
+    collectives one at a time where it exchanges experts' rows (`experts`,
+    `exchanges_experts`, `OVERLAP_LIMIT`).
 
     On a GPU generation whose steps measured faster without XLA's dot merger, or that none measured
     (`GpuTarget.dot_merger`: sm80 and sm90 keep it, an A100's and a GH200's steps on par either way), dots
@@ -370,7 +440,39 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
     shards = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
     return step_compiler_options(objective, device_tokens(objective, micro, shards), FROZEN in variables,
                                  mesh.size, gathered=gathered,
-                                 experts=mesh.shape.get(EXPERT_AXIS, 1) > 1)
+                                 experts=exchanges_experts(objective, variables, mesh))
+
+
+def exchanges_experts[LossT, EffectsT](objective: Objective[LossT, EffectsT], variables: Variables,
+                                       mesh: Mesh | AbstractMesh) -> bool:
+    """Whether a step of `objective` over `variables` exchanges experts' rows on `mesh`: a bank of its (its
+    experts' dimension past its stack's, `_expert_dimension`, a stored run's layer read as its first layer,
+    `_first_layer`) whose experts the rules split over axes of more than one device, which its mixture's
+    dispatch exchanges them over (`expert_routes.exchange_axes`, as `exchanged_banks` reads a layer's). Read
+    off the stored leaves' names, declared axes and shapes, tracing nothing: a step compiled ahead reads its
+    options where a process traces no program (`telemetry.compiles.ExecutableOnly`)."""
+    with objective.boxes():
+        for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]:
+            layer, stacked = _first_layer(path)
+            axes = declared_axes(layer, leaf.ndim - stacked)
+            at = None if axes is None else _expert_dimension(axes)
+            experts = None if at is None else leaf.shape[stacked + at]
+            if experts is not None and exchange_axes(declared_dispatch(layer), experts,
+                                                     expert_axes(experts, mesh), mesh):
+                return True
+    return False
+
+
+def _first_layer(path: tuple) -> tuple[tuple, int]:
+    """A stored leaf's path as its first layer's, and the leading dimensions that stack its layers: a run held
+    as one array under the run's name (`layers_3_7`, `group_layers`, a scanned or banked store's) stacks them
+    over one; any other leaf none (a stage-local run's, whose stacked dimensions `declared_axes` names none
+    of)."""
+    for index, entry in enumerate(path):
+        layers = isinstance(entry, jax.tree_util.DictKey) and group_layers(str(entry.key))
+        if layers and len(layers) > 1:
+            return (*path[:index], jax.tree_util.DictKey(f"{LAYERS}{layers.start}"), *path[index + 1:]), 1
+    return path, 0
 
 
 def device_tokens[LossT, EffectsT](objective: Objective[LossT, EffectsT], batch: Batch, shards: int) -> float:

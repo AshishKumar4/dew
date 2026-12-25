@@ -383,10 +383,10 @@ def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.A
     `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA, preserving both batch
     and query sharding on Explicit meshes."""
     from dew.mesh import explicit_placement, spec_partitions
-    from dew.nn.attention_masks import bits_words
+    from dew.nn.attention_masks import key_words
 
     _, _, kept = slots.shape
-    words = bits_words(keys)
+    words = key_words(keys)
     q_ids, k_ids = documents
     at = jnp.arange(kept, dtype=jnp.int32)[None, None, :]
     safe = jnp.clip(slots, 0, max(keys - 1, 0))
@@ -425,7 +425,8 @@ def _shard_pack(pack_local: Callable, lead, operands: tuple,
 def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> KeyBits:
     """Pack compact kept cache `slots` `[B, Q, K]` (`count` `[B, Q]`) into `KeyBits` `[B, W, Q]` filtered by
     `documents` `([B, Q], [B, keys])` through `SELECTED_BITS` (`packed_slot_bits` on Triton,
-    `_packed_slots_xla` on XLA) on each row/query shard without forming a `[B, Q, G]` selection mask."""
+    `_packed_slots_xla` on XLA) on each row/query shard without forming a `[B, Q, G]` selection mask; each
+    query reads at most its `K` slots (`KeyBits.reads`)."""
     from dew.nn.kernels.packed_bits import packed_slot_bits
 
     launched = select(SELECTED_BITS, LaunchCase(entries=bool(slots.shape[-1]))).kernel == "triton"
@@ -439,17 +440,17 @@ def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.
         local, slots, (count, q_ids, k_ids),
         lambda batch, queries: (P(batch, queries), P(batch, queries), P(batch, None)),
     )
-    return KeyBits(jax.lax.stop_gradient(words), documented=True)
+    return KeyBits(jax.lax.stop_gradient(words), documented=True, reads=slots.shape[-1])
 
 
 def _laid_keys(values, rows: int, fill: int) -> jax.Array:
     """Each key's `values` `[B, K]` (or one row every row shares) as the words Rime's attention reads lay
-    the keys (`bits_words`: `32 W` of them, the last word past every key's `fill`), int32 `[rows, 32 W]`: its
-    kernels take the words as written, no pad of them between."""
-    from dew.nn.attention_masks import bits_words
+    the keys (`key_words`: `32 W` of them, those past every key's `fill`), int32 `[rows, 32 W]`: its kernels
+    take the words as written, no pad of them between."""
+    from dew.nn.attention_masks import key_words
 
     keys = values.shape[-1]
-    padded = jnp.pad(values.astype(jnp.int32), ((0, 0), (0, 32 * bits_words(keys) - keys)),
+    padded = jnp.pad(values.astype(jnp.int32), ((0, 0), (0, 32 * key_words(keys) - keys)),
                      constant_values=fill)
     return jnp.broadcast_to(padded, (rows, padded.shape[-1]))
 
@@ -626,8 +627,8 @@ def _rime_planned(case: SparseCase, sm: str) -> bool:
 
     return attention_rime.decode_planned(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
-        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False, ids=False,
-        accurate=generation.numerics().forms == "accurate")
+        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
+        accurate=generation.numerics().forms == "accurate", spans=False, in_key=True)
 
 
 RIME_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (

@@ -233,6 +233,15 @@ AT_RUN_SITES = pytest.StashKey[list]()
 (`truths_ahead.AT_RUN`): their records, in the order they ran."""
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session):
+    """Where no test drew from Hypothesis, its plugin goes before the run's summary, for which alone it
+    imports the package, whatever ran (6.169): half a second of every test process."""
+    plugins = session.config.pluginmanager
+    if "hypothesis" not in sys.modules and plugins.has_plugin("hypothesispytest"):
+        plugins.unregister(name="hypothesispytest")
+
+
 def pytest_terminal_summary(terminalreporter):
     # Each test run unprepared, with every reason it gave, where and why (`truths_ahead.reasoned`).
     for record in terminalreporter.config.stash.get(UNPREPARED_RUN, []):

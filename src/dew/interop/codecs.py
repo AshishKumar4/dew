@@ -252,12 +252,9 @@ def mxfp4_tensor_powers(blocks: ArrayLike, scales: ArrayLike) -> np.ndarray | No
     magnitude (`_magnitudes`): a group of zeros, signed or not, is its zeros under any block scale, an
     all-zero group's 0x00 byte (`quantize_mxfp4`) its encoder's choice. None where an expert's bounding
     powers spread past E4M3's 17, its `2**k` passes float32's normal range or a group's scale is the NaN
-    byte 0xff, or the load reads no values: such a bank stays dequantized (`dequantize_mxfp4`), which holds
-    every value it holds."""
-    blocks, scales = unread.held(blocks), unread.held(scales)
+    byte 0xff: such a bank stays dequantized (`dequantize_mxfp4`), which holds every value it holds."""
     stored = _bytes(scales, (np.dtype(np.uint8), np.dtype(ml_dtypes.float8_e8m0fnu)))
-    if (not (unread.valued(stored) and unread.valued(blocks)) or stored.ndim != 3
-            or (stored == 255).any()):
+    if stored.ndim != 3 or (stored == 255).any():
         return None
     held = _magnitudes(_bytes(blocks, _CODE_DTYPES))
     exponents = stored.astype(np.int32) - 127
@@ -499,16 +496,28 @@ def _mxfp4_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts | st
     """An MXFP4 expert bank's NVFP4 parts (`mxfp4_as_nvfp4`, exactly its values) and the `[experts, in,
     out]` it decodes to (`SourceQuantization.as_nvfp4`); dense where it holds no experts (a 2-D weight's
     blocks) or its experts' group powers span past one tensor scale's reach (`mxfp4_tensor_powers`); of any
-    depth (gpt-oss's 2880, which `NvFp4.of` holds to whole stages)."""
-    blocks, scales = (tensors[name + suffix] for suffix in MXFP4_SUFFIXES)
+    depth (gpt-oss's 2880, which `NvFp4.of` holds to whole stages). For a load that reads no values (its
+    headers', `weights=False`), the parts' shapes and dtypes (`jax.ShapeDtypeStruct`), every expert bank
+    taken as packing: it reads no powers, so it holds the tree a load of values holds where each expert's
+    group powers fit one tensor scale, and packs a bank that load decodes dense where they do not (or its
+    scales hold the NaN byte 0xff); its admission (`quantized_loads.refuse_unrounded`) refuses on the same
+    reading (row 20187)."""
+    blocks, scales = (unread.held(tensors[name + suffix]) for suffix in MXFP4_SUFFIXES)
     if len(blocks.shape) != 4:
         return "it holds no experts"
     experts, outputs, groups, _ = blocks.shape
+    shape = (experts, groups * GROUP, outputs)
+
+    def rows(start: int, stop: int) -> Stored:
+        return dequantize_mxfp4(blocks[start:stop], scales[start:stop])
+    if not (unread.valued(blocks) and unread.valued(scales)):
+        return ((jax.ShapeDtypeStruct(shape, np.uint8),
+                 jax.ShapeDtypeStruct((experts, groups * GROUP // 16, outputs), ml_dtypes.float8_e4m3fn),
+                 jax.ShapeDtypeStruct((experts,), np.float32)), shape, rows)
     powers = mxfp4_tensor_powers(blocks, scales)
     if powers is None:
         return "its experts' group powers span past one tensor scale's reach"
-    return (mxfp4_as_nvfp4(blocks, scales, powers), (experts, groups * GROUP, outputs),
-            lambda start, stop: dequantize_mxfp4(blocks[start:stop], scales[start:stop]))
+    return mxfp4_as_nvfp4(blocks, scales, powers), shape, rows
 
 
 MXFP4 = SourceQuantization(

@@ -6,7 +6,7 @@ source's expert banks and a ModelOpt source's W4A16_NVFP4 Linears."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -111,36 +111,21 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
-def refuse_unrounded(banks: Mapping[str, NvFp4], dtype: DTypeLike) -> None:
-    """Refuse a load serving `banks` packed (`packed_banks`) that computes in another `dtype` than bfloat16:
-    every packed product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products
-    alike), which a load computing in float32 would not; a load packing none computes as it asks."""
-    if banks and np.dtype(dtype) != np.dtype(jnp.bfloat16):
+def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
+                     quantization: SourceQuantization, dtype: DTypeLike) -> None:
+    """Refuse a load serving any of its `tensors()`' 4-bit weights packed (`packed_banks`: those its format
+    reads as NVFP4, `SourceQuantization.as_nvfp4`) that computes in another `dtype` than bfloat16: every
+    packed product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products alike),
+    which a load computing in float32 would not, an input its layer quantizes (W4A4's) rounding twice
+    besides; a load packing none computes as it asks. A bfloat16 load reads no tensor (row 20186). Read off
+    the headers at a load's admission, before any of its weights is fetched (`Pretrained.load`, row 19905;
+    None where its source states none), or at its translation off the tensors a source stating no headers
+    (PyTorch pickles alone) read."""
+    if np.dtype(dtype) == np.dtype(jnp.bfloat16) or (held := tensors()) is None:
+        return
+    if any(not isinstance(quantization.as_nvfp4(held, name), str) for name in quantization.names(held)):
         raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
                          f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
-
-
-def rounds_inputs(quantization: SourceQuantization, dtype: DTypeLike) -> bool:
-    """Whether a packed load computing in `dtype` may round an input its source quantized twice
-    (`refuse_rounded_inputs`), which its tensors tell."""
-    return quantization.input_scale_dtype is not None and np.dtype(dtype) != np.dtype(jnp.bfloat16)
-
-
-def refuse_rounded_inputs(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization,
-                          dtype: DTypeLike) -> None:
-    """Refuse a packed load (`packed_banks`) computing in another `dtype` than bfloat16 of a weight whose
-    layer the source stores an input scale for (W4A4's; a weight-only bank, an MXFP4 or W4A16 expert's,
-    quantizes none), read off `tensors`' headers or the tensors themselves. A packed product rounds its rows
-    to bfloat16 (`dew.nn.dense.Dense._packed`), so an input its layer quantized and dequantized in another
-    dtype would round twice, which its source's product does not."""
-    if not rounds_inputs(quantization, dtype):
-        return
-    for name in sorted(quantization.names(tensors)):
-        if (quantization.input_kind(name) != 'none'
-                and name.removesuffix('.weight') + quantization.input_suffix in tensors
-                and not isinstance(quantization.as_nvfp4(tensors, name), str)):
-            raise ValueError(f"{name} quantizes its input, which a packed product reads in bfloat16 alone; "
-                             "load it at dtype='bfloat16' or without packed_weights")
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization

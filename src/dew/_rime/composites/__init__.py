@@ -49,7 +49,17 @@ from .common import (
     planned,
     rime_composites_supported,
 )
-from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, packing, splitk_gemv, syrk
+from .gemm import (
+    gemm,
+    grouped_gmm,
+    grouped_tgmm,
+    linear_ce,
+    linear_ce_merge,
+    packing,
+    splitk_gemv,
+    syrk,
+    tgmm_parts,
+)
 from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
@@ -135,5 +145,6 @@ __all__ = [
     "splitk_gemv",
     "swiglu",
     "syrk",
+    "tgmm_parts",
     "top_k_mask",
 ]

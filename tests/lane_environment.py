@@ -4,6 +4,7 @@ tests/conftest.py sets before any numerical library is imported."""
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import Mapping, MutableMapping
 from platform import machine
 
@@ -138,6 +139,13 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
         if (environ.get(USERS_ARITHMETIC) != "1" and machine().lower() in X86
                 and xla_flags.flag(inherited, ONE_ISA.lstrip("-").split("=")[0]) is None):
             flags.append(ONE_ISA)
+        # A process of the suite's and its children keep records of Dew's whole code apart from every other's
+        # (`dew._code.whole_digest`: a trace, a launch with a hook), so none that another process's code made
+        # is an input its own record does not name, and none of them reads every source file to name them:
+        # those reads tied 594 of 1,155 rows, 63% of the suite's seconds, to every file. The ranks of a gang
+        # across hosts agree on one name, their code's own.
+        if environ.get("ARMADA_WORLD", "1") == "1":
+            environ.setdefault("DEW_CODE_ID", uuid.uuid4().hex)
     else:
         if flagged == "cuda":
             flags.extend(USERS_GPU_FLAGS if environ.get(USERS_ARITHMETIC) == "1" else REPEATABLE_GPU_FLAGS)

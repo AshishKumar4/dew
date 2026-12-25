@@ -13,6 +13,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
+from serving_support import MESHES, placed
 
 from dew import _cache
 from dew._rime import composites
@@ -30,23 +31,33 @@ from dew.telemetry import hlo
 GREEDY = Sampling(temperature=0, pad_token_id=0)
 
 
-def on_gpus(target: str, devices: int = 1):
-    """A mesh of `devices` compile-only GPUs of `target`, and a tree's arrays as shapes replicated on it."""
-    mesh = Mesh(np.array(generation.compile_only_gpus(target, devices)), ("data",))
-    sharding = NamedSharding(mesh, PartitionSpec())
+def on_gpus(target: str, like: Mesh | None = None):
+    """A mesh of one compile-only GPU of `target`, or of as many as `like` holds laid as they are, and a
+    tree's arrays as shapes on it, each split as it lies on `like`, whole on every device else."""
+    if like is None or like.size == 1:
+        mesh, like = Mesh(np.array(generation.compile_only_gpus(target, 1)), ("data",)), None
+    else:
+        gpus = np.array(generation.compile_only_gpus(target, like.size)).reshape(like.devices.shape)
+        mesh = Mesh(gpus, like.axis_names, axis_types=like.axis_types)
+    whole = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
-        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-            leaf.shape, leaf.dtype, sharding=sharding.with_memory_kind("pinned_host") if on_host(leaf)
-            else sharding), tree)
+        def shape(leaf):
+            split = like is not None and getattr(getattr(leaf, "sharding", None), "mesh", None) == like
+            sharding = NamedSharding(mesh, leaf.sharding.spec) if split else whole
+            return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=(
+                sharding.with_memory_kind("pinned_host") if on_host(leaf) else sharding))
+        return jax.tree.map(shape, tree)
 
-    return mesh, sharding, placed
+    return mesh, whole, placed
 
 
-def bf16_server(model, slots: int, **options) -> Server:
-    """A greedy server of `model`'s drawn weights, held in the bf16 its projections read."""
+def bf16_server(model, slots: int, *, mesh: str | None = None, **options) -> Server:
+    """A greedy server of `model`'s drawn weights, held in the bf16 its projections read, on a `mesh` of
+    `serving_support.MESHES` where given."""
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
-    return Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=slots, **options)
+    task = TextGeneration(model, params, sampling=GREEDY)
+    return Server.from_task(task if mesh is None else placed(task, MESHES[mesh]()), slots=slots, **options)
 
 
 def wide_decoder(**fields) -> CausalTransformer:
@@ -64,12 +75,12 @@ def step_rest(server: Server) -> tuple:
 
 def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax.stages.Compiled:
     """`server`'s step that admits a prompt piece of up to 128 tokens, or the one that admits none, compiled
-    for `target`."""
-    mesh, _, placed = on_gpus(target)
+    for `target`, on as many of its GPUs as the server's mesh holds."""
+    mesh, _, placed = on_gpus(target, server.programs.mesh)
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
     with compiling_for(target, mesh):
-        formats, _ = serving_kernel.resident_formats(
+        formats, *_ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
             serving_kernel.state_shardings(
                 mesh, shapes, offloaded=any(map(on_host, jax.tree.leaves(shapes)))), None, *rest)
@@ -85,7 +96,7 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
 
 def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
     """Whether a Rime launch of `compiled` takes the pool's table, XLA's S32 (`PrimitiveType` 4) of
-    `rows_pages` (its rows and each row's pages), as an operand."""
+    `rows_pages` (its work list's items and each one's row's pages), as an operand."""
     (module,) = hlo.compiled_modules(compiled)
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
@@ -94,15 +105,26 @@ def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
     return any((4, rows_pages) in [shape[call.computation, at] for at in call.operands] for call in launches)
 
 
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
-def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
-    """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
-    16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's launch over
-    each row's pages where they lie, none gathered out of the pool (row 19742's step)."""
-    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
-                         admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
-    # The launch reading the pool through its table takes each row's pages, 1024 slots of 16 a row of five.
-    assert _reads_its_table(step_compiled(server, target), (5, 1024 // 16)), target
+@pytest.mark.parametrize("target, width, mesh, admitting, items", [
+    ("sm90", 128, None, True, 8), ("sm100", 128, None, True, 8), ("sm103", 128, None, True, 8),
+    pytest.param("sm90", 96, "tensor", True, 6, marks=pytest.mark.mesh(devices=4)),
+    pytest.param("sm90", 96, "tensor", False, 2, marks=pytest.mark.mesh(devices=4))])
+def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(
+        target, width, mesh, admitting, items):
+    """A server's admitting step of a prompt piece of 128 tokens beside its four decoding rows, a span a
+    query, over 16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's
+    launch over each row's pages where they lie, none gathered out of the pool (row 19742's step). A tile of
+    the launch's takes 32 queries of four heads over a key head: an item a row and four the piece, no row's
+    one query padded to the piece's length. On a mesh that splits two groups of rows and the heads each
+    device's launch reads its own group's, two rows and a piece (row 20132: any mesh sent the step to a copy
+    of every row's pages), and so does the step that only draws, its two rows'; under heads 96 wide, which
+    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh)."""
+    model = wide_decoder(vocab_size=1024, emb_features=1024, head_dim=width, max_seq_len=1024)
+    server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
+                         cache=PagedKV(page_size=16, prefix_cache=True))
+    # The launch reading the pool through its table takes each item's row's pages, 1024 slots of 16 a row.
+    step = step_compiled(server, target, admitting=admitting)
+    assert _reads_its_table(step, (items, 1024 // 16)), target
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
@@ -231,12 +253,11 @@ def test_a_servers_step_holds_a_prediction_depths_program_once_however_many_dept
 def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting, depths):
     """A server over weights loaded on the host, whose runs of like layers its steps scan, and its like
     prediction depths a block drafts through, compiled for an H100: no launch writes one layer's keys or
-    values whole, which each kernel reads in the run's bank at the loop's own counter (Rime's launches apart
-    until row 19991, `_read_by_rime_alone`). By an index fetched from an array each layer's page pool was
-    copied out every step, however few tokens the step drew (row 19928). Nor does the loop over its layers
-    write their cursors or page tables, one for them all, which each layer sliced out and wrote back, or what
-    it reads of them: how many slots each row reads, clamped again for each layer in its kernel's call (row
-    19915)."""
+    values whole, which each kernel reads in the run's bank at the loop's own counter. By an index fetched
+    from an array each layer's page pool was copied out every step, however few tokens the step drew (row
+    19928). Nor does the loop over its layers write their cursors or page tables, one for them all, which
+    each layer sliced out and wrote back, or what it reads of them: how many slots each row reads, clamped
+    again for each layer in its kernel's call (row 19915)."""
     server = loaded_server(depths)
     banks = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
              if leaf_name(path) in ("cached_key", "cached_value")}
@@ -248,39 +269,22 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
               and each.opcode in ("copy", "dynamic-slice", "fusion")
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-              if math.prod(part.dimensions) in layers and not _read_by_rime_alone(each, every)]
+              if math.prod(part.dimensions) in layers]
     assert not copied, copied
     if not depths:  # Each depth keeps a cursor and a table of its own.
-        alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
-                 if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])}
+        prim_names = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number
+        alike = {
+            (f"{'s' if np.issubdtype(leaf.dtype, np.signedinteger) else 'u'}{leaf.dtype.itemsize * 8}", shape)
+            for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+            if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])
+        }
         bodies = {name for each in every if each.opcode == "while" for name in each.called
                   if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
         assert bodies and alike
         written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
                    for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-                   if tuple(part.dimensions) in alike]
+                   if (prim_names[part.element_type].name.lower(), tuple(part.dimensions)) in alike]
         assert not written, written
-
-
-_PASSED_ON = ("async-start", "async-done", "bitcast", "get-tuple-element")
-"""The instructions that hand a value on as it is: its readers through them are its own."""
-
-
-def _read_by_rime_alone(made, every) -> bool:
-    """Row 19991: whether the value `made` makes is read by Rime's launches alone (`__rime$kernel`), through
-    the async start and done that run it and the views of their result. XLA reads a slice of a scan's bank
-    in place for an FFI call (`DynamicSliceFusionRewriterV2`), not yet for Rime's, so each layer's pools are
-    copied into its launch until the fork admits them, which restores this check whole."""
-    roots = {each.computation for each in every if each.name == made.name and each.root}
-    frontier = {made.name} | {each.name for each in every if each.opcode == "async-start"
-                              and roots & set(each.called)}
-    readers, seen = [], set()
-    while frontier:
-        seen |= frontier
-        step = [each for each in every if frontier & set(each.operands) and each.name not in seen]
-        frontier = {each.name for each in step if each.opcode in _PASSED_ON}
-        readers += [each for each in step if each.opcode not in _PASSED_ON]
-    return bool(readers) and all(each.custom_call_target == "__rime$kernel" for each in readers)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -300,25 +304,26 @@ def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
     """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its attention
-    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 a row of two (a paged
-    server's start raised pricing a key tile deeper than a page)."""
+    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 an item, one the row's and
+    two the piece's (a paged server's start raised pricing a key tile deeper than a page)."""
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, "sm80"), (2, 1024 // 64))
+    assert _reads_its_table(step_compiled(server, "sm80"), (3, 1024 // 64))
 
 
-@pytest.mark.parametrize("target", ["sm80", "sm90", "sm100"])
+@pytest.mark.parametrize("target, items", [("sm80", 12), ("sm90", 8), ("sm100", 8)])
 @pytest.mark.parametrize("heads, kv_heads", [(8, 2), (16, 4)])
 def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_pool_through_its_table(
-        target, heads, kv_heads):
+        target, items, heads, kv_heads):
     """A server of 64-wide heads, grouped over fewer key heads, over 16-key pages: its admitting step compiled
-    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 a row
-    of five (a Hopper's template copy of a 64-wide head's 16-row page raised its tile count)."""
+    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 an
+    item: four rows' and as many tiles as the piece's 128 tokens fill (a Hopper's template copy of a 64-wide
+    head's 16-row page raised its tile count)."""
     decoder = wide_decoder(num_heads=heads, num_kv_heads=kv_heads, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 4, capacity=1024, admission=1,
                          cache=PagedKV(page_size=16, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, target), (5, 1024 // 16)), target
+    assert _reads_its_table(step_compiled(server, target), (items, 1024 // 16)), target
 
 
 @pytest.mark.skipif(not composites.rime_composites_supported(),

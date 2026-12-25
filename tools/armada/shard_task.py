@@ -567,11 +567,11 @@ def _run_one_shard_task(
             f"--census={task.get('census') or ''}",
             f"--main={task.get('main') or mainline}",
         ]
+        # Its files are written outside the lock: 2 s a tree on a slow disk, which the others waited in turn.
         with worktrees:
-            subprocess.run(
-                ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
-                check=True,
-            )
+            subprocess.run(["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", "--no-checkout",
+                            str(task_tree), input_sha], check=True)
+        subprocess.run(["git", "-C", str(task_tree), "reset", "-q", "--hard"], check=True)
         for name, target in venv_links.items():
             link_path = task_tree / name
             if not os.path.lexists(link_path):
@@ -584,7 +584,7 @@ def _run_one_shard_task(
         for cache_dir in base_src_caches:
             if cache_dir.is_dir():
                 rel_cache = cache_dir.relative_to(base_repo)
-                shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
+                shutil.copytree(cache_dir, task_tree / rel_cache, copy_function=os.link, dirs_exist_ok=True)
         rc, output, timed_out, cpu_seconds = ran(cmd, cwd=str(task_tree), env=env, seconds=task_seconds)
         return _TaskOutcome(
             out_file=out_file,

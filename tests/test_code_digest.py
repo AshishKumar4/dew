@@ -12,7 +12,15 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+import pytest
 from process_support import REPO_ROOT, fresh
+
+
+@pytest.fixture(autouse=True)
+def read_from_the_files(monkeypatch):
+    """The whole package's digest computed, where the suite's processes name theirs (`DEW_CODE_ID`)."""
+    monkeypatch.delenv("DEW_CODE_ID", raising=False)
+
 
 DIGESTS = """
 import json, logging
@@ -442,7 +450,8 @@ def test_the_whole_packages_digest_reads_a_file_whose_name_is_no_identifier(tmp_
     """The whole package's digest reads every Python file of Dew's, one whose name no import statement can
     state among them, which importlib loads by its name (`dew/extra-name.py`), whose own digest names it
     too; and a module file a package of its name shadows, imported, keys a digest every start computes
-    alike (row 3944's review: the shadowed file read as a module imported from another file)."""
+    alike (row 3944's review: the shadowed file read as a module imported from another file). A run that
+    names the code itself (`DEW_CODE_ID`) keys it by that name, whatever the files hold."""
     tree = tmp_path / "src"
     for name in ("dew", "_dew_torch"):
         shutil.copytree(REPO_ROOT / "src" / name, tree / name, ignore=shutil.ignore_patterns("__pycache__"))
@@ -455,6 +464,8 @@ def test_the_whole_packages_digest_reads_a_file_whose_name_is_no_identifier(tmp_
     (tree / "dew" / "extra-name.py").write_text("VALUE = 2\n")
     again = fresh(WHOLE, source=tree, platforms="cpu")
     assert again[0] != first[0] and again[1] != first[1]
+    named = [fresh(WHOLE, source=tree, platforms="cpu", variables={"DEW_CODE_ID": name})[0] for name in "aab"]
+    assert named[0] == named[1] != named[2] and named[0] != again[0]
 
 
 def test_a_slotted_instance_of_a_class_of_dews_is_walked_by_its_slots():

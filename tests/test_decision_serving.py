@@ -625,16 +625,20 @@ def test_kept_parts_hold_no_weights_a_reload_let_go():
     task = replace(_task(seed=0), budget=Budget(options=4, lengths=2, counts=("most",)))
     scoring, variables = task.scoring(kept_parts=1)
     [rows] = task.rows([(TICKET, {"team": TEAM, "urgent": URGENT})])
-    shared = shared_part(rows[0])
-    assert scoring.kept is not None and shared is not None
+    shared, kept = shared_part(rows[0]), scoring.kept
+    assert kept is not None and shared is not None
+
+    def read(weights) -> None:
+        kept.read(weights, shared, kept.fill(kept.weighed(weights), shared), counted=PassTokens())
+
     fresh = jax.tree.map(jnp.copy, variables)
     held = weakref.ref(jax.tree.leaves(fresh)[0])
-    scoring.kept.read(fresh, shared, counted=PassTokens())
+    read(fresh)
     del fresh
     gc.collect()
     assert held() is None
-    scoring.kept.read(variables, shared, counted=PassTokens())
-    assert scoring.kept.computed == 2
+    read(variables)
+    assert kept.computed == 2
 
 
 @attending("xla")

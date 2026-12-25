@@ -598,7 +598,7 @@ def test_numerics_store_every_fresh_parameter_where_one_module_states_its_storag
 
 def test_a_step_compiled_ahead_traces_under_its_trainers_numerics():
     """A trainer's step compiled ahead from Python (`compile_ahead`) for compile-only GPUs traces its start
-    and its step under the trainer's numerics, as its fit does (`under_numerics`)."""
+    and its step under the trainer's numerics, as its fit does (`trainer_scope`)."""
     from test_compile_ahead import gpus
 
     from dew.training import MeshSpec

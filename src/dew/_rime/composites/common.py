@@ -6,9 +6,10 @@ import contextlib
 import contextvars
 import functools
 import json
+import logging
 import math
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from rime._rime import XlaCompositePlanDict
 
 type CompositeOut = jax.Array | tuple[jax.Array, ...]
+
+_log = logging.getLogger(__name__)
 
 COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
@@ -91,12 +94,62 @@ def _verdict(plan: XlaCompositePlanDict) -> str | None:
     return None if plan["admitted"] else (plan["reason"] or "declined")
 
 
+class Work(NamedTuple):
+    """A launch's work as its composite states it (`WorkRule`), which Dew's FLOP count reads its custom call
+    by (`instrumentation.MODEL_FLOPS`, `HARDWARE_FLOPS`, `BOUNDED`; `StepFlops`): the model's FLOPs, the
+    hardware's (the model's and what it recomputes), and whether those are the most its data takes, not its
+    count (a grouped product's, whose groups' sizes are data)."""
+
+    model: float
+    hardware: float
+    bounded: bool
+
+
+type WorkRule = Callable[..., Work]
+"""The work a composite's launch states (`Work`) from its decomposition and its operands' types, its
+attributes its keywords as its decomposition takes them. Raises `dew.nn.flops.MissingFlopsCount` where it
+cannot state it, the launch then unsized."""
+
+
+def products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                  **attrs: AttrInput) -> Work:
+    """A launch's work as its decomposition's products (`dew.nn.flops.traced_flops`), model and hardware: the
+    arithmetic XLA inlines in its place, so a step counts a launch as it counted that (a GEMM's, a
+    convolution's, a recurrence's chunks', a rows composite's none)."""
+    from dew.nn.flops import traced_flops
+
+    flops = traced_flops(functools.partial(decomposition, **attrs), *operands)
+    return Work(flops, flops, bounded=False)
+
+
+def bounded_products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                          **attrs: AttrInput) -> Work:
+    """`products_work`, the most a launch's data takes: its decomposition's products over every row its
+    operands hold, of which its data (a grouped product's groups' sizes, a decode's cached lengths) runs
+    some."""
+    return products_work(decomposition, operands, **attrs)._replace(bounded=True)
+
+
 def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
     """Emit a version-1 `stablehlo.composite` op with normalized attributes, its value the composite's (Rime's
     launch where the lowering takes it) and its tangent its decomposition's (`declared_tangent`): every
     transformation differentiates the meaning the launch holds to, whatever stages the call (a jit's, a
-    remat's), and reverse mode transposes that tangent. Within `planned`, its decomposition and the planner's
-    verdict on it instead."""
+    remat's), and reverse mode transposes that tangent; its launch's work its decomposition's products
+    (`products_work`). Within `planned`, its decomposition and the planner's verdict on it instead."""
+    return _emitted(name, decomposition, products_work, args, attrs)
+
+
+def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule, *args: jax.Array,
+                     **attrs: AttrInput) -> T:
+    """`_emit`, its launch's work as `work` states it (`Work`): a composite whose decomposition's products
+    are not its launch's work (an attention's walk of the square, a grouped weight gradient's once a group)
+    or are the most its data takes."""
+    return _emitted(name, decomposition, work, args, attrs)
+
+
+def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
+                attrs: Mapping[str, AttrInput]) -> T:
+    """`_emit_working`'s composite."""
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
@@ -120,18 +173,19 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
         return decomposition(*operands, **clean)
 
     # A program traced for a CUDA target, where Rime's lowering takes the composite as its launch, states
-    # the launch's dimensions as its kernel's contract does (`_launch_dims`); any other's walk reads the
-    # decomposition XLA inlines.
+    # the launch's dimensions as its kernel's contract does (`_launch_dims`) and its work as its meaning's
+    # (`_stated_work`); any other's walk and FLOP count read the decomposition XLA inlines.
     sm = target_sm()
     dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
+    stated = {} if dims is None else {OUTPUT_DIMS: dims, **_stated_work(work, decomposition, clean, args)}
 
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every
         # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
         made = composite(*operands, **clean)
-        if dims is None:
+        if not stated:
             return made
-        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **{OUTPUT_DIMS: dims}), made)
+        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **stated), made)
 
     def tangent(primals, tangents):
         # The value the declared function's own, so a derivative of this rule meets the rule again.
@@ -140,6 +194,34 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     declared = contracted("test_silu_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
     return declared(*args)
+
+
+def _stated_work(work: WorkRule, decomposition: Callable, attrs: Mapping[str, AttrInput],
+                 operands: tuple[jax.Array, ...]) -> dict[str, str]:
+    """The frontend attributes a launch states its work by (`Work`, `work`'s), or unsized where `work` cannot
+    state it (`instrumentation.UNSIZED`: a loop of products whose trips its decomposition does not state).
+    Once for each rule, decomposition, attributes and operand types (`_work_of`)."""
+    from dew.telemetry.instrumentation import BOUNDED, HARDWARE_FLOPS, MODEL_FLOPS, UNSIZED
+
+    stated = _work_of(work, decomposition, tuple(sorted(attrs.items())),
+                      tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
+    if isinstance(stated, str):
+        _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", stated)
+        return {UNSIZED: "1"}
+    return {MODEL_FLOPS: repr(stated.model), HARDWARE_FLOPS: repr(stated.hardware),
+            **({BOUNDED: "1"} if stated.bounded else {})}
+
+
+@functools.lru_cache(maxsize=1024)
+def _work_of(work: WorkRule, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> Work | str:
+    """`work`'s statement of a launch of `decomposition` at `operands`, or why it cannot state it."""
+    from dew.nn.flops import MissingFlopsCount
+
+    try:
+        return work(decomposition, operands, **dict(attrs))
+    except MissingFlopsCount as missing:
+        return str(missing)
 
 
 def _launch_dims(plan: XlaCompositePlanDict) -> str | None:
@@ -153,19 +235,25 @@ def _launch_dims(plan: XlaCompositePlanDict) -> str | None:
 def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[str, AttrInput],
                    operands: tuple[jax.Array, ...]) -> XlaCompositePlanDict:
     """Rime's plan of `name`'s launch on `sm` over `operands` (`rime.codegen_plan_xla_composite`), its
-    results typed as `decomposition`'s, planned and not emitted: whether its lowering admits it (and why
-    not), its layouts and aliases, and its outputs' dimensions as its kernel's contract states them. The one
-    statement a launch's admission and its dimensions are read from, once for each composite, attributes and
-    operand types."""
-    return _plan_of(sm, name, decomposition, tuple(sorted(attrs.items())),
+    results typed as `decomposition`'s, planned and not emitted, on the target's device as XLA describes it
+    to Rime's lowering (`rows_dispatch.target_facts`: its multiprocessors and a block's opt-in shared memory):
+    whether its lowering admits it (and why not), its layouts and aliases, and its outputs' dimensions as its
+    kernel's contract states them. The one statement a launch's admission and its dimensions are read from,
+    once for each composite, attributes, operand types and device."""
+    from dew._rime.rows_dispatch import target_facts
+
+    return _plan_of(sm, target_facts(), name, decomposition, tuple(sorted(attrs.items())),
                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
 
 
 @functools.lru_cache(maxsize=1024)
-def _plan_of(sm: str, name: str, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+def _plan_of(sm: str, facts: tuple[int, int], name: str, decomposition: Callable,
+             attrs: tuple[tuple[str, AttrInput], ...],
              operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
+    sm_count, shared = facts
     result_types = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
-    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs))
+    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs),
+                                            sm_count=sm_count, smem_per_block_optin=shared)
 
 
 def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:
@@ -201,6 +289,16 @@ def _f32_order_keys(values: jax.Array) -> jax.Array:
     )
     bits = lax.bitcast_convert_type(norm, jnp.int32)
     return bits ^ (lax.shift_right_arithmetic(bits, jnp.int32(31)) & jnp.int32(0x7FFFFFFF))
+
+
+def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -> jax.Array:
+    """`whole` in f32 as the first of `splits` along a new `axis`, `empty` in the others: a split launch's
+    partials, where its meaning computes them all in one. Chosen by the split's index, neither padded nor
+    scattered: on a mesh, XLA inlines a composite that holds a pad as arithmetic of its own, and launches
+    nothing (row 20153)."""
+    laid = jnp.expand_dims(whole.astype(jnp.float32), axis)
+    first = jnp.arange(splits).reshape([splits if at == axis else 1 for at in range(laid.ndim)]) == 0
+    return jnp.where(first, laid, jnp.float32(empty))
 
 
 @functools.lru_cache(maxsize=1)

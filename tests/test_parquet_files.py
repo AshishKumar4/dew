@@ -3,8 +3,13 @@ before the first record but the first file's, each file resumed within it, and a
 version 9 read by 9."""
 
 import contextlib
+import io
+import itertools
+from collections import Counter
 from typing import ClassVar
+from uuid import uuid4
 
+import fsspec
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -324,3 +329,112 @@ def test_a_read_of_a_tables_row_copies_none_of_its_columns_whole():
     rows = _TableRows(table)
     assert rows[5 * 64 + 3] == table.slice(5 * 64 + 3, 1).to_pylist()[0]
     assert pa.total_allocated_bytes() - before < table.nbytes // 8
+
+
+class Reading(MemoryFileSystem):
+    """Memory's files, the bytes each read of them takes counted by file (`read`)."""
+
+    protocol = "reading"
+    read: ClassVar[Counter[str]] = Counter()
+
+    @classmethod
+    def _strip_protocol(cls, path):
+        return super()._strip_protocol(str(path).replace("reading://", "memory://", 1))
+
+    def _open(self, path, mode="rb", **kwargs):
+        opened = super()._open(path, mode, **kwargs)
+        if mode != "rb":
+            return opened
+        name = self._strip_protocol(path)
+
+        class Counted(io.BytesIO):
+            def read(self, size=-1):
+                chunk = super().read(size)
+                Reading.read[name] += len(chunk)
+                return chunk
+
+            def readinto(self, buffer):
+                count = super().readinto(buffer)
+                Reading.read[name] += count
+                return count
+
+        return Counted(opened.getvalue())
+
+
+@pytest.mark.parametrize("budget", [1, 64], ids=["a 1 MiB budget", "a 64 MiB budget"])
+def test_a_whole_shuffle_of_a_parquet_store_read_by_index_reads_each_row_group_once(budget):
+    """A Parquet store read by index in a whole shuffle (`shuffle(seed=)`), nearly every record from a row
+    group other than its predecessor's, reads its files' bytes about once over a pass where its loading's
+    memory budget (`Loading.ram_budget_mb`, its tables' share `Loading.tables_share`) holds their tables:
+    its process keeps the tables it decoded, the least lately read giving way past that share
+    (`files._HeldTables`), where it kept one and decoded nearly every record's row group again (row 16800:
+    81 row groups for 90 shuffled conversations); a budget holding a third of them reads them again, the
+    budget its loading states and no other (its train's review: a worker's share ignored it)."""
+    fsspec.register_implementation("reading", Reading, clobber=True)
+    root = Store(f"reading://parquet-files-shuffled-{uuid4().hex}")
+    blobs, stored = np.random.default_rng(16800), 0
+    for number in range(FILES):
+        sink = pa.BufferOutputStream()
+        pq.write_table(pa.Table.from_pylist([{"id": number * GROUPS * ROWS + row, "blob": blobs.bytes(40_000)}
+                                             for row in range(GROUPS * ROWS)]), sink, row_group_size=ROWS)
+        payload = sink.getvalue().to_pybytes()
+        stored += len(payload)
+        root.child(f"part-{number:02d}.parquet").write(payload)
+    Reading.read.clear()
+    loading = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1, ram_budget_mb=budget)
+    data = compile(Pipeline(Files(root.url, format="parquet")).shuffle(seed=0).batch(ROWS), read="indexed",
+                   loading=loading)
+    seen = ids(itertools.islice(data.train(DataPartition()), FILES * GROUPS))
+    assert sorted(seen) == list(range(FILES * GROUPS * ROWS))
+    read = sum(Reading.read.values())
+    assert (read < 2 * stored) == (budget * 2**20 > stored), (read, stored)
+
+
+def test_a_parquet_read_ending_inside_its_processes_table_read_waits_on_nothing(tmp_path):
+    """A read by index of a Parquet store that a collection ends while its process holds its decoded tables'
+    lock, as one inside a table's read does (`files._HeldTables.table`), retires its tables taking no lock,
+    and the thread goes on (its train's review: the finalizer took the lock its own thread held)."""
+    import gc
+    import threading
+
+    from dew.data.sources import files
+
+    pq.write_table(pa.table({"id": list(range(8))}), tmp_path / "part.parquet", row_group_size=4)
+
+    read: list[int] = []
+
+    def ended():
+        records = Files(str(tmp_path), format="parquet").records("indexed")
+        read.append(int(records[5]["id"]))
+        with files._TABLES._lock:
+            del records
+            gc.collect()
+        read.append(-1)
+
+    reading = threading.Thread(target=ended, daemon=True)
+    reading.start()
+    reading.join(60)
+    assert read == [5, -1]
+
+
+def test_an_ended_parquet_read_by_index_drops_its_tables_at_once(tmp_path):
+    """A read by index of a Parquet store that ends where no read holds its process's tables' lock drops its
+    tables as it ends (`files._HeldTables.retired`), not at the process's next table read (its train's
+    review: an in-process validation's tables stayed until training read again)."""
+    import gc
+
+    from dew.data.sources import files
+
+    pq.write_table(pa.table({"id": list(range(8))}), tmp_path / "part.parquet", row_group_size=4)
+    records = Files(str(tmp_path), format="parquet").records("indexed")
+    assert isinstance(records, files._ArrowRecords)
+    number = records.number
+
+    def held() -> bool:
+        return any(read == number for read, _ in files._TABLES._held)
+
+    assert int(records[5]["id"]) == 5
+    assert held()
+    del records
+    gc.collect()
+    assert not held()

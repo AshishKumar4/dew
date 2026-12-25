@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -529,6 +530,22 @@ WIDTH = 12
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
+PACKED = b"\x89dew-zlib\n"
+"""What a body kept compressed begins with (zlib's after it), which no other body does."""
+PACKS_FROM = 1 << 12
+"""The least JSON body kept compressed: a filesystem's block, under which none takes less of the disk."""
+
+
+def _packed(body: bytes) -> bytes:
+    """`body` as the store keeps it: a JSON one of `PACKS_FROM` bytes or more compressed, a row's record
+    4.0 to 4.5 times smaller for 10 to 12 ms (100 real ones, 2026-12-25), as a reader waits on their bytes: a
+    plan's were 3.0 GB of a disk that gives 210 MB a second. Any other, a compiled program among them, as it
+    is."""
+    return PACKED + zlib.compress(body, 1) if len(body) >= PACKS_FROM and body[:1] in b"{[" else body
+
+
+def _unpacked(data: bytes) -> bytes:
+    return zlib.decompress(data[len(PACKED):]) if data.startswith(PACKED) else data
 
 
 def _path_of_key(key: str) -> Path:
@@ -571,23 +588,25 @@ class FileStore:
         return path.with_name(path.name+VERSIONS)
 
     def newest(self, key: str) -> int:
-        """The newest version of `key`, 0 where it has none. A key with no directory yet is given one, empty
-        (no key, `listed`): a mount that cached its absence would read it absent long after another node wrote
-        it (dew-ci, 2026-12-03: 15 s and more), where it reads a directory it holds again as soon as it
-        changes (in 20 to 60 ms)."""
+        """The newest version of `key`, 0 where it has none. A mount may answer so for a while after another
+        node wrote it (dew-ci, 2026-12-03: 15 s and more), which costs a read a miss; no write rests on it, as
+        each links the version it makes (`linked`). A miss makes nothing: where it made the key a directory,
+        to be read fresh, the store gave 732 misses a second for 10,350 (2026-12-25), and 5,300 of a cold
+        plan's 12,800 reads are misses."""
         try:
             names = os.listdir(self.versions(key))
         except FileNotFoundError:
-            self.versions(key).mkdir(parents=True, exist_ok=True)
-            names = os.listdir(self.versions(key))
+            return 0
         return max((int(name) for name in names if name.isdigit()), default=0)
 
     def current(self,key: str) -> tuple[int, Path, int]:
         for _ in range(TRIES):
             version=self.newest(key)
             path=self.versions(key)/f'{version:0{WIDTH}d}'
+            if not version:
+                return version, path, 0
             try:
-                size = path.stat().st_size if version else 0
+                size = path.stat().st_size
             except FileNotFoundError:
                 continue
             if size or self.newest(key) == version:
@@ -607,7 +626,9 @@ class FileStore:
                 continue
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
-            return version,data
+            if len(body := _unpacked(data)) > limit:
+                raise ValueError(f"GET {key}: {len(body)} bytes unpacked, past the {limit} read")
+            return version, body
         raise Unavailable(f'{key}: its generations retired during every read')
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
@@ -631,7 +652,7 @@ class FileStore:
                 temporary.unlink()
             return True
 
-        if not _link(directory / f"{version:0{WIDTH}d}", body):
+        if not _link(directory / f"{version:0{WIDTH}d}", _packed(body)):
             return False
         if version > 1:
             # Written AFTER publication: this timestamp never predates supersession.
@@ -722,6 +743,8 @@ class FileStore:
                     page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
                 answer = Reply(200, {}, FileBody(page, limit, "a listing"))
             elif method=='HEAD':
+                # Of a body kept compressed, its file's length, less than a GET states: what asks this asks
+                # whether one is held.
                 version,_,size=self.current(key)
                 answer = (
                     Reply(200, {"ETag": f'"{version}"', "Content-Length": str(size)}, None)

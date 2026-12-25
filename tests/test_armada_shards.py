@@ -675,11 +675,12 @@ def test_a_plan_of_one_file_reads_no_other_and_light_files_pack_by_their_cold_se
     assert [entry["tests"] for entry in scoped] == ["tests/test_light_a.py"]
 
 
-def test_a_green_runs_cold_seconds_and_peaks_are_recorded_only_where_they_moved_and_were_its_own(ci):
-    """What a green run folds into the recorded durations (`fold.entries`): cold seconds within the deadband
-    stay, those drifted over a file, first told, changed, or moved between a cut's groups are written, and a
-    second fold of the same run changes nothing. A peak is written only where the task's own cgroup told it,
-    and a large one recorded before peaks said so is dropped."""
+def test_a_green_runs_seconds_are_recorded_where_its_file_is_cut_badly_and_its_peaks_where_its_own(ci):
+    """What a green run folds into the recorded durations (`fold.entries`): a file whose cut still fits what
+    its tests took keeps its record whole, so none of its groups moves, however one test drifted; one that
+    drifted over the file, or between its groups past what one may take, is written whole, and a second fold
+    of the same run changes nothing. A file that ran in part raises its record alone. A peak is written only
+    where the task's own cgroup told it, and a large one recorded before peaks said so is dropped."""
     def recorded(name: str, warm: float, cold: float | None, *peak, count: int = 8) -> dict:
         return {f"tests/test_{name}.py::test_{at}": [warm, cold, *peak] for at in range(count)}
 
@@ -696,6 +697,7 @@ def test_a_green_runs_cold_seconds_and_peaks_are_recorded_only_where_they_moved_
               "tests/test_own.py::test_1": [10.0, 20.0, 4_800_000_000],
               "tests/test_own.py::test_2": [10.0, 150.0, 15_548_448_768],
               "tests/test_own.py::test_3": [10.0, None, 6_000_000_000, "task"],
+              **recorded("fits", 10.0, 60.0, 400_000_000),
               **recorded("drift", 2.0, 2.0, 400_000_000, count=20),
               **recorded("moved", 10.0, 140.0, 400_000_000),
               **recorded("mixed", 100.0, 140.0, 4_800_000_000)}
@@ -703,6 +705,8 @@ def test_a_green_runs_cold_seconds_and_peaks_are_recorded_only_where_they_moved_
     rows = {
         "tests/test_own.py": [ran("own", own, **task(15_800_000_000), cached="stale-key"),
                               ran("own", own, "#1/2", peak=15_548_448_768)],
+        "tests/test_fits.py": [ran("fits", {0: 110.0, 1: 20.0, 2: 60.0, 3: 60.0}, "#1/2", seconds=260.0),
+                               ran("fits", dict.fromkeys(second, 70.0), "#2/2", seconds=290.0)],
         "tests/test_drift.py": [ran("drift", dict.fromkeys(range(20), 15.0))],
         "tests/test_moved.py": [
             ran("moved", dict.fromkeys(first, 180.0), "#1/2", seconds=720.0, **task(800_000_000)),
@@ -711,17 +715,18 @@ def test_a_green_runs_cold_seconds_and_peaks_are_recorded_only_where_they_moved_
             ran("mixed", dict.fromkeys(first, 162.5), "#1/2", seconds=700.0, **task(4_000_000_000)),
             ran("mixed", dict.fromkeys(second, 100.0), "#2/2", cold=False, seconds=450.0,
                 **task(4_000_000_000))]}
-    kept = {node: ci.session.warm_cold(held)[0] for node, held in record.items()}
 
     def folded(held: dict) -> dict:
-        return ci.fold.entries(ci.session, held, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
+        return ci.fold.entries(ci.session, ci.cuts, held, rows, {name: {} for name in rows},
+                               ci.grading.owning, 480.0)
 
     found = folded(record)
 
     def cold(name: str, tests: Iterable[int]) -> list[float]:
         return [ci.session.warm_cold(found[f"tests/test_{name}.py::test_{at}"])[1] for at in tests]
 
-    assert cold("own", range(4)) == [20.0, 70.0, 40.0, 12.0] and cold("drift", range(20)) == [15.0] * 20
+    assert cold("own", range(4)) == [26.0, 70.0, 150.0, 12.0] and cold("drift", range(20)) == [15.0] * 20
+    assert cold("fits", range(8)) == [60.0] * 8
     assert cold("moved", range(8)) == [180.0] * 4 + [100.0] * 4 and cold("mixed", first) == [162.5] * 4
     peaks = {node: (ci.session.peak(found[node]), ci.session.peak_scoped(found[node])) for node in found}
     assert [peaks[f"tests/test_own.py::test_{at}"][0] for at in (0, 2, 3)] == [600_000_000, None,
@@ -1696,6 +1701,13 @@ def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorde
         {"test": test, "file": "tests/test_site.py", "seconds": 600.0, "target": 240.0,
          "map_task": "3.12:tests/test_site.py#test_site.draws-0-512",
          "fix": "fewer units a task (per_task, conditioning_per_task)"}]
+    # On a machine of half the pace it is within two targets, and past what a task may take all the same.
+    slower = [{**rows[0], "host": "slow", "tests": {test: 700.0}}, {**rows[1], "host": "slow"}]
+    found = ci.slow({"rows": slower}, 240.0, base, {"slow": 2.0})
+    assert [(each["seconds"], each["target"]) for each in found] == [(700.0, ci.planning.wall_budget())]
+    # A site run whole in one task has the site's bound, and is slow past it as any test is past its own.
+    whole = [{**rows[2], "inline": True, "tests": {f"{test}[{took}]": took}} for took in (370.0, 500.0)]
+    assert [(each["seconds"], each["target"]) for each in ci.slow({"rows": whole}, 240.0)] == [(500.0, 480.0)]
 
 
 def _live(stat: Path) -> bool:
@@ -1786,6 +1798,27 @@ def _write_sleeper(script: Path, pid_file: Path, *, burn: float = 0.0) -> None:
         f"tmp = Path({str(pid_file)!r} + '.tmp')\ntmp.write_text(str(os.getpid()))\n"
         f"tmp.replace(Path({str(pid_file)!r}))\ntime.sleep(600)\n",
     )
+
+
+def test_a_shards_task_runs_on_a_tree_of_its_own_with_the_bytecode_its_host_compiled(tmp_path):
+    """Each task of a bundle has a tree of its own of the commit, and there the bytecode its host compiled."""
+    import os
+    import subprocess
+
+    repo = tmp_path / "dew"
+    (repo / "tools/armada").mkdir(parents=True)
+    (repo / "tools/armada/ci.py").write_text(
+        "import os\nprint(os.getcwd(), *os.listdir('src/__pycache__'))\n")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "a tree"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *command], cwd=repo, check=True)
+    (repo / "src/__pycache__").mkdir(parents=True)
+    (repo / "src/__pycache__/a.pyc").touch()
+    ran = load("shard_task", "tools/armada").run_shard(
+        base_repo=repo, input_sha="HEAD", shard_id=3, mainline="", runner_tmp=tmp_path / "temp", workers=2,
+        cpu_class="c", base_env=dict(os.environ),
+        tasks=[{"idx": idx, "name": "a", "python": "3.12", "tests": "tests/test_a.py"} for idx in range(2)])
+    trees, compiled = zip(*(ran[idx]["tail"].split() for idx in "01"), strict=True)
+    assert compiled == ("a.pyc", "a.pyc") and len({*trees, str(repo)}) == 3
 
 
 def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept(tmp_path):

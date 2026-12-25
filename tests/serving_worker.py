@@ -547,7 +547,7 @@ def mode_refused_server(args) -> dict:
             refused_for_memory(patch, lambda lowered: any(
                 admits(lowered, 2 * processes, width) for width in (64, 128)))
         server = narrowing(Server.from_task(
-            bound, slots=2 * processes, capacity=192,
+            bound, slots=2 * processes, capacity=192, admission=2 * processes,
             prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None))
         server.prepare([40, 100])
         held, refused = (sorted((size.rows, size.piece.width) for size in sizes) for sizes in (
@@ -573,6 +573,42 @@ def mode_refused_server(args) -> dict:
                 server.programs.drained()
     return {"held": held, "refused": refused, "going": going,
             "most": max(size.rows for size in sizes_run(server)), "drawn": drawn}
+
+
+def mode_growing_server(args) -> dict:
+    """One server over the pool's devices, a slot a process, whose first process's prompt fills more than half
+    its part of a pool that grows, while the last's short one draws and a wider one waits behind it: the
+    admitting steps the larger pool compiles behind the steps for, by prompts and width, and what this
+    process's prompts drew."""
+    import jax
+    from model_support import initialized, serving_task
+
+    from dew.inference.loading import place
+    from dew.inference.serving import Server
+    from dew.inference.serving_caches import SHARED_PAGES_FROM, PagedKV
+    from dew.interop.decoder_parts import decoder_axes
+    from dew.nn.sharding import boxed
+    from dew.training import Layout, MeshSpec
+
+    capacity = 2 * SHARED_PAGES_FROM
+    bound = serving_task(capacity=capacity)
+    bound = bound.bind(initialized(bound.model, key=3))
+    with boxed(decoder_axes(bound.model)):
+        bound = bound.bind(place(bound.variables, MeshSpec().build(), Layout(min_shard=1, tolerance=1.0)))
+    server = Server.from_task(bound, slots=jax.process_count(), capacity=capacity,
+                              cache=PagedKV(prefix_cache=False))
+    behind, compile_ahead = [], server.programs.compile_ahead
+
+    def watched(part, sizes=()):
+        behind.append(sorted([size.rows, size.piece.width] for size in sizes))
+        compile_ahead(part, sizes)
+
+    server.programs.compile_ahead = watched
+    asked = ([("12" * (SHARED_PAGES_FROM // 4 + 32), 4)] if jax.process_index() == 0
+             else [("123", 6), ("1234567" * 14, 4)])
+    tickets = [server.submit(prompt, budget, key=at) for at, (prompt, budget) in enumerate(asked)]
+    server.run()
+    return {"behind": behind, "drawn": [ticket.result().host().tokens[0].tolist() for ticket in tickets]}
 
 
 def mode_crossed_loads(args) -> dict:
@@ -607,6 +643,7 @@ def mode_crossed_loads(args) -> dict:
 
 MODES = {"pooled_server": mode_pooled_server, "measured_server": mode_measured_server,
          "refused_server": mode_refused_server, "unread_server": mode_unread_server,
+         "growing_server": mode_growing_server,
          "lone_store": mode_lone_store, "moved": mode_moved, "crossed_loads": mode_crossed_loads}
 
 

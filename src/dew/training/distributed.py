@@ -12,9 +12,9 @@ import functools
 import hashlib
 import math
 import statistics
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Concatenate, Protocol
+from typing import TYPE_CHECKING, Any, Concatenate, Protocol
 
 import jax
 import numpy as np
@@ -46,6 +46,9 @@ from dew.objectives.base import Initializer
 from dew.objectives.drawn import Held, Parts, drawing, drawn_rest, reassembled
 from dew.state import TrainState, apart, together
 from dew.telemetry.benchmark import samples
+
+if TYPE_CHECKING:
+    from dew.training.rollout import Rollout
 
 
 def stage_microbatches(mesh: Mesh, asked: int | None) -> int:
@@ -80,26 +83,42 @@ def ruled[Owner: Ruled, **Arguments, Result](
     return run
 
 
-class Numbered(Protocol):
-    numerics: Numerics | None
+class Scoped(Protocol):
+    """A trainer as its scope reads it (`trainer_scope`): its numerics and its rollout."""
+
+    @property
+    def numerics(self) -> Numerics | None: ...
+
+    @property
+    def rollout(self) -> Rollout | None: ...
 
 
-def under_numerics(numerics: Numerics | None) -> contextlib.AbstractContextManager[None]:
-    """The block every program a trainer traces is traced within, under its numerics where it holds any
-    (`TrainerAdvanced.numerics`, `generation.run_precision`): their products, forms, recipe and outputs. Its
-    entry points take it (`numbered`), and the preamble a step compiled ahead shares (`ahead._targeted`)."""
+@contextlib.contextmanager
+def trainer_scope(trainer: Scoped) -> Iterator[None]:
+    """The block every program `trainer` traces is traced within: its state storing its decoders' runs
+    stacked as their scan reads them (`decoder_stages.trained`), under its numerics where it holds any
+    (`TrainerAdvanced.numerics`, `generation.run_precision`): their products, forms, recipe and outputs. A
+    run sampling its rollouts from its state (`TrainerAdvanced.rollout`) keeps it on its layers: a decode's
+    scan copies every layer's matrices out of a stacked store for a kernel XLA has no FFI handler for, on
+    each step admitting a prompt or drawing more rows than XLA's product takes (row 19991: 2.51 ms against
+    1.73 ms a step at one row). Its entry points take it (`in_trainer_scope`), and the preamble a step
+    compiled ahead shares (`ahead._targeted`)."""
+    from dew.nn.backbones.decoder_stages import trained
     from dew.nn.kernels.generation import run_precision
 
-    return contextlib.nullcontext() if numerics is None else run_precision(numerics)
+    numerics = trainer.numerics
+    with (trained() if trainer.rollout is None else contextlib.nullcontext(),
+          contextlib.nullcontext() if numerics is None else run_precision(numerics)):
+        yield
 
 
-def numbered[Owner: Numbered, **Arguments, Result](
+def in_trainer_scope[Owner: Scoped, **Arguments, Result](
         method: Callable[Concatenate[Owner, Arguments], Result]
 ) -> Callable[Concatenate[Owner, Arguments], Result]:
-    """`method`, every program it traces traced under its owner's numerics (`under_numerics`)."""
+    """`method`, every program it traces traced as its owner's (`trainer_scope`)."""
     @functools.wraps(method)
     def run(owner: Owner, *args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        with under_numerics(owner.numerics):
+        with trainer_scope(owner):
             return method(owner, *args, **kwargs)
     return run
 

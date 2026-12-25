@@ -19,6 +19,7 @@ from dew._hashing import array_fingerprint
 from dew.batch import Variables
 from dew.inference.loading import place
 from dew.inference.serving import Server
+from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.inference.serving_rows import PagedRows
 from dew.inference.serving_sizes import Padding
 from dew.inference.tasks import RunProcessor, TextGeneration
@@ -121,6 +122,7 @@ def flow_task(kind: str) -> TextGeneration:
     plain, looped = decoder().clone(max_seq_len=128, num_layers=2), {"loop": Loop(3, step_norm=False)}
     models = {
         "hybrid": hybrid_model, "thin hybrid": lambda: hybrid_model(delta_net=THIN_DELTA_NET),
+        "hybrid bf16": lambda: hybrid_model().clone(dtype="bfloat16"),
         "depths": lambda: plain.clone(num_nextn_predict_layers=2),
         "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
         "drafter": lambda: longrope_drafter().clone(rope_scaling=None),
@@ -131,7 +133,12 @@ def flow_task(kind: str) -> TextGeneration:
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
             experts=4, top_k=2, dispatch="global")),
         "context": lambda: plain.clone(max_seq_len=32, context_length=256),
-        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64),
+        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_heads=8, num_kv_heads=2,
+                                    head_dim=16),
+        "wide fp32": lambda: plain.clone(emb_features=64, num_heads=8, num_kv_heads=2, head_dim=16),
+        "sunk depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_heads=8, num_kv_heads=2,
+                                           head_dim=16, num_nextn_predict_layers=1,
+                                           mixer=AttentionMixer(projected_sinks=True)),
         "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
                                            num_nextn_predict_layers=1),
         "biased": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
@@ -140,7 +147,7 @@ def flow_task(kind: str) -> TextGeneration:
     models["priced"] = models["depths"]
     model = models.get(kind, lambda: plain)()
     plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},
-            "wide depths": {},
+            "wide depths": {}, "sunk depths": {},
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
     policy = alternating() if kind == "guided" else Sampling(
@@ -152,10 +159,10 @@ def flow_task(kind: str) -> TextGeneration:
     return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
 
 
-def padded(prompt: Sequence[int]) -> ModelInputs:
-    """`prompt` padded before its first token to a multiple of eight, so lone calls of many lengths compile
+def padded(prompt: Sequence[int], width: int = 8) -> ModelInputs:
+    """`prompt` padded before its first token to a multiple of `width`, so lone calls of many lengths compile
     a program a width."""
-    lead = -len(prompt) % 8
+    lead = -len(prompt) % width
     return ModelInputs(jnp.asarray([[0] * lead + list(prompt)], jnp.int32),
                        {"attention_mask": jnp.asarray([[False] * lead + [True] * len(prompt)])})
 
@@ -169,8 +176,11 @@ def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, impl:
     from dew.nn.kernels import generation
 
     apart = contextlib.nullcontext() if target else generation.chosen(layer_scan="plain")
+    # Every short prompt at one width, which holds its draws past it, but where each launch's meaning runs.
+    task = flow_task(kind)
+    width = 8 if target else min(24, task.model.max_seq_len - 16)
     with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target), apart:
-        return drew(flow_task(kind)(padded(prompt), budget, key=key), budget)
+        return drew(task(padded(prompt, width), budget, key=key), budget)
 
 
 def drew(generation, budget: int) -> tuple[list[int], int, bool]:
@@ -181,11 +191,11 @@ def drew(generation, budget: int) -> tuple[list[int], int, bool]:
 
 
 def kernels_of(target: str | None):
-    """The kernels a flow for a GPU `target` runs, interpreted, over a scanned stack; as they come where
-    None."""
+    """The kernels a flow for a GPU `target` runs as Rime's plugin compiles them for it, each run here as what
+    it states it computes, over a scanned stack; as they come where None."""
     stack = contextlib.ExitStack()
     if target is not None:
-        stack.enter_context(kernels.assumed(target, interpreted=True))
+        stack.enter_context(kernels.assumed(target, rime=True))
         stack.enter_context(kernels.chosen(layer_scan="scanned"))
     return stack
 
@@ -211,10 +221,10 @@ class Flow:
     """Requests through a server: the task (`flow_task`), rounds of requests submitted together, each a prompt
     and its budget, and the server's settings; the mesh its weights lie on (`MESHES`), and whether its prompts
     prefill on two devices of their own (`apart`); its rows' key implementation, the GPU whose kernels it runs
-    interpreted (`kernels_of`), and the kernels `chosen` for its steps. What its mechanisms leave to see:
-    `hits`, the prompt tokens read from pages after each round, or after them all; `idle`, the first steps,
-    which run pieces of prompts and draw nothing; whether its rows outgrow their pool (`preempts`); and,
-    where `prepared` for its prompts, no step of its own compiled."""
+    as Rime's plugin compiles them (`kernels_of`), and the kernels `chosen` for its steps. What its mechanisms
+    leave to see: `hits`, the prompt tokens read from pages after each round, or after them all; `idle`, the
+    first steps, which run pieces of prompts and draw nothing; whether its rows outgrow their pool
+    (`preempts`); and, where `prepared` for its prompts, no step of its own compiled."""
 
     kind: str
     rounds: tuple[tuple[tuple[Sequence[int], int], ...], ...]
@@ -264,6 +274,23 @@ class _Free(Padding):
 def narrowing(server: Server) -> Server:
     """`server`, each smaller step compiling behind the others as its rows first come to it (`_Free`)."""
     server.programs.padding = _Free()
+    return server
+
+
+class _Clocked(Padding):
+    """A server's ledger that keeps the seconds it was given of its steps and no others."""
+
+    def timed(self, step, seconds):
+        pass
+
+
+def clocked(server: Server, drawing: float, prompt: float) -> Server:
+    """`server`, its steps judged by the seconds given of an iteration that only draws and of a prompt's token
+    beside it, whatever a machine's clock reads (`_Clocked`)."""
+    whole = server.sizes.whole
+    server.programs.padding = _Clocked(server.programs.padding.compile_s, {
+        (None, whole): drawing * server.sizes.iterations(None),
+        (AdmittedSize(1, Piece(1)), whole): drawing + prompt})
     return server
 
 

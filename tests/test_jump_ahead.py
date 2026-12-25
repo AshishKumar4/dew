@@ -496,12 +496,15 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
                                     for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
         assert full < context < recurrent, (full, context, recurrent)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
-        plan = planned(cut((context + recurrent) // 2), HYBRID_TEXT)
+        # Closer to `context` than midpoint, past what XLA's tighter-device schedule and dynamic-slice
+        # fusion save relative to `ROOMY` so the start misses while `CONTEXT` still fits.
+        plan = planned(cut(context + (recurrent - context) // 4), HYBRID_TEXT)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
         with pytest.raises(PlanRefused) as refused:
             planned(cut(2 * full - recurrent), HYBRID_TEXT)
     probes = plan["probes"]
-    assert [probe["fits"] for probe in probes] == [False, True], (probes, plan.get("jump"))
+    assert [probe["fits"] for probe in probes] == [False, True], (full, context, recurrent, probes,
+                                                                  plan.get("jump"))
     assert probes[1]["remat"] == CONTEXT and plan["remat"] == CONTEXT, (probes, plan.get("jump"))
     kept = ("narrow", "split", "pipelined", "xla_defaults")
     assert all(probes[1].get(at) == probes[0].get(at) for at in kept), probes

@@ -45,7 +45,6 @@ from dew.inference.banks import (
     banked,
     banked_placement,
     entry_tree,
-    holds_banks,
     in_namespace,
     logical,
     narrowed,
@@ -54,7 +53,7 @@ from dew.inference.banks import (
     without_banks,
 )
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
-from dew.nn.backbones.layer_names import layer_index
+from dew.nn.backbones.layer_names import holds_banks, layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
 from dew.objectives.drawn import held_traced, held_untraced
@@ -137,14 +136,15 @@ def frozen_trees(variables, sites):
 
 
 def unscanned(sites) -> str | None:
-    """Why a host layout cannot hold the stacks `sites` in bank memory, None where it can: a stack whose
-    decoder runs a plain loop, whose layer fetches the compiler hoists together (`resident`)."""
+    """Why a host layout cannot hold the stacks `sites` in bank memory, None where it can: a stack a caller
+    runs as a plain loop (`decoder_stages.banks_scanned`), whose layer fetches the compiler hoists together
+    (`resident`)."""
     loops = [".".join(site.namespace) or "<root>" for site in sites if not site.scanned]
     if not loops:
         return None
-    return (f"{PLAIN_LOOP}; the decoder at {', '.join(loops)} runs a plain loop, whose layer fetches the "
-            "compiler hoists together, so run it scanned, dew.kernels.use(layer_scan='scanned') (and set "
-            "bank_layers to bound a run)")
+    return (f"{PLAIN_LOOP}; the decoder at {', '.join(loops)} runs a plain loop (layer_scan='plain', a "
+            "check's reference arm), whose layer fetches the compiler hoists together, so name no "
+            "layer_scan, under which its banks scan (and set bank_layers to bound a run)")
 
 
 PLAIN_LOOP = "a host layout streams a scanned stack"
@@ -186,7 +186,8 @@ def resident(placement, sites, accelerator):
     per iteration, so the device holds one layer of the bank at a time. A
     plain loop's fetches have no order between them, so the scheduler hoists
     them all to the front and the whole stack lands on the device. That is
-    the memory the layout was asked to avoid, so it is refused by name (`unscanned`)."""
+    the memory the layout was asked to avoid, so a stack a caller runs as a
+    plain loop (`decoder_stages.banks_scanned`) is refused by name (`unscanned`)."""
     refused = unscanned(sites)
     if refused is not None:
         raise ValueError(refused)

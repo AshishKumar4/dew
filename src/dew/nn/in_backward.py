@@ -351,11 +351,14 @@ def _gated_layer(update: Callable, ok: jax.Array, gradient, held, moments):
 
 def _pulled(back: Callable, dx):
     """`back(dx)`, a layer's VJP: its parameters' gradients, the layer below's cotangent and the flowed
-    state's, the cotangent returned only with the gradients formed (`with_gradients_formed`, row 6027), which
-    the update reads at once."""
+    state's, and the gradients' norm and finiteness (`_norms`), the cotangents returned only with the norm
+    formed (`with_gradients_formed`, row 6027), which reads every gradient whole; the update reads them at
+    once. No barrier holds a gradient itself: one widened from a narrow copy's cotangent
+    (`dew.nn.copies.compute_read`) is widened where the norm and the update read it, as a step's update
+    past its backward reads it, where held it was a pass of its own over the matrix, written whole."""
     gradient, dx, dflowed = back(dx)
-    dx, (gradient, dflowed) = with_gradients_formed(dx, (gradient, dflowed))
-    return gradient, dx, dflowed
+    dx, (dflowed, squares, bad) = with_gradients_formed(dx, (dflowed, *_norms(gradient)))
+    return gradient, dx, dflowed, squares, bad
 
 
 def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: Tree | None,
@@ -435,11 +438,10 @@ def scanned_run(path: tuple[str, ...], layer: Callable, weights: Tree, masters: 
             stored = iter([leaf[index] for leaf in kept])
             back = jax.tree_util.tree_unflatten(treedef, [given[slot[0]][slot[1]] if slot is not None
                                                           else next(stored) for slot in slots])
-            gradient, dx, dflowed = _pulled(back, dx)
+            gradient, dx, dflowed, squares, bad = _pulled(back, dx)
             dshared = jax.tree.map(jnp.add, dshared, dflowed)
             held = _sliced(moving, index)
             held_moments = {name: _sliced(tree, index) for name, tree in moments.items()}
-            squares, bad = _norms(gradient)
             moved, moved_moments, bad, tripped = _layer_update(
                 functools.partial(current.update, path, index), finite, tripped, gradient, held,
                 held_moments, bad)

@@ -62,9 +62,11 @@ def test_a_test_the_gate_fails_reports_its_findings_as_a_junit_property(tmp_path
 def test_a_skip_or_a_failure_outside_the_gate_loads_no_gate(tmp_path):
     """The report hook reads a test's GateFailure only where the gate is loaded: a skipped or failed test
     that never imported it loads none, so the files whose tests skip are not keyed on the gate's every
-    change in the test cache (30 of main's 2,204 rows were, 10-29)."""
+    change in the test cache (30 of main's 2,204 rows were, 10-29). Nor does the run's end load Hypothesis,
+    from which none of them drew."""
     site = tmp_path / "test_site.py"
-    site.write_text("import sys\nimport pytest\n\n\n"
+    site.write_text("import atexit\nimport sys\nimport pytest\n\n\n"
+                    "atexit.register(lambda: print('hypothesis' in sys.modules))\n\n\n"
                     "def test_skipped():\n    pytest.skip('not here')\n\n\n"
                     "def test_failed():\n    assert False\n\n\n"
                     "def test_after():\n    assert 'reference_error' not in sys.modules\n")
@@ -72,8 +74,9 @@ def test_a_skip_or_a_failure_outside_the_gate_loads_no_gate(tmp_path):
     tests = Path(__file__).resolve().parent
     path = os.pathsep.join([str(tests), os.environ.get("PYTHONPATH", "")])
     done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-p", "no:cacheprovider",
-                           f"--junitxml={report}", str(site)], cwd=tmp_path,
-                          env={**os.environ, "PYTHONPATH": path})
+                           f"--junitxml={report}", str(site)], cwd=tmp_path, capture_output=True,
+                          text=True, env={**os.environ, "PYTHONPATH": path})
+    assert done.stdout.splitlines()[-1] == "False", done.stdout
     ended = {case.get("name"): [child.tag for child in case]
              for case in ElementTree.parse(report).iter("testcase")}
     assert done.returncode == 1 and ended == {"test_skipped": ["skipped"], "test_failed": ["failure"],

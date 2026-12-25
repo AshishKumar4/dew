@@ -18,12 +18,12 @@ from test_host_placement import HOST_SCAN_SEEDS, VOCAB, pair, stores
 from dew.batch import FROZEN, at_path, freeze, leaves_by_path
 from dew.checkpoints import Checkpoints
 from dew.distributed.host import companion_mesh
-from dew.inference.banks import holds_banks, spread
+from dew.inference.banks import spread
 from dew.lora import LoRA
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, Loop, rowed
-from dew.nn.backbones.layer_names import StoredRow, group_layers
+from dew.nn.backbones.layer_names import StoredRow, group_layers, holds_banks
 from dew.nn.cross_pass import CrossPass
 from dew.nn.host_memory import BankRow
 from dew.nn.kernels import generation

@@ -65,7 +65,9 @@ def main() -> None:
         variables)
     task = TextGeneration(model, variables, None, sampling=Sampling(temperature=0, eos_token_ids=None))
     began = time.perf_counter()
-    server = Server.from_task(task, slots=args.slots, capacity=args.prompt + args.output)
+    # Each round's prompts prefill in one step of their own width (`admission`).
+    server = Server.from_task(task, slots=args.slots, capacity=args.prompt + args.output,
+                              admission=args.slots)
     constructed = time.perf_counter() - began
     widths = sorted({min(server.admission, 1 << bit) for bit in range(server.admission.bit_length())})
     rng = np.random.default_rng(0)

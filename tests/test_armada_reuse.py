@@ -6,6 +6,7 @@ inputs a row is keyed by, which a planner's clean checkout and a task's carried 
 import json
 import os
 import shutil
+import subprocess
 import sys
 import urllib.parse
 from collections.abc import Callable
@@ -240,12 +241,16 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
     (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
     assert planned() == ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
     impact: dict = {}
-    ci.plan(300.0, {}, key_impact=impact)
+    proved: dict = {}
+    ci.plan(300.0, {}, key_impact=impact, proved=proved)
     ordinary = impact["3.12"]
     assert (ordinary["kept"], ordinary["planned"], ordinary["observed"]) == (2, 3, 2)
     assert ordinary["missed_by_file"]["tests/test_c.py"] == 1
     own = {"tests/test_a.py", "tests/test_b.py", "tests/test_c.py"}
     assert own.isdisjoint(ordinary["universal_files"])
+    # The rows it kept, as a lookup of each finds it.
+    assert proved == {f"3.12:{name}": ci.reused("3.12", name, "", ci.shared("3.12"))
+                      for name in ("tests/test_a.py", "tests/test_b.py")}
     rows = armada_task(ci, monkeypatch, verdict)
     assert sorted(row["name"] for row in rows) == ["3.12:tests/test_a.py", "3.12:tests/test_b.py",
                                                    "3.12:tests/test_c.py"]
@@ -587,7 +592,7 @@ def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse
     from armada_support import apart
 
     _, stored, _ = cache_worker
-    # Outer strict Modal worker `DEW_CPU_CLASSES` must be cleared by `apart`/`loaded` so nested
+    # An outer strict worker's `DEW_CPU_CLASSES` must be cleared by `apart`/`loaded` so nested
     # `cached_checkout` tests faking GenuineIntel-6-143 do not inherit an AMD worker's class filter.
     monkeypatch.setenv("DEW_CPU_CLASSES", "AuthenticAMD-25-1")
     apart(monkeypatch)
@@ -719,3 +724,11 @@ def test_site_classes_keeps_eager_cell_draw_cpu_classes_while_site_costs_exclude
         "site": site_id, "cell": "big", "task_start": 0, "task_stop": 8, "before": 5.0, "draws": 80.0,
     }))
     assert ci.planning.site_classes("3.12", file, "test_site") == []
+
+
+def test_the_modules_an_environment_installs_are_owned_as_importlib_tells(ci):
+    """The owners that a row's key names its packages by, read without looking for each of their files, are
+    those `importlib.metadata.packages_distributions` finds by all of them, in its order."""
+    listing = "import importlib.metadata as read, json; print(json.dumps(read.packages_distributions()))"
+    told = subprocess.run([sys.executable, "-c", listing], check=True, capture_output=True)
+    assert ci.run_keys._installed(Path(sys.prefix)) == json.loads(told.stdout)

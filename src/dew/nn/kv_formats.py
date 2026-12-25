@@ -65,7 +65,7 @@ class KVFormat:
 
     def scale_shape(self, code_shape: tuple[int, ...], *, paged: bool) -> tuple[int, ...]:
         """Scale leaf shape for codes of `code_shape`, head-major in both dense and paged layouts so
-        sharding (`serving_kernel.SCALES`), `decode_specs`, writes, gathers, prefix stores, regrouping, and
+        sharding (`serving_kernel.SCALES`), `shard_specs`, writes, gathers, prefix stores, regrouping, and
         restore share one convention:
         - paged (`[heads, pages, page_size, dim]`): `[heads, pages, page_size]` (scalar) or
           `[heads, pages, page_size, dim // block_size]` (block-scaled);
