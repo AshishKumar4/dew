@@ -223,8 +223,8 @@ class KeptParts:
         self.hold(self.caches, shared, cache)
         return cache
 
-    def hold(self, caches: collections.OrderedDict[SharedPart, Variables | None], shared: SharedPart,
-             cache: Variables | None) -> None:
+    def hold[Held](self, caches: collections.OrderedDict[SharedPart, Held], shared: SharedPart,
+                   cache: Held) -> None:
         """Hold `cache`, `shared`'s, latest among `caches`, the least lately read giving way past `most`: the
         caches themselves, or a warm-up's account of the parts its passes leave held (`warmed`)."""
         caches.pop(shared, None)
