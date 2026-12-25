@@ -482,10 +482,10 @@ def _whole_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStru
     return products_work(decomposition, (a, b, jax.ShapeDtypeStruct((2,), offsets.dtype), *rest), **attrs)
 
 
-def _grouped_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
-                       **attrs: AttrInput) -> Work:
+def _grouped_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+                       hook: str | None = None, **attrs: AttrInput) -> Work:
     """`_whole_tgmm_work`, the most its groups take where their sizes are data (a routed bank's)."""
-    return _whole_tgmm_work(decomposition, operands, **attrs)._replace(bounded=True)
+    return _whole_tgmm_work(decomposition, operands, hook=hook, **attrs)._replace(bounded=True)
 
 
 def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
