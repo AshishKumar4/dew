@@ -1026,7 +1026,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     given = {"scale": scale, "layout": layout, "mask": mask, "window_size": window_size, "softcap": softcap,
              "spans": spans, "bias": bias, "fill": fill, "dlse": dlse, "carried": carried,
              "value_dim": value_dim, "heads": heads, "accurate": accurate, "deterministic": deterministic,
-             "uses_pdl": uses_pdl, "reads": reads}
+             "uses_pdl": uses_pdl, "reads": reads, "reached": reached}
     if gate is not None and products:
         _, effective, dgate = attention_surface_delta(q, k, v, dout, out, lse, lse_tail, gate=gate, **given)
         (delta,) = attention_surface_delta(q, k, v, effective, out, lse, lse_tail, dropout=dropout,
