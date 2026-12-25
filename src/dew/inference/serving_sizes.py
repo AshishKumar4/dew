@@ -12,6 +12,7 @@ import functools
 import itertools
 import math
 import operator
+import statistics
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import NamedTuple
 
@@ -51,6 +52,39 @@ class Costs(NamedTuple):
     token: float
 
 
+class Reading(NamedTuple):
+    """What the prompts a step reads cost it past what its rows draw, by their tokens (`Padding.reading`). A
+    drawing step's time is mostly its weights', read once whatever its rows, so the first tokens of a prompt
+    beside it take little more, and the thousandth as long as any."""
+
+    drawing: float
+    """The seconds of a step that only draws."""
+    fed: int
+    """The tokens its rows feed it."""
+    timed: tuple[tuple[int, float], ...]
+    """The tokens each timed step read of prompts, the fewest first, and its seconds past a draw's."""
+
+    @property
+    def token(self) -> float:
+        """The seconds a token takes at the most a timed step computed of them a second, its rows' among
+        them: no step is known to do more."""
+        return min((self.drawing + past) / (self.fed + tokens) for tokens, past in self.timed)
+
+    def past(self, tokens: int) -> float:
+        """The seconds past a draw's of a step that reads `tokens`: as such a step was timed, or else the
+        least they could be, a step of fewer never slower nor any faster than the fastest (`token`), and at
+        most their share between the two timed on either side. So a server tries a step that might cost less,
+        and goes by what it then takes."""
+        fewer, less = max((each for each in self.timed if each[0] <= tokens), default=(0, 0.0))
+        more, longer = min((each for each in self.timed if each[0] >= tokens), default=(0, 0.0))
+        if fewer == tokens:
+            return less
+        if not more:
+            return less + self.token * (tokens - fewer)
+        least = max(less, self.token * (self.fed + tokens) - self.drawing)
+        return min(least, less + (longer - less) * (tokens - fewer) / (more - fewer))
+
+
 @dataclasses.dataclass
 class Padding:
     """What a server's steps spend past what their rows take, by the smaller step that would not, which
@@ -63,7 +97,10 @@ class Padding:
     """The seconds making the last step compiled took, on the slowest process: here, or in the process that
     kept it, where this one only read it (`telemetry.compiles.making`)."""
     took: dict[Step, float] = dataclasses.field(default_factory=dict)
-    """The least seconds each step has run for (`timed`)."""
+    """The seconds each step takes (`timed`)."""
+    recent: dict[Step, collections.deque[float]] = dataclasses.field(
+        default_factory=lambda: collections.defaultdict(lambda: collections.deque(maxlen=9)))
+    """What each step last ran for, a few times of it."""
     spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
     """The seconds each smaller step would have saved at most of those that ran in its place."""
     last: tuple[Step, float] | None = None
@@ -81,9 +118,11 @@ class Padding:
             self.ended = now
 
     def timed(self, step: Step, seconds: float) -> None:
-        """`step` ran for `seconds` on the slowest process, by every process's `last`. The least is its time:
-        a compile on the thread that steps, or a caller's pause between two steps, reads as the step's."""
-        self.took[step] = min(seconds, self.took.get(step, seconds))
+        """`step` ran for `seconds` on the slowest process, by every process's `last`. The median of the last
+        few is its time, the lower of two: a compile on the thread that steps, or a caller's pause between two
+        steps, reads as the step's, and one whose host woke late to the step before it reads short."""
+        self.recent[step].append(seconds)
+        self.took[step] = statistics.median_low(self.recent[step])
 
     def paid(self, ran: Step, smaller: Mapping[Step, float]) -> Step | None:
         """The step to compile now that `ran` ran in place of each of `smaller`, given by the share of its
@@ -97,24 +136,45 @@ class Padding:
         del self.spent[chosen]
         return chosen
 
-    def costs(self, width: int, iterations: int) -> Costs:
-        """What a step takes, by the least seconds each has run for (`took`), an iteration that only draws
-        one of the `iterations` a call of those runs: the line through the steps timed of the most tokens
-        and the fewest, each past the longest that only draws over no more rows and slots than it, as a
-        larger one's seconds say nothing of it, or from no tokens at none where that one takes less. Until
-        two such steps have been timed an iteration is taken to last as long as `width` tokens do."""
+    def _beside(self, iterations: int) -> list[tuple[int, float, float, int]]:
+        """Each step timed that reads prompts beside rows that draw: its prompts' tokens, its seconds past the
+        longest step that only draws over no more rows and slots than it, as a larger one's seconds say
+        nothing of it, an iteration one of the `iterations` a call of those runs; that one's; and the tokens
+        its own rows feed."""
         draws = [(held, seconds / iterations) for (size, held), seconds in self.took.items() if size is None]
         timed = []
         for (size, held), seconds in self.took.items():
             within = [drew for drawn, drew in draws if all(map(operator.le, drawn, held))]
             if size is not None and size.rows and not size.alone and within and seconds > max(within):
-                timed.append((size.rows * size.piece.width, seconds - max(within), max(within)))
-        (read, beside, drawing), (least, sooner, _) = (
-            pick(timed, default=(width, 1.0, 1.0)) for pick in (max, min))
+                timed.append((size.rows * size.piece.width, seconds - max(within), max(within),
+                              held.rows * held.tokens))
+        return timed
+
+    def costs(self, width: int, iterations: int) -> Costs:
+        """What a step takes, an iteration that only draws one of the `iterations` a call of those runs: the
+        line through the steps timed of the most tokens and the fewest (`_beside`), or from no tokens at none
+        where that one takes less. Until two such steps have been timed an iteration is taken to last as long
+        as `width` tokens do."""
+        timed = self._beside(iterations)
+        (read, beside, drawing, _), (least, sooner, _, _) = (
+            pick(timed, default=(width, 1.0, 1.0, 0)) for pick in (max, min))
         token = beside / read
         if least < read:
             token = min(token, max(beside - sooner, 0.0) / (read - least))
         return Costs(drawing, beside - token * read, token)
+
+    def reading(self, width: int, iterations: int) -> Reading:
+        """What the tokens of prompts a step reads cost it, by every step timed that reads any (`_beside`), a
+        draw as long as one beside the most of them. Until one has been timed, an iteration is taken to last
+        as long as `width` tokens do."""
+        timed = self._beside(iterations)
+        if not timed:
+            return Reading(1.0, width, ((width, 1.0),))
+        _, _, drawing, fed = max(timed)
+        least: dict[int, float] = {}
+        for tokens, past, _, _ in timed:
+            least[tokens] = min(past, least.get(tokens, past))
+        return Reading(drawing, fed, tuple(sorted(least.items())))
 
     def waits(self, waiting: int, tokens: int, width: int, iterations: int) -> Callable[[int, int], float]:
         """The seconds the `waiting` prompts, at most `tokens` left to read of each and `width` as a step pads
@@ -143,24 +203,24 @@ class Padding:
         `ends` counts each group's lanes up to each of its prompts' last, the oldest first.
 
         A prompt waits until the step that holds its last lane ends: steps of that count, and one of the least
-        power of two that holds what they leave. A row that draws draws at every step, so it loses each step's
-        own start and the time its empty lanes take: the prompts' tokens cost it as much however they are
-        laid. So beside many rows a prompt of five lanes goes in a step of four and one in the next; alone it
-        goes in a step of eight, three of them empty."""
-        costs, last = self.costs(width, iterations), [np.asarray(group) for group in ends]
+        power of two that holds what they leave. A row that draws draws at every step, so it loses what each
+        takes past a draw (`reading`). So beside many rows a prompt goes a few lanes a step, where those cost
+        less each than all at once, and in no lane it leaves empty; alone it goes in as few steps as end it
+        soonest."""
+        reading, last = self.reading(width, iterations), [np.asarray(group) for group in ends]
         waiting = max(int(group[-1]) for group in last)
 
         def lose(lanes: int, padded: int) -> float:
             def step(count: int) -> float:
-                return costs.drawing + costs.start + count * padded * costs.token
+                return reading.drawing + reading.past(count * padded)
 
             whole = max(1, waiting // lanes)
             left = max(0, waiting - whole * lanes)
             least = 1 << (left - 1).bit_length() if left else 0
             waits = sum(float(np.where(group <= whole * lanes, -(-group // lanes) * step(lanes),
                                        whole * step(lanes) + step(least)).sum()) for group in last)
-            empty = max(0, lanes - waiting) + least - left
-            return waits + drawing * ((whole + bool(left)) * costs.start + empty * padded * costs.token)
+            past = whole * reading.past(lanes * padded) + (reading.past(least * padded) if left else 0.0)
+            return waits + drawing * past
 
         return lose
 
