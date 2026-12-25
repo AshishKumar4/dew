@@ -361,12 +361,15 @@ class Reading(MemoryFileSystem):
         return Counted(opened.getvalue())
 
 
-def test_a_whole_shuffle_of_a_parquet_store_read_by_index_reads_each_row_group_once():
+@pytest.mark.parametrize("budget", [1, 64], ids=["a 1 MiB budget", "a 64 MiB budget"])
+def test_a_whole_shuffle_of_a_parquet_store_read_by_index_reads_each_row_group_once(budget):
     """A Parquet store read by index in a whole shuffle (`shuffle(seed=)`), nearly every record from a row
-    group other than its predecessor's, reads its files' bytes about once over a pass: its process keeps the
-    tables it decoded, the least lately read giving way past its share of memory (`files._HeldTables`),
-    where it kept one and decoded nearly every record's row group again (row 16800: 81 row groups for 90
-    shuffled conversations)."""
+    group other than its predecessor's, reads its files' bytes about once over a pass where its loading's
+    memory budget (`Loading.ram_budget_mb`, its tables' share `Loading.tables_share`) holds their tables:
+    its process keeps the tables it decoded, the least lately read giving way past that share
+    (`files._HeldTables`), where it kept one and decoded nearly every record's row group again (row 16800:
+    81 row groups for 90 shuffled conversations); a budget holding a third of them reads them again, the
+    budget its loading states and no other (its train's review: a worker's share ignored it)."""
     fsspec.register_implementation("reading", Reading, clobber=True)
     root = Store(f"reading://parquet-files-shuffled-{uuid4().hex}")
     blobs, stored = np.random.default_rng(16800), 0
@@ -378,8 +381,10 @@ def test_a_whole_shuffle_of_a_parquet_store_read_by_index_reads_each_row_group_o
         stored += len(payload)
         root.child(f"part-{number:02d}.parquet").write(payload)
     Reading.read.clear()
+    loading = Loading(workers=0, threads=1, read_buffer=1, worker_buffer=1, ram_budget_mb=budget)
     data = compile(Pipeline(Files(root.url, format="parquet")).shuffle(seed=0).batch(ROWS), read="indexed",
-                   loading=READ)
+                   loading=loading)
     seen = ids(itertools.islice(data.train(DataPartition()), FILES * GROUPS))
     assert sorted(seen) == list(range(FILES * GROUPS * ROWS))
-    assert sum(Reading.read.values()) < 2 * stored, (sum(Reading.read.values()), stored)
+    read = sum(Reading.read.values())
+    assert (read < 2 * stored) == (budget * 2**20 > stored), (read, stored)

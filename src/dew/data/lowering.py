@@ -75,7 +75,7 @@ from dew.data.completion import (
     released,
     released_in_place,
 )
-from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
+from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, hold_tables, started_worker
 from dew.data.dataset import (
     SHARED_BYTES,
     DataPartition,
@@ -2022,11 +2022,13 @@ class _Build:
             options = gx.DatasetOptions(min_shm_size=SHARED_BYTES)
             mirrored = WorkerMirrors(_as_iter(rows, self.loading))
             absl_flags_parsed()
+            # Each worker its share of the read's memory for decoded tables, among its pool's workers.
+            tables = self.loading.tables_share(self.pool.count if self.pool is not None else stage.count)
             rows = gx.WithOptionsIterDataset(mirrored, options).mp_prefetch(
                 pygrain.MultiprocessingOptions(
                     num_workers=stage.count, per_worker_buffer_size=stage.buffer
                 ),
-                worker_init_fn=started_worker,
+                worker_init_fn=functools.partial(started_worker, tables=tables),
             )
         elif isinstance(stage, Native):
             # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
@@ -2363,6 +2365,9 @@ class _Build:
         if self.loading.workers and self.pool is None and _at(pipeline.stages, Workers) is None:
             workers = Workers(self.loading.worker_count, self.loading.ahead)
             stages.append((len(pipeline.stages), workers))
+        elif not self.loading.workers and self.pool is None and _at(pipeline.stages, Workers) is None:
+            # Read in this process: its whole budget for the decoded tables it reads by index.
+            hold_tables(self.loading.tables_share(1))
         for at, stage in stages:
             # A pooled read's workers read before its batch (`pooled`).
             if not isinstance(stage, MapBatch) and not (isinstance(stage, Workers) and self.pool is not None):

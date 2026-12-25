@@ -140,19 +140,25 @@ def absl_flags_parsed() -> None:
         flags.FLAGS.mark_as_parsed()
 
 
-READERS = 1
-"""The processes reading a loader's records on this host beside one another: a Grain worker's count of its
-pool (`started_worker`), one in a process that reads its records itself. What a read's per-process holdings
-are shared by (`dew.data.sources.files._HeldTables`)."""
+TABLES: int | None = None
+"""The bytes of decoded tables this process keeps of the sources it reads by index
+(`dew.data.sources.files._HeldTables`): its share of its read's memory budget (`Loading.tables_share`), handed
+a Grain worker as its parent sized it (`started_worker`) and set by a read in its own process as it opens
+(`hold_tables`); None where no read set it."""
 
 
-def started_worker(index: int, count: int) -> None:
-    """A Grain worker's start (`worker_init_fn`, handed its index and its pool's `count`): Abseil's flags
-    parsed (`absl_flags_parsed`), the readers beside it (`READERS`), and its end tied to its parent's
-    (`dies_with_parent`)."""
-    global READERS
+def hold_tables(tables: int) -> None:
+    """This process keeps `tables` bytes of decoded tables (`TABLES`)."""
+    global TABLES
+    TABLES = tables
+
+
+def started_worker(index: int, count: int, *, tables: int) -> None:
+    """A Grain worker's start (`worker_init_fn`, handed its index and its pool's `count`, and the `tables`
+    bytes its parent's read gives it, `functools.partial`): Abseil's flags parsed (`absl_flags_parsed`), its
+    tables' share held (`hold_tables`), and its end tied to its parent's (`dies_with_parent`)."""
     absl_flags_parsed()
-    READERS = count
+    hold_tables(tables)
     dies_with_parent(index, count)
 
 
