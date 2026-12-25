@@ -31,7 +31,7 @@ from typing_extensions import TypeIs
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
 from dew.batch import FROZEN, Variables, merge, part, sows_appended
-from dew.mesh import STAGE_AXIS, LayoutRefused, logical_spec, row_axes
+from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.protocols import StagedStacks, fixed_remat
@@ -63,12 +63,12 @@ from ..residuals import RESIDUALS, with_gathered
 from ..scoped import applied_in_scope, staged_scan
 from ..sharding import (
     constrained,
+    layered_parts,
     microbatched,
     microbatches,
     pipeline_stage,
     pipeline_stages,
-    placed_back,
-    residual_axes,
+    residual_carry,
     scanned_run,
     tied_at_layer,
     weights_apart,
@@ -557,6 +557,11 @@ class Loop:
     recompute, are taken implicitly, exit and read their parameters gathered, none of which makes the
     parameters mean another thing, so a resume compares none of them
     (`dew.training.startup.computation_differs`)."""
+
+    @property
+    def planned_read(self) -> bool:
+        """Whether a training step's plan chooses its block's read (`gathered` unstated, False)."""
+        return self.gathered is False
 
     @property
     def checkpoints(self) -> bool:
@@ -1056,9 +1061,9 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 run, run.specs if periodic else (specs[first],), train=train, decode=decode,
                 fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
-            # and the call's metadata alone (`_updated_in_backward`).
-            x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
-                                     first=first, period=len(run.specs) if periodic else 1)
+            # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
+            x = _updated_in_backward(run, residual_carry(x), attention_metadata=attention_metadata,
+                                     remat=remat, first=first, period=len(run.specs) if periodic else 1)
         elif len(runs) == 1 and _spans_alone(prior_bank, run, x, periodic=periodic, train=train,
                                              decode=decode, fetching=fetching, store=store, inputs=inputs):
             kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
@@ -1070,11 +1075,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
-            # Its carry as each layer returns it, placed as the residual stream is (`residual_axes`) over the
-            # mesh's Explicit axes too (`placed_back`): the scan holds its carry's type fixed, and on a mesh
-            # whose Explicit axes split the positions the stack's input arrives as its tokens lay, unsplit,
-            # where its layers return it split.
-            x = placed_back(logical_spec(residual_axes(x), x.shape), x)
+            x = residual_carry(x)
             with scanned_run(run.path, first, len(run.specs) if periodic else 1):
                 carry = SpanCarry(x, prior_bank.state) if isinstance(prior_bank, SpanReads) else x
                 x = _scanned_run(run, carry, stepped, store, inputs, count=count, periodic=periodic,
@@ -2231,17 +2232,16 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
 
     `model` is the module whose variables `view` stacks, and `stage(model)`
     builds the module one stage runs, named `stages`: a decoder's
-    `PipelineStage`, a stack of blocks' `BlockStage`. It is called on a
-    microbatch, its slice of `layered`, the inputs held by row and by layer
-    (a decoder's per-layer inputs, the layer at axis 2), and its rows of
-    `rows`, the inputs held by row alone (an attention's metadata, a
+    `PipelineStage`, a stack of blocks' `BlockStage`. It is called on a microbatch, its slice of
+    `layered`, the inputs held by row and by layer (a decoder's per-layer inputs, the layer at axis 2:
+    `layered_parts`), and its rows of `rows`, the inputs held by row alone (an attention's metadata, a
     diffusion model's conditioning).
     """
     stages, count, batch_axis = view.stages, view.microbatches, view.batch_axis
     per_stage = view.per_stage
     micro = functools.partial(microbatched, count=count)
     x = micro(x, batch_axis)
-    inputs = None if layered is None else jax.tree.map(lambda value: micro(value, 0), layered)
+    inputs = None if layered is None else jax.tree.map(lambda value: layered_parts(value, count), layered)
     # A watched summary's real positions are held by row, each stage reading its microbatch's
     # (`watched_positions`).
     held = jax.tree.map(lambda value: micro(value, 0), (rows, current_positions()))

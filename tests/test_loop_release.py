@@ -40,7 +40,9 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     """A loaded decoder looped by residual reads saves as its family's release plus its loop (its section in
     the config, its own parameters in float32 beside the decoder's weights); the release loads back as the
     looped decoder, which exports the saved tensors byte for byte and scores as the decoder that saved it,
-    and a weight push's publication (`NCCLPush`'s) holds every one of the loop's tensors as saved."""
+    and a weight push's publication (`NCCLPush`'s, `SafetensorsReload`'s) holds every one of the loop's
+    tensors as saved, whether it serves float32 or its default bfloat16, which rounds none of the loop's
+    drawn float32 weights before the release writes them in float32 (row 19901)."""
     from dew.inference.rollouts import _published
 
     looped = _looped(Pretrained.load(FIXTURE, dtype="float32"))
@@ -63,10 +65,11 @@ def test_a_residual_read_loop_saves_loads_back_and_pushes_whole(tmp_path):
     np.testing.assert_array_equal(np.asarray(loaded.model.apply(loaded.variables, ids)),
                                   np.asarray(looped.model.apply(looped.variables, ids)))
 
-    pushed = _published(looped, looped.variables, jnp.dtype(jnp.float32)).export()
-    for name in own:
-        np.testing.assert_array_equal(np.asarray(pushed[name]).view(np.uint8),
-                                      np.asarray(saved[name]).view(np.uint8), err_msg=name)
+    for served in (jnp.float32, jnp.bfloat16):
+        pushed = _published(looped, looped.variables, jnp.dtype(served)).export()
+        for name in own:
+            np.testing.assert_array_equal(np.asarray(pushed[name]).view(np.uint8),
+                                          np.asarray(saved[name]).view(np.uint8), err_msg=f"{served} {name}")
 
     # A release missing one of its loop's tensors is refused as it loads, not at its first call.
     from safetensors.numpy import save_file

@@ -1,6 +1,8 @@
 """Decode step attention: grouped-query routing onto Rime's attention, reference arithmetic fallbacks,
 tensor-axis sharding, and GPU-tier decode/flash/cuDNN parity cells."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -162,28 +164,90 @@ def test_a_grouped_query_in_its_own_layout_reaches_rime():
 
 
 def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kernel_would_run():
-    """Reference-only softmax/precision options fall back cleanly from decode kernel with key starts."""
+    """A decode step the decode kernel takes no launch of falls back whole: one of reference-only softmax or
+    precision options, and one on fp32 heads, whose launch reads neither key starts nor values within the
+    keys (each raised as it was traced, on a GPU whose fp32 decodes are Rime's)."""
+    from dew.nn.attention import KeyColumns, resolve_implementation
     from dew.nn.kernels.generation import assumed
 
     lengths, starts = jnp.asarray([2, 40, 64], jnp.int32), jnp.asarray([1, 8, 0], jnp.int32)
     keys = jnp.arange(64)
-    kept = ((keys >= starts[:, None]) & (keys < lengths[:, None]))[:, None, None, :]
     draw = normal_drawn(6, (3, 1, 4, 16), (3, 64, 2, 16), (3, 64, 2, 16))
-    for label, options in (("softmax", {"force_fp32_for_softmax": False}),
-                           ("precision", {"precision": (jax.lax.Precision.HIGHEST,
-                                                        jax.lax.Precision.DEFAULT)})):
-        def by_starts(q, k, v, opts=options):
-            with assumed("sm80"):
-                return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths,
-                                                    key_value_seq_starts=starts, **opts)
+    highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT)
+    for label, target, columns, options in (("softmax", "sm80", None, {"force_fp32_for_softmax": False}),
+                                            ("precision", "sm80", None, {"precision": highest}),
+                                            ("fp32 starts", "sm100", None, {}),
+                                            ("fp32 values within keys", "sm100", 8, {})):
+        first = starts if columns is None else jnp.zeros_like(starts)
+        kept = ((keys >= first[:, None]) & (keys < lengths[:, None]))[:, None, None, :]
 
-        def by_mask(q, k, v, opts=options):
-            with assumed("sm80"):
-                return scaled_dot_product_attention(q, k, v, mask=kept, **opts)
+        def by_lengths(q, k, v, target=target, columns=columns, opts=options):
+            with assumed(target):
+                return scaled_dot_product_attention(
+                    q, k, v if columns is None else KeyColumns(columns), key_value_seq_lengths=lengths,
+                    key_value_seq_starts=starts if columns is None else None, **opts)
 
-        assert_as_exact(by_starts, by_mask, draw, f"starts under reference arithmetic ({label})", seeds=8,
-                        truth_fn=lambda q, k, v: scaled_dot_product_attention(q, k, v, mask=kept,
-                                                                              implementation="reference"))
+        def by_mask(q, k, v, target=target, columns=columns, opts=options, kept=kept, **named):
+            with assumed(target):
+                return scaled_dot_product_attention(q, k, v if columns is None else k[..., :columns],
+                                                    mask=kept, **opts, **named)
+
+        assert_as_exact(by_lengths, by_mask, draw, f"a decode of whole fallback ({label})", seeds=8,
+                        truth_fn=functools.partial(by_mask, opts={}, implementation="reference"))
+    # The same fp32 heads by their lengths alone, each value an operand of its own, are that kernel's.
+    query, key, value = draw(0)
+    with assumed("sm100"):
+        route = resolve_implementation("auto", query, key, value=value, key_value_seq_lengths=lengths)
+    assert route.kernel == "rime", route
+
+
+def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
+    """A decode step whose sinks are each query's own (`[B, T, H]`, a projected sink's), on an H100: Rime's
+    decode takes it, its launch folding them a query at a time (`composites.attention_decode_direct`'s
+    `sinks`), and it computes as the reference path does (check 1)."""
+    from dew.nn.attention import resolve_implementation
+    from dew.nn.kernels.generation import assumed
+    from dew.nn.kernels.lowered import kernel_calls
+
+    lengths = jnp.asarray([3, 40, 64], jnp.int32)
+    draw = normal_drawn(19, (3, 1, 4, 64), (3, 64, 2, 64), (3, 64, 2, 64), (3, 1, 4), dtype=jnp.bfloat16)
+
+    def decoded(query, key, value, sinks, **named):
+        with assumed("sm90"):
+            return scaled_dot_product_attention(query, key, value, sinks=sinks, key_value_seq_lengths=lengths,
+                                                **named)
+
+    query, key, value, sinks = draw(0)
+    with assumed("sm90"):
+        route = resolve_implementation("auto", query, key, value=value, sinks=sinks,
+                                       key_value_seq_lengths=lengths)
+        lowered = jax.jit(decoded).trace(query, key, value, sinks).lower(lowering_platforms=("cuda",))
+    assert route.kernel == "rime", route
+    launched = {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert any("decode" in name for name in launched), launched
+    assert_as_exact(decoded, functools.partial(decoded, implementation="reference"), draw,
+                    "a decode of each query's own sinks", seeds=8)
+
+
+@pytest.mark.parametrize("heads, kv_heads", [(32, 8), (48, 4), (36, 2)])
+def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
+    """The queries a serving step's work list gives an item (`decode_tile`), at the heads of a key head the
+    launch's tile packs, are the tile's rows, whether the heads over a key head are a power of two or not: 36
+    over 2 took items of 7 queries where a tile holds 64. On the vector kernels, which an fp32 step takes, an
+    item holds a row's every query, fewer than the heads over a key head included."""
+    import rime
+
+    from dew._rime.rows_dispatch import target_sm
+    from dew.nn.attention_rime import decode_tile
+    from dew.nn.kernels.generation import assumed
+
+    with assumed("sm90"):
+        sm = target_sm()
+    plan = rime.codegen_plan_attention_launch(sm, 1, 256, 1024, heads, kv_heads, 128, value_dim=128,
+                                              kind="decode_direct", dtype="bfloat16", mask="full")
+    item = decode_tile(sm, 256, 1024, heads, kv_heads, 128, 128, "bfloat16", 0, softcap=False, sinks=False)
+    assert item * plan["gqa_group_tile"] == plan["block_q"], (item, plan)
+    assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0, softcap=False, sinks=False) == 2
 
 
 @pytest.mark.mesh(devices=2)

@@ -243,6 +243,9 @@ class Row:
     writing: tuple[bytes, ...] = ()
     """The hashes of the full prompt pages the row writes that no page names yet (`Pages.reserve`),
     which a prompt sharing them waits for until the row publishes them or ends."""
+    leaving: tuple[bytes, ...] = ()
+    """The hashes of the pages after which the row has still to leave its state (`snapshots`), which a prompt
+    sharing them waits for (`Pages.leaving`)."""
     adapter: int = -1
     """The row's adapter of an adapter set's model, its place in the set's names (`dew.lora.AdapterSet`),
     -1 for the base model alone."""
@@ -512,13 +515,18 @@ class PagedRows:
         """Whether a shared prefix is read with the state its prompt left (`check`)."""
         return self.pages[0].states is not None
 
-    def boundaries(self, row: Row, size: int) -> tuple[int, ...]:
-        """The page boundaries past the row's shared prefix after which its state is kept: its deepest
-        shareable one, the pages before its last token, and every `every` pages below it."""
-        deepest = self.pages[row.group].whole(len(row.prompt) - 1)
-        kept = {page * size for page in {deepest, *(range(self.every, deepest, self.every) if self.every
-                                                     else ())}}
-        return tuple(sorted(boundary for boundary in kept if boundary > row.prefilled))
+    def boundaries(self, row: Row, part: Pages | None = None) -> tuple[int, ...]:
+        """The page boundaries past the row's shared prefix after which its state is kept, where the pool's
+        rows keep states: its deepest shareable one, the pages before its last token; every `every` pages;
+        and in `part`, the group's that seats it, where it parts from the prompts before it there
+        (`Pages.parting`), which later ones will as well. None names no group: those alone that hold whatever
+        each has read, which every process of a pool says alike of a prompt (`Server.prepare`)."""
+        if not self.stateful:
+            return ()
+        size, deepest = self.pages[0].size, self.pages[0].whole(len(row.prompt) - 1)
+        kept = {deepest, *(range(self.every, deepest, self.every) if self.every else ()),
+                *(() if part is None else (part.parting(row.prompt, row.salt),))}
+        return tuple(sorted(page * size for page in kept if page * size > row.prefilled))
 
     def refuse(self, length: int, budget: int) -> None:
         needed = self.needed(written_slots(length, budget))
@@ -648,8 +656,10 @@ class PagedRows:
                     row.restore = None if entry is None else group * self.states + entry
                     row.ran = 0 if entry is None else row.prefilled
                     row.group = group
-                    if part.states is not None:
-                        row.snapshots = self.boundaries(row, part.size)
+                    row.snapshots = self.boundaries(row, part)
+                    names = part.names(row.prompt, max(row.snapshots, default=0) // part.size, salt)
+                    row.leaving = tuple(names[end // part.size - 1] for end in row.snapshots)
+                    part.leaving(row.leaving)
                     break
             else:
                 if open_groups:
@@ -674,8 +684,14 @@ class PagedRows:
     def prefilled(self, row: Row) -> None:
         """The row's prompt keys are written by the step this admission joins: its pages are shared."""
         self.pages[row.group].publish(row.prompt, row.pages, row.salt, session=row.session)
+        self._ended(row)
+
+    def _ended(self, row: Row) -> None:
+        """`row` prefills no more: no prompt waits for the pages it was to write, nor for a state it was to
+        leave, which a piece that ran past its boundary (`piece_end`'s `spans`) left none of."""
         self.pages[row.group].written(row.writing)
-        row.writing = ()
+        self.pages[row.group].left(row.leaving)
+        row.writing = row.leaving = ()
 
     def finished(self, row: Row, history: np.ndarray) -> int | None:
         """A finished row's `history` (its prompt and every draw its cache holds) named for a later prompt
@@ -683,12 +699,12 @@ class PagedRows:
         (`Pages.publish`); and the `States` entry, global over the groups, that keeps its state at that end
         where rows hold state beside pages and the history ends at a page's end (`kept`'s), a page's prefix
         hash naming it; None where none does. A history
-        gives way to every prompt's prefix (`Pages.publish`'s and `States.take`'s `transient`): it takes room
+        gives way to every prompt's prefix (`Pages.publish`, `States.take`'s `transient`): it takes room
         no prefix holds, so a pool that serves no conversation keeps the prefixes it kept. A live session's
         next request goes on from it, so its pages are the session's own, as its prompt's are."""
         part = self.pages[row.group]
         # Named to give way first: a history keeps no page or state any prompt's prefix would.
-        part.publish(history, row.pages, row.salt, transient=row.session is None, session=row.session)
+        part.publish(history, row.pages, row.salt, history=True, session=row.session)
         pages = part.whole(len(history))
         if part.states is None or not pages or pages * part.size != len(history):
             return None
@@ -713,10 +729,8 @@ class PagedRows:
     def release(self, row: Row) -> None:
         """Take back the pages of `row`, which ended, was withdrawn or is to be seated again: its session had
         a request running until now."""
-        part = self.pages[row.group]
-        part.written(row.writing)
-        row.writing = ()
-        part.release(row.pages)
+        self._ended(row)
+        self.pages[row.group].release(row.pages)
         self.sessions.seen(row.session, time.perf_counter())
 
     def kept(self, row: Row) -> int | None:
@@ -726,7 +740,11 @@ class PagedRows:
         part = self.pages[row.group]
         if part.states is None:
             return None
-        entry = part.states.take(part.names(row.prompt, row.prefilled // part.size, row.salt)[-1])
+        digest = part.names(row.prompt, row.prefilled // part.size, row.salt)[-1]
+        entry = part.states.take(digest)
+        # The next prompt that shares it starts from it, or computes it where no entry had room.
+        part.left([digest])
+        row.leaving = tuple(each for each in row.leaving if each != digest)
         return None if entry is None else row.group * self.states + entry
 
     def withdrawn(self) -> set[int]:

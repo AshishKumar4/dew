@@ -26,7 +26,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew import _cache, _records, communicators
-from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
+from dew._devices import RIME_PLATFORMS, deviceless, run_flag, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 from dew.telemetry import hlo
@@ -737,6 +737,12 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     devices = target_devices(lowered)
     if devices is None:
         return options
+    from dew.nn.kernels import options as kernel_options
+
+    if kernel_options.rime_rewriter_disabled() and run_flag(kernel_options.DISABLED_PASSES) is None:
+        options = kernel_options.merged(
+            options, {kernel_options.DISABLED_PASSES: kernel_options.RIME_REWRITER_PASS}
+        )
     device = next(iter(devices))
     if (xla_flag("xla_gpu_enable_triton_gemm") is None
             and triton_wrong(lowered, generation.device_target(device))):

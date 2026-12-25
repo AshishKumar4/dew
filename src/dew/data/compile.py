@@ -102,7 +102,6 @@ from dew.data.lowering import (
     _Present,
     _repeated,
     _split_spans,
-    _workers,
     cache_prefix,
     worker_stage,
 )
@@ -1856,7 +1855,7 @@ def _training_plan(
         raise ValueError(f"an elastic read's {partition.count} shares each read its whole order, which this "
                          "pipeline's volatile source can read differently on each; persist its bytes first "
                          "(`Pipeline.cache`), or read it without `.elastic()`")
-    workers = (_workers(pipeline, build.loading)
+    workers = (worker_stage(pipeline, build.loading).count
                or any(isinstance(stage, Workers) and stage.count for stage in _steps(pipeline)))
     if plan.volatile and build.elastic and build.read == "streamed" and workers:
         # Each loading worker reads an elastic stream whole and keeps its groups by their place in it
@@ -1889,7 +1888,7 @@ def _training_plan(
             "shares": partition.count,
             "share": partition.index,
             # A read in its inputs' order in any count of workers (`_Build.in_order`) names none.
-            **({} if build.in_order else {"workers": _workers(pipeline, build.loading)}),
+            **({} if build.in_order else {"workers": worker_stage(pipeline, build.loading).count}),
             "row_multiple": partition.row_multiple,
             "cycle_lengths": [
                 stage.cycle_length for stage in _steps(pipeline) if isinstance(stage, Interleave)

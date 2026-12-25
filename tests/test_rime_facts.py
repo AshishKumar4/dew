@@ -588,6 +588,7 @@ def test_a_code_digest_covers_the_rime_names_it_takes(monkeypatch) -> None:
     from dew import _code
     from dew.algebra.stored import DERIVING
 
+    monkeypatch.delenv("DEW_CODE_ID", raising=False)
     targets_mods = _code.closure("dew.nn.kernels.targets")[0]
     stored_mods = [
         m

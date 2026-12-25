@@ -51,12 +51,17 @@ def chunk_table(lengths, chunk_len: int, overlap: int) -> tuple[np.ndarray, np.n
     each chunk becomes its own segment of the window, which keeps attention inside the chunk and
     RoPE running from the chunk's own 0. A document of `chunk_len` tokens or fewer is one chunk; a
     document of no tokens is no chunks."""
-    lengths = np.asarray(lengths, np.int64)
-    stride = chunk_len - overlap
-    counts = np.where(lengths > 0, -(-np.maximum(lengths - overlap, 1) // stride), 0)
+    counts = chunk_counts(lengths, chunk_len, overlap)
     documents = np.repeat(np.arange(len(counts), dtype=np.int64), counts)
     first = np.repeat(np.cumsum(counts) - counts, counts)
-    return documents, (np.arange(len(documents), dtype=np.int64) - first) * stride
+    return documents, (np.arange(len(documents), dtype=np.int64) - first) * (chunk_len - overlap)
+
+
+def chunk_counts(lengths, chunk_len: int, overlap: int) -> np.ndarray:
+    """How many chunks `chunk_table` cuts each document of `lengths` into, an int64 array of their shape (a
+    0-d one for one length): none for a document of no tokens."""
+    lengths = np.asarray(lengths, np.int64)
+    return np.where(lengths > 0, -(-np.maximum(lengths - overlap, 1) // (chunk_len - overlap)), 0)
 
 
 def chunk_lengths(lengths, chunk_len: int, overlap: int) -> np.ndarray:
@@ -121,6 +126,8 @@ class PackedWindows:
         self.positions = {key: np.zeros((bins, lengths[key]), np.int32) for key in paired}
         self.filled = {key: [0] * bins for key in lengths}
         self.held = [0] * bins
+        # Every place a document's entries take in a window, sliced for each document (`positions`).
+        self._places = np.arange(max(lengths.values(), default=0), dtype=np.int32)
 
     def add(self, window: int, document: Batch) -> None:
         """`document` laid after what window `window` holds."""
@@ -146,7 +153,7 @@ class PackedWindows:
             row[start:end] = value
             if key in self.segment_ids:
                 self.segment_ids[key][window, start:end] = self.held[window]
-                self.positions[key][window, start:end] = np.arange(end - start, dtype=np.int32)
+                self.positions[key][window, start:end] = self._places[:count]
 
     def windows(self) -> list[Batch]:
         """Every window that holds a document, in order: the first ones, since an empty window takes

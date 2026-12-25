@@ -682,6 +682,14 @@ class Applied:
     the model's order, the walk taking them from the top), -1 for none: the layers above it moved, it and
     those below took a zero gradient (`dew.nn.in_backward.gated`), which a run's log names."""
 
+    def apart(self, gradient: Variables) -> Variables:
+        """`gradient` without the runs' leaves, the zeros that hold their places (`split_planned`): what the
+        step's norm reads of it beside the runs' own (`sumsq`), which a sum over the zeros would write whole
+        and read again for nothing (a scanned decoder's stacks of zeros at its peak)."""
+        handled = {path for path, _ in jax.tree_util.tree_leaves_with_path(self.params)}
+        return jax.tree_util.tree_map_with_path(lambda path, leaf: None if path in handled else leaf,
+                                                gradient)
+
     def onto(self, state: TrainState) -> TrainState:
         """`state` with the runs' new parameters and moments in place of theirs."""
         params = state.variables["params"]
@@ -1567,12 +1575,13 @@ class Transaction:
         # The gradient's global norm, which the run logs and a clip reads, and its finiteness by it: a value
         # not finite anywhere makes the norm so, with no pass of its own. Each leaf widened as the optimizer
         # reads it, in the sum's own read.
-        norm = global_norm(jax.tree.map(lying(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype))), native))
+        # The runs that updated in their backward hold no gradient here (zeros where theirs would be): their
+        # norm and finiteness come from the backward that read them (`Applied`).
+        formed = native if applied is None else applied.apart(native)
+        norm = global_norm(jax.tree.map(lying(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype))), formed))
         norm = norm.astype(at_least_fp32(norm.dtype))
         native_finite = jnp.isfinite(norm)
         if applied is not None:
-            # The runs that updated in their backward hold no gradient here (zeros where theirs would be):
-            # their norm and finiteness come from the backward that read them (`Applied`).
             norm = jnp.sqrt(jnp.square(norm) + applied.sumsq.astype(norm.dtype))
             # The whole gradient's norm finite, as the rest's is read, besides each run's own count.
             native_finite = native_finite & (applied.nonfinite == 0) & jnp.isfinite(norm)

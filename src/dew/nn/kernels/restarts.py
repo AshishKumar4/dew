@@ -39,6 +39,7 @@ from dew import _builds, _cache, _code, _facts, _records, _stated
 from dew._facts import Facts
 from dew._files import is_uri
 from dew._stated import HeldTraceback, Unestablished
+from dew.telemetry.compiles import Took
 
 from . import generation, tuning
 from .templates import refusals
@@ -543,6 +544,8 @@ class Restart:
         default_factory=list)
     """Each lowering made here through an exported call (`lowered`), the program it calls and its results'
     tree."""
+    made: Took | None = None
+    """What making the program took the process that kept it, once read here (`found`)."""
 
     @property
     def name(self) -> str:
@@ -608,10 +611,7 @@ class Restart:
         """The call's program as an earlier process traced it: lowered, the launches refused here, those its
         own were refused as it was traced among them, and the facts it read; None where none is kept, or
         where one of its processes holds another or none."""
-        held = self._held()
-        if _agreeing(self.processes) and not self._agreed(held):
-            return None
-        if held is None:
+        if (held := self.read()) is None:
             return None
         # Each config its own launches were refused as it was traced, of the same kernels on the same device.
         refusals.refuse([(launch, *entry) for launch, refused in held.record["refused"]
@@ -619,11 +619,18 @@ class Restart:
         exported = jax.export.deserialize(bytearray(held.written))
         lowered = self._called(exported, _rebuilt(held.record["tree"]))
         _log.info("%s runs as an earlier process traced it", self.program.called)
+        self.made = Took(*held.record["took"])
         asked = [*((name, question) for name, question, _ in held.record["facts"]),
                  *((_REFUSALS, tuning.encoded(((launch,), ()))) for launch, _ in held.record["refused"])]
         return lowered, refusals._snapshot(), {
             (name, tuning.decoded(question)): (_asks(name, question), _asks(name, question)())
             for name, question in asked}
+
+    def read(self) -> _Held | None:
+        """What is kept of the call, by every one of its processes alike; None where none is, or where one of
+        them holds another or none."""
+        held = self._held()
+        return held if not _agreeing(self.processes) or self._agreed(held) else None
 
     def shapes[Tree](self, evaluated: Callable[[], Tree]) -> Tree:
         """The shapes `evaluated` states of the call's results, as an earlier process kept them where one did:
@@ -646,6 +653,8 @@ class Restart:
         """`traced`, this call's trace, lowered through the program the next process calls; as it is where the
         call has no name (`key`), or JAX exports no such program or would write a result without what its type
         says of a Python scalar's (`weak_type`)."""
+        # Made here, whatever an earlier process's program it was to run in place of took.
+        self.made = None
         if not self.key or any(leaf.weak_type for leaf in jax.tree.leaves(traced.out_info)):
             return traced.lower()
         outputs, split = jax.tree.structure(traced.out_info), self.program._arguments
@@ -674,17 +683,18 @@ class Restart:
         self.exported.append((self._called(exported, tree), exported, filed))
         return self.exported[-1][0]
 
-    def keep(self, accepted: jax.stages.Lowered, refused: Refusals, reads: Facts) -> None:
+    def keep(self, accepted: jax.stages.Lowered, refused: Refusals, reads: Facts, took: Took) -> None:
         """Keep the program `accepted` calls, the lowering its compile took, for the next process, with the
-        facts its trace `reads` and, of the launches `refused` as it was traced, its own."""
+        facts its trace `reads`, of the launches `refused` as it was traced, its own, and what making it
+        `took` (`dew.telemetry.compiles.made`)."""
         for lowered, exported, tree in self.exported:
             if lowered is accepted:
-                self._keep(refused, reads, lambda tree=tree: tree, bytes(exported.serialize()))
+                self._keep(refused, reads, lambda tree=tree: tree, bytes(exported.serialize()), took=took)
 
     def _keep(self, refused: Refusals, reads: Facts, tree: Callable[[], _records.JSON], written: bytes, *,
-              types: Sequence[_records.JSON] = ()) -> None:
+              types: Sequence[_records.JSON] = (), took: Sequence[float] = ()) -> None:
         """Keep what a trace of the call's that `reads` under `refused` made: its results' `tree` and the
-        program `written`, or their `types` alone."""
+        program `written`, with what making it `took`, or their `types` alone."""
         # JAX's cache is written by the first process of a pool alone, and read by all.
         if self.kept is None or jax.process_index() != 0:
             return
@@ -693,7 +703,7 @@ class Restart:
             record = {"facts": facts_told(reads, self.processes), "refused": [
                 [launch, tuning.encoded(frozenset((config, kernels) for of, config, kernels in refused
                                                   if of == launch))] for launch in launches],
-                      "tree": tree(), "types": [*types]}
+                      "tree": tree(), "types": [*types], "took": [*took]}
         except (TypeError, Unestablished) as unstated:
             _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
             return

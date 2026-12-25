@@ -78,9 +78,10 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     """A full training step's options on a GPU (`step_compiler_options`) turn XLA's dot merger off, its dots
     that share an input run apart, where a step measured faster so or none measured (an RTX 4080's, sm89; a
     B200's, sm100), and leave XLA's default where its steps measured on par either way (an A100's and an
-    H100's, `GpuTarget.dot_merger`, row 15446). A step over several GPUs whose mesh splits experts runs its
-    collectives one at a time, another's two at once, and a run stating its own limit keeps it
-    (`OVERLAP_LIMIT`, row 16534: an expert exchange inside a loop's conditional overlapped an outer one on
+    H100's, `GpuTarget.dot_merger`, row 15446). A step over several GPUs exchanging experts' rows, its banks'
+    experts split over the expert axis or fsdp (`memory.exchanges_experts`), runs its collectives one at a
+    time, another's two at once, a dense model's on an expert mesh too, and a run stating its own limit keeps
+    it (`OVERLAP_LIMIT`, row 16534: an expert exchange inside a loop's conditional overlapped an outer one on
     their communicator's one barrier). Its all-gathers combine up to its largest layer's split parameters
     (`gathered_layer_bytes`) but a table the layer reads rows of (an engram's n-gram table, its first axis
     the vocabulary's), never gathered whole: grown a hundredfold, it gathers what it gathered (row 16550: a
@@ -88,6 +89,8 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     from jax.sharding import AbstractMesh
 
     from dew.batch import unboxed
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import stack_layers
     from dew.nn.engram import Engram
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.sharding import boxed
@@ -108,13 +111,28 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
 
     limit = "xla_gpu_experimental_parallel_collective_overlap_limit"
 
-    def overlap(**axes: int) -> object:
+    mixed = LMObjective(CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2,
+                                          mlp_features=64, max_seq_len=16, mixture=Mixture(experts=8)), 16)
+
+    def overlap(objective, variables=None, **axes: int) -> object:
+        variables = variables or jax.eval_shape(lambda: unboxed(objective.init(jax.random.key(0))))
         with generation.assumed("sm90"):
-            options = step_options(objective, {"text": np.zeros((8, 17), np.int32)}, {},
+            options = step_options(objective, {"text": np.zeros((8, 17), np.int32)}, variables,
                                    AbstractMesh(tuple(axes.values()), tuple(axes)))
         return dict(options or {}).get(limit)
 
-    assert (overlap(fsdp=8), overlap(expert=4, fsdp=2)) == (2, 1)
+    meshes = ({"fsdp": 8}, {"expert": 4, "fsdp": 2})
+    assert [overlap(each, **axes) for each in (objective, mixed) for axes in meshes] == [2, 2, 1, 1]
+    # A store holding its layers' run stacked (`layers_0_1`), as a scanned decoder's does, read under that
+    # scan: a layer's experts past the run's dimension, read per layer all the same.
+    stacked = LMObjective(CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2,
+                                            mlp_features=64, max_seq_len=16, mixture=Mixture(experts=8)), 16)
+    drawn = jax.eval_shape(lambda: unboxed(stacked.init(jax.random.key(0))))
+    params = dict(drawn["params"])
+    run = [params.pop(f"layers_{index}") for index in range(2)]
+    banked = {**drawn, "params": {**params, "layers_0_1": unboxed(jax.eval_shape(stack_layers, *run))}}
+    with generation.chosen(layer_scan="scanned"):
+        assert [overlap(stacked, banked, **axes) for axes in meshes] == [1, 1]
 
     mesh = MeshSpec(fsdp=2).build(list(compile_only_gpus("sm90", 2, 2 ** 36)))
 
@@ -138,7 +156,7 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     _check_gathered_layer_copy_bytes(model, mesh)
 
     monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
-    assert overlap(expert=4, fsdp=2) is None
+    assert overlap(mixed, expert=4, fsdp=2) is None
 
 
 def _check_gathered_layer_copy_bytes(model: CausalTransformer, mesh) -> None:

@@ -212,10 +212,11 @@ def _transfers(compiled):
 
 @pytest.mark.mesh(devices=2)
 def test_a_gathered_bf16_projection_prices_the_products_its_shards_run():
-    """Each local contraction stores BF16, including the per-device partial before reduce-scatter: all three
-    products Rime's local GEMMs (a dense product is the grouped route's one group), which the gathered price
-    reads as the map's launch (`_Placement.LAUNCH`: a gather, then each device's launch on its rows). Named on
-    Rime's GEMMs where the runtime lowers them, the map's product of each device's rows is Rime's."""
+    """Each local contraction stores BF16 but the kernel gradient's per-device partial, whose few output tiles
+    Rime sums in parts as FP32 that XLA rounds once before the reduce-scatter (`composites.tgmm_parts`): all
+    three products Rime's local GEMMs (a dense product is the grouped route's one group), which the gathered
+    price reads as the map's launch (`_Placement.LAUNCH`: a gather, then each device's launch on its rows).
+    Named on Rime's GEMMs where the runtime lowers them, the map's product of each device's rows is Rime's."""
     from dew._rime import composites
     from dew.nn import programs
     from dew.nn.kernels import gemm_xla, projections
@@ -248,7 +249,8 @@ def test_a_gathered_bf16_projection_prices_the_products_its_shards_run():
     run = list(equations(step.jaxpr.jaxpr, platform="cuda", prune=programs.opaque))
     products = {(math.prod(eq.outvars[0].aval.shape), eq.outvars[0].aval.dtype) for eq in run
                 if programs.is_rime_composite(eq)}
-    stored = {(size, jnp.dtype(jnp.bfloat16)) for size in (dy.size // 2, x.size // 2, w.size)}
+    stored = {(dy.size // 2, jnp.dtype(jnp.bfloat16)), (x.size // 2, jnp.dtype(jnp.bfloat16)),
+              (w.size, jnp.dtype(jnp.float32))}
     assert products == stored, products
     assert not any(eq.primitive is jax.lax.dot_general_p for eq in run)
     assert preview is projections._Placement.LAUNCH

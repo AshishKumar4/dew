@@ -129,6 +129,8 @@ def parser(pythons: Sequence[str], deadline: float) -> argparse.ArgumentParser:
     whole.add_argument("verdict", type=Path, help="armada verdict <sha> --json")
     whole.add_argument("collected", type=Path, nargs="+",
                        help="pytest --collect-only -q of the commit's test files under CI's selection")
+    pacing = operations.add_parser("paces", help="how many times as long each CPU class takes, as JSON")
+    pacing.add_argument("verdict", type=Path, help="armada verdict <sha> --json")
     recording = operations.add_parser("durations")
     recording.add_argument("verdict", type=Path, help="main's CI verdict: armada verdict <sha> --json")
     return parser

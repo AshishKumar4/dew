@@ -18,7 +18,7 @@ from jax.core import ShapedArray, eval_jaxpr
 from jax.custom_derivatives import zero_from_primal
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import EXPERT_AXIS, batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
+from dew.mesh import batch_axes, logical_spec, mesh_axes, spec_axes, spec_partitions
 
 from .derivatives import Realization, Statement, bind
 from .expert_routes import ExpertOrder, _inverted, expert_order
@@ -129,25 +129,26 @@ def wire_decoded(recipe: str, payload: jax.Array, depth: int, dtype: Dtype) -> j
 
 
 def _exchanged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
-               updates: int | None, wired: Wired | None = None) -> jax.Array:
-    """`output` with `operand`'s `sent` runs exchanged into it over the expert axis, each peer's `received`
-    runs landing where they start here (`_ragged`, each run cut into `updates` updates). Its rows the exchange
-    writes hold zeros in `output` (a fresh buffer, or one an earlier round of the exchange wrote elsewhere),
-    so it is `output` plus the exchange into zeros (the meaning, `_exchange`): its reverse sends the
-    cotangent's received runs back as they came over the held runs alone, with no exchange of their offsets
-    and no mask of the rows written, and passes the cotangent to `output` whole. With `wired`, a call taking
-    no derivative of it moves the operand's rows as their recipe's quantization (`Wired`, its bytes a row
-    about half a bf16 row's), landing decoded; one differentiating it, as they are (`_wired_exchange`)."""
+               updates: int | None, axes: tuple[str, ...], wired: Wired | None = None) -> jax.Array:
+    """`output` with `operand`'s `sent` runs exchanged into it over the exchange's `axes` (`moe`'s), each
+    peer's `received` runs landing where they start here (`_ragged`, each run cut into `updates` updates). Its
+    rows the exchange writes hold zeros in `output` (a fresh buffer, or one an earlier round of the exchange
+    wrote elsewhere), so it is `output` plus the exchange into zeros (the meaning, `_exchange`): its reverse
+    sends the cotangent's received runs back as they came over the held runs alone, with no exchange of their
+    offsets and no mask of the rows written, and passes the cotangent to `output` whole. With `wired`, a call
+    taking no derivative of it moves the operand's rows as their recipe's quantization (`Wired`, its bytes a
+    row about half a bf16 row's), landing decoded; one differentiating it, as they are (`_wired_exchange`)."""
     if wired is None:
-        return _exchange(updates)(operand, output, *sent, *received)
-    return _wired_exchange(updates, wired.recipe)(operand, wired.payload, output, *sent, *received)
+        return _exchange(updates, axes)(operand, output, *sent, *received)
+    return _wired_exchange(updates, wired.recipe, axes)(operand, wired.payload, output, *sent, *received)
 
 
 @functools.cache
-def _exchange(updates: int | None) -> Callable:
-    """`_exchanged` of `updates` updates a run, bound with its reverse (`bind`'s stated reverse)."""
+def _exchange(updates: int | None, axes: tuple[str, ...]) -> Callable:
+    """`_exchanged` of `updates` updates a run over `axes`, bound with its reverse (`bind`'s stated
+    reverse)."""
     def moved(operand, output, *runs):
-        return _ragged(operand, output, Runs(*runs[:3]), Runs(*runs[3:]), updates=updates)
+        return _ragged(operand, output, Runs(*runs[:3]), Runs(*runs[3:]), updates=updates, axes=axes)
 
     def meaning(operand, output, *runs):
         return output + moved(operand, jnp.zeros_like(output), *runs)
@@ -158,7 +159,7 @@ def _exchange(updates: int | None) -> Callable:
 
         def cotangent_of(index: int):
             if index == 0:
-                return _ragged(cotangent, jnp.zeros_like(operand), received, sent, updates=updates)
+                return _ragged(cotangent, jnp.zeros_like(operand), received, sent, updates=updates, axes=axes)
             return cotangent if index == 1 else zero_from_primal(operands[index])
 
         return tuple(cotangent_of(index) for index in live)
@@ -168,7 +169,7 @@ def _exchange(updates: int | None) -> Callable:
 
 
 @functools.cache
-def _wired_exchange(updates: int | None, recipe: str) -> Callable:
+def _wired_exchange(updates: int | None, recipe: str, axes: tuple[str, ...]) -> Callable:
     """`_exchanged` of rows moved as `recipe`'s quantization of them (`Wired`), `updates` updates a run: its
     value, where no derivative is taken, the operand's quantized rows' bytes exchanged and decoded where they
     land (`wire_decoded`); where one is, its meaning's, the operand's own rows exchanged as they are
@@ -181,30 +182,30 @@ def _wired_exchange(updates: int | None, recipe: str) -> Callable:
         del operand
         sent, received = Runs(*runs[:3]), Runs(*runs[3:])
         landed = _ragged(payload, jnp.zeros((output.shape[0], payload.shape[1]), payload.dtype), sent,
-                         received, updates=updates)
+                         received, updates=updates, axes=axes)
         return output + wire_decoded(recipe, landed, output.shape[-1], output.dtype)
 
     def meaning(operand, payload, output, *runs):
         # The rows as they are, the codes and scales unread.
         del payload
-        return _exchange(updates)(operand, output, *runs)
+        return _exchange(updates, axes)(operand, output, *runs)
 
     return bind(Statement("test_a_wired_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(value, differentiated_meaning=True))
 
 
 def _ragged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
-            updates: int | None) -> jax.Array:
-    """`jax.lax.ragged_all_to_all` over the expert axis of `operand`'s `sent` runs into `output`, each peer's
-    `received` runs landing where they start here, each run cut into `updates` updates of a run's length over
-    them (`exchange_updates`), the last ones short or empty: each row moved once to the place it moves to
-    whole, so the result is the whole run's. A receiver cuts what it receives as its sender cuts what it
-    sends, both from the run's length. Where `updates` is None, a CPU's, each peer's runs move as one block
+            updates: int | None, axes: tuple[str, ...]) -> jax.Array:
+    """`jax.lax.ragged_all_to_all` over the exchange's `axes` of `operand`'s `sent` runs into `output`, each
+    peer's `received` runs landing where they start here, each run cut into `updates` updates of a run's
+    length over them (`exchange_updates`), the last ones short or empty: each row moved once to the place it
+    moves to whole, so the result is the whole run's. A receiver cuts what it receives as its sender cuts what
+    it sends, both from the run's length. Where `updates` is None, a CPU's, each peer's runs move as one block
     (`_blocked`)."""
     if updates is None:
-        return _blocked(operand, output, sent, received)
+        return _blocked(operand, output, sent, received, axes)
     if updates == 1:
-        return jax.lax.ragged_all_to_all(operand, output, *sent, received.sizes, axis_name=EXPERT_AXIS)
+        return jax.lax.ragged_all_to_all(operand, output, *sent, received.sizes, axis_name=axes)
     step = jnp.arange(updates, dtype=sent.sizes.dtype)
 
     def cut(sizes: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -217,15 +218,16 @@ def _ragged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *
     starts, sending = cut(sent.sizes)
     _, receiving = cut(received.sizes)
     return jax.lax.ragged_all_to_all(operand, output, (sent.here[:, None] + starts).ravel(), sending,
-                                     (sent.there[:, None] + starts).ravel(), receiving, axis_name=EXPERT_AXIS)
+                                     (sent.there[:, None] + starts).ravel(), receiving, axis_name=axes)
 
 
-def _blocked(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs) -> jax.Array:
+def _blocked(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, axes: tuple[str, ...]
+             ) -> jax.Array:
     """`_ragged` on a CPU: each peer's `sent` runs read back to back into one block of the operand's rows,
     the blocks moved in one all-to-all, and each peer's `received` runs written where they land here. A CPU's
     ragged all-to-all moves every run padded to the operand's rows (JAX's `_padded_ragged_all_to_all`), so a
     peer's runs move as one run of it does, however many they are (an exchange's pieces, `_landed`)."""
-    peers, block = jax.lax.axis_size(EXPERT_AXIS), operand.shape[0]
+    peers, block = math.prod(map(jax.lax.axis_size, axes)), operand.shape[0]
 
     def placed(runs: Runs) -> tuple[jax.Array, jax.Array]:
         # Each place of each peer's block, `[peers, block]`: the row here of the run holding it, the runs
@@ -241,7 +243,7 @@ def _blocked(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs) 
     rows, held = placed(sent)
     blocks = operand[jnp.where(held, rows, 0)]
     blocks = jnp.where(jnp.expand_dims(held, tuple(range(2, blocks.ndim))), blocks, 0)
-    arrived = jax.lax.all_to_all(blocks, EXPERT_AXIS, 0, 0)
+    arrived = jax.lax.all_to_all(blocks, axes, 0, 0)
     rows, held = placed(received)
     return output.at[jnp.where(held, rows, output.shape[0]).ravel()].set(
         arrived.reshape(-1, *operand.shape[1:]).astype(output.dtype), mode='drop')
@@ -259,7 +261,8 @@ class Landed(NamedTuple):
     grouped: jax.Array
 
 
-def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None) -> Landed:
+def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None, *,
+            axes: tuple[str, ...]) -> Landed:
     """Where a round of `_exchange_shard` moves its rows, from the exchange's counts alone (`counts`,
     `[sender, expert]`, the slots each device holds for each expert): each sender's run to each shard sorted
     by the shard's experts, the round's window of `share` rows of it from `start`, cut into one piece an
@@ -283,7 +286,7 @@ def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None)
         here = here + base[:, None, None]
     groups = taken.sum(0)
     there = (jnp.cumsum(groups, axis=-1) - groups)[None] + jnp.cumsum(taken, axis=0) - taken
-    me = jax.lax.axis_index(EXPERT_AXIS)
+    me = jax.lax.axis_index(axes)
     sent = Runs(here[me].ravel(), taken[me].ravel(), there[me].ravel())
     received = Runs(there[:, me].ravel(), taken[:, me].ravel(), here[:, me].ravel())
     mine = groups[me]
@@ -362,7 +365,7 @@ def _mx_landed_aval(landing_rows: int, depth: int, like_aval: ShapedArray | None
 
 def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: list,
                    sent: Runs, received: Runs, held_runs, *, landing_rows: int, updates: int | None,
-                   return_into: jax.Array | None = None, slots: int = 0,
+                   axes: tuple[str, ...], return_into: jax.Array | None = None, slots: int = 0,
                    wired_send: Wired | None = None, wire_mxfp8: bool = False
                    ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """One exchange round shared by plain single-round dispatch (`moe._rounds`, row 18770), `wired_round`,
@@ -374,16 +377,16 @@ def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: lis
         landed = _ragged(
             wired_send.payload,
             jnp.zeros((landing_rows, wired_send.payload.shape[1]), wired_send.payload.dtype),
-            sent, received, updates=updates)
+            sent, received, updates=updates, axes=axes)
         arrived = (wire_unpacked(landed, send.shape[-1]) if wire_mxfp8
                    else wire_decoded(wired_send.recipe, landed, send.shape[-1], send.dtype))
     else:
         arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                             updates=updates)
+                             updates=updates, axes=axes)
     rows, observed = projected(arrived, leaves, wide, held_runs)
     target = jnp.zeros((slots, rows.shape[-1]), rows.dtype) if return_into is None else return_into
-    returned = (_ragged(rows, target, received, sent, updates=updates) if wired_send is not None
-                else _exchanged(rows, target, received, sent, updates=updates))
+    returned = (_ragged(rows, target, received, sent, updates=updates, axes=axes) if wired_send is not None
+                else _exchanged(rows, target, received, sent, updates=updates, axes=axes))
     return returned, observed
 
 
@@ -423,12 +426,12 @@ def _stage_active_arm(projected: Callable, plain_aval, wired_aval, leaves, wide,
 
 def wired_round(projected: Callable, send: jax.Array,
                 leaves: list, wide: list, sent: Runs, received: Runs, held_runs, *,
-                landing_rows: int, slots: int, updates: int | None,
+                landing_rows: int, slots: int, updates: int | None, axes: tuple[str, ...],
                 wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False,
                 takes_rows: bool = True) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922, 19144):
-    stages captures for the active binder arm via `make_jaxpr` without tracing plain rows during typed-only
-    MXFP8 inference."""
+    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855, 18808, 18922, 19144)
+    over `axes`: stages captures for the active binder arm via `make_jaxpr` without tracing plain rows
+    during typed-only MXFP8 inference."""
     send_aval = jax.typeof(send)
     plain_aval = send_aval.update(shape=(landing_rows, send.shape[-1]))
     wired_aval = _mx_landed_aval(landing_rows, send.shape[-1], send_aval) if wire_mxfp8 else None
@@ -447,14 +450,14 @@ def wired_round(projected: Callable, send: jax.Array,
             cur_proj = functools.partial(staged_plain[0], cur_plain)
         return round_exchange(
             cur_proj, send, leaves, wide, sent, received, held_runs,
-            landing_rows=landing_rows, updates=updates, slots=slots,
+            landing_rows=landing_rows, updates=updates, axes=axes, slots=slots,
             wired_send=wired_send, wire_mxfp8=wire_mxfp8)
 
     def meaning(send, leaves, wide, sent, received, held_runs, cur_plain):
         cur_proj = projected if staged_plain is None else functools.partial(staged_plain[0], cur_plain)
         return round_exchange(
             cur_proj, send, leaves, wide, sent, received, held_runs,
-            landing_rows=landing_rows, updates=updates, slots=slots)
+            landing_rows=landing_rows, updates=updates, axes=axes, slots=slots)
 
     call = bind(Statement("test_a_wired_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(value, differentiated_meaning=True))
@@ -464,7 +467,7 @@ def wired_round(projected: Callable, send: jax.Array,
 def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array],
                     rounds: jax.Array, leaves: list, wide: list, *,
                     slots: int, landing_rows: int, most_rounds: int, share: int, updates: int | None,
-                    wire: str | None = None, wire_dtype: Dtype | None = None,
+                    axes: tuple[str, ...], wire: str | None = None, wire_dtype: Dtype | None = None,
                     wire_mxfp8: bool = False, takes_rows: bool = True
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
@@ -510,7 +513,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
         use_mx = wired_send is not None and use_mxfp8
         returned, more = round_exchange(
             cur_proj, send, leaves, wide, sent, received, runs_read,
-            landing_rows=landing_rows, updates=updates, return_into=total,
+            landing_rows=landing_rows, updates=updates, axes=axes, return_into=total,
             wired_send=wired_send, wire_mxfp8=use_mx)
         return returned, _largest(observed, more)
 
@@ -564,7 +567,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
     def pulled(saved, operands, cotangent, live):
         p_call, p_consts, _, _ = get_plain()
-        stages = _Rounds(runs, p_call, rebuilt, landing_rows, share, updates, pre_plain is None, p_consts)
+        stages = _Rounds(runs, p_call, rebuilt, landing_rows, share, updates, axes, pre_plain is None,
+                         p_consts)
         return _overflow_pulled(stages, saved, operands, cotangent, live)
 
     loop = bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
@@ -575,7 +579,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 class _Rounds(NamedTuple):
     """An overflow loop's staged parts (`overflow_rounds`): a round's runs from its start, its staged plain
     projection, the sent rows rebuilt from the tokens, the landed rows' count, a round's share of rows,
-    its updates a run, and whether plain captures were staged lazily."""
+    its updates a run, the exchange's axes, and whether plain captures were staged lazily."""
 
     runs: Callable
     plain_call: Callable
@@ -583,6 +587,7 @@ class _Rounds(NamedTuple):
     landing_rows: int
     share: int
     updates: int | None
+    axes: tuple[str, ...]
     lazy_plain: bool
     lazy_consts: list
 
@@ -593,7 +598,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     pulls through `stages.plain_call`, accumulates `d_send` and parameter/captured sums in fp32, and pulls
     `d_send` back into `rebuilt_held`."""
     del saved
-    runs, plain_call, rebuilt, landing_rows, share, updates, lazy_plain, lazy_consts = stages
+    runs, plain_call, rebuilt, landing_rows, share, updates, axes, lazy_plain, lazy_consts = stages
     rounds, leaves, wide, runs_held, cur_plain, rebuilt_held = operands
     active_plain = lazy_consts if lazy_plain else cur_plain
     send, pull_send = jax.vjp(rebuilt, rebuilt_held)
@@ -612,17 +617,17 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
         index, d_send, sums = carry
         sent, received, runs_read = runs(runs_held, index * share)
         arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                             updates=updates)
+                             updates=updates, axes=axes)
 
         def projected_at(arrived, *values):
             cur_leaves, cur_wide, cur_cap = fill(values)
             return plain_call(cur_cap, arrived, cur_leaves, cur_wide, runs_read)[0]
 
         rows, pull = jax.vjp(projected_at, arrived, *moving)
-        back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
+        back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates, axes=axes)
         d_arrived, *each = pull(back)
         # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
-        d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
+        d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates, axes=axes)
         return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
 
     # Each sum typed as its operand, as a round's pullback gives its share: a replicated operand's summed over

@@ -39,32 +39,39 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post43,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "jax>=0.12.2.post49,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jax>=0.12.2.post31,<0.12.3; sys_platform != 'linux' or platform_machine != 'x86_64'",
-    # jax 0.12.2.post43 (pure-Python over 0.12.2.post36's Linux x86_64 natives) preserves check-free
-    # `stablehlo.composite` and `shard_map` calls under `checkify` (reducing explicitly sharded batched
-    # errors via metadata-preserving `pjit.reshard`), votes before raising on persistent cache failures
-    # with round-tagged binary sharing and atomic `LRUCache.replace`, and enables persistent compilation
-    # caching (with device-assignment-invariant cache keys) and buffer donation on `rime_cuda` and
-    # `rime_host`; its post36 natives read a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
-    # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
-    # functions in a native pass, states what ptxas makes of a Mosaic GPU kernel
-    # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record),
-    # lowers `rime.*` StableHLO composites directly to native GPU `KernelThunk`s via runtime-loaded
-    # `librime_xla.so` (ABI v4, with multi-launch scratch and memzero command-buffer capture and cubin caching),
-    # flattens multi-output StableHLO composites for Shardy propagation, keeps host-to-host
-    # `compute_on('device_host')` intermediates in `S(5)`, emits structured rendezvous-stall events on
-    # `XLA_RENDEZVOUS_STALL_FD`, surfaces `jax.profiler.ProfilerBusyError`, hoists nested and summed
-    # commuting loop all-reduces, and caches prevalidated `const_args` XLA layouts in `pjit.cc` to eliminate
-    # per-dispatch Python layout overhead.
-    # Its jax is 0.12.2.post43 and jaxlib is 0.12.2.post36 on Linux x86_64, and 0.12.2.post31 on every
+    # jax 0.12.2.post49 (full Linux x86_64 native + Python build, linking `@rime_xla 0.2.16`) registers a
+    # default lowering rule for `checkify.check` on custom PJRT platforms (`rime_cuda`), preserves
+    # `is_composite` on pure-local `rime.*` calls with layout-shifted tuple roots or unsharded-axis pads
+    # (ignoring dead `partition-id` chains and early-returning in `HandlePad` for manual/replicated shardings) across
+    # `SpmdPartitioningVisitor::HandleCall`,
+    # preserves check-free `stablehlo.composite` and `shard_map` calls under `checkify` (reducing
+    # explicitly sharded batched errors via metadata-preserving `pjit.reshard`), votes before raising
+    # on persistent cache failures with round-tagged binary sharing and atomic `LRUCache.replace`,
+    # enables persistent compilation caching (with device-assignment-invariant cache keys) and buffer
+    # donation on `rime_cuda` and `rime_host`, runs Stage 5 in-process Rime HLO graph fusion over
+    # `librime_xla.so` (`rime_xla_rewrite_computation` lowering plain HLO GEMM/norm/SwiGLU/attention
+    # and existing `rime.gemm`/`rime.row_norm_bwd` hook regions to native `__rime$kernel` calls),
+    # admits both `NativeCustomCallHandlerRegistry` targets (`__rime$kernel`) and Triton custom calls
+    # (`__gpu$xla.gpu.triton`) for in-place `DynamicSliceFusion` inside scanned layer loops, reads a
+    # compiled module one instruction at a time past the 2 GiB protobuf limit, reads refusal facts off
+    # JaxRuntimeError.payloads, names private functions in a native pass, reports Mosaic GPU assembly
+    # and Pallas scratch records, lowers `rime.*` composites to native GPU `KernelThunk`s via
+    # runtime-loaded `librime_xla.so` (ABI v4, with multi-launch scratch and memzero command-buffer
+    # capture and cubin caching), flattens multi-output StableHLO composites for Shardy propagation,
+    # keeps host-to-host `compute_on('device_host')` intermediates in `S(5)`, emits structured
+    # rendezvous-stall events on `XLA_RENDEZVOUS_STALL_FD`, surfaces `jax.profiler.ProfilerBusyError`,
+    # hoists nested and summed commuting loop all-reduces, and caches prevalidated `const_args` XLA
+    # layouts in `pjit.cc`.
+    # Its jax and jaxlib are 0.12.2.post49 on Linux x86_64, and 0.12.2.post31 on every
     # other machine (docs/installation.md).
-    "jaxlib==0.12.2.post36; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "jaxlib==0.12.2.post49; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "jaxlib==0.12.2.post31; sys_platform != 'linux' or platform_machine != 'x86_64'",
     # Rime: Dew's standalone compiled Rust compiler core (`AshishKumar4/rime`), served as
     # prebuilt `cp312-abi3` wheels for Linux x86_64/aarch64, macOS arm64 and Windows amd64 by
     # Dew's package index (pypi.dewml.dev).
-    "rime>=0.2.10,<0.3",
+    "rime>=0.2.16,<0.3",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -163,15 +170,15 @@ dew = "dew._cli.main:main"
 # release jax posts, with Mosaic GPU's fixes (docs/installation.md), which only Dew's package index serves,
 # beside its jaxlib (the dependencies above), which reads a program's buffer assignment from them. Named
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
-# each machine's jaxlib's build: 0.12.2.post36 on x86_64, 0.12.2.post31 on aarch64. Each GPU lock resolves
+# each machine's jaxlib's build: 0.12.2.post49 on x86_64, 0.12.2.post31 on aarch64. Each GPU lock resolves
 # for every machine at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post36; platform_machine == 'x86_64'",
-          "jax-cuda12-pjrt==0.12.2.post36; platform_machine == 'x86_64'",
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post49; platform_machine == 'x86_64'",
+          "jax-cuda12-pjrt==0.12.2.post49; platform_machine == 'x86_64'",
           "jax-cuda12-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64'",
           "jax-cuda12-pjrt==0.12.2.post31; platform_machine != 'x86_64'",
           "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post36; platform_machine == 'x86_64'",
-          "jax-cuda13-pjrt==0.12.2.post36; platform_machine == 'x86_64'",
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post49; platform_machine == 'x86_64'",
+          "jax-cuda13-pjrt==0.12.2.post49; platform_machine == 'x86_64'",
           "jax-cuda13-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64'",
           "jax-cuda13-pjrt==0.12.2.post31; platform_machine != 'x86_64'",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
@@ -349,8 +356,8 @@ torchax = ["torch>=2.14,<2.15", "torchax==0.0.14.dev20260922", "accelerate>=1.15
 # cuda12 lock's, through which the plugin's XLA links a Pallas-Triton kernel as the GPU's does: without it,
 # ptxas alone assembled SwigluBackward's (4096, 4) kernel at 80 registers and an 8-byte frame where the GPUs'
 # held 124 (row 15155, FS-CERT-LINK-a100).
-kernel-compile = ["jax-cuda12-plugin==0.12.2.post36; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "jax-cuda12-pjrt==0.12.2.post36; sys_platform == 'linux' and platform_machine == 'x86_64'",
+kernel-compile = ["jax-cuda12-plugin==0.12.2.post49; sys_platform == 'linux' and platform_machine == 'x86_64'",
+                  "jax-cuda12-pjrt==0.12.2.post49; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-nvjitlink-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc==13.4.92; sys_platform == 'linux' and platform_machine == 'x86_64'",

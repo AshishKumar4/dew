@@ -1177,8 +1177,8 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
     def launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores):
         def ruled(query, key, value, g, beta, state, reads):
             return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads,
-                                         stores, segments=segments, scale=key_width ** -0.5, held=held,
-                                         delta=delta, readout=state_read)
+                                         stores, scale=key_width ** -0.5, held=held, delta=delta,
+                                         readout=state_read)
         operands = (query, key, value, g, beta, state, reads)
         if not training:
             return ruled(*operands)
@@ -1585,24 +1585,22 @@ def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts,
         return fla_rule(query, key, value, g, beta, state, starts=starts, max_segments=max_segments,
                         scale=scale, wide=wide, firsts=firsts, decay_bound=decay_bound)
     reads = None if correction is None or erase_left is not None else -correction
-    return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts,
-                     max_segments=max_segments, scale=scale, reads=reads, forked=forked, delta=delta,
-                     state_read=state_read)
+    return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts, scale=scale,
+                     reads=reads, forked=forked, delta=delta, state_read=state_read)
 
 
-def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
-              scale: float | None = None, reads=None, forked: Forked | None = None, delta: bool = True,
-              state_read: tuple[str, int] = ('after', 1)):
+def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: float | None = None, reads=None,
+              forked: Forked | None = None, delta: bool = True, state_read: tuple[str, int] = ('after', 1)):
     """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
     operands; `g` None where the rule decays nothing; `reads` `[B, T, Hk, Dk]` the reads its keys' writes
-    correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`):
-    rows where the rules split them, value heads with the key heads they read, the time axis whole
-    (`_shard_specs`). Each packed document runs as a sequence of its own, its chunks a table's of its own, the
-    row's first taking `state` unless its first token begins a document of its own; a forked call's
-    (`forked`, its documents' slots a row's) each from its slot of `state`'s given memories `[B, S', Hv, Dk,
-    Dv]` or of those its documents leave, its chunks laid from its documents' firsts whether it gives starts
-    or its firsts alone (`rime_delta.document_tables`); the linear rule's where not `delta`; each query
-    reading the state `state_read` names (`_read_state`)."""
+    correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`): rows
+    where the rules split them, value heads with the key heads they read, the time axis whole
+    (`_shard_specs`). Each packed document runs as a sequence of its own on its row's own chunks
+    (`rime_delta.chunk_table`), however many a row holds, the row's first taking `state` unless its first
+    token begins a document of its own; a forked call's (`forked`, its documents' slots a row's) each from its
+    slot of `state`'s given memories `[B, S', Hv, Dk, Dv]` or of those its documents leave, its chunks laid
+    from its documents' firsts whether it gives starts or its firsts alone (`rime_delta.document_tables`); the
+    linear rule's where not `delta`; each query reading the state `state_read` names (`_read_state`)."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     scale = key.shape[-1] ** -0.5 if scale is None else scale
@@ -1617,8 +1615,8 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     specs = (four, four, four, decays, three, table, resets, four, documents, documents, documents)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
-        rime_delta.local_rule, segments=max_segments, scale=scale, held=0 if forked is None else forked.held,
-        delta=delta, readout=state_read), absent)
+        rime_delta.local_rule, scale=scale, held=0 if forked is None else forked.held, delta=delta,
+        readout=state_read), absent)
     present = [at for at, x in enumerate(operands) if x is not None]
     return manual_map(local, tuple(specs[at] for at in present), (four, memory))(
         *(operands[at] for at in present))
@@ -1899,8 +1897,8 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
         output_dtype = operand if narrow else work
         if kernel == 'rime':
             # The linear rule on Rime's launches, its write gate the step, the skip added after in `work`.
-            out, final = rime_rule(query, key, value, g, beta, state, starts=starts,
-                                   max_segments=max_segments, scale=1.0, forked=documents, delta=False)
+            out, final = rime_rule(query, key, value, g, beta, state, starts=starts, scale=1.0,
+                                   forked=documents, delta=False)
             return recurrence.skipped(hooks, out, value.astype(work), {'skip': skip}, work).astype(
                 output_dtype), final
         if kernel in ('pallas', 'tpu'):

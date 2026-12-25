@@ -405,6 +405,11 @@ class DevicePrefetchIterator:
     placement, on the same worker and after its checkpoint position is read.
     `peek` returns the first batch so prepared, on the host, before the worker
     places anything; the worker places it, and reads on, from the first `next`.
+    Where not `ahead`, the worker places only the batch a read waits on, none
+    ahead of it, until `ahead()`: a run's first step is planned on the devices
+    as its reads left them, every batch ahead of it charged as not yet placed
+    (the run's plan, which a batch placed ahead during its compile was charged
+    twice by, once more each time it landed before the plan read the devices).
     `reads` says which leaves the compiled step of a batch reads, by its host
     fields and its placed signature (`Reads`, `step_reads`); a batch whose
     step is not yet compiled is placed whole (`shard_batch`).
@@ -419,7 +424,8 @@ class DevicePrefetchIterator:
     """
 
     def __init__(self, iterator: Iterator, mesh: Mesh, depth: int = PREFETCH_DEPTH,
-                 source_state: bytes | None = None, *, prepare: Callable[[Batch], Batch] | None = None,
+                 source_state: bytes | None = None, *, ahead: bool = True,
+                 prepare: Callable[[Batch], Batch] | None = None,
                  reads: Reads | None = None,
                  restore: Callable[[Checkpointable, bytes], None] = restore_position,
                  primed: tuple[Batch, Position | None] | None = None, records_start: bool = False,
@@ -477,6 +483,10 @@ class DevicePrefetchIterator:
         # `_ready`, which a stop notifies too, so a worker waiting out a hold still stops.
         self._holds = 0
         self._placing_now = False
+        # Whether the worker places batches ahead of the reads (`ahead`), else each a read waits on alone,
+        # `_wanted` of them, both under `_ready`.
+        self._ahead = ahead
+        self._wanted = 0
         self._thread = threading.Thread(target=self._prefetch, name="dew-prefetch", daemon=True)
         self._withdraw_exit: Callable[[], None] | None = None
         # No source work may start until the caller owns this object. In
@@ -577,9 +587,11 @@ class DevicePrefetchIterator:
                     if self._stop.is_set():
                         break
                 with self._ready:
-                    self._ready.wait_for(lambda: self._stop.is_set() or not self._holds)
+                    self._ready.wait_for(lambda: self._stop.is_set() or (
+                        not self._holds and (self._ahead or self._wanted > 0)))
                     if self._stop.is_set():
                         break
+                    self._wanted -= not self._ahead
                     self._placing_now = True
                 try:
                     with region("data.place"), bound_rules(self._rules):
@@ -644,6 +656,14 @@ class DevicePrefetchIterator:
             with self._ready:
                 self._holds -= 1
                 self._notify()
+
+    def ahead(self) -> None:
+        """Place batches ahead of the reads from here on, `depth` of them, where the iterator was made placing
+        each read's alone (`ahead=False`): a run's step admitted on the devices as its reads left them, its
+        plan charging the batches ahead of it as not yet placed (a fit's, `Trainer.fit`)."""
+        with self._ready:
+            self._ahead = True
+            self._notify()
 
     def read_held(self) -> Batch:
         """The next batch, read by a block that holds this iterator's placements (`held`): the hold is
@@ -741,6 +761,8 @@ class DevicePrefetchIterator:
         with self._ready:
             self.full_reads = self.full_reads + 1 if len(self._queued) == self._depth else 0
             self._placing = True
+            # A read finding no batch placed asks the worker for one, where it places none ahead.
+            self._wanted += not self._ahead and not self._queued
             self._notify()
         self.begin()
         with self._ready:

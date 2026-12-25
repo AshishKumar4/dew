@@ -394,9 +394,9 @@ class DepthAttention(nn.Module):
 
     def weighed_parameters(self, at, keys: jax.Array | Replicas | None = None
                            ) -> tuple[jax.Array, ReadTables]:
-        """The row weights `at` and the tables they contract (`read_parameters`): every row, or the run of
-        them a pass weighs where `at` states it (`pass_rules.ActiveRows`), each table cut to it, the adapters'
-        products among them, and the loop's `keys`, a source's each, whole."""
+        """The row weights `at` and the tables they contract (`read_parameters`): every row, or the one run of
+        them every token reads where `at` states it (`pass_rules.ActiveRows`, `weighed_rows`), each table cut
+        to it, the adapters' products among them, and the loop's `keys`, a source's each, whole."""
         from .pass_rules import weighed_rows
 
         tables = self.read_parameters(keys)

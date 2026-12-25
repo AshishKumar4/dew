@@ -96,28 +96,35 @@ paired, on an AMD host, the most a host asked)."""
 
 
 def mixed_attention_step(model, continuing: bool, paged: bool):
-    """One mixed call over rows 0 and 1's tokens and row 3's prompt beside a padding piece, from the prompts
-    `prefilled` left: rows 0 and 1's logits, row 3's last, each layer's cursors and, where the cache holds its
-    keys and values as floats (not paged, not quantized), rows 0, 1 and 3's written and what row 2's, which
-    nothing feeds, moved by."""
+    """One mixed call over rows 0 and 1's tokens and row 3's prompt, from the prompts `prefilled` left: rows 0
+    and 1's logits, row 3's last, each layer's cursors and, where the cache holds its keys and values as
+    floats (not paged, not quantized), rows 0, 1 and 3's written and what row 2's, which nothing feeds, moved
+    by. The prompt is one piece beside a padding piece, or where a piece may go on from others (`continuing`)
+    two that follow one another, the second reading the keys the call writes for the first."""
     def run(params, fed, prompt):
         cache = prefilled(model, params)
-        tokens = jnp.concatenate([jnp.where(FEEDS, fed, 0), jnp.where(PROMPT_VALID, prompt, 0),
-                                  jnp.zeros(WIDTH, jnp.int32)])[None]
-        valid = jnp.concatenate([FEEDS, PROMPT_VALID, jnp.zeros(WIDTH, bool)])[None]
+        if continuing:
+            held = jnp.arange(WIDTH) >= WIDTH - 2
+            pieces, real = jnp.concatenate([jnp.roll(prompt, 2), prompt]), jnp.concatenate([held, held])
+            slots, cursors, last = [3, 3], [0, 2], 5
+        else:
+            pieces, real = (jnp.concatenate([side, jnp.zeros_like(side)]) for side in (prompt, PROMPT_VALID))
+            slots, cursors, last = [3, ROWS], [0, 0], 4
+        tokens = jnp.concatenate([jnp.where(FEEDS, fed, 0), jnp.where(real, pieces, 0)])[None]
+        valid = jnp.concatenate([FEEDS, real])[None]
         picked = jnp.asarray([[0, 1, 2, 3, ROWS + WIDTH - 1, ROWS + 2 * WIDTH - 1]])
         (_, logits), mixed = model.apply(
             {**params, "cache": cache}, tokens, picked, coordinates=coordinates(valid.shape, valid=valid),
             decode=True, mutable=["cache"],
-            admitted=Admitted(slots=jnp.asarray([3, ROWS]), cursors=jnp.asarray([0, 0]),
-                              continuing=continuing,
-                              tables=tables_of(model, params, cache, [3, 0]) if paged else None),
+            admitted=Admitted(slots=jnp.asarray(slots), cursors=jnp.asarray(cursors), continuing=continuing,
+                              tables=tables_of(model, params, cache, [3, 3 if continuing else 0])
+                              if paged else None),
             method=CausalTransformer.states_and_logits_at)
         before, after = (attention_caches(model, params, held) for held in (cache, mixed["cache"]))
         written = [{name: (layer[name][:2], layer[name][3, :4], layer[name][2] - prior[name][2])
                     for name in ("cached_key", "cached_value")}
                    for layer, prior in zip(after, before, strict=True)]
-        return {"decoded": logits[0, :2], "admitted": logits[0, 4],
+        return {"decoded": logits[0, :2], "admitted": logits[0, last],
                 "cursors": [layer["cache_index"].astype(float) for layer in after],
                 "written": [] if paged or model.kv_cache.quantized else written}
     return run
@@ -160,14 +167,14 @@ def attention_draw(model):
 @attending("reference")
 @pytest.mark.parametrize(("continuing", "feature", "paged"), _separate_cases())
 def test_a_mixed_call_decodes_and_prefills_as_the_separate_calls_do(continuing, feature, paged):
-    """Rows 0 and 1 decode a token each while row 3 is admitted with a
-    four-token prompt (left-padded to the piece's width, as admission pads)
-    and a padding piece rides along, whether the piece reads its row's cache or, starting the row, its own
-    keys, under each attention feature the mixed call takes, over a dense cache or a page pool (row 3
-    writing through its own pages): rows 0 and 1's logits, row 3's last and the keys and values the call
-    writes for them (a float cache's) are check 1's against a decode call over the rows and a prefill of
-    row 3 alone, the truth those calls in float64; each layer's cursors are theirs exactly, and row 2, which
-    nothing feeds, is as the prompts left it, bit for bit."""
+    """Rows 0 and 1 decode a token each while row 3 is admitted with a four-token prompt (left-padded to the
+    piece's width, as admission pads), one piece that starts the row and reads its own keys, a padding piece
+    beside it, or two pieces of the one call that read the row's cache, the second going on from the first,
+    under each attention feature the mixed call takes, over a dense cache or a page pool (row 3 writing
+    through its own pages): rows 0 and 1's logits, row 3's last and the keys and values the call writes for
+    them (a float cache's) are check 1's against a decode call over the rows and a prefill of row 3 alone,
+    the truth those calls in float64; each layer's cursors are theirs exactly, and row 2, which nothing
+    feeds, is as the prompts left it, bit for bit."""
     from arm_forms import dew_path
     from model_support import float64_twin
     from reference_error import assert_as_exact
@@ -425,15 +432,16 @@ def test_a_blocks_mixed_verify_and_prompts_compute_as_their_separate_calls_do(ki
 
 FUSED = {
     "gated delta net": {"class": "gated_delta_net", "fields": {
-        "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 128,
+        "linear_num_key_heads": 1, "linear_num_value_heads": 2, "linear_key_head_dim": 128,
         "linear_value_head_dim": 128}},
     "kimi delta attention": {"class": "kimi_delta_attention", "fields": {
         "linear_num_heads": 2, "linear_head_dim": 128, "linear_conv_kernel_dim": 4}},
-    "mamba2": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 64, "state_size": 128,
+    "mamba2": {"class": "mamba2", "fields": {"num_heads": 2, "head_dim": 64, "state_size": 128,
                                              "n_groups": 1, "chunk_size": 4}},
 }
 """Each recurrent kind whose decode token one kernel takes whole, its conv, gates and update (and its gated
-norm), at the heads' widths that kernel runs."""
+norm), at the heads' widths that kernel runs and as few of them as it shares a key between: interpreted, its
+launches are nearly all the test's time."""
 
 
 @attending("reference")
@@ -453,7 +461,8 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
 
     from dew.nn.kernels import generation
 
-    model = recurrent(kind).clone(mixer=FUSED[kind])
+    # One layer: the kernel and the state it writes are a layer's own.
+    model = recurrent(kind).clone(mixer=FUSED[kind], num_layers=1)
     mixed, separate = ((mixed_state_step, separate_state_steps) if fed == 1
                        else (mixed_block_step, separate_block_steps))
     draw = state_draw(model, *(() if fed == 1 else (fed,)))

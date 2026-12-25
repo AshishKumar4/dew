@@ -40,7 +40,8 @@ def test_a_rows_walks_fill_the_device_or_take_a_program_a_pair(packed):
         return out.astype(jnp.float32).sum() + final.sum()
 
     traced: list = []
-    with refusals.scope():
+    # The recurrence template's walks, named: the delta rule's default route takes Rime's launches first.
+    with refusals.scope(), generation.chosen(gated_delta_rule="mosaic_gpu"):
         lowered_for(jax.grad(step, argnums=(0, 1, 2, 3, 4)), operands, target, kept=traced)
     with generation.assumed(target):
         multiprocessors = generation.gpu_target().multiprocessors

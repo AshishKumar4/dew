@@ -7,9 +7,9 @@ import contextvars
 import inspect
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Self
+from typing import ClassVar, NamedTuple, Self
 
 import jax
 
@@ -38,19 +38,40 @@ def executable_platform(executable: jax.stages.Compiled) -> str:
     return "none" if device is None else device.platform
 
 
+class Took(NamedTuple):
+    """The seconds a program's traces and lowerings took, and its compile."""
+
+    lowering: float
+    compiling: float
+
+
 class Span:
     """A compile through Dew's compile point (`dew.nn.kernels.options.OuterProgram`) and the work JAX does
     for it, wherever its context runs (a thread it is copied to among them): the program it compiles
     (`called`, `OuterProgram.called`), whether it built its own executable (`built`: compiled or read from
     JAX's persistent cache, not handed by its fingerprint, `dew.nn.kernels.options.taking`), and that
-    executable once compiled (`executable`), which states the backend it targets (`platform`)."""
+    executable once compiled (`executable`), which states the backend it targets (`platform`). What that work
+    took (`worked`), and what reading a compile from JAX's persistent cache saved of it (`saved`)."""
 
-    __slots__ = ("built", "called", "executable")
+    __slots__ = ("_compiles", "_lowerings", "built", "called", "executable", "saved")
 
     def __init__(self, called: str) -> None:
         self.called = called
         self.built = False
         self.executable: jax.stages.Compiled | None = None
+        self.saved = 0.0
+        self._lowerings, self._compiles = list[tuple[float, float]](), list[tuple[float, float]]()
+
+    def heard(self, kind: str, seconds: float) -> None:
+        """JAX has just ended a trace, a lowering or a compile of its (`EVENTS`), which took `seconds`."""
+        now = time.perf_counter()
+        (self._compiles if kind == "compiled" else self._lowerings).append((now - seconds, now))
+
+    @property
+    def worked(self) -> Took:
+        """What JAX has worked on it here, each moment once: a trace within another is a part of it, and two
+        compiles beside each other one stretch. What it waited for a compile's turn is none of it."""
+        return Took(_covered(self._lowerings), _covered(self._compiles))
 
     @property
     def platform(self) -> str | None:
@@ -83,7 +104,79 @@ def spanning(called: str) -> contextlib.AbstractContextManager[Span]:
     """Within the block, the work JAX does in this context is the compile of the program `called` the
     `Span` it yields stands for: each program a block hears there carries it (`Program.span`). Dew's
     compile point opens one for exactly the span of a compile (`OuterProgram._compiled_digested`)."""
-    return _held_as(_SPAN, Span(called))
+    return spanned(Span(called))
+
+
+def spanned(span: Span) -> contextlib.AbstractContextManager[Span]:
+    """`spanning` for a `span` whose program is lowered in one block and compiled in another, beside others
+    (`dew.nn.kernels.options.compiled_together`)."""
+    _listening()
+    return _held_as(_SPAN, span)
+
+
+class Making:
+    """What the programs of a block take to make (`making`)."""
+
+    __slots__ = ("_began", "_spared", "ended")
+
+    def __init__(self) -> None:
+        self._began, self._spared = time.perf_counter(), list[float]()
+        self.ended: float | None = None
+
+    def spared(self, seconds: float) -> None:
+        """Programs of the block were read, which take `seconds` more to make than this process worked on
+        it."""
+        self._spared.append(max(seconds, 0.0))
+
+    @property
+    def seconds(self) -> float:
+        """The seconds the block has run for, and those its programs would have taken it had none been
+        kept."""
+        return (self.ended or time.perf_counter()) - self._began + sum(self._spared)
+
+
+_MAKING: contextvars.ContextVar[Making | None] = _cache.untraced(
+    contextvars.ContextVar("dew_compile_making", default=None))
+
+
+@contextlib.contextmanager
+def making() -> Iterator[Making]:
+    """Within the block, what each program compiled here takes to make, though this process only reads it:
+    one an earlier process traced and kept (`dew.nn.kernels.restarts`), by what that one's record says, and
+    an executable of JAX's persistent cache, by what JAX keeps of its compile. A read's own seconds, a tenth
+    of a compile's or less, say nothing of what a program none kept would take."""
+    with _held_as(_MAKING, Making()) as block:
+        try:
+            yield block
+        finally:
+            block.ended = time.perf_counter()
+
+
+def made(programs: Sequence[tuple[Span, Took | None]], threads: int = 1) -> list[Took]:
+    """What making each of `programs` takes, now that they are compiled, up to `threads` of them at once:
+    what an earlier process that traced it says (its second), else the work done here and what a read of its
+    compile saved. The open block hears what of them together this process was spared (`making`)."""
+    worked = [span.worked for span, _ in programs]
+    took = [here._replace(compiling=here.compiling + span.saved) if kept is None else kept
+            for here, (span, kept) in zip(worked, programs, strict=True)]
+    if (block := _MAKING.get()) is not None and programs:
+        block.spared(_together(took, threads) - _together(worked, threads))
+    return took
+
+
+def _covered(stretches: Sequence[tuple[float, float]]) -> float:
+    """The seconds `stretches`, each from when to when, cover, those two share once."""
+    covered, until = 0.0, float("-inf")
+    for began, ended in sorted(stretches):
+        covered, until = covered + max(0.0, ended - max(began, until)), max(until, ended)
+    return covered
+
+
+def _together(programs: Sequence[Took], threads: int) -> float:
+    """The seconds `programs` take made together, each lowered in turn and then `threads` compiled at once: no
+    less than the longest compile, nor than the threads' even share of them all."""
+    compiles = [program.compiling for program in programs]
+    return sum(program.lowering for program in programs) + max(*compiles, sum(compiles) / threads)
 
 
 def owning() -> contextlib.AbstractContextManager[Owner]:
@@ -124,7 +217,11 @@ EVENTS: Mapping[str, str] = {"/jax/core/compile/jaxpr_trace_duration": "traced",
                               "/jax/core/compile/jaxpr_to_mlir_module_duration": "lowered",
                               BACKEND: "compiled"}
 """JAX's events of a trace, a lowering and a backend compile (`jax.monitoring`'s durations), by what each is.
-This module's one listener (`_heard`) hears them for every open `Compiles` and `executable_only` block."""
+This module's one listener (`_heard`) hears them for every open `Compiles` and `executable_only` block, and
+for the program each is of (`Span`)."""
+SAVED = "/jax/compilation_cache/compile_time_saved_sec"
+"""JAX's event of a compile read from its persistent cache: the seconds it took the process that kept it, in
+whole ones, less the read's own."""
 
 CACHE_EVENTS = {"/jax/compilation_cache/compile_requests_use_cache": "missed",
                 "/jax/compilation_cache/cache_hits": "loaded",
@@ -197,9 +294,14 @@ def _heard(event: str, duration_secs: float, **metadata: str | int) -> None:
     """`EVENTS`' one listener: an event is told to every open `Compiles`, as JAX records it once the work is
     done, and then raises `ExecutableOnly` on a thread within `executable_only`. It is told under the lock a
     block closes under, so a block closes once the events told to it are held."""
+    span = _SPAN.get()
+    if event == SAVED and span is not None:
+        span.saved += max(duration_secs, 0.0)
     kind = EVENTS.get(event)
     if kind is None:
         return
+    if span is not None:
+        span.heard(kind, duration_secs)
     cache = _reads.take() if kind == "compiled" else None
     with _open_lock:
         for compiles in _open:

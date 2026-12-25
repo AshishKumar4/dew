@@ -121,16 +121,18 @@ class GptOssExperts(nn.Module):
         # A served checkpoint's packed banks stand in for the matrices where the module's collection holds
         # them (`dew.nn.dense.packed_matrix`: a 4-bit checkpoint's experts as their codes, row 4516).
         gate_up = packed_matrix(self, "gate_up_proj", lambda: self.param(
-            "gate_up_proj", declared(initializer, FUSED_EXPERT_AXES["gate_up_proj"]),
+            "gate_up_proj", declared(initializer, FUSED_EXPERT_AXES["gate_up_proj"], self.dispatch),
             (self.num_local_experts, self.hidden_size, 2 * self.intermediate_size)))
         gate_bias = self.param("gate_up_proj_bias",
-                               declared(nn.initializers.zeros, FUSED_EXPERT_AXES["gate_up_proj_bias"]),
+                               declared(nn.initializers.zeros, FUSED_EXPERT_AXES["gate_up_proj_bias"],
+                                        self.dispatch),
                                (self.num_local_experts, 2 * self.intermediate_size))
         down = packed_matrix(self, "down_proj", lambda: self.param(
-            "down_proj", declared(initializer, FUSED_EXPERT_AXES["down_proj"]),
+            "down_proj", declared(initializer, FUSED_EXPERT_AXES["down_proj"], self.dispatch),
             (self.num_local_experts, self.intermediate_size, self.hidden_size)))
         down_bias = self.param("down_proj_bias",
-                               declared(nn.initializers.zeros, FUSED_EXPERT_AXES["down_proj_bias"]),
+                               declared(nn.initializers.zeros, FUSED_EXPERT_AXES["down_proj_bias"],
+                                        self.dispatch),
                                (self.num_local_experts, self.hidden_size))
         # One compute dtype for every operand, inferred from the stored ones; each bank it narrows cast
         # before the dispatch, through the step's copy where it holds one, as `ExpertMLP`'s are

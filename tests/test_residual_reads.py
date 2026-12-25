@@ -1690,21 +1690,68 @@ def test_a_bf16_tied_heads_logits_are_its_output_tables(head):
         tabled = jax.jit(table.logits)(hidden)
     np.testing.assert_array_equal(logits, tabled.astype(logits.dtype))
 
-def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
+
+def _chunk_step(model, *, dt=jnp.float32):
+    """`model`'s training step on a draw of `spanned_chunks`: its logits along a cotangent and a hundredth of
+    its sown auxiliary losses, in `dt`; its logits and every gradient."""
+    def run(v, t, c):
+        def loss(p):
+            y, st = model.apply({**v, "params": p}, t, train=True, mutable=["aux_losses"])
+            aux = sum((jnp.sum(a.astype(dt)) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, dt))
+            return jnp.sum(jnp.asarray(y, dt) * c.astype(dt)) + 0.01 * aux, y
+        (_, y), g = jax.value_and_grad(loss, has_aux=True)(v["params"])
+        return (y, *jax.tree.leaves(g))
+    return jax.jit(run)
+
+
+@pytest.fixture(scope="module")
+def spanned_chunks():
+    """The loop `RematPolicy.spanned_chunk` is held on, made once for its tests: a BF16 decoder over two
+    experts whose loop's later passes read each of its rule's two knots and the memory carried between them
+    (row 19319), its constructor's arguments (`config`) and unchunked `spanned_local` rung (`rung`), a token
+    batch and its variables' shapes (`tokens`, `tree`), check 1's draw (`draw`), and the steps a chunked
+    rung's is held to, the unchunked rung's and the float64 run's (`reference`, `truth`), each compiled once
+    for every site. Every draw's variables come of one compiled init: an eager one dispatched each primitive
+    of the loop's init apart at each of the gate's draws, 8 s and a cache of programs a draw, which ran the
+    site to 596 s and its process to 6.6 GB (row 19296)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture
+
+    rule = ResidualReads(
+        block_size=4, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    config = {
+        "vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4,
+        "num_kv_heads": 2, "head_dim": 16, "mlp_features": 128, "tie_embeddings": False,
+        "mixture": Mixture(experts=4, top_k=2),
+        "loop": Loop(steps=3, step_norm=False, remat=True, backprop_steps=3, sampler="exp", rule=rule),
+    }
+    rung = dataclasses.replace(REMAT_POLICIES["save_dot_with_context_except_mlp"], spanned_local=True)
+    unchunked = CausalTransformer(**config, dtype=jnp.bfloat16, remat=rung)
+    tokens = ids(length=16, seed=3)
+    init = jax.jit(functools.partial(unchunked.init, train=True))
+
+    def draw(seed):
+        t = ids(length=16, seed=seed + 10)
+        c = jax.random.normal(jax.random.key(seed + 11), (*t.shape, VOCAB), jnp.float32) * 0.1
+        v = moved_reads(init(jax.random.key(seed + 10), t), seed + 10)
+        return v, t, c
+
+    return {"config": config, "rung": rung, "tokens": tokens,
+            "tree": jax.eval_shape(init, jax.random.key(3), tokens), "draw": draw,
+            "reference": dew_path(_chunk_step(unchunked)),
+            "truth": _chunk_step(CausalTransformer(**config, dtype=jnp.float64, remat=None), dt=jnp.float64)}
+
+
+@pytest.mark.shared_setup("spanned_chunks")
+def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors(spanned_chunks):
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
     (both even and uneven), preserving `SPANNED_ENDPOINTS`, auxiliary sows, Flax interceptors, and Check 1
-    float64 gradient parity across Pass 1 and two later passes in BF16, the later ones reading each of the
-    rule's two knots and the memory carried between them (row 19319). Every draw's variables come of one
-    compiled init: an eager one dispatched each primitive of the loop's init apart at each of the gate's
-    draws, 8 s and a cache of programs a draw, which ran the site to 596 s and its process to 6.6 GB (row
-    19296)."""
-    from dew.nn.backbones.decoder_block import (
-        REMAT_POLICIES,
-        Mixture,
-        RematPolicy,
-        remat_policy,
-        remat_record,
-    )
+    float64 gradient parity across Pass 1 and two later passes in BF16 (`spanned_chunks`). Its uneven chunks
+    offloading residuals: `test_an_offloading_spanned_chunk_computes_the_unchunked_rungs_gradients`."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, RematPolicy, remat_policy, remat_record
     from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
     from dew.nn.programs import equations
 
@@ -1715,28 +1762,10 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     pol = dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True, spanned_chunk=2)
     assert remat_policy(remat_record(pol)) == pol
 
-    rule = ResidualReads(
-        block_size=4, read_at=TimeReads(knots=2, anchor_shift=True),
-        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
-        identity_keys=True, core_read=True,
-    )
-    base_kw = {
-        "vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4,
-        "num_kv_heads": 2, "head_dim": 16, "mlp_features": 128, "tie_embeddings": False,
-        "mixture": Mixture(experts=4, top_k=2),
-        "loop": Loop(steps=3, step_norm=False, remat=True, backprop_steps=3, sampler="exp", rule=rule),
-    }
-    base_pol = dataclasses.replace(REMAT_POLICIES["save_dot_with_context_except_mlp"], spanned_local=True)
-    m_ref = CausalTransformer(**base_kw, dtype=jnp.bfloat16, remat=base_pol)
-    m_c2 = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
-                             remat=dataclasses.replace(base_pol, spanned_chunk=2))
-    m_c3 = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
-                             remat=dataclasses.replace(base_pol, spanned_chunk=3))
-    m_f64 = CausalTransformer(**base_kw, dtype=jnp.float64, remat=None)
-
-    tok = ids(length=16, seed=3)
-    init = jax.jit(functools.partial(m_ref.init, train=True))
-    tree = jax.eval_shape(init, jax.random.key(3), tok)
+    rung, tok, tree = spanned_chunks["rung"], spanned_chunks["tokens"], spanned_chunks["tree"]
+    m_ref, m_c2, m_c3 = (
+        CausalTransformer(**spanned_chunks["config"], dtype=jnp.bfloat16, remat=remat)
+        for remat in (rung, *(dataclasses.replace(rung, spanned_chunk=chunk) for chunk in (2, 3))))
 
     def _seen_paths(model):
         paths: list[tuple[str, ...]] = []
@@ -1759,33 +1788,23 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     traced = jax.make_jaxpr(jax.value_and_grad(_traced))(tree["params"], tree).jaxpr
     assert SPANNED_ENDPOINTS in {eqn.params["name"] for eqn in equations(traced)
                                  if eqn.primitive.name == "name"}
+    # Each row held to its own float64 value, no cancelling row sized by its terms (`terms=False`): the
+    # stricter verdict, where sizing them walked the float64 program, 300 s of the site's 420.
+    assert_as_exact(_chunk_step(m_c2), spanned_chunks["reference"], spanned_chunks["draw"],
+                    "spanned_chunk=2 bf16", seeds=8, truth_fn=spanned_chunks["truth"], terms=False)
 
-    def draw(seed):
-        t = ids(length=16, seed=seed + 10)
-        c = jax.random.normal(jax.random.key(seed + 11), (*t.shape, VOCAB), jnp.float32) * 0.1
-        v = moved_reads(init(jax.random.key(seed + 10), t), seed + 10)
-        return v, t, c
 
-    def _step(model, *, dt=jnp.float32):
-        def run(v, t, c):
-            def loss(p):
-                y, st = model.apply({**v, "params": p}, t, train=True, mutable=["aux_losses"])
-                aux = sum((jnp.sum(a.astype(dt)) for a in jax.tree.leaves(st)
-                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, dt))
-                return jnp.sum(jnp.asarray(y, dt) * c.astype(dt)) + 0.01 * aux, y
-            (_, y), g = jax.value_and_grad(loss, has_aux=True)(v["params"])
-            return (y, *jax.tree.leaves(g))
-        return jax.jit(run)
+@pytest.mark.shared_setup("spanned_chunks")
+def test_an_offloading_spanned_chunk_computes_the_unchunked_rungs_gradients(spanned_chunks):
+    """A `spanned_local` rung of uneven replay chunks of three that offloads its context and gate
+    (`minimal_with_context_offload_gate`) computes the unchunked rung's logits and gradients
+    (`spanned_chunks`), check 1 in BF16 against float64, each row held to its own value (`terms=False`)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
 
-    m_off = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
-                              remat=dataclasses.replace(REMAT_POLICIES["minimal_with_context_offload_gate"],
-                                                        spanned_local=True, spanned_chunk=3))
-    truth_step = _step(m_f64, dt=jnp.float64)
-    for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_off, "spanned_chunk=3 offload bf16")):
-        # Each row held to its own float64 value, no cancelling row sized by its terms (`terms=False`): the
-        # stricter verdict, where sizing them walked the float64 program, 300 s of the site's 420.
-        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step,
-                        terms=False)
+    offloading = CausalTransformer(**spanned_chunks["config"], dtype=jnp.bfloat16, remat=dataclasses.replace(
+        REMAT_POLICIES["minimal_with_context_offload_gate"], spanned_local=True, spanned_chunk=3))
+    assert_as_exact(_chunk_step(offloading), spanned_chunks["reference"], spanned_chunks["draw"],
+                    "spanned_chunk=3 offload bf16", seeds=8, truth_fn=spanned_chunks["truth"], terms=False)
 
 
 def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_their_checkpoints():

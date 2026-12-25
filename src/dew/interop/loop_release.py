@@ -20,8 +20,8 @@ lane, or any other field of the loop its later passes compute by.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import numpy as np
@@ -91,24 +91,51 @@ def section(model) -> Mapping[str, object]:
     return _stated(model)
 
 
-FIELDS = ("loop_start", "loop_end", "block_size", "num_passes", "knots", "sampler", "previous_weight",
-          "adapter_rank", "memory_lanes", "memory_timing", "identity_keys", "core_read", "anchor_shift",
-          "router_deltas", "scaled", "norm_eps")
+@dataclasses.dataclass(frozen=True)
+class _Field:
+    """One field a section states (`SECTION`): its `name`, the model's value of it the writer states
+    (`of`), its reading of a section's value (`read`, `_records`' reader of its type, the field named
+    in its refusal), and the names a field naming one takes (`options`, none where it names none)."""
+
+    name: str
+    of: Callable[[nn.Module], int | float | bool | str]
+    read: Callable[[object, str], int | float | bool | str]
+    options: tuple[str, ...] = ()
+
+    def value(self, section: Mapping[str, object]) -> int | float | bool | str:
+        """The `section`'s value of this field as its type, one of its `options` where it names one."""
+        value = self.read(section[self.name], self.name)
+        return _one_of(value, self.options, self.name) if isinstance(value, str) and self.options else value
+
+
+_SECTION_FIELDS = (
+    _Field("loop_start", lambda model: model.loop.span(model.num_layers)[0], _records.integer),
+    _Field("loop_end", lambda model: model.loop.span(model.num_layers)[1], _records.integer),
+    _Field("block_size", lambda model: model.loop.rule.block_size, _records.integer),
+    _Field("num_passes", lambda model: model.loop.steps, _records.integer),
+    _Field("knots", lambda model: model.loop.rule.read_at.knots, _records.integer),
+    _Field("sampler", lambda model: model.loop.sampler, _records.text, _SAMPLERS),
+    _Field("previous_weight", lambda model: model.loop.rule.previous_weight, _records.number),
+    _Field("adapter_rank", lambda model: model.loop.rule.adapter_rank, _records.integer),
+    _Field("memory_lanes", lambda model: model.loop.rule.memory_lanes, _records.integer),
+    _Field("memory_timing", lambda model: model.loop.rule.memory_timing, _records.text, _TIMINGS),
+    _Field("identity_keys", lambda model: model.loop.rule.identity_keys, _records.boolean),
+    _Field("core_read", lambda model: model.loop.rule.core_read, _records.boolean),
+    _Field("anchor_shift", lambda model: model.loop.rule.read_at.anchor_shift, _records.boolean),
+    _Field("router_deltas", lambda model: model.loop.router_deltas, _records.boolean),
+    _Field("scaled", lambda model: model.loop.rule.scaled, _records.boolean),
+    _Field("norm_eps", lambda model: model.norm_eps, _records.number),
+)
+"""Every field a section states, the one statement its writer (`_stated`), its reader (`looped`) and its
+refusal of a field past them read, each exactly once."""
+
+FIELDS = tuple(field.name for field in _SECTION_FIELDS)
 """Every field a section states (`_stated`) and its reading reads (`looped`), each exactly once."""
 
 
 def _stated(model) -> Mapping[str, object]:
     """The section `model`'s residual-read loop by time states (`section`), each of its `FIELDS`."""
-    loop = model.loop
-    reads = loop.rule
-    first, end = loop.span(model.num_layers)
-    stated = {"loop_start": first, "loop_end": end, "block_size": reads.block_size, "num_passes": loop.steps,
-              "knots": reads.read_at.knots, "sampler": loop.sampler, "previous_weight": reads.previous_weight,
-              "adapter_rank": reads.adapter_rank, "memory_lanes": reads.memory_lanes,
-              "memory_timing": reads.memory_timing, "identity_keys": reads.identity_keys,
-              "core_read": reads.core_read, "anchor_shift": reads.read_at.anchor_shift,
-              "router_deltas": loop.router_deltas, "scaled": reads.scaled, "norm_eps": model.norm_eps}
-    return {name: stated[name] for name in FIELDS}
+    return {field.name: field.of(model) for field in _SECTION_FIELDS}
 
 
 def looped(stated: Mapping[str, object], decoder) -> Loop:
@@ -124,26 +151,18 @@ def looped(stated: Mapping[str, object], decoder) -> Loop:
     if missing:
         raise ValueError(f"{SECTION} lacks {missing}, which the residual-read loop checkpoint extension "
                          "reads")
-    if _records.number(held["norm_eps"], "norm_eps") != norm_eps:
+    # Each value as its field's reader read it, its type that reader's.
+    read: dict[str, Any] = {field.name: field.value(held) for field in _SECTION_FIELDS}
+    if read["norm_eps"] != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
                          f"{norm_eps}")
-    times = TimeReads(_records.integer(held["knots"], "knots"),
-                      anchor_shift=_records.boolean(held["anchor_shift"], "anchor_shift"))
     reads = ResidualReads(
-        _records.integer(held["block_size"], "block_size"), times,
-        previous_weight=_records.number(held["previous_weight"], "previous_weight"),
-        adapter_rank=_records.integer(held["adapter_rank"], "adapter_rank"),
-        memory_lanes=_records.integer(held["memory_lanes"], "memory_lanes"),
-        memory_timing=_one_of(_records.text(held["memory_timing"], "memory_timing"), _TIMINGS,
-                              "memory_timing"),
-        identity_keys=_records.boolean(held["identity_keys"], "identity_keys"),
-        core_read=_records.boolean(held["core_read"], "core_read"),
-        scaled=_records.boolean(held["scaled"], "scaled"))
-    return Loop(_records.integer(held["num_passes"], "num_passes"), step_norm=False,
-                layers=(_records.integer(held["loop_start"], "loop_start"),
-                        _records.integer(held["loop_end"], "loop_end")),
-                rule=reads, sampler=_one_of(_records.text(held["sampler"], "sampler"), _SAMPLERS, "sampler"),
-                router_deltas=_records.boolean(held["router_deltas"], "router_deltas"))
+        read["block_size"], TimeReads(read["knots"], anchor_shift=read["anchor_shift"]),
+        previous_weight=read["previous_weight"], adapter_rank=read["adapter_rank"],
+        memory_lanes=read["memory_lanes"], memory_timing=read["memory_timing"],
+        identity_keys=read["identity_keys"], core_read=read["core_read"], scaled=read["scaled"])
+    return Loop(read["num_passes"], step_norm=False, layers=(read["loop_start"], read["loop_end"]),
+                rule=reads, sampler=read["sampler"], router_deltas=read["router_deltas"])
 
 
 def _differing(stated, held, path: str) -> list[str]:
@@ -256,21 +275,42 @@ def unlooped(model: nn.Module, config: Mapping[str, object]) -> tuple[nn.Module,
     return _with_decoder(model, decoder.clone(loop=None)), without_section(config)
 
 
+def held_apart(model, variables: Variables) -> tuple[Variables, Mapping[tuple[str, ...], object]]:
+    """`variables` (thawed: every parameter under `params`) without `model`'s loop's own parameters (`own`),
+    and those by their paths in its decoder's parameters: none where it runs no residual-read loop. A
+    publication casting a tree to its serving dtype holds them apart (`dew.inference.rollouts`), as the
+    release writes them in float32 (`loop_split`), so no cast rounds them first; `rejoined` restores them."""
+    if not held_loop(model):
+        return variables, {}
+    params = flatten_dict(dict(_decoder_params(model, variables)))
+    kept = unflatten_dict({path: leaf for path, leaf in params.items() if not own(path)})
+    held = {path: leaf for path, leaf in params.items() if own(path)}
+    return _with_decoder_params(model, variables, kept), held
+
+
+def rejoined(model, variables: Variables, held: Mapping[tuple[str, ...], object]) -> Variables:
+    """`variables` holding `model`'s loop's own parameters `held` again (`held_apart`'s inverse)."""
+    if not held:
+        return variables
+    params = flatten_dict(dict(_decoder_params(model, variables)))
+    return _with_decoder_params(model, variables, unflatten_dict({**params, **held}))
+
+
 def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
                ) -> tuple[Variables, Mapping[str, np.ndarray]]:
     """`model`'s export tree `values` (`Pretrained.export`'s, every weight as it writes them: merged,
-    thawed, folded) without its loop's own parameters, and those as the release writes them (module
-    docstring), float32 under its decoder's prefix in a release of `config`, each read home as it is read
-    (`dew.collective.read_home`): none where it runs no residual-read loop."""
+    thawed, folded) without its loop's own parameters (`held_apart`), and those as the release writes them
+    (module docstring), float32 under its decoder's prefix in a release of `config`, each read home as it is
+    read (`dew.collective.read_home`): none where it runs no residual-read loop."""
     if not held_loop(model):
         return values, {}
     at = prefix(config)
-    params = flatten_dict(dict(_decoder_params(model, values)))
+    kept, params = held_apart(model, values)
     names: dict[str, tuple[tuple[str, ...], bool]] = {}
     for path in params:
         if (layer := _routed_delta(path)) is not None:
             names[f"{at}layers.{layer}.mlp.gate.{ROUTER_DELTA}"] = (path, True)
-        elif own(path):
+        else:
             names[at + ".".join(path)] = (path, False)
 
     shapes = jax.tree.map(np.shape, {path: params[path] for path, _ in names.values()})
@@ -285,9 +325,8 @@ def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
         value = read_home(params[path]).astype(np.float32)
         return np.ascontiguousarray(np.swapaxes(value, 1, 2)) if swapped else value
 
-    kept = unflatten_dict({path: leaf for path, leaf in params.items() if not own(path)})
     tensors = LazyTensors({name: spec(*held) for name, held in names.items()}, build)
-    return _with_decoder_params(model, values, kept), tensors
+    return kept, tensors
 
 
 def loop_tensors(names, at: str) -> frozenset[str]:

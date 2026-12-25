@@ -237,8 +237,7 @@ class Stepping[LossT, EffectsT]:
                            placed=None if shardings is None else shardings.variables["params"],
                            handed=None if shardings is None else handed_in(shardings.compute),
                            copy_gradients=at_copies(once, copies or {}, window=split * settings.accumulation,
-                                             scaled=settings.dynamic_scale, apart=separate,
-                                             optimizer=settings.optimizer))
+                                             scaled=settings.dynamic_scale, apart=separate))
 
     def fetched(self, current, shardings):
         """Custom steps read every field up front. The transaction fetches its own commit fields."""

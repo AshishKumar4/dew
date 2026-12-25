@@ -241,7 +241,11 @@ def whole_digest() -> str:
     version not read: what a record of code no closure bounds keys on (a launch with a hook,
     `provenance_code`; a rung, a verified mapping, a saved source's export), which reads every file. A
     file gone since the tree was listed is none of it. Every file of the packages is read, a module's whose
-    name is no identifier among them (importlib loads `dew/extra-name.py`), and every name of `rime`'s."""
+    name is no identifier among them (importlib loads `dew/extra-name.py`), and every name of `rime`'s.
+    Where `DEW_CODE_ID` is set, that name's digest and no file read: a run named as no other is, a test's,
+    finds the records it and its children made and no other's."""
+    if named := _environment.read("DEW_CODE_ID"):
+        return hashlib.sha256(f"named\0{named}".encode()).hexdigest()
     digest = hashlib.sha256()
     try:
         for relative in _listed():

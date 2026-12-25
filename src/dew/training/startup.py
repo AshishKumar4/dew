@@ -381,9 +381,9 @@ def predated(saved: JSON, now: JSON) -> JSON:
 def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",
                                                checkpoints: "Checkpoints", step: int, training: JSON) -> None:
     """Check identity before any data or run metadata is changed, with the live precision settings."""
-    from dew.training.distributed import under_numerics
+    from dew.training.distributed import trainer_scope
 
-    with under_numerics(trainer.numerics):
+    with trainer_scope(trainer):
         differs = computation_differs(trainer, checkpoints, step, training)
     if differs:
         raise ValueError(f"the checkpoint at step {step} in {checkpoints.directory} trained another "

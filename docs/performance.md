@@ -1880,6 +1880,42 @@ count does. On a Colab A100 40GB, base and head alternating for two rounds (c42)
 
 The paged kernel's own step is what remains: 5.1 against 4.1 ms a decode-only step.
 
+### An 8B decoder on an H100, 2026-12-25
+
+I served a released 8B decoder (36 layers, 4096 wide, 32 query heads over 8
+key heads) in bf16 on an H100 SXM 80 GB with the same tool: 256-token
+prompts, 128 greedy output tokens and twice as many requests as slots, closed
+loop, over Dew's paged cache in pages of 64 tokens. vLLM is 0.35.0 with its
+own settings, 2,048 prompt tokens a step among them. FlashInfer's kernels were
+not installed, so its attention ran without them. The two engines ran on two
+machines of the same GPU and driver; a Dew server told to read every prompt at
+once ran on both, and its tokens a second agreed within 1%. Medians of four
+repeats for Dew and three for vLLM:
+
+| slots | | tokens a second | first token p50 / p99 (ms) | token gap p50 (ms) |
+|---:|---|---:|---:|---:|
+| 64 | Dew | 4221 | 401 / 818 | 12.0 |
+| | Dew, `admission=64` | 4137 | 839 / 845 | 8.9 |
+| | vLLM | 5882 | 147 / 417 | 9.5 |
+| 128 | Dew | 4961 | 427 / 1721 | 22.2 |
+| | Dew, `admission=128` | 4935 | 1688 / 1700 | 12.7 |
+| | vLLM | 8260 | 203 / 852 | 13.8 |
+| 256 | Dew | 5637 | 851 / 3457 | 38.4 |
+| | Dew, `admission=256` | 5419 | 3598 / 3623 | 19.1 |
+| | vLLM | 9775 | 276 / 1820 | 23.3 |
+
+Dew serves 0.72, 0.60 and 0.58 of vLLM's tokens a second. Reading prompts is
+the larger part of the gap: at 256 slots the first 65,536 prompt tokens take
+Dew 3.5 s and vLLM 1.8, and a run reads as many twice, which is 60% of Dew's
+11.6 s. Dew reads them at under a third of the GPU's bf16 peak.
+
+A server that is told no `admission` reads the prompts that wait 16 or 32 at
+a time here, by what its own steps have taken. Half the requests then have
+their first token two to four times sooner than where one step reads them all,
+with as many tokens a second or a few percent more. The gap between a
+request's tokens grows, as the rows that draw first wait through the steps
+that read the rest.
+
 ### The remaining gap, 2026-10-03
 
 At 64 slots Dew serves 7146 and 7197 tokens a second (medians of five runs,

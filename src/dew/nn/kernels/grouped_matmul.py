@@ -22,7 +22,7 @@ from dew import _cache
 from dew._rime import composites as _rime_composites, rows_dispatch
 from dew._rime.op_work import eight
 
-from . import generation, selection, targets
+from . import gemm_xla, generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
 from .grouped_rows import gather_rows, group_offsets
@@ -158,8 +158,8 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     whole, no pair, FP8 scales or promoted sum, hooks its programs say (a kernel gradient's none, one over a
     Parted prologue's ranges none), and no side matrices. Its dtypes, its matrix's orientation (`b_layout`)
     and its groups' rows, routed or not, are the planner's to judge. A kernel gradient is
-    `rime.grouped_tgmm`'s, its rows' groups summed apart (a dense one's one group, `[1, K, N]`), the
-    cotangent's rows gathered where a table reads them (`gathered_steps`)."""
+    `rime.grouped_tgmm`'s, its rows' groups summed apart (a dense one's one group, `[1, K, N]`), each
+    operand's rows a table gathers gathered before it (`_rime_launch`)."""
     gradient = case.kind.made is Made.KERNEL_GRADIENT
     if not case.placed or targets.tpu(case.target):
         return "no CUDA GPU of sm80 or later runs the call"
@@ -188,9 +188,8 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     # its pair or side matrices (refused as `case.paired`), then a bank's first matrix, gathered rows and
     # scattered rows where it has them (`gmm_call`).
     if gradient:
-        tables = args[4] if len(args) > 4 else None
-        if (len(args) > 5 and args[5]) or (tables is not None and tables[0] is not None):
-            return "a kernel gradient of cotangents side by side, or whose tokens' rows a table gathers"
+        if len(args) > 5 and args[5]:
+            return "a kernel gradient of cotangents side by side"
         return None
     optional = args[5:]
     banked = len(optional) > 1 and optional[1] is not None
@@ -315,39 +314,48 @@ def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
 
 
 def _rime_admitted(case: GroupedCase) -> RimeLaunch | str:
-    """`case`'s one Rime launch, or why none of Rime's GEMMs takes it: the decode GEMV (`_rime_gemv`), or the
-    GEMM `_rime_launch` makes of it where it carries nothing Rime's launch does not take (`_rime_unfit`) and
-    Rime's own planner takes that launch at its operands (`composites.planned`, as XLA's pass plans it), its
-    verdicts the refusal. Asked once a call (`GroupedCase.rime`): the Rime selector's needs, its refusal and
-    the launch read the one answer (row 19505)."""
+    """`case`'s one Rime launch, or why none of Rime's GEMMs takes it: the decode GEMV (`_rime_gemv`,
+    `_rime_gemv_launch`, which reads no target), or the GEMM `_rime_launch` makes of it at the target where
+    it carries nothing Rime's launch does not take (`_rime_unfit`) and Rime's own planner takes that launch
+    at its operands (`composites.planned`, as XLA's pass plans it), its verdicts the refusal. Asked once a
+    call (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer
+    (row 19505)."""
     if _rime_gemv(case):
-        return RimeLaunch(_rime_composites.splitk_gemv, *_rime_launch(case, _rime_composites.splitk_gemv))
+        return RimeLaunch(_rime_composites.splitk_gemv, *_rime_gemv_launch(case))
     if (unfit := _rime_unfit(case)) is not None:
         return f"Rime's GEMMs do not take {unfit}"
     if (sm := rows_dispatch.target_sm()) is None:
         return "no target names Rime's GPU"
     plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
-    launch, operands = _rime_launch(case, plan)
+    launch, operands = _rime_launch(case, plan, sm)
     if (reason := _rime_composites.declined(sm, launch, *operands)) is None:
         return RimeLaunch(plan, launch, operands)
     return f"Rime's own planner declines the launch the call makes: {reason}"
 
 
-def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
-    """`plan`'s launch at `case`'s operands, `(launch, operands)`: a function of the call's array operands
-    (abstract ones where a planner traces it, `jax.eval_shape(launch, *operands)`), so nothing is computed
-    outside the trace that calls it. Its matrix where it lies (`[N, K]` read transposed, `trans_rhs`, else
-    `[K, N]`: `b_layout`), a grouped GEMM's groups at their sizes' running offsets (`[G, N, K]` or `[G, K, N]`
-    matrices, or a bank's from its `first`), its rows gathered where the call reads them (`gather_mode`) and
-    scattered where it lands them (`scatter`); a kernel gradient's each group's rows of `tokens` transposed
-    times its rows of the cotangent (`[G, K, N]`), those at its table's rows where it has one
-    (`gathered_steps`); every other's at its one matrix."""
+def _rime_gemv_launch(case: GroupedCase) -> tuple[Callable, tuple]:
+    """The decode GEMV's launch at `case`'s operands (`splitk_gemv`), `(launch, operands)`: its tokens times
+    its one matrix, a function of the call's array operands as `_rime_launch`'s is."""
+    args, options = case.stated
+    out_dtype = jnp.dtype(options['out_dtype'])
+    return ((lambda tokens, other: _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)),
+            tuple(args[:2]))
+
+
+def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, tuple]:
+    """`plan`'s launch at `case`'s operands for the target `sm`, `(launch, operands)`: a function of the
+    call's array operands (abstract ones where a planner traces it, `jax.eval_shape(launch, *operands)`),
+    so nothing is computed outside the trace that calls it. Its matrix where it lies (`[N, K]` read
+    transposed, `trans_rhs`, else `[K, N]`: `b_layout`), a grouped GEMM's groups at their sizes' running
+    offsets (`[G, N, K]` or `[G, K, N]` matrices, or a bank's from its `first`), its rows gathered where
+    the call reads them (`gather_mode`) and scattered where it lands them (`scatter`); a kernel gradient's
+    each group's rows of `tokens` transposed times its rows of the cotangent (`[G, K, N]`), each operand's
+    rows at its table's entries where it has one, its FP32 sums where Rime's plan at `sm` splits a narrow
+    output's into parts (`composites.tgmm_parts`); every other's at its one matrix."""
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
-    if plan is _rime_composites.splitk_gemv:
-        return (lambda tokens, other: plan(tokens, other[0], output_dtype=out_dtype)), (tokens, other)
     # Its hooks as programs, their sides the call's epilogue then prologue operands after the product's own.
     if isinstance(case.programs, str):
         raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {case.programs}")
@@ -374,18 +382,24 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
         return dense, (tokens, other, sides)
 
     if plan is _rime_composites.grouped_tgmm:
-        tables = args[4] if len(args) > 4 else None
-        steps = None if tables is None else tables[1]
+        tables = (args[4] if len(args) > 4 else None) or (None, None)
+        # Rime's kernel gradient loads rows that lie as they are by TMA, and rows a table gathers through its
+        # staging threads' transpose of both operands, whose B300 rate is a small fraction of its tensor
+        # cores' (row 20063): each operand's rows a table gathers are gathered by XLA first, in one pass
+        # (`gemm_xla.gathered`, as XLA's program gathers them), and the launch takes both as they lie.
+        rows, steps = jax.eval_shape(gemm_xla.gathered, (tokens, other), tables)
+        # A bf16 or f16 gradient whose FP32 sums Rime's plan splits into parts takes them as FP32, which Rime
+        # adds up alone, and rounds them once after (`tgmm_parts`).
+        narrow = jnp.dtype(out_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+        summed = narrow and _rime_composites.tgmm_parts(sm, rows, steps, args[2].shape[0],
+                                                       gather_mode='none') > 1
 
-        def gradient(tokens, cotangent, sizes, steps):
-            # Each step's row of the cotangent as XLA's gathers read it (`gather_rows`: a slot table's
-            # entries are slots, its rows their quotients).
-            gathered = () if steps is None else (jnp.asarray(gather_rows(steps), jnp.int32),)
-            return as_stated(plan(tokens, cotangent, group_offsets(sizes), *gathered,
-                                  gather_mode='gathered_steps' if gathered else 'none',
-                                  output_dtype=out_dtype))
+        def gradient(tokens, cotangent, sizes, tables):
+            made = plan(*gemm_xla.gathered((tokens, cotangent), tables), group_offsets(sizes),
+                        output_dtype=jnp.float32 if summed else out_dtype, whole=case.kind.dense)
+            return as_stated(made.astype(out_dtype))
 
-        return gradient, (tokens, other, args[2], steps)
+        return gradient, (tokens, other, args[2], tables)
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 

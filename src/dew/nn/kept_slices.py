@@ -68,12 +68,14 @@ class ExpertBank(StackedLeaf, Protocol):
     """A bank of one matrix an expert (`moe.ExpertLinear`), `[num_experts, in_features, features]` over its
     `kernel_axes`, as an adapter binds to it (`dew.lora`) and its layer's dispatch reads what the adapter adds
     (`BankReads`): its update (`low_rank`), each row's own adapter's over a set (`variants`), None where none
-    does, and the experts it trains whole (`StackedLeaf`)."""
+    does, and the experts it trains whole (`StackedLeaf`); `dispatch` its mixture's, which every leaf
+    declared of its experts names (`sharding.ExpertBox`)."""
 
     num_experts: int
     in_features: int
     features: int
     kernel_axes: LogicalAxes | None
+    dispatch: str
 
     def low_rank(self) -> LowRank | None: ...
 
