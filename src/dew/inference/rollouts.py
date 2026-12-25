@@ -716,8 +716,14 @@ def _published(source: Pretrained, variables: Variables, dtype: jnp.dtype) -> Pr
     readout beside its backbone, `Pretrained.map_variables`) cast to the serving `dtype` where it is
     placed, on its devices: what a publisher exports or saves, a tensor at a time, each read home by the
     pool together inside `reading_home` as the writer reads it, so no host holds the whole tree (ledger
-    4370). Every process of a pool exports it alike."""
-    return replace(source, variables=variables).map_variables(lambda tree: _served(tree, dtype))
+    4370). Every process of a pool exports it alike. A residual-read loop's own parameters are held apart
+    from the cast (`loop_release.held_apart`): its release writes them in float32 (`loop_release.loop_split`),
+    which a serving dtype's rounding first would truncate (row 19901)."""
+    from dew.interop import loop_release
+
+    kept, held = loop_release.held_apart(source.model, thaw(variables))
+    published = replace(source, variables=kept).map_variables(lambda tree: _served(tree, dtype))
+    return replace(published, variables=loop_release.held_back(source.model, published.variables, held))
 
 
 @dataclass(frozen=True)
