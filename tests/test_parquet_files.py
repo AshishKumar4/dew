@@ -426,10 +426,15 @@ def test_an_ended_parquet_read_by_index_drops_its_tables_at_once(tmp_path):
     from dew.data.sources import files
 
     pq.write_table(pa.table({"id": list(range(8))}), tmp_path / "part.parquet", row_group_size=4)
-    before = files._TABLES._bytes
     records = Files(str(tmp_path), format="parquet").records("indexed")
+    assert isinstance(records, files._ArrowRecords)
+    number = records.number
+
+    def held() -> bool:
+        return any(read == number for read, _ in files._TABLES._held)
+
     assert int(records[5]["id"]) == 5
-    assert files._TABLES._bytes > before
+    assert held()
     del records
     gc.collect()
-    assert files._TABLES._bytes == before
+    assert not held()
