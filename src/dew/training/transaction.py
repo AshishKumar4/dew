@@ -17,7 +17,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Generic
 
 import jax
@@ -31,6 +31,7 @@ from jax.typing import DTypeLike
 from typing_extensions import TypeVar
 
 from dew._cache import outside_pricing
+from dew._records import scoped
 from dew.averaging import ema_update
 from dew.batch import EXAMPLE_ROWS, FROZEN, Batch, Variables, dicts, leaves_by_path, merge, under_roots
 from dew.data.dataset import rows_of
@@ -1023,17 +1024,12 @@ _GROUPS: contextvars.ContextVar[tuple[int, int | jax.Array] | None] = outside_pr
     contextvars.ContextVar("example_groups", default=None))
 
 
-@contextlib.contextmanager
-def example_groups(groups: int, group: int | jax.Array) -> Iterator[None]:
+def example_groups(groups: int, group: int | jax.Array) -> contextlib.AbstractContextManager[None]:
     """Within the block, a step's microbatch is group `group`'s share of `groups` equal ones (DiLoCo's,
     `dew.training.diloco`): its examples are placed and counted among the whole step's (`example_fields`),
     each group's rows the `group`th share of them, as one run of every row places them. `group` is the
     traced axis index within a step, and a host integer where a plan reads one group's shapes."""
-    token = _GROUPS.set((groups, group))
-    try:
-        yield
-    finally:
-        _GROUPS.reset(token)
+    return scoped(_GROUPS, (groups, group))
 
 
 def example_places(slot, split: int, rows: int, column: jax.Array | None = None, part=None,

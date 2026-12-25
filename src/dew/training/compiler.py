@@ -21,7 +21,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from dew import _facts
 from dew._cache import Carried, untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
-from dew._records import JSON, boolean, integer, json_value, listed, record
+from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
 from dew.algebra.fusion import fit_analysis
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
@@ -159,14 +159,9 @@ _HOST_ADMITTED: contextvars.ContextVar[bool] = untraced(contextvars.ContextVar(
 which no trace reads."""
 
 
-@contextlib.contextmanager
-def host_admitted() -> Iterator[None]:
+def host_admitted() -> contextlib.AbstractContextManager[None]:
     """Mark batches entering a compiled step as already host-admitted by `Trainer.fit`."""
-    token = _HOST_ADMITTED.set(True)
-    try:
-        yield
-    finally:
-        _HOST_ADMITTED.reset(token)
+    return scoped(_HOST_ADMITTED, True)
 
 
 def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool,

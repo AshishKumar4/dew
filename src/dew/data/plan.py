@@ -34,6 +34,7 @@ from dew._records import (
     json_value,
     listed,
     record,
+    scoped,
 )
 from dew._stated import Unestablished, stated
 from dew.data.compilation import checkout_now
@@ -228,18 +229,13 @@ _TOKENIZERS_EARLIER: contextvars.ContextVar[bool] = contextvars.ContextVar(
 wrote it (`tokenizers_as_earlier`); as it is otherwise."""
 
 
-@contextlib.contextmanager
-def tokenizers_as_earlier() -> Iterator[None]:
+def tokenizers_as_earlier() -> contextlib.AbstractContextManager[None]:
     """A plan's digests within spelling its moved tokenizers' classes by the paths they had before they
     moved: the form a position saved before then holds, where one saved since holds them as they are, the
     form Dew writes. A finished phase's identity a position saved (`StepPhases`), its manifest's tokenizers'
     digest among its parts, is the plan's in either form (`published`; row 17465: a tokenizer's digest read
     in the first form alone refused a position saved in the second)."""
-    token = _TOKENIZERS_EARLIER.set(True)
-    try:
-        yield
-    finally:
-        _TOKENIZERS_EARLIER.reset(token)
+    return scoped(_TOKENIZERS_EARLIER, True)
 
 
 def tokenizers_in_force() -> bool:
