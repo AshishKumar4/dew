@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -86,41 +87,61 @@ def launch(*arguments: str, devices: int, timeout: float = 600) -> subprocess.Co
     return finished(start(*arguments, devices=devices), timeout)
 
 
-def train(tmp_path: Path, mesh: dict, processes: int, devices: int = 8, *, draws: range = range(0),
-          float64: bool = False) -> dict:
-    """The worker's record of a pool of `processes` over `devices` CPU devices,
-    whose trained parameters are split over every parameter axis the mesh
-    has (`sharded.assert_sharded`); with `draws`, of those further runs'
-    losses too (`Draws`), `float64` the float64 truth's."""
-    out = tmp_path / f"{len(list(tmp_path.iterdir()))}.json"
-    done = launch("--processes-per-host", str(processes), "--",
-                  sys.executable, str(WORKER), "--out", str(out), "--mesh", json.dumps(mesh),
-                  "--draws", str(len(draws)), "--first-draw", str(draws.start),
-                  *(["--float64"] if float64 else []),
-                  devices=devices // processes, timeout=600 + DRAW_SECONDS * len(draws))
-    assert done.returncode == 0, done.stdout + done.stderr
-    record = json.loads(out.read_text())
-    wanted = {axis for axis in parameter_axes(record["mesh"]) if record["mesh"][axis] > 1}
-    assert wanted <= set(record["split_axes"]), (wanted, record["split_axes"])
+@functools.cache
+def launches() -> ThreadPoolExecutor:
+    """Where the pools' launches run (`begun`): beside each other over simulated CPU devices, each launch's
+    its own, so a test waits for its slowest launch, not their sum (row 20141: a pool, its reference and
+    their truth, launched in turn, were 126 s of the 127 its test took); one at a time on a GPU run, whose
+    launches share the machine's GPUs."""
+    import jax
+
+    return ThreadPoolExecutor(1 if jax.default_backend() == "gpu" else None, thread_name_prefix="launch")
+
+
+def begun(tmp_path: Path, mesh: dict, processes: int, devices: int = 8, *, draws: range = range(0),
+          float64: bool = False) -> Callable[[], dict]:
+    """The worker's run over a pool of `processes` on `devices` devices, begun (`launches`), and what waits
+    for its record: its trained parameters split over every parameter axis the mesh has
+    (`sharded.assert_sharded`); with `draws`, those further runs' losses too (`Draws`), `float64` the
+    float64 truth's."""
+    out = tmp_path / f"draws-{draws.start}.json"
+    running = launches().submit(
+        launch, "--processes-per-host", str(processes), "--",
+        sys.executable, str(WORKER), "--out", str(out), "--mesh", json.dumps(mesh),
+        "--draws", str(len(draws)), "--first-draw", str(draws.start), *(["--float64"] if float64 else []),
+        devices=devices // processes, timeout=600 + DRAW_SECONDS * len(draws))
+
+    def record() -> dict:
+        done = running.result()
+        assert done.returncode == 0, done.stdout + done.stderr
+        record = json.loads(out.read_text())
+        wanted = {axis for axis in parameter_axes(record["mesh"]) if record["mesh"][axis] > 1}
+        assert wanted <= set(record["split_axes"]), (wanted, record["split_axes"])
+        return record
     return record
 
 
 class Staged[Launched]:
-    """A pool's draws as check 1's two stages read them, by what a launch of a range of draws returns
-    (`launched`): the first SEEDS draws run with the first launch (`first`), and the further ones, which
-    only the second stage reads, in one more launch of the same pool when one is first asked for. A site
-    that passes its first stage then costs a fifth of the draws."""
+    """A pool's draws as check 1's two stages read them, by a launch of a range of draws begun and what
+    waits for what it returns (`begin`): the first SEEDS draws run with the first launch, begun with the
+    stages and waited for when first read (`first`), and the further ones, which only the second stage
+    reads, in one more launch of the same pool when one is first asked for. A site that passes its first
+    stage then costs a fifth of the draws."""
 
-    def __init__(self, launched: Callable[[range], Launched]):
-        self.first = launched(range(SEEDS))
-        self._further, self._second = functools.partial(launched, range(SEEDS, DRAWS)), None
+    def __init__(self, begin: Callable[[range], Callable[[], Launched]]):
+        self._first = begin(range(SEEDS))
+        self._further, self._second = functools.partial(begin, range(SEEDS, DRAWS)), None
+
+    @functools.cached_property
+    def first(self) -> Launched:
+        return self._first()
 
     def at(self, draw: int) -> tuple[Launched, int]:
         """The launch that holds `draw`, and the draw's place in it."""
         if draw < SEEDS:
             return self.first, draw
         if self._second is None:
-            self._second = self._further()
+            self._second = self._further()()
         return self._second, draw - SEEDS
 
 
@@ -130,9 +151,12 @@ class Draws:
 
     def __init__(self, tmp_path: Path, mesh: dict, processes: int, devices: int = 8, *,
                  float64: bool = False):
-        self._staged = Staged(lambda draws: train(tmp_path, mesh, processes, devices, draws=draws,
+        self._staged = Staged(lambda draws: begun(tmp_path, mesh, processes, devices, draws=draws,
                                                   float64=float64))
-        self.record = self._staged.first
+
+    @property
+    def record(self) -> dict:
+        return self._staged.first
 
     def __getitem__(self, draw: int) -> dict[str, np.ndarray]:
         record, at = self._staged.at(draw)
