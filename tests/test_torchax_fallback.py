@@ -242,6 +242,21 @@ def saved_cohere(directory):
     return model
 
 
+@pytest.mark.parametrize("fallback", [None, "torchax"], ids=["an unregistered type", "fallback='torchax'"])
+def test_a_release_of_a_looped_decoder_is_refused_by_transformers_forward(tmp_path, fallback):
+    """A release stating a decoder looped by residual reads (`loop_release.SECTION`) is refused by the
+    torch admission both of tier 3's routes share (row 19903): transformers' forward runs its decoder one
+    pass, which a load would otherwise serve in its place, silently, whether its type is one Dew registers no
+    family for (`TorchRoute`) or the load asks for the transformers forward."""
+    from dew.interop import loop_release
+
+    saved_cohere(tmp_path)
+    config = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**config, loop_release.SECTION: {"steps": 3}}))
+    with pytest.raises(ValueError, match=loop_release.SECTION):
+        Pretrained.load(tmp_path, dtype="float32", fallback=fallback)
+
+
 @pytest.mark.parametrize("family", ["llama", "neox"])
 def test_bf16_compute_gradients_are_as_exact_as_torchs_bf16(family, tokens, tmp_path):
     """A bf16 checkpoint computing in bf16: LMObjective's loss and its gradient of every parameter
