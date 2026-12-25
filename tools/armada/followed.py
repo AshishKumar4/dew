@@ -29,14 +29,15 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
-TOOLS = {"git", "nvidia-smi", "uname", "file", "ptxas", "nvdisasm", "ffmpeg"}
+TOOLS = {"git", "nvidia-smi", "uname", "file", "ptxas", "nvdisasm", "ffmpeg", "ffplay", "sleep"}
 """The programs a test file may start and keep its key: git (a run's commit), nvidia-smi (the GPUs), uname and
 file (the `platform` module's answers), ptxas and nvdisasm (a GPU kernel's PTX compiled to machine code and
-its cubin read back, on the host alone), and ffmpeg (a media file encoded or decoded), each reading only the
-files it is named and pinned by the lock that installs it. Any other start, a shell's or a launcher's
-included, may run the checkout's code or hold the GPU. A row whose test started nvdisasm or imageio-ffmpeg's
-ffmpeg kept no key and was never reused: 913 of the plan's lookups at main bebce1c53, the Mosaic GPU compile
-files' groups and the audio and video files' rows (2026-11-14)."""
+its cubin read back, on the host alone), ffmpeg and ffplay (a media file encoded, decoded or played) and
+sleep, each reading only the files it is named and pinned by the lock or the image that installs it. Any
+other start, a shell's or a launcher's included, may run the checkout's code or hold the GPU, and a C
+compiler reads what a source includes, which nothing here sees. A row whose test started nvdisasm or
+imageio-ffmpeg's ffmpeg kept no key and was never reused: 913 of the plan's lookups at main bebce1c53, the
+Mosaic GPU compile files' groups and the audio and video files' rows (2026-11-14)."""
 SPAWNS = {"subprocess.Popen", "_posixsubprocess.fork_exec", "os.posix_spawn", "os.spawn", "os.exec",
           "os.fork", "os.forkpty"}
 """Audit events of a process start; a multiprocessing child's is executed.py's `CHILD_START`'s."""
@@ -51,6 +52,9 @@ and what uv asks an interpreter it runs. Each records itself, and is no start's 
 CHILD_START = os.path.join("multiprocessing", "process.py"), "BaseProcess.start"
 """Where every multiprocessing context starts a child, by its file's end and qualified name: Python 3.12
 audits no spawn or forkserver start."""
+SPAWNED_BY = os.path.join("multiprocessing", "util.py"), "spawnv_passfds"
+"""What starts multiprocessing's interpreters: a child's, counted where it starts (`CHILD_START`), and its
+helpers', which record themselves (`HELPERS`). Python 3.14 audits each."""
 TAKEN = "object.__getattr__"
 """The audit event of an attribute `object.__getattr__` takes, a function's `__code__` among them."""
 HIDDEN_INPUTS = (".github", ".armada.json", ".python-version", ".gitattributes", ".thresh")
@@ -548,11 +552,11 @@ def linker_cache(event: str, args: tuple) -> str | None:
 
 def start(event: str, args: tuple, directory: str) -> str | None:
     """How a process start the audit names counts for its test file: None for none of its own (a
-    native tool, or `subprocess`'s own start beneath the Popen its audit already named), "followed"
-    for a child that records itself into `directory`, else "unfollowed"."""
+    native tool, or a start beneath the one that counts it, `_beneath`), "followed" for a child that
+    records itself into `directory`, else "unfollowed"."""
     if event not in SPAWNS:
         return None
-    if event != "subprocess.Popen" and _beneath_popen():
+    if event != "subprocess.Popen" and _beneath():
         return None
     if native(programs(event, args)):
         return None
@@ -659,10 +663,13 @@ def _launched_here(argv) -> bool:
     return at < len(words) and _this_python(words[at])
 
 
-def _beneath_popen() -> bool:
-    frame = sys._getframe(2)
+def _beneath() -> bool:
+    """Whether the start the audit names is `subprocess`'s own beneath the Popen its audit already named, or
+    multiprocessing's of an interpreter (`SPAWNED_BY`)."""
+    frame, (file, name) = sys._getframe(2), SPAWNED_BY
     while frame is not None:
-        if frame.f_code.co_filename == subprocess.__file__:
+        made, called = frame.f_code.co_filename, frame.f_code.co_name
+        if made == subprocess.__file__ or called == name and made.endswith(file):
             return True
         frame = frame.f_back
     return False

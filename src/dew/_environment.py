@@ -13,6 +13,7 @@ VARIABLES = frozenset({
     "DEW_HUB_ANSWERS",  # dew._cache's hub answers
     "DEW_XLA_CACHE_ROOT",  # dew._cache's own compilation cache
     "DEW_CODE_DIR",  # dew._code's kept closures (dew._cache.kept_beside)
+    "DEW_CODE_ID",  # dew._code.whole_digest
     "DEW_RUNG_RECORDS",  # dew.training.rungs (dew._cache.kept_beside)
     "DEW_XLA_POLICY_APPLIED",  # dew._devices.APPLIED
     "DEW_POOL_WRITTEN",  # dew._devices.WRITTEN
@@ -30,13 +31,14 @@ VARIABLES = frozenset({
 """Dew's own environment variables, each beside the reader it serves."""
 
 LOCATIONS = frozenset({
-    "DEW_HUB_ANSWERS", "DEW_XLA_CACHE_ROOT", "DEW_CODE_DIR", "DEW_RUNG_RECORDS", "DEW_DERIVED_DIR",
-    "DEW_DERIVATIONS", "DEW_DATA_CACHE"})
+    "DEW_HUB_ANSWERS", "DEW_XLA_CACHE_ROOT", "DEW_CODE_DIR", "DEW_CODE_ID", "DEW_RUNG_RECORDS",
+    "DEW_DERIVED_DIR", "DEW_DERIVATIONS", "DEW_DATA_CACHE"})
 """Of `VARIABLES`, those naming where Dew keeps records: stores whose entries are keyed by their own inputs
 (compiled programs, closures, derivations, rung records, a data chain's fills), and the Hub's answers, which
-data loading alone reads. A store's location changes no value a trace or a price computes, so their keys hold
-none of these (`KEYED`): the suite gives each test its own, and every trace, kernel identity and stored
-rewrite keyed by them was each test's alone, written and never read."""
+data loading alone reads; and what a run calls Dew's code in its records (`dew._code.whole_digest`). A
+store's location changes no value a trace or a price computes, so their keys hold none of these (`KEYED`):
+the suite gives each test its own, and every trace, kernel identity and stored rewrite keyed by them was
+each test's alone, written and never read."""
 
 PLACE = frozenset({"DEW_PROCESS_COUNT", "DEW_PROCESS_ID", "DEW_POOL_WRITTEN"})
 """Of `VARIABLES`, those a process learns its place in its run by, or tells of its memory pool (its share and
