@@ -30,23 +30,26 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 @dataclasses.dataclass(frozen=True)
 class HeadForm:
     """A head as `LINEAR_CE_OP` reads it beyond its operands and precision, which every caller states: whether
-    it excludes a column, tempers its logits, scales or biases its columns or caps its logits, and whether its
-    vocabulary is one device's share of the rows' (`chunked._vocabulary_split`), refused under `sharding`
-    (row 20044)."""
+    it excludes a column, tempers its logits, scales or biases its columns or caps its logits, whether its
+    rows' first term is their target's logit picked apart from their loss (`picked`: a vocabulary shard's
+    backward, `chunked._vocabulary_split`, whose cotangent takes the target's column apart), and whether its
+    vocabulary is one device's share of the rows' (`chunked._vocabulary_split`'s forward), refused under
+    `sharding` (row 20044)."""
 
     excluded: bool = False
     tempered: bool = False
     scaled: bool = False
     biased: bool = False
     capped: bool = False
+    picked: bool = False
     vocabulary_split: bool = False
 
     def beyond(self, *, bias_taken: bool) -> tuple[str, ...]:
         """The terms the head computes that Rime's loss does not, refused under `terms`: an excluded column, a
-        temperature, a column scale, a soft cap, and a column bias where its launch takes none (`bias_taken`:
-        the logits a launch stores for the head's backward hold none, nor do those its backward forms)."""
+        temperature, a column scale, a soft cap, a picked target, and a column bias where its launch takes
+        none (`bias_taken`: the logits a launch stores for the head's backward hold none)."""
         terms = (("excluded column", self.excluded), ("temperature", self.tempered),
-                 ("column scale", self.scaled), ("soft cap", self.capped),
+                 ("column scale", self.scaled), ("soft cap", self.capped), ("picked target", self.picked),
                  ("column bias", self.biased and not bias_taken))
         return tuple(name for name, held in terms if held)
 
@@ -73,11 +76,11 @@ class LinearCECase:
 
 
 def _preferred(case: LinearCECase) -> str | None:
-    """XLA's chunked program for a head Rime's fused loss inherently takes none of (`LINEAR_CE_OP`'s inherent
-    requirements: its operands' dtype, its products' precision, its terms beyond the loss), as an fp32 decode
-    prefers XLA's attention; else the op's order, Rime's launches first. A pin of Rime still refuses such a
-    head."""
-    return None if case.dtype_ok and case.exact and not case.beyond else "xla"
+    """XLA's chunked program for a head whose operands Rime's fused loss multiplies none of (an fp32 head,
+    `dtype`), as an fp32 decode prefers XLA's attention; else the op's order, Rime's launches first, so a head
+    of another precision or of terms Rime's loss computes none of is reported refused (`Route.refusal`). A
+    pin of Rime still refuses such a head."""
+    return None if case.dtype_ok else "xla"
 
 
 LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR_CE, (
@@ -103,8 +106,8 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
     selection.Kernel("xla", (), generic=True, portable=True),
 ), _preferred)
 """The LM loss's fused linear cross-entropy selector, its own choice (`linear_ce`, row 12457): Rime's
-launches where they take the head, else the loss's chunked XLA program, which a head Rime inherently takes
-none of prefers (`_preferred`)."""
+launches where they take the head, else the loss's chunked XLA program, which an fp32 head prefers
+(`_preferred`)."""
 
 
 def _launch(x, weight, targets, bias, *, round_logits: bool, logits: bool, best: bool) -> tuple:
@@ -204,73 +207,74 @@ def fused_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: j
                      out_specs=jax.sharding.PartitionSpec(*spec_partitions(plan.split)[:1]))
 
 
-def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
-                         precision: jax.lax.PrecisionLike, form: HeadForm) -> bool:
+def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, bias: jax.Array | None, *,
+                         dtype, precision: jax.lax.PrecisionLike, form: HeadForm) -> bool:
     """Whether a head's gradients (the bounded head's, `chunked._bounded_head_bwd`, and a tiled
     distillation's) take Rime's GEMMs, its logits' cotangent formed in the first product's epilogue
-    (`head_tile_gradients`), which forms no term of its `form` but its rows' (`HeadForm.beyond`, its bias
-    too): a bf16 head's
-    (`BF16_HEAD`: its cotangent rounded to bf16 as both its backward products read it), wherever
-    `LINEAR_CE_OP` takes its fused loss of `states` and `table` multiplied in `dtype`, the head's operands'
-    (read, never converted here): asked unreported, the gradients' own products reporting what runs."""
+    (`head_tile_gradients`), which forms no term of its `form` but its rows' and its column `bias`
+    (`HeadForm.beyond`): a bf16 head's (`BF16_HEAD`: its cotangent rounded to bf16 as both its backward
+    products read it), wherever `LINEAR_CE_OP` takes its fused loss of `states` and `table` multiplied in
+    `dtype`, the head's operands' (read, never converted here): asked unreported, the gradients' own products
+    reporting what runs."""
     if precision is not BF16_HEAD:
         return False
     # The head's operands in `dtype` where they lie: the forward's route at the same placement (row 20060).
     x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype, sharding=jax.typeof(operand).sharding)
                  for operand in (states, table))
-    return _route(x, weight, targets, None, precision=precision, logits=False, best=False,
-                  plan=_planned(x, weight, targets, None, form), form=form).kernel == "rime"
-
-
-def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
-    """A tile of a bf16 head's logits' cotangent from its product's fp32 sums `acc` (`head_tile_gradients`'
-    epilogue): each logit the product rounded to bf16 as the head's (`chunked._tile_logits`), its
-    exponential against the row's maximum (`peaks`), then the categorical's one rule
-    (`categorical.logits_cotangent`) of the row's sum and rest (`masses`, `rests`) and its loss's and
-    partition's cotangents. A row's target, `targets`, and each column's place, `columns`, count from the
-    tile's first column (fp32, exact below 2**24)."""
-    logits = acc.astype(jnp.bfloat16).astype(jnp.float32)
-    exponentials = jnp.exp(logits - peaks[:, None])
-    share, target = categorical.logits_cotangent(exponentials, masses, rests, d_loss, d_partition)
-    return jnp.where(columns[None, :] == targets[:, None], target, share)
+    return _route(x, weight, targets, bias, precision=precision, logits=False, best=False,
+                  plan=_planned(x, weight, targets, bias, form), form=form).kernel == "rime"
 
 
 @dataclasses.dataclass(frozen=True)
-class _WithBeside(hooks.FieldHook):
-    """`_logits_cotangent` and a loss's further cotangent of the same logits added at each element
-    (`head_tile_gradients`' `beside`): `beside(logits, *its_sides)` over the logits as `_logits_cotangent`
-    reads them, its sides past the cross entropy's."""
+class _LogitsCotangent(hooks.FieldHook):
+    """A tile of a bf16 head's logits' cotangent from its product's fp32 sums `acc` (`head_tile_gradients`'
+    epilogue): each logit the product rounded to bf16 as the head's (`chunked._tile_logits`), its column's
+    bias added past the rounding where `biased`, its exponential against the row's maximum (`peaks`), then
+    the categorical's one rule (`categorical.logits_cotangent`) of the row's sum and rest (`masses`, `rests`)
+    and its loss's and partition's cotangents; a loss's further cotangent of the same logits added at each
+    element where it has one (`beside(logits, *its_sides)`, its sides past the cross entropy's). A row's
+    target, `targets`, and each column's place, `columns`, count from the tile's first column (fp32, exact
+    below 2**24)."""
 
-    beside: Callable[..., jax.Array]
+    biased: bool
+    beside: Callable[..., jax.Array] | None
 
     def __call__(self, acc, targets, peaks, masses, rests, d_loss, d_partition, columns, *sides) -> jax.Array:
         logits = acc.astype(jnp.bfloat16).astype(jnp.float32)
-        return (_logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns)
-                + self.beside(logits, *sides))
+        if self.biased:
+            bias, *sides = sides
+            logits = logits + bias[None, :]
+        exponentials = jnp.exp(logits - peaks[:, None])
+        share, target = categorical.logits_cotangent(exponentials, masses, rests, d_loss, d_partition)
+        cotangent = jnp.where(columns[None, :] == targets[:, None], target, share)
+        return cotangent if self.beside is None else cotangent + self.beside(logits, *sides)
 
 
 def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array, peaks: jax.Array,
                         masses: jax.Array, rests: jax.Array, d_loss: jax.Array,
-                        d_partition: jax.Array, *, beside: hooks.Hook | None = None
-                        ) -> tuple[jax.Array, jax.Array]:
+                        d_partition: jax.Array, *, bias: jax.Array | None = None,
+                        beside: hooks.Hook | None = None) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """A bf16 head's gradients at one vocabulary tile (`takes_head_gradients`): the states' `[tokens,
-    features]` share and the tile's own `[columns, features]`, both fp32, from its logits' cotangent
-    (`_logits_cotangent`) formed in the epilogue of the tile's product over every token and rounded to bf16
-    as the head's backward reads it, then its two products (`gemm`, `gemm_t`), no fp32 logits held.
-    `states` and `matrix` (the tile's `[columns, features]` rows of the head) bf16, `targets` each row's
-    target counted from the tile's first column. `beside`, a loss's further cotangent of the tile's logits (a
-    distillation's forward KL), is added to the cross entropy's in the same epilogue (`_WithBeside`), its
-    sides read past the cross entropy's."""
+    features]` share, the tile's own `[columns, features]` and its column `bias`'s `[columns]` (None where it
+    has none), all fp32, from its logits' cotangent (`_LogitsCotangent`) formed in the epilogue of the tile's
+    product over every token and rounded to bf16 as the head's backward reads it, then its two products
+    (`gemm`, `gemm_t`) and its columns' sums, no fp32 logits held. `states` and `matrix` (the tile's
+    `[columns, features]` rows of the head) bf16, `targets` each row's target counted from the tile's first
+    column. `beside`, a loss's further cotangent of the tile's logits (a distillation's forward KL), is added
+    to the cross entropy's in the same epilogue, its sides read past the cross entropy's and the bias."""
     rows = tuple(hooks.Side(vector.astype(jnp.float32), ("rows",))
                  for vector in (targets, peaks, masses, rests, d_loss, d_partition))
     columns = hooks.Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
+    biased = () if bias is None else (hooks.Side(bias.astype(jnp.float32), ("columns",)),)
     # No further cotangent where `beside` is none or no hook (`NO_HOOK`): the cross entropy's program alone.
-    epilogue = (hooks.Hook(_logits_cotangent, (*rows, columns)) if beside is None or beside.fn is None
-                else hooks.Hook(_WithBeside(beside.fn), (*rows, columns, *beside.sides)))
+    further = None if beside is None or beside.fn is None else beside
+    epilogue = hooks.Hook(_LogitsCotangent(bias is not None, None if further is None else further.fn),
+                          (*rows, columns, *biased, *(() if further is None else further.sides)))
     d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16, epilogue=epilogue)
     d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32)
     d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32)[0]
-    return d_states, d_matrix
+    d_bias = None if bias is None else jnp.sum(d_logits, axis=0, dtype=jnp.float32)
+    return d_states, d_matrix, d_bias
 
 
 HeadTerms = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array]

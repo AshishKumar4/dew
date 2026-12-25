@@ -757,11 +757,11 @@ def _accumulate_vocab_tile_bwd(
             if fused:
                 from dew.nn.kernels import linear_ce
 
-                states_tile, matrix_tile = linear_ce.head_tile_gradients(
+                states_tile, matrix_tile, bias_tile = linear_ce.head_tile_gradients(
                     h_slice.astype(operands), matrix, tile_labels - first_col,
-                    token_peak, token_mass, token_rest, token_loss, token_partition,
+                    token_peak, token_mass, token_rest, token_loss, token_partition, bias=columns_tile.bias,
                     beside=None if beside is None else beside(start, size))
-                cap_tile, terms_tile = None, _Columns(None, None)
+                cap_tile, terms_tile = None, _Columns(None, bias_tile)
             else:
                 logits, pullback = _capped(_tile_logits(h_slice.astype(operands), matrix, precision), softcap,
                                            columns_tile, temperature)
@@ -839,7 +839,7 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     d_partition = partition_cotangent.reshape(-1)
     count = labels.shape[0]
     fused = _fused_gradients(flat, active, labels, operands, excluded, softcap, columns, precision,
-                             temperature, picked, group)
+                             temperature, picked)
 
     def vocabulary(first, gradients, width):
         return _accumulate_vocab_tile_bwd(
@@ -870,31 +870,34 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                  live)
 
 
-def _head_form(excluded, softcap, temperature, columns: _Columns, *,
+def _head_form(excluded, softcap, temperature, columns: _Columns, *, picked: bool = False,
                vocabulary_split: bool = False):
     """The head's form as Rime's fused loss reads it (`linear_ce.HeadForm`): what it excludes, tempers,
-    scales, biases and caps, and whether its vocabulary is one device's share (`_vocabulary_split`)."""
+    scales, biases and caps, whether its rows' first term is their target's logit (`picked`), and whether
+    its vocabulary is one device's share (`_vocabulary_split`)."""
     from dew.nn.kernels import linear_ce
 
     return linear_ce.HeadForm(excluded=excluded is not None, tempered=temperature != 1.0,
                               scaled=columns.scale is not None, biased=columns.bias is not None,
-                              capped=softcap is not None, vocabulary_split=vocabulary_split)
+                              capped=softcap is not None, picked=picked, vocabulary_split=vocabulary_split)
 
 
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
-                     temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
+                     temperature: float, picked: bool) -> bool:
     """Whether a head's gradients take the template's products a vocabulary tile at a time
     (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): wherever its fused loss takes it, asked of the
-    head's form (`linear_ce.takes_head_gradients`, `_head_form`). Read once a call, as it traces."""
+    head's form (`linear_ce.takes_head_gradients`, `_head_form`) and its column bias, which the products'
+    epilogue adds. A vocabulary shard's tiles read their rows' whole terms, so its share is no term of the
+    form; a picked target's cotangent is (`_softmax_cotangent`'s `picked`). Read once a call, as it traces."""
     from dew.nn.kernels import linear_ce
 
-    form = _head_form(excluded, softcap, temperature, columns, vocabulary_split=picked or bool(group))
-    return linear_ce.takes_head_gradients(states, table, labels, dtype=operands, precision=precision,
-                                          form=form)
+    form = _head_form(excluded, softcap, temperature, columns, picked=picked)
+    return linear_ce.takes_head_gradients(states, table, labels, columns.bias, dtype=operands,
+                                          precision=precision, form=form)
 
 
 def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns, precision,
-                    temperature: float, picked: bool, group: tuple[str, ...]) -> None:
+                    temperature: float, picked: bool) -> None:
     """Note, where a trace observes its heads (`templated_heads`), whether this head scored whole would take
     the template's gradients tiled (`_fused_gradients`, its tiled backward's own selector, on the operands
     it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`). Asked as the
@@ -904,8 +907,8 @@ def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns
         operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
         with _cache.DRAWING(0):
             held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
-                                         operands, excluded, softcap, columns, precision, temperature, picked,
-                                         group))
+                                         operands, excluded, softcap, columns, precision, temperature,
+                                         picked))
 
 
 def _live(cotangents, live: tuple[int, ...]) -> tuple:
@@ -1211,7 +1214,7 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
         if tile is None:
             noted = table if gather is None else jax.ShapeDtypeStruct(gather.full_shape(table), gather.narrow)
             _noted_template(hidden, noted, targets, excluded, cap, columns, product, float(temperature),
-                            picked, group)
+                            picked)
             return _whole_head(hidden, table, targets, excluded, cap, chunks, product, predict,
                                float(temperature), columns, picked, group, gather=gather)
         return _bounded_head(hidden, table, targets, excluded, chunks, tile, cap, product,

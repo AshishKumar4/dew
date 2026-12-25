@@ -867,7 +867,9 @@ def test_a_distilling_head_split_over_two_devices_reads_as_one(axis, rows, posit
 def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(axis, rows):
     """A bf16 tiled distillation's step compiled for two B300s, its tables split over them: every product and
     gather of its two heads takes a tile of the vocabulary's columns, the student's product a fused kernel's,
-    whether the tokens outweigh the tables, whose tiles are gathered, or not, the vocabulary then split."""
+    whether the tokens outweigh the tables, whose tiles are gathered, or not, the vocabulary then split; its
+    student's gradients take Rime's products too, a vocabulary shard's tiles reading their rows' whole terms,
+    so a `linear_ce='rime'` pin refuses neither (row 20138)."""
     vocab = 80
     objective = distilled(*(decoder(vocab_size=vocab, emb_features=width, num_layers=2, num_heads=2,
                                     mlp_features=2 * width, tie_embeddings=False, dtype=jnp.bfloat16)
@@ -884,6 +886,8 @@ def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(
     given = jax.tree.map(shaped, (params, token_batch(rows, vocab)))
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), jax.set_mesh(mesh):
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(*given).compile()
+        with generation.chosen(linear_ce="rime"):
+            jax.jit(functools.partial(student_gradient, objective)).trace(*given)
     every = hlo_instructions(compiled)
     heads = [each for each in every.values() if any("distill_tiled" in traced for traced in each.traced)]
     # The fused kernels: Rime's launches (`__rime$kernel`, whose work the count does not size), sized calls.

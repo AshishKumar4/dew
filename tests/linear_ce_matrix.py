@@ -58,14 +58,14 @@ def _loss(hidden, head, targets, bias):
 
 def _gradient(hidden, head, targets, bias):
     """`_loss`'s gradients of the states and the head, which a backward that takes none of the head's form
-    refuses a pin of (`linear_ce.takes_head_gradients`)."""
+    refuses a pin of (`linear_ce.takes_head_gradients`; its bias the products' epilogue adds)."""
     return jax.grad(lambda a, b: jnp.sum(_loss(a, b, targets, bias)[0]), argnums=(0, 1))(hidden, head)
 
 
 def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case`: its loss and its gradients traced for its
     shapes as its generation within an abstract mesh of one of its devices, Rime named, report Rime's for
-    `linear_ce` (a refusal, a call it does not serve: a biased head's backward)."""
+    `linear_ce` (a refusal, a call it does not serve)."""
     def spec(array):
         return None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
 
@@ -79,7 +79,9 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'none'),
+    ('sm90', 'bias'),
     ('sm80', 'none'),
+    ('sm80', 'bias'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("linear_ce")`'s pairs)."""

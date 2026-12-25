@@ -719,8 +719,9 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     # the cross entropy's in the same epilogue in f32 (`_ForwardKL`), which takes a plain bf16 teacher head
     # (no cap or column terms) and a KL whose arithmetic is f32: a wider temperature's (`kl_work`) keeps its
     # own width off the template.
-    fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0,
-                              picked=False, group=vocab_group)
+    # A vocabulary shard's tiles read the rows' whole terms the forward merged, so its share is no term of
+    # the student's form (row 20138).
+    fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0, picked=False)
              and (not has_div or (t_prec is BF16
                                   and not _head_form(None, ref_cap, 1.0, ref_columns).beyond(bias_taken=False)
                                   and jnp.dtype(kl_work) == jnp.float32)))

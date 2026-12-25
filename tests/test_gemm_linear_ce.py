@@ -30,11 +30,12 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
     """`LINEAR_CE_OP`'s one gate on a head's form (`chunked._head_form`; rows 12136, 12457, 20126): a head's
     predictions take Rime's fused loss (its launch's `best`, each row's first column at its maximum), its
     loss, log partitions and predictions the chunked XLA program's for a head of exact logits; an excluded
-    column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, prefers the XLA
-    program unnamed (`linear_ce._preferred`) and refuses a `linear_ce='rime'` pin under `terms` in the tiled
-    loss, the default whole head's gradient (`chunked._whole_head_terms`) and the fused head loss
-    (`chunked._fused_terms`) alike, as an fp32 head does under `dtype`; a biased tiled head's forward takes
-    its bias, its backward refusing the pin."""
+    column, a temperature, a column scale or a soft cap, which Rime's loss computes none of, is reported
+    refused under `terms` unnamed, the XLA program running it (`linear_ce._preferred` prefers it for an fp32
+    head alone), and refuses a `linear_ce='rime'` pin under `terms` in the tiled loss, the default whole
+    head's gradient (`chunked._whole_head_terms`) and the fused head loss (`chunked._fused_terms`) alike, as
+    an fp32 head does under `dtype`; a biased tiled head takes its bias forward and back (row 20139), its
+    gradients XLA's."""
     x, w, t = _drawn_head(12136, 64, 64, 128)
     scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
     head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
@@ -65,26 +66,32 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
     ]:
         with generation.assumed("sm90"), generation.routes() as unnamed:
             jax.eval_shape(functools.partial(loss, terms, predict=False, **kwargs))
-        found = {(route.kernel, route.preferred) for route in unnamed
-                 if route.choice == generation.Choice.LINEAR_CE}
-        assert found == {("xla", "xla")}, (name, found)
+        found = {(route.kernel, route.preferred, None if route.refusal is None else route.refusal.code)
+                 for route in unnamed if route.choice == generation.Choice.LINEAR_CE}
+        assert found == {("xla", "rime", "terms")}, (name, found)
         for way in (loss, whole_gradient, fused):
             with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
                   pytest.raises(selection.KernelRefused) as refused):
                 way(terms, predict=False, **kwargs)
             assert refused.value.first.code == "terms", (name, way.__name__, refused.value)
-    # A biased tiled head's forward takes its bias; its backward's products form no bias (`HeadForm.beyond`),
-    # so its gradient refuses the pin.
+    # A biased tiled head takes its bias forward and back: its backward's first product adds it past the
+    # rounding in the epilogue that forms the logits' cotangent, its gradient each tile's columns' sums.
     bias = jnp.asarray(np.random.default_rng(20126).standard_normal(128) * 0.25, jnp.float32)
-    biased = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
-    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as forward:
-        loss(biased, predict=False)
-    taken = [route.kernel for route in forward if route.choice == generation.Choice.LINEAR_CE]
-    assert taken == ["rime"], forward
-    with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
-          pytest.raises(selection.KernelRefused) as refused):
-        jax.grad(lambda x: jnp.sum(loss(biased, x=x, predict=False)[0]))(x)
-    assert refused.value.first.code == "terms", refused.value
+
+    def biased_gradients(x, bias):
+        def summed(x, bias):
+            biased = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
+            return jnp.sum(loss(biased, x=x, predict=False)[0])
+
+        return jax.grad(summed, argnums=(0, 1))(x, bias)
+
+    with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
+        held = biased_gradients(x, bias)
+    with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as taken:
+        got = biased_gradients(x, bias)
+    assert [route.kernel for route in taken if route.choice == generation.Choice.LINEAR_CE] == ["rime"], taken
+    assert_rows_near(got[0], held[0], "a biased head's state gradients", scaled=1e-3)
+    assert_rows_near(got[1][None], held[1][None], "a biased head's bias gradient", scaled=2e-3)
     wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
     with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
           pytest.raises(selection.KernelRefused) as refused):
@@ -164,7 +171,7 @@ def test_a_heads_backward_probe_asks_its_operands_where_they_lie():
         forward = linear_ce._route(states, table, targets, None, precision=linear_ce.BF16_HEAD, logits=False,
                                    best=False, plan=linear_ce._head_plan(states, table, targets, None),
                                    form=plain).kernel
-        probed = linear_ce.takes_head_gradients(states, table, targets, dtype=jnp.bfloat16,
+        probed = linear_ce.takes_head_gradients(states, table, targets, None, dtype=jnp.bfloat16,
                                                 precision=linear_ce.BF16_HEAD, form=plain)
     assert forward == "xla" and not probed, (forward, probed)
 
@@ -297,7 +304,8 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits(gpu: str):
     """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
     bf16) for a compile-only sm90 and sm100, its rows' predictions formed too: its one launch stores the
     chunk's logits at their own shape beside its row terms, and the program compiles."""
-    terms = functools.partial(linear_ce.head_terms, best=True)
+    terms = functools.partial(linear_ce.head_terms, best=True, precision=linear_ce.BF16_HEAD,
+                              form=linear_ce.HeadForm())
     states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
     table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
