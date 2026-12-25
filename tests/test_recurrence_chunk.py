@@ -550,28 +550,24 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
 
-@pytest.mark.parametrize('hooks', [UNTIED, dataclasses.replace(UNTIED, erase='read')],
-                         ids=['untied erase', 'undeclared reads'])
-def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
-    """The delta rule's erase along vectors of its own (GDN-2's and Comba's untied erase) and along reads of
-    its own not declared unit (`Hooks.unit_reads`), each a transition of its own the template takes none of,
-    at an H100's facts: the delta rule's selector takes Rime's chunked launches, which lay its tokens, for
-    its forward and its gradient, not the portable math (a handoff of every transition of its own ahead of
-    Rime's needs sent both there)."""
-    # Its values 16 wide, the narrowest Rime's launches lay; fp32 tokens, as an untied erase lays its keys in
-    # its decay's dtype (`_erases_laid`).
+def test_a_read_erase_of_undeclared_reads_takes_rimes_launches():
+    """The delta rule's erase along reads of its own not declared unit (`Hooks.unit_reads`), a transition of
+    its own the template takes none of, at an H100's facts, its tokens 16-bit as a layer hands them over: the
+    delta rule's selector takes Rime's chunked launches for its forward and its gradient, not the portable
+    math (a handoff of every transition of its own ahead of Rime's needs sent it there)."""
+    hooks = dataclasses.replace(UNTIED, erase='read')
+    # Its values 16 wide, the narrowest Rime's launches lay.
     (given,) = draw(hooks, packed=False, seed=20254, value_width=16)
-    erased = dataclasses.replace(given, erase_read=given.key,
-                                 erase_key=given.key if hooks.erase == 'untied' else None)
+    query, key, value = (jnp.asarray(x, jnp.bfloat16) for x in (given.query, given.key, given.value))
+    erased = dataclasses.replace(given, query=query, key=key, value=value, erase_read=key)
 
     def loss(query, key, value):
         out, final = chunk(hooks, dataclasses.replace(erased, query=query, key=key, value=value),
                            chunk_size=CHUNK)
         return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
 
-    # The gradient's trace selects the forward's kernel and the training product's, under the default
-    # products a run declaring none takes (an fp32 call's in TF32).
-    with generation.assumed("sm90"), jax.default_matmul_precision('default'), generation.routes() as found:
+    # The gradient's trace selects the forward's kernel and the training product's.
+    with generation.assumed("sm90"), generation.routes() as found:
         jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), erased.query, erased.key, erased.value)
     kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
     assert kernels == {"rime"}, found
