@@ -16,6 +16,8 @@ from dew.data.compile import compile
 from dew.data.dataset import Loader
 from dew.data.pipeline import Pipeline
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.kernels import generation
 from dew.objectives.lm import LMObjective
 from dew.state import TrainState
 from dew.training import Keep, Trainer
@@ -150,6 +152,92 @@ def test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement(tm
     for path, leaf in recast.items():
         assert leaf.sharding.is_equivalent_to(loaded[path].sharding, leaf.ndim), jax.tree_util.keystr(path)
     assert_held_alike(wide.model, wide.placed, task.variables, "a load's copy recast to fp32")
+
+
+@attending("xla")
+@pytest.mark.parametrize("saved", [None, "bfloat16"], ids=["saved wider", "saved as served"])
+def test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads_them(saved, tmp_path):
+    """A run of four like layers, held on the host in fp32 beside the bf16 its task serves, or in that alone.
+    Its record pinning the layer scan, the load stacks its run, the one copy its calls read, unless the
+    caller names separate calls: the pins were attached once the weights lay apart, and each step stacked
+    them (row 20000). Its record pinning none, what a call reads lies as that call reads it whichever call
+    came first, of the task or of one over its weights whose decoder loops the middle two: stacked under a
+    scan its caller names, else apart, but for the loop over host weights, whose one stacked copy serves both.
+    The first call's layout served them all (row 20001)."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+    from dew.inference.serving import Server
+    from dew.inference.tasks import SavedRun
+
+    fitted(CausalTransformer(**{**WIDE, 'num_layers': 4}), tmp_path / 'run')
+    run = SavedRun.pinned(str(tmp_path / 'run'))
+    pinning = dataclasses.replace(run, record={**run.record, "kernels": {"layer_scan": "scanned"}})
+
+    def loaded(run: SavedRun) -> TextGeneration:
+        return run.formed(lambda: TextGeneration.from_saved(run, ema=False, param_dtype=saved))
+
+    def stacked(variables) -> bool:
+        return "stages" in variables["params"]
+
+    task = loaded(pinning)
+    assert stacked(task.placed) and (saved is None or task.placed is task.variables)
+    with generation.chosen(layer_scan="plain"):
+        assert not stacked(loaded(pinning).placed)
+    plain, plain_named, looped, looped_named = calls = [
+        (loops, scan) for loops in (False, True) for scan in (False, True)]
+    for order in (calls, calls[::-1], [looped, plain_named, plain, looped_named]):
+        task = loaded(run)
+        loop = dataclasses.replace(task, model=task.model.clone(loop=Loop(2, layers=(1, 3), step_norm=False)))
+        read = {}
+        for loops, scan in order:
+            with generation.chosen(**({"layer_scan": "scanned"} if scan else {})):
+                read[loops, scan] = (loop if loops else task).placed
+        assert [stacked(read[call]) for call in calls] == [False, True, saved is None, True], order
+        assert (read[looped] is read[looped_named]) == (saved is None)
+    with generation.chosen(layer_scan="scanned"):
+        assert stacked(Server.from_task(task, slots=8, capacity=16).variables)
+    assert task.placed is read[plain]
+
+
+@attending("xla")
+@pytest.mark.parametrize("saved", [None, "bfloat16"], ids=["saved wider", "saved as served"])
+def test_a_load_held_stacked_draws_through_another_model_as_its_layers_do_apart(saved, tmp_path):
+    """A run of four like layers whose record pins the layer scan, so its load stacks them as one run, then
+    held over a decoder of other runs: one that loops the middle two, and one whose layers attend a window
+    and whole in turn. Each draws what it draws with its layers apart: the load's copy was cut to the runs
+    of the decoder its run saved, which neither finds its weights in. Weights the devices alone hold are cut
+    anew into one copy, the rebound task's own, which its calls read (row 20012). A count of passes cuts none
+    anew, so a copy of host weights serves every count."""
+    import dataclasses
+
+    from dew.inference import TextGeneration
+    from dew.inference.tasks import SavedRun
+
+    fitted(CausalTransformer(**{**WIDE, 'num_layers': 4}), tmp_path / 'run')
+    run = SavedRun.pinned(str(tmp_path / 'run'))
+    run = dataclasses.replace(run, record={**run.record, "kernels": {"layer_scan": "scanned"}})
+    task = run.formed(lambda: TextGeneration.from_saved(run, ema=False, param_dtype=saved))
+    assert "stages" in task.placed["params"]
+    looped, thrice = (task.model.clone(loop=Loop(steps, layers=(1, 3), step_norm=False)) for steps in (2, 3))
+    windowed = task.model.clone(layer_types=("sliding_attention", "full_attention") * 2,
+                                kinds={"sliding_attention": {"window": 4}})
+    for model in (looped, windowed):
+        over, drawn = dataclasses.replace(task, model=model), {}
+        placed, own = map(jax.tree.leaves, (over.placed, over.variables))
+        assert "stages" in over.placed["params"]
+        assert saved is None or all(leaf is held for leaf, held in zip(placed, own, strict=True))
+        for scan in ("scanned", "plain"):
+            with generation.chosen(layer_scan=scan):
+                drawn[scan] = over([[1, 2, 3]], 2, key=0).host().tokens
+        np.testing.assert_array_equal(drawn["scanned"], drawn["plain"])
+    if saved is None:
+        over = dataclasses.replace(task, model=looped)
+        assert dataclasses.replace(over, model=thrice).placed is over.placed
+    # The same tree handed on the host, stacked or not, is placed once for the model that reads it.
+    given = dataclasses.replace(TextGeneration(task.model, jax.device_get(task.variables)), model=looped)
+    assert "stages" in given.placed["params"]
+    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(given.placed))
 
 
 THIRDS = {**WIDE, 'emb_features': 24, 'mlp_features': 48, 'max_seq_len': 64}

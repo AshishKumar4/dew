@@ -26,52 +26,6 @@ DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
 DEFAULT_NORM_BWD_GROUPS: int = 128
 
-COMPOSITE_NAMES: frozenset[str] = frozenset({
-    "rime.row_norm_fwd",
-    "rime.row_norm_bwd",
-    "rime.swiglu",
-    "rime.mhc_collapsed_norm",
-    "rime.mhc_stream_mix",
-    "rime.sinkhorn",
-    "rime.mixed_sources",
-    "rime.block_quantize",
-    "rime.router",
-    "rime.gather_row",
-    "rime.top_k_mask",
-    "rime.chunked_prefix_scan",
-    "rime.row_chain",
-    "rime.reduction",
-    "rime.gemm",
-    "rime.grouped_gmm",
-    "rime.grouped_tgmm",
-    "rime.splitk_gemv",
-    "rime.linear_ce",
-    "rime.linear_ce_merge",
-    "rime.attention",
-    "rime.attention_decode_direct",
-    "rime.attention_decode_split_kv",
-    "rime.attention_decode_merge",
-    "rime.qsa_attention_fwd",
-    "rime.qsa_attention_bwd",
-    "rime.recurrence",
-    "rime.recurrence_step",
-    "rime.recurrence_step_pool",
-    "rime.recurrence_step_staged",
-    "rime.recurrence_bwd",
-    "rime.recurrence_chunk_bwd_dq_dh",
-    "rime.recurrence_chunk_bwd_wy_key",
-    "rime.recurrence_chunk_wu",
-    "rime.recurrence_chunk_h",
-    "rime.recurrence_chunk_o",
-    "rime.recurrence_chunk_wu_bwd",
-    "rime.depthwise_conv1d_fwd",
-    "rime.depthwise_conv1d_bwd",
-    "rime.diagonal_scan",
-    "rime.diagonal_scan_bwd",
-})
-"""The `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
-
-
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
 
@@ -119,6 +73,19 @@ def declined(target_sm: str, launch: Callable, *operands) -> str | None:
     return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
 
 
+def declined_here(launch: Callable, *operands) -> str | None:
+    """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: the
+    active JAX lowers no Rime composite, no target names Rime's GPU, or its planner declines them
+    (`declined`); None where they run."""
+    from dew._rime.rows_dispatch import target_sm
+
+    if not rime_composites_supported():
+        return "the active JAX build does not lower Rime composites"
+    if (sm := target_sm()) is None:
+        return "no target names Rime's GPU"
+    return declined(sm, launch, *operands)
+
+
 def _verdict(plan: XlaCompositePlanDict) -> str | None:
     """The planner's reason for refusing a composite's `plan` (`composite_plan`); None where it takes it."""
     return None if plan["admitted"] else (plan["reason"] or "declined")
@@ -159,8 +126,12 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
 
     def launched(*operands: jax.Array) -> T:
-        with contextlib.nullcontext() if dims is None else set_xla_metadata(**{OUTPUT_DIMS: dims}):
-            return composite(*operands, **clean)
+        # Its results' own operation states them, the composite alone: a scope would state them on every
+        # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
+        made = composite(*operands, **clean)
+        if dims is None:
+            return made
+        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **{OUTPUT_DIMS: dims}), made)
 
     def tangent(primals, tangents):
         # The value the declared function's own, so a derivative of this rule meets the rule again.

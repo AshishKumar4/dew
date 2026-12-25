@@ -185,7 +185,7 @@ def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_wh
     task = TextGeneration(model, variables, sampling=SAMPLING)
     placed = task.bind(place(task.variables, MeshSpec(**{axis: 2}), Layout()))
     rows = [[1, 2, 3, 4], [5, 6, 7, 8]]
-    with chosen(attention="template"):
+    with chosen(attention="rime"):
         assert_same_draws(placed(rows, 4, key=jax.random.key(1)), task(rows, 4, key=jax.random.key(1)))
 
 

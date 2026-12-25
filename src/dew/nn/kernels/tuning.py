@@ -502,7 +502,7 @@ def settled_picks(op: tokamax.Op, kind: str, stream: str | None) -> _Picks:
 
 def reads_picks() -> bool:
     """Whether launches traced here read stored picks (`reading`): an opt-in tuning run's, whose picks a
-    priced choice leaves to them (`attention_decode.plan`)."""
+    priced choice leaves to them."""
     return bool(_cache.TUNING_READS.value)
 
 
@@ -640,7 +640,7 @@ class KernelOp(tokamax.Op):
         """The hook field or argument `name`'s `value` as every launch of the op takes it, explicit or
         inferred: a function rewritten once by the algebra pass where it is traced (`prepared`); anything
         else as it is, a bundle of functions no call reaches whole being prepared in its op's own override
-        (a GEMM's `Hooks`, `grouped_launch`)."""
+        (a GEMM's `Hooks`)."""
         return prepared(value) if callable(value) else value
 
     def __call__(self, *args, **kwargs):
@@ -1695,20 +1695,3 @@ def _pin_name(pinned: type[KernelOp] | tuple[tokamax.Op, Hashable]) -> str:
     return _named(pinned)
 
 
-@contextlib.contextmanager
-def pinned_where_taken[Op: KernelOp](op: Op, ba: tokamax.BoundArguments) -> Iterator[Op]:
-    """`op` to launch over `ba` within, taking its own config (`op.config`, a measured candidate's) and an
-    enclosing pin of its kind (`pinned`) where it can take them (`KernelOp.pinnable`), else its own derived
-    config, the pin set aside and every other kind's kept: a launch a configured one makes of another of its
-    kind, whose resources the config was not chosen for (`attention_mosaic.MosaicForward.scaled`; its own
-    config there can raise `Unpinnable`)."""
-    if op.config is not None and not op.pinnable(ba, op.completed(ba, op.config)):
-        op = op.replace(config=None)
-    kind = type(op)
-    if (pin := op.pinned(ba)) is None or op.pinnable(ba, pin):
-        yield op
-        return
-    # Its kind's pins set aside, at any key.
-    with _cache.KERNEL_PINS(tuple((pinned, config) for pinned, config in _cache.KERNEL_PINS.value
-                                  if (type(pinned[0]) if isinstance(pinned, tuple) else pinned) is not kind)):
-        yield op

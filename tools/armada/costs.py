@@ -56,11 +56,11 @@ longest map task and then its judge, which a train waits for: at four targets, 4
 up to 320 s set the wall of every train past the 15-minute cap, whose bound for a row is 530 to 730 s
 (2026-11-14: test_narrow's 955 s chain, test_parallelism_matrix's 915 s). Two targets of 240 s
 held a chain within it; the setups they add fall in a pool that is not the limit (300 to 460 containers of
-688). At the target of 480 s a map task is held by the wall cap's budget first (`ceiling`, 675 s)."""
+688)."""
 
 COLD_SETUP_SHARE = 1 / 3
 """Minimum share of a map task's budget (`most`) reserved for unmeasured cold setup when expanding a
-`cold_untold` site past its mark's declared count (225 s of a 675 s ceiling)."""
+`cold_untold` site past its mark's declared count (160 s of two targets of 240 s)."""
 
 COLD_UNIT_FACTOR = 3.0
 """Conservative multiplier on warm per-unit draw seconds when expanding a `cold_untold` site past its mark's

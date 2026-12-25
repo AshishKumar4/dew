@@ -25,7 +25,7 @@ from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradie
 
 from dew.nn.attention import attention_kernel, scaled_dot_product_attention
 from dew.nn.attention_parallel import exchanged_heads_attention, gathered_keys_attention
-from dew.nn.kernels.templates import attention as template
+from dew.nn.attention_rime import dropout_seed
 from dew.training import MeshSpec
 
 EXCHANGES = {"all_to_all": exchanged_heads_attention, "all_gather": gathered_keys_attention}
@@ -49,7 +49,7 @@ def through(exchange, query, key, value, *, implementation="reference", **call):
         mask=call.get("mask"), bias=call.get("bias"), sinks=call.get("sinks"),
         key_value_seq_lengths=call.get("key_value_seq_lengths"),
         dropout_rate=call.get("dropout_rate", 0.0),
-        dropout_seed=None if rng is None else template.dropout_seed(rng))
+        dropout_seed=None if rng is None else dropout_seed(rng))
 
 
 def cudnn_runs_inside_either_exchange(exchange, causal):

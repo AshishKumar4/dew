@@ -9,7 +9,7 @@ from dew.nn.attention import scaled_dot_product_attention
 
 
 def attention(q, k, v):
-    return scaled_dot_product_attention(q, k, v, implementation="template", causal=True)
+    return scaled_dot_product_attention(q, k, v, implementation="rime", causal=True)
 
 
 def programs(generation: str) -> dict:

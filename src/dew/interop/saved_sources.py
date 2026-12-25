@@ -153,7 +153,7 @@ def run_plan(run: SavedRun, *, ema: bool | None = None, mesh: MeshSpec | Mesh | 
         why = task.unstated(run)
         # Under the numerics its step trained in, as every load of the run builds it (`SavedRun.formed`).
         plan = why if why is not None else run.formed(
-            task.from_saved(run, ema=ema, mesh=mesh, layout=layout)).release_plan()
+            lambda: task.from_saved(run, ema=ema, mesh=mesh, layout=layout)).release_plan()
     elif isinstance(written := family_model(run, built), Unwritable):
         plan = written
     else:

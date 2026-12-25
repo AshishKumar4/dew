@@ -8,13 +8,15 @@ import contextlib
 import dataclasses
 import errno
 import functools
+import io
 import json
+import os
 import shutil
 import sys
 import sysconfig
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -431,8 +433,8 @@ print(json.dumps([ran, traced, len(records.passes()) - traced]))
 def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     """A program of an installed package's code runs as an earlier process traced it, beside one of another
     answer to a fact its trace reads. One entry of JAX's cache holds both, which it evicts whole, so no
-    program left of the call's is out of a restart's reach (row 19816). One a process left a part of, ending
-    as it kept it (JAX's cache writes in place on some stores), is traced again and kept whole; one whose
+    program left of the call's is out of a restart's reach (row 19816). One left in part, by a machine that
+    stopped as it was written, is traced again and kept whole; one whose
     package's code is another, its release and arguments the same, is that code's. One that closes over an
     array is traced by each process: naming it would read a model's weights whole. Under a JAX edited where it
     is installed, whose code no manifest names, none kept is read."""
@@ -454,7 +456,7 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     assert [run(), run("4"), run()] == [[[2.0, 2.0], 1, 1], [[4.0, 4.0], 1, 1], [[2.0, 2.0], 0, 1]]
 
     def record():
-        (held,) = [path for path in kept.glob("dew-*") if not path.name.endswith("-atime")]
+        (held,) = [path for path in kept.glob("dew-*") if path.is_file() and not path.name.endswith("-atime")]
         return held
 
     record().unlink()
@@ -473,46 +475,61 @@ def test_a_program_is_kept_whole_and_by_all_the_code_that_traces_it(tmp_path):
     assert run() == [[6.0, 6.0], 1, 1]
 
 
-def test_what_is_kept_for_a_restart_stays_until_what_replaces_it_is_there(tmp_path):
-    """An entry JAX's cache refuses for its size leaves the one it was to replace, and one it takes leaves
-    itself alone (row 19839). Another process that replaces the entry between a writer's look and its write,
-    once or twice, loses nothing to it."""
-    from dew.nn.kernels.restarts import entries, put_entry
+class _FullDisk(io.BufferedWriter):
+    """A file on a disk with room for its first 100 bytes."""
+
+    def __init__(self, descriptor, mode):
+        super().__init__(io.FileIO(descriptor, mode))
+
+    def write(self, value):
+        super().write(value[:100])
+        self.flush()
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def test_what_is_kept_for_a_restart_stays_until_what_replaces_it_is_there(tmp_path, monkeypatch):
+    """In a cache with room for one entry alone, one it takes is kept in place of the last, one it refuses for
+    its size leaves the last (row 19839), and so does one the disk has no room to finish (row 19879)."""
+    from dew.nn.kernels.restarts import entry, put_entry
 
     kept = LRUCache(str(tmp_path), max_size=1000)
 
-    def put(what, cache=kept):
-        put_entry(cache, "call", what * 100, called="a call")
+    def put(what, size=700):
+        put_entry(kept, "call", what * size, called="a call")
+        return entry(kept, "call", called="a call")[:1]
 
-    def held():
-        return [whole[:1] for whole in entries(kept, "call", called="a call")]
-
-    put(b"a")
+    assert (put(b"a"), put(b"b")) == (b"a", b"b")
     with pytest.warns(UserWarning):
-        put_entry(kept, "call", b"b" * 2000, called="a call")
-    assert held() == [b"a"]
-    put(b"c")
-    assert held() == [b"c"]
+        assert put(b"c", 2000) == b"b"
+    with monkeypatch.context() as full:
+        full.setattr(os, "fdopen", _FullDisk)
+        assert put(b"d") == b"b"
+    assert put(b"e") == b"e"
 
-    class Beaten(LRUCache):
-        """A cache a writer puts into once other processes have put `by`."""
 
-        by = b""
+def test_two_that_keep_beside_one_entry_at_once_lose_neither(tmp_path):
+    """Two processes that trace one call under other facts keep both programs, though the second comes to
+    write between the first's read of what is kept and its write (row 19972)."""
+    from dew.nn.kernels.restarts import entry, merge_entry
 
-        def put(self, key, value):
-            for other in self.by:
-                put(bytes([other]))
-            super().put(key, value)
+    others = []
 
-    beaten = Beaten(str(tmp_path), max_size=1000)
-    beaten.by = b"d"
-    put(b"e", beaten)
-    assert held() == [b"d"]
-    beaten.by = b"fg"
-    put(b"h", beaten)
-    assert sorted(held()) == [b"g", b"h"]
-    put(b"i")
-    assert held() == [b"i"]
+    def keep(mark, reading=lambda: None):
+        def beside(held):
+            reading()
+            return (held or b"") + mark
+
+        merge_entry(LRUCache(str(tmp_path), max_size=-1), "call", beside, called="a call")
+
+    with ThreadPoolExecutor(1) as pool:
+        def another():
+            others.append(pool.submit(keep, b"b"))
+            # Long enough for one that waits for nobody to have written.
+            wait(others, timeout=1)
+
+        keep(b"a", another)
+        others[0].result(60)
+    assert entry(LRUCache(str(tmp_path), max_size=-1), "call", called="a call") == b"ab"
 
 
 IN_A_BLOCK = """
@@ -615,20 +632,20 @@ def test_a_program_staged_beside_anothers_compile_is_the_one_its_call_runs():
 class _Full(CacheInterface):
     """JAX's persistent cache on a disk that takes no more of Dew's records."""
 
-    _path = Path()
+    def __init__(self, path):
+        self.path = self._path = path
 
     def get(self, key):
         return None
 
     def put(self, key, value):
-        if key.startswith("dew-"):
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-    def delete(self, key):
         pass
 
+    def replace(self, key, value):
+        raise OSError(errno.ENOSPC, "No space left on device")
 
-def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_one(monkeypatch):
+
+def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_one(monkeypatch, tmp_path):
     """Calls compiled at once, under a cache that fails to keep the first for a restart and raises
     (`jax_raise_persistent_cache_errors`): the failure is the block's, and every call of it runs after, none
     waiting on an answer the block never gave (row 19815)."""
@@ -654,7 +671,7 @@ def test_calls_compiled_at_once_are_each_answered_where_the_cache_fails_to_keep_
         threading.Thread(target=run, daemon=True).start()
         return answer.result(60)
 
-    monkeypatch.setattr(compilation_cache, "_cache", _Full())
+    monkeypatch.setattr(compilation_cache, "_cache", _Full(tmp_path))
     raises = jax.config.jax_raise_persistent_cache_errors
     jax.config.update("jax_raise_persistent_cache_errors", val=True)
     try:

@@ -4,8 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
-import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
@@ -86,73 +85,39 @@ def _parsed(path: Path) -> Selection | str:
     )
 
 
-def begun(python: str, files: Sequence[str], within: float | None = None, *, marks: str | None = None,
-          tolerant: bool = False, prepare_only: bool = False
-          ) -> Callable[[], tuple[Selection | str, subprocess.CompletedProcess[str]]]:
-    """One structured pytest collection pass begun via `pins`, and the call that waits for it, `within`
-    seconds of its start at most, and returns `(Selection | error, done)`: no thread of this process waits
-    on it, so what began it may fork meanwhile (planning.py's `_over_processes`)."""
-    scratch = tempfile.TemporaryDirectory()
-    result, said, erred = (Path(scratch.name) / each for each in ("selection.json", "stdout", "stderr"))
+def collected(python: str, files: Sequence[str], within: float | None = None, *, marks: str | None = None,
+              tolerant: bool = False) -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
+    """Run one structured pytest collection pass via `pins`, `within` seconds at most, and return
+    `(Selection | error, done)`."""
     here = os.pathsep.join(
         filter(None, [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")])
     )
-    command = [f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q",
-               *(["-m", marks] if marks else []),
-               *(["--continue-on-collection-errors"] if tolerant else []),
-               "-p", "pins", f"--selection-out={result}",
-               *(["--prepare-only"] if prepare_only else []), *files]
-    started = time.monotonic()
-    with said.open("w") as out, erred.open("w") as err:
-        process = subprocess.Popen(command, stdout=out, stderr=err,
-                                   env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": here})
-
-    def finished() -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
-        with scratch:
-            try:
-                code = process.wait(None if within is None else max(0.0, started + within - time.monotonic()))
-            except BaseException:
-                process.kill()
-                process.wait()
-                raise
-            return _parsed(result), subprocess.CompletedProcess(
-                command, code, said.read_text(errors="replace"), erred.read_text(errors="replace"))
-
-    return finished
-
-
-def collected(python: str, files: Sequence[str], within: float | None = None, *, marks: str | None = None,
-              tolerant: bool = False, prepare_only: bool = False
-              ) -> tuple[Selection | str, subprocess.CompletedProcess[str]]:
-    """Run one structured pytest collection pass (`begun`) and return `(Selection | error, done)`."""
-    return begun(python, files, within, marks=marks, tolerant=tolerant, prepare_only=prepare_only)()
-
-
-def selecting(python: str, marks: str, files: Sequence[str], within: float | None = None,
-              tolerant: bool = False, *, prepare_only: bool = False) -> Callable[[], Selection]:
-    """A collection begun (`begun`), and the call that waits for what it selected. Tolerant collection still
-    rejects interruption, plugin failure, or unattributable errors."""
-    if not files:
-        return lambda: Selection({}, {}, [])
-    waited = begun(python, files, within, marks=marks or None, tolerant=tolerant, prepare_only=prepare_only)
-
-    def found() -> Selection:
-        selection, done = waited()
-        if isinstance(selection, Selection):
-            if not selection.errors and done.returncode in (0, 5):
-                return selection
-            if (tolerant and done.returncode == 1 and selection.errors
-                    and set(selection.errors).issubset(files)):
-                return selection
-        why = f" ({selection})" if isinstance(selection, str) else ""
-        label = f"marked {marks}" if marks else "for prepare" if prepare_only else "all"
-        raise SystemExit(f"collecting the tests {label} exited {done.returncode}{why}\n"
-                         f"{done.stdout[-4000:]}{done.stderr[-2000:]}")
-
-    return found
+    with tempfile.TemporaryDirectory() as scratch:
+        result = Path(scratch, "selection.json")
+        done = subprocess.run(
+            [f".venv-{python}/bin/python", "-m", "pytest", "--collect-only", "-q",
+             *(["-m", marks] if marks else []),
+             *(["--continue-on-collection-errors"] if tolerant else []),
+             "-p", "pins", f"--selection-out={result}", *files],
+            capture_output=True, text=True, errors="replace", check=False, timeout=within,
+            env={**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": here})
+        return _parsed(result), done
 
 
 def selected(python: str, marks: str, files: Sequence[str], within: float | None = None,
-             tolerant: bool = False, *, prepare_only: bool = False) -> Selection:
-    """What one collection pass selected (`selecting`)."""
-    return selecting(python, marks, files, within, tolerant, prepare_only=prepare_only)()
+             tolerant: bool = False) -> Selection:
+    """What one collection pass selected. Tolerant collection still rejects interruption, plugin failure, or
+    unattributable errors."""
+    if not files:
+        return Selection({}, {}, [])
+    selection, done = collected(python, files, within, marks=marks or None, tolerant=tolerant)
+    if isinstance(selection, Selection):
+        if not selection.errors and done.returncode in (0, 5):
+            return selection
+        if (tolerant and done.returncode == 1 and selection.errors
+                and set(selection.errors).issubset(files)):
+            return selection
+    why = f" ({selection})" if isinstance(selection, str) else ""
+    label = f"marked {marks}" if marks else "all"
+    raise SystemExit(f"collecting the tests {label} exited {done.returncode}{why}\n"
+                     f"{done.stdout[-4000:]}{done.stderr[-2000:]}")

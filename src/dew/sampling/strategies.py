@@ -33,6 +33,7 @@ from dew._distributions import counted, row_draw, wellformed
 from dew.batch import Variables
 from dew.layout import prefix_sum
 from dew.nn import categorical
+from dew.nn.backbones.layer_names import Depth, LoopDepth
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.kv_cache import pooled_as
@@ -190,7 +191,7 @@ class Verify(Protocol):
 
 
 Propose = Callable[[DecoderState, jax.Array, jax.Array | None, jax.Array | None, jax.Array,
-                    jax.Array, int, PredictionPhase], tuple[DecoderState, jax.Array, jax.Array]]
+                    jax.Array, Depth, PredictionPhase], tuple[DecoderState, jax.Array, jax.Array]]
 Record = Callable[[DecoderState, jax.Array, jax.Array], DecoderState]
 DraftBlock = Callable[[DecoderState, jax.Array, Callable[[int, jax.Array], jax.Array]], None]
 
@@ -207,7 +208,9 @@ class DecodeOps:
     the model's `depths` prediction depths over a candidate token at an
     explicit target position, in the given prediction phase, and returns its
     logits and hidden state; `selects` says whether those depths choose the keys
-    each query reads, which a draft may share (`Speculative.share_selection`).
+    each query reads, which a draft may share (`Speculative.share_selection`), and
+    `stacked` whether the weights and the cache hold them stacked, so `propose` runs
+    the depth a loop's own counter names: one program for them all.
     `record` and `draft` are a block drafter's:
     `record` appends the states `verify` returned for a stretch's real
     positions to the drafter's windows, and `draft` drafts the next block from
@@ -242,6 +245,7 @@ class DecodeOps:
     embed: Callable[[jax.Array, jax.Array | None], jax.Array] | None = None
     depths: int = 0
     selects: bool = False
+    stacked: bool = False
     record: Record | None = None
     draft: DraftBlock | None = None
     draft_tree: DraftTree | None = None
@@ -305,20 +309,38 @@ def reseed(ops: DecodeOps, state: DecoderState, carry: Sequence[jax.Array | None
     if propose is None:
         return state, tuple(entry for entry in carry if entry is not None)
     ordinal = prior_tokens[:, None] + prefix_sum(valid, dtype=jnp.int32) - 1
-    upstream, tails = states, []
-    for depth in range(ops.depths):
-        head = carry[depth] if depth < len(carry) else None
-        before = jnp.concatenate(
-            [(jnp.zeros_like(upstream[:, 0]) if head is None else head)[:, None],
-             upstream[:, :-1]], axis=1)
-        ready = valid & (ordinal > depth)
-        state, _, out = propose(state, before, None, embeds, ready, positions, depth, "extend")
-        held = jnp.zeros_like(upstream[:, 0]) if head is None else head
-        predecessor_ready = jnp.any(valid & (ordinal >= depth), axis=1)
-        tail = upstream[jnp.arange(upstream.shape[0]), last]
-        mask = predecessor_ready.reshape((predecessor_ready.shape[0],) + (1,) * (tail.ndim - 1))
-        tails.append(jnp.where(mask, tail, held))
-        upstream = out
+    rows = jnp.arange(states.shape[0])
+
+    def written(state: DecoderState, upstream: jax.Array, head: jax.Array, depth: Depth
+                ) -> tuple[DecoderState, jax.Array, jax.Array]:
+        """`depth`'s entries written, from the states `upstream` the depth before it left and its predecessor
+        `head`: the state, the states it leaves the next, and its predecessor at `last`."""
+        count = depth.carried if isinstance(depth, LoopDepth) else depth
+        before = jnp.concatenate([head[:, None], upstream[:, :-1]], axis=1)
+        state, _, out = propose(state, before, None, embeds, valid & (ordinal > count), positions, depth,
+                                "extend")
+        ready = jnp.any(valid & (ordinal >= count), axis=1)
+        tail = upstream[rows, last]
+        return state, out, jnp.where(ready.reshape(-1, *(1,) * (tail.ndim - 1)), tail, head)
+
+    def deeper(held: tuple[DecoderState, jax.Array, jax.Array], at: tuple[jax.Array, jax.Array]
+               ) -> tuple[tuple[DecoderState, jax.Array, jax.Array], jax.Array]:
+        (state, upstream, count), (head, index) = held, at
+        state, out, tail = written(state, upstream, head, LoopDepth(count, index))
+        return (state, out, count + 1), tail
+
+    heads = [jnp.zeros_like(states[:, 0]) if depth >= len(carry) or (head := carry[depth]) is None else head
+             for depth in range(ops.depths)]
+    if ops.stacked:
+        # The last depth past the loop: nothing reads the states it leaves, which a loop would still compute.
+        (state, states, _), tails = lax.scan(deeper, (state, states, jnp.int32(0)),
+                                             (jnp.stack(heads[:-1]), jnp.arange(ops.depths - 1)))
+        state, _, tail = written(state, states, heads[-1], ops.depths - 1)
+        return state, (*tails, tail)
+    tails = []
+    for depth, head in enumerate(heads):
+        state, states, tail = written(state, states, head, depth)
+        tails.append(tail)
     return state, tuple(tails)
 
 
@@ -1207,14 +1229,15 @@ def _chained(plan: Speculative, ops: DecodeOps, chain: _Chain, keys: jax.Array, 
     """`chain` after the candidates of a block past its first, and each of them, one a step of the model: its
     prediction depths in turn, or its loop's own first passes (`Speculative.draft_passes`), from a state of
     which the verify reads the slots past its cursors alone, writing them first. A turn through the depths is
-    one loop body, whatever the block: unrolled, a program held each depth's block, or the loop's passes, once
-    for every token drafted. Drafts that share the first turn's choice of keys (`Speculative.share_selection`)
-    unroll: each adds the token it was fed to the keys the next reads, a state no loop carries."""
+    one loop body, whatever the block, and depths held stacked (`DecodeOps.stacked`) one body a turn:
+    unrolled, a program held each depth's block, or the loop's passes, once for every token drafted. Drafts
+    that share the first turn's choice of keys (`Speculative.share_selection`) unroll: each adds the token it
+    was fed to the keys the next reads, a state no loop carries."""
     period = ops.depths if plan.draft_passes is None else 1
     steps = (jnp.arange(1, block_size), jnp.moveaxis(keys[:, 1:block_size], 1, 0),
              jnp.moveaxis(base[:, :block_size - 1], 1, 0))
 
-    def stepped(chain: _Chain, at: tuple, turn: int) -> tuple[_Chain, _Candidate]:
+    def stepped(chain: _Chain, at: tuple, turn: Depth) -> tuple[_Chain, _Candidate]:
         depth, key, place = at
         chain, ended = reached(chain, depth)
         if plan.draft_passes is not None:
@@ -1224,45 +1247,53 @@ def _chained(plan: Speculative, ops: DecodeOps, chain: _Chain, keys: jax.Array, 
         else:
             assert chain.hidden is not None, "a drafting pass reads the last hidden state"
             drafting, logits, hidden = _proposed(ops, chain.drafting, chain.hidden, chain.token, chain.live,
-                                                 place, turn + 1)
+                                                 place, turn)
             left = chain._replace(drafting=drafting, hidden=hidden)
         return drawn(left, ended, logits, key)
 
+    def cut(first: int, count: int) -> tuple:
+        return jax.tree.map(lambda leaf: leaf[first:first + count], steps)
+
     def cycle(chain: _Chain, at: tuple) -> tuple[_Chain, tuple[_Candidate, ...]]:
+        """The candidates at `at`, a turn's or its first few: each of the next depth."""
+        count = at[0].shape[0]
+        if ops.stacked and count > 1 and plan.draft_passes is None and not plan.share_selection:
+            def deeper(held: tuple[_Chain, jax.Array], at: tuple[tuple, jax.Array]
+                       ) -> tuple[tuple[_Chain, jax.Array], _Candidate]:
+                chain, candidate = stepped(held[0], at[0], LoopDepth(held[1], at[1]))
+                return (chain, held[1] + 1), candidate
+
+            (chain, _), found = lax.scan(deeper, (chain, jnp.int32(0)), (at, jnp.arange(count)))
+            return chain, tuple(jax.tree.map(operator.itemgetter(turn), found) for turn in range(count))
         made = []
-        for turn in range(period):
+        for turn in range(count):
             chain, candidate = stepped(chain, jax.tree.map(operator.itemgetter(turn), at), turn)
             made.append(candidate)
         return chain, tuple(made)
 
     made: list[_Candidate] = []
-
-    def one(at: int) -> None:
-        nonlocal chain
-        chain, candidate = stepped(chain, jax.tree.map(operator.itemgetter(at), steps), at % period)
-        made.append(candidate)
-
     turns = 0 if plan.share_selection else (block_size - 1) // period
     if turns > 1:
         chain, found = lax.scan(cycle, chain, jax.tree.map(
-            lambda leaf: leaf[:turns * period].reshape(turns, period, *leaf.shape[1:]), steps))
+            lambda leaf: leaf.reshape(turns, period, *leaf.shape[1:]), cut(0, turns * period)))
         made += [jax.tree.map(operator.itemgetter(turn), each) for turn in range(turns) for each in found]
-    for at in range(len(made), block_size - 1):
-        one(at)
+    while (left := block_size - 1 - len(made)) > 0:
+        chain, found = cycle(chain, cut(len(made), min(period, left)))
+        made += found
     return chain, made
 
 
 def _proposed(ops: DecodeOps, drafting: DecoderState, hidden: jax.Array, token: jax.Array, live: jax.Array,
-              place: jax.Array, depth: int) -> tuple[DecoderState, jax.Array, jax.Array]:
-    """One candidate drafted through the model's prediction depths (`DecodeOps.propose`): candidate
-    `depth`'s (from 1, the first after the target's own draw) logits `[rows, V]`, after `token` `[rows]` at
-    its coordinate `place` `[rows]` on the `live` rows, from the state `hidden` `[rows, F]` the target or
-    the candidate before it left, with the drafting state and the hidden state it leaves the next: the
-    depths in turn, as a chain's block (`_drafted`) and a tree's paths (`chain_tree`) both draft."""
+              place: jax.Array, depth: Depth) -> tuple[DecoderState, jax.Array, jax.Array]:
+    """One candidate drafted through the model's prediction depth `depth` (`DecodeOps.propose`): its logits
+    `[rows, V]`, after `token` `[rows]` at its coordinate `place` `[rows]` on the `live` rows, from the state
+    `hidden` `[rows, F]` the target or the candidate before it left, with the drafting state and the hidden
+    state it leaves the next: the depths in turn, as a chain's block (`_drafted`) and a tree's paths
+    (`chain_tree`) both draft."""
     propose = ops.propose
     assert propose is not None, "a model without prediction depths proposes nothing"
     drafting, logits, produced = propose(drafting, hidden[:, None], token[:, None], None, live[:, None],
-                                         place[:, None], (depth - 1) % ops.depths, "draft")
+                                         place[:, None], depth, "draft")
     return drafting, logits[:, 0], produced[:, 0]
 
 
@@ -1323,7 +1354,7 @@ def chain_tree(ops: DecodeOps) -> DraftTree | None:
                     return
                 depth = 1 if fed == 0 else int(shape.depths[fed - 1]) + 1
                 drafting, logits, hidden = _proposed(ops, drafting, hidden, token, every,
-                                                     base + (depth - 1), depth)
+                                                     base + (depth - 1), (depth - 1) % ops.depths)
                 picked(logits, kids)
                 for kid in kids:
                     descend(kid + 1, drafting, hidden, tokens[kid])

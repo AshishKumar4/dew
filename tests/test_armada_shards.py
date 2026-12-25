@@ -614,8 +614,8 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
 
 def test_a_deadline_is_told_beside_the_work_it_left_and_borrowed_by_another_interpreter(ci, tmp_path, capsys):
     """The seconds a one-test file's work is known at stay its own beside its open deadline. A newer timeout
-    of other tests than an older cut's stands with them, one of a dry prepare's never with the file's own
-    tasks. A cut a cold record makes finer than a timed-out group leaves the deadline with that group's tests,
+    of other tests than an older cut's stands with them. A cut a cold record makes finer than a timed-out
+    group leaves the deadline with that group's tests,
     no task's work, and says them on stderr. An interpreter's census borrows another's deadline only for one
     of its own that is shorter."""
     interpreter(tmp_path, "3.12")
@@ -630,8 +630,7 @@ def test_a_deadline_is_told_beside_the_work_it_left_and_borrowed_by_another_inte
 
     newer = {**timed(groups(50, 950, 50, 50), members={"2/4": (2, 3)}), "active_deadlines": {
         f"3.12:{CUT}#2/4": {"seconds": 900.0, "members": tests(3, 4),
-                            "graded": {"seconds": 850.0, "members": tests(6, 7)}},
-        f"3.12:{CUT}#@prepare-sm90": {"seconds": 900.0}, f"3.12:{CUT}#1/2@prepare-sm90": {"seconds": 900.0}}}
+                            "graded": {"seconds": 850.0, "members": tests(6, 7)}}}}
     found = cut_of(ci, tmp_path, Planned(taking(12.5), 480, newer, []))
     assert [entry.get("unresolved_deadline") for entry in found] == [None, 900.0, 900.0, None]
     assert found[3]["weight"] >= 850.0 and found[0]["weight"] < 100.0
@@ -1612,10 +1611,6 @@ def test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_
     assert ci.run_keys.revocation_targets("3.12", draw, shared) == {
         outbox_row["name"]: [epoch_key("3.12", site_row, "__worker__", shared)]}
     assert ci.run_keys.revocation_targets("3.12", {**draw, "gpu": True}, shared) == {}
-    prep_row = "3.12:tests/test_site.py#@prepare-sm90"
-    prep_entry = {"tests": f"{ci.prepares.TOKEN}tests/test_site.py", "rows": [prep_row]}
-    assert ci.run_keys.revocation_targets("3.12", prep_entry, shared, prepare_common="p" * 64) == {
-        prep_row: [epoch_key("3.12", prep_row, "__worker__", "p" * 64)]}
 
 
 @pytest.mark.parametrize("red", ["judge", "inline"])
@@ -1689,15 +1684,13 @@ def test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_
 
 def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded(ci):
     """A map task past the plan's bound on one (two targets) is a slow test to report, naming it and the fix,
-    where one within it, the judge, a file's own recorded test and a dry prepare's test pass unreported (row
-    3729: a map task ran 1,366 s and nothing said so)."""
+    where one within it, the judge and a file's own recorded test pass unreported (row 3729: a map task ran
+    1,366 s and nothing said so)."""
     test = "tests/test_site.py::test_site"
     rows = [{"name": "3.12:tests/test_site.py#test_site.draws-0-512", "tests": {test: 600.0}},
             {"name": "3.12:tests/test_site.py#test_site.draws-512-1024", "tests": {test: 240.0}},
             {"name": "3.12:tests/test_site.py#test_site", "tests": {test: 240.0}},
-            {"name": "3.12:tests/test_other.py", "tests": {"tests/test_other.py::test_old": 240.0}},
-            {"name": "3.12:tests/test_gpu_vae.py#@prepare-sm90",
-             "tests": {"tests/test_gpu_vae.py::test_a": 400.0}}]
+            {"name": "3.12:tests/test_other.py", "tests": {"tests/test_other.py::test_old": 240.0}}]
     base = {test: 700.0, "tests/test_other.py::test_old": 240.0}
     assert ci.slow({"rows": rows}, 120.0, base) == [
         {"test": test, "file": "tests/test_site.py", "seconds": 600.0, "target": 240.0,

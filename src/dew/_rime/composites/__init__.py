@@ -13,12 +13,22 @@ declined shapes, XLA inlines the exact portable decomposition body.
 from __future__ import annotations
 
 from .attention import (
-    attention,
+    GATES,
+    Bias,
+    Carried,
+    DecodeCache,
+    Dropping,
+    Gate,
+    Prologue,
+    Rotary,
+    Spans,
     attention_decode_direct,
     attention_decode_merge,
     attention_decode_split_kv,
-    qsa_attention_bwd,
-    qsa_attention_fwd,
+    attention_surface,
+    attention_surface_backward,
+    attention_surface_delta,
+    initial_gradients,
 )
 from .chunked import (
     recurrence_chunk_bwd_dq_dh,
@@ -29,17 +39,17 @@ from .chunked import (
     recurrence_chunk_wu_bwd,
 )
 from .common import (
-    COMPOSITE_NAMES,
     COMPOSITE_VERSION,
     DEFAULT_NORM_BWD_GROUPS,
     DEFAULT_SCAN_THREADS,
     SCAN_TILE_ELEMS,
     CompositeOut,
     declined,
+    declined_here,
     planned,
     rime_composites_supported,
 )
-from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, packing, splitk_gemv
+from .gemm import gemm, grouped_gmm, grouped_tgmm, linear_ce, linear_ce_merge, packing, splitk_gemv, syrk
 from .recurrence import (
     depthwise_conv1d_bwd,
     depthwise_conv1d_fwd,
@@ -66,19 +76,30 @@ from .rows import (
 from .walks import diagonal_scan, diagonal_scan_bwd
 
 __all__ = [
-    "COMPOSITE_NAMES",
     "COMPOSITE_VERSION",
     "DEFAULT_NORM_BWD_GROUPS",
     "DEFAULT_SCAN_THREADS",
+    "GATES",
     "SCAN_TILE_ELEMS",
+    "Bias",
+    "Carried",
     "CompositeOut",
-    "attention",
+    "DecodeCache",
+    "Dropping",
+    "Gate",
+    "Prologue",
+    "Rotary",
+    "Spans",
     "attention_decode_direct",
     "attention_decode_merge",
     "attention_decode_split_kv",
+    "attention_surface",
+    "attention_surface_backward",
+    "attention_surface_delta",
     "block_quantize",
     "chunked_prefix_scan",
     "declined",
+    "declined_here",
     "depthwise_conv1d_bwd",
     "depthwise_conv1d_fwd",
     "diagonal_scan",
@@ -87,6 +108,7 @@ __all__ = [
     "gemm",
     "grouped_gmm",
     "grouped_tgmm",
+    "initial_gradients",
     "linear_ce",
     "linear_ce_merge",
     "mhc_collapsed_norm",
@@ -94,8 +116,6 @@ __all__ = [
     "mixed_sources",
     "packing",
     "planned",
-    "qsa_attention_bwd",
-    "qsa_attention_fwd",
     "recurrence",
     "recurrence_chunk_bwd_dq_dh",
     "recurrence_chunk_bwd_wy_key",
@@ -114,5 +134,6 @@ __all__ = [
     "sinkhorn",
     "splitk_gemv",
     "swiglu",
+    "syrk",
     "top_k_mask",
 ]

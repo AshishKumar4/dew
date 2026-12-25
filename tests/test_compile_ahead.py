@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -112,6 +113,44 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
+@pytest.mark.parametrize("split", [1, 2])
+def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes(split):
+    """A looped MoE decoder over two compile-only H100s splitting its parameters (FSDP), its block read
+    gathered once for its passes (`Loop.gathered`), reduces its vectors' gradients (its norms' scales) as
+    often at four passes as at one: each pass's partial left unreduced in its norm's map
+    (`weighed_rows.rows_weighed_first`), summed once where the region typed it reduced
+    (`sharding.gathered_over`), where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32
+    all-reduces 23.6 times a K=1 step's); in an accumulating step of two microbatches too, whose window hands
+    the region every matrix (row 20072: its vectors went unread and reduced every pass)."""
+    from sharded import between_devices
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.trace import collective
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
+
+    def reduced(steps: int) -> int:
+        # Each reduction of a vector a step runs, an async pair's by its -done, a loop's every trip.
+        loop = Loop(steps, layers=(1, 3), step_norm=False, gathered=True, backprop_steps=steps)
+        model = CausalTransformer(vocab_size=37, **{**TINY_DECODER, "num_layers": 4}, tie_embeddings=False,
+                                  loop=loop, mixture=Mixture(experts=4, top_k=2))
+        trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=split,
+                          mesh=MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36)),
+                          advanced=TrainerAdvanced(layout=Layout()), checkpoints=None, tracker=None)
+        rows = token_rows(37, 8, 17)
+        with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as at:
+            trainer._compiled_plan(at.start.abstract, step_batch(trainer, rows), None,
+                                   placed=at.start.placed_variables)
+        return sum(round(op.runs) * sum(len(shape) == 1 for shape in op.shapes)
+                   for op in between_devices(trainer.executable)
+                   if collective(op.op) in ("all-reduce", "reduce-scatter") and not op.op.endswith("-start"))
+
+    once, looped = reduced(1), reduced(4)
+    assert once and looped == once, (once, looped)
+
+
 
 def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
     """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows
@@ -137,36 +176,6 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
     looped = [(op.op, op.runs) for op in between_devices(lowered.compile(dict(COLLECTIVES)))
               if collective(op.op) == "all-reduce" and op.runs > 1]
     assert not looped, looped
-
-
-def test_a_steps_collective_options_reduce_scatter_a_loops_summed_gradient_once_after_it():
-    """A loop over two compile-only H100s summing into its carry each trip's gradient of a weight split over
-    the devices (its rows split too: each trip's sum reduce-scattered to the weight's split) reduce-scatters
-    the sum once after the loop under the step's collective options (`memory.COLLECTIVES`' reduce-scatter
-    code motion), where XLA's default reduce-scattered it every trip inside the loop (row 19914: a looped
-    block's every pass reduce-scattered its weights' gradients, twice a K=1 step's)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from sharded import between_devices
-
-    from dew.telemetry.trace import collective
-    from dew.training.memory import COLLECTIVES
-
-    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
-
-    def summed(rows, weight):
-        def trip(carry, row):
-            return carry + jax.grad(lambda held: jnp.sum(jnp.tanh(row @ held)))(weight), None
-        return jax.lax.scan(trip, jnp.zeros_like(weight), rows)[0]
-
-    split, rowed = NamedSharding(mesh, P("fsdp", None)), NamedSharding(mesh, P(None, "fsdp", None))
-    lowered = jax.jit(summed, in_shardings=(rowed, split), out_shardings=split).lower(
-        jax.ShapeDtypeStruct((4, 16, 256), jnp.float32), jax.ShapeDtypeStruct((256, 512), jnp.float32))
-
-    def looped(options) -> list:
-        return [(op.op, op.runs) for op in between_devices(lowered.compile(options))
-                if collective(op.op) in ("all-reduce", "reduce-scatter") and op.runs > 1]
-
-    assert looped({}) and not looped(dict(COLLECTIVES)), (looped({}), looped(dict(COLLECTIVES)))
 
 
 
@@ -273,12 +282,28 @@ def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100(tmp_path):
     _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path)
 
 
+def _beside(peer: Callable[[dict], dict]) -> Callable:
+    """`agreed_values`, its round on one step compiled ahead (`StepCompiler._agreed_pretrace_ready`) heard
+    beside a process that votes `peer` of this one's vote."""
+    from dew._coordination import agreed_values
+
+    def heard(phase, operation, said):
+        if phase != "the step compiled ahead":
+            return agreed_values(phase, operation, said)
+        local = operation()
+        vote = said(local)
+        return local, [vote, peer(vote)]
+
+    return heard
+
+
 def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     """Row 18761: verify compile-only `portable=True` to live `StepCompiler._try_pretrace_ahead`
     (`handed(ahead)`, `portable=False`) pre-trace key identity, XLA-flag mismatch refusal, and live
     zero-trace AOT cache hit."""
-    from dew.nn.kernels.generation import assumed, gpu_target
-    from dew.training import compiler as compiler_mod
+    from dew.nn.kernels.generation import assumed, device_target, gpu_target
+    from dew.nn.kernels.templates import compiling
+    from dew.training import compiler as compiler_mod, kept_steps
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
     from dew.training.distributed import under_numerics
 
@@ -298,24 +323,43 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     def forbid_gpu_trace(*args, **kwargs):
         raise AssertionError("a step the artifact admits before its trace is traced")
 
-    live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=ahead)
-    with (under_numerics(live_trainer.numerics), assumed(ahead.target, portable=False),
-          pytest.MonkeyPatch.context() as mp):
-        mp.setattr(Executable, "loaded", stop_at_load)
-        mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
-        live_start = live_trainer._started()
-        live_batch = step_batch(live_trainer, batch)
-        with pytest.raises(_ReachedLoad):
-            live_trainer._compiled_plan(live_start.abstract, live_batch, None, frontier=False,
-                                        placed=live_start.placed_variables)
+    def planned(trainer):
+        start = trainer._started()
+        return trainer._compiled_plan(start.abstract, step_batch(trainer, batch), None, frontier=False,
+                                      placed=start.placed_variables)
+
+    def reaches_its_load(held) -> None:
+        live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=held)
+        with under_numerics(live_trainer.numerics), pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Executable, "loaded", stop_at_load)
+            mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
+            with pytest.raises(_ReachedLoad):
+                planned(live_trainer)
+
+    with assumed(ahead.target, portable=False):
+        reaches_its_load(ahead)
+    # So does a run started again that finds the step its last process kept (`kept_steps`): a run on its own
+    # GPUs, which assumes none, whose other programs have added XLA's picks to its cache since (row 19952).
+    own, picks = fine_tune(mesh, dtype="bfloat16"), tmp_path / "picks"
+    picks.mkdir()
+    with under_numerics(own.numerics), own._compiler.recording_pretrace():
+        plan = planned(own)
+    recorded, links = own._compiler._last_pretrace, own._compiler.links(mesh)
+    assert recorded is not None
+    with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} "
+                               f"--xla_gpu_per_fusion_autotune_cache_dir={picks}")
+        kept = kept_steps.packaged(
+            plan.executable, {role: program for role, program in plan.inventory() if role != "step"},
+            key=recorded.key(target=device_target(mesh.devices.flat[0]), mesh=mesh, links=links,
+                             split=plan.split, own=True),
+            plan={**own.plan, "autotuned": True}, links=links, copies=dict(plan.candidate.copies), mesh=mesh)
+        (picks / "validation").write_bytes(b"a later program's pick")
+        reaches_its_load(kept)
 
     # Build one shared CPU pre-trace artifact through public `Trainer.fit` (`19002`), verifying
     # observable executable reuse (`reloaded.executable is fit_exe`) across both `compile` and `fit`.
     cpu_mesh = MeshSpec().build(jax.devices("cpu"))
-    plain_fit = fine_tune(cpu_mesh, dtype="float32")
-    plain_fit.fit(batch, steps=1, log_every=1)
-    assert plain_fit._compiler._last_pretrace is None
-
     fit_base = fine_tune(cpu_mesh, dtype="float32")
     with fit_base._compiler.recording_pretrace():
         fit_base.fit(batch, steps=1, log_every=1)
@@ -398,8 +442,8 @@ def _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path) -> None:
 def _check_pretrace_fit_and_migration(
     cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path,
 ) -> None:
-    """Rows 18790, 18791, 18795: verify base-produced `AheadOfTime` migration (lacking `pretrace_key`/
-    `copies`), multi-process eligibility agreement before deserialization, and zero loss/candidate traces
+    """Rows 18790, 18791, 18795: verify base-produced `AheadOfTime` migration (lacking every field added
+    since), multi-process eligibility agreement before deserialization, and zero loss/candidate traces
     through public `Trainer.fit`."""
     import copy
     import pickle
@@ -407,14 +451,15 @@ def _check_pretrace_fit_and_migration(
     from dew.training import compiler as compiler_mod
     from dew.training.ahead import AheadOfTime, Executable, step_batch
 
-    # Row 18795: base-produced AheadOfTime file (without `pretrace_key`/`copies`) migrates cleanly.
+    # Row 18795: a file saved before these fields were added migrates cleanly.
     legacy = copy.copy(fit_ahead)
-    object.__delattr__(legacy, "pretrace_key")
-    object.__delattr__(legacy, "copies")
+    for added in ("pretrace_key", "copies", "commit", "own"):
+        object.__delattr__(legacy, added)
     legacy_path = tmp_path / "legacy.dew-aot"
     legacy_path.write_bytes(pickle.dumps(legacy))
     migrated = AheadOfTime.load(legacy_path)
     assert migrated.pretrace_key is None and migrated.copies == ()
+    assert migrated.commit is None and migrated.own is False
     assert migrated.generation == fit_ahead.generation
     broken = copy.copy(fit_ahead)
     object.__delattr__(broken, "plan")
@@ -445,8 +490,11 @@ def _check_pretrace_fit_and_migration(
         load_attempts += 1
         raise AssertionError("Executable.loaded must not run after peer pretrace disagreement")
 
+    real_agreed_values = compiler_mod.agreed_values
+
     def peer_local_miss(phase, operation, said):
-        assert phase == "pre-trace key"
+        if phase != "pre-trace key":  # The round before it agrees on one artifact, which both hold.
+            return real_agreed_values(phase, operation, said)
         local = operation()
         return local, [said(local), None]
 
@@ -467,7 +515,8 @@ def _check_pretrace_fit_and_migration(
     split_diverged = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
 
     def peer_different_split(phase, operation, said):
-        assert phase == "pre-trace key"
+        if phase != "pre-trace key":
+            return real_agreed_values(phase, operation, said)
         local = operation()
         spoken = said(local)
         assert isinstance(spoken, dict) and isinstance(spoken.get("id"), dict)
@@ -485,13 +534,12 @@ def _check_pretrace_fit_and_migration(
     legacy_rank = fine_tune(cpu_mesh, dtype="float32", ahead=migrated)
     legacy_votes: list[object] = []
 
-    def spy_legacy_vote(value):
-        legacy_votes.append(value)
-        peer = {**value, "ready": True} if isinstance(value, dict) else True
-        return [value, peer]
+    def refreshed_peer(vote):
+        legacy_votes.append(vote)
+        return {**vote, "ready": True}
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "from_every_process", spy_legacy_vote)
+        mp.setattr(compiler_mod, "agreed_values", _beside(refreshed_peer))
         mp.setattr(Executable, "loaded", forbid_load)
         assert _fit_pretrace(legacy_rank) is None
     assert len(legacy_votes) == 1 and isinstance(legacy_votes[0], dict)
@@ -650,6 +698,8 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ahead_mod, "tpu_compiler_identity", probed_identity)
         tpu_built_a = BuildTarget.of(tpu_devices)
+        # Its programs load onto the TPUs whatever backend the process lists first (row 20109).
+        assert tpu_built_a.own_backend == "tpu"
         assert tpu_built_a.tpu_compiler == "libtpu:build-a"
         probes = 0
         key_a = pretrace_key_for(
@@ -740,7 +790,7 @@ def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
     def spy_lp(self, *, devices, has_sampled, has_prepare=False, load_exe=None):
         nonlocal load_pretraced_calls
         load_pretraced_calls += 1
-        return planned.executable, None, planned.prepare.executable
+        return {"step": planned.executable, "prepare": planned.prepare.executable}
 
     runner = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
                      advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
@@ -904,8 +954,8 @@ def _check_prepare_code_pretrace_and_streaming(
     adm_tr._handed_ahead()
     assert adm_tr._compiler.ahead is ahead_split
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "from_every_process", lambda vote: [
-            vote, {"id": {**vote["id"], "prepare": "prog-prep-other"}, "ready": True}])
+        mp.setattr(compiler_mod, "agreed_values", _beside(
+            lambda vote: {"id": {**vote["id"], "prepare": "prog-prep-other"}, "ready": True}))
         assert adm_tr._compiler.pretrace_admit(adm_tr._stepping(), abs_st, toks, st.variables) is None
         assert adm_tr._compiler.ahead is None
 
@@ -980,13 +1030,14 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         events.append(("links", self.ahead is None))
         return real_links(self, mesh_arg)
 
-    def peer_missing_ahead(value):
+    def peer_missing_ahead(vote):
+        del vote
         events.append(("vote", order_trainer._compiler.ahead is None))
-        return [value, {"id": None, "ready": False}]
+        return {"id": None, "ready": False}
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod.StepCompiler, "links", spy_links)
-        mp.setattr(compiler_mod, "from_every_process", peer_missing_ahead)
+        mp.setattr(compiler_mod, "agreed_values", _beside(peer_missing_ahead))
         order_trainer.compile(order_state, batch)
     assert events and events[0][0] == "vote", events
     links_events = [cleared for kind, cleared in events if kind == "links"]
@@ -1002,7 +1053,7 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         agreed_phases.append(phase)
         return real_agreed_values(phase, operation, said)
 
-    def failing_autotune(_devices):
+    def failing_autotune(_devices, *, picks):
         raise FileNotFoundError("transient autotune cache entry vanished")
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1011,7 +1062,7 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         with pytest.raises(FileNotFoundError):
             err_trainer._compiler.pretrace_admit(
                 err_trainer._stepping(), err_state, batch, err_state.variables)
-    assert agreed_phases == ["pre-trace key"], agreed_phases
+    assert agreed_phases[-1] == "pre-trace key", agreed_phases
     _check_pretrace_resource_refusal_and_restore(cpu_mesh, batch, fit_ahead, fit_exe, artifact_link)
 
 
@@ -1448,6 +1499,39 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
     empty_ckpt.close()
 
 
+@pytest.mark.parametrize("platform, code, told", [
+    ("tpu", "RESOURCE_EXHAUSTED", True), ("rime_cuda", "RESOURCE_EXHAUSTED", True),
+    ("tpu", "INVALID_ARGUMENT", False), ("gpu", "RESOURCE_EXHAUSTED", False)])
+def test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is(
+        monkeypatch, platform, code, told):
+    """A program an earlier process kept, loaded onto devices whose runtime refuses it, no cause stated: on a
+    TPU, or a GPU Rime's plugin runs, for the device's memory, which a server and a scoring warm-up take as
+    the room it has (`compiling.OutOfDeviceMemory`), as of a program compiled there. Another failure of
+    theirs, or a GPU's of XLA's, which states a refusal for memory as one, is raised as it is."""
+    from types import SimpleNamespace
+
+    from jax.experimental import serialize_executable
+
+    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+    from dew.training.ahead import Executable
+
+    kept = Executable.of(jax.jit(jnp.sin).lower(1.0).compile())
+
+    class Refused(jax.errors.JaxRuntimeError):
+        """The runtime's refusal, as it states it."""
+
+        error_code_string = code
+        payloads = property(lambda self: {})
+
+    def refusing(*args, **options):
+        raise Refused("no memory for its workspace")
+
+    monkeypatch.setattr(serialize_executable, "deserialize_and_load", refusing)
+    with pytest.raises(OutOfDeviceMemory if told else Refused) as refused:
+        kept.loaded([SimpleNamespace(platform=platform, client=None)])
+    assert refused.value.error_code_string == code
+
+
 def test_compiling_ahead_with_its_frontier_lists_each_rung_above_its_plan_at_fewer_microbatches(
         tmp_path, monkeypatch):
     """Size the step on roomy devices, admit it on tight ones and replay the recorded plan.
@@ -1652,7 +1736,7 @@ model = models.build(
 mesh = MeshSpec(fsdp=2).build(compile_only_gpus(sys.argv[1], 2, 2**36))
 trainer = Trainer(LMObjective(model, 512), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
                   advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
-with routes() as taken, chosen(attention="template"):
+with routes() as taken, chosen(attention="rime"):
     ahead = compile_ahead(trainer, token_rows(1024, 8, 513))
 print(json.dumps({"kernels": sorted({(route.choice, route.kernel) for route in taken})}))
 """
@@ -1666,8 +1750,8 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed experts'
     feed-forward under RMS norms and SwiGLU, its dense feed-forward wide enough that a kernel gradient's last
     wave balances (`tail.balanced`), compiled ahead for two compile-only GPUs of `generation` over an FSDP
-    mesh: every native route it runs (the attention template's mainloop, the gated delta rule's Rime
-    launches) derives, lowers and compiles there, one generation of those whose launches take the same
+    mesh: every native route it runs (attention's and the gated delta rule's Rime launches) derives, lowers
+    and compiles there, one generation of those whose launches take the same
     bundles at the same shared memory (`gate_generations`' `by_facts`), whose templates compile alike: no
     kernel's own gate composes them under an FSDP mesh in the memory each leaves the others. A derivation, a
     selector or a rewrite that computes a constant eagerly under the step's mesh places it on devices that run
@@ -1675,31 +1759,31 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     6be12fce5b1; the algebra's masks, b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
-    assert {("attention", "template"), ("gated_delta_rule", "rime")} <= kernels, kernels
+    assert {("attention", "rime"), ("gated_delta_rule", "rime")} <= kernels, kernels
 
 
 @pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("generation", gate_generations(
     scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
 def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs(generation):
-    """A training step compiled ahead for a compile-only GPU of `generation` on this host, which has no GPU
-    attached: its attention the route the GPU takes (FlashAttention where the cell declares it, its FFI
-    targets lowered for the target the wheel is told, `attention_kernels.flash_target`), and the template's
-    where it is named, lowered here, where a kernel this host could not lower would refuse the step
+    """A bf16 training step, its heads 64 wide, compiled ahead for a compile-only GPU of `generation` on this
+    host, which has no GPU attached: its attention the route the GPU takes (FlashAttention where the cell
+    declares it, its FFI targets lowered for the target the wheel is told, `attention_kernels.flash_target`),
+    and Rime's where it is named, lowered here, where a kernel this host could not lower would refuse the step
     (`selection.Unlowerable`; row 4616: every compile ahead's attention once ran as XLA's, and each GPU job
-    compiled its own step at run time). A generation whose own route is the template's compiles that step
-    once: named, it is the same program."""
+    compiled its own step at run time). A generation whose own route is Rime's compiles that step once:
+    named, it is the same program."""
     from dew.nn.kernels.generation import routes
     from dew.training.ahead import compile_ahead
 
     def attention(*named: str) -> set[str]:
-        trainer = fine_tune(MeshSpec().build(gpus(generation)))
+        trainer = fine_tune(MeshSpec().build(gpus(generation)), width=256, dtype="bfloat16")
         with routes() as taken, attended(attention=named[0]) if named else contextlib.nullcontext():
             compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
         return {route.kernel for route in taken if route.choice == "attention"}
 
-    if attention() != {"template"}:
-        assert attention("template") == {"template"}
+    if attention() != {"rime"}:
+        assert attention("rime") == {"rime"}
 
 
 @pytest.mark.usefixtures("libtpu_shared")

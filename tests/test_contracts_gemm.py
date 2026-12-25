@@ -1191,7 +1191,7 @@ def test_rows_gathered_wide_holds_every_order():
     is JAX's transpose of the gather of the rows widened, bit for bit: a row read at three places sums its
     cotangents in fp32 and rounds once (row 16639). A wide array's gather is the plain one, no cast in its
     program."""
-    from dew.nn.kernels.templates.gemm import rows_gathered_wide
+    from dew.nn.kernels.grouped_rows import rows_gathered_wide
 
     rows = jnp.asarray([2, 0, 2, 5, 2, 1], jnp.int32)
     x, direction, cotangent = normal_draw(16639, (6, 8), (6, 8), (6, 8))
@@ -1436,7 +1436,7 @@ def test_a_narrow_combined_grouped_gemms_rows_matrices_and_route_weights_take_th
 
 
 def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial():
-    """A packed bank's grouped gemm (`NvFp4`, `gemm._packed_gemm`, through `templates.gemm.scattered`) given a
+    """A packed bank's grouped gemm (`NvFp4`, `gemm._packed_gemm`, through `grouped_rows.scattered`) given a
     `combined.Combined` holding an `initial` addend: each token's sum starts from it, as the combine of the
     product's own rows does (`combined.weighted`), none of it dropped on the packed route."""
     from dew.nn.kernels import combined

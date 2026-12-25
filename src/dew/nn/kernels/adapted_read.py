@@ -50,7 +50,7 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
     wide = shares.dtype
     groups = 1 if betas is None else betas.shape[0]
     # Each batch row's tokens a group, equal and known as the read traces (its launches' tables the host's,
-    # `gemm._held`), every group the one matrix (`templates.gemm.shares_matrix`): its groups the epilogue's
+    # `gemm._held`), every group the one matrix (`grouped_rows.shares_matrix`): its groups the epilogue's
     # coordinates of each row's columns alone, the matrix read and its gradient formed once.
     sizes = np.full((groups,), tokens // groups, np.int32)
     count = len(sources)

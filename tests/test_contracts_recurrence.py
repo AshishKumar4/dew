@@ -15,7 +15,6 @@ import pytest
 from check1_wire import DRAWS, RECORDS
 from contract_support import (
     BOUND_ORDERS,
-    FORWARD_ORDERS,
     INTERPRETED_REMAT,
     LEAST,
     ORDER_SETS,
@@ -270,12 +269,12 @@ def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value
 
 
 @pytest.mark.mesh
-def test_a_split_convs_bias_holds_its_orders():
+@pytest.mark.parametrize("taken", list(ORDER_SETS))
+def test_a_split_convs_bias_holds_its_orders(taken):
     """A conv over a sequence split four ways (`linear.sequence_conv` under `over_sequence`), its replicated
-    bias read through `_shards_summed` (a custom VJP whose backward adds the shards' partial sums in one
-    rounding), on packed rows: the primal and every reverse order finite wherever float64's are normal
-    float32s and the unsplit conv's are, at activations and biases scaled to the edge. Forward mode does
-    not run (`FORWARD_ORDERS`, a custom VJP's)."""
+    bias read widened on every shard (`sharding.widened_whole`: the map's transpose adds the shards' partial
+    sums in fp32 and rounds their total once), on packed rows: every order finite wherever float64's are
+    normal float32s and the unsplit conv's are, at activations and biases scaled to the edge."""
     from sequence_split_support import SPLIT_ROWS
 
     from dew.nn.linear import Heads, held_conv1d, over_sequence, sequence_conv
@@ -297,7 +296,7 @@ def test_a_split_convs_bias_holds_its_orders():
     # The mesh set around the contract, whose orders trace the split inside their own programs.
     with jax.set_mesh(mesh):
         assert_contract(split, (mixed, bias), (direction, jnp.ones_like(bias)), cotangent,
-                        "a split conv's bias", truth_fn=whole, plain_fn=whole, without=FORWARD_ORDERS)
+                        "a split conv's bias", truth_fn=whole, plain_fn=whole, taking=ORDER_SETS[taken])
 
 
 TEMPLATE_ORDER_SETS = {"primal and jvp": ("primal", "jvp"), "vjp": ("vjp",),

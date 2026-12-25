@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -27,11 +27,27 @@ if TYPE_CHECKING:
 
 LAYERS = "layers_"
 """The prefix of every stack module's name: a layer's `layers_3`, a scanned run's `layers_3_7`."""
+DEPTHS = "mtp_"
+"""The prefix of a prediction depth's module name, `mtp_1`, and of a run of them, `mtp_0_3`, as a decode's
+store stacks like depths (`decoder_predictions.depth_sites`)."""
 
 
-def group_name(first: int, count: int) -> str:
+class LoopDepth(NamedTuple):
+    """The prediction depth a loop over stacked ones runs, as it counts it twice: `carried` in its carry, by
+    which XLA hands a kernel a depth's slice of a stack on the device where it lies, and `scanned`, the
+    scan's own index, by which it brings one over from host memory (`kv_cache.cache_at_layer`)."""
+
+    carried: jax.Array
+    scanned: jax.Array
+
+
+type Depth = int | LoopDepth
+"""A prediction depth: named as a program traces, or a loop's."""
+
+
+def group_name(first: int, count: int, prefix: str = LAYERS) -> str:
     """The module name of a scanned run: `layers_3_7` runs layers 3 through 7."""
-    return f'{LAYERS}{first}_{first + count - 1}'
+    return f'{prefix}{first}_{first + count - 1}'
 
 
 def run_name(first: int, count: int) -> str:
@@ -40,17 +56,46 @@ def run_name(first: int, count: int) -> str:
     return f'{LAYERS}{first}' if count == 1 else group_name(first, count)
 
 
-def group_layers(name: str) -> range | None:
+def group_layers(name: str, prefix: str = LAYERS) -> range | None:
     """The layers a stack module name runs: `layers_3_7` as range(3, 8),
     `layers_3` as range(3, 4), anything else as None. The inverse of
     `group_name`, for a reader keyed by single layers that meets the run."""
-    if not name.startswith(LAYERS):
+    if not name.startswith(prefix):
         return None
-    parts = name[len(LAYERS):].split("_")
+    parts = name[len(prefix):].split("_")
     if not all(part.isdigit() for part in parts) or len(parts) > 2:
         return None
     first, last = int(parts[0]), int(parts[-1])
     return range(first, last + 1)
+
+
+def run_members(name: str) -> tuple[str, range] | None:
+    """What a stack module name runs, a stack's layers (`group_layers`) or prediction depths (`DEPTHS`): their
+    prefix and which of them; None for any other name."""
+    found = ((prefix, group_layers(name, prefix)) for prefix in (LAYERS, DEPTHS))
+    return next(((prefix, members) for prefix, members in found if members is not None), None)
+
+
+def stacks(name: str) -> bool:
+    """Whether a stack module name holds several layers or prediction depths, their leaves stacked first."""
+    run = run_members(name)
+    return run is not None and len(run[1]) > 1
+
+
+def stacks_run(tree: Mapping) -> bool:
+    """Whether `tree`, a collection of a stack's variables, holds a run of its stack stacked by stage, a
+    decode's stacked prediction depths (`DEPTHS`) aside, which are no run of it."""
+    return any(not name.startswith(DEPTHS) for name in tree.get('stages', ()))
+
+
+def stacks_depths(params: Variables, count: int) -> bool:
+    """Whether `params`, a decode's variables, hold a model's `count` prediction depths stacked
+    (`decoder_predictions.depth_sites`), wherever its decoder lies, and nothing of one depth apart from them
+    (an adapter's factors): what a loop over the depths reads at its counter."""
+    names = {key.key for path, _ in jax.tree_util.tree_leaves_with_path(params) for key in path
+             if isinstance(key, jax.tree_util.DictKey)}
+    return count > 1 and group_name(0, count, DEPTHS) in names and not any(
+        f'{DEPTHS}{depth}' in names for depth in range(count))
 
 
 def layer_index(name: str) -> int | None:
@@ -337,7 +382,9 @@ def _restaged(view, collection: str, served, node, *, stack: RowStack):
             kept[name] = traverse_util.unflatten_dict(beside)
         if stacked := {keys: leaf for keys, leaf in leaves if keys not in apart}:
             staged[name] = traverse_util.unflatten_dict(stacked)
-    return {**kept, **view.stage_form(collection, staged, stack)}
+    # Beside the runs another site of the node stacked before this one (a decoder's layers, then its depths).
+    beside = {'stages': kept.pop('stages')} if 'stages' in kept else {}
+    return {**kept, **view.stage_form(collection, {**beside, **staged}, stack)}
 
 
 def _staged(view, collection: str, stack: RowStack, node):
@@ -406,7 +453,9 @@ def on_layers(view, node: Mapping, cut) -> dict:
     (`dew.training.stages`). What a reader by layer name reads (`stored_layers`), and a call that runs the
     stack unrolled (`decoder_stack.on_stored_layers`)."""
     layers = view.layer_form(node, cut)
-    return {name: merge(node[name], tree) if name in node and tree is not node[name] else tree
+    # What stays stacked is another view's (a decode's depths beside its layers), without the runs cut here.
+    beside = {name: tree for name, tree in node.items() if name != 'stages'}
+    return {name: merge(beside[name], tree) if name in beside and tree is not beside[name] else tree
             for name, tree in layers.items()}
 
 

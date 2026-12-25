@@ -85,6 +85,7 @@ from .layer_names import (
     mapped_leaves,
     on_layers,
     stacked_rows,
+    stacks_run,
     stage_count,
 )
 from .layer_plan import LayerSpec, scan_plan
@@ -1179,7 +1180,7 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
                 layered, 'cache', init=False, mutable=True,
                 trans_in_fn=functools.partial(cache_at_layer, layer=at, rows=parents, hosted=index,
                                               entering=entering),
-                trans_out_fn=functools.partial(cache_from_layer, bank, layer=at))
+                trans_out_fn=functools.partial(cache_from_layer, bank, layer=at, alike=True))
         if experts:
             layered = nn.map_variables(layered, (BANKED_EXPERTS,), init=False, mutable=False,
                                        trans_in_fn=functools.partial(at_iteration, layer=at))
@@ -1510,7 +1511,7 @@ def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int,
                                 None if held is None else held_at(held, at, hosted=index), hidden,
                                 per_layer_slice)
         if held is not None:
-            held = cache_from_layer(held, changed.pop('cache'), at)
+            held = cache_from_layer(held, changed.pop('cache'), at, alike=True)
         return (hidden, staged, held, at + 1), changed
 
     scan = functools.partial(jax.lax.scan, body)
@@ -1521,7 +1522,8 @@ def _prefetched_run(reading, primed, state, cache, x, inputs, layer, count: int,
     x, changed = layer(_with(current, in_place, last), _layer_slice(state, last),
                        None if cache is None else held_at(carried, last), x,
                        None if inputs is None else inputs.layer(last))
-    own = {} if cache is None else {'cache': cache_from_layer(carried, changed.pop('cache'), last)}
+    own = {} if cache is None else {
+        'cache': cache_from_layer(carried, changed.pop('cache'), last, alike=True)}
     changed = jax.tree.map(lambda rows, final: jnp.concatenate([rows, final[None]]), sown, changed)
     return x, {**changed, **own}, staged
 
@@ -1790,7 +1792,7 @@ class StackView:
     def _inside_name(self, first: int, count: int, prefix: str = 'layers_') -> str | None:
         """A run's name inside, None for a layer the view leaves as it is."""
         if count > 1:
-            return group_name(first, count)
+            return group_name(first, count, prefix)
         return f'{prefix}{first}' if self.stages > 1 else None
 
     @functools.cached_property
@@ -2013,9 +2015,7 @@ class StackView:
             for index, layer in enumerate(group.layers):
                 tree[layer] = with_unstacked_axes(structure.unflatten([cuts[index] for cuts in rows]),
                                                   len(shape))
-        if held is not tree and held:
-            tree['stages'] = held
-        return tree
+        return tree if held is tree or not held else {**tree, 'stages': held}
 
     def _stacked_runs[Leaf](self, collection: str, tree: dict, stack: RowStack[Leaf] | None, *,
                             staged: bool = False) -> dict:
@@ -2367,7 +2367,7 @@ def part_stage_sites(name: str, module, store: Variables, stages: int) -> tuple[
 
 def stored_by_stage(variables: Mapping[str, Mapping]) -> tuple[str, ...]:
     """The collections of a stack's `variables` that hold its run stacked by stage (`StackView.staged`)."""
-    return tuple(name for name, tree in variables.items() if 'stages' in tree)
+    return tuple(name for name, tree in variables.items() if stacks_run(tree))
 
 
 def off_stages[M: nn.Module, **P, R](module: M, method: Callable[Concatenate[M, P], R],

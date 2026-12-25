@@ -61,9 +61,10 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
+from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.kernels.templates import bodies, emission, swizzling
-from dew.nn.kernels.templates.gemm import gather_rows, locality, quantized, rows_permuted
+from dew.nn.kernels.templates.gemm import locality, quantized
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
     StatedEpilogue,
@@ -98,7 +99,7 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
     Its products sum in fp32 at least and round once to `out_dtype`, the dot's own rounding, so its
     consumers, fused into the template's epilogue under `fuser.fuse`, read the product exactly as the
     program they came from does: the accumulator tile rounded to `out_dtype`, their first operation.
-    Grouped calls may also pass `gather` (a table or a `templates.gemm.Gather`) and `scatter` index tables
+    Grouped calls may also pass `gather` (a table or a `grouped_rows.Gather`) and `scatter` index tables
     (`gemm.gemm`'s, rows 1376, 5391)."""
     if (gather is not None or scatter is not None) and group_sizes is None:
         raise ValueError("gathered or scattered rows are a grouped call's")
@@ -452,7 +453,7 @@ def _written(program: algebra_cost.Seconds, written: float, xla: algebra_cost.Fu
 
 def _indexed_rows(sides: tuple[Side, ...], table: jax.Array) -> tuple[Side, ...]:
     """Each side operand's rows along its `'rows'` axis at `table`'s order (`scatter`), placed as it was
-    (`templates.gemm.rows_permuted`)."""
+    (`grouped_rows.rows_permuted`)."""
     return tuple(Side(rows_permuted(side.value, table, side.axes.index('rows')), side.axes)
                  if 'rows' in side.axes else side for side in sides)
 
@@ -904,13 +905,14 @@ def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
 
 
 EPILOGUE: Op[Tiling] = Op(Choice.GEMM_EPILOGUE, (
-    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),)),
+    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),), rime=True),
     Kernel('xla', (), generic=True, portable=True)))
 """The epilogue's selector: the consumers in the kernel's epilogue where the analysis takes them tile by
-tile (`_axes`), else after the product in XLA."""
+tile (`_axes`), else after the product in XLA. The kernel is Rime's grouped GEMM (`grouped_matmul.RIME`),
+the one whose hooks a stage runs in, wherever Rime's plugin or XLA compiles the program."""
 
 PROLOGUE: Op[Tiling] = Op(Choice.GEMM_PROLOGUE, (
-    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),)),
+    Kernel('fused', (analysed('tiled', lambda case: case.refusal, FUSION_ROW),), rime=True),
     Kernel('xla', (), generic=True, portable=True)))
 """The prologue's selector: the producer's element stage in the kernel's prologue where the analysis
 takes it tile by tile (`_split`), else before the product in XLA."""

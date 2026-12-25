@@ -91,15 +91,18 @@ def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation
         _run(implementation, case, jnp.bfloat16)
 
 
-def test_a_template_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
-    """The template's spans exclude a padded row (`KeySpans.excluded`): its launch writes that row's output
-    and query gradient zero, with no select over the output or its cotangent beside the launch."""
-    structure = _run("template", "padding", jnp.float32)
+def test_a_rime_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
+    """Rime's spans exclude a padded row (`KeySpans.excluded`): its launch writes that row's output and query
+    gradient zero, with no select over the output or its cotangent beside the launch. Its fp32 products are
+    declared TF32's, as Rime's attention computes them (`attention_kernels.TF32_PRODUCTS`, the suite's run
+    declaring IEEE fp32's)."""
+    with jax.default_matmul_precision("tensorfloat32"):
+        structure = _run("rime", "padding", jnp.float32)
     shape = (2, 256, 4, 64)
 
     def step(query, key, value, cotangent):
         out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
-            q, k, v, implementation="template", **structure), query, key, value)
+            q, k, v, implementation="rime", **structure), query, key, value)
         return out, pull(cotangent)
 
     def selects(jaxpr) -> list[str]:
@@ -112,7 +115,9 @@ def test_a_template_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
         return found
 
     operands = qkv(shape, jnp.float32)
-    assert not selects(jax.make_jaxpr(step)(*operands, operands[0]).jaxpr)
+    with jax.default_matmul_precision("tensorfloat32"):
+        traced = jax.make_jaxpr(step)(*operands, operands[0])
+    assert not selects(traced.jaxpr)
 
 
 def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
@@ -136,7 +141,7 @@ def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
 
             return run_vjp(*operands)
 
-        found, expected = attended("template"), attended("reference")
+        found, expected = attended("rime"), attended("reference")
         row = np.asarray(found[0], np.float32)[0, 3, 1]
         assert (row == 0).all() if masked else np.isnan(row).all()
         for name, mine, theirs in zip(("output", "query", "key", "value", "bias"),

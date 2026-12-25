@@ -22,9 +22,9 @@ def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():
     def run(x, w):
         return gemm.blockwise_fp8_finished(x, w, jnp.full((groups,), rows // groups, jnp.int32), row_scales,
                                            column_scales, epilogue=Hook(lambda a: a + a[:1]),
-                                           out_dtypes=(jnp.float32,), interpret_on_cpu=True)
+                                           out_dtypes=(jnp.float32,))
 
-    with generation.assumed('sm90'), generation.chosen(blockwise_fp8='mosaic'):
+    with generation.assumed('sm90'), generation.chosen(blockwise_fp8='rime'):
         (got,) = jax.jit(run)(codes, bank)
     np.testing.assert_array_equal(np.asarray(got), np.full((rows, width), 2.0 * depth, np.float32))
 

@@ -4,7 +4,6 @@ kernel they lowered, lowering none of them again under the interpreter lock its 
 
 import collections
 import contextlib
-import dataclasses
 import subprocess
 import sys
 import types
@@ -86,68 +85,6 @@ def _placed_alone(mesh):
         yield
 
 
-class _Kept:
-    """A process's lowering workers as a test stands for them: each launch shipped kept (`taken`) and lowered
-    by the process itself (`NotLowered`)."""
-
-    def __init__(self) -> None:
-        self.taken: list = []
-
-    def offer(self, taken, future) -> None:
-        self.taken.append(taken)
-        future.set_exception(lowering_workers.NotLowered("kept by the test"))
-
-
-def _attention_taken(monkeypatch, tokens: int):
-    """An attention gradient's first launch over rows of `tokens` as a block certifying it beside its trace
-    ships it (`lowering_workers._Taken`), certified afresh past the verdicts an earlier run of this tree kept,
-    which it would read alone (its tokens a test's own: a launch this process certified ships none)."""
-    from dew.nn.attention import scaled_dot_product_attention
-
-    def loss(query, key, value):
-        attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
-        return attended.astype(jnp.float32).sum()
-
-    kept = _Kept()
-    with monkeypatch.context() as shipping:
-        shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
-        _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
-            ((1, tokens, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
-    return kept.taken[0]
-
-
-@COMPILES_ON_CPU
-def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trace_sets_up_its_lowerings(
-        tmp_path, monkeypatch):
-    """An attention gradient's launch sent to a worker just started, whose environment names JAX's
-    compilation cache (JAX_COMPILATION_CACHE_DIR, as a launcher's does): each kernel it made or read is sent
-    back. The launch's trace sets its process's lowerings up at its first kernel (`mosaic.kernel`,
-    `dew._cache.keep_lowerings`), which took Mosaic GPU's lowerings from the worker's provider for its first
-    launch: none sent back, the launch lowered by its parent again (a cold recurrent step's one worker
-    lowered its backward's ten kernels for nothing)."""
-    taken = _attention_taken(monkeypatch, 512)
-    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
-    with lowering_workers._started() as worker:
-        lowered = lowering_workers._sent(worker, taken)
-    assert lowered.parts and not lowered.unkeyed, lowered.notes
-
-
-@COMPILES_ON_CPU
-def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_parent_names(monkeypatch):
-    """An attention gradient's launch sent to a worker just started from a parent whose JAX states name the
-    CUDA backend (`jax_platforms`, which a CUDA host's parent leaves to its plugins): the worker lowers it on
-    its own CPU backend (`_ON_THE_CPU`), its target assumed, never read off its devices. Taken from its
-    parent's states, its first launch opened the CUDA backend its hidden GPUs refuse ("No visible GPU
-    devices": a B300 host's workers each failed, every launch lowered by their parent)."""
-    from jax._src import config as jax_config
-
-    taken = _attention_taken(monkeypatch, 384)
-    taken = dataclasses.replace(taken, states=(*taken.states, (jax_config.jax_platforms, "cuda")))
-    with lowering_workers._started() as worker:
-        lowered = lowering_workers._sent(worker, taken)
-    assert lowered.parts and not lowered.unkeyed, lowered.notes
-
-
 SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",
             "part of a model", "watched positions", "live rows", "discovered probes", "loss scale",
             "moving weights", "example groups", "admitted batch", "host rate", "padded tables")
@@ -209,14 +146,17 @@ def test_a_solvers_model_call_keeps_its_portable_context_within_marked_arithmeti
 
 
 @pytest.mark.parametrize("block", [None, 3], ids=["sampled", "speculative"])
-def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(block):
+def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(block, tmp_path):
     """A paged server's admitting and decoding steps, sampled and drawing speculative blocks: every projection
     their programs trace reads a portable price context (`options.price_context`), none left without one by
     what a step states of its cache's reads (the slots its rows reach, `kv_cache.reaching`) and writes (a
-    staged verify), so its kernels' prices and lowerings are kept and read across processes."""
+    staged verify), so its kernels' prices and lowerings are kept and read across processes. Its steps are
+    traced here, under a cache of its own: no earlier process's restart (`restarts.kept_here`) hands them over
+    untraced."""
     from model_support import decoder, initialized
     from serving_support import projections_priced
 
+    from dew._cache import enable_compilation_cache
     from dew.inference import PagedKV, Server, TextGeneration
     from dew.sampling import Sampling, Speculative
 
@@ -224,10 +164,16 @@ def test_every_projection_a_served_step_traces_is_priced_in_a_portable_context(b
     lone = TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
                           sampling=Sampling(
                               temperature=0.0, strategy=None if block is None else Speculative(block=block)))
-    with projections_priced() as priced:
-        server = Server.from_task(lone, slots=2, capacity=64, cache=PagedKV(page_size=4, pages=40))
-        tickets = [server.submit(prompt, 9, key=key) for key, prompt in enumerate([(1, 2, 3, 4, 5), (6, 7)])]
-        server.run()
+    shared = jax.config.jax_compilation_cache_dir
+    enable_compilation_cache(str(tmp_path))
+    try:
+        with projections_priced() as priced:
+            server = Server.from_task(lone, slots=2, capacity=64, cache=PagedKV(page_size=4, pages=40))
+            prompts = [(1, 2, 3, 4, 5), (6, 7)]
+            tickets = [server.submit(prompt, 9, key=key) for key, prompt in enumerate(prompts)]
+            server.run()
+    finally:
+        enable_compilation_cache(shared)
     assert all(ticket.result() is not None for ticket in tickets)
     assert priced and None not in priced, len(priced)
 
@@ -402,3 +348,21 @@ def test_dews_kernels_import_where_the_system_states_no_resource_module():
                "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr[-2000:]
+
+
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+def test_a_gated_attentions_output_hook_reaches_a_lowering_worker_as_the_function_it_is(activation):
+    """A gated attention's output hook (`mixers.attention._gate_of`), which a launch's recipe holds, pickled
+    and read back as a lowering worker's recipe ships it, gates alike (row 20065: a closure local to
+    `_gate_of` held no name a worker could import, and the recipe did not pickle)."""
+    import pickle
+
+    from dew.nn.mixers.attention import _gate_of
+
+    hook = _gate_of(activation)
+    shipped = pickle.loads(pickle.dumps(hook))
+    keys = jax.random.split(jax.random.key(0))
+    output, gate = (jax.random.normal(key, (4, 8), jnp.bfloat16) for key in keys)
+    np.testing.assert_array_equal(np.asarray(shipped(output, gate), np.float32),
+                                  np.asarray(hook(output, gate), np.float32))
+

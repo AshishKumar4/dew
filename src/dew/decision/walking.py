@@ -84,7 +84,7 @@ class _Walk:
             live = charges(self.answers)
             indices = [*range(shared), *range(start, end)]
             for index in reversed(indices):
-                executable, inputs, outputs = calls[index]
+                executable, inputs, outputs, _ = calls[index]
                 # Follow a placement back to its producer, including the final answer.
                 next_call = index + 1
                 live.update(charges(self.retained.get(next_call)))
@@ -137,16 +137,14 @@ def _publishing():
     """Agree before settling any reservation. A rejected batch leaves no rank holding its keys."""
     from dew._coordination import agreed_count
     from dew.communicators import CommunicatorRoom
-    from dew.nn.kernels.templates.compiling import out_of_device_memory
+    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
     error: BaseException | None = None
     capacity = False
     try:
         yield
-    except CommunicatorRoom as room:
+    except (CommunicatorRoom, OutOfDeviceMemory) as room:
         error, capacity = room, True
-    except jax.errors.JaxRuntimeError as rejected:
-        error, capacity = rejected, out_of_device_memory(rejected.error_code_string, rejected.payloads)
     except BaseException as failure:
         error = failure
 
@@ -165,7 +163,9 @@ def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
     process reads: compiled together, a refused group split to find which pass needs less room. A pass short
     of room is sized by its compile's memory: what it places beside its resident bytes and its temporaries
     (`admission`) against what its devices left them; None where no compile measured it (its compile alone
-    refused)."""
+    refused). A pass short of room lets go of the programs no pass that fits runs, before a smaller one
+    compiles: none runs again, and where a device holds a workspace for the programs it has loaded
+    (`dew.telemetry.room.reserved`), theirs would leave the smaller less than the share told it."""
     from dew._coordination import agreed, agreed_values
     from dew.nn.kernels.options import compiled_passes
     from dew.telemetry.room import workspace_share
@@ -197,7 +197,13 @@ def admitted_shares(mesh: jax.sharding.Mesh, attempts: Sequence[Callable]) -> li
     _, every = agreed_values("scoring room", lambda: local, lambda shares: shares)
     ranks = [[share if isinstance(share, float) else None for share in rank]
              for rank in every if isinstance(rank, list)]
-    return [least(each) for each in zip(*ranks, strict=True)]
+    shares = [least(each) for each in zip(*ranks, strict=True)]
+    fitting = {id(call.executable) for fit, calls in zip(shares, pieces, strict=True) if fit is not None
+               and fit >= 1 for call in calls}
+    for call in itertools.chain.from_iterable(pieces):
+        if id(call.executable) not in fitting:
+            call.program.forgotten(call.executable)
+    return shares
 
 
 type Window = tuple[Batch, tuple[int, ...]]

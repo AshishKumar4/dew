@@ -12,7 +12,6 @@ import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 
-from .kernels.templates.hooks import Side
 from .precision import at_least_fp32, computed_einsum
 
 
@@ -108,9 +107,8 @@ class RelativeTerms:
     """A relative bias in each form a route may take, formed only where one reads it: each query's relative
     states `states` `[B, Q, H, rank]` against `bank` `[rank, extent]`, its keys at their indices (`key_slots`)
     and a row's queries at one of them after another (`query_slots`, `[B, Q]` or `[Q]`, -1 for padding): a
-    whole call's own tokens, or a cached call's slots. Any route takes them (`attention.RouteBias`), the
-    template its band (`relative_band`) and every other its writing out (`relative_logits`); a cached call's
-    one launch over its rows reads `sides` (`KVStore.attend_rows`)."""
+    whole call's own tokens, or a cached call's slots. Any route takes them (`attention.RouteBias`), Rime's
+    launch its band (`relative_band`) and every other its writing out (`relative_logits`)."""
 
     states: jax.Array
     bank: jax.Array
@@ -140,18 +138,6 @@ class RelativeTerms:
             raise ValueError(f"a relative bias over {self.key_slots.shape[-1]} keys is written out over "
                              f"its own keys, not {keys}")
         return relative_logits(self.states, self.bank, self.query_slots, self.key_slots)
-
-    def sides(self) -> tuple[Side, ...]:
-        """The bias as a cached call's score hook reads it a tile at a time (`template.Biased`): the band
-        about each query and its origins (`Kind.BAND`), or, in a cache of no more slots than a band's
-        columns, the bias written out over them (`Kind.TILE`)."""
-        from .kernels.templates import attention as template, band
-
-        keys = self.key_slots.shape[-1]
-        if keys <= band.band_width(self.bank.shape[-1]):
-            return (Side(self.dense(keys), template.Kind.TILE),)
-        held = self.band()
-        return Side(held.values, template.Kind.BAND), Side(held.origins[:, None], template.Kind.QUERY)
 
 
 def relative_band(states: jax.Array, bank: jax.Array, slots: jax.Array):

@@ -244,25 +244,6 @@ def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
 
 
 @COMPILES_ON_CPU
-def test_a_judged_hooked_launchs_kernels_are_kept_for_every_process():
-    """A hooked attention forward judged by each build names its kernels alike whether its program traces
-    them or certification replays them alone, so the lowering store keeps each (row 16230: its program's
-    trace and its replay named them under two contexts, every one unkeyed and lowered again)."""
-    from test_attention_mosaic_compile import COMPILE_ROWS
-    from test_certified_capture import lowering_events
-
-    from dew.nn.kernels import generation
-
-    row = next(row for row in COMPILE_ROWS
-               if row.generation == "sm90" and row.label == "forward-128-SPLIT-bfloat16-tile-bias")
-    with generation.assumed("sm90"), lowering_events() as (_, _, events):
-        case, _ = row.build()
-        records = kc.compile_mosaic_kernels([case], "sm90")
-    assert not (failed := kc.mosaic_failures(records)), failed
-    assert events and "unkeyed" not in events, events
-
-
-@COMPILES_ON_CPU
 def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
     """Force a cold build. Compare the executable's own report to an independent verbose assembly."""
     native, = kc.cuda_builds()
