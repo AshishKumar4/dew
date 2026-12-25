@@ -256,6 +256,12 @@ def clears(case: Case, raw, initial, stepped) -> bool:
             and selection_margin(case, stepped(raw), raw["text"]) > selection_margins.MARGIN)
 
 
+def _placed(trainer: Trainer, axes, state, order):
+    """`state` in `order` (`reordered`) held as `trainer`'s step holds it (`Trainer._as_step`: a pipelined run
+    stacked by stage), one program of a draw's (`drawn_steps`)."""
+    return trainer._as_step(reordered(state, order, axes))
+
+
 def reordered(state, order, axes):
     """`state` with its residual stream's units in `order` (`tests/residual_orders.permuted`), its
     variables and EMA alike, their axes the run's `axes` (`Objective.parameter_axes`): the same function
@@ -326,10 +332,8 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
     (`in_identity_order`). `exact` runs one device in float64 from the state widened, the batch's
     samples widened (`wide`), built at its first call, so under the caller's float64. One device's
     trainer and step are the case's (`_ONE_DEVICE`), from its cached initial state (`case_setup`). Each
-    arm places `initial` once (`_as_step`) and each draw reorders a copy of that placement in one program
-    (`reordered`, its placement kept): a draw placing its state anew spent a third of a Qwen3.5 cell's
-    964 steps' time placing it. A layout whose placement stacks the state by stage reorders before it
-    places, a draw at a time."""
+    draw reorders a copy of `initial` and places it (`reordered`, `_as_step`) in one program: a draw doing
+    so a leaf at a time spent a third of a Qwen3.5 cell's 964 steps' time on it."""
     one_device = mesh == MeshSpec() and devices == 1
     bound: list = []
 
@@ -350,27 +354,19 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
             # The momentum every order starts from is zero, which no order moves (`reordered`).
             assert not len(order) or all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(
                 initial.opt_state) if jnp.issubdtype(leaf.dtype, jnp.floating))
-            placed = trainer._as_step(widened_state(initial) if exact else jax.tree.map(jnp.copy, initial))
-            axes = trainer.objective.parameter_axes
-            # Held as the trainer holds it (a pipelined run stacked by stage, `Trainer.staged`): one whose
-            # placement keeps its variables' tree reorders a copy of it, its placement kept.
-            stacked = jax.tree.structure(placed.variables) != jax.tree.structure(initial.variables)
-            moved = None if stacked else jax.jit(
-                lambda state, order: reordered(state, order, axes), donate_argnums=0,
-                out_shardings=jax.tree.map(lambda leaf: leaf.sharding, placed))
-            built.extend([trainer, placed, moved])
-        trainer, placed, moved = built[:3]
+            built.extend([trainer, jax.jit(functools.partial(_placed, trainer, trainer.objective.parameter_axes),
+                                           donate_argnums=0)])
+        trainer, placed = built[:2]
         axes = trainer.objective.parameter_axes
         # A copy each draw, as each step donates the state it is handed.
-        state = (moved(jax.tree.map(jnp.copy, placed), jnp.asarray(order)) if moved is not None
-                 else trainer._as_step(reordered(widened_state(initial) if exact
-                                                 else jax.tree.map(jnp.copy, initial), order, axes)))
+        state = placed(widened_state(initial) if exact else jax.tree.map(jnp.copy, initial),
+                       jnp.asarray(order))
         batch = shard_batch(trainer.device_mesh, prepare_counts(
             trainer.objective, wide(case, raw) if exact else raw, count_model=False))
-        if len(built) == 3:
+        if len(built) == 2:
             built.append(trainer.compile(state, batch))
         for _ in range(steps):
-            state, *_ = built[3](state, batch)
+            state, *_ = built[2](state, batch)
         saved = trainer.stored(state)
         return in_identity_order(
             jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")}), order,
