@@ -300,18 +300,14 @@ def layer_norms(leaf: jax.Array, stacked: int, floor: float = 0.0) -> jax.Array:
 class Link:
     """A mesh axis's interconnect, one device's dense bf16 peak, and whether a projection split over the axis.
 
-    The trainer measures the interconnect when it places a step
-    (`dew.training.distributed.link_bandwidth`), or takes it as stated
-    (`TrainerAdvanced(links=...)`). `down_projection` and
-    `split_positions` set `spread` when they decide to split a projection in
-    the step over the axis.
-    """
+    The trainer measures the interconnect when it places a step (`dew.training.distributed.link_bandwidth`),
+    or takes it as stated (`TrainerAdvanced(links=...)`). `down_projection` and `split_positions` set
+    `spread` when they decide to split a projection in the step over the axis."""
 
     bytes_per_second: float | None
-    """The bytes one device receives per second in an all-gather over the axis:
-    (N - 1) / N of the result, divided by the time the gather took. None where
-    nothing was measured or stated: on a device the peak table does not name,
-    a CPU among them."""
+    """The bytes one device receives per second in an all-gather over the axis: (N - 1) / N of the result,
+    divided by the time the gather took. None where nothing was measured or stated: on a device the peak
+    table does not name, a CPU among them."""
     flops_per_second: float | None
     """One device's dense bf16 peak in FLOPs per second, or None for hardware
     Dew's target table does not name (`dew.nn.kernels.gpu_target(...).bf16_peak`)."""
@@ -348,9 +344,8 @@ def layered_parts(value: jax.Array, count: int) -> jax.Array:
 
 @contextlib.contextmanager
 def measured_links(links: Mapping[str, Link]) -> Iterator[Mapping[str, Link]]:
-    """Trace with `links`, each mesh axis's measured interconnect by axis
-    name, for the projections that decide from them; each link yielded says,
-    once the step has traced, whether a projection spread over its axis."""
+    """Trace with `links`, each mesh axis's measured interconnect by axis name, for the projections that
+    decide from them; each link yielded says, once the step traced, whether a projection spread over it."""
     token = _LINKS.set(links)
     try:
         yield links
@@ -456,20 +451,17 @@ def trace_context() -> tuple:
 
 
 def _spreads(axis: str, x: jax.Array, latent: int, tokens: float, *, padding: float = 0.0) -> bool:
-    """Whether a projection of `x`'s tokens to `latent` features, which would
-    otherwise run on every token of every `axis` shard, runs split over
-    `axis`, each shard on its own share of the `tokens` one `axis` group
+    """Whether a projection of `x`'s tokens to `latent` features, which would otherwise run on every token of
+    every `axis` shard, runs split over `axis`, each shard on its own share of the `tokens` one `axis` group
     computes. It splits where that cannot slow the step.
 
-    Each of N shards currently projects all tokens; a split projects
-    (tokens + padding) / N on each. The saved work excludes padded rows,
-    but their input gradients and outputs still cross the link. Their
-    gathers move (N - 1) / N of the padded arrays, and a ring sum moves
-    twice that fraction of the fp32 weight gradient. It cannot lose where
-    the axis's link moves those bytes in no more time than the device's
-    peak takes for the saved FLOPs. The weight gradient is a microbatch's,
-    so it weighs more at fewer tokens. Without a measured or stated link,
-    the projection runs on every token, on every platform alike."""
+    Each of N shards currently projects all tokens; a split projects (tokens + padding) / N on each. The
+    saved work excludes padded rows, but their input gradients and outputs still cross the link. Their
+    gathers move (N - 1) / N of the padded arrays, and a ring sum moves twice that fraction of the fp32
+    weight gradient. It cannot lose where the axis's link moves those bytes in no more time than the
+    device's peak takes for the saved FLOPs. The weight gradient is a microbatch's, so it weighs more at
+    fewer tokens. Without a measured or stated link, the projection runs on every token, on every platform
+    alike."""
     link = _LINKS.get().get(axis)
     if link is None:
         return False
