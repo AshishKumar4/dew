@@ -89,6 +89,7 @@ from dew.nn.kv_cache import (
     KVSpec,
     KVStore,
     SlotLeaf,
+    WorkList,
     cache_leaf,
     cached_validity,
     compute_dtype,
@@ -2085,11 +2086,13 @@ class CausalSelfAttention(nn.Module):
                 return self._mixed_read(store, query, chosen, live, prompt, index.value, layout)
         # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
         # the work list's spans, each its query's slot, do not state: its keys by the mask below.
-        listed = jax.ShapeDtypeStruct((*layout.listed, *query.shape[2:]), query.dtype)
+        listed = jax.ShapeDtypeStruct((rows, max(layout.fed, layout.width), *query.shape[2:]), query.dtype)
+        work = WorkList(layout, store.tile(listed))
+        listed = jax.ShapeDtypeStruct((work.items, work.tile, *query.shape[2:]), query.dtype)
         if not groups and self._one_work_list(store, listed, groups=layout.groups):
-            queries, slots = layout.as_list(layout.apart(query), 0), layout.as_list((live, prompt), -1)
-            out = self._spanned(store, queries, slots, layout.readers, window, self.sinks)
-            return layout.joined(*layout.of_list(out))
+            queries, slots = work.packed(layout.apart(query), 0), work.packed((live, prompt), -1)
+            out = self._spanned(store, queries, slots, work.readers, window, self.sinks)
+            return layout.joined(*work.apart(out))
         queries, prompted = layout.apart(query)
 
         def continued(queries: jax.Array, slots: jax.Array, owners: GroupedRows | None) -> jax.Array:
@@ -2220,7 +2223,7 @@ class CausalSelfAttention(nn.Module):
     def _one_work_list(self, store: KVStore, query, *, groups: int | None = None, query_sinks: bool = False,
                        biased: bool = False) -> bool:
         """Whether `query` can run as one work list via `store.attend_rows`, its rows by `groups` where they
-        are a mixed call's (`AdmittedRows.as_list`), each query its own sinks (`query_sinks`) or a relative
+        are a mixed call's (`WorkList`), each query its own sinks (`query_sinks`) or a relative
         bias scoring its logits (`biased`) where it has them."""
         if not store.attends_rows(query, self.ctx.attn_logit_softcap, groups=groups, query_sinks=query_sinks,
                                   biased=biased):

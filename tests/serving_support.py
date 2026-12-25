@@ -131,7 +131,12 @@ def flow_task(kind: str) -> TextGeneration:
         "experts": lambda: plain.clone(num_nextn_predict_layers=1, mixture=Mixture(
             experts=4, top_k=2, dispatch="global")),
         "context": lambda: plain.clone(max_seq_len=32, context_length=256),
-        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, head_dim=64),
+        "wide": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_heads=8, num_kv_heads=2,
+                                    head_dim=16),
+        "wide fp32": lambda: plain.clone(emb_features=64, num_heads=8, num_kv_heads=2, head_dim=16),
+        "sunk depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_heads=8, num_kv_heads=2,
+                                           head_dim=16, num_nextn_predict_layers=1,
+                                           mixer=AttentionMixer(projected_sinks=True)),
         "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
                                            num_nextn_predict_layers=1),
         "biased": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
@@ -140,7 +145,7 @@ def flow_task(kind: str) -> TextGeneration:
     models["priced"] = models["depths"]
     model = models.get(kind, lambda: plain)()
     plan = {"depths": {}, "hybrid depths": {}, "drafter": {}, "ring drafter": {}, "experts": {},
-            "wide depths": {},
+            "wide depths": {}, "sunk depths": {},
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
     policy = alternating() if kind == "guided" else Sampling(

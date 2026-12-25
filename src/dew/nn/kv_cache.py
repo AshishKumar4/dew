@@ -1423,6 +1423,16 @@ class KVStore:
                          queries=query.shape[1], keys=self.keys_read, query_sinks=query_sinks, biased=biased)
         return RIME_ROWS.refused(case) is None
 
+    def tile(self, query: jax.Array | jax.ShapeDtypeStruct) -> int:
+        """The queries of `query` `[B, T, H, D]` a tile of Rime's decode over this cache takes, at most its
+        `T`, which an item of a work list fills (`WorkList`); all of them where no such launch is planned."""
+        from dew.nn import attention_rime
+
+        sm = rows_dispatch.target_sm()
+        return query.shape[1] if sm is None else attention_rime.decode_tile(
+            sm, query.shape[1], self.keys_read, query.shape[2], self.kv_heads, query.shape[3],
+            self._value_width(), jnp.dtype(query.dtype).name, self.layout.page_size or 0)
+
     def attend_rows(self, query: jax.Array, spans, sources: GroupedRows | None, softcap: float | None,
                     sinks: jax.Array | None = None) -> jax.Array:
         """`query` `[B, T, H, D]` through Rime's decode over this cache's rows (`attends_rows`): each batch
@@ -2288,34 +2298,6 @@ class AdmittedRows:
         tail = decoded.shape[2:]
         return jnp.concatenate([side.reshape(self.groups, -1, *tail) for side in (decoded, prompted)], axis=1)
 
-    @property
-    def listed(self) -> tuple[int, int]:
-        """The rows and tokens a row of the call as one work list (`as_list`)."""
-        return self.rows + self.pieces, max(self.fed, self.width)
-
-    @property
-    def readers(self) -> GroupedRows:
-        """The cache row each row of the work list reads: a decoding row its own, a piece its slot's
-        (`owners`)."""
-        own = jnp.broadcast_to(jnp.arange(self.group, dtype=jnp.int32), (self.groups, self.group))
-        pieces = grouped(self.owners.within, 0, self.groups).astype(jnp.int32)
-        return GroupedRows(jnp.concatenate([own, pieces], axis=1).reshape(-1), self.groups)
-
-    def as_list(self, sides: tuple[jax.Array, jax.Array], fill: int) -> jax.Array:
-        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` as one work list `[rows + A,
-        longest, ...]`, each group's rows and then its pieces, so a mesh that splits the groups over its
-        devices splits the list between them; each padded with `fill` to the longest."""
-        padded = (jnp.pad(side, ((0, 0), (0, self.listed[1] - side.shape[1]), *((0, 0),) * (side.ndim - 2)),
-                          constant_values=fill) for side in sides)
-        joined = jnp.concatenate([grouped(side, 0, self.groups) for side in padded], axis=1)
-        return joined.reshape(-1, *joined.shape[2:])
-
-    def of_list(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """The decoding rows' and the pieces' parts of a work list (`as_list`'s inverse)."""
-        parts, tail = grouped(x, 0, self.groups), x.shape[1:]
-        return (parts[:, :self.group].reshape(self.rows, *tail)[:, :self.fed],
-                parts[:, self.group:].reshape(self.pieces, *tail)[:, :self.width])
-
     def entered(self, held: jax.Array, opened: Opened | jax.Array) -> jax.Array:
         """Each piece's state as it enters `[A, ...]`: its slot's, of the rows' `held` `[rows, ...]`, where
         it continues its slot, else what a fresh row opens with (a slot's former occupant's state is no new
@@ -2375,6 +2357,60 @@ class AdmittedRows:
         lead = (slice(None),) if each else ()
         return self.slots.apart(lambda part, within, incoming: part.at[(*lead, within)].set(
             incoming, mode="drop"), held, pieces.astype(held.dtype), axis=len(lead))
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkList:
+    """A mixed call's decoding rows and admitted pieces (`layout`) as the items of one launch
+    (`KVStore.attend_rows`), each `tile` queries over its own row's keys: a row's or a piece's queries fill as
+    many items as they come to, the last one padded. A tile of the launch's holds one item (`KVStore.tile`),
+    so a decoding row's one query costs a tile whatever length the pieces beside it are, and a tile reads its
+    row's keys no further than its own last query does. Each group's items lie together, its rows' and then
+    its pieces', so a mesh that splits the groups over its devices splits the list between them."""
+
+    layout: AdmittedRows
+    tile: int
+
+    @property
+    def _each(self) -> tuple[int, int]:
+        """The items a decoding row fills, and an admitted piece."""
+        return -(-self.layout.fed // self.tile), -(-self.layout.width // self.tile)
+
+    @property
+    def items(self) -> int:
+        row, piece = self._each
+        return self.layout.rows * row + self.layout.pieces * piece
+
+    @property
+    def readers(self) -> GroupedRows:
+        """The cache row each item reads: a decoding row's its own, a piece's its slot's (`owners`)."""
+        groups, group = self.layout.groups, self.layout.group
+        sides = (jnp.broadcast_to(jnp.arange(group, dtype=jnp.int32), (groups, group)),
+                 grouped(self.layout.owners.within, 0, groups).astype(jnp.int32))
+        joined = jnp.concatenate([jnp.repeat(side, each, axis=1)
+                                  for side, each in zip(sides, self._each, strict=True)], axis=1)
+        return GroupedRows(joined.reshape(-1), groups)
+
+    def packed(self, sides: tuple[jax.Array, jax.Array], fill: int) -> jax.Array:
+        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` as the items' `[items, tile,
+        ...]`, `fill` in the places no query takes."""
+        laid = []
+        for side, each in zip(sides, self._each, strict=True):
+            count, held, *tail = side.shape
+            whole = jnp.pad(side, ((0, 0), (0, each * self.tile - held), *((0, 0),) * len(tail)),
+                            constant_values=fill)
+            laid.append(grouped(whole.reshape(count * each, self.tile, *tail), 0, self.layout.groups))
+        joined = jnp.concatenate(laid, axis=1)
+        return joined.reshape(-1, *joined.shape[2:])
+
+    def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` of the items' `x`
+        (`packed`'s inverse)."""
+        row, piece = self._each
+        parts, tail = grouped(x, 0, self.layout.groups), x.shape[2:]
+        first = self.layout.group * row
+        return (parts[:, :first].reshape(self.layout.rows, row * self.tile, *tail)[:, :self.layout.fed],
+                parts[:, first:].reshape(self.layout.pieces, piece * self.tile, *tail)[:, :self.layout.width])
 
 
 def admitted_rows(module: nn.Module, metadata, length: int, leaf: str) -> AdmittedRows | None:

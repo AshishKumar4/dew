@@ -96,7 +96,7 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
 
 def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
     """Whether a Rime launch of `compiled` takes the pool's table, XLA's S32 (`PrimitiveType` 4) of
-    `rows_pages` (its rows and each row's pages), as an operand."""
+    `rows_pages` (its work list's items and each one's row's pages), as an operand."""
     (module,) = hlo.compiled_modules(compiled)
     ops = list(hlo.instructions(module))
     shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
@@ -105,19 +105,26 @@ def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
     return any((4, rows_pages) in [shape[call.computation, at] for at in call.operands] for call in launches)
 
 
-@pytest.mark.parametrize("target, mesh, rows", [("sm90", None, 5), ("sm100", None, 5), ("sm103", None, 5),
-                                                pytest.param("sm90", "tensor", 3,
-                                                             marks=pytest.mark.mesh(devices=4))])
-def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target, mesh, rows):
-    """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
-    16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's launch over
-    each row's pages where they lie, none gathered out of the pool (row 19742's step). On a mesh that splits
-    two groups of rows and the heads each device's launch reads its own group's, two rows and a piece (row
-    20132: any mesh sent the step to a copy of every row's pages)."""
-    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, mesh=mesh,
-                         capacity=1024, admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
-    # The launch reading the pool through its table takes each row's pages, 1024 slots of 16 a row.
-    assert _reads_its_table(step_compiled(server, target), (rows, 1024 // 16)), target
+@pytest.mark.parametrize("target, width, mesh, admitting, items", [
+    ("sm90", 128, None, True, 8), ("sm100", 128, None, True, 8), ("sm103", 128, None, True, 8),
+    pytest.param("sm90", 96, "tensor", True, 6, marks=pytest.mark.mesh(devices=4)),
+    pytest.param("sm90", 96, "tensor", False, 2, marks=pytest.mark.mesh(devices=4))])
+def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(
+        target, width, mesh, admitting, items):
+    """A server's admitting step of a prompt piece of 128 tokens beside its four decoding rows, a span a
+    query, over 16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's
+    launch over each row's pages where they lie, none gathered out of the pool (row 19742's step). A tile of
+    the launch's takes 32 queries of four heads over a key head: an item a row and four the piece, no row's
+    one query padded to the piece's length. On a mesh that splits two groups of rows and the heads each
+    device's launch reads its own group's, two rows and a piece (row 20132: any mesh sent the step to a copy
+    of every row's pages), and so does the step that only draws, its two rows'; under heads 96 wide, which
+    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh)."""
+    model = wide_decoder(vocab_size=1024, emb_features=1024, head_dim=width, max_seq_len=1024)
+    server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
+                         cache=PagedKV(page_size=16, prefix_cache=True))
+    # The launch reading the pool through its table takes each item's row's pages, 1024 slots of 16 a row.
+    step = step_compiled(server, target, admitting=admitting)
+    assert _reads_its_table(step, (items, 1024 // 16)), target
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
@@ -315,25 +322,26 @@ def test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100
 
 def test_an_a100_servers_admitting_step_over_pages_shallower_than_a_two_consumer_tile_compiles():
     """A server of 32 heads of 64 over 64-key pages, its admitting step compiled for an A100: its attention
-    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 a row of two (a paged
-    server's start raised pricing a key tile deeper than a page)."""
+    compiles, Rime's launch reading the pool through its table, 1024 slots of 64 an item, one the row's and
+    two the piece's (a paged server's start raised pricing a key tile deeper than a page)."""
     decoder = wide_decoder(num_heads=32, num_kv_heads=32, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 1, capacity=1024, admission=1,
                          cache=PagedKV(page_size=64, pages=16, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, "sm80"), (2, 1024 // 64))
+    assert _reads_its_table(step_compiled(server, "sm80"), (3, 1024 // 64))
 
 
-@pytest.mark.parametrize("target", ["sm80", "sm90", "sm100"])
+@pytest.mark.parametrize("target, items", [("sm80", 12), ("sm90", 8), ("sm100", 8)])
 @pytest.mark.parametrize("heads, kv_heads", [(8, 2), (16, 4)])
 def test_a_servers_admitting_step_of_narrow_heads_over_short_pages_reads_the_pool_through_its_table(
-        target, heads, kv_heads):
+        target, items, heads, kv_heads):
     """A server of 64-wide heads, grouped over fewer key heads, over 16-key pages: its admitting step compiled
-    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 a row
-    of five (a Hopper's template copy of a 64-wide head's 16-row page raised its tile count)."""
+    for `target` reads the pool through its table, Rime's launch over each row's pages, 1024 slots of 16 an
+    item: four rows' and as many tiles as the piece's 128 tokens fill (a Hopper's template copy of a 64-wide
+    head's 16-row page raised its tile count)."""
     decoder = wide_decoder(num_heads=heads, num_kv_heads=kv_heads, head_dim=64, max_seq_len=1024)
     server = bf16_server(decoder, 4, capacity=1024, admission=1,
                          cache=PagedKV(page_size=16, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, target), (5, 1024 // 16)), target
+    assert _reads_its_table(step_compiled(server, target), (items, 1024 // 16)), target
 
 
 @pytest.mark.skipif(not composites.rime_composites_supported(),

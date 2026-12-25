@@ -330,6 +330,21 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
 
 
 @functools.lru_cache(maxsize=512)
+def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int, value_dim: int,
+                dtype: str, page_size: int) -> int:
+    """The queries of a row, at most its `queries`, that one tile of Rime's decode takes on `sm`: its plan's
+    rows over the query heads of a key head it packs (`gqa_group_tile`, not all of them where their count is
+    no power of two); all of them where it plans none, or on its vector kernels, which tile no queries."""
+    planned = functools.partial(
+        _rime.codegen_plan_attention_launch, sm, 1, queries, keys, heads, kv_heads, head_dim,
+        value_dim=value_dim, kind="decode_direct", dtype=dtype, page_size=page_size, mask="full")
+    if not accepts(planned):
+        return queries
+    plan = planned()
+    return min(queries, plan["block_q"] // plan["gqa_group_tile"]) if plan["uses_tensor_core"] else queries
+
+
+@functools.lru_cache(maxsize=512)
 def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
                    spans: bool, sources: bool = False, in_key: bool = False,
