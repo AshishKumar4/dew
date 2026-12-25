@@ -23,6 +23,7 @@ from dew.inference.nccl import _DTYPES, NCCLPush
 from dew.interop import Pretrained
 
 FIXTURE = Path(__file__).parent / "fixtures/hf/qwen2-tiny"
+FP8 = FIXTURE.with_name("minimax-m2-fp8-tiny")
 FP8 = Path(__file__).parent / "fixtures/hf/minimax-m2-fp8-tiny"
 """An FP8 source, whose export requantizes its E4M3 weights."""
 
@@ -253,6 +254,13 @@ def nccl_replicas(worker, ordinal, count, refuses=()):
     return started
 
 
+def served(source: Pretrained, variables) -> dict[str, np.ndarray]:
+    """What a push of `variables` in bfloat16 sends: their float32 release's tensors, each rounded once, but a
+    weight `source` stores quantized as the release encodes it."""
+    return {name: np.asarray(tensor) if name in source.quantized_specs else np.asarray(tensor).astype(
+        jnp.bfloat16) for name, tensor in source.export(variables).items()}
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("fixture", [FIXTURE, FP8], ids=["bfloat16", "fp8"])
 def test_an_emulated_push_delivers_every_tensor_to_each_replica_on_another_device(fixture):
@@ -285,10 +293,8 @@ def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, libr
         for server in engines:
             server.shutdown()
             server.worker.close()
-    sent = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16) if jnp.issubdtype(leaf.dtype, jnp.floating)
-                        else leaf, changed)
-    exported = source.export(sent)
-    assert len(exported) > 1 and max(np.asarray(tensor).nbytes for tensor in exported.values()) > 2048
+    exported = served(source, changed)
+    assert len(exported) > 1 and max(tensor.nbytes for tensor in exported.values()) > 2048
     listings = []
     for index, server in enumerate(engines):
         assert [path for _, _, path, _, _ in server.seen] == [
@@ -302,7 +308,7 @@ def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, libr
         listings.append(update[4]["update_info"])
         assert sorted(server.worker.received) == sorted(exported)
         for name, tensor in exported.items():
-            np.testing.assert_array_equal(server.worker.received[name], np.asarray(tensor))
+            np.testing.assert_array_equal(server.worker.received[name], tensor)
     assert listings[1] == listings[0] and listings[0]["names"] == sorted(listings[0]["names"])
     started = max(server.seen[3][1] for server in engines)
     received = [(server.seen[4][0], server.seen[4][1]) for server in engines]
@@ -312,20 +318,22 @@ def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, libr
 
 def trained(held: str) -> tuple[Pretrained, dict]:
     """The fixture and variables a trainer holds of it: its layers apart, stacked for their scan or banked by
-    run, or low-rank factors trained beside its base (`adapted`)."""
+    run, or low-rank factors trained beside its base (`adapted`); or an FP8 release's, trained (`fp8`)."""
     from dew.inference.banks import bank_sites, banked
     from dew.lora import LoRA
     from dew.nn.backbones.decoder_stages import decoding
     from dew.nn.backbones.layer_names import scanned_store
     from dew.nn.kernels import generation
 
-    source = Pretrained.load(FIXTURE, dtype="float32")
-    if held == "adapted":
+    source = Pretrained.load(FP8 if held == "fp8" else FIXTURE, dtype="float32", param_dtype="float32")
+    if held in ("adapted", "fp8"):
         rng = np.random.default_rng(0)
-        source = source.adapt(LoRA(rank=2, modules=("q_proj", "v_proj")), key=0)
+        if held == "adapted":
+            source = source.adapt(LoRA(rank=2, modules=("q_proj", "v_proj")), key=0)
+        moved = "lora_" if held == "adapted" else "kernel"
         return source, jax.tree_util.tree_map_with_path(
             lambda path, leaf: leaf + jnp.asarray(rng.normal(scale=0.02, size=leaf.shape), leaf.dtype)
-            if "lora_" in jax.tree_util.keystr(path) else leaf, source.variables)
+            if moved in jax.tree_util.keystr(path) else leaf, source.variables)
     if held == "apart":
         return source, source.variables
     with generation.chosen(layer_scan="scanned"), decoding(source.model):
@@ -336,27 +344,28 @@ def trained(held: str) -> tuple[Pretrained, dict]:
     return source, stacked if held == "stacked" else {**source.variables, "params": banks}
 
 
-@pytest.mark.parametrize("held", ["apart", "stacked", "banked", "adapted"])
+@pytest.mark.parametrize("held", ["apart", "stacked", "banked", "adapted", "fp8"])
 def test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices(held):
     """A push in the dtype served sends its release's tensors, each rounded once from the float32 the trainer
     holds, however it holds them (`trained`), and leaves none of them in that dtype on the trainer's devices
     before a tensor is read. It cast every weight there first: half a float32 model more for the length of
-    each push, and an adapted model's base and factors each rounded before their merge, itself rounded."""
+    each push, and an adapted model's base and factors each rounded before their merge, itself rounded. A
+    weight its source stores in FP8 is encoded from the float32 too, not from its bfloat16."""
     from dew.inference.rollouts import _published
 
     source, variables = trained(held)
-    released = source.export(variables)
+    released = served(source, variables)
     before = jax.live_arrays()
     pushed = _published(source, variables, jnp.dtype("bfloat16")).export()
     others = set(map(id, before))
     made = [each for each in jax.live_arrays() if id(each) not in others]
     assert not [each.shape for each in made if each.dtype == jnp.bfloat16]
     assert set(pushed) == set(released)
-    for name, tensor in released.items():
+    assert bool(source.quantized_specs) == (held == "fp8")
+    for name, want in released.items():
         sent = np.asarray(pushed[name])
-        assert sent.dtype == jnp.bfloat16, name
-        np.testing.assert_array_equal(sent.view(np.uint16), np.asarray(tensor).astype(jnp.bfloat16).view(
-            np.uint16), err_msg=name)
+        assert sent.dtype == want.dtype, name
+        np.testing.assert_array_equal(sent.view(np.uint8), want.view(np.uint8), err_msg=name)
 
 
 def test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends():
