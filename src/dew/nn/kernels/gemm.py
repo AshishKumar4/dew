@@ -38,7 +38,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import logging
 import types
 import weakref
 from collections.abc import Callable, Hashable, Sequence
@@ -126,8 +125,6 @@ from dew.nn.kernels.templates.product import (
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import launched_whole, varying_like
-
-_log = logging.getLogger(__name__)
 
 _UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar('gemm_unbuilt', default=False))
@@ -1267,9 +1264,11 @@ class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): why Rime's
     GEMMs do not take its launch (`declined`, asked once and only where its selector weighs them: no Rime
     lowering, no target naming Rime's GPU, or their planner's verdicts at its operands), None where they
-    take it."""
+    take it; and why Rime's element programs do not say its epilogue (`untranslated`, `_scaled_program`),
+    None where they do or it has none."""
 
     declined: Callable[[], str | None]
+    untranslated: str | None = None
 
     @functools.cached_property
     def refusal(self) -> str | None:
@@ -1294,14 +1293,33 @@ def _rime_takes(product: str, kind: str = 'capability') -> selection.Requirement
         kind=kind)
 
 
-STEP_SCALED = selection.Kernel[ScaledCase]('rime', (_rime_takes("a blockwise FP8 product"),), rime=True)
-BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(generation.Choice.BLOCKWISE_FP8, (
-    STEP_SCALED, selection.Kernel('xla', (), generic=True, portable=True)))
+_PROGRAM_SAID = selection.Requirement[ScaledCase](
+    'program', lambda case: case.untranslated is None,
+    lambda case: f"an epilogue Rime's element programs do not say, taken in XLA on the launch's fp32 sums: "
+                 f"{case.untranslated}", 'ledger 19967', kind='handoff')
+"""A scaled product's epilogue is Rime's element program in its launch (`ScaledCase.untranslated`), else
+the launch stores its fp32 sums for XLA's epilogue (`STEP_SCALED_SUMS`, a handoff)."""
+
+
+def _scaled_kernels(product: str, kind: str = 'capability') -> tuple[selection.Kernel[ScaledCase], ...]:
+    """A scaled selector's kernels, in order: Rime's launch, its epilogue in it (`STEP_SCALED`); Rime's launch
+    storing its fp32 sums, XLA's epilogue on them (`STEP_SCALED_SUMS`); XLA's product. `product` and `kind`
+    are its launches' requirement's (`_rime_takes`)."""
+    takes = _rime_takes(product, kind)
+    return (selection.Kernel[ScaledCase]('rime', (takes, _PROGRAM_SAID), rime=True),
+            selection.Kernel[ScaledCase]('rime_sums', (takes,), rime=True),
+            selection.Kernel('xla', (), generic=True, portable=True))
+
+
+BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(
+    generation.Choice.BLOCKWISE_FP8, _scaled_kernels("a blockwise FP8 product"))
 """A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's
 several outputs): Rime's step-scaled grouped GEMMs (`STEP_SCALED`: `rime.grouped_gmm`'s and
 `rime.grouped_tgmm`'s `step_scales_1x128`, each 128-deep step's fp32 partial scaled before it is added)
-wherever their planner takes the launch, else the scaled blocks summed in XLA (`xla_products.step_scaled`), a
+wherever their planner takes the launch, its epilogue in it or, where Rime's programs do not say it, XLA's
+on its fp32 sums (`STEP_SCALED_SUMS`); else the scaled blocks summed in XLA (`xla_products.step_scaled`), a
 product a 128-deep block, each block's partial read and written whole."""
+STEP_SCALED, STEP_SCALED_SUMS = BLOCKWISE_FP8.kernels[:2]
 
 
 def _abstract(*arrays) -> tuple:
@@ -1312,33 +1330,50 @@ def _abstract(*arrays) -> tuple:
 
 
 def _scaled_run(route: generation.Route, launch: Callable, portable: Callable, *operands):
-    """A scaled call of `operands` on its `route`: Rime's `launch` where the route names Rime, else
-    `portable`, XLA's."""
-    return launch(*operands) if route.kernel == STEP_SCALED.name else portable(*operands)
+    """A scaled call of `operands` on its `route`: Rime's `launch` where the route names one of Rime's
+    kernels, else `portable`, XLA's."""
+    return launch(*operands) if _rime_scaled(route) else portable(*operands)
+
+
+def _rime_scaled(route: generation.Route) -> bool:
+    """Whether `route` runs Rime's scaled launch (`STEP_SCALED`, or `STEP_SCALED_SUMS` beside XLA's
+    epilogue)."""
+    return route.kernel in (STEP_SCALED.name, STEP_SCALED_SUMS.name)
+
+
+def _summed_on(route: generation.Route, program: str | None, read: Callable) -> tuple[str | None, Callable]:
+    """A scaled launch's epilogue program and its sides' reads on `route` (`_scaled_program`'s): none where
+    the route stores its fp32 sums for XLA's epilogue (`STEP_SCALED_SUMS`)."""
+    return (None, lambda sides: ()) if route.kernel == STEP_SCALED_SUMS.name else (program, read)
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
-                    out_forms: tuple | None) -> tuple[str | None, Callable[[tuple], tuple]]:
+                    out_forms: tuple | None) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
     (`grouped_matmul.epilogue_program`), beside the sides of a launch's that its launch passes (those the
     epilogue reads, `grouped_matmul.read_sides`); None and no sides where it has none, or where Rime's
-    programs do not say it (a formed output, a next product's quantized rows, `quantized.QuantizedRows`):
-    the launch stores its fp32 sums then, and XLA takes the epilogue on them (`_finished`)."""
+    programs do not say it (a formed output, a next product's quantized rows, `quantized.QuantizedRows`),
+    and then why: its selector's `STEP_SCALED_SUMS` route stores the launch's fp32 sums, and XLA takes the
+    epilogue on them (`_finished`)."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import grouped_matmul
 
     if epilogue is None:
-        return None, lambda sides: ()
+        return None, lambda sides: (), None
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
                   out_forms=out_forms)
     try:
         program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
     except rime_hooks.Untranslatable as untranslatable:
-        _log.info("a scaled product's epilogue runs in XLA on its launch's fp32 sums: %s",
-                  str(untranslatable))
-        return None, lambda sides: ()
-    return program, functools.partial(grouped_matmul.read_sides, hooks, 'epilogue', dtype=jnp.float32)
+        return None, lambda sides: (), str(untranslatable)
+    return program, functools.partial(grouped_matmul.read_sides, hooks, 'epilogue', dtype=jnp.float32), None
+
+
+def _scaled_stored(program: str | None, epilogue: Callable | None, dtypes: tuple) -> jnp.dtype:
+    """What a scaled launch stores: its program's first output, or its one product, in its dtype; else its
+    fp32 sums, which XLA's epilogue takes (`_scaled_outputs`)."""
+    return dtypes[0] if program is not None or epilogue is None else jnp.dtype(jnp.float32)
 
 
 def _scaled_outputs(made, sides: tuple, epilogue: Callable | None, program: str | None, dtypes: tuple,
@@ -1390,8 +1425,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     # Its outputs' forms, refused as every route's where no several outputs state them (`forms_of`).
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    program, read = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
-    stored = dtypes[0] if program is not None or epilogue is None else jnp.dtype(jnp.float32)
+    program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
     per = kernel.shape[1] // column_scales.shape[-1]
 
     def launch(lhs, kernel, sizes, row_scales, column_scales, *sides):
@@ -1401,7 +1435,7 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
         made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
                                 columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
-                                output_dtype=stored, hook=program)
+                                output_dtype=_scaled_stored(program, epilogue, dtypes), hook=program)
         return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
 
     def portable(lhs, kernel, sizes, row_scales, column_scales, *sides):
@@ -1412,8 +1446,11 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, *sides)
-    case = ScaledCase(_rime_declined(launch, *_abstract(*operands)))
-    return _scaled_run(selection.select(BLOCKWISE_FP8, case), launch, portable, *operands)
+    case = ScaledCase(_rime_declined(launch, *_abstract(*operands)), untranslated)
+    route = selection.select(BLOCKWISE_FP8, case)
+    # The launch's epilogue as its route has it, which `launch` reads when it runs: its program, or XLA's.
+    program, read = _summed_on(route, program, read)
+    return _scaled_run(route, launch, portable, *operands)
 
 
 def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes: tuple,
@@ -1484,8 +1521,7 @@ def _block_scaled_op(choice: generation.Choice, product: str, *, kind: str = 'ca
     (`block_scaled_mxfp8`, `block_scaled_nvfp4`: Blackwell's block-scaled tensor cores) wherever their
     planner takes the launch, tried first as any call's; else the decoded operands' product in XLA.
     `product` names the format in its refusal; `kind`, its requirement's (`_rime_takes`)."""
-    rime = selection.Kernel[ScaledCase](STEP_SCALED.name, (_rime_takes(product, kind),), rime=True)
-    return selection.Op(choice, (rime, selection.Kernel('xla', (), generic=True, portable=True)), None)
+    return selection.Op(choice, _scaled_kernels(product, kind), None)
 
 
 MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
@@ -1606,7 +1642,7 @@ class ScaledPlan(NamedTuple):
     def tiled(self) -> bool:
         """Whether the plan's launch is Rime's, which reads its operands' block scales in their tiles where
         they lie so (`_laid_alike`): its quantizations lay them so as they form them (`formats.laid`)."""
-        return self.route.kernel == STEP_SCALED.name
+        return _rime_scaled(self.route)
 
     def __call__(self, *values):
         inputs = list(self.operands)
@@ -1644,8 +1680,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         sides = tiles
         axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
     out_forms = quantized.forms_of(forms, dtypes) or None
-    program, read = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
-    stored = dtypes[0] if program is not None or finish is None else jnp.dtype(jnp.float32)
+    program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
     mode = _scale_mode(lhs.codes)
 
     def launched(lhs, matrices):
@@ -1656,8 +1691,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
             made = rime.grouped_gmm(
                 lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
                 *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg, *read(side_args),
-                scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none', output_dtype=stored,
-                hook=program)
+                scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none',
+                output_dtype=_scaled_stored(program, finish, dtypes), hook=program)
             return _scaled_outputs(made, side_args, finish, program, dtypes, out_forms)
 
         return launch
@@ -1681,8 +1716,10 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
 
     abstract = _abstract(lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
                          *sides)
-    case = ScaledCase(_rime_declined(launched(lhs, matrices), *abstract))
+    case = ScaledCase(_rime_declined(launched(lhs, matrices), *abstract), untranslated)
     route = selection.decided(op, case)
+    # The launch's epilogue as its route has it, which `launch` reads when it runs: its program, or XLA's.
+    program, read = _summed_on(route, program, read)
 
     def run(lhs, matrices, group_blocks, *sides):
         if tensor_scaled:

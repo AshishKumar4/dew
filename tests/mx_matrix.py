@@ -7,8 +7,9 @@ Each cell runs the product's forward alone: a recipe's gradients are their own M
 operands (row 2513). It is held to the product with the selector's other kernel named, `xla`
 (`generation.chosen`, check 1), from the decoded operands' product in float64.
 
-The kernel under test is Rime's, named where the cells run it: the cells' `CHOICES` are `mxfp8` and
-`nvfp4_block`, a cell's its format's (`FORMATS`).
+The kernel under test is Rime's, named where the cells run it, on its epilogue's kernel as the blockwise
+product's cells name it (`blockwise_matrix.EPILOGUES`): the cells' `CHOICES` are `mxfp8` and `nvfp4_block`, a
+cell's its format's (`FORMATS`).
 
 What the route serves is read from the product's own selector: the product traced for its shapes as the
 case's generation with Rime named, the route its choice reports Rime.
@@ -19,13 +20,14 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
-from blockwise_matrix import grouped
+from blockwise_matrix import EPILOGUES, epilogued, grouped
 from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from low_precision_support import spread
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, mx_quantize
 from dew.nn.kernels.templates import product
+from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.precision import at_least_fp32
 
 DEPTH = 256
@@ -33,12 +35,12 @@ DEPTH = 256
 SEEDS = 8
 CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize", "nvfp4_quantize"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run its
-format's choice `rime` and every choice outside `CHOICES` at XLA; a cell's operands quantized by its
-format's launch where its selector defaults to it (`mx_quantize.takes_launch`)."""
-KERNELS = {"mxfp8": frozenset({"rime"}), "nvfp4_block": frozenset({"rime"}),
+format's choice on its epilogue's kernel (`EPILOGUES`) and every choice outside `CHOICES` at XLA; a cell's
+operands quantized by its format's launch where its selector defaults to it (`mx_quantize.takes_launch`)."""
+KERNELS = {"mxfp8": frozenset({"rime", "rime_sums"}), "nvfp4_block": frozenset({"rime", "rime_sums"}),
            "mx_quantize": frozenset({"pallas"}), "nvfp4_quantize": frozenset({"pallas"})}
-"""The kernels under test of each choice the cells run: Rime's block-scaled products and each format's
-quantization's one launch."""
+"""The kernels under test of each choice the cells run: Rime's block-scaled products, their epilogues in
+their launches or in XLA on their fp32 sums, and each format's quantization's one launch."""
 FORMATS = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product, product.MXFP8.depth),
            "nvfp4": ("nvfp4_block", formats.NvFp4Block, gemm.nvfp4_block_product, product.NVFP4.depth)}
 """Each format's choice, operand form, product and the depths a scale covers."""
@@ -64,50 +66,58 @@ def supported(case: dict[str, str]) -> bool:
     generation within an abstract mesh of one of its devices, Rime named, reports Rime for its format's
     choice."""
     rows, matrices = (jax.ShapeDtypeStruct(array.shape, array.dtype) for array in _operands(case, 0))
-    choice = FORMATS[case["format"]][0]
-    product = _product(case["format"], int(case["groups"]), case["out_dtype"], "rime")
+    choice, kernel = FORMATS[case["format"]][0], EPILOGUES[case["epilogue"]][1]
+    product = _product(case["format"], int(case["groups"]), case["out_dtype"], kernel, case["epilogue"])
     routes = traced_routes(case["generation"], product, rows, matrices)
-    return [route.kernel for route in routes if route.choice == choice] == ["rime"]
+    return [route.kernel for route in routes if route.choice == choice] == [kernel]
 
 
 CASES = (
-    ('sm100', 'mxfp8', '128', '1', 'float32'),
-    ('sm100', 'nvfp4', '256', '4', 'bfloat16'),
-    ('sm103', 'mxfp8', '128', '4', 'bfloat16'),
-    ('sm103', 'nvfp4', '256', '1', 'float32'),
-    ('sm100', 'mxfp8', '256', '1', 'bfloat16'),
-    ('sm100', 'nvfp4', '128', '4', 'float32'),
+    ('sm100', 'mxfp8', '128', '1', 'float32', 'none'),
+    ('sm100', 'nvfp4', '256', '4', 'bfloat16', 'whole-sums'),
+    ('sm103', 'mxfp8', '128', '4', 'bfloat16', 'whole-sums'),
+    ('sm103', 'nvfp4', '256', '1', 'float32', 'none'),
+    ('sm100', 'mxfp8', '256', '1', 'bfloat16', 'whole-sums'),
+    ('sm100', 'nvfp4', '128', '4', 'float32', 'whole-sums'),
+    ('sm103', 'nvfp4', '128', '4', 'bfloat16', 'none'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("mxfp8")`'s pairs)."""
 
 
-def _product(format_: str, groups: int, out_dtype: str, kernel: str):
-    """The product of `format_` as `run(rows, matrices)`, its choice named `kernel`."""
+def _product(format_: str, groups: int, out_dtype: str, kernel: str, epilogue: str = "none"):
+    """The product of `format_` through `epilogue` (`EPILOGUES`) as `run(rows, matrices)`, its choice named
+    `kernel`."""
     choice, form, product, _ = FORMATS[format_]
+    function = EPILOGUES[epilogue][0]
 
     def run(rows, matrices):
         with generation.chosen(**{choice: kernel}):
-            operands = (form.quantized(rows), form.quantized(matrices))
-            return product(*operands, _blocks(groups), out_dtype=out_dtype)
+            operands = (form.quantized(rows), form.quantized(matrices), _blocks(groups))
+            if function is None:
+                return product(*operands, out_dtype=out_dtype)
+            (out,) = gemm.scaled_plan(*operands, dtypes=(out_dtype,), epilogue=Hook(function))()
+            return out
     return run
 
 
-def _truth(format_: str, groups: int):
-    """The decoded operands' grouped product in float64."""
-    return values_product(mx_values if format_ == "mxfp8" else nvfp4_values, 128 * _blocks(groups),
-                          jnp.float64)
+def _truth(format_: str, groups: int, epilogue: str):
+    """The decoded operands' grouped product in float64 through `epilogue` (`epilogued`)."""
+    summed = values_product(mx_values if format_ == "mxfp8" else nvfp4_values, 128 * _blocks(groups),
+                            jnp.float64)
+    return lambda rows, matrices: epilogued(summed(rows, matrices), epilogue, jnp.float64)
 
 
 def _reference(case: tuple[str, ...]):
-    """A case's reference arm: MXFP8's the decoded operands' whole product at its output dtype; NVFP4's its
-    own XLA route's."""
+    """A case's reference arm: MXFP8's the decoded operands' whole product through its epilogue at its output
+    dtype; NVFP4's its own XLA route's."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
+    epilogue = combination["epilogue"]
     if format_ != "mxfp8":
-        return _product(format_, groups, out_dtype, "xla")
+        return _product(format_, groups, out_dtype, "xla", epilogue)
     decoded = values_product(mx_values, 128 * _blocks(groups))
-    return lambda rows, matrices: decoded(rows, matrices).astype(out_dtype)
+    return lambda rows, matrices: epilogued(decoded(rows, matrices), epilogue, out_dtype)
 
 
 def values_product(values, sizes, wide=jnp.float32):
@@ -123,16 +133,18 @@ def values_product(values, sizes, wide=jnp.float32):
 
 @matrix_cell("mxfp8", CASES)
 def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
-    """The block-scaled product of `case` on its GPU through Rime's on par with the decoded operands' product
-    in XLA (check 1), from float64. The routes it records run its format's choice `rime` and every other
-    choice at XLA."""
+    """The block-scaled product of `case` through its epilogue on its GPU through Rime's on par with the
+    decoded operands' product in XLA (check 1), from float64. The routes it records run its format's choice
+    on its epilogue's kernel (`EPILOGUES`) and every other choice at XLA."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
+    epilogue = combination["epilogue"]
+    kernel = EPILOGUES[epilogue][1]
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(_product(format_, groups, out_dtype, "rime")), jax.jit(_reference(case)),
-                        lambda seed: _operands(combination, seed), "-".join(case), seeds=SEEDS,
-                        truth_fn=_truth(format_, groups))
-    ran_alone(routes, (FORMATS[format_][0], "rime"), CHOICES)
+        assert_as_exact(jax.jit(_product(format_, groups, out_dtype, kernel, epilogue)),
+                        jax.jit(_reference(case)), lambda seed: _operands(combination, seed), "-".join(case),
+                        seeds=SEEDS, truth_fn=_truth(format_, groups, epilogue))
+    ran_alone(routes, (FORMATS[format_][0], kernel), CHOICES)
     if mx_quantize.takes_launch(combination["generation"]):
         codec = "mx_quantize" if format_ == "mxfp8" else "nvfp4_quantize"
         assert (codec, "pallas") in {(found.choice, found.kernel) for found in routes}, routes
