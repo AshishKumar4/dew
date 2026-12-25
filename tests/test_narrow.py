@@ -699,9 +699,10 @@ def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did
     """A run whose step takes each weight one narrowing read reads once at its copy (`at_copies`), its
     gradient held in bfloat16 from the backward to the update, trains bit for bit as the same optimizer
     handed every gradient widened to fp32 at its read: under a loss scale of one, which takes no gradient at
-    a copy (its division would round one) and scales nothing. Three steps of a decoder over its copies, its
-    parameters, moments and copies; a clipped optimizer, which widens each gradient in its own reads, and
-    one wrapped in a chain, which reads its gradients as the step hands them over, widened."""
+    a copy (its division would round one) and scales nothing. A clipped optimizer, which widens each
+    gradient in its own reads, and one wrapped in a chain, which reads its gradients as the step hands them
+    over, widened: a decoder's parameters and copies after three steps over its copies, each step moved by
+    its moments (the scaled run's optimizer state holds its gate's beside them)."""
     from flax.training import dynamic_scale
 
     from dew.optim import AdamW, Muon
@@ -710,10 +711,8 @@ def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did
     built = optax.chain(config.build(3)) if optimizer == "chained" else config
     taken, _, _ = _trained(built, copies=True)
     widened, _, _ = _trained(built, copies=True, dynamic_scale=dynamic_scale.DynamicScale(scale=1.0))
-    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.compute, taken.opt_state)),
-                            jax.tree.leaves((widened.variables, widened.compute, widened.opt_state)),
-                            strict=True):
-        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+    jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
+                 (taken.variables, taken.compute), (widened.variables, widened.compute))
 
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():
