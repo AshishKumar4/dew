@@ -1348,9 +1348,10 @@ class RoutingEntries(Protocol):
     """A model replaying an engine's routing record (`Routes`) an entry each time one of its layers runs,
     which states the stack layer each entry runs (`looping.routed_physical`): a record of one entry a stack
     layer reads as one an entry (`looping.per_entry`), as a rollout's records are packed
-    (`dew.objectives.rl.sessions.per_entry_routing`)."""
+    (`dew.objectives.rl.sessions.per_entry_routing`); None where it replays none so (a wrapper's over a
+    decoder stating none, `dew.nn.wrapping.DecoderHooks`)."""
 
-    def routing_entries(self) -> tuple[int, ...]: ...
+    def routing_entries(self) -> tuple[int, ...] | None: ...
 
 
 @runtime_checkable
