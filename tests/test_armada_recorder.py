@@ -541,21 +541,26 @@ def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_
     """`dew._code.whole_digest` names the records Dew's caches look for (the rung cache's, a verified
     mapping's, a saved source's export) by every source file of the package, so a file that calls it runs
     again for any edit to Dew, which a cache hit may have hidden from it, but not for a release's version
-    (`dew._version`), which no code computes from: train 396 reused 1 of 2,279 rows for its version bump."""
-    import shutil
-
+    (`dew._version`), which no code computes from: train 396 reused 1 of 2,279 rows for its version bump. A
+    run that names its records itself (`DEW_CODE_ID`), as the suite's do, finds none another's code made, and
+    runs again for the code it ran alone."""
     package = tmp_path / "src" / "dew"
     shutil.copytree(REPO_ROOT / "src" / "dew", package, ignore=shutil.ignore_patterns("__pycache__"))
     (package / "_version.py").write_text('__version__ = "0.2.0"\n')
     (package / "spare.py").write_text("def spare():\n    return 1\n")
-    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
-        "test_digested.py": ON_SRC + "from dew._code import whole_digest\n"
-                                     "def test_digested():\n    assert whole_digest()\n"}, {})
+    files = {"test_digested.py": ON_SRC + "from dew._code import whole_digest\n"
+                                          "def test_digested():\n    assert whole_digest()\n"}
+    monkeypatch.delenv("DEW_CODE_ID", raising=False)
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, files, {})
     assert reused() == [True]
     (package / "_version.py").write_text('__version__ = "0.3.0"\n')
     assert reused() == [True]
     (package / "spare.py").write_text("def spare():\n    return 2\n")
     assert reused() == [False]
+    monkeypatch.setenv("DEW_CODE_ID", "a run's own")
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, files, {})
+    (package / "spare.py").write_text("def spare():\n    return 3\n")
+    assert reused() == [True]
 
 
 def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp_path):
