@@ -816,7 +816,7 @@ for held in importlib.metadata.distributions():
 print(json.dumps(owners))
 """
 """importlib.metadata's `packages_distributions`, which looks for each of an environment's 118,000 files where
-one of a module's is enough: 3 s of a task on Modal, and 0.7 on the fleet, where this takes 0.17."""
+one of a module's is enough: 0.7 s of a task on the fleet, where this takes 0.17, and 3 on a slow disk."""
 
 
 @functools.cache

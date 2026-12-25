@@ -555,9 +555,6 @@ def _run_one_shard_task(
             # with no record of a runner's green, the next train ran the row again, none of its inputs changed.
             "DEW_RAN": str(task_art / "ran"),
         }
-        if (programs := task_root / "programs").is_dir():
-            # Its host laid here the programs that its file's earlier runs compiled, and keeps what it uses.
-            env["DEW_XLA_CACHE_ROOT"] = str(programs)
         cmd = [
             "python3",
             "tools/armada/ci.py",
@@ -570,7 +567,7 @@ def _run_one_shard_task(
             f"--census={task.get('census') or ''}",
             f"--main={task.get('main') or mainline}",
         ]
-        # Its files are written outside the lock: 2 s a tree on Modal, which a bundle's others waited in turn.
+        # Its files are written outside the lock: 2 s a tree on a slow disk, which the others waited in turn.
         with worktrees:
             subprocess.run(["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", "--no-checkout",
                             str(task_tree), input_sha], check=True)
