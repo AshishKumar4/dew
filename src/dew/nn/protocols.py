@@ -1344,6 +1344,16 @@ top_k]` record (`CausalTransformer.hidden_states`)."""
 
 
 @runtime_checkable
+class RoutingEntries(Protocol):
+    """A model replaying an engine's routing record (`Routes`) an entry each time one of its layers runs,
+    which states the stack layer each entry runs (`looping.routed_physical`): a record of one entry a stack
+    layer reads as one an entry (`looping.per_entry`), as a rollout's records are packed
+    (`dew.objectives.rl.sessions.per_entry_routing`)."""
+
+    def routing_entries(self) -> tuple[int, ...]: ...
+
+
+@runtime_checkable
 class RoutesBlocks(Protocol):
     """A routed feed-forward that chooses experts block by block (LLaDA2.2's), each block of
     `routing_block` places sharing a shortlist when that is set: its caller hands it each token's

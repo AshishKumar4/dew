@@ -669,13 +669,13 @@ def _rollout_actor[L, E](objective: Scorer | Objective[L, E]) -> tuple[GRPOObjec
 
 
 def _routing_entries(actor: GRPOObjective | None) -> tuple[int, ...] | None:
-    """The stack layer each entry of `actor`'s policy's routing record runs (`RolloutScheduler._routing`):
-    a Dew decoder's (`CausalTransformer.routing_entries`); None for no actor or another model, whose
-    records the trainer reads as its engine recorded them."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
+    """The stack layer each entry of `actor`'s policy's routing record runs (`RolloutScheduler._routing`),
+    where its model states them (`RoutingEntries`); None for no actor or another model, whose records the
+    trainer reads as its engine recorded them."""
+    from dew.nn.protocols import RoutingEntries
 
     model = None if actor is None else actor.model
-    return model.routing_entries() if isinstance(model, CausalTransformer) else None
+    return model.routing_entries() if isinstance(model, RoutingEntries) else None
 
 
 @runtime_checkable
@@ -795,8 +795,8 @@ class RolloutScheduler:
         self._branch: str | None = None
         self._routing: tuple[int, ...] | None = None
         """The stack layer each entry of the routing record of the policy the call trains runs
-        (`CausalTransformer.routing_entries`), each admitted rollout's records read so (`_settle`); None where
-        the policy is no Dew decoder."""
+        (`dew.nn.protocols.RoutingEntries`), each admitted rollout's records read so (`_settle`); None where
+        its model states none."""
         self._owned: tuple[Callable[[], None], ...] = ()
         """What it built itself and closes at its end (`served`'s source and server)."""
 

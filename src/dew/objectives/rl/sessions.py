@@ -818,7 +818,7 @@ def planned_rows(plans: Sequence[Planned], width: int) -> int:
 def per_entry_routing(session: Session, physical: Sequence[int]) -> Session:
     """`session` with each call's routing record (`Draw.routed_experts`, each site's where it is keyed) an
     entry each time a layer of the policy runs, `physical` the stack layer each runs
-    (`CausalTransformer.routing_entries`): a record of one entry a stack layer (an engine's that replays a
+    (`dew.nn.protocols.RoutingEntries`): a record of one entry a stack layer (an engine's that replays a
     layer's choice on every pass, a run's an earlier Dew recorded so and a journal restores) takes each
     entry's layer's (`looping.per_entry`), as the policy replays it. A cohort mixing such records with
     fresh ones then chains, plans, packs and agrees on one layout (`_merged`, `agreed_records`), which
