@@ -2,6 +2,7 @@
 int8 codes in the activations' dtype, each logit scaled by its query's and its key's scale before the cap,
 its weights coded at each row's exact maximum), its backward Qwix's straight-through rule in XLA."""
 
+import contextlib
 import dataclasses
 
 import jax
@@ -87,6 +88,7 @@ class Scored:
     origins: jax.Array | None = None
     form: str | None = dataclasses.field(default=None, metadata={"static": True})
     softcap: float | None = dataclasses.field(default=None, metadata={"static": True})
+    meaning: bool = dataclasses.field(default=False, metadata={"static": True})
 
     @property
     def bias(self) -> composites.Bias | None:
@@ -99,10 +101,11 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
     row's maximum (`BOUND`), the output taken by the values' columns' scales."""
     query_codes, key_codes, value_codes, query_scale, key_scale, columns = _operands(query, key, value)
     mask, held = rime_spans(spans)
-    out = composites.attention_surface(query_codes, key_codes, value_codes, scale=1.0, mask=mask, spans=held,
-                                       bias=scored.bias, softcap=scored.softcap, query_scales=query_scale,
-                                       key_scales=key_scale, rounds=BOUND, reads=spans.reads,
-                                       reached=spans.reached)[0]
+    with (composites.meaning() if scored.meaning else contextlib.nullcontext()):
+        out = composites.attention_surface(query_codes, key_codes, value_codes, scale=1.0, mask=mask,
+                                           spans=held, bias=scored.bias, softcap=scored.softcap,
+                                           query_scales=query_scale, key_scales=key_scale, rounds=BOUND,
+                                           reads=spans.reads, reached=spans.reached)[0]
     return (out * columns).astype(query.dtype)
 
 
@@ -178,6 +181,7 @@ _attend = bind(
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, *,
            bias: composites.Bias | None = None, softcap: float | None = None) -> jax.Array:
     """Quantized attention: Rime's quantized forward, Qwix's straight-through VJP (`unintercepted`)."""
-    scored = (Scored(softcap=softcap) if bias is None
-              else Scored(bias.terms, bias.origins, bias.form, softcap))
+    meaning = composites.in_meaning()
+    scored = (Scored(softcap=softcap, meaning=meaning) if bias is None
+              else Scored(bias.terms, bias.origins, bias.form, softcap, meaning))
     return unintercepted(_attend)(query, key, value, spans, scored)

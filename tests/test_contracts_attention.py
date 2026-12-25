@@ -332,6 +332,15 @@ def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_
                       memory=2**20, host_links={})
     with generation.assumed(tight):
         assert _routed("auto", query, key, causal=True, softcap=30.0) == "blockwise"
+        # Lowering both forward and reverse under `BLOCKWISE` walks Rime's blockwise meaning
+        # (`composites.meaning()`) without triggering `CompositeDeclined` or emitting `rime.*` launches.
+        from dew.nn.kernels.lowered import kernel_calls
+
+        def loss(q, k, v):
+            return jnp.sum(attention.scaled_dot_product_attention(q, k, v, causal=True, softcap=30.0))
+
+        lowered = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).lower(query, key, key)
+        assert not [call for call in kernel_calls(lowered) if call.kind == "rime"]
 
 
 def _scaled_output(out, scale):

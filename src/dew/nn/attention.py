@@ -27,6 +27,7 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache, _facts
+from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
@@ -36,6 +37,7 @@ from dew.nn.residuals import Residual, coalesced_context
 
 from .attention_kernels import (
     ATTENTION,
+    BLOCKWISE,
     DECODE,
     RIME_ATTENDED,
     RIME_NAMES,
@@ -1470,8 +1472,14 @@ def _fill_weighed(ran: Callable[..., jax.Array], fill: float, query, key,
     """The arm that weighs a call's `fill` itself: Rime's attention where it takes the call (its `fill`), or
     its meaning blockwise does (`BLOCKWISE`), else the reference."""
     case = attention_case(query, key, named='rime', **facts)
-    refused = all(ATTENTION.kernel(name).refused(case) for name in RIME_ATTENDED)
-    return functools.partial(ran, 'reference' if refused else 'rime', fill)
+    if ATTENTION.kernel('rime').refused(case) is None:
+        return functools.partial(ran, 'rime', fill)
+    if ATTENTION.kernel(BLOCKWISE.name).refused(case) is None:
+        def blockwise() -> jax.Array:
+            with composites.meaning():
+                return ran('rime', fill)
+        return blockwise
+    return functools.partial(ran, 'reference', fill)
 
 
 def _filled(ran: Callable[[], jax.Array], filled: Callable[[], jax.Array], fill: float, live, query, key,
@@ -1770,14 +1778,15 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         call, resolved, (query, key, value, bias, sinks), (*operands, *sides, *kept, *alive), counts,
         operands_of, hook_of, prologues_of, live_of, hooked, causal, parameters))
 
-    if mask_fill is None:
-        out = ran()
-    elif resolved == 'reference':
-        out = ran(fill=mask_fill)
-    else:
-        weighed = _fill_weighed(ran, mask_fill, query, key, facts)
-        out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
-                      softcap=softcap, precision=precision, dropping=dropout_seed is not None)
+    with (composites.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
+        if mask_fill is None:
+            out = ran()
+        elif resolved == 'reference':
+            out = ran(fill=mask_fill)
+        else:
+            weighed = _fill_weighed(ran, mask_fill, query, key, facts)
+            out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
+                          softcap=softcap, precision=precision, dropping=dropout_seed is not None)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
     return _named_context(out, route, output_hook, dropout_seed, mask_fill,
                           quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
