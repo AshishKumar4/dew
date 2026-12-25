@@ -64,6 +64,9 @@ PREFIXED = ((((*SHARED, 4, 5, 6), 12),), (((*SHARED, 4, 5, 7, 8), 7), ((*SHARED,
 there."""
 APART = (((*SHARED, 4), 12), ((5, 6), 7), ((7, 8, 9, 1, 2), 12), ((*SHARED, 5, 6, 7), 7), ((3,), 12))
 """Five requests of unlike lengths and budgets, more than the slots."""
+ASKED = tuple(((*SHARED, *question), 5) for question in (
+    (4, 5, 6, 7, 8), (5, 6, 7, 8, 9, 1), (6, 7, 8, 9, 1, 2), (7, 8, 9, 1, 2)))
+"""Four questions past one system prompt's three pages, a page and more each, no two of which begin alike."""
 SHORT = tuple((tuple(map(int, prompt)), budget)
               for prompt, budget in zip(PROMPTS, (7, 12, 7, 12, 7), strict=True))
 OUTGROWING = tuple((prompt, 12) for prompt, _ in SHORT)
@@ -108,7 +111,7 @@ FLOWS = {
     "prefix": Flow("depths", PREFIXED, {"cache": PAGES}, hits=28, chosen=SCANNED),
     "prefix, pieces": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 2, "decode_steps": 2}, hits=28,
                            idle=7, prepared=True),
-    "recurrent prefix": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=12, idle=3,
+    "recurrent prefix": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=20, idle=3,
                              prepared=True),
     "loop prefix": Flow("loop", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
     "drafter prefix": Flow("drafter", PREFIXED, {"cache": PAGES, "chunk": 5}, hits=32),
@@ -123,7 +126,7 @@ FLOWS = {
     "apart, ring drafter": Flow("ring drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=24),
     # Prompts prefilled on a mesh of their own, a piece that begins with a page writing behind it.
     "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28, chosen=SCANNED),
-    "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=12),
+    "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=20),
     "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
     "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
@@ -168,6 +171,11 @@ FLOWS = {
                    hits=(0, 8, 16, 16, 24, 24), chosen=SCANNED),
     "states every page": Flow("hybrid", states(TWELVE, (6,)), {"cache": held(40, prefix_state_every=1)},
                               hits=(0, 4)),
+    # Kept where a prompt parts from the one before it, for each after it, come one by one or all at once.
+    "states where prompts part": Flow("hybrid", tuple((asked,) for asked in ASKED), {"cache": PAGES},
+                                      hits=(0, 0, 12, 24)),
+    "states where prompts part, at once": Flow("hybrid depths", (ASKED,), {"cache": PAGES, "chunk": 5},
+                                               admission=4, hits=16, prepared=True),
     "states booked twice": Flow("hybrid", (states(TWELVE)[0], states(TWELVE)[0] * 2), {"cache": PAGES},
                                 admission=1, hits=(0, 16)),
     "state evicted": Flow("hybrid", states(TWELVE, (1,), ()), {"cache": held(8, prefix_states=1)},
@@ -209,13 +217,15 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     tokens after it: two prompts that part right after a page share up to the page before, where a sampled
     row, a loop's drafts or a block drafter's windows share it, and a stack with a recurrent state shares a
     prefix as deep as one was kept, the first piece of a prompt reaching back over what its depths read past
-    the pages. A step runs its rows' blocks and its prompts' pieces in one forward, over one group of rows or
-    several (row 19415), and pieces that end no prompt beside no row that draws run no block. A row whose
-    budget's last token would land past its pages writes no slot past them, and one preempted seats again
-    holding its last draw unfed, its key, history and grammar where they were; a slot is charged for each
-    token a step feeds, not for each draw. A state goes with its prefix's deepest page alone, the later
-    booking's where two prompts leave one together; a store of one entry evicts it or sends it to the host's
-    tier, which reads nothing back without its pages."""
+    the pages. A prompt that parts from the ones before it short of a state leaves its own there, and those
+    that share as much wait for it: only the first two after one system prompt compute it. A step runs its
+    rows' blocks and its prompts' pieces in one forward, over one group of rows or several (row 19415), and
+    pieces that end no prompt beside no row that draws run no block. A row whose budget's last token would
+    land past its pages writes no slot past them, and one preempted seats again holding its last draw unfed,
+    its key, history and grammar where they were; a slot is charged for each token a step feeds, not for each
+    draw. A state goes with its prefix's deepest page alone, the later booking's where two prompts leave one
+    together; a store of one entry evicts it or sends it to the host's tier, which reads nothing back without
+    its pages."""
     flow = FLOWS[name]
     server = assert_flows(flow)
     if "weights" not in name and flow.kind not in ("biased", "sunk depths") and not flow.apart:

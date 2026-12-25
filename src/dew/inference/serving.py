@@ -368,7 +368,10 @@ class Server:
         named = [np.zeros(prompt, np.int32) if isinstance(prompt, (int, np.integer)) else prompt
                  for prompt in prompts]
         rows = [self._prepared(prompt, 0, 0, 0) for prompt in named]
-        whole = not any(unended for row in rows for unended in self._pieces(row).values())
+        paged = self.rows if isinstance(self.rows, PagedRows) else None
+        kept = [() if paged is None else paged.boundaries(row, paged.pages[0]) for row in rows]
+        whole = not any(unended for row, ends in zip(rows, kept, strict=True)
+                        for unended in self._pieces(row, kept=ends).values())
 
         def admitted(fitted: bool) -> dict[AdmittedSize, set[Held]]:
             """The steps of each prompt's pieces, where `fitted` as serving would cut them in the room the
@@ -377,8 +380,8 @@ class Server:
             for alone in {False, self.sizes.iterates}:
                 for size, held in self.sizes.admitted(
                         [(row, self._pieces(row, reaches=len(row.prompt) if self.reuses_prefixes else 0,
-                                            fitted=fitted, alone=alone))
-                         for row in rows], self.admission).items():
+                                            kept=ends, fitted=fitted, alone=alone))
+                         for row, ends in zip(rows, kept, strict=True)], self.admission).items():
                     sizes.setdefault(size, set()).update(held)
             return sizes
 
@@ -645,16 +648,16 @@ class Server:
             for part in rows.pages:
                 part.batch = jax.tree.leaves(moving["page"])[0].shape[0]
 
-    def _pieces(self, row: Row, *, start: int = 0, reaches: int = 0, fitted: bool = False,
-                alone: bool = False) -> dict[Piece, bool]:
+    def _pieces(self, row: Row, *, start: int = 0, reaches: int = 0, kept: Sequence[int] = (),
+                fitted: bool = False, alone: bool = False) -> dict[Piece, bool]:
         """The pieces `row`'s prompt prefills in from its token `start` on, each ending where a step's does
-        (`piece_end`), and, where pages computed before may hold any of its tokens up to `reaches`, from each
-        page's end there; and whether one of that size ends no prompt, which a step may then run alone
-        (`Dense.alone`). Each is cut, where `fitted`, to what the devices have room for now of the step that
-        runs it, `alone` where it may."""
+        (`piece_end`), at the boundaries `kept` past which its state is kept among them
+        (`PagedRows.boundaries`), and, where pages computed before may hold any of its tokens up to `reaches`,
+        from each page's end there, and to each where it may part from them (`Pages.parting`); and whether one
+        of that size ends no prompt, which a step may then run alone (`Dense.alone`). Each is cut, where
+        `fitted`, to what the devices have room for now of the step that runs it, `alone` where it may."""
         length, rows, spans = len(row.prompt), self.rows, group_spans(row.groups)
         stateful = isinstance(rows, PagedRows) and rows.stateful
-        kept = rows.boundaries(row, rows.pages[0].size) if isinstance(rows, PagedRows) and stateful else ()
         begins = {start}
         if isinstance(rows, PagedRows):
             size = rows.pages[0].size
@@ -674,16 +677,21 @@ class Server:
                 pad = cut_piece(ends, begin, end, cut)
                 end = ends(cut=pad)
 
+        def ends(begin: int, kept: Sequence[int], *, shares: bool = False) -> Callable[..., int]:
+            return functools.partial(piece_end, length, begin, chunk=rows.chunk, spans=spans, kept=kept,
+                                     least=rows.least(shares) if self._splits else length)
+
         pieces: dict[Piece, bool] = {}
+        for parting in begins - {start} if stateful else ():
+            end, piece = sized(start, ends(start, (parting,)))
+            pieces[piece] = pieces.get(piece, False) or end < length
         met: set[tuple[int, bool]] = set()
         for begin in begins:
             # Past pages it shares, unless its slot holds its drafter's states after them (`Row.ran`).
             shares = begin > row.ran and not stateful
             while begin < length and (begin, shares) not in met:
                 met.add((begin, shares))
-                end, piece = sized(begin, functools.partial(
-                    piece_end, length, begin, chunk=rows.chunk, spans=spans, kept=kept,
-                    least=rows.least(shares) if self._splits else length))
+                end, piece = sized(begin, ends(begin, kept, shares=shares))
                 pieces[piece] = pieces.get(piece, False) or end < length
                 begin, shares = end, False
         return pieces
@@ -720,28 +728,28 @@ class Server:
 
         A paged cache's prefix cache (`PagedKV.prefix_cache`) lets a request
         reuse the pages of a prompt prefix an earlier request computed; by
-        default it is kept wherever the layout pages and the server can reuse
-        a prefix (the rows prefill on the server's own mesh, and the model
+        default it is kept wherever the layout pages and the server can reuse a
+        prefix (the rows prefill on the server's own mesh, and the model
         computes a prompt split as it computes it whole,
         `Serving.split_prefill_refusal`), a request drawing what it draws
-        without it; rows drafting with prediction depths share a page where
-        the tokens their depths read past it agree too. Where the model keeps
-        a row's own state beside its pages
-        (a recurrent mixer's memory, latent attention's index keys), a reused
-        prefix is read with the state its prompt left at its end: each group
-        keeps `prefix_states` of them, taken at a prompt's deepest shareable
-        page boundary and every `prefix_state_every` pages below it, a piece
-        cut to end there, and a request reuses pages as deep as a state is
-        kept (`dew.inference.pages.States`). `host_pages` keeps that many
+        without it; rows drafting with prediction depths share a page where the
+        tokens their depths read past it agree too. Where the model keeps a
+        row's own state beside its pages (a recurrent mixer's memory, latent
+        attention's index keys), a reused prefix is read with the state its
+        prompt left at its end: each group keeps `prefix_states` of them, taken
+        at a prompt's deepest shareable page boundary, at the one where it
+        parts from the prompts before it, and every `prefix_state_every` pages,
+        a piece cut to end there, and a request reuses pages as deep as a state
+        is kept (`dew.inference.pages.States`). `host_pages` keeps that many
         prefix pages in host memory, split over the groups: a cached page the
-        pool reclaims goes to the host first, and a prompt that shares it
-        reads it back into a fresh page as it waits for a slot, or before its
-        prefill (`dew.inference.pages`), so a prefix cache holds more than the
-        device's pages. Where rows keep a state beside their pages, a state
-        giving way goes to the host too, as many states as the bytes of
-        `host_pages` pages hold. A request may name the session it goes on
-        (`submit`'s `session_id`), whose pages give way after every other's
-        until `close_session`.
+        pool reclaims goes to the host first, and a prompt that shares it reads
+        it back into a fresh page as it waits for a slot, or before its prefill
+        (`dew.inference.pages`), so a prefix cache holds more than the device's
+        pages. Where rows keep a state beside their pages, a state giving way
+        goes to the host too, as many states as the bytes of `host_pages` pages
+        hold. A request may name the session it goes on (`submit`'s
+        `session_id`), whose pages give way after every other's until
+        `close_session`.
 
         `prefill_mesh` prefills the admitted prompts on a mesh of their own,
         as MaxEngine's and vLLM's disaggregated serving does: the server keeps
@@ -1766,7 +1774,8 @@ class Server:
         proves gone or damaged (row 19582) or the deepest row state it holds lies at fewer, which its look
         says: what a pool compiled behind the steps is compiled for beside the calls made (`_sizes_said`), and
         whether each piece ends its prompt."""
-        parts = self.rows.pages if isinstance(self.rows, PagedRows) else ()
+        paged = self.rows if isinstance(self.rows, PagedRows) else None
+        parts = () if paged is None else paged.pages
         stored = [part for part in parts if part.store is not None]
 
         def unread(row: Row) -> int:
@@ -1777,19 +1786,21 @@ class Server:
             return max((part.whole(len(row.prompt) - 1) for part in stored), default=0)
 
         def pieces(row: Row) -> Iterator[dict[Piece, bool]]:
-            read, starts = unread(row), {} if parts else {0: 0}
+            read = unread(row)
+            starts: dict[tuple[int, tuple[int, ...]], int] = {} if parts else {(0, ()): 0}
             for part in parts:
                 now = len(part.shared(row.prompt, row.salt)) * part.size
+                kept = () if paged is None else paged.boundaries(row, part)
                 partly = read * part.size if part.states is None or row.fetch is None else 0
-                starts[now] = max(starts.get(now, 0), partly)
+                starts[now, kept] = max(starts.get((now, kept), 0), partly)
                 if (later := max(part.promised(row.prompt, row.salt), read) * part.size) > now:
-                    starts.setdefault(later, 0)
-            for start, reaches in starts.items():
-                yield self._pieces(row, start=start, reaches=reaches)
+                    starts.setdefault((later, kept), 0)
+            for (start, kept), reaches in starts.items():
+                yield self._pieces(row, start=start, reaches=reaches, kept=kept)
 
         # What a seated row shares its seat settled: its prompt goes on from where it is prefilled.
-        prefilling = [(row, self._pieces(row, start=row.prefilled)) for row in self._rows.values()
-                      if row.prefilled < len(row.prompt)]
+        prefilling = [(row, self._pieces(row, start=row.prefilled, kept=row.snapshots))
+                      for row in self._rows.values() if row.prefilled < len(row.prompt)]
         waiting = list(self._waiting.queue)[:self.slots]
         rows = [*prefilling, *((row, each) for row in waiting for each in pieces(row))]
         sizes = self.sizes.admitted(rows, len(prefilling) + len(waiting))
