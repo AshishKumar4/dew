@@ -27,6 +27,7 @@ from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes
 
 from dew._cache import uncached
+from dew.nn.kernels import generation
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_module
 from dew.training.live_buffers import live_intervals, peak_live
@@ -413,12 +414,12 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
         ("first",), ("second",), (), ("aux",)]
 
 
-def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[int, ...], bool | None]]:
-    """Each buffer `fn`'s Mosaic GPU and Rime launches make, compiled for a compile-only H100
-    (`LiveInterval`s): its shape and whether it scales with `rows`."""
+def _launch_intervals(fn, specs, **chosen) -> list:
+    """The buffers `fn`'s Mosaic GPU and Rime launches make, compiled for a compile-only H100 with `chosen`
+    named (`LiveInterval`s)."""
     from kernel_compile import lowered_for
 
-    with uncached():
+    with generation.chosen(**chosen), uncached():
         compiled = lowered_for(fn, specs, "sm90").compile()
     intervals = live_intervals(compiled)
     assert intervals is not None
@@ -428,7 +429,36 @@ def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[i
                 and instruction.custom_call_target.startswith(("mosaic_gpu", "__rime$kernel"))}
     made = [interval for interval in intervals if interval.instruction in launches]
     assert made, sorted(launches)
-    return [(tuple(interval.shape), interval.scales(rows)) for interval in made]
+    return made
+
+
+def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> list:
+    """The buffers of `fn`'s launches (`_launch_intervals`) whose provenance leaves unknown whether they scale
+    with `rows` (`LiveInterval.scales` None): each with its instruction, shape and dimensions."""
+    return [(interval.instruction, interval.shape, interval.dims)
+            for interval in _launch_intervals(fn, specs, **chosen) if interval.scales(rows) is None]
+
+
+def _launched(fn, specs, rows: frozenset[tuple[int, int]]) -> list[tuple[tuple[int, ...], bool | None]]:
+    """Each buffer of `fn`'s launches (`_launch_intervals`), its shape and whether it scales with `rows`."""
+    return [(tuple(interval.shape), interval.scales(rows)) for interval in _launch_intervals(fn, specs)]
+
+
+def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed():
+    """Each buffer a Rime launch makes states whether it scales with the step's rows (row 16716): a causal
+    attention step's (its forward's, its delta's and its backward's, as its decomposition makes them). None
+    unknown, which a fit search reads as a microbatch's rows scaling it."""
+    from dew.nn import attention
+
+    spec = jax.ShapeDtypeStruct((2, 256, 4, 128), jnp.bfloat16)
+
+    def attended(q, k, v, cotangent):
+        out, pull = jax.vjp(lambda q, k, v: attention.scaled_dot_product_attention(
+            q, k, v, implementation="rime", causal=True), q, k, v)
+        return out, pull(cotangent)
+
+    rows = frozenset({(0, 0), (1, 0), (2, 0), (3, 0)})
+    assert _kernels_unknown(attended, (spec,) * 4, rows) == []
 
 
 def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_states():
@@ -498,6 +528,33 @@ def test_a_launchs_stated_output_it_updates_in_place_is_what_it_states():
         "    frontend_attributes={output_dims=\"[[[[0,0],[1,0]],[[0,1],[1,1]]]]\"}\n"
         "}\n")
     assert found["k"] == (frozenset({(0, 0)}), frozenset({(0, 1)})), found
+
+
+def test_a_cublas_call_an_inlined_composite_made_is_its_dots_whatever_the_composite_states():
+    """A cuBLAS call XLA makes of a composite's decomposition it inlines carries the composite's frontend
+    attributes, its `output_dims` among them, which state the composite's outputs: the call's provenance is
+    its dot's all the same, its workspace's none's, whether they name an operand it lacks (the composite's
+    third) or misplace the ones it has (row 20131: read as the call's own, they indexed past its operands)."""
+    from live_buffers_support import descended
+
+    numbers = ('backend_config={"gemm_backend_config":{"dot_dimension_numbers":{"lhs_contracting_dimensions":'
+               '["1"],"rhs_contracting_dimensions":["0"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]}}}')
+    found = descended(
+        "HloModule m, entry_computation_layout={(f32[8,4]{1,0}, f32[4,16]{1,0})->(f32[8,16]{1,0}, "
+        "f32[8,16]{1,0})}\n\n"
+        "ENTRY e {\n"
+        "  p0 = f32[8,4]{1,0} parameter(0)\n"
+        "  p1 = f32[4,16]{1,0} parameter(1)\n"
+        '  past = (f32[8,16]{1,0}, s8[64]{0}) custom-call(p0, p1), custom_call_target="__cublas$gemm",\n'
+        f"    {numbers}, frontend_attributes={{output_dims=\"[[[[2,0]],[[2,1]]]]\"}}\n"
+        '  misplaced = (f32[8,16]{1,0}, s8[64]{0}) custom-call(p0, p1), custom_call_target="__cublas$gemm",\n'
+        f"    {numbers}, frontend_attributes={{output_dims=\"[[[[1,1]],[[0,0]]]]\"}}\n"
+        "  a = f32[8,16]{1,0} get-tuple-element(past), index=0\n"
+        "  b = f32[8,16]{1,0} get-tuple-element(misplaced), index=0\n"
+        "  ROOT t = (f32[8,16]{1,0}, f32[8,16]{1,0}) tuple(a, b)\n"
+        "}\n")
+    dot = (frozenset({(0, 0)}), frozenset({(1, 1)}))
+    assert found["past"] == found["misplaced"] == [dot, (frozenset(),)], found
 
 
 def test_a_lone_output_a_launch_updates_in_place_is_the_fill_it_updates():

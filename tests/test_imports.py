@@ -122,21 +122,16 @@ FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.templates.assembled",)
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
 FOREIGN |= {"dew.nn.activations": ("dew.nn.kernels",)}
-# Attention routing and linear layers load no GPU template mainloop or ring machinery on import: the
-# mainloops import inside the functions that derive or launch them (FS-IMPORT-CHAIN).
+# Attention routing and its caches load no GPU template mainloop or ring machinery on import: Rime's
+# attention is a composite, and the toolkit loads where a template derives or launches (FS-IMPORT-CHAIN).
 _ATTENTION_MAINLOOPS = (
     "dew.nn.kernels.templates.mosaic",
     "dew.nn.kernels.templates.bundles",
     "dew.nn.kernels.templates.rings",
     "dew.nn.kernels.templates.bodies",
-    "dew.nn.kernels.templates.attention_mosaic",
-    "dew.nn.kernels.templates.attention_decode",
-    "dew.nn.kernels.templates.attention_triton",
-    "dew.nn.kernels.templates.attention_portable",
 )
 FOREIGN |= dict.fromkeys(
-    ("dew.nn.attention", "dew.nn.attention_kernels", "dew.nn.kernels.templates.attention_route",
-     "dew.nn.kv_cache"),
+    ("dew.nn.attention", "dew.nn.attention_kernels", "dew.nn.attention_rime", "dew.nn.kv_cache"),
     _ATTENTION_MAINLOOPS,
 )
 
@@ -275,12 +270,45 @@ class Kept(logging.Handler):
 logging.getLogger("dew").addHandler(Kept(logging.WARNING))
 if sys.argv[1:]:
     jax.config.update("jax_platforms", sys.argv[1])
-jax.devices()
+opened = jax.devices()
 pooled(joins=False)
-print(json.dumps([cuda_plugin(), pool_statement(), warned]))
+print(json.dumps([cuda_plugin(), pool_statement(opened[0]), warned]))
 """
 """A process whose backend opened before Dew prepared it, on the platform it names by argument or its
 environment's, printing what it says of its GPU pool and what Dew warned of."""
+
+BESIDE = """
+import json, logging, sys
+import jax
+from jax._src import xla_bridge
+from dew._process import pooled
+from dew.training.memory import pool_record
+warned = []
+class Kept(logging.Handler):
+    def emit(self, record):
+        warned.append(record.getMessage())
+logging.getLogger("dew").addHandler(Kept(logging.WARNING))
+# JAX opens no backend of this name on a host whose GPUs it sees none of.
+xla_bridge.hardware_utils.has_visible_nvidia_gpu = lambda: True
+xla_bridge.register_backend_factory("cuda", xla_bridge.make_cpu_client)
+jax.config.update("jax_platforms", sys.argv[1])
+opened = jax.devices()
+class Gpu:
+    platform, device_kind, runtime_type = "gpu", "a stand-in", "stand-in"
+    client = property(lambda self: self)
+    def __init__(self, built):
+        self.platform_version = built
+    def local_devices(self):
+        return [self]
+    def memory_stats(self):
+        return {"bytes_limit": 8, "bytes_in_use": 0}
+pooled(joins=False)
+print(json.dumps([*(pool_record([Gpu(built)]) for built in ("cuda 13", "rocm 60400")),
+                  pool_record(opened[:1]), len(warned)]))
+"""
+"""A process that opened a CUDA backend, here a stand-in, beside the CPU's before Dew prepared it, in the
+order its argument names them, printing what a plan over a GPU of CUDA's, one over a GPU of ROCm's and one
+over the CPU record of their pool, and how often Dew warned."""
 
 
 @pytest.mark.parametrize("named", [True, False], ids=["by its environment", "by JAX's own setting"])
@@ -290,6 +318,19 @@ def test_a_process_off_the_cuda_backend_states_no_pool_of_its_whatever_is_instal
     plugin is installed: the backend JAX opened took no pool of XLA's, whatever chose it."""
     plugged, stated, warned = with_cuda_plugin(tmp_path, ELSEWHERE, "" if named else "cpu")
     assert plugged and stated == {"share": None, "source": "cpu"} and not warned
+
+
+@pytest.mark.parametrize("platforms", ["cpu,cuda", "cuda,cpu"])
+def test_a_plan_states_the_pool_of_its_own_devices_whichever_backend_is_the_default(tmp_path, platforms):
+    """A plan over CUDA's devices in a process whose default backend is another it opened beside CUDA's
+    states the share of each GPU JAX's pool took, and the process is warned its plans are held to it: read
+    from the default backend, it stated the CPU's and no share, and warned of nothing (row 20098). A plan
+    over the CPU's devices there, or over ROCm's, which JAX calls `gpu` too (row 20104), states no pool of
+    CUDA's, though its plugin is installed."""
+    gpus, rocm, cpus, warnings = with_cuda_plugin(tmp_path, BESIDE, platforms)
+    assert gpus == {"limit": 8, "share": 0.75, "source": "jax"} and warnings == 1
+    assert rocm == {"limit": 8, "share": None, "source": "rocm"}
+    assert cpus == {"limit": None, "share": None, "source": "cpu"}
 
 
 WORKERS = """

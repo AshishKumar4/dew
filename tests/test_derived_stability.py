@@ -1,22 +1,10 @@
-"""The derived forms' stability (docs/design/testing.md, a template's stability suite): every
-derived form under the stability families that broke derived forms before, generated over the template
-suites' own families and the edges each pass found:
-
-- attention's: the template suite's every family (fp32 and bf16 as drawn, and in fp16, the dtype the derived
-  forward walks), on the plain-JAX mainloop, forward and backward, its output and gradients finite wherever
-  the float64 truth's rounded to their dtype are and a row that sees nothing zero
-  (`test_attention_stability.assert_finite`, `_held_empty`); and the edges as their own draws: a query a score
-  hook empties beside a value product past fp32's largest, a query no span reaches beside one, keys past a
-  whole tile, a hook infinite or NaN at the keys it masks, values at fp32's and fp16's largest and least, each
-  in every dtype the derived forms walk, finite wherever the reference is;
-- the recurrence's: the decays' edges both ways (none, every token vanishing, a live decay then a vanishing
-  one, the reverse), each through its value, its gradient and its gradient's tangent (every order the derived
-  forms hold); the template suite's every site and regime is the portable route's own suite's
-  (`test_recurrence_stability`, the plain-JAX mainloop's).
-
-A drawn input's check 1 is each derived form's own suite's (tests/test_attention_derived.py,
-tests/test_algebra_derive.py, tests/test_algebra_scan.py); the families here are adversarial, where the fast
-class owes finiteness and exact zeros (docs/design/testing.md)."""
+"""The derived forms' stability (docs/design/testing.md, a template's stability suite): the recurrence's
+derived chunk at its decays' edges both ways (none, every token vanishing, a live decay then a vanishing one,
+the reverse), each through its value, its gradient and its gradient's tangent (every order the derived forms
+hold); the template suite's every site and regime is the portable route's own suite's
+(`test_recurrence_stability`, the plain-JAX mainloop's). A drawn input's check 1 is each derived form's own
+suite's (tests/test_algebra_derive.py, tests/test_algebra_scan.py); the families here are adversarial, where
+the fast class owes finiteness and exact zeros (docs/design/testing.md)."""
 
 import contextlib
 import dataclasses
@@ -26,14 +14,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import test_attention_stability as attention_suite
 import test_recurrence_stability as recurrence_suite
 from reference_error import widened
 from test_recurrence_chunk import chunk_on, token_by_token
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import attention as template, attention_portable, attention_route
-from dew.nn.kernels.templates.hooks import Hook
 
 
 @contextlib.contextmanager
@@ -43,148 +28,6 @@ def derived(forms: str = "fast"):
     numerics = dataclasses.replace(generation.numerics(), forms=forms)
     with generation.run_precision(numerics):
         yield
-
-
-FORMS = ["fast", "accurate"]
-"""The forms each derived walk is held under."""
-
-
-DERIVED_FAMILY_BATCHES = attention_suite._bucket_batches(
-    attention_suite.TEMPLATE_FAMILIES, attention_suite._structure_key, limit=6,
-    weight_fn=lambda name: attention_suite._family_weight(name, factor=3), max_weight=256,
-    order_fn=lambda name: attention_suite.FAMILIES[name].dtype)
-
-
-@pytest.mark.parametrize("batch", DERIVED_FAMILY_BATCHES,
-                         ids=[f"batch-{i}-{len(b)}" for i, b in enumerate(DERIVED_FAMILY_BATCHES)])
-def test_the_derived_attention_is_finite_where_the_truth_is_on_every_family(batch):
-    """The plain-JAX mainloop's derived forms under both `fast` and `accurate` as drawn, and `fast` in fp16,
-    forward and backward, finite wherever the float64 truth rounded to their dtype is (`assert_finite`) over
-    each family's draws, sharing compiled XLA programs and float64 truths across structure-grouped batches."""
-    for name in batch:
-        base = attention_suite.FAMILIES[name]
-        spans_key, _ = attention_suite._structure_key(name)
-        for dtype, forms_list in ((None, FORMS), ("float16", ("fast",))):
-            family = base if dtype is None else base.retyped(dtype)
-            draw = attention_suite._cast(family, family.draw)
-            truth = attention_suite._cached_reference_fn(*attention_suite._reference_key(family),
-                                                         anchored=True)
-            arms = {}
-            for forms in forms_list:
-                with derived(forms):
-                    natural, accurate = attention_route.run_forms()
-                    differentiated = attention_suite._jitted_mainloop(
-                        "portable", spans_key, (("accurate", accurate), ("natural", natural)))
-                arms[forms] = derived(forms)(differentiated)
-            attention_suite.assert_finite(arms, truth, draw, f"portable derived {family.dtype} {name}",
-                                          seeds=attention_suite.SEEDS[name], empty=family.empty)
-
-
-def _rows(rows, dtype, width: int = 8):
-    """A call's operand of one batch row and head, `rows` its first components (each row's rest zero)."""
-    rows = np.asarray(rows, np.float64).reshape(len(rows), -1)
-    return jnp.asarray(np.pad(rows, ((0, 0), (0, width - rows.shape[1])))[None, :, None, :], dtype)
-
-
-def _emptied(s, q_pos, k_pos):
-    """A score hook hiding every key from every query but the first."""
-    del k_pos
-    return jnp.where(q_pos == 0, s, -jnp.inf)
-
-
-def _poisoned(value: float):
-    """A score hook writing `value` (infinite or NaN) at each key past a query's own, the causal mask's."""
-    def hook(s, q_pos, k_pos):
-        return jnp.where(k_pos > q_pos, value, s)
-    return hook
-
-
-def _edges(dtype) -> dict:
-    """The edges each pass found, as calls of `dtype`: `(query, key, value, dout, spans, hooks)`."""
-    largest = float(jnp.finfo(dtype).max)
-    big = 2.0 ** (jnp.finfo(dtype).maxexp - 1)
-    spans_two = template.spans(2, 1, 1)
-    empty = template.KeySpans(jnp.asarray([[0, 1]], jnp.int32), jnp.asarray([[1, 1]], jnp.int32), None, None,
-                              keys=1)
-    causal = template.spans(16, 16, 1, causal=True)
-    rng = np.random.default_rng(0)
-    drawn = [rng.standard_normal((16, 1)) for _ in range(4)]
-    # Two queries over one key, the value's first component a large power of two and the second query's
-    # cotangent 4 there: its `dO Vᵀ` past the dtype's largest beside a weight of 0.
-    pair = (_rows([[0.0], [0.0]], dtype), _rows([[0.0]], dtype), _rows([[big]], dtype),
-            _rows([[0.0], [4.0]], dtype))
-    return {
-        "a query a hook empties": (*pair, spans_two, template.Hooks(score=Hook(_emptied))),
-        "a query no span reaches": (*pair, empty, None),
-        "keys past a whole tile": (_rows(drawn[0][:12], dtype), _rows(drawn[1][:12], dtype),
-                                   _rows(drawn[2][:12], dtype), _rows(drawn[3][:12], dtype),
-                                   template.spans(12, 12, 1), None),
-        "an infinite hook where masked": (*(_rows(x, dtype) for x in drawn), causal,
-                                          template.Hooks(score=Hook(_poisoned(jnp.inf)))),
-        "a NaN hook where masked": (*(_rows(x, dtype) for x in drawn), causal,
-                                    template.Hooks(score=Hook(_poisoned(jnp.nan)))),
-        "values at the largest": (_rows(drawn[0], dtype), _rows(drawn[1], dtype),
-                                  _rows([[largest]] * 16, dtype), _rows(drawn[3], dtype), causal, None),
-        "values at the least": (_rows(drawn[0], dtype), _rows(drawn[1], dtype),
-                                _rows([[float(jnp.finfo(dtype).smallest_subnormal)]] * 16, dtype),
-                                _rows(drawn[3], dtype), causal, None),
-    }
-
-
-EDGE_DTYPES = ("float16", "bfloat16", "float32")
-EDGE_NAMES = list(_edges(jnp.float32))
-# "values at the least" shares causal spans, no hooks, and shapes with "values at the largest".
-_SHARED_EDGE_FORM = {"values at the least": "values at the largest"}
-
-
-@functools.cache
-def _edge_reference(name: str):
-    """Cached jitted reference forward and VJP for edge `name` (row 12050)."""
-    _, _, _, _, spans, hooks = _edges(jnp.float32)[name]
-
-    @jax.jit
-    def run(query, key, value, dout):
-        out, pull = jax.vjp(lambda q, k, v: template.reference(q, k, v, spans, hooks), query, key, value)
-        return (out, *pull(dout))
-
-    return run
-
-
-@functools.cache
-def _edge_derived(name: str, forms: str):
-    """Cached jitted derived portable forward and backward for `(name, forms)` (row 12050)."""
-    _, _, _, _, spans, hooks = _edges(jnp.float32)[name]
-    tiles = attention_portable.Tiles(block_q=8, block_k=8, pad=8)
-
-    @jax.jit
-    def run(query, key, value, dout):
-        natural, accurate = attention_route.run_forms()
-        made = attention_portable.backward(tiles, query, key, value, spans, hooks, dout,
-                                           natural=natural, accurate=accurate)
-        out = attention_portable.xla_mainloop(tiles, query, key, value, spans, hooks, natural=natural)
-        return (out, made.query, made.key, made.value)
-
-    return run
-
-def test_the_derived_attention_is_finite_where_the_reference_is_at_each_edge():
-    """The plain-JAX mainloop's derived forms under both `fast` and `accurate` across every edge in
-    `EDGE_NAMES` and fp16, bf16 and fp32, sharing one reference evaluation per dtype and sharing compiled
-    programs across edges with identical spans and hooks: output and gradients finite wherever the
-    reference's are."""
-    by_dtype = {dtype: _edges(jnp.dtype(dtype)) for dtype in EDGE_DTYPES}
-    for name in EDGE_NAMES:
-        form = _SHARED_EDGE_FORM.get(name, name)
-        reference = _edge_reference(form)
-        for dtype in EDGE_DTYPES:
-            query, key, value, dout, _, _ = by_dtype[dtype][name]
-            theirs = reference(query, key, value, dout)
-            for forms in FORMS:
-                with derived(forms):
-                    mine = _edge_derived(form, forms)(query, key, value, dout)
-                for leaf, ours, exact in zip(("output", "dq", "dk", "dv"), mine, theirs, strict=True):
-                    finite = np.isfinite(np.asarray(exact, np.float32))
-                    assert np.isfinite(np.asarray(ours, np.float32))[finite].all(), (
-                        f"{name} {dtype} {forms} {leaf}")
 
 
 DECAY_EDGES = {"no decay": [0.0] * 4, "every token vanishing": [-(2.0 ** 127)] * 4,

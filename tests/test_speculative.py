@@ -200,6 +200,8 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
     once and its accepted tokens folded at the commit (row 19341), over a conv of four taps or of one, whose
     history is none."""
     fused = kind.startswith("fused")
+    if fused and not generation.xla_lowers():
+        pytest.skip("it names a kernel in one of XLA's languages, none of which Rime's plugin compiles")
     model = predictor(mixer=delta_net(1 if "one-tap" in kind else 4)) if fused else predictor(kind)
     prompts, steps = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32), 8
     with generation.chosen(delta_decode="fused") if fused else contextlib.nullcontext():

@@ -67,6 +67,7 @@ import numpy as np
 import rime as _rime
 from jax._src import cache_key
 from jax.experimental import serialize_executable
+from jax.extend.backend import backends
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
@@ -468,7 +469,7 @@ class AheadOfTime:
         scope. Each program must still match its own lowering before the first load or reuse."""
         @functools.cache
         def devices() -> list:
-            found = jax.devices() if self.built is None else self.built.own_devices()
+            found = jax.devices() if self.built is None else self.built.loaded_devices()
             self.held(found)
             return found
 
@@ -553,7 +554,7 @@ class AheadOfTime:
         devices' own compile of it (`compiling.compiled_as_here`: untuned where they tune, or a choice left to
         run time, `at_run`): a load direct or through `taken` admits it as a run handed it does (`runnable`;
         rows 8957, 8986)."""
-        found = jax.devices() if self.built is None else self.built.own_devices()
+        found = jax.devices() if self.built is None else self.built.loaded_devices()
         self.held(found)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             raise ValueError((AT_RUN if self.at_run else UNTUNED) % self.generation)
@@ -949,11 +950,33 @@ class BuildTarget:
         of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's its CUDA
         backend's for a CUDA GPU's build (one of a compute capability), whichever backend is the process's
         default, else the process's own."""
+        return jax.devices(self.own_backend)
+
+    @property
+    def in_process(self) -> bool:
+        """Whether this process has the backend whose devices are its own (`own_backend`)."""
+        return (backend := self.own_backend) is None or backend in backends()
+
+    def loaded_devices(self) -> list:
+        """Its own devices (`own_devices`), which a loader loads onto and checks (`held`): a process without
+        their backend is refused as another target, the backend named."""
+        if not self.in_process:
+            raise ValueError(f"these programs were compiled for devices of {self.own_backend}, which this "
+                             "process has none of")
+        return self.own_devices()
+
+    @property
+    def own_backend(self) -> str | None:
+        """The backend whose devices are its own (`own_devices`): the host's for a CPU's build, Rime's
+        plugin's for Rime's, CUDA's for a CUDA GPU's build, the TPU's for a TPU's (whose compiler it seals,
+        `tpu_compiler`, or whose chips it lays out, `chips`); None for the process's default."""
         if self.cpu is not None:
-            return jax.devices("cpu")
+            return "cpu"
         if self.compiler == "rime":
-            return jax.devices(RIME_PLATFORMS[0])
-        return jax.devices("cuda") if capability(self.generation) is not None else jax.devices()
+            return RIME_PLATFORMS[0]
+        if self.tpu_compiler is not None or self.chips is not None:
+            return "tpu"
+        return "cuda" if capability(self.generation) is not None else None
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` under this process's JAX, XLA flags and host are not
@@ -1052,7 +1075,7 @@ class AheadPrograms:
         or its host are not the target they were built for, and where they would not run as this process's
         own compile of them (`compiling.compiled_as_here`: untuned where it tunes, or a choice left to run
         time, `at_run`); each is admitted as a compiled program is (`dew.communicators.admit`)."""
-        devices = self.target.own_devices()[:self.target.devices]
+        devices = self.target.loaded_devices()[:self.target.devices]
         self.target.held(devices)
         if not compiling.compiled_as_here(devices, tuned=self.tuned, at_run=bool(self.at_run)):
             raise ValueError(
@@ -1183,10 +1206,10 @@ class KeptProgram:
     devices: tuple[int, ...]
     """The ids of the devices it runs on, among the devices of its file's target (`jax.devices()`)."""
 
-    def loaded(self) -> jax.stages.Compiled:
-        """The executable, loaded onto this process's devices of the ids it was compiled for; refused,
-        naming them, where the process holds none of an id."""
-        held = {device.id: device for device in jax.devices()}
+    def loaded(self, devices: Sequence) -> jax.stages.Compiled:
+        """The executable, loaded onto those of `devices`, its file's target's own (`own_devices`), of the
+        ids it was compiled for; refused, naming them, where `devices` hold none of an id."""
+        held = {device.id: device for device in devices}
         if missing := [number for number in self.devices if number not in held]:
             raise ValueError(f"a kept program runs on devices {list(self.devices)}, and this process holds "
                              f"none of {missing}")
@@ -1302,7 +1325,13 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
     if programs.kept is None:
         raise ValueError(f"{path} holds programs compiled ahead by name, none kept by its program "
                          "(`keeping`)")
-    # Its own backend's devices (`own_devices`), which a process holding several runs its programs on.
+    # Its own backend's devices (`own_devices`), which a process holding several runs its programs on; a
+    # process without that backend compiles every call.
+    if not programs.target.in_process:
+        _log.warning("the programs kept at %s were compiled for devices of %s, which this process has none "
+                     "of, and every call compiles", path, programs.target.own_backend)
+        yield programs
+        return
     devices = programs.target.own_devices()
     here = BuildTarget.of(devices)
     differences = ([] if here.cpu is not None or devices[0].platform != "cpu"
@@ -1314,7 +1343,8 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         return
     # Each entry carries its native `PlacedProgramKey` (`options.placed`) straight from save to load,
     # so a call matches only when lowered to the same program over those exact devices in order.
-    with options.taking({key: each.loaded for key, each in programs.kept.items()}):
+    loaders = {key: functools.partial(each.loaded, devices) for key, each in programs.kept.items()}
+    with options.taking(loaders):
         yield programs
 
 

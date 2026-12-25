@@ -2,13 +2,11 @@
 adds into one ref in turn, its plans within its scoped VMEM and the GEMM template's kernel bodies on its
 bundle, interpreted on the host's CPU and lowered for a TPU v5e on any host."""
 
-import dataclasses
 import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from generation_support import on_a_v5e, on_the_host
 from jax.experimental import pallas as pl
 
@@ -94,58 +92,6 @@ def test_a_tpu_cores_programs_add_into_an_in_place_ref_in_turn():
     with on_a_v5e():
         jax.jit(functools.partial(_added_in_place, interpret=False)).trace(
             jax.ShapeDtypeStruct(x.shape, x.dtype)).lower(lowering_platforms=("tpu",))
-
-
-def _gemm_on_a_tpu_core():
-    """The GEMM template's kernel bodies on a TPU core's bundle (`mosaic_tpu.MXU`), each `(call, operands,
-    expected)` at small integers, so each product is exact in fp32: a dense forward with a bias epilogue, its
-    tiles whole and its last partial (256 rows over 384, stored through a window read back), the grouped
-    forward (three groups, one empty, rows past the routed ones zero) with its matrices stored as they come
-    and transposed, and the grouped kernel gradient."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
-
-    rows, depth, width = 384, 512, 256
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family="mxu")
-    rng = np.random.default_rng(4)
-    x, w, dy = (rng.integers(-3, 4, shape).astype(jnp.bfloat16)
-                for shape in ((rows, depth), (3, depth, width), (rows, width)))
-    bias = rng.integers(-3, 4, (width,)).astype(np.float32)
-    sizes = np.asarray([100, 0, 250], np.int32)
-    xf, wf, dyf = (np.asarray(each, np.float32) for each in (x, w, dy))
-    unrouted = np.zeros((rows - 350, width), np.float32)
-    routed = np.concatenate([xf[:100] @ wf[0], xf[100:350] @ wf[2], unrouted])
-    grouped = functools.partial(mosaic_gpu.gmm, tiles=tiles, out_dtype=jnp.float32, multiprocessors=2)
-    return {
-        "dense bias": (functools.partial(mosaic_gpu.gmm, tiles=tiles, transpose_rhs=False,
-                                         out_dtype=jnp.float32, multiprocessors=1, dense=True,
-                                         epilogue=lambda acc, b: acc + b[None, :], epilogue_operands=(bias,),
-                                         epilogue_axes=(("columns",),)),
-                       (x, w[:1], None), xf @ wf[0] + np.asarray(bias)[None, :]),
-        "dense partial": (functools.partial(mosaic_gpu.gmm, tiles=dataclasses.replace(tiles, block_m=256),
-                                            transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=1,
-                                            dense=True), (x, w[:1], None), xf @ wf[0]),
-        "grouped": (functools.partial(grouped, transpose_rhs=False), (x, w, sizes), routed),
-        "grouped transposed": (functools.partial(grouped, transpose_rhs=True),
-                               (x, np.swapaxes(w, 1, 2), sizes), routed),
-        "kernel gradient": (functools.partial(mosaic_tgmm.tgmm, tiles=tiles, out_dtype=jnp.float32,
-                                              multiprocessors=2), (x, dy, sizes),
-                            np.stack([xf[:100].T @ dyf[:100], np.zeros((depth, width), np.float32),
-                                      xf[100:350].T @ dyf[100:350]])),
-    }
-
-
-@pytest.mark.parametrize("case", ["dense bias", "dense partial", "grouped", "grouped transposed",
-                                  "kernel gradient"])
-def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
-    """Interpreted on any host, each of the GEMM template's kernel bodies on a TPU core's bundle gives its
-    product exactly, and it lowers for a TPU v5e, its devices abstract. Interpreted on the host's CPU
-    (`on_the_host`), its operands NumPy's."""
-    call, operands, expected = _gemm_on_a_tpu_core()[case]
-    with on_the_host():
-        np.testing.assert_array_equal(np.asarray(call(*operands, interpret=True)), expected)
-    abstract = [None if each is None else jax.ShapeDtypeStruct(each.shape, each.dtype) for each in operands]
-    with on_a_v5e():
-        jax.jit(call).trace(*abstract).lower(lowering_platforms=("tpu",))
 
 
 def test_tpu_prices_device_rereads_at_memory_rate():
@@ -254,39 +200,6 @@ def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
             assert priced(target) < priced(target, exponentials=int(0.5 * computed * at.special)), name
 
 
-def test_a_tpu_walk_waits_its_first_blocks_and_its_stores_and_hides_each_block_a_step_ahead():
-    """A TPU core's program waits out the copies nothing runs beside (`emission`'s count of a DMA's wait,
-    `Chain.exposed`): an attention forward's walk on a v5e its query tile's, its first key and value blocks'
-    and its output's, none of the blocks it copies a step ahead. So its walk over twice the keys waits as
-    long, and one over twice the key block waits that block's added bytes the longer, at its core's HBM
-    rate."""
-    from dew._rime import facts as cost
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template, attention_mosaic
-    from dew.nn.kernels.templates.attention_mosaic_derivation import forward_price_work
-
-    def exposed(tokens: int, block_k: int) -> float:
-        # The forward's launch as its derivation counts it at the tile (its emission's work).
-        query = jax.ShapeDtypeStruct((1, tokens, 4, 128), jnp.bfloat16)
-        spans = template.spans(tokens, tokens, 1)
-        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        family = op._named(target.generation, query.dtype, tokens)["mxu"]
-        tiles = next(config for config in op.offered(ba, family, target)
-                     if (config.block_q, config.block_k, config.columns) == (256, block_k, None))
-        (entry,) = forward_price_work(*op._price_inputs(ba), tiles, target)
-        return max(chain.exposed for chain in entry.emitted.work.chains)
-
-    with generation.assumed("v5e"):
-        target = generation.gpu_target()
-        rate = cost.core_rates(target).device
-        short, long, wider = exposed(2048, 512), exposed(4096, 512), exposed(2048, 1024)
-    assert short == long > 0
-    # The key and value blocks' added bytes, read back from their wait at the core's HBM rate.
-    assert round((wider - short) * rate) == 2 * 512 * 128 * 2
-
-
 def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_path():
     """A TPU kernel's copy started before a walk of one static trip (a scan, counted trip by trip, its slot by
     value) and waited in it, then a store a branch on its data makes at once: its program waits out both
@@ -327,30 +240,6 @@ def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_
     waited = max(chain.exposed for chain in role.fixed.chains)
     # The copy's bytes and the store's, read back from their waits at the core's HBM rate.
     assert round(waited * rate) == 2 * 8 * 128 * 4
-
-
-def test_a_v5e_prices_an_attention_forwards_tiles_in_the_order_it_runs_them():
-    """A v5e's attention forward (B1 S8192 32/8 heads d128) at tiles within its default VMEM, priced as it
-    runs them: a deep query tile rereading its keys and values less first, ahead of the shallow one of the
-    widest key block the longest of its units took, and that one ahead of a shallower one; its copies' waits
-    at each program's start and end (`Chain.exposed`) part what the longest unit alone priced alike."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template, attention_mosaic
-
-    tokens = 8192
-    query = jax.ShapeDtypeStruct((1, tokens, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((1, tokens, 8, 128), jnp.bfloat16)
-    with generation.assumed("v5e"):
-        target = generation.gpu_target()
-        op, args = attention_mosaic._forward_call(query, key, key, template.spans(tokens, tokens, 1), None,
-                                                  scale=None, natural=attention_mosaic.NATURAL)
-        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
-        family = op._named(target.generation, query.dtype, tokens)["mxu"]
-        offered = {(config.block_q, config.block_k): config for config in op.offered(ba, family, target)
-                   if config.columns is None}
-        tiles = ((512, 1024), (256, 2048), (128, 2048))
-        prices = [op.price_config(ba, offered[tile], target) for tile in tiles]
-    assert prices == sorted(prices), prices
 
 
 def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():

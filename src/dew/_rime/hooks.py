@@ -74,6 +74,51 @@ def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple
     return "groups" in axes, along(row), along(col)
 
 
+def _whole(axes: Sequence[str | None]) -> int | None:
+    """Where a side held whole (`templates.axes.WHOLE_AXIS`, as a call or a launch names it) lies among its
+    `axes`, None for any other side."""
+    from dew.nn.kernels.templates.axes import is_whole
+
+    return next((at for at, axis in enumerate(axes) if is_whole(axis)), None)
+
+
+def _entries(tile, axes: Sequence[str | None], tile_axes: tuple[str, str]) -> list[tuple]:
+    """The sides a program reads of one side operand on `axes` (its tile as the hook takes it, `tile`), each
+    beside where it reads it (`_side_index`'s): the side itself; or, held whole (its tile the tuple of its
+    entries, `templates.axes.entries`), each entry `at` of `count` as Rime reads the operand laid flat
+    (`side_operands`): part `at` of the one launch axis the entries span (`+at/count`), or slot `at` of
+    `count` where they span none (`#at/count`)."""
+    at = _whole(axes)
+    if at is None:
+        return [(tile, _side_index(axes, tile_axes))]
+    grouped, row, col = _side_index([axis for axis in axes if axis != axes[at]], tile_axes)
+    if at != 0 or grouped or (row, col) not in (("*", "-"), ("-", "*"), ("-", "-")):
+        raise Untranslatable(f"a side held whole on {sorted(map(str, axes))}: its entries span more than one "
+                             "launch axis, or follow its other axes")
+    count = len(tile)
+    if count == 1:
+        return [(tile[0], (False, row, col))]
+
+    def place(entry: int) -> tuple[bool, str, str]:
+        if (row, col) == ("-", "-"):
+            return False, f"#{entry}/{count}", "-"
+        part = f"+{entry}/{count}"
+        return (False, part, "-") if row == "*" else (False, "-", part)
+
+    return [(each, place(entry)) for entry, each in enumerate(tile)]
+
+
+def side_operands(sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | None]]) -> tuple:
+    """A hook's side operands as its program reads them (`program`'s sides, `_entries`): each as it lies, but
+    a side held whole, laid flat (`[entries * extent]`, a free reshape of its leading axis) once for each of
+    its entries, each entry its part of it."""
+    operands: list[jax.Array] = []
+    for side, axes in zip(sides, axes_of, strict=True):
+        at = _whole(axes)
+        operands.extend([side] if at is None else [side.reshape(-1)] * side.shape[at])
+    return tuple(operands)
+
+
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
             unsigned: Sequence[int] = ()) -> str:
@@ -83,33 +128,47 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
     reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
     `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
-    places = [_side_index(axes, tile_axes) for _, axes in sides]
+    entries = [entry for tile, axes in sides for entry in _entries(tile, axes, tile_axes)]
     traced = _traced(fn, lanes, sides, tile_dtype, unsigned)
+    outs = traced.jaxpr.outvars
+    if len(outs) != len(out_dtypes):
+        raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
+    try:
+        return _built(traced, lanes, unsigned, entries, out_dtypes)
+    except Untranslatable:
+        raise
+    except ValueError as refused:
+        # Rime's builder refuses what no element program states (`hooks::HookError`: an operation of a kind
+        # it does not take, a program past its nodes or sides, a side held whole of too many entries).
+        raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
+
+
+def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtypes: Sequence) -> str:
+    """`program`'s canonical text of `traced` (its lanes, then each entry of its sides, `_entries`), built by
+    Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    # A side `fn` does not read is no operand of the program (`sides_read`), its launch passing it none.
+    # An entry `fn` does not read is no operand of the program (`sides_read`), its launch passing it none.
     read = _read_vars(traced.jaxpr)
-    for (tile, _), place, var in zip(sides, places, traced.jaxpr.invars[lanes:], strict=True):
+    for (tile, place), var in zip(entries, traced.jaxpr.invars[lanes:], strict=True):
         if var in read:
             env[var] = builder.side(tag(tile.dtype), *place)
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
-    outs = traced.jaxpr.outvars
-    if len(outs) != len(out_dtypes):
-        raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
-    for var, dtype in zip(outs, out_dtypes, strict=True):
+    for var, dtype in zip(traced.jaxpr.outvars, out_dtypes, strict=True):
         builder.output(_read(builder, env, var), tag(dtype))
     return builder.finish()
 
 
 def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
                tile_dtype, *, unsigned: Sequence[int] = ()) -> tuple[bool, ...]:
-    """Whether `fn` reads each of `sides` (`program`'s arguments): a hook need not read every side its call
-    holds (a cotangent's term a constant folds away), and its element program declares only those it reads,
-    so a launch passes only those, in order."""
+    """Whether `fn` reads each of `sides` (`program`'s arguments), each entry of a side held whole its own
+    (`_entries`, as `side_operands` lays them): a hook need not read every side its call holds (a cotangent's
+    term a constant folds away), and its element program declares only those it reads, so a launch passes
+    only those, in order."""
     jaxpr = _traced(fn, lanes, sides, tile_dtype, unsigned).jaxpr
     read = _read_vars(jaxpr)
     return tuple(var in read for var in jaxpr.invars[lanes:])
@@ -317,16 +376,23 @@ _JNP_CONVERT = {
 }
 
 
-def _spanned(index: jax.Array, axis: str) -> jax.Array | None:
-    """Where a side spanning a coordinate as `axis` (its canonical tag) reads at `index`: none for one value
-    for all, `index` for each, `index // span` for a block's, `index % period` for a period's."""
+def _spanned(index: jax.Array, axis: str, length: int) -> jax.Array | None:
+    """Where a side spanning a coordinate as `axis` (its canonical tag), its dimension `length` long, reads at
+    `index`: none for one value for all, `index` for each, `index // span` for a block's, `index % period`
+    for a period's, slot `at` whatever the coordinate (`#at/count`), and `index` in part `at` of `count`
+    parts of the dimension (`+at/count`)."""
     if axis == "-":
         return None
     if axis == "*":
         return index
-    if axis.startswith("/"):
+    if axis[0] == "/":
         return index // int(axis[1:])
-    return index % int(axis[1:])
+    if axis[0] == "%":
+        return index % int(axis[1:])
+    at, count = (int(field) for field in axis[1:].split("/"))
+    if axis[0] == "#":
+        return jnp.broadcast_to(np.int32(at), index.shape)
+    return index + at * (length // count)
 
 
 def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, rows: jax.Array,
@@ -350,9 +416,13 @@ def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, 
             dtype, row, col = fields[1], fields[2], fields[3]
             grouped = row.startswith("g")
             row = row[1:] if grouped else row
-            indices = (groups if grouped else None, _spanned(rows, row), _spanned(cols, col))
-            at = tuple(index for index in indices if index is not None)
             side = sides[side_index]
+            # Each spanned coordinate one dimension of the side, the group's first.
+            lengths = iter(side.shape[int(grouped):])
+            indices = (groups if grouped else None,
+                       *(None if axis == "-" else _spanned(index, axis, next(lengths))
+                         for index, axis in ((rows, row), (cols, col))))
+            at = tuple(index for index in indices if index is not None)
             side = side.astype(_SIDE_TYPES.get(dtype, jnp.float32))
             side_values.append(side[at] if at else jnp.broadcast_to(side, jnp.broadcast_shapes(rows.shape,
                                                                                                cols.shape)))

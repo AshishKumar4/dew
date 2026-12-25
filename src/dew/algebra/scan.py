@@ -700,7 +700,7 @@ def turned(x, turn, *, axis: int = -1):
 
 def within_pi(turns):
     """Each turn as an angle within pi of zero (a turned call's frames take them so,
-    `templates.recurrence.turned.frames`): itself where it is, else read back from its rotation (`atan2` of
+    `recurrence_turned.frames`): itself where it is, else read back from its rotation (`atan2` of
     its sine and cosine, their backend's full-range reduction), so a prefix of them stays within its `n pi`
     however far a turn reaches. Summed whole, a turn of 2^26 left every later prefix 2.4e-7 radians off, a
     double float's precision there (the chunk's final state past the token scan's worst row); taken off
@@ -1615,7 +1615,7 @@ def compensated(values, *, low=None, axis: int = 0, reverse: bool = False, resta
     A nested program (`dew.nn.nested`), traced once for its arguments' types within a trace: the associative
     scan otherwise traces its protected additions afresh at every level on every call, each chunk's walked
     sum among them. `wrap`, where given, maps each sum of two pairs to an equal one modulo its period (an
-    angle less its whole turns, `templates.recurrence.turned`'s frames). `chunk`, where given, walks the
+    angle less its whole turns, `recurrence_turned`'s frames). `chunk`, where given, walks the
     prefixes in chunks of that many elements (`_chunk_walked`), every element read once, where an associative
     scan reads each at every level (Mamba-3's frames took a step past its kernels on a GH200 so, row
     7402): prefixes alone, a reverse scan's none."""
@@ -1783,7 +1783,7 @@ def vanished(exponents, base2: bool = False) -> tuple[jax.Array, jax.Array]:
     a span restarts, at each vanished token. A prefix sums `live` and restarts at a `cut`, and a span reaching
     through a cut is zero, so no sum holds a vanished token's (two of -2**127 summed are -inf; one of -2**70
     loses a later -1 to its rounding). The one reading of the threshold: a walk's chunk (`_walked`), a
-    chunk's spans (`_decays_value`) and a turned call's turns' gradient (`templates.recurrence.turned`) go
+    chunk's spans (`_decays_value`) and a turned call's turns' gradient (`recurrence_turned`) go
     through it, where three copies of it left the turned gradient's prefixes summing vanished tokens (row
     8426)."""
     cut = exponents <= vanishing(exponents.dtype, base2)

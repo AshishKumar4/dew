@@ -87,9 +87,8 @@ class Untunable(ValueError):
         named = ", ".join(kernels[:4]) + (", ..." if len(kernels) > 4 else "")
         super().__init__(
             f"tune_kernels measures Dew's own kernel launches, and this step launches none: its kernels "
-            f"({named}, each named by its compiler) are another library's, which keep their heuristic. Route "
-            "its attention to Dew's template (dew.kernels.use(attention='template'), a run's "
-            "diagnostics.kernels) to measure it, or run without tune_kernels.")
+            f"({named}, each named by its compiler) are another library's or Rime's, which keep their own "
+            "configs (a run's diagnostics.kernels names them); run without tune_kernels.")
         self.kernels = kernels
 
     def __reduce__(self):

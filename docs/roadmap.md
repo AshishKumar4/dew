@@ -14,7 +14,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19788, 19790, 19914, 19956, 19967, 19980, 20007, 20026]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19788, 19914, 19956, 19967, 19980, 20007, 20026]
 - P0 findings. [16706, 19991, 20045, 20046, 20063]
 - The full November-December audit's findings, each fixed at its cause. [19715, 19716, 19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733, 19734]
 - Cached and block visibility on the template's spans. [245]
@@ -70,15 +70,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- Serving and RL measured where users run them. [5315, 5568, 19955, 20074]
-- P0 findings. [16709]
+- Serving and RL measured where users run them. [5315, 5568, 20108, 20153, 20154, 20155]
+- P0 findings. [16709, 20132]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
 ## Algebra
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
-- P0 findings. [20064, 20065]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
@@ -94,13 +93,13 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - XLA:CPU edges. [14456, 14606]
-- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406, 19381, 19469]
+- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 19381, 19469]
 - P0 findings. [16588, 20067]
 - Final post18 native wheels and Python correction. [19945]
+- The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
-- P1 findings. [19770, 19771]
+- P1 findings. [19770, 19771, 20142, 20144]
 - Other findings. [19664]

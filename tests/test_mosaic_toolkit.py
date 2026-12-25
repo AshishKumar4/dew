@@ -4,7 +4,6 @@ is coverage, not proof (its waits are no-ops); each kernel also lowers here and 
 import contextlib
 import dataclasses
 import functools
-import itertools
 from collections.abc import Callable
 
 import jax
@@ -33,7 +32,6 @@ from dew.nn.kernels.templates import (
     product,
     resources,
     rings,
-    stacked,
     stores,
     swizzling,
 )
@@ -199,48 +197,6 @@ def test_a_residency_holding_its_roles_unmoved_is_taken_though_no_split_of_them_
         assert resources.register_model(mosaic_sm90.WGMMA, 1, 32, target=generation.gpu_target("sm90"),
                                         producer=24, moves=True, joined=joined).most == 3
         assert [mosaic_sm90.WGMMA.programs(2, 100, 24, moves=m) for m in (None, False)] == [2, 1]
-
-
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
-def test_a_programs_register_split_holds_within_its_launch(target):
-    """Each split of a program's registers among consumers, a correction's half share and a lowered floor
-    from setmaxnreg's least to four steps past the entry share holds within the registers the program
-    launches with, each a setmaxnreg count; one leaving a role below the least is refused, not clamped. A
-    fused placed launch's dQ reader holds the registers its derivation certified it at, not a step more or
-    less, and all that compute warpgroups at the most a thread takes leave it (it was a step short)."""
-    from dew.nn.kernels.templates import mosaic_sm90
-    from dew.nn.kernels.templates.attention_mosaic_dkv import dq_reader_budget
-
-    with generation.assumed(target):
-        steps = resources.facts().raises()
-        for consumers, joined in itertools.product((1, 2, 3), ((), (0.5,))):
-            weights = (1,) * consumers + joined + (0,)
-            entry = resources.entry_registers(len(weights))
-            for floor in range(steps.lowest, min(entry + 4 * steps.step, steps.highest) + 1, steps.step):
-                budgets = resources.role_registers(weights, floor=floor)
-                assert budgets[-1] == floor, (weights, floor, budgets)
-                assert sum(budgets) <= entry * len(weights), (weights, floor, budgets)
-                assert all(steps.lowest <= budget <= steps.highest and budget % steps.step == 0
-                           for budget in budgets), (weights, floor, budgets)
-        # A reader's 64 of 144 beside a lowered 160, split as the ratio it states (floats gave 136 and 56).
-        assert resources.role_registers((1, 1, 64 / 144, 0), floor=160) == (144, 144, 64, 160)
-        with pytest.raises(ValueError):
-            resources.role_registers((1, 1, 0.1, 0))
-        ceiling, capped = resources.raise_ceiling(), set()
-        for consumers, reader in itertools.product((1, 2), range(steps.lowest, ceiling + 1, steps.step)):
-            pool = resources.entry_registers(consumers + 2) * (consumers + 2)
-            for lowered in (None, steps.lowest, 128):
-                if pool - reader - (lowered or 0) < (consumers + (lowered is None)) * steps.lowest:
-                    continue  # no split leaves each compute warpgroup setmaxnreg's least
-                budget = dq_reader_budget(mosaic_sm90.WGMMA, consumers, 64, 64, reader, lowered)
-                *compute, held, floor = resources.role_registers(
-                    (*(1,) * consumers, budget.weight, 0), floor=budget.floor)
-                most = compute[0] == ceiling
-                assert floor == budget.floor and len(set(compute)) == 1
-                assert held == (min(ceiling, pool - ceiling * consumers - floor) if most else reader), (
-                    consumers, reader, lowered, compute, held)
-                capped.add(most)
-        assert capped == {True, False}
 
 
 @pytest.mark.parametrize("consumers", [1, 2])
@@ -590,35 +546,6 @@ def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block
     partials = jax.random.randint(jax.random.key(4), (slices, *block), -4, 4).astype(jnp.float32)
     np.testing.assert_array_equal(np.asarray(_merged(partials, combine)),
                                   functools.reduce(combine, np.asarray(partials)))
-
-
-def test_a_launch_adding_into_two_refs_of_one_shape_is_refused_at_its_trace():
-    """Two zeroed refs of one shape and dtype are one value to XLA, which a dynamic-slice fusion passes once
-    for both (row 3180): `mosaic.checked` refuses them, and takes them stacked (`stacked.zeros`), each
-    view read back apart (`stacked.read`)."""
-    shapes = [(2, 3), (4,), (2, 3)]
-
-    def written(*refs):
-        for index, view in enumerate(stacked.views(refs, groups)):
-            view[...] = jnp.full(view.shape, index + 1.0)
-
-    launched = mosaic.checked(written, "probe")
-
-    def apart():
-        launched(*(jax.new_ref(jnp.zeros(shape, jnp.float32)) for shape in shapes))
-
-    groups = stacked.groups(shapes)
-    with pytest.raises(ValueError):
-        jax.jit(apart).trace()
-
-    def together():
-        refs = stacked.zeros(shapes, groups, jnp.zeros(()))
-        launched(*refs)
-        return stacked.read(refs, groups)
-
-    for index, (shape, array) in enumerate(zip(shapes, ahead_arm(jax.jit(together), "stacked refs")(),
-                                               strict=True)):
-        np.testing.assert_array_equal(array, np.full(shape, index + 1.0))
 
 
 PERSISTED_TILES, PERSISTED_STEPS, PERSISTED_DEPTH = 3, 2, 64
@@ -2124,24 +2051,6 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     assert 0 < exponentials.emulated_columns(b200, 128, other=products, unit=16) < 128
     assert exponentials.emulated_columns(generation.gpu_target("sm103"), 128, other=products, unit=16) == 0
     assert exponentials.emulated_columns(generation.gpu_target("v5e"), 128, other=softmax, unit=16) == 0
-
-
-@pytest.mark.parametrize(("tiles", "axis"), [((6, 4), 0), ((3, 8, 2), 1)], ids=["outer", "inner"])
-def test_a_persistent_launch_hands_each_program_its_heaviest_tiles_first(tiles, axis):
-    """`persistent.heaviest_first` remaps a persistent launch's tiles so each program, taking every
-    `programs`-th tile in turn as `tiled` hands them, meets each tile once and the tiles of a growing axis (a
-    causal walk's query blocks) heaviest first, whichever axis grows (row 16566: a longest-processing-time
-    order for the last wave's tail)."""
-    import itertools
-
-    from dew.nn.kernels.templates import persistent
-
-    order = persistent.heaviest_first(lambda index: index, tiles, axis)
-    visited = [order(index) for index in itertools.product(*map(range, tiles))]
-    assert sorted(visited) == list(itertools.product(*map(range, tiles)))
-    for program in range(5):
-        weights = [index[axis] for index in visited[program::5]]
-        assert weights == sorted(weights, reverse=True), (program, weights)
 
 
 def test_a_bodys_exponentials_split_wherever_its_tiles_take_them():

@@ -507,6 +507,60 @@ def test_a_pool_that_states_no_free_block_gives_all_its_free_bytes_as_one(monkey
     assert peak_memory_gib() == logged
 
 
+def test_a_workspace_a_device_holds_for_its_programs_is_room_for_their_temporaries_and_for_no_array(
+        monkeypatch):
+    """A device whose programs run one at a time in one workspace it keeps, as Rime's plugin's do, states
+    those bytes beside its arrays' (`bytes_reserved`): a program whose temporaries lie within them has the
+    rest for what it places beside, one that needs more takes the more, and no array lies there. Counted as
+    free, a decision pass beside a larger program's workspace placed arrays where that is; counted with
+    what is in use, a pass that already holds its own was refused for it."""
+    from dew._devices import device_memory
+    from dew.telemetry.room import available, placeable
+    from dew.training.memory import admitted
+
+    limit, used, held = 64 << 30, 8 << 30, 10 << 30
+    monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
+        "bytes_limit": limit, "bytes_in_use": used, "pool_bytes": used, "bytes_reserved": held})
+    device = jax.devices()[0]
+    rest = limit - used - held
+    assert placeable(device_memory(device)) == available(device_memory(device)) == rest
+    for temporaries in (0, held // 2, held):
+        assert admitted([device], 0, rest, temporaries) == 0
+    assert admitted([device], 0, 0, held + rest) == 0
+    assert admitted([device], 0, 1, held + rest) == -1
+
+
+@pytest.mark.parametrize("platform", ["rime_cuda", "gpu"])
+def test_a_pool_that_grows_gives_no_more_than_its_gpu_has_free(monkeypatch, platform):
+    """A GPU whose pool grows gives what the pool holds free and what the CUDA driver says is free now, on
+    XLA's plugin and on Rime's: a trainer beside a server on Rime's took memory after the server opened, whose
+    limit was read as it did, and steps were admitted into it that failed as they were placed (row 20112)."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from dew.telemetry.room import available, placeable, placeable_in_turn, spare_bytes, unclaimed
+
+    limit, used, pool, held, free = 64 << 30, 8 << 30, 10 << 30, 4 << 30, 3 << 30
+
+    def told(unused, whole) -> int:
+        unused._obj.value, whole._obj.value = free, limit
+        return 0
+
+    class Driver:
+        """A CUDA driver with one GPU, another program holding all but `free` bytes of it."""
+
+        def __getattr__(self, name):
+            return told if name == "cuMemGetInfo_v2" else lambda *given: 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda library: Driver())
+    device = SimpleNamespace(platform=platform, local_hardware_id=0)
+    memory = {"bytes_limit": limit, "bytes_in_use": used, "pool_bytes": pool, "bytes_reserved": held}
+    grows, rest = unclaimed(device, memory), pool - used + free
+    assert grows == free and available(memory, grows) == placeable(memory, grows) == rest
+    assert placeable_in_turn(memory, grows, [rest]) and not placeable_in_turn(memory, grows, [rest + 1])
+    assert spare_bytes([device], [memory], 0, held + rest) == 0
+
+
 def needs(monkeypatch, trainer, run=None):
     """The bytes the step `trainer` compiles first needs beside what a device holds: the headroom that
     compile left of all of LIMIT free, taken from LIMIT. `run` compiles it; None compiles it for BATCH."""

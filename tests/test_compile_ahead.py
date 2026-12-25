@@ -113,6 +113,44 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
+@pytest.mark.parametrize("split", [1, 2])
+def test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes(split):
+    """A looped MoE decoder over two compile-only H100s splitting its parameters (FSDP), its block read
+    gathered once for its passes (`Loop.gathered`), reduces its vectors' gradients (its norms' scales) as
+    often at four passes as at one: each pass's partial left unreduced in its norm's map
+    (`weighed_rows.rows_weighed_first`), summed once where the region typed it reduced
+    (`sharding.gathered_over`), where each pass all-reduced every norm's scale (row 19914: a K=4 step's f32
+    all-reduces 23.6 times a K=1 step's); in an accumulating step of two microbatches too, whose window hands
+    the region every matrix (row 20072: its vectors went unread and reduced every pass)."""
+    from sharded import between_devices
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.trace import collective
+    from dew.training.ahead import _targeted, step_batch, stepping_whole
+
+    def reduced(steps: int) -> int:
+        # Each reduction of a vector a step runs, an async pair's by its -done, a loop's every trip.
+        loop = Loop(steps, layers=(1, 3), step_norm=False, gathered=True, backprop_steps=steps)
+        model = CausalTransformer(vocab_size=37, **{**TINY_DECODER, "num_layers": 4}, tie_embeddings=False,
+                                  loop=loop, mixture=Mixture(experts=4, top_k=2))
+        trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), key=jax.random.key(0), split=split,
+                          mesh=MeshSpec(fsdp=2).build(compile_only_gpus("sm90", 2, 2**36)),
+                          advanced=TrainerAdvanced(layout=Layout()), checkpoints=None, tracker=None)
+        rows = token_rows(37, 8, 17)
+        with stepping_whole(), _targeted(trainer, rows, what="step", platforms=(frozenset({"gpu"}),)) as at:
+            trainer._compiled_plan(at.start.abstract, step_batch(trainer, rows), None,
+                                   placed=at.start.placed_variables)
+        return sum(round(op.runs) * sum(len(shape) == 1 for shape in op.shapes)
+                   for op in between_devices(trainer.executable)
+                   if collective(op.op) in ("all-reduce", "reduce-scatter") and not op.op.endswith("-start"))
+
+    once, looped = reduced(1), reduced(4)
+    assert once and looped == once, (once, looped)
+
+
 
 def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
     """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows
@@ -138,36 +176,6 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
     looped = [(op.op, op.runs) for op in between_devices(lowered.compile(dict(COLLECTIVES)))
               if collective(op.op) == "all-reduce" and op.runs > 1]
     assert not looped, looped
-
-
-def test_a_steps_collective_options_reduce_scatter_a_loops_summed_gradient_once_after_it():
-    """A loop over two compile-only H100s summing into its carry each trip's gradient of a weight split over
-    the devices (its rows split too: each trip's sum reduce-scattered to the weight's split) reduce-scatters
-    the sum once after the loop under the step's collective options (`memory.COLLECTIVES`' reduce-scatter
-    code motion), where XLA's default reduce-scattered it every trip inside the loop (row 19914: a looped
-    block's every pass reduce-scattered its weights' gradients, twice a K=1 step's)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from sharded import between_devices
-
-    from dew.telemetry.trace import collective
-    from dew.training.memory import COLLECTIVES
-
-    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
-
-    def summed(rows, weight):
-        def trip(carry, row):
-            return carry + jax.grad(lambda held: jnp.sum(jnp.tanh(row @ held)))(weight), None
-        return jax.lax.scan(trip, jnp.zeros_like(weight), rows)[0]
-
-    split, rowed = NamedSharding(mesh, P("fsdp", None)), NamedSharding(mesh, P(None, "fsdp", None))
-    lowered = jax.jit(summed, in_shardings=(rowed, split), out_shardings=split).lower(
-        jax.ShapeDtypeStruct((4, 16, 256), jnp.float32), jax.ShapeDtypeStruct((256, 512), jnp.float32))
-
-    def looped(options) -> list:
-        return [(op.op, op.runs) for op in between_devices(lowered.compile(options))
-                if collective(op.op) in ("all-reduce", "reduce-scatter") and op.runs > 1]
-
-    assert looped({}) and not looped(dict(COLLECTIVES)), (looped({}), looped(dict(COLLECTIVES)))
 
 
 
@@ -690,6 +698,8 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ahead_mod, "tpu_compiler_identity", probed_identity)
         tpu_built_a = BuildTarget.of(tpu_devices)
+        # Its programs load onto the TPUs whatever backend the process lists first (row 20109).
+        assert tpu_built_a.own_backend == "tpu"
         assert tpu_built_a.tpu_compiler == "libtpu:build-a"
         probes = 0
         key_a = pretrace_key_for(
@@ -1726,7 +1736,7 @@ model = models.build(
 mesh = MeshSpec(fsdp=2).build(compile_only_gpus(sys.argv[1], 2, 2**36))
 trainer = Trainer(LMObjective(model, 512), optax.adam(1e-3), key=jax.random.key(0), mesh=mesh,
                   advanced=TrainerAdvanced(layout=Layout(min_shard=256)))
-with routes() as taken, chosen(attention="template"):
+with routes() as taken, chosen(attention="rime"):
     ahead = compile_ahead(trainer, token_rows(1024, 8, 513))
 print(json.dumps({"kernels": sorted({(route.choice, route.kernel) for route in taken})}))
 """
@@ -1749,31 +1759,31 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     6be12fce5b1; the algebra's masks, b520fda9c59)."""
     found = process_support.fresh(EVERY_TEMPLATE_AHEAD, generation, platforms="cpu")
     kernels = {tuple(kernel) for kernel in found["kernels"]}
-    assert {("attention", "template"), ("gated_delta_rule", "mosaic_gpu")} <= kernels, kernels
+    assert {("attention", "rime"), ("gated_delta_rule", "mosaic_gpu")} <= kernels, kernels
 
 
 @pytest.mark.usefixtures("libtpu_shared")
 @pytest.mark.parametrize("generation", gate_generations(
     scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
 def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs(generation):
-    """A training step compiled ahead for a compile-only GPU of `generation` on this host, which has no GPU
-    attached: its attention the route the GPU takes (FlashAttention where the cell declares it, its FFI
-    targets lowered for the target the wheel is told, `attention_kernels.flash_target`), and the template's
-    where it is named, lowered here, where a kernel this host could not lower would refuse the step
+    """A bf16 training step, its heads 64 wide, compiled ahead for a compile-only GPU of `generation` on this
+    host, which has no GPU attached: its attention the route the GPU takes (FlashAttention where the cell
+    declares it, its FFI targets lowered for the target the wheel is told, `attention_kernels.flash_target`),
+    and Rime's where it is named, lowered here, where a kernel this host could not lower would refuse the step
     (`selection.Unlowerable`; row 4616: every compile ahead's attention once ran as XLA's, and each GPU job
-    compiled its own step at run time). A generation whose own route is the template's compiles that step
-    once: named, it is the same program."""
+    compiled its own step at run time). A generation whose own route is Rime's compiles that step once:
+    named, it is the same program."""
     from dew.nn.kernels.generation import routes
     from dew.training.ahead import compile_ahead
 
     def attention(*named: str) -> set[str]:
-        trainer = fine_tune(MeshSpec().build(gpus(generation)))
+        trainer = fine_tune(MeshSpec().build(gpus(generation)), width=256, dtype="bfloat16")
         with routes() as taken, attended(attention=named[0]) if named else contextlib.nullcontext():
             compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
         return {route.kernel for route in taken if route.choice == "attention"}
 
-    if attention() != {"template"}:
-        assert attention("template") == {"template"}
+    if attention() != {"rime"}:
+        assert attention("rime") == {"rime"}
 
 
 @pytest.mark.usefixtures("libtpu_shared")

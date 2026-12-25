@@ -61,6 +61,7 @@ from dew.training.ladder import Ladder, Rung, Tiled, predicted_short, priced
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
+    MEMORY_STATS,
     CodeBounded,
     LiveProfile,
     LiveSet,
@@ -380,9 +381,8 @@ class PlanRefused(RuntimeError):
         said = ""
         if read:
             tightest = min(read, key=placeable)
-            names = ('bytes_limit', 'bytes_in_use', 'largest_free_block_bytes', 'pool_bytes')
             said = " Its tightest device's allocator: " + ", ".join(
-                f"{name} {tightest[name] / gib:.2f} GiB" for name in names if name in tightest) + "."
+                f"{name} {tightest[name] / gib:.2f} GiB" for name in MEMORY_STATS if name in tightest) + "."
         for split, over in sorted(self.alone.items()):
             said += (f" At a split of {split}, its arguments alone (its state"
                      f"{' and what its update window keeps' if split > 1 else ''}, at no temporary, narrow "
@@ -2295,9 +2295,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # place its fit. A walk keeps what a measured miss of the same place reads room for (`kept_walk`).
         # With the copy its block's gathered read is priced at (None where the place may not read it so),
         # which the quote held or not.
+        # The splits below its own this process priced it short at (`below`), which its walk asks none of.
         self.jump = {"jumped": jump not in self.asked, "rung": self.current(), "split": candidates[index],
                      "priced_at": priced_at, "short": short, "freed": frees, "copy": copy, "closest": closest,
-                     **missed}
+                     "short_at": [candidates[at_split] for at_split in below], **missed}
         self.at(start)
         if jump in self.asked:
             self.jump["why"] = "asked already"

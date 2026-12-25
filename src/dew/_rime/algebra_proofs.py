@@ -113,9 +113,15 @@ def equation_terms(primitive: jcore.Primitive, params: Mapping) -> EquationTerms
         tuple(int(axis) for axis in params.get("axes", ())), contracted, batched, params.get("precision"))
 
 
+def _axes(equation: jcore.JaxprEqn) -> list[int]:
+    """The axes a reduction's equation reduces (`equation_terms`' reading of them)."""
+    return list(equation_terms(equation.primitive, equation.params).axes)
+
+
 def _reduced(equation: jcore.JaxprEqn) -> int:
+    """The count of elements a reduction's equation sums or takes the most of in each output element."""
     shape = _shape_of(equation.invars[0])
-    return math.prod(shape[axis] for axis in equation.params["axes"])
+    return math.prod(shape[axis] for axis in _axes(equation))
 
 
 def _host_array(value) -> np.ndarray | None:
@@ -357,7 +363,7 @@ class _NormTrack(_TrackAdapter[_rime.NormTrack]):
                     vid(invars[0]),
                     vid(out),
                     len(_shape_of(invars[0])),
-                    [int(ax) for ax in equation.params["axes"]],
+                    _axes(equation),
                     int(jnp.finfo(out_aval.dtype).minexp),
                 )
             return None
@@ -460,7 +466,7 @@ class _SoftmaxTrack(_TrackAdapter[_rime.SoftmaxTrack]):
                     vid(invars[0]),
                     vid(out),
                     len(_shape_of(invars[0])),
-                    [int(ax) for ax in equation.params["axes"]],
+                    _axes(equation),
                 )
             return bound, proved
         if prim is jax.lax.max_p and len(invars) == 2:
@@ -507,7 +513,7 @@ class _SoftmaxTrack(_TrackAdapter[_rime.SoftmaxTrack]):
         ):
             return self._inner.step_reduce_sum(
                 vid(invars[0]),
-                [int(ax) for ax in equation.params["axes"]],
+                _axes(equation),
                 _dtype_name(out_aval.dtype),
                 bound,
                 proved,

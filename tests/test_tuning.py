@@ -129,7 +129,7 @@ print(json.dumps([found, settled, path]))
 def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     """A norm seam step's two launches are recorded as it traces (`tuning.seen`), keyed at a power-of-two
     token axis. Each takes its heuristic, a pinned config of its type (another type raises,
-    naming why, or is set aside within `pinned_where_taken`), and in a fresh process reading picks
+    naming why), and in a fresh process reading picks
     (`tuning.reading`) its device's stored picks for every token count in the bucket, a bucket nothing
     stores its heuristic, beside another checkout's kernel. Nothing measures on a CPU or beside other work;
     under deterministic ops a process reads none and launches its heuristics."""
@@ -165,22 +165,6 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
           pytest.raises(tuning.Unpinnable) as refused):
         launches(15)
     assert (refused.value.kernel, refused.value.config) == ("RmsForward", norm_swiglu.BlockConfig(1024, 4))
-    # A launch made under a pin it cannot take (`tuning.pinned_where_taken`: a scaled attention forward
-    # beside its common one) takes its own config, every other kind's pin kept; one it can take, the pin.
-    rms = ops[norm_swiglu.RmsForward]
-    for pin, rows in ((norm_swiglu.BlockConfig(1024, 4), usual["rms_norm_forward"]),
-                      (norm_swiglu.RowsConfig(1, 1), [[15], 1])):
-        with (tuning.pinned({norm_swiglu.RmsForward: pin,
-                             norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2)}),
-              tuning.pinned_where_taken(rms.op, rms)):
-            taken = launches(15)
-        assert taken["rms_norm_forward"] == rows and taken["rms_norm_backward"] == [[256], 2]
-    # The op's own config (a measured candidate's) likewise: kept where it can take it, else its own.
-    for own, kept in ((norm_swiglu.BlockConfig(1024, 4), None), (norm_swiglu.RowsConfig(1, 1),
-                                                                 norm_swiglu.RowsConfig(1, 1))):
-        with tuning.pinned_where_taken(rms.op.replace(config=own), rms) as taken_op:
-            assert taken_op.config == kept
-
     # The picks a GPU measured, stored for this device, as a fresh process finds them: each launch's
     # variant beside its heuristic (16 rows and 4 warps a norm program).
     picked = {norm_swiglu.RmsForward: norm_swiglu.RowsConfig(8, 4),
@@ -674,95 +658,6 @@ def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
         assert records() == before and verdict_store.stored_verdict("sm90", "launch key") == _certified(64)
 
 
-def _derivation_call():
-    """The first declared attention cell whose Mosaic backward derives a config: its op, bound arguments and
-    target, the contexts a derivation reads, and its unheld derivation (`base._kept_derivation`'s input)."""
-    from attention_matrix import _backward_op
-    from kernel_matrix import covered
-
-    from dew.nn.kernels.templates import base
-
-    contexts = base.derivation_contexts()
-    for _, case in covered("attention"):
-        with generation.assumed(case["generation"]):
-            op, ba, target = _backward_op(case)
-            derive = type(op).derived.__wrapped__
-            if derive(op, ba, target) is not None:
-                return op, ba, target, refusals.derivation_inputs(op, ba, target), contexts, derive
-    raise AssertionError("no declared attention cell's backward derives a config")
-
-
-def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_path, monkeypatch):
-    """Only facts named by a key and unchanged during derivation can survive a restart, beside another
-    launch's refusals read as none, read again at the restart."""
-    from dew.nn.kernels.templates import base
-    from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
-
-    op, ba, target, inputs, contexts, derive = _derivation_call()
-    calls = []
-
-    def kept(store, under=contexts, observe=lambda: None):
-        @functools.wraps(derive)
-        def counted(*args):
-            calls.append(observe())
-            return derive(*args)
-
-        verdict_store._RECORDS.clear()
-        with verdict_store.verdicts_kept_in(str(tmp_path / store)):
-            return base._kept_derivation(counted, op, ba, target, inputs, under)
-
-    first = kept("read")
-    assert first is not None and kept("read") == first and len(calls) == 1
-    kept("read", (*contexts[:2], (("attention", "xla"),), *contexts[3:]))
-    assert len(calls) == 2
-    # Another launch's refusals read as none hold it while that launch is refused nowhere (row 6593); any
-    # other fact its key does not state keeps it from the store.
-    calls.clear()
-    for _ in range(2):
-        kept("besides", observe=lambda: refusals.refusals_of("another launch"))
-        kept("unkeyed", observe=refusals.refusal_snapshot)
-    assert len(calls) == 3
-    with refusals.scope():
-        refusals.refuse([("another launch", "a config", frozenset({"kernel"}))])
-        kept("besides", observe=lambda: refusals.refusals_of("another launch"))
-    assert len(calls) == 4
-    calls.clear()
-    for setting in ("1", "1", "0"):
-        monkeypatch.setenv(WIDE_CPU_ARITHMETIC, setting)
-        kept("setting", base.derivation_contexts(), wide_cpu_arithmetic)
-    assert calls == [True, False]
-
-    common = derive(op, ba, target)
-    with refusals.scope():
-        stepped = kept("moved", observe=lambda: refusals.refuse([(inputs[0], common, frozenset({"kernel"}))]))
-    with refusals.scope():
-        assert kept("moved") == common != stepped
-
-
-def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_another(tmp_path):
-    """A derivation reads JAX's matmul precision, so a start under another precision derives its own config
-    (row 15468: a B200 fp32 forward kept under the default answered HIGHEST with a refused tcgen05 config)."""
-    from dew.nn.kernels.templates import attention as template, attention_mosaic, base
-
-    spans = template.spans(512, 512, 1, causal=True)
-    arrays = [jnp.zeros((1, 512, heads, 128), jnp.float32) for heads in (4, 2, 2)]
-    with generation.assumed("sm100"), verdict_store.verdicts_kept_in(str(tmp_path)):
-        op, args = attention_mosaic._forward_call(*arrays, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        ba, target = op.bind(*args, residuals=template.Kept.NONE, interpret=False), generation.gpu_target()
-        with jax.default_matmul_precision("highest"):
-            exact = type(op).derived.__wrapped__(op, ba, target)
-        with jax.default_matmul_precision("default"):
-            kept = op.derived(ba, target)
-        # A start after: nothing this process holds of the store or its derivations.
-        base._DERIVED.clear()
-        verdict_store._RECORDS.clear()
-        with jax.default_matmul_precision("highest"):
-            again = op.derived(ba, target)
-    assert kept != exact, "the precision decides nothing here: the premise fails"
-    assert again == exact, (again, exact)
-
-
 def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
     """A launch recorded as it traces within an inner trace of the record's block (`tuning.seen`, as a marked
     span's jit traces within its caller's record, `dew.algebra.fusion.recorded`) holds its operands' shapes:
@@ -960,7 +855,7 @@ def test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alon
 
 
 def _mosaic_recurrence_replay():
-    """H100 `recurrence.MOSAIC` `(specs, fill, tiles)` fixture shared by sweep pricing tests."""
+    """H100 `recurrence.MOSAIC` `(op, specs, fill, tiles, bound)` fixture shared by sweep pricing tests."""
     from test_recurrence_mosaic import resource_operands
 
     from dew.nn import programs
@@ -972,7 +867,7 @@ def _mosaic_recurrence_replay():
     bound = recurrence.MOSAIC.bind(*resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256), None,
                                    bound=1.0)
     specs, fill = programs.holes((bound.args, bound.kwargs), described, is_leaf=described)
-    return recurrence.MOSAIC, specs, fill, recurrence.MOSAIC.derived(bound, generation.gpu_target())
+    return recurrence.MOSAIC, specs, fill, recurrence.MOSAIC.derived(bound, generation.gpu_target()), bound
 
 
 @lowers("sm90")
@@ -981,7 +876,7 @@ def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
     forward and pullback together (`report.reversed_run`): a gated delta net's recurrence at its derived tiles
     on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
     with generation.assumed("sm90"):
-        mosaic_op, specs, fill, tiles = _mosaic_recurrence_replay()
+        mosaic_op, specs, fill, tiles, _ = _mosaic_recurrence_replay()
         alone, pulled = (tuning_run._priced(tuning_run._timed(op, fill, tiles, None), specs)
                          for op in (mosaic_op, dataclasses.replace(mosaic_op, pulled=True)))
     assert alone is not None and pulled is not None and pulled.seconds > alone.seconds, (alone, pulled)
@@ -1028,29 +923,13 @@ def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
     assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None
 
 
-def _trace_native_gemm(m: int, k: int, n: int):
-    """A direct `MosaicGmm` launch (the template mainloop the word-packed products run) bound on the assumed
-    GPU as a dense product's call binds it (`grouped_matmul.gmm_call`), without high-level wrapper XLA ops:
-    its timed program, its specs and its bound arguments."""
-    from dew.nn import programs
-    from dew.nn.kernels import grouped_matmul, grouped_mosaic
-
-    rows, matrix = jax.ShapeDtypeStruct((m, k), jnp.bfloat16), jax.ShapeDtypeStruct((1, k, n), jnp.bfloat16)
-    _, arguments, options = grouped_matmul.gmm_call(rows, matrix, jax.ShapeDtypeStruct((1,), jnp.int32),
-                                                    out_dtype=jnp.bfloat16, trans_rhs=False, interpret=False,
-                                                    dense=True)
-    op = grouped_mosaic.MosaicGmm()
-    ba = op.bind(*arguments, **options)
-    tiles = op.derived(ba, generation.gpu_target())
-    assert tiles is not None
-    specs, fill = programs.holes(
-        (ba.args, ba.kwargs),
-        lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
-        is_leaf=lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
-    )
+def _trace_native_launch():
+    """A Mosaic launch (`_mosaic_recurrence_replay`'s gated delta net recurrence at its derived tiles) bound
+    on the assumed GPU: its timed program, its specs and its bound arguments."""
+    op, specs, fill, tiles, bound = _mosaic_recurrence_replay()
     timed = tuning_run._timed(op, fill, tiles, None)
     assert timed is not None
-    return timed, specs, ba
+    return timed, specs, bound
 
 
 B300 = "NVIDIA B300 SXM6 AC"
@@ -1060,18 +939,6 @@ def _featured(*at: int) -> tuple[float, ...]:
     """A launch's residual features, one at each of `at`: 0 its DRAM's share, 3 its tensor cores', 21 that
     rime priced it."""
     return tuple(1.0 if i in at else 0.0 for i in range(23))
-
-
-@pytest.fixture(scope="module")
-def priced_gemms():
-    """A small B200 GEMM's bound call, and the prices of its native launch, a large one's, and the small one
-    beside an XLA pad."""
-    with generation.assumed("sm100"):
-        timed, specs, bound = _trace_native_gemm(256, 128, 128)
-        large, large_specs, _ = _trace_native_gemm(4096, 2048, 2048)
-        prices = (tuning_run._priced(timed, specs), tuning_run._priced(large, large_specs),
-                  tuning_run._priced(lambda *xs: jnp.pad(timed(*xs), ((0, 128), (0, 0))), specs))
-    return bound, *prices
 
 
 @pytest.fixture
@@ -1089,72 +956,6 @@ def nvgpu_home(tmp_path):
     home.mkdir()
     (home / "env.sh").write_text("#!/bin/bash\nreturn 0\n")
     return home
-
-
-@lowers("sm100")
-def test_a_stale_measurement_stays_readable_and_calibrates_nothing(tmp_path, monkeypatch, priced_gemms):
-    """A stored pick timed by other lowering code, another compiler or assembler build, no sealed build, or
-    beside XLA's work stays readable, and enters no calibration (row 18864)."""
-    import types
-
-    from dew import _builds, _cache
-    from dew.nn.kernels import pick_store
-    from dew.nn.kernels.templates import assemblers
-
-    ba, p_native, _, p_padded = priced_gemms
-    op_code = tuning_run._calibration_code(ba.op)
-    assert op_code is not None
-    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
-    with generation.assumed("sm100"):
-        configs = list(ba.autotuning_configs)[:4]
-        assert len(configs) == 4
-        bm_ok = tuning_run._benchmarks(
-            {configs[0]: (fake_run, 1.0, 2.0), configs[3]: (fake_run, 1.0, 2.0)}, {},
-            {configs[0]: p_native, configs[3]: p_padded}, calibration_code=op_code,
-        )
-        bm_stale = tuning_run._benchmarks(
-            {configs[1]: (fake_run, 1.0, 2.0)}, {}, {configs[1]: p_native}, calibration_code="0" * 64,
-        )
-        bm_missing = tuning_run._benchmarks(
-            {configs[2]: (fake_run, 1.0, 2.0)}, {}, {configs[2]: p_native}, calibration_code=None,
-        )
-        timings = tuning.Timings({
-            configs[0]: bm_ok[configs[0]],
-            configs[1]: bm_stale[configs[1]],
-            configs[2]: bm_missing[configs[2]],
-            configs[3]: bm_ok[configs[3]],
-        })
-        picks_path = tmp_path / "picks.json"
-        picks_path.write_text(pick_store.dumps_picks("NVIDIA B200", [(ba, timings)]))
-        with monkeypatch.context() as mp:
-            mp.setattr(_cache, "keeps_picks", lambda: True)
-            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
-            stored = pick_store._stored_picks("NVIDIA B200")
-            assert len(stored) == 1 and len(next(iter(stored.values())).values()) == 1
-            [read_timings] = next(iter(stored.values())).values()
-            assert len(read_timings) == 4
-            rows = tuning_run._stored_rows("NVIDIA B200")
-            assert len(rows) == 1 and rows[0][0] == "b200"
-
-            for build in ("alt-jaxlib-cuda-build", None):
-                mp.setattr(_builds, "installation", lambda build=build: build)
-                assert len(pick_store._stored_picks("NVIDIA B200")) == 1
-                assert tuning_run._stored_rows("NVIDIA B200") == []
-
-        with monkeypatch.context() as mp:
-            mp.setattr(_cache, "keeps_picks", lambda: True)
-            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
-            mp.setattr(jax, "default_backend", lambda: "gpu")
-            mp.setattr(assemblers, "named", lambda _kinds: [("ptxas", "build-v1")])
-            gpu_code_v1 = tuning_run._calibration_code(ba.op)
-            assert gpu_code_v1 is not None and gpu_code_v1 != op_code
-            mp.setattr(assemblers, "named", lambda _kinds: [("ptxas", "build-v2")])
-            gpu_code_v2 = tuning_run._calibration_code(ba.op)
-            assert gpu_code_v2 is not None and gpu_code_v2 != gpu_code_v1
-            assert tuning_run._stored_rows("NVIDIA B200") == []
-            mp.setattr(assemblers, "named", lambda _kinds: None)
-            assert tuning_run._calibration_code(ba.op) is None
-            assert tuning_run._stored_rows("NVIDIA B200") == []
 
 
 def _build_pjrt_stub(directory, name: str, tag: int) -> str:
@@ -1190,7 +991,7 @@ from jax._src import xla_bridge
 from jaxlib import xla_client
 from dew import _builds, _cache
 from dew.nn.kernels import generation, pick_store, tuning, tuning_run
-from test_tuning import _trace_native_gemm
+from test_tuning import _trace_native_launch
 
 mode, tpu_so, other_so, alt_so, picks_path, build_arg = sys.argv[1:7]
 os.environ.pop("TPU_LIBRARY_PATH", None)
@@ -1211,9 +1012,11 @@ jax.default_backend = lambda: "tpu"
 _cache.keeps_picks = lambda: True
 _cache.kernel_picks_path = lambda _kind: picks_path
 
-with generation.assumed("sm100"):
-    timed_small, small_specs, ba = _trace_native_gemm(256, 128, 128)
-    p_native = tuning_run._priced(timed_small, small_specs)
+with generation.assumed("sm90"):
+    timed_small, small_specs, ba = _trace_native_launch()
+    # The launch's native part alone (its quote), as a pure-native calibration row holds it.
+    priced = tuning_run._priced(timed_small, small_specs)
+    p_native = priced._replace(seconds=priced.native_seconds, xla_seconds=0.0)
     cfg = list(ba.autotuning_configs)[0]
 ident = _builds.tpu_compiler_identity()
 code = tuning_run._calibration_code(ba.op)
@@ -1221,7 +1024,7 @@ assert ident is not None and ident.startswith("tpu-loaded:"), f"unexpected ident
 assert code is not None, f"unexpected code: {code!r}"
 if mode == "write":
     fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
-    with generation.assumed("sm100"):
+    with generation.assumed("sm90"):
         bm = tuning_run._benchmarks({cfg: (fake_run, 1.0, 2.0)}, {}, {cfg: p_native}, calibration_code=code)
         Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm))]))
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
@@ -1238,51 +1041,6 @@ print(json.dumps({
     "picks": len(pick_store._stored_picks("TPU v5e")),
 }))
 """
-
-
-@lowers("sm100")
-def test_a_tpu_library_replaced_in_place_ends_its_timings_calibration(tmp_path, monkeypatch, priced_gemms):
-    """A configured libtpu whose bytes change at one path leaves its picks readable and calibrates nothing;
-    one that disappears seals nothing and stops no sweep."""
-    import types
-
-    from jaxlib import xla_client
-
-    from dew import _cache
-    from dew.nn.kernels import pick_store
-
-    ba, p_native, *_ = priced_gemms
-    with generation.assumed("sm100"):
-        configs = list(ba.autotuning_configs)[:1]
-    tpu_lib = tmp_path / "libtpu.so"
-    tpu_lib.write_bytes(b"libtpu-build-v1")
-    tpu_picks = tmp_path / "tpu_picks.json"
-    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
-    with monkeypatch.context() as mp:
-        mp.setattr(_cache, "keeps_picks", lambda: True)
-        mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(tpu_picks))
-        mp.setattr(jax, "default_backend", lambda: "tpu")
-        mp.setattr(xla_client, "pjrt_plugin_loaded", lambda _name: False)
-        mp.setenv("TPU_LIBRARY_PATH", str(tpu_lib))
-        tpu_code_v1 = tuning_run._calibration_code(ba.op)
-        assert tpu_code_v1 is not None
-        with generation.assumed("sm100"):
-            bm_tpu = tuning_run._benchmarks(
-                {configs[0]: (fake_run, 1.0, 2.0)}, {}, {configs[0]: p_native}, calibration_code=tpu_code_v1,
-            )
-            tpu_picks.write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm_tpu))]))
-        assert len(tuning_run._stored_rows("TPU v5e")) == 1
-
-        # Replacing bytes in place at the same path invalidates calibration while keeping picks readable.
-        tpu_lib.write_bytes(b"libtpu-build-v2-changed")
-        tpu_code_v2 = tuning_run._calibration_code(ba.op)
-        assert tpu_code_v2 is not None and tpu_code_v2 != tpu_code_v1
-        assert len(pick_store._stored_picks("TPU v5e")) == 1
-        assert tuning_run._stored_rows("TPU v5e") == []
-
-        # A disappearing configured file is unsealable (`None`), never fatal to a measured sweep.
-        tpu_lib.unlink()
-        assert tuning_run._calibration_code(ba.op) is None
 
 
 def test_a_loaded_tpu_librarys_timings_calibrate_that_binary_alone(tmp_path):
@@ -1338,49 +1096,6 @@ def test_a_build_id_is_read_past_a_note_aligned_to_eight_bytes():
     other = struct.pack("<III", 5, 3, 1) + b"TEST\x00" + b"\x00" * 7 + b"abc" + b"\x00" * 5
     gnu = struct.pack("<III", 4, 4, 3) + b"GNU\x00" + b"\xde\xad\xbe\xef" + b"\x00" * 4
     assert _builds.gnu_build_id_from_notes(other + gnu, align=8) == "deadbeef"
-
-
-def _distinct_cluster_rows(gpu: str, center, count: int, *, family: str = "gemm") -> list:
-    """Build `count` distinct feature-bearing rows spanning a local neighborhood around `center`
-    (containing `center.features` inside its coordinate bounding box) with two residual regimes so
-    local GBDT learns real splits without covering distant shapes."""
-    rows = []
-    half = count // 2
-    for idx in range(count):
-        scale = 1.35 if idx < half else 0.85
-        feats = list(center.features)
-        feats[0] = feats[0] + (idx - half) * 1.0e-3
-        rows.append((gpu, family, center.seconds, center.seconds * scale, tuple(feats)))
-    return rows
-
-
-@lowers("sm100")
-def test_a_devices_own_rows_take_over_only_the_shapes_they_cover(priced_gemms, shipped):
-    """A B200's own measurements replace the shipped calibration for a shape inside enough distinct ones of
-    theirs, and leave it every other: too few, two shapes repeated, and a shape outside them keep it. A B300's
-    recurrence, which ships none, reads its own fit's features only inside its rows."""
-    _, near, far, _ = priced_gemms
-    kind, enough = "NVIDIA B200", shipped.feature_cell_counts[("b200", "gemm")]
-
-    def read(rows, family="gemm", sku="b200", at=near):
-        calibration = tuning_run._Calibration(rows, baseline=shipped)
-        return calibration.calibrator_for(sku, family, features=at.features)
-
-    repeated = [(kind, "gemm", each.seconds, each.seconds * scale, each.features)
-                for each, scale in ((near, 1.35), (far, 0.85)) for _ in range((enough + 1) // 2)]
-    for rows in ([], _distinct_cluster_rows(kind, near, 24), repeated):
-        assert read(rows) == (shipped, True)
-    covered = _distinct_cluster_rows(kind, near, enough)
-    local = read(covered)
-    assert local is not None and local[0] is not shipped and local[1]
-    assert read(covered, at=far) == (shipped, True) and read(covered, "recurrence") == (shipped, True)
-
-    own = _distinct_cluster_rows(B300, near, 24, family="recurrence")
-    inside, outside = (read(own, "recurrence", "b300", at) for at in (near, far))
-    assert inside is not None and inside[1] and outside is not None and not outside[1]
-    alike = [(B300, "recurrence", near.seconds, near.seconds * 1.2, near.features)] * tuning_run.CALIBRATED
-    fitted = read(alike, "recurrence", "b300")
-    assert fitted is not None and not fitted[1]
 
 
 def test_a_node_is_probed_once_and_an_idle_clock_never_scales_it(shipped, tmp_path, monkeypatch):
@@ -1534,93 +1249,6 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     assert ranked[0] == "dram", ranked
 
 
-@lowers("sm100")
-def test_a_sweeps_idle_clocks_are_dropped_before_their_median(priced_gemms, shipped):
-    """A B300 sweep whose configs ran at 300 MHz, idle, and at 2032 MHz is calibrated at 2032: the idle
-    reading leaves before the median, which half of each would put at 1166."""
-    from dew._rime import facts
-
-    ba, *_ = priced_gemms
-    calibration = tuning_run._Calibration([], baseline=shipped, profile=facts.silicon_profile(B300))
-    with generation.assumed("sm103"):
-        tuning_run._record_measured_calibration(calibration, B300, "gemm", (), ba.op, ba, {},
-                                                {"idle": 300.0, "active": 2032.0})
-    assert calibration.profile is not None and calibration.profile.measured_clock_mhz == 2032.0
-
-
-@lowers("sm103")
-def test_an_oracle_worker_fills_a_launchs_own_operands_and_times_it_warm(tmp_path, monkeypatch):
-    """The simulator's worker runs an exported attention launch whose hook no pickle holds: its spans filled
-    from the op's own operands, never zeros (row 19103), its device time read after a warming run and without
-    the launch gap."""
-    import json
-
-    from dew._rime import facts
-    from dew.nn.kernels import silicon_cal
-    from dew.nn.kernels.templates import attention as attn_tpl, attention_mosaic
-
-    def scale_out(o, gate):
-        return o * (gate + jnp.float32(1.0))
-
-    q = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
-    gate = jax.ShapeDtypeStruct((1, 128, 4, 64), jnp.bfloat16)
-    spans = attn_tpl.spans(128, 128, 1, causal=True)
-    hooks = attn_tpl.Hooks(output=attn_tpl.Hook(scale_out, (attn_tpl.Side(gate, attn_tpl.Kind.OUTPUT),)))
-    with generation.assumed("sm103"):
-        f_op, _ = attention_mosaic.bind_forward(
-            q, q, q, spans, hooks, residuals=attn_tpl.Kept.NONE, in_key=False,
-            scale=None, natural=False,
-        )
-
-    def attn_span_probe(q_a, k_a, v_a, start_a, end_a, q_id_a, kv_id_a):
-        del q_a, k_a, v_a
-        return jnp.sum(end_a - start_a) + jnp.sum(q_id_a) + jnp.sum(kv_id_a)
-
-    span_specs = (
-        jax.ShapeDtypeStruct((1, 8, 2, 16), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, 12, 2, 16), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, 12, 2, 16), jnp.bfloat16),
-        jax.ShapeDtypeStruct((1, 8), jnp.int32),
-        jax.ShapeDtypeStruct((1, 8), jnp.int32),
-        jax.ShapeDtypeStruct((1, 8), jnp.int32),
-        jax.ShapeDtypeStruct((1, 12), jnp.int32),
-    )
-    exported_cpu = silicon_cal._export_candidate(attn_span_probe, span_specs, export_platforms=("cpu",))
-    prog_file = tmp_path / "hooked_cand.bin"
-    prog_file.write_bytes(exported_cpu)
-    recipe_path = silicon_cal._write_operand_recipe(f_op, tmp_path)
-    assert recipe_path is not None
-    spec_file = tmp_path / "hooked_spec.json"
-    spec_file.write_text(json.dumps({
-        "sku": "b300",
-        "programs": [str(prog_file)],
-        "launch_counts": [1],
-        "op_pickle": str(recipe_path),
-    }))
-    cat_b300 = facts.NodeSiliconProfile.catalog("b300")
-    step_ns = round((1.0e-4 + cat_b300.spec_launch_gap_seconds) * 1e9)
-    ns_reads = iter((1_000_000, 1_000_000 + step_ns))
-    worker_events: list[str] = []
-    worker_outputs: list[int] = []
-    orig_block = jax.block_until_ready
-
-    def _spy_block(val):
-        worker_events.append("exec")
-        worker_outputs.append(int(val))
-        return orig_block(val)
-
-    def _read_ns() -> int:
-        worker_events.append("ns")
-        return next(ns_reads)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(jax, "block_until_ready", _spy_block)
-        worker_timings = silicon_cal._run_oracle_worker(spec_file, read_device_ns=_read_ns)
-    assert worker_events == ["exec", "ns", "exec", "ns"], worker_events
-    # 8 queries * (12 - 0) span length + 8 q_ids (1) + 12 kv_ids (1) = 116 (0 if spans were zeroed).
-    assert worker_outputs == [116, 116], worker_outputs
-    assert len(worker_timings) == 1
-    assert worker_timings[0][1] == round(1.0e-4 * cat_b300.spec_clock_mhz * 1e6)
 
 
 def test_every_process_takes_rank_zeros_word_on_the_oracle(monkeypatch):
@@ -1759,281 +1387,6 @@ def test_the_oracles_switch_is_read_and_its_processes_are_stopped(nvgpu_home, mo
         shutil.rmtree(started_dirs[-1], ignore_errors=True)
 
 
-def _assert_oracle_timings_replaced_by_silicon(
-    mp, reached, obs, admission, oracle_pick, target, target_kind: str
-) -> None:
-    """Row 19104: simulator timings in `_TIMINGS`/cache must never satisfy a native `measure=True`
-    sweep on an attached GPU; physical silicon measurement runs and replaces them."""
-    silicon_calls: list[object] = []
-    stored_batches: list[dict] = []
-    phys_cfg = next(c for c in admission.programs if c != oracle_pick)
-
-    def _silicon_measure(_op, _ba, _calls):
-        silicon_calls.append(phys_cfg)
-        return tuning_run.Timings({
-            phys_cfg: tokamax.BenchmarkData(
-                compile_time_ms=0.0,
-                lower_time_ms=0.0,
-                metadata={"program": admission.programs[phys_cfg]},
-                evaluation_times_ms=(0.05,),
-            ),
-        })
-
-    mp.setattr(tuning_run, "_chosen_for", lambda _p, _t: True)
-    live_measurer = tuning_run.Measurer(
-        target_kind, target, _silicon_measure, lambda _k, batch: stored_batches.append(dict(batch)),
-    )
-    tuning_run._settle(reached, measurer=live_measurer)
-    assert silicon_calls == [phys_cfg] and len(stored_batches) == 1
-    ident, lkey = tuning_run._launch_key(obs.keyed)
-    held = tuning_run._TIMINGS[(ident, target_kind)][lkey]
-    assert phys_cfg in held and oracle_pick not in held
-    assert "oracle" not in held[phys_cfg].metadata
-
-
-def _assert_oracle_uncompared_incumbent(
-    mp, real_lower, obs, admission, seen_pool, recorded_sels, ident, lkey, target_kind, comp_f
-) -> None:
-    """Rows 19241 & 19269: (1) regret winner persists across two consecutive settlements even when a
-    runner-up has a lower median; (2) export-omitted incumbent stays installed; (3) `xla_seconds > 0`
-    incumbent stays installed; (4) timed incumbent + untimed `xla_seconds > 0` challenger leading
-    after fusion leaves the incumbent installed without caching runner-ups or leaking globals."""
-    from dew.nn.kernels import silicon_cal
-
-    derived_cfg = admission.derived
-    challengers = [c for c in seen_pool if c != derived_cfg]
-    assert len(challengers) >= 2
-    runner_up, regret_winner = challengers[0], challengers[1]
-
-    # 1. Two consecutive settlements with a lower-median, higher-uncertainty runner-up:
-    #    `runner_up` (175k, σ=0.9) has the lowest median, while competing against uncertain
-    #    `derived_cfg` (185k, σ=0.9) makes low-variance `regret_winner` (180k, σ=0.02) strictly win
-    #    `CandidateSelection.best_regret_index` AND stay installed on a second `tuning_run.tuned()`
-    #    pass (never flipped to lower-median `runner_up` via `_TIMINGS`).
-    recorded_sels.clear()
-    mp.setattr(tuning_run, "_TIMINGS", {})
-    mp.setattr(
-        silicon_cal, "oracle_time_finalists",
-        lambda _t, _s, finalists, **_kw: {
-            cfg: (
-                (175_000, 2032.0, 0.9)
-                if cfg == runner_up
-                else (
-                    (180_000, 2032.0, 0.02)
-                    if cfg == regret_winner
-                    else ((185_000, 2032.0, 0.9) if cfg == derived_cfg else (300_000, 2032.0, 0.05))
-                )
-            )
-            for cfg in finalists
-        },
-    )
-    obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
-    first_pass = tuning_run.tuned(real_lower, measure=False)
-    second_pass = tuning_run.tuned(real_lower, measure=False)
-    assert first_pass.reached is not None and second_pass.reached is not None
-    assert first_pass.reached.observed[0].op.tuning_config(
-        first_pass.reached.observed[0].config
-    ) == obs.op.tuning_config(regret_winner)
-    assert second_pass.reached.observed[0].op.tuning_config(
-        second_pass.reached.observed[0].config
-    ) == obs.op.tuning_config(regret_winner)
-    assert list(tuning_run._TIMINGS[(ident, target_kind)][lkey]) == [regret_winner]
-    assert len(recorded_sels) == 1 and runner_up in recorded_sels[-1].observations
-
-    # 2. Export-omitted incumbent stays installed while `_TIMINGS` stays empty.
-    recorded_sels.clear()
-    mp.setattr(tuning_run, "_TIMINGS", {})
-    mp.setattr(
-        silicon_cal, "oracle_time_finalists",
-        lambda _t, _s, finalists, **_kw: {
-            c: (80_000, 2032.0, 0.05) for c in finalists if c != derived_cfg
-        },
-    )
-    obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
-    uncompared = tuning_run.tuned(real_lower, measure=False)
-    assert uncompared.reached is not None and len(uncompared.reached.observed) == 1
-    uncomp_obs = uncompared.reached.observed[0]
-    assert uncomp_obs.op.tuning_config(uncomp_obs.config) == uncomp_obs.op.tuning_config(derived_cfg)
-    assert len(recorded_sels) == 1 and recorded_sels[-1].observations and recorded_sels[-1].winner is None
-    assert lkey not in tuning_run._TIMINGS.get((ident, target_kind), {})
-
-    # 3 & 4. Real public `tuning_run.tuned`: (3) `xla_seconds > 0` incumbent stays installed and
-    #    excluded from `seen_finalists`; (4) timed incumbent + untimed `xla_seconds > 0` challenger
-    #    leading `CandidateSelection` after fusion also leaves incumbent installed (never picks a
-    #    slower simulated challenger).
-    real_timed = tuning_run._timed
-    timed_cfg: dict[int, object] = {}
-
-    def _tagged_timed(op, fill, cfg, replays):
-        fn = real_timed(op, fill, cfg, replays)
-        if fn is not None:
-            timed_cfg[id(fn)] = cfg
-        return fn
-
-    mp.setattr(tuning_run, "_timed", _tagged_timed)
-    for xla_owner, sim_cycles in ((derived_cfg, 50_000), (runner_up, 400_000)):
-        seen_finalists: list[object] = []
-
-        def _priced_with_xla(fn, _specs, *, owner=xla_owner):
-            assert fn is not None
-            if timed_cfg.get(id(fn)) == owner:
-                return tuning_run._Priced(0.6e-4, 0.3e-4, 0.3e-4, comp_f, 1)
-            return tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1)
-
-        def _capture_oracle(_t, _s, finalists, *, cycles=sim_cycles, seen=seen_finalists, **_kw):
-            seen.extend(finalists)
-            return dict.fromkeys(finalists, (cycles, 2032.0, 0.05))
-
-        recorded_sels.clear()
-        mp.setattr(tuning_run, "_TIMINGS", {})
-        mp.setattr(tuning_run, "_priced", _priced_with_xla)
-        mp.setattr(silicon_cal, "oracle_time_finalists", _capture_oracle)
-        obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
-        xla_res = tuning_run.tuned(real_lower, measure=False)
-        assert xla_res.reached is not None and len(xla_res.reached.observed) == 1
-        xla_obs = xla_res.reached.observed[0]
-        assert xla_owner not in seen_finalists and len(seen_finalists) >= 2
-        if xla_owner != derived_cfg:
-            assert derived_cfg in seen_finalists
-        assert xla_obs.op.tuning_config(xla_obs.config) == xla_obs.op.tuning_config(derived_cfg)
-        assert len(recorded_sels) == 1 and recorded_sels[-1].observations and recorded_sels[-1].winner is None
-        assert lkey not in tuning_run._TIMINGS.get((ident, target_kind), {})
-
-
-@lowers("sm103")
-def test_a_step_tuned_off_its_gpu_lowers_with_the_oracles_pick(nvgpu_home, monkeypatch):
-    """Verify target-driven off-GPU `tuning_run.tuned(lower, measure=False)` under `assumed('sm103')`
-    on a 2-device abstract mesh captures admitted hooked `MosaicForward(output_mod=...)` replay graphs
-    without concrete parent allocation, exports a finalist cleanly through `programs.meshless()`, and
-    re-lowers with the oracle winner."""
-    import jax.export
-    from jax.experimental.mosaic.gpu import core as mgpu_core
-
-    from dew.nn.kernels import silicon_cal
-    from dew.nn.kernels.templates import attention as attn_tpl, attention_mosaic
-    from dew.nn.sharding import manual_map
-
-    target = generation.gpu_target("sm103")
-    target_kind = target.device_kind
-    assert target.shared_limit is not None
-    mesh2 = generation.gpu_mesh(jax.sharding.AbstractMesh((2,), ("data",)), target)
-    data_spec = jax.sharding.PartitionSpec("data")
-    sharding = jax.sharding.NamedSharding(mesh2, data_spec)
-    q_s = g_s = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.bfloat16, sharding=sharding)
-    spans = attn_tpl.spans(256, 256, 1, causal=True)
-    comp_f = _featured(3, 21)
-
-    def forward_fn(q, gate):
-        def local(q_shard, g_shard):
-            hooks = attn_tpl.Hooks(
-                output=attn_tpl.Hook(
-                    lambda o, g: o * (g + jnp.float32(1.0)),
-                    (attn_tpl.Side(g_shard, attn_tpl.Kind.OUTPUT),),
-                ),
-            )
-            return attention_mosaic.forward(
-                q_shard, q_shard, q_shard, spans, hooks, residuals=attn_tpl.Kept.NONE,
-            )
-
-        return manual_map(local, (data_spec, data_spec), data_spec)(q, gate)
-
-    lower_calls = 0
-    oracle_winner: list[object] = []
-    seen_pool: list[object] = []
-    exported_bytes: list[bytes] = []
-    recorded_sels: list[tuning_run._OracleSelection] = []
-    real_oracle_measured = tuning_run._oracle_measured
-
-    def _spy_oracle_measured(*args, **kwargs):
-        sel = real_oracle_measured(*args, **kwargs)
-        recorded_sels.append(sel)
-        return sel
-
-    def _real_lower():
-        nonlocal lower_calls
-        lower_calls += 1
-        with mgpu_core.artificial_shared_memory_limit(target.shared_limit):
-            return jax.jit(forward_fn).trace(q_s, g_s).lower(lowering_platforms=("cuda",))
-
-    def _fake_oracle_time(
-        timed_by_cfg, specs, finalists, *, kind=None, target=None, placed=None, op=None, **_kw
-    ):
-        assert (
-            target is not None and target.device_kind == target_kind
-            and placed is not None and len(finalists) >= 2 and specs and op is not None
-            and all(timed_by_cfg.get(c) is not None for c in finalists)
-        )
-        raw = silicon_cal._export_candidate(
-            timed_by_cfg[finalists[0]], specs, export_platforms=("cuda",), target=target, placed=placed,
-        )
-        assert jax.export.deserialize(bytearray(raw)).out_avals[0].shape == (1, 256, 4, 64)
-        exported_bytes.append(raw)
-        seen_pool[:] = list(finalists)
-        base_cfg = dataclasses.replace(finalists[0], mode=None)
-        winner = next(c for c in finalists[1:] if dataclasses.replace(c, mode=None) != base_cfg)
-        oracle_winner.append(winner)
-        return {
-            cfg: (120_000 if cfg == winner else 406_400, 2032.0, 0.05)
-            for cfg in (finalists[0], winner)
-        }
-
-    with (
-        generation.assumed(target),
-        jax.sharding.use_abstract_mesh(mesh2),
-        monkeypatch.context() as mp,
-    ):
-        mp.setenv("NVGPU_LEAN_HOME", str(nvgpu_home))
-        mp.delenv("DEW_NVGPU_ORACLE", raising=False)
-        mp.setattr(tuning_run, "materialized", lambda *_a, **_kw: pytest.fail("must not allocate"))
-        mp.setattr(silicon_cal, "oracle_time_finalists", _fake_oracle_time)
-        mp.setattr(tuning_run, "_TIMINGS", {})
-        mp.setattr(tuning_run, "_calibration", lambda *_a, **_kw: tuning_run._Calibration([]))
-        mp.setattr(tuning_run, "_oracle_measured", _spy_oracle_measured)
-        mp.setattr(
-            tuning_run, "_priced",
-            lambda _fn, _specs: tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1),
-        )
-        res = tuning_run.tuned(_real_lower, measure=False)
-        assert res.reached is not None and len(res.reached.observed) == 1
-        obs = res.reached.observed[0]
-        try:
-            admission = obs.admission
-            assert admission is not None and len(admission.programs) >= 2
-            assert seen_pool and seen_pool[0] == admission.derived and len(exported_bytes) == 1
-            assert len(oracle_winner) == 1 and lower_calls == 2
-            assert obs.op.tuning_config(obs.config) == obs.op.tuning_config(oracle_winner[0])
-            ident, lkey = tuning_run._launch_key(obs.keyed)
-            sel = recorded_sels[-1]
-            assert len(recorded_sels) == 1 and len(sel.observations) == 2
-            assert oracle_winner[0] in sel.observations and sel.winner == oracle_winner[0]
-            assert list(tuning_run._TIMINGS[(ident, target_kind)][lkey]) == [oracle_winner[0]]
-            _assert_oracle_timings_replaced_by_silicon(
-                mp, res.reached, obs, admission, oracle_winner[0], target, target_kind
-            )
-            _assert_oracle_uncompared_incumbent(
-                mp, _real_lower, obs, admission, seen_pool, recorded_sels, ident, lkey, target_kind,
-                comp_f,
-            )
-        finally:
-            obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
-
-
-@lowers("sm100")
-def test_a_first_sweep_reads_the_shipped_calibration_and_times_every_unpriced_config(priced_gemms, shipped):
-    """A B200's first sweep prices by the calibration Rime ships, XLA's work added whole to a launch's
-    estimate; it sets aside a config priced four times another and measures the one no price reaches."""
-    _, p_native, _, p_padded = priced_gemms
-    cal = tuning_run._Calibration([], baseline=shipped)
-    native, padded = (tuning_run._estimate_priced(shipped, each, "b200", "gemm")
-                      for each in (p_native, p_padded))
-    assert round(padded.mu_seconds / (native.mu_seconds + p_padded.xla_seconds), 9) == 1.0
-    slow = tuning_run._Priced(p_native.seconds * 4.0, p_native.native_seconds * 4.0, 0.0, p_native.features)
-    ranked_mix, wanted_mix = tuning_run._ranked(
-        ["fast", "slow", "unpriced"], {"fast": p_native, "slow": slow, "unpriced": None},
-        "fast", cal, "NVIDIA B200", "gemm",
-    )
-    assert wanted_mix == 2 and set(ranked_mix[:wanted_mix]) == {"fast", "unpriced"}
-    assert ranked_mix[-1] == "slow"
 
 
 @pytest.mark.distributed

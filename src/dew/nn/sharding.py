@@ -901,6 +901,17 @@ def tied_at_layer() -> Iterator[None]:
         yield
 
 
+def widened_whole(weight: jax.Array | None) -> jax.Array | None:
+    """A weight a shard map reads whole on every shard, widened to at least fp32 before the map: each shard's
+    gradient of it a partial sum over the shard's rows or tokens, which the map's transpose adds over the
+    shards in fp32, the widening's transpose rounding their total once to the weight's own dtype, where a
+    narrow weight's partials each rounded before they added (a bf16 conv's taps and bias, a norm's scale).
+    The kernels in the map widen their loads of it as they would; None stays None."""
+    from dew.nn.precision import at_least_fp32  # it imports this module
+
+    return None if weight is None else weight.astype(at_least_fp32(weight.dtype))
+
+
 def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Sequence[jax.Array | None],
               whole: Collection[int] = (), out_specs=None, gathered: Mapping[int, jax.sharding.PartitionSpec]
               = types.MappingProxyType({}), heads: Mapping[int, int] = types.MappingProxyType({}),
@@ -1074,10 +1085,13 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     one copy, and a gradient reaching it through a product stays unreduced, each use's partial sum added
     as it lies, reduced over `axes` once where its transpose places it back as `spec` places it over the
     mesh's Explicit axes: the shard each device holds all-gathered whole in a map over the axes, whose
-    transpose reduce-scatters the partial sums back to it, never an all-reduce of the whole matrix. A
-    vector (a norm's scale, a bias), and a matrix not `reduced` (one a product with no operand the axes
-    split reads, which JAX types no reduced operand of), is held replicated over `axes`, so each of its uses
-    reduces its gradient as an Auto axis would. `dtype`, the narrower float a reduced matrix's every reader
+    transpose reduce-scatters the partial sums back to it, never an all-reduce of the whole matrix. A vector
+    reduced so (a norm's scale, its every read a row operation's weight, `rows_weighed_first`) is whole on
+    every device already where `spec` splits it over none of `axes`, its uses' partial sums reduced once
+    where it was typed (row 19914). A leaf not `reduced` (a matrix a product with no operand the axes split
+    reads, which JAX types no reduced operand of; a vector a read beside the rows meets outside a map) is
+    held replicated over `axes`, so each of its uses reduces its gradient as an Auto axis would. `dtype`,
+    the narrower float a reduced matrix's every reader
     computes it in where the caller knows one: its shards gathered in it (`narrowly`), the copy what those
     readers read and its partial sums still added and reduce-scattered in `x`'s dtype; `copy`, a step's copy
     of `x` in `dtype` (`dew.nn.copies`), gathered in its place (`narrowly`'s `copy`), so `x` itself never
@@ -1092,7 +1106,7 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     lying = kept_axes(aligned, explicit.__contains__)
     placed = jax.sharding.reshard(x, lying)
     kept = kept_axes(aligned, (explicit - dropped).__contains__)
-    if x.ndim < 2 or not reduced:
+    if not reduced:
         return jax.sharding.reshard(placed, kept)
     stacked = stacked_axes(mesh, dropped & explicit)
     if not stacked:

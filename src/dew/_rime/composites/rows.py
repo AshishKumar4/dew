@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from typing import Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -773,6 +774,18 @@ def _top_k_mask_decomp(*operands: jax.Array, top_k: int, emit_indices: bool,
     if emit_values:
         rets.append(sf[row_idx, idx_i32].astype(io_dtype))
     return rets[0] if len(rets) == 1 else tuple(rets)
+
+
+@overload
+def top_k_mask(scores: jax.Array, keep: jax.Array | None = None, *, top_k: int,
+               emit_indices: Literal[False] = False, emit_values: Literal[False] = False,
+               mask_output: bool = False, uses_pdl: bool = False) -> jax.Array: ...
+
+
+@overload
+def top_k_mask(scores: jax.Array, keep: jax.Array | None = None, *, top_k: int,
+               emit_indices: bool = False, emit_values: bool = False,
+               mask_output: bool = False, uses_pdl: bool = False) -> CompositeOut: ...
 
 
 def top_k_mask(scores: jax.Array, keep: jax.Array | None = None, *, top_k: int,

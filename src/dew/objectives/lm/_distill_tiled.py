@@ -20,17 +20,20 @@ from dew.nn.programs import narrower
 
 def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, columns,
                         precision: jax.lax.PrecisionLike, excluded, work, *, predict: bool,
-                        unit_temp: bool, differentiable: bool = False):
+                        differentiable: bool = False):
     """One vocabulary tile's logits and row terms `(target, peak, mass, rest, best)` with local argmax column
-    in `[0, tile_w)`: on plain bf16 GPU heads `linear_ce.head_terms`' row terms beside the tile as its product
-    rounds it (bf16), which each reader widens where it reads it, no widened copy of the tile held; at
-    least `work` otherwise."""
-    from .chunked import _plain_bf16_head, _row_terms, _whole_logits, _widened, _without
+    in `[0, tile_w)`: where `LINEAR_CE_OP` takes the head's form (`chunked._head_form`) and nothing
+    differentiates the tile, `linear_ce.head_terms`' row terms beside the tile as its product rounds it
+    (bf16), which each reader widens where it reads it, no widened copy of the tile held; at least `work`
+    otherwise."""
+    from .chunked import _head_form, _row_terms, _whole_logits, _widened, _without
 
-    if not differentiable and unit_temp and _plain_bf16_head(precision, cap, excluded, 1.0, columns):
-        from dew.nn.kernels.templates.gemm import linear_ce
+    if not differentiable:
+        from dew.nn.kernels import linear_ce
 
-        stored = linear_ce.head_terms(states, matrix, labels - first, best=predict)
+        # Its temperature scales the KL alone, which reads the tile as stored: the tile's form is its head's.
+        stored = linear_ce.head_terms(states, matrix, labels - first, best=predict, precision=precision,
+                                      form=_head_form(excluded, cap, 1.0, columns))
         if stored is not None:
             _, peak, mass, rest, col, held = stored
             target = label_logit(held, labels - first).astype(work)
@@ -314,10 +317,10 @@ def _distill_update_tok_summary(
     tile_w = s_mat.shape[0]
     own, s_t, s_p, s_m_t, s_r_t, s_top = _distill_tile_terms(
         s_h, s_mat, tile_labels, first_col, cap, s_cols_tile, products[0], tile_excluded,
-        work, predict=predict, unit_temp=unit_temp, differentiable=differentiable)
+        work, predict=predict, differentiable=differentiable)
     theirs, t_t, t_p, t_m_t, _, _ = _distill_tile_terms(
         t_h, t_mat, tile_labels, first_col, ref_cap, t_cols_tile, products[1], tile_excluded,
-        t_work, predict=False, unit_temp=unit_temp, differentiable=differentiable)
+        t_work, predict=False, differentiable=differentiable)
     tile_fin = _teacher_fin(theirs, valid_col)
     s_m_t = jnp.where(jnp.isfinite(s_p), s_m_t, jnp.zeros((), work))
     s_r_t = jnp.where(jnp.isfinite(s_p), s_r_t, jnp.zeros((), work))
@@ -672,11 +675,12 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     """Vocab-tiled, token-bounded distillation backward streaming shard-aligned table collectives into the
     local shard through `chunked._accumulate_vocab_tile_bwd`."""
     from .chunked import (
+        BF16,
         _fused_gradients,
+        _head_form,
         _live,
         _operand_dtype,
         _over_tiles,
-        _plain_bf16_head,
         _token_sum,
         running_sum,
         running_total,
@@ -715,9 +719,11 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     # the cross entropy's in the same epilogue in f32 (`_ForwardKL`), which takes a plain bf16 teacher head
     # (no cap or column terms) and a KL whose arithmetic is f32: a wider temperature's (`kl_work`) keeps its
     # own width off the template.
-    fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0,
-                              picked=False, group=vocab_group)
-             and (not has_div or (_plain_bf16_head(t_prec, ref_cap, None, 1.0, ref_columns)
+    # A vocabulary shard's tiles read the rows' whole terms the forward merged, so its share is no term of
+    # the student's form (row 20138).
+    fused = (_fused_gradients(h_flat, table, t_flat, s_op, excluded, cap, columns, s_prec, 1.0, picked=False)
+             and (not has_div or (t_prec is BF16
+                                  and not _head_form(None, ref_cap, 1.0, ref_columns).beyond(bias_taken=False)
                                   and jnp.dtype(kl_work) == jnp.float32)))
     vocabulary = functools.partial(
         _distill_bwd_vocab_tile, layout=layout, table=table, ref_table=ref_table, columns=columns,

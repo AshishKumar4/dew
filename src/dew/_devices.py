@@ -318,19 +318,21 @@ def write_share(share: float, by: str) -> None:
     os.environ[WRITTEN] = f"{share}:{by}"
 
 
-def pool_statement() -> dict[str, JSON]:
-    """The pool's share this process planned against and its source, which a plan records: `named`, a
-    fraction the run named; `dew` or `sized`, Dew's share written as Dew prepared the process
-    (`write_share`); `jax`, JAX's default, where the backend opened before anything wrote one; `platform`,
-    the platform's allocator, which holds no pool and no share; and a process whose backend is not XLA's CUDA
-    one, whose devices hold no such share, its platform's name: one without JAX's CUDA plugin (a TPU's, a
-    CPU's, ROCm's), or one JAX opened another backend for beside it (the CPU of a host with no GPU, or asked
-    for; Rime's plugin). Asked once the backend is open, which it opens otherwise."""
-    import jax
+def pool_statement(device) -> dict[str, JSON]:
+    """The pool's share this process planned against on `device` and its source, which a plan records: XLA's
+    CUDA pool's (`cuda_pool`) on a device of its CUDA backend; no share, and the platform it lowers for, on
+    any other (a CPU's, a TPU's, ROCm's, Rime's plugin's), whatever other backend the process opened beside
+    its own and whatever plugins are installed."""
+    # JAX says 'gpu' of CUDA's devices and ROCm's alike; the client says whose they are.
+    platform = _lowering_target(device)[0] or device.platform
+    return cuda_pool() if platform == "cuda" else {"share": None, "source": platform}
 
-    # JAX says 'gpu' of ROCm's backend too.
-    if (opened := jax.default_backend()) != "gpu" or not cuda_plugin():
-        return {"share": None, "source": opened}
+
+def cuda_pool() -> dict[str, JSON]:
+    """The share of each GPU this process's CUDA pool takes, and its source: `named`, a fraction the run
+    named; `dew` or `sized`, Dew's share written as Dew prepared the process (`write_share`); `jax`, JAX's
+    default, where the backend opened before anything wrote one; `platform`, the platform's allocator, which
+    holds no pool and no share."""
     if allocator() == "platform":
         return {"share": None, "source": "platform"}
     named = next((os.environ[name] for name in FRACTIONS if name in os.environ), None)

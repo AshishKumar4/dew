@@ -108,8 +108,7 @@ import collections, contextvars, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
-from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, norm_swiglu
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.runtime import ready_process
 
@@ -119,9 +118,16 @@ monitoring.register_event_listener(lambda event, **_: served[-1].update([event.r
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 placed = NamedSharding(devices, PartitionSpec())
-query = jax.ShapeDtypeStruct((1, 256, 8, 128), jnp.bfloat16, sharding=placed)
-key = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16, sharding=placed)
+x = jax.ShapeDtypeStruct((96, 256), jnp.bfloat16, sharding=placed)
+scale = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
+
+
+def plain(x, scale):
+    wide = x.astype(jnp.float32)
+    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+
+
 with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at, spec in enumerate(sys.argv[1].split(",")):
         precision, _, unstated = spec.partition(":")
@@ -129,9 +135,9 @@ with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_m
         token = opaque.set(object()) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                attended = jax.jit(lambda q, k, v: scaled_dot_product_attention(
-                    q, k, v, implementation="template", causal=True) + at)
-                attended.trace(query, key, key).lower()
+                normed = jax.jit(lambda x, scale: norm_swiglu.rms_norm(
+                    x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False, portable=plain) + at)
+                normed.trace(x, scale).lower()
         finally:
             if token is not None:
                 opaque.reset(token)
@@ -141,7 +147,8 @@ print(json.dumps([dict(counts) for counts in served]))
 
 def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_program_and_process(tmp_path):
     """A run whose compilation cache directory the user or a launcher names (JAX_COMPILATION_CACHE_DIR)
-    keeps each Pallas Mosaic GPU lowering beside its programs, as Dew's own directory does: a second program
+    keeps each Pallas Mosaic GPU lowering (a row norm's warpgroup launch, its rows a power of two wide)
+    beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
     where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
     (`kept_lowerings.Keyed`): another matmul precision's kernels take a distinct context-keyed name, so both

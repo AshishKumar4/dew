@@ -783,7 +783,7 @@ def eligibility_call(dtype, head_dim, causal, window=None, documents=None, max_s
 
 
 @pytest.mark.compiles_at_run(reason="runs each kernel forced on this GPU, no check-1 site")
-@pytest.mark.parametrize("kernel", ["flash", "triton", "cudnn", "xla", "template"])
+@pytest.mark.parametrize("kernel", ["flash", "triton", "cudnn", "xla", "rime"])
 @pytest.mark.parametrize("call", eligibility_cases(),
                          ids=lambda call: "-".join(f"{name}={value}" for name, value in call.items()))
 def a_kernels_requirements_are_what_the_kernel_takes_on_this_gpu(kernel, call,

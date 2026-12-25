@@ -121,16 +121,6 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.m
         yield reduce(span, axis=1)
 
 
-def written_registers(outputs: tuple, share: int, chunk: int) -> int:
-    """The fp32 registers a consumer thread holds past its chunk's values while its staged `outputs`
-    (`outputs`'s) are written, at a `share` of rows by `chunk` columns staged at once: the most any block
-    rows' writer forms (`BlockRows.registers`), none for another output."""
-    from dew.nn.kernels.templates import stores
-
-    return max((output.write.registers(share, chunk, output.divisor) for output in outputs
-                if isinstance(output, stores.Output) and isinstance(output.write, BlockRows)), default=0)
-
-
 def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
     """The IEEE fp32 quotient of a tile by one of its shape, of a tile by a constant or of a constant by a
     tile (an encode scale's one over its tensor scale): PTX's `div.rn.f32` inline in a compiled GPU epilogue
@@ -459,8 +449,8 @@ class Form(NamedTuple):
         return self.divisor * self.narrowed if self.narrowed else self.divisor
 
     def __repr__(self) -> str:
-        # A launch's pick key reads its forms' repr (`grouped_launch._GroupedLaunch.traced`): a form at a
-        # later field's default (`narrowed`, `summed`) keys as it did before that field was one.
+        # A held decision's key reads its forms' repr: a form at a later field's default (`narrowed`,
+        # `summed`) keys as it did before that field was one.
         later = "".join(f", {name}={getattr(self, name)!r}" for name in ("narrowed", "summed")
                         if getattr(self, name))
         first = f"divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r}"
@@ -764,17 +754,6 @@ def trimmed(outs: tuple, forms: tuple, rows: int | None, columns: int | None = N
 
     held = _formed(forms) or (None,) * len(outs)
     return tuple(one(out, form) for out, form in zip(outs, held, strict=True))
-
-
-def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool,
-                  scattered: bool = False) -> tuple[tuple, tuple]:
-    """A `gmm` call's outputs' dtypes and forms (`forms_of`), refused where its tile stores none of them
-    (`forms_refusal`): a direct call's as a launch's planning refuses it."""
-    typed = tuple(jnp.dtype(dtype) for dtype in dtypes)
-    forms = forms_of(out_forms, typed)
-    if (refusal := forms_refusal(forms, config, whole=whole, scattered=scattered)) is not None:
-        raise ValueError(f"{config}: {refusal}")
-    return typed, forms
 
 
 def output_bytes(dtypes: tuple, out_forms) -> float:

@@ -90,20 +90,6 @@ def test_a_block_scaled_chain_through_the_template_is_its_projections_apart(gate
     a_block_scaled_chain_is_its_projections_apart(recipe, gated, interpret=True)
 
 
-@pytest.mark.parametrize("staged", [8, 16, 32])
-def test_an_nvfp4_quantizing_epilogue_reads_its_tile_out_in_whole_blocks(staged):
-    """`hooks.read_out`, no fewer columns than one tcgen05 load's, each block's maximum a whole block's:
-    fp32 outputs, stored in no form, take an 8-column staging, whose 8-column read saw no whole block."""
-    from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.gemm.hooks import read_out
-
-    epilogue = quantized.QuantizedRows(_swiglu, recipe="nvfp4")
-    with generation.assumed("sm100"):
-        family = bundles.named("tcgen05", jnp.bfloat16, None)
-        reading = read_out(family, (128, 128), (jnp.float32,) * 3, (), (staged, 2), epilogue)
-    assert reading.columns is not None and reading.columns % 16 == 0, reading
-
-
 def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
     """`quantized.Form`'s `packed` (XLA's form of an epilogue's store), read by `NvFp4Block.packed`:
     the even column's code in the low nibble, as XLA packs float4 (row 12743)."""

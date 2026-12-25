@@ -760,7 +760,8 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
     """A test whose own seconds in a task's run pass the group target (.armada.json's `target`) is flagged
     from the verdict's rows, as no cut can bring its group within the target (every test past the
     target is reported); and with main's durations record, a test it lacks fails the check, while one main
-    holds already passes (a new slow test fails its lane's check)."""
+    holds already passes (a new slow test fails its lane's check). A slow machine makes no test slow, nor its
+    recorded seconds more."""
     interpreter(tmp_path, "3.12")
     written(tmp_path, {"test_slow.py": "import time\nimport pytest\n"
                        "def test_old(): time.sleep(0.4)\n"
@@ -785,6 +786,38 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
 
     assert slow() == (0, ["test_new", "test_old", "test_sized[1]", "test_sized[big]"])
     assert slow("--new", str(base)) == (1, ["test_new", "test_sized[big]"])
+
+    # A class that takes the tests it shares with another three times as long: a test is slow by what the
+    # faster would take, or by what a task may, once the verdicts that say so are named.
+    def on(host: str, **tests: float) -> dict:
+        return {"name": f"3.12:tests/test_{host}.py", "exitCode": 0, "host": host,
+                "tests": {f"tests/test_paced.py::{name}": seconds for name, seconds in tests.items()}}
+
+    shared = {f"test_{at}": 10.0 for at in range(ci.verdicts.PAIRS)}
+    beside = tmp_path / "beside.json"
+    beside.write_text(json.dumps({"rows": [on("fast", **shared)]}))
+    verdict.write_text(json.dumps({"rows": [
+        on("slow", **{name: 3 * seconds for name, seconds in shared.items()}, test_even=600.0,
+           test_long=780.0, test_past_a_task=690.0), on("fast", test_long_there=250.0),
+        {**on("rare"), "tests": {"tests/test_rare.py::test_seldom": 900.0}}], "sha": "0" * 40}))
+    (tmp_path / ".armada.json").write_text(json.dumps({"target": 240}))
+    assert slow() == (0, ["test_even", "test_long", "test_long_there", "test_past_a_task", "test_seldom"])
+    monkeypatch.setenv(ci.verdicts.BESIDE, str(beside))
+    assert slow() == (0, ["test_long", "test_long_there", "test_past_a_task", "test_seldom"])
+    assert slow("--new", str(base))[0] == 1
+    monkeypatch.setattr(sys, "argv", ["ci.py", "paces", str(verdict)])
+    assert ci.main() == 0 and json.loads(capsys.readouterr().out) == {"fast": 1.0, "slow": 3.0}
+    # Main's durations record takes them as the faster would, too, and none from a class no verdict paces.
+    written(tmp_path, {"test_rare.py": "def test_seldom(): pass\n"})
+    record = tmp_path / "tests/test_durations.json"
+    record.write_text(json.dumps({"tests/test_rare.py::test_seldom": 100.0}))
+    monkeypatch.setattr(ci.verdicts.subprocess, "run",
+                        lambda *_, **__: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(sys, "argv", ["ci.py", "durations", str(verdict)])
+    assert ci.main() == 0
+    recorded = json.loads(record.read_text())
+    assert (recorded["tests/test_paced.py::test_even"], recorded["tests/test_rare.py::test_seldom"]) == (
+        200.0, 100.0)
 
 
 def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_derived(ci):

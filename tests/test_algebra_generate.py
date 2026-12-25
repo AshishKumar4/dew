@@ -9,18 +9,10 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact, seeds_for
 
-from dew.algebra import (
-    acceptance,
-    attention_cases,
-    format_cases,
-    generate,
-    recurrence_cases,
-    tangent_cases,
-    tangents,
-)
+from dew.algebra import acceptance, format_cases, generate, tangent_cases, tangents
 from dew.sampling import guidance_cases
 
-DECLARING = (acceptance, attention_cases, format_cases, recurrence_cases, tangent_cases, guidance_cases)
+DECLARING = (acceptance, format_cases, tangent_cases, guidance_cases)
 """The declaring modules (`generate.DECLARING`), imported: `generate.DECLARATIONS` holds each declaration."""
 
 FORMS = [(name, policy) for name, form in generate.DECLARATIONS.items() for policy in form.cases.policies]

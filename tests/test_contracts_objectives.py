@@ -134,7 +134,8 @@ def test_the_supported_likelihoods_hold_every_order():
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
     pytest.param("normal", "fused apart", id="normal-fused-apart",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
-    pytest.param("normal", "distillation", id="normal-distillation"),
+    pytest.param("normal", "distillation", id="normal-distillation",
+                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     # The heads' one range-safe sum, each token's log partition, folded over its tiles too.
     pytest.param("near the largest", "tiled", id="near the largest-tiled"),
 ])
@@ -146,9 +147,9 @@ def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
     own forward derivatives among them (a tangent that transposes to the hand-written backward, row 2690),
     finite wherever float64 is a normal float32 and the plain formula, the whole logits' log-softmax, is.
     Each head's orders on training's mesh are drawn by CI's map tasks at their largest sized count, 512 (its
-    second orders' sizing), 256 a task, the tiled head's 128: sized in one process the whole head's took
-    132 s alone and 300 s packed (row 8429), the tiled's 176 s and the fused's 106 s alone (row 10523), the
-    tiled's 134 s a task of 256."""
+    second orders' sizing), 256 a task, the tiled and the distilling heads' 128: sized in one process the
+    whole head's took 132 s alone and 300 s packed (row 8429), the tiled's 176 s and the fused's 106 s alone
+    (row 10523), the tiled's 134 s a task of 256, the distilling head's 352 s (row 20115)."""
     targets = jnp.asarray([[0, 3, 10, 2], [7, 1, 4, 9]], jnp.int32)
     weights = jnp.ones(targets.shape, jnp.float32)
     # The cross entropy at a pass's weight, none at some targets, the z-loss at every target's whole weight.

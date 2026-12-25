@@ -67,8 +67,8 @@ def test_a_runs_recorded_forms_are_the_forms_it_trains_in(tmp_path):
                 if route["choice"] == "attention"}
 
     accurate = lowered("accurate", {"precision": ACCURATE_FORMS})
-    assert accurate and accurate <= {"template", "reference"}
-    assert not lowered("fast", {}) & {"template", "reference"}
+    assert accurate and accurate <= {"rime", "reference"}
+    assert not lowered("fast", {}) & {"rime", "reference"}
     trained(run, tmp_path, "cpu", trainer={"precision": ACCURATE_FORMS})
     recorded_run = tmp_path / "runs" / "cpu" / "run.json"
     trained_record(recorded_run.parent, {"trainer.name": "again"})

@@ -19,12 +19,14 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from dew._rime import composites, rows_dispatch
 from dew.mesh import logical_spec
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
+from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import decode_attention, generation
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select, selected
 from dew.nn.paged_entries import PagedEntries, shards_are_groups
@@ -219,34 +221,28 @@ def selection_mask(indices, total: int):
 @dataclasses.dataclass(frozen=True)
 class TopKCase:
     """A top-k mask as its selector reads it (`TOP_K`): whether its rows' order keys are 64-bit (`wide`, a
-    float64 score's)."""
+    float64 score's), and how many entries a row keeps (`top_k`)."""
 
     wide: bool
-
-
-def _placed() -> bool:
-    """Whether a Mosaic GPU bundle claims the device the top-k mask's kernel runs on
-    (`mainloop.family_of`)."""
-    from .kernels.templates.recurrence import mainloop
-
-    return mainloop.family_of(jnp.float32) is not None
+    top_k: int
 
 
 TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
-    Requirement('capability', lambda case: _placed(),
-                "no GPU a Mosaic GPU bundle claims (`mainloop.family_of`): off one the kernel interprets, as "
-                "the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
     Requirement('keys', lambda case: not case.wide,
-                "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
+                "a float64 score's 64-bit order keys; Rime's top-k compares 32-bit ones", row=INHERENT),
 )
-"""What the top-k mask kernel needs: a GPU it compiles for and 32-bit order keys; a row of any width and any
-k (`_top_k_found`: one its threads hold whole in their registers, a wider one walked in tiles)."""
+"""What Rime's top-k mask needs beside its plan (`rows_dispatch.top_k_mask_planned`): 32-bit order keys."""
 
-TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS),
-                                        Kernel('xla', (), generic=True, portable=True)),
-                         lambda case: 'mosaic' if backend() == 'gpu' else 'xla')
-"""The top-k mask's selector (`top_k_keys`): on a GPU one warpgroup a row searching its keys' bits
-(`_top_k_rows`), no sort; elsewhere XLA's `top_k` of the keys (`_top_k_xla`)."""
+TOP_K: Op[TopKCase] = Op(
+    Choice.TOP_K,
+    (rows_dispatch.rime_kernel(TOP_K_SUPPORTS,
+                               lambda case, sm: rows_dispatch.top_k_mask_planned(sm, case.top_k),
+                               lambda case: f"rime.top_k_mask's planner declined top-{case.top_k}"),
+     Kernel('xla', (), generic=True, portable=True)),
+    lambda case: 'rime' if rows_dispatch.target_sm() is not None else 'xla')
+"""The top-k mask's selector (`top_k_keys`): on a GPU Rime's launch (`rime.top_k_mask`, `_top_k_rime`), no
+sort; elsewhere, or for a call it refuses (its refusal on the route), XLA's `top_k` of the keys
+(`_top_k_xla`)."""
 
 
 def top_k_keys(scores, keep, top_k: int) -> jax.Array:
@@ -256,25 +252,22 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
 
 
 def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
-    """`top_k_selection`'s selection as int8 `[..., T]`, nonzero where chosen, as its search writes it (a bit
-    packer reads it so, `selected_bits`: no boolean copy between them), found with no sort: each
-    row's `top_k`
+    """`top_k_selection`'s selection as uint8 `[..., T]`, nonzero where chosen, as its search writes it (a bit
+    packer reads it so, `selected_bits`: no boolean copy between them), found with no sort: each row's `top_k`
     highest-scoring entries among those `keep` allows (broadcast to the scores), ties to the lower entry,
     every allowed entry where fewer are. Its scores' order keys (`_order_keys`: IEEE totalOrder, -0 taken as 0
     and a NaN above every number, a forbidden entry below them all) hold the k-th largest a row, and the
-    ties at it the row takes are those lowest in index while its count lasts. On a GPU a warpgroup a row
-    finds both by a search of the keys' 32 bits and of the ties' indices (`_top_k_rows`), a row wider than
-    its registers hold walking its tiles (`_top_k_tiled`), whatever k is; elsewhere XLA's
-    `top_k` of the keys finds the k-th and a prefix count the ties (`_top_k_xla`); each row by its own
-    (`row_shards`). No gradient."""
+    ties at it the row takes are those lowest in index while its count lasts. On a GPU Rime's launch finds
+    both (`_top_k_rime`), whatever k is; elsewhere XLA's `top_k` of the keys finds the k-th and a prefix count
+    the ties (`_top_k_xla`); each row by its own (`row_shards`). No gradient."""
     entries = scores.shape[-1]
     keep = jnp.broadcast_to(keep, scores.shape)
     count = min(top_k, entries)
     if count == 0:
-        return jnp.zeros_like(scores, dtype=jnp.int8)
+        return jnp.zeros_like(scores, dtype=jnp.uint8)
     scores = jax.lax.stop_gradient(scores)
     wide = at_least_fp32(scores.dtype).itemsize > 4
-    found = _top_k_xla if select(TOP_K, TopKCase(wide)).kernel == 'xla' else _top_k_found
+    found = _top_k_xla if select(TOP_K, TopKCase(wide, count)).kernel == 'xla' else _top_k_rime
     held = functools.partial(_top_k_held, found=found, top_k=count)
     if not automatic_axes():
         return row_shards(held, scores, keep)
@@ -289,7 +282,7 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
 
 
 def _top_k_held(scores, keep, *, found: Callable, top_k: int) -> jax.Array:
-    """`found`'s mask (`_top_k_found`, `_top_k_xla`) of `[..., T]` scores among the entries `keep` allows, a
+    """`found`'s mask (`_top_k_rime`, `_top_k_xla`) of `[..., T]` scores among the entries `keep` allows, a
     row a row of theirs."""
     rows = (-1, scores.shape[-1])
     return found(scores.reshape(rows), keep.reshape(rows), top_k=top_k).reshape(scores.shape)
@@ -316,34 +309,16 @@ def _top_k_xla(scores, keep, *, top_k: int) -> jax.Array:
     threshold = jax.lax.top_k(keys, top_k)[0][..., -1:]
     above, tied = keys > threshold, keys == threshold
     quota = top_k - jnp.sum(above, axis=-1, keepdims=True, dtype=jnp.int32)
-    return ((above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))) & keep).astype(jnp.int8)
+    return ((above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))) & keep).astype(jnp.uint8)
 
 
-TOP_K_TILE = 1024
-"""Tile width (8 keys per thread across 128 warpgroup threads) for 8-bit SMEM radix selection: keeps every
-width (1024..65536) around 40-48 registers/thread with zero spills and high SM occupancy while staging wide
-rows in shared memory."""
-
-
-def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of scores `[R, T]` on the toolkit radix walk (`rows.radix_top_k`, row 17946): single-tile
-    rows (`<= TOP_K_TILE`) and rows whose tiled stage fits in shared memory (`rows.stages_row_tiles`) read
-    `scores` and `keep` directly and form order keys on first load without a standalone `int32` key tensor;
-    wider unstaged rows form order keys once before walking tiles."""
-    from dew.nn.kernels.templates import rows
-
-    entries = scores.shape[1]
-    least = jnp.iinfo(jnp.int32).min
-    inline = entries <= TOP_K_TILE or rows.stages_row_tiles(entries, tile=TOP_K_TILE, dtype=jnp.int32,
-                                                            radix=True)
-    if inline:
-        return rows.radix_top_k(
-            scores.astype(at_least_fp32(scores.dtype)), top_k, tile=TOP_K_TILE, pad=0, name="top_k_mask",
-            beside=((keep.astype(jnp.int8), 0),), form=lambda s, k: _order_keys(s, k != 0),
-            mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
-    return rows.radix_top_k(
-        _order_keys(scores, keep), top_k, tile=TOP_K_TILE, pad=least, name="top_k_mask",
-        mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
+def _top_k_rime(scores, keep, *, top_k: int) -> jax.Array:
+    """`top_k_keys` of scores `[R, T]` on Rime's launch (`composites.top_k_mask`): the order keys
+    `_order_keys` states of the scores at least fp32 formed in its walk, those `keep` forbids below every
+    score, and its mask of the k-th largest a row, the ties at it lowest in index while the row's count
+    lasts."""
+    return composites.top_k_mask(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k,
+                                 mask_output=True)
 
 
 def compact_selected_entries(picked, scores, firsts, kept: int) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -387,7 +362,7 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     selection `chosen` `[B, Q, T]` of a row's entries, `groups` `[B, K]` naming each key's entry (one entry a
     key, outside `[0, T)` none), and its own run `own` `[B, Q, 2]` where given: key k's bit its entry's
     choice, or within its own run. One pass of each word's 32 keys a query, read along the query's own row of
-    the selection, then its words laid as the template's walks read them (`[W, Q]`, a query block's
+    the selection, then its words laid as Rime's attention launch reads them (`[W, Q]`, a query block's
     contiguous): no run list, sort or scatter between a selection and its kernel (`selected_runs`' round
     trip).
     `documents`, the queries' and keys' ids `([B, Q], [B, K])` where given, the call's own documents and
@@ -408,7 +383,7 @@ def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.A
     `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA, preserving both batch
     and query sharding on Explicit meshes."""
     from dew.mesh import explicit_placement, spec_partitions
-    from dew.nn.kernels.templates.attention import bits_words
+    from dew.nn.attention_masks import bits_words
 
     _, _, kept = slots.shape
     words = bits_words(keys)
@@ -468,10 +443,10 @@ def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.
 
 
 def _laid_keys(values, rows: int, fill: int) -> jax.Array:
-    """Each key's `values` `[B, K]` (or one row every row shares) as the words the template's walks read lay
+    """Each key's `values` `[B, K]` (or one row every row shares) as the words Rime's attention reads lay
     the keys (`bits_words`: `32 W` of them, the last word past every key's `fill`), int32 `[rows, 32 W]`: its
     kernels take the words as written, no pad of them between."""
-    from dew.nn.kernels.templates.attention import bits_words
+    from dew.nn.attention_masks import bits_words
 
     keys = values.shape[-1]
     padded = jnp.pad(values.astype(jnp.int32), ((0, 0), (0, 32 * bits_words(keys) - keys)),
@@ -579,14 +554,14 @@ def sparse_latent_attention(query_nope, query_rot, latent, rot, key_weight, valu
     """
     absorbed = float32_einsum('bshn,rhn->bshr', query_nope, key_weight.astype(query_nope.dtype),
                               precision=precision)
-    specs, _ = _template_specs(absorbed.shape)
+    specs, _ = _rime_specs(absorbed.shape)
     local_absorbed, local_latent = shard_shapes((absorbed, latent), (specs[0], specs[2]))
     batch, length, heads, rank = local_absorbed.shape
     dtypes = tuple(jnp.dtype(x.dtype) for x in (absorbed, query_rot, latent, rot))
     case = SparseCase(heads, rank, query_rot.shape[-1], indices.shape[-1], dtypes, batch * length,
                       batch * local_latent.shape[1], scale, precision)
-    if select(SPARSE, case).kernel == 'template':
-        context = templated_context(scale, precision, block)(absorbed, query_rot, latent, rot, indices)
+    if select(SPARSE, case).kernel == 'rime':
+        context = rime_context(scale, precision, block)(absorbed, query_rot, latent, rot, indices)
     else:
         context = blocked_context(absorbed, query_rot, latent, rot, indices, scale=scale, precision=precision,
                                   block=block)
@@ -631,7 +606,7 @@ class SparseCase:
     """A sparse latent attention call as its selector reads it (`SPARSE`): its `heads`, each over a latent
     `rank` wide and a rope head `rope` wide, the `top_k` slots each query selects, its four operands'
     `dtypes`, its `rows` (a row a query), its `pool_keys` (`B * T`), its `scale`, and its dot `precision`
-    (`TEMPLATE_SPARSE_SUPPORTS`)."""
+    (`RIME_SPARSE_SUPPORTS`)."""
 
     heads: int
     rank: int
@@ -644,62 +619,48 @@ class SparseCase:
     precision: jax.lax.PrecisionLike = None
 
 
-def _template_tiles(case: SparseCase) -> bool:
-    """Whether the attention template's decode reads `case`'s selection on the GPU: its work list derives a
-    launch (`attention_decode.planned`, as `templated_context` takes the call)."""
-    from dew.nn.kernels.templates import attention as template, attention_decode
+def _rime_planned(case: SparseCase, sm: str) -> bool:
+    """Whether Rime's plan admits `case`'s selection on `sm` (`attention_rime.decode_planned`): a row a query
+    over its `top_k` selected latents and rope heads as one-key pages of one key head (`_rime_forward`)."""
+    from dew.nn import attention_rime
 
-    dtype = case.dtypes[0]
-    width = case.rank + case.rope
-    query = jax.ShapeDtypeStruct((case.rows, 1, case.heads, width), dtype)
-    pool = jax.ShapeDtypeStruct((1, case.pool_keys, 1, width), dtype)
-    table = jax.ShapeDtypeStruct((case.rows, case.top_k), jnp.int32)
-    derived = []
-
-    def planned(query, pool, table):
-        lengths = jnp.full((case.rows,), case.top_k, jnp.int32)
-        spans = template.spans(1, case.top_k, case.rows, lengths=lengths)
-        derived.append(attention_decode.planned(query, pool, pool[..., :case.rank], spans, template.Hooks(),
-                                                scale=case.scale, table=table)[0])
-        return query
-
-    jax.eval_shape(planned, query, pool, table)
-    return derived[0] is not None
+    return attention_rime.decode_planned(
+        sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
+        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
+        accurate=generation.numerics().forms == "accurate", spans=False, in_key=True)
 
 
-TEMPLATE_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
-    decode_attention.FAST_FORM,
+RIME_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
     Requirement('dtype',
                 lambda case: len(set(case.dtypes)) == 1 and case.dtypes[0] in (jnp.bfloat16, jnp.float16),
-                lambda case: f"the template's decode reads matching 16-bit operands, not {case.dtypes}",
+                lambda case: f"Rime's decode reads matching 16-bit operands, not {case.dtypes}",
                 row=INHERENT),
-    decode_attention.CUDA,
     Requirement('precision', lambda case: exact_products(case.precision, case.dtypes[0]),
-                lambda case: f"the template's decode runs exact 16-bit products, not {case.precision}",
+                lambda case: f"Rime's decode runs exact 16-bit products, not {case.precision}",
                 row=INHERENT),
 )
-"""What the attention template's decode needs to read a selection (`templated_context`)."""
+"""What Rime's decode needs to read a selection (`rime_context`), its plan's admission beside them."""
 
 
 def _sparse_preferred(case: SparseCase) -> str:
-    """The attention template's decode over the selected latents on a GPU, the blocked XLA path elsewhere."""
-    return 'template' if backend() == 'gpu' else 'xla'
+    """Rime's decode over the selected latents on a GPU, the blocked XLA path elsewhere."""
+    return 'rime' if backend() == 'gpu' else 'xla'
 
 
 SPARSE: Op[SparseCase] = Op(Choice.SPARSE_ATTENTION, (
-    decode_attention.IndexedKernel[SparseCase]('template', TEMPLATE_SPARSE_SUPPORTS, tiles=Requirement(
-        'tiles', _template_tiles, lambda case: f"the attention template's decode derives no launch over "
-                                               f"{case.top_k} selected latents {case.rank + case.rope} wide "
-                                               "on this GPU", row=INHERENT)),
+    rows_dispatch.rime_kernel(
+        RIME_SPARSE_SUPPORTS, _rime_planned,
+        lambda case: f"Rime's plan admits no decode over {case.top_k} selected latents "
+                     f"{case.rank + case.rope} wide on this GPU"),
     Kernel('xla', (), generic=True, portable=True),
 ), _sparse_preferred)
-"""The sparse latent attention's selector: on a GPU the attention template's decode loads each query's
-selected latents into its key tiles (`templated_context`), where its requirements hold
-(`TEMPLATE_SPARSE_SUPPORTS`); else the blocked XLA path (`blocked_context`), which gathers them."""
+"""The sparse latent attention's selector: on a GPU Rime's decode reads each query's selected latents
+through its table (`rime_context`), where its requirements and plan hold (`RIME_SPARSE_SUPPORTS`); else the
+blocked XLA path (`blocked_context`), which gathers them."""
 
 
-def _template_specs(shape: tuple[int, ...]) -> tuple[tuple[P, ...], P]:
-    """The per-shard specs (`manual_map`) for `_template_forward`'s operands
+def _rime_specs(shape: tuple[int, ...]) -> tuple[tuple[P, ...], P]:
+    """The per-shard specs (`manual_map`) for `_rime_forward`'s operands
     `(absorbed, query_rot, latent, rot, indices)` and output: queries and output by `HEADS` (batch, length,
     heads), `latent` and `rot` by batch (each shard attends its local queries against the full sequence of
     its local batch rows), and `indices` by batch and length."""
@@ -708,38 +669,33 @@ def _template_specs(shape: tuple[int, ...]) -> tuple[tuple[P, ...], P]:
     return (queries, queries, P(rows), P(rows), P(rows, length_axis)), queries
 
 
-def _template_forward(absorbed, query_rot, latent, rot, indices, *, scale: float):
-    """`templated_context`'s value: a row a query, its heads its rows (`attention_decode.packed`), over its
-    selection's latents as one-key pages of the pool of every local row's latents and rope heads side by side
-    (`[1, b * T, 1, r + p]`, its values the latents' `r` columns), loaded into the walk's key tiles by the
-    page table of its selection's slots (`attention_mosaic_forward.paged_reads`), the slots that name a key
-    first, in order, and its keys spanning them; a query naming none reads its first slot, an output
-    nothing reads. Sharded per device over batch, length and head axes (`_template_specs`), never gathering
-    the global batch. Interpreted where the arrays lie off a GPU, whatever GPU the call is chosen for."""
-    from dew.nn.kernels.templates import attention as template, attention_decode, attention_products
+def _rime_forward(absorbed, query_rot, latent, rot, indices, *, scale: float):
+    """`rime_context`'s value: a row a query, over its selection's latents as one-key pages of the pool of
+    every local row's latents and rope heads side by side (`[1, b * T, 1, r + p]`, its values the latents'
+    `r` columns), which Rime's decode reads through the table of its selection's slots
+    (`attention_rime.decode`), the slots that name a key first, in order, and its lengths spanning them; a
+    query naming none reads its first slot, an output nothing reads. Its content and rope products are one
+    product of the query and key each laid side by side, in the latents' dtype. Sharded per device over
+    batch, length and head axes (`_rime_specs`), never gathering the global batch."""
+    from dew.nn import attention_rime
 
     def local(local_absorbed, local_query_rot, local_latent, local_rot, local_indices):
         batch, length, heads, rank = local_absorbed.shape
         keys = local_latent.shape[1]
-        # Its content and rope products summed (`attention_products.summed`, §A row 25), in the latents'
-        # dtype: the query and key of their one product side by side.
         dtype = local_latent.dtype
-        query, laid = attention_products.summed(
-            (local_absorbed.astype(dtype), local_query_rot.astype(dtype)),
-            (local_latent[:, :, None], local_rot.astype(dtype)[:, :, None]))
-        pool = laid.reshape(1, batch * keys, 1, -1)
+        query = jnp.concatenate([local_absorbed.astype(dtype), local_query_rot.astype(dtype)], axis=-1)
+        laid = jnp.concatenate([local_latent, local_rot.astype(dtype)], axis=-1)
         named = local_indices >= 0
         taken = jnp.take_along_axis(local_indices, jnp.argsort(~named, axis=-1, stable=True), axis=-1)
         table = (jnp.maximum(taken, 0) + keys * jnp.arange(batch)[:, None, None]).astype(jnp.int32)
         lengths = jnp.maximum(jnp.sum(named, axis=-1), 1).reshape(-1)
-        spans = template.spans(1, local_indices.shape[-1], batch * length, lengths=lengths)
-        out = attention_decode.attend(
-            query.reshape(batch * length, 1, heads, -1), pool, pool[..., :rank], spans, template.Hooks(),
-            scale=scale, table=table.reshape(batch * length, -1),
-            interpret=generation.placed_platform() != "gpu")
+        cache = composites.DecodeCache(laid.reshape(1, batch * keys, 1, -1),
+                                       table=table.reshape(batch * length, -1), value_dim=rank)
+        spans = key_spans(1, local_indices.shape[-1], batch * length, lengths=lengths)
+        out = attention_rime.decode(query.reshape(batch * length, 1, heads, -1), cache, spans, scale=scale)
         return out.reshape(batch, length, heads, rank)
 
-    in_specs, out_spec = _template_specs(absorbed.shape)
+    in_specs, out_spec = _rime_specs(absorbed.shape)
     explicit = explicit_placement(jax.typeof(absorbed))
     # Its operands placed as the map's specs by the map (`manual_map`), its output restored to the call's.
     out = manual_map(local, in_specs, out_spec)(absorbed, query_rot, latent, rot, indices)
@@ -749,13 +705,13 @@ def _template_forward(absorbed, query_rot, latent, rot, indices, *, scale: float
 
 
 @functools.cache
-def templated_context(scale: float, precision, block: int) -> Callable:
-    """`blocked_context`'s heads' context under `scale`, its value the attention template's decode over the
-    selected latents (`_template_forward`), its derivatives at every order the blocked XLA path's at
-    `precision` and `block` (`bind`'s stated reverse): reverse mode its pullback, forward mode and the
-    orders above the first its tangent; a selection takes none."""
+def rime_context(scale: float, precision, block: int) -> Callable:
+    """`blocked_context`'s heads' context under `scale`, its value Rime's decode over the selected latents
+    (`_rime_forward`), its derivatives at every order the blocked XLA path's at `precision` and `block`
+    (`bind`'s stated reverse): reverse mode its pullback, forward mode and the orders above the first its
+    tangent; a selection takes none."""
     portable = functools.partial(blocked_context, scale=scale, precision=precision, block=block)
-    forward = functools.partial(_template_forward, scale=scale)
+    forward = functools.partial(_rime_forward, scale=scale)
 
     def backward(saved, operands, cotangent, live):
         # The cotangents of the operands' leaves at `live`, those a reverse pass differentiates.
@@ -860,7 +816,7 @@ def _row_runs(selected, bounds, slots, own=None, *, causal: bool):
 
 
 class IndexedCall(NamedTuple):
-    """`selected_attention`'s one call of the template's indexed form (`indexed_call`): its query, keys and
+    """`selected_attention`'s one call of the attention's indexed form (`indexed_call`): its query, keys and
     values a selection a row (`[B * R, S, h, D]`), its keyword arguments (`key_runs` among them) and its
     output's layout back, `[B, Q, R * h, Dv]`."""
 
@@ -917,7 +873,7 @@ def selected_attention(query, key, value, selected, bounds, *, own=None, slots=N
     where given, each of the `R` selections a row of the call's batch (the key runs are a row's), the call's
     real keys alone where `key_valid` `[B, K]` marks them (a run spans a hole the validity hides): `query`
     `[B, Q, R * h, D]`, `key` and `value` `[B, K, G, D]` with `R` a multiple of `G` (a head's selection
-    reads its group's keys), out `[B, Q, R * h, Dv]`, through the template's indexed form
+    reads its group's keys), out `[B, Q, R * h, Dv]`, through the attention launch's indexed form
     (`scaled_dot_product_attention`'s `key_runs`). `options` are the call's other arguments, its `sinks` (a
     head's `[R * h]`, or a query's own `[B, Q, R * h]`) laid at each selection's row. A call whose
     queries are its keys (`slots` None) states its causality to the kernel too; a cache call's runs alone

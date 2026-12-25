@@ -26,49 +26,6 @@ DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
 DEFAULT_NORM_BWD_GROUPS: int = 128
 
-COMPOSITE_NAMES: frozenset[str] = frozenset({
-    "rime.row_norm_fwd",
-    "rime.row_norm_bwd",
-    "rime.swiglu",
-    "rime.mhc_collapsed_norm",
-    "rime.mhc_stream_mix",
-    "rime.sinkhorn",
-    "rime.mixed_sources",
-    "rime.block_quantize",
-    "rime.router",
-    "rime.gather_row",
-    "rime.top_k_mask",
-    "rime.chunked_prefix_scan",
-    "rime.row_chain",
-    "rime.reduction",
-    "rime.gemm",
-    "rime.grouped_gmm",
-    "rime.grouped_tgmm",
-    "rime.splitk_gemv",
-    "rime.syrk",
-    "rime.linear_ce",
-    "rime.linear_ce_merge",
-    "rime.attention",
-    "rime.attention_decode_direct",
-    "rime.attention_decode_split_kv",
-    "rime.attention_decode_merge",
-    "rime.qsa_attention_fwd",
-    "rime.qsa_attention_bwd",
-    "rime.recurrence",
-    "rime.recurrence_step",
-    "rime.recurrence_step_pool",
-    "rime.recurrence_step_staged",
-    "rime.recurrence_bwd",
-    "rime.recurrence_chunk_bwd_dq_dh",
-    "rime.recurrence_chunk_bwd_wy_key",
-    "rime.depthwise_conv1d_fwd",
-    "rime.depthwise_conv1d_bwd",
-    "rime.diagonal_scan",
-    "rime.diagonal_scan_bwd",
-})
-"""The `rime.*` StableHLO composite names lowered by `librime_xla.a`."""
-
-
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
 
@@ -114,6 +71,19 @@ def declined(target_sm: str, launch: Callable, *operands) -> str | None:
         jax.eval_shape(launch, *operands)
     reasons = [f"{name}: {reason}" for name, reason in verdicts if reason is not None]
     return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
+
+
+def declined_here(launch: Callable, *operands) -> str | None:
+    """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: the
+    active JAX lowers no Rime composite, no target names Rime's GPU, or its planner declines them
+    (`declined`); None where they run."""
+    from dew._rime.rows_dispatch import target_sm
+
+    if not rime_composites_supported():
+        return "the active JAX build does not lower Rime composites"
+    if (sm := target_sm()) is None:
+        return "no target names Rime's GPU"
+    return declined(sm, launch, *operands)
 
 
 def _verdict(plan: XlaCompositePlanDict) -> str | None:

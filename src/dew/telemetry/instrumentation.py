@@ -193,6 +193,14 @@ PALLAS = ("triton", "mosaic_gpu", "mosaic_tpu")
 """The kinds of custom call a Pallas kernel lowers to, whose work is the cost the kernel states."""
 
 
+def kernel_launch(target: str) -> bool:
+    """Whether `target` is a kernel launch's (a Pallas kernel's or Rime's, `custom_call_kind`): the custom
+    calls whose frontend attributes state their own outputs (`templates.outputs.OUTPUT_DIMS`). A library
+    call XLA makes of a composite's decomposition it inlines (a cuBLAS GEMM) carries the composite's
+    attributes too, which state the composite's outputs, none of its own."""
+    return custom_call_kind(target) in (*PALLAS, "rime")
+
+
 @dataclass(frozen=True)
 class _Convolution:
     """A convolution's dimension numbers and window as XLA's schema states them, an HLO convolution's and a
@@ -734,7 +742,7 @@ whose target names no launch (`lowered.KernelCall.launched`)."""
 
 MODEL_FLOPS = "dew_model_flops"
 """The frontend attribute a kernel's launch declares the model's share of the work it states by (`declared`):
-the rest its own recomputation (attention's scores, `attention_mosaic_program.stated`)."""
+the rest its own recomputation (attention's scores)."""
 
 BOUNDED = "dew_bounded"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
@@ -1457,7 +1465,7 @@ def _inclusive(name: str, computations: dict[str, _Computation], memo: dict[str,
     instructions', each computation it calls times the calls (`_call_counts`, a loop's body its trips), and
     of each conditional's branches the one of the most hardware FLOPs, the most a run of it takes: a
     conditional runs one branch, where every branch summed counted a rare walk's kernel beside the common
-    one's (the scaled attention forward's, `attention_algebra.may_scale`)."""
+    one's (a scaled walk's)."""
     if name in memo:
         return memo[name]
     computation = computations[name]

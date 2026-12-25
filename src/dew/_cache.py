@@ -692,6 +692,11 @@ LOOP_GATHERED = _context(default_value=False, priced=False)
 loop reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
+READS_TRACED = _context(default_value=False, priced=False)
+"""Whether a gathered loop's reads analysis traces its pass (`dew.nn.backbones.loop_gathering.read_dtypes`),
+keyed on as `GATHERED` is: a row operation marks its weights there (`dew.nn.weighed_rows.rows_weighed_first`,
+`dew.nn.derivative_kinds.RowWeights`), so a program traced for that analysis is never run as a step's."""
+
 EXPERT_WIRE = _context(default_value=False, priced=False)
 """Whether the program traced draws (`dew.nn.moe.inference_exchanges`: a server's step and prefill, a
 sampler's generation), which no training step does: an expert layer's exchange there moves its rows as its

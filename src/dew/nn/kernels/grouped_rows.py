@@ -246,8 +246,10 @@ def grouped_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
 
 def group_offsets(sizes) -> jax.Array:
     """A grouped launch's group bounds, `[groups + 1]` int32: each group's rows from the running sum of
-    `sizes`, as Rime's grouped GEMMs read their groups."""
-    return jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(jnp.asarray(sizes, jnp.int32))])
+    `sizes`, as Rime's grouped GEMMs read their groups, int32 under x64 too (a sum's default type its
+    widest integer's)."""
+    ends = jnp.cumsum(jnp.asarray(sizes, jnp.int32), dtype=jnp.int32)
+    return jnp.concatenate([jnp.zeros((1,), jnp.int32), ends])
 
 
 def grouped_spec(array: jax.Array | jax.ShapeDtypeStruct | np.ndarray) -> jax.ShapeDtypeStruct:

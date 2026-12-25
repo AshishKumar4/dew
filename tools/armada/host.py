@@ -45,11 +45,13 @@ def limit(name: str) -> str:
     """The execution limit `name` names that binds this process ("limit:cpu", its CPU quota in vCPUs;
     "limit:memory", its configured memory limit in bytes, v2's or v1's): the least over its own cgroup and
     each ancestor up to the root (`cgroup_root`), read by Dew's own reader (`cgroups`), or "max" where none
-    binds. CI keys the limit as configured; Dew's `Host.current` bounds loading by what the memory limit
-    leaves."""
+    binds: a memory limit not under the machine's own memory, which a container that is its machine states,
+    binds nothing. CI keys the limit as configured; Dew's `Host.current` bounds loading by what the memory
+    limit leaves."""
     reader, root = cgroups(), cgroup_root()
     if name == "limit:memory":
-        found = [stated for _, stated in reader.memory_limits(root)]
+        machine = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        found = [stated for _, stated in reader.memory_limits(root) if stated < machine]
     else:
         levels = reader.levels(reader.own(root), root)
         found = [cpus for level in levels if (cpus := reader.cpus(level)) is not None]

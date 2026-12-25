@@ -49,7 +49,7 @@ from jax.core import ShapedArray, Tracer
 from jax.extend.backend import backends
 
 from dew._devices import _lowering_target
-from dew.nn.derivative_kinds import Ordered, marked_call_p
+from dew.nn.derivative_kinds import Ordered, RowWeights, marked_call_p
 
 
 def holes[Tree, Leaf](tree: Tree, selected: Callable[[Leaf], bool] | Sequence[bool],
@@ -1141,7 +1141,10 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
     a product). Followed into the programs `jaxpr` runs (`_handed`) and out of what they return, each
     result computed as its program computes it (a layer boundary's tie hands its parameters on as they are),
     a while loop's carry after any number of iterations (`_looped`); an operation whose programs are no such
-    call's, computed from everything it was handed."""
+    call's, computed from everything it was handed. A row operation's weight (`_row_weights`: a norm's scale,
+    which its every implementation reads whole beside each device's rows, `weighed_rows.rows_weighed_first`)
+    mixes nothing within its call: its map takes it typed reduced, each device's partial gradient left
+    unreduced (row 19914)."""
     found: set[int] = set()
 
     def walk(body: jcore.Jaxpr, held: dict, active: set) -> tuple[dict, set]:
@@ -1150,18 +1153,19 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
                         if isinstance(atom, jcore.Var)]
             read = frozenset().union(*(held.get(atom, frozenset()) for _, atom in operands))
             acting = any(atom in active for _, atom in operands)
-            handed = [(_handed(equation, index), atom) for index, atom in operands]
+            handed = [(_handed(equation, index), index, atom) for index, atom in operands]
             if equation.primitive in CONTRACTIONS or opaque(equation):
                 read = frozenset()
             elif equation.primitive is jax.lax.while_p:
                 _looped(equation, held, active, walk)
                 continue
-            elif operands and all(inner is not None for inner, _ in handed):
+            elif operands and all(inner is not None for inner, _, _ in handed):
+                whole = _row_weights(equation)
                 programs: dict[int, tuple[jcore.Jaxpr, dict, set]] = {}
-                for inner, atom in handed:
+                for inner, index, atom in handed:
                     for program, var in inner or ():
                         _, reads, acts = programs.setdefault(id(program), (program, {}, set()))
-                        if atom in held:
+                        if atom in held and index not in whole:
                             reads[var] = held[atom]
                         if atom in active:
                             acts.add(var)
@@ -1189,6 +1193,14 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
 
     walk(jaxpr, {var: frozenset({index}) for index, var in enumerate(matrices)}, set(activations))
     return [index in found for index in range(len(matrices))]
+
+
+def _row_weights(equation: jcore.JaxprEqn) -> frozenset[int]:
+    """The operands a row operation's call reads as its weights, by position (`derivative_kinds.RowWeights`,
+    as a reads analysis traces it: `dew.nn.weighed_rows.rows_weighed_first`); none for any other operation."""
+    if equation.primitive is not marked_call_p or not isinstance(equation.params["kind"], RowWeights):
+        return frozenset()
+    return frozenset(equation.params["kind"].weights)
 
 
 def _looped(equation: jcore.JaxprEqn, held: dict, active: set,
@@ -1927,7 +1939,7 @@ def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[C
     """`jaxpr` evaluated as `jax.core.eval_jaxpr` evaluates it on its leading inputs `given`, each further
     input made by its `loads` entry where an equation first reads it: a kernel's program that holds a
     parameter from its first use, not from the program's start (an attention prologue's rotation angles,
-    loaded after its norm, `attention_mosaic_forward._prologued`)."""
+    loaded after its norm)."""
     return interpreted(jaxpr, consts, given, bound, loads=loads)
 
 
@@ -2019,7 +2031,6 @@ def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> l
     parameter that is the logical shape the tile's, and a program a parameter holds (a jit's, a custom
     derivative's primal) retraced at the tile's shapes, the equation kept. Its values alone: a caller states
     the derivative (`dew.nn.kernels.norm_swiglu`'s `_Logical`, a row kernel's epilogue on a tile of a row's
-    columns; `attention_mosaic_program.BlockPlan.sliced`, an output hook's program on a block of its tile's
     columns)."""
     def shaped(value):
         return tuple(tile) if isinstance(value, tuple) and tuple(value) == logical else value

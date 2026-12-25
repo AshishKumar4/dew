@@ -104,7 +104,7 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
     queries of its id, a key of id 0 none's (`sparse_selection._packed_xla`'s bits)."""
     rows, queries, entries = chosen.shape
     words = entry.shape[-1] // 32
-    selection = chosen.astype(jnp.int8)
+    selection = chosen.astype(jnp.uint8)
     entry_i32 = entry.astype(jnp.int32)
     if words == 0 or queries == 0 or rows == 0:
         return jnp.zeros((rows, words, queries), jnp.int32)
@@ -200,7 +200,7 @@ def packed_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Ar
     19335, 19417) across a parallel `(rows, ceil(words / WORDS), ceil(queries / tile))` CTA grid: each CTA
     binary-searches its `WORDS * 32` key window in `slots`, accumulates all `WORDS` words in registers, and
     emits one coalesced store with zero zero-init kernel and zero global read-modify-writes."""
-    from dew.nn.kernels.templates.attention import bits_words
+    from dew.nn.attention_masks import bits_words
 
     rows, queries, kept = slots.shape
     words = bits_words(keys)

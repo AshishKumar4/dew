@@ -13,23 +13,32 @@ import numpy as np
 import pytest
 from arm_store import ShapedAlike
 from flax import linen as nn
-from generation_support import COMPILES_ON_CPU, INTERPRETS
+from generation_support import INTERPRETS
 from model_support import TINY_DECODER, allocated_cache
 from reference_error import as_given, assert_as_exact, equations
 
-from dew.nn import kv_cache, kv_formats
-from dew.nn.attention import scaled_dot_product_attention
+from dew.nn import attention_masks, kv_cache, kv_formats
+from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.documents import cross_document_mask
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, gpu_paged
+from dew.nn.kernels.selection import decided
+from dew.nn.kv_cache import PAGED, KVCache, KVSpec, KVStore, PagedCase, _gathered_attention, rime_paged
+from dew.nn.mixers.attention import cached_documents
 from dew.nn.paged_entries import GroupedRows, gather_pages
 
 PAGED_DERIVATIVE_SEEDS = 8
-"""The native paged kernel's declared seeds, each width, window, softcap and sinks alike: sized 8 on an A100
-and on an H100 by paired `seeds_for`."""
+"""Rime's paged decode's declared seeds, each width, window, softcap and sinks alike: sized 8 on an A100 and
+on an H100 by paired `seeds_for`."""
 
 SOFTCAP_PAGED_SEEDS = 8
 """The softcapped paged decode's declared draws (check 1)."""
+
+
+def _over_spans(query, key, value, spans) -> jax.Array:
+    """The reference path's attention of `query` `[B, Q, H, D]` over `spans`' keys
+    (`attention_masks.dense`), each query seeing one at least."""
+    return reference_attention(query, key, value, mask=attention_masks.dense(spans)[:, None])
 
 
 def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, softcap):
@@ -48,7 +57,7 @@ def the_paged_decode_kernel_decodes_on_par_with_the_gathered_attention(width, so
         return q, k, v, s, jax.random.normal(keys[4], q.shape, jnp.bfloat16)
 
     def native(*args):
-        return gpu_paged(softcap)(*args)
+        return rime_paged(softcap)(*args)
 
     def gathered(q, k, v, table, lengths, starts, sinks):
         return _gathered_attention(q, k, v, table, lengths, starts, sinks, softcap=softcap)
@@ -215,14 +224,13 @@ def test_a_store_reads_back_its_formats_rounding_of_what_was_written(layout, dty
 @INTERPRETS
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("target, kernel, quantized, groups, own, devices", [
-    ("sm90", None, None, 2, False, 1), ("sm90", "template", "float8_e4m3fn", 1, True, 1),
-    (None, "triton", None, 1, True, 1), ("sm103", None, "mxfp8", 1, False, 1),
-    ("sm103", None, "mxfp8", 2, True, 1), ("sm90", "template", None, 2, False, 2),
-    ("sm90", "template", "float8_e4m3fn", 2, True, 2)])
+    ("sm90", None, None, 2, False, 1), ("sm90", "rime", "float8_e4m3fn", 1, True, 1),
+    ("sm103", None, "mxfp8", 1, False, 1), ("sm103", None, "mxfp8", 2, True, 1),
+    ("sm90", "rime", None, 2, False, 2), ("sm90", "rime", "float8_e4m3fn", 2, True, 2)])
 def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target, kernel, quantized, groups,
                                                                           own, devices):
-    """A decode over a pool whose pages are drawn, by the attention template and by Dew's Pallas kernel, each
-    interpreted: on par with the reference over the same rows gathered (check 1). A query reads its row's
+    """A decode over a pool whose pages are drawn, by Rime's paged decode, interpreted: on par with the
+    reference over the same rows gathered (check 1). A query reads its row's
     first slots, or, two a row, slots of its own (a sparse layer's kept keys), one of them a lone slot's; a
     quantized pool's codes where they lie; a pool of two groups of rows through each group's own part. Over
     the two devices whose rows the groups are, each device reads its own group's pages and the compiled step
@@ -230,7 +238,6 @@ def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
     from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels.templates import attention as template
 
     layout = KVCache(page_size=PAGE, groups=groups, quantized=quantized)
     queries, kept = (2, 37) if own else (1, CAPACITY)
@@ -273,13 +280,29 @@ def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target
     def reference(keys, values, query):
         read = (stored(held, quantized)[np.arange(ROWS)[:, None, None], slots].reshape(
             ROWS * queries, kept, KV_HEADS, WIDTH) for held in (keys, values))
-        spans = template.spans(1, kept, ROWS * queries, lengths=jnp.asarray(lengths))
-        return template.reference(query[:, None], *read, spans)[:, 0]
+        spans = attention_masks.spans(1, kept, ROWS * queries, lengths=jnp.asarray(lengths))
+        return _over_spans(query[:, None], *read, spans)[:, 0]
 
     assert_as_exact(ours, jax.jit(reference), drawn, f"a pool decoded, {target}, {kernel}, {quantized}, "
                     f"{groups}, {own}, {devices}", seeds=8)
     gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
     assert not gathers, gathers
+
+
+@pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
+def test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds(quantized):
+    """Rime's decode for heads 8 wide reads 16-bit keys and no codes, where the one for heads 32 wide reads
+    either: a quantized pool of narrow heads takes another kernel, whose route says so (it was given Rime's
+    by its shape as if it held 16-bit keys, and XLA ran the launch's arithmetic in its place)."""
+    def route(width: int) -> str:
+        case = PagedCase(heads=8, kv_heads=2, head_dim=width, value_dim=width, dtype=jnp.dtype(jnp.bfloat16),
+                         pool=KVCache(page_size=16, quantized=quantized).storage(jnp.dtype(jnp.bfloat16)),
+                         page_size=16, quantized=quantized, groups=1, head_shards=1, softcap=None,
+                         arithmetic=False, named="auto", rows=4, queries=1, keys=64)
+        with generation.assumed("sm90"):
+            return decided(PAGED, case).kernel
+
+    assert route(32) == "rime" and (route(8) == "rime") == (quantized is None), (quantized, route(8))
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -319,35 +342,11 @@ def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mes
     assert not launches(traced.jaxpr, prune=conditional)
 
 
-
-@pytest.mark.parametrize("axis", ["fsdp", "tensor"])
-def test_a_paged_pools_kernel_is_chosen_on_a_mesh_as_off_it(axis):
-    """A paged step's selector (`KVStore.paged_route`) is asked before the step's map, under the caller's
-    mesh, its axis automatic. Over a long pool of FP8 pages the attention template splits an H100's keys,
-    pricing the walks and their merge with no mesh in context (`launches.priced_trace`), and takes the step
-    there as it does with no mesh (row 19910)."""
-    from dew.nn.kernels.selection import decided
-    from dew.nn.kv_cache import PAGED, PagedCase
-
-    case = PagedCase(heads=8, kv_heads=2, head_dim=128, value_dim=128, dtype=jnp.bfloat16,
-                     pool=jnp.float8_e4m3fn, page_size=64, quantized="float8_e4m3fn", groups=1, head_shards=1,
-                     softcap=None, arithmetic=False, named="auto", rows=1, queries=1, keys=8192)
-    mesh = jax.sharding.AbstractMesh((2,), (axis,), axis_types=(jax.sharding.AxisType.Auto,))
-    with generation.assumed("sm90"):
-        with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")):
-            split = decided(PAGED, case)
-        assert split == decided(PAGED, case) and split.kernel == "template", split
-
-@COMPILES_ON_CPU
-def test_the_paged_kernel_over_block_scaled_codes_spills_nothing():
-    """Dew's paged kernel over an MXFP8 pool (`KVCache(quantized="mxfp8")`, a scale of a power of two a
-    block of 32), assembled for an sm103: no register spilled and no frame. The tile its loads decode holds
-    the format's edge scales, 2^-127 and the NaN of 0xFF, as the format's own decode does; and a width no
-    block divides is refused (row 19379)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels import decode_attention, formats
-    from dew.nn.kernels.templates import assembled
+def test_a_block_scaled_tile_decodes_the_formats_edge_scales_as_the_format_does():
+    """An MXFP8 tile (`formats.decode_mx_tile`, a scale of a power of two a block of 32, as a grouped
+    product's loads decode it) holds the format's edge scales, 2^-127 and the NaN of 0xFF, as the format's own
+    decode does; and a width no block divides is refused (row 19379)."""
+    from dew.nn.kernels import formats
 
     with pytest.raises(ValueError):
         kv_formats.format_of("mxfp8").validate_width(48)
@@ -356,14 +355,16 @@ def test_the_paged_kernel_over_block_scaled_codes_spills_nothing():
         formats.decode_mx_tile(codes, edges, jnp.float32),
         formats.MxFp8(codes, jax.lax.bitcast_convert_type(edges, jnp.float8_e8m0fnu)).decoded(jnp.float32))
 
-    def attend(query, keys, values, table, lengths, key_scales, value_scales):
-        return decode_attention.attend_paged(query, keys, values, table, lengths,
-                                             scales=kv_formats.ScalePair(key_scales, value_scales))
 
-    held = jax.ShapeDtypeStruct((2, 16, 16, 128), jnp.float8_e4m3fn)
-    scales = jax.ShapeDtypeStruct((2, 16, 16, 4), jnp.float8_e8m0fnu)
-    given = (jax.ShapeDtypeStruct((2, 8, 128), jnp.bfloat16), held, held,
-             jax.ShapeDtypeStruct((2, 8), jnp.int32), jax.ShapeDtypeStruct((2,), jnp.int32), scales, scales)
-    ours = [each for each in assembled.binaries(lowered_for(attend, given, "sm103").compile())
-            if each.kernel.startswith("paged_decode_attention")]
-    assert ours and not any(each.spills or each.frame for each in ours), ours
+def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():
+    """A multi-token cached call naming no documents continues its row's last (row 17325): over a row whose
+    cache holds three documents (slots 0-2, 3-5, 6-9, the call's own keys at 8 and 9, two slots unfilled),
+    its documents (`cached_documents`) are ascending ids with its padding last, as a packed sequences'
+    kernel reads them (the call's from 2, the earlier ones' all 1), so each of its queries sees its own
+    document's keys up to its own slot and none of the earlier documents' (`cross_document_mask`), where its
+    earlier documents' keys read as padding ahead of its own."""
+    kept = jnp.asarray([[1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 0, 0]])
+    held, slots = jnp.arange(12)[None] < 10, jnp.asarray([[8, 9]])
+    seen = cross_document_mask(cached_documents(slots, kept, held), causal=True, sliding_window=None)[:, 0]
+    expected = (kept[:, None, :] == 3) & (jnp.arange(12)[None, None, :] <= slots[:, :, None])
+    np.testing.assert_array_equal(seen, expected)

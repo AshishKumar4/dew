@@ -508,8 +508,9 @@ def mode_refused_server(args) -> dict:
     that takes two prompts a group for want of it, with `prefill` their prefill on a mesh of its own, of two
     devices a process, before their step; then, each device stated to hold more and none refused, serving
     two as the last process's room is gone each time a step is asked for again in it, and two more as it
-    stays. The admissions this process holds a step of and those it has refused before that, the most
-    prompts a step admitted while its room went and after, and what its prompts drew."""
+    stays, the others' devices with no byte to spare while it is refused. The admissions this process holds a
+    step of and those it has refused before that, the most prompts a step admitted while its room went and
+    after, and what its prompts drew."""
     import jax
     import pytest
     from model_support import initialized, serving_task
@@ -561,10 +562,15 @@ def mode_refused_server(args) -> dict:
             serve(server)
             server.programs.drained()
             going = max(size.rows for size in sizes_run(server))
-        for _ in range(2):
-            server.programs.calls.clear()
-            serve(server)
-            server.programs.drained()
+        with pytest.MonkeyPatch.context() as patch:
+            if rank < processes - 1:
+                # Every byte held for the programs they have loaded, whose workspace what was refused fits in.
+                patch.setattr(serving_programs, "least_spare",
+                              lambda devices: (1 << 41) * (not server.programs.over.refused))
+            for _ in range(2):
+                server.programs.calls.clear()
+                serve(server)
+                server.programs.drained()
     return {"held": held, "refused": refused, "going": going,
             "most": max(size.rows for size in sizes_run(server)), "drawn": drawn}
 

@@ -8,14 +8,12 @@ import blockwise_matrix
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from blockwise_matrix import CUBLASLT_PRECISION
 from generation_support import INTERPRETS
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import gemm, generation, projections
-from dew.nn.kernels.templates.gemm import quantized, tiling
 
 
 def _every_block(code: float) -> np.ndarray:
@@ -51,38 +49,6 @@ def a_blockwise_fp8_product_at_large_finite_scales_is_finite(interpret_on_cpu: b
                                                np.float32))
 
 
-@pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(target):
-    """Row 17541: a windowed launch's plan of its epilogue's scale loads (`step_scales.loads_of`) at a 128 x
-    128 tcgen05 tile on a B200 and a B300, over one window, a prime count and DeepSeek-V3's 56: its loads
-    hold every window once, the last the rest, and a load's copy, issued once its threads meet and at the
-    part's measured latency (`barrier_seconds`, `copy_latency`), lands within as many windows' products (the
-    windows of the load before it), or one load holds them all; one window, one load and one buffer; past one
-    window a load, as many as the shared memory its ring leaves holds (`within`)."""
-    from dew.nn.kernels.templates.gemm import pricing, step_scales
-
-    tile = tiling.Tiles(128, 128, 128, 4, 1, family="tcgen05")
-    found = generation.gpu_target(target)
-    family = pricing.family_of(tile, jnp.float8_e4m3fn, found)
-    fixed, per_byte = found.copy_latency
-    window = pricing.step_seconds(tile, found, (1, 1), issued=jnp.float8_e4m3fn)
-
-    scales = 4 * (tile.share + pricing.tile_columns(tile, family))  # a window's fp32 scales' bytes
-
-    def lands(windows: int) -> bool:
-        return found.barrier_seconds + fixed + windows * scales * per_byte <= windows * window
-
-    for steps in (1, 17, 56):
-        plan = step_scales.loads_of(tile, family, steps, found)
-        assert 1 <= plan.last <= plan.windows <= steps, plan
-        assert (plan.loads - 1) * plan.windows + plan.last == steps, plan
-        assert plan.loads == 1 or lands(plan.windows), plan
-        # No shared memory past the ring's depth holds one window a load; a block's room, the plan's own.
-        assert step_scales.within(plan, 0, tile, 128).windows == 1
-        assert step_scales.within(plan, 1 << 20, tile, 128) == plan
-    assert step_scales.loads_of(tile, family, 1, found).slots == 1
-
-
 E5M2_EDGES = {
     "row first": ((32768.0, 32768.0, 40960.0, 16384.0), (32768.0, 32768.0, 32768.0, 8192.0),
                   ((2.0 ** 23 + 3) * 2.0 ** 25, 9942050.0 * 2.0 ** 25)),
@@ -102,8 +68,8 @@ def _e5m2_edge(edge: str) -> tuple[np.ndarray, np.ndarray, tuple[float, float], 
 
 def an_e5m2_blockwise_kernel_gradient_at_fp32s_largest_is_finite(edge: str, interpret_on_cpu: bool = False
                                                                  ) -> None:
-    """`mosaic_tgmm.tgmm`'s step scaling, as the product's (row 13291).
-    Its routes name the template (row 13292)."""
+    """A blockwise kernel gradient's step scaling, as the product's (row 13291), on Rime's step-scaled
+    launch (row 13292)."""
     rows, matrix, (row_scale, column_scale), want = _e5m2_edge(edge)
     lhs_t = np.broadcast_to(rows[:128], (GRADIENT_DEPTH, 128)).astype(jnp.float8_e5m2)
     rhs_t = np.broadcast_to(matrix[:128], (GRADIENT_WIDTH, 128)).astype(jnp.float8_e5m2)
@@ -170,8 +136,8 @@ def _gradient_cublaslt(*operands):
 
 
 def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
-    """`mosaic_tgmm.tgmm` (`k_major`, `step_scales`): each block's partial scaled before the group sum, an
-    empty group's zero. Check 1 (`_gradient_cublaslt`): block-scaled FP8 on Hopper at cuBLASLt parity."""
+    """Rime's step-scaled kernel gradient: each block's partial scaled before the group sum, an empty
+    group's zero. Check 1 (`_gradient_cublaslt`): block-scaled FP8 on Hopper at cuBLASLt parity."""
     reference = blockwise_matrix.cublaslt_arm(_gradient_cublaslt)
     with generation.routes() as routes:
         assert_as_exact(jax.jit(_gradient("rime", interpret)), reference, _gradient_operands,
@@ -262,27 +228,6 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
     blockwise_matrix.assert_bitwise_leaves(("value", "d_x", "d_up", "d_down")[first:], fused[first:],
                                            separate[first:])
     assert ("blockwise_fp8", "rime") in {(route.choice, route.kernel) for route in routes}
-
-
-def test_a_blockwise_fp8_epilogues_codes_and_scales_are_the_recipes():
-    """`quantized.QuantizedRows` of blockwise FP8 on XLA's route: `projections.rows_quantized` of the
-    activated, once-rounded product (row 8547); a zero row's amax floored at 1e-4."""
-    rng = np.random.default_rng(8550)
-    values = rng.normal(size=(128, 256)).astype(np.float32)
-    values[3] = 0.0
-    values[5, :128] *= 1e4
-    values[7, 0], values[7, 1:4] = np.inf, (1.0, 0.0, -2.0)  # an infinite block's codes: the recipe's
-    values[9, 130], values[9, 131:134] = np.nan, (1.0, 0.0, -2.0)  # a NaN block's
-    acc = jnp.asarray(values)
-    rounded, codes, scales = quantized.QuantizedRows(jax.nn.relu)(acc)
-    stored_scales = quantized.stored(scales, (128, True))
-    want_codes, want_scales = projections.rows_quantized(jax.nn.relu(acc.astype(jnp.bfloat16)).astype(
-        jnp.bfloat16))
-    np.testing.assert_array_equal(np.asarray(rounded).view(np.uint16),
-                                  np.asarray(acc.astype(jnp.bfloat16)).view(np.uint16))
-    np.testing.assert_array_equal(np.asarray(codes).view(np.uint8), np.asarray(want_codes).view(np.uint8))
-    np.testing.assert_array_equal(np.asarray(stored_scales).view(np.uint32),
-                                  np.asarray(want_scales.T).view(np.uint32))
 
 
 def fp8_codes_convert_as_the_rounding_does():

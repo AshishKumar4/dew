@@ -139,8 +139,9 @@ def test_a_step_one_process_of_a_pool_has_no_room_for_is_refused_on_every_one(tm
     shape, before it: both hold the steps that admit one and have the narrower of those refused, before
     either compiles another (row 19898), and ask for no wider one of two. Where the second's room comes, and
     is gone as the step is asked for again in it, neither compiles it: the first waited in its compile's votes
-    for one that had skipped it. Once the room stays both compile what was refused, and admit two; and each
-    prompt draws what it draws alone."""
+    for one that had skipped it. Once the room stays both compile what was refused, and admit two, though the
+    first, which refused nothing, has no byte to spare: held as a shortage of none, it kept the step refused
+    (row 20105). Each prompt draws what it draws alone."""
     # Within less than the four minutes a process waits for a vote its peer never casts.
     pool = run_pool("refused_server", tmp_path, 2, timeout=150, script=WORKER,
                     **({"devices": 3, "prefill": True} if prefill else {"devices": 1}))
@@ -711,13 +712,14 @@ def test_preparing_a_server_runs_no_program_and_leaves_its_steps_none_to_compile
 @dataclasses.dataclass(frozen=True)
 class Room:
     """Requests to a server on a device that states less memory than their steps take at once: the server's
-    cache and slots, and `between`, two admissions, each a count of rows by a width, whose mean bytes the
-    device holds."""
+    cache and slots, `between`, two admissions, each a count of rows by a width, whose mean bytes the device
+    holds, and whether it compiles every program it runs, those an earlier test's compiled let go first."""
 
     requests: tuple[tuple[str, int], ...]
     between: tuple[tuple[int, int], tuple[int, int]]
     slots: int = 8
     cache: DenseKV | PagedKV = dataclasses.field(default_factory=DenseKV)
+    unshared: bool = False
 
 
 LONG = (("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5)))
@@ -728,7 +730,10 @@ ROOMS = {
     "below a tile": Room(BRIEF, ((0, 0), (1, 64)), slots=2),
     "below a tile, paged": Room(BRIEF, ((0, 0), (1, 64)), slots=2, cache=PagedKV(page_size=16, pages=64)),
     "two of six": Room(tuple((str(1 + at) * 40, 4) for at in range(6)), ((2, 40), (4, 40)), slots=6),
-    "16 of 24": Room(tuple((str(1 + at % 9) * 40, 4) for at in range(24)), ((16, 40), (24, 40)), slots=24),
+    # Its room is judged by a step of two rows, which then serves the last eight (row 20157: whose keys'
+    # program compiled as it first ran).
+    "16 of 24": Room(tuple((str(1 + at % 9) * 40, 4) for at in range(24)), ((16, 40), (24, 40)), slots=24,
+                     unshared=True),
 }
 
 
@@ -740,6 +745,8 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
     not: no admission passes its room, no step compiles to serve them or to find what does not fit, and every
     request draws what it draws alone."""
     room, lone = ROOMS[name], task(Sampling(), capacity=1024)
+    if room.unshared:
+        options.release()
     serving = functools.partial(Server.from_task, lone, slots=room.slots, capacity=1024, cache=room.cache)
     roomy = serving()
     limit = (admission_bytes(roomy, 1, 64) - 1 if "tile" in name
@@ -849,8 +856,7 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
         assert_drawn_alone(served(server, four), lone, four)
     # Room that comes and goes, as a step's own arrays do, asks for it again, once no other compiles behind
     # the steps: that one ends as the room is gone, so it compiles as the room comes back, once, and not in
-    # room it was refused in already (row 19998). Refused among steps that compile at once it compiles twice a
-    # turn, once more alone to tell which was (`Programs.compile`).
+    # room it was refused in already (row 19998).
     for more in (1 << 30, 0, 1 << 30, 0):
         asked.append(0)
         with on((1 << 40) + more):
@@ -1122,6 +1128,31 @@ def test_a_server_beside_a_prefill_mesh_admits_what_its_own_devices_have_room_fo
     held = jax.tree_util.tree_leaves_with_path(allocated_cache(lone.model, lone.variables, 1))
     lent = sum(leaf.nbytes for path, leaf in held if leaf_name(path) in ("cached_key", "cached_value"))
     assert 0 < lent < 1 << 24 and going_on[1] - fresh[1] >= lent
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.usefixtures("unshared")
+def test_a_prefill_refused_on_a_mesh_of_its_own_is_asked_for_again_as_that_mesh_has_room(monkeypatch):
+    """Two prompts whose prefill together the devices of a mesh of its own refuse for their memory, beside a
+    server's with less to give throughout: the step that admits both runs once the prefill mesh has more. What
+    was refused was held by the least room of either mesh, which none freed on the prefill's raised (row
+    20035)."""
+    lone, two, short = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in (1, 2)], [True]
+    refused_for_memory(monkeypatch, lambda lowered: bool(short) and admits(lowered, 2))
+    own, beside = jax.devices()[:1], jax.devices()[1:2]
+    with stand_in_gpus(own, 1 << 39, share=1.0):
+        with stand_in_gpus(beside, 1 << 40, share=1.0):
+            server = narrowing(Server.from_task(lone, slots=2, capacity=128,
+                                                prefill_mesh=MeshSpec().build(beside)))
+            assert_drawn_alone(served(server, two), lone, two)
+            server.programs.drained()
+        assert {size.rows for size in sizes_run(server)} == {1}
+        short.clear()
+        with stand_in_gpus(beside, 1 << 41, share=1.0):
+            for _ in range(2):
+                assert_drawn_alone(served(server, two), lone, two)
+                server.programs.drained()
+    assert max(size.rows for size in sizes_run(server)) == 2
 
 
 @pytest.mark.mesh(devices=3)

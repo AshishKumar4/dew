@@ -148,11 +148,8 @@ def _spec(case: dict[str, str]) -> tuple:
             streams = rows.update(shape=(*LEAD, WAYS * width))
             return streams, streams, rows
         case "apart":
-            # Mixed operands, their product promoted: an fp32 gate's up bf16, an fp16 gate's up fp32 (its
-            # up's gradient the forward's rounded SiLU coefficient's).
-            mixed = {jnp.dtype(jnp.float32): jnp.bfloat16, jnp.dtype(jnp.float16): jnp.float32}
-            up = jax.ShapeDtypeStruct(rows.shape, mixed[dtype]) if dtype in mixed else rows
-            return rows, up, jax.ShapeDtypeStruct(rows.shape, jnp.result_type(dtype, up.dtype))
+            # A gate and up of one dtype, as Rime's launch takes them: a promoted product is XLA's.
+            return rows, rows, rows
     return jax.ShapeDtypeStruct((*LEAD, 2, width), dtype), rows
 
 

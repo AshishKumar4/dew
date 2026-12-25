@@ -312,3 +312,31 @@ def test_documents_that_continue_another_convolve_after_their_chain_as_their_own
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 8), jnp.float32))
     assert_forks_as_own_rows(mixer, variables, 8, layout, "short conv",
                              gradient_seeds=FORKED_GRADIENT_SEEDS[layout], rows=FORKED_ROWS)
+
+
+def test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split():
+    """A bf16 conv's (`linear.causal_conv1d`, its taps and bias bf16) output and gradients with its rows split
+    over an Auto data axis of two, each device convolving its own rows (`linear._per_row_shard`), on par
+    (check 1) with XLA's conv of the rows whole (`xla_conv1d`, the conv each device runs off a GPU), the
+    float64 conv the truth: the devices' partial sums of the taps' and bias's gradients add in fp32 and round
+    once to bf16 (`sharding.widened_whole`), where each device's rounded to bf16 before they added."""
+    from dew.nn.linear import causal_conv1d
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(jax.sharding.AxisType.Auto,), devices=jax.devices()[:2])
+
+    def run(conv, dtype):
+        return with_gradients(lambda x, taps, bias: conv(x.astype(dtype), taps.astype(dtype), activation=True,
+                                                         bias=bias.astype(dtype), dtype=dtype))
+
+    def draw(seed):
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 20480]))
+        x, cotangent = (jnp.asarray(rng.standard_normal((4, 64, 32)), jnp.bfloat16) for _ in range(2))
+        taps = jnp.asarray(rng.standard_normal((32, 4)) * 0.5, jnp.bfloat16)
+        return x, taps, jnp.asarray(rng.standard_normal(32), jnp.bfloat16), cotangent
+
+    # Under the mesh the conv's rows split over its data axis, as the rule table places them (`_row_split`);
+    # XLA's conv takes no such split.
+    with jax.set_mesh(mesh):
+        split, whole = (jax.jit(run(conv, jnp.bfloat16)) for conv in (causal_conv1d, xla_conv1d))
+        assert_as_exact(split, whole, draw, "a bf16 conv, its rows split over two devices", seeds=16,
+                        truth_fn=jax.jit(run(xla_conv1d, jnp.float64)))

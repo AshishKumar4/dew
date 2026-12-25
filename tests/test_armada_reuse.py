@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 
@@ -105,6 +106,9 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     assert said[0] == said[1] and said[1][0] == kept and said[1][1]
     held_cls, held_key = kept[(mem_file, "")].split(":", 1)
     assert ci.reused("3.12", mem_file, "", common, kept=(held_cls, held_key)) is not None
+    # The machine's whole memory stated as a limit, as a container that is its machine states it, is none.
+    (cgroup / "memory.max").write_text(f"{os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')}\n")
+    assert ci.reusable("3.12", [(mem_file, "")], common, {}) == kept
     # A genuine memory limit change must still miss both planner reuse and kept-token validation.
     (cgroup / "memory.max").write_text("4294967296\n")
     assert not ci.reusable("3.12", [(mem_file, "")], common, {})
@@ -252,7 +256,8 @@ def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_ca
         ci, tmp_path, monkeypatch, cache_worker):
     """When .armada.json or CLASSES lists an inactive CPU class ahead of the serving class, an edited
     file's miss still reports the active class's changed input rather than the inactive class's missing
-    shared epoch."""
+    shared epoch, and asks the store no more than which classes the row ran on and, of each, for its last
+    run, a green one of the row's inputs as they are and main's own."""
     assert ci.CLASSES[0] == "GenuineIntel-6-106"
     verdict, _ = planned_checkout(ci, tmp_path, monkeypatch, cache_worker,
                                   "AuthenticAMD-25-17", "GenuineIntel-6-143")
@@ -262,8 +267,11 @@ def test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_ca
     missed: dict[str, int] = {}
     changed: dict[str, float] = {}
     impact: dict = {}
+    _, _, seen = cache_worker
+    seen.clear()
     kept = ci.reusable("3.12", [("tests/test_a.py", ""), ("tests/test_b.py", ""), ("tests/test_c.py", "")],
                        common, missed, changed, impact=impact)
+    assert len([path for path in seen if "/test_c.py/" in urllib.parse.unquote(path)]) <= 4
     assert sorted(kept) == [("tests/test_a.py", ""), ("tests/test_b.py", "")]
     assert missed == {ci.records.MISSED["inputs"]: 1}
     assert impact["missed_by_file"] == {"tests/test_c.py": 1}
