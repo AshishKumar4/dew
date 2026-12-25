@@ -137,7 +137,7 @@ def test_a_kinds_key_data_seed_mesh_and_adapter_reach_what_it_trains(kind, tmp_p
 # ----------------------------------------------------------- options a saved task is built with (row 2285)
 
 CELLS = [pytest.param(settings, runs,
-                      id="-".join((settings.__name__, *(run.builder.__name__ for run in runs))))
+                      id="-".join((settings.__name__, *(run.cell for run in runs))))
          for settings in SETTINGS if settings.__name__ != "ImageSettings"
          for runs in ([(run,) for run in TASK_RUNS[settings.__name__]]
                       if all(run.options for run in TASK_RUNS[settings.__name__])
@@ -162,7 +162,7 @@ def test_each_option_a_saved_task_is_built_with_reaches_it_from_the_command_line
     declared = TASK_RUNS[settings.__name__]
     found, done = [], frozenset()
     for run in runs:
-        witnessed = witnessed_on(run, settings, tmp_path / run.builder.__name__, done)
+        witnessed = witnessed_on(run, settings, tmp_path / run.cell, done)
         assert set(run.options or ()) <= witnessed.options.keys(), "an option its run holds none of"
         found.append(witnessed)
         done |= witnessed.options.keys() - witnessed.failures.keys()
