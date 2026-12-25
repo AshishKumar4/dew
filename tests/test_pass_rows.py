@@ -51,6 +51,9 @@ def test_a_pass_contracts_the_rows_its_weights_reach_as_it_contracts_every_row(r
     weights = reads.row_weights(index=4, tau=0.5, step=step)
     held = weighed_rows(active_rows(weights, read_at.active_rows, read_at.knot_rows), table)[1]
     assert held.shape == (run, 3)
+    # Each token's own run of its rows, its tables' rows read at it alone (row 19917).
+    tokens = active_rows(every[-1], read_at.active_rows, read_at.knot_rows)
+    assert tokens.weights.shape == (1, 9, run) and tokens.start.shape == (1, 9)
 
 
 @pytest.mark.parametrize("read_at, step", [(TimeReads(5), None), (TimeReads(5, shortcut=True), 0.25),
