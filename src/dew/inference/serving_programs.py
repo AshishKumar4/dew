@@ -100,6 +100,7 @@ from dew.nn.numerics import Numerics
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered, Looped
 from dew.nn.sharding import FORWARD, placing, whole
+from dew.sampling import decoding
 from dew.sampling.decoding import Finishing, LogitsTransform
 from dew.sampling.guided import Grammar
 from dew.telemetry.compiles import making
@@ -154,6 +155,8 @@ class Programs:
         from dew.nn.kernels import tuning_run
 
         self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
+        self.reads_history: bool
+        """Whether the policy reads the tokens its rows hold (`decoding.reads_history`, as `open` finds)."""
         self.over: PoolPrograms
         """The programs over the pool the server holds (`open`, `grown`)."""
         self.bindings: Bindings = {}
@@ -346,6 +349,9 @@ class Programs:
         """Make the programs over the server's first pool, whose state is of `shapes`, each weight read as a
         checkpoint stores it: laid with its depth contiguous for Rime's decode GEMV, a dense decoder's 16-row
         step took 3.71 ms on an H100 against 2.40 to 2.55 so stored."""
+        self.reads_history = decoding.reads_history(
+            self.transforms, self.stopping, width=shapes.tokens.shape[-1],
+            vocab=shapes.decoder.logits.shape[-1])
         self.over, said = self.agreed(
             "a server's first step", functools.partial(self.made, model, shapes, variables),
             lambda over: over.compile_s)
@@ -571,11 +577,11 @@ class Programs:
             (placement.reach, placement.width, placement.rows), self.sizes.whole, strict=True)))
 
     @property
-    def _recalls(self) -> bool:
+    def recalls(self) -> bool:
         """Whether a program writes tokens into a paged row's history that no piece of its own holds
-        (`Server._recalled`): where pieces write their own alone, those its prompt shares, and the last draw
-        of a preempted row that drafts."""
-        return self.sizes.lane is not None and isinstance(self.rows, PagedRows) and (
+        (`Server._recalled`): where pieces write their own alone and the policy reads a row's tokens, those
+        its prompt shares, and the last draw of a preempted row that drafts."""
+        return self.reads_history and self.sizes.lane is not None and isinstance(self.rows, PagedRows) and (
             self.rows.pages[0].prefix_cache or self.rows.placement.plan is not None)
 
     def _mover_programs(self, formats: Formats) -> dict[str, OuterProgram]:
@@ -596,7 +602,7 @@ class Programs:
         if part.offloads:
             movers["read_pages"], movers["written_pages"] = page_programs(formats, self._admitted)
         movers["written_tables"] = table_program(formats, self._admitted, self.groups)
-        if self._recalls:
+        if self.recalls:
             movers["remembered"] = history_program(formats, self._admitted, self.groups)
         return movers
 
@@ -628,7 +634,7 @@ class Programs:
             copied("entries", (states,), entry_shapes(states, 1), self.rows.states)
         grown = places(self.slots * self.rows.needed(self.sizes.written), placed=self._admitted)
         calls["written_tables"] = (resident, carried, grown, grown, grown)
-        if self._recalls:
+        if self.recalls:
             assert self.sizes.lane is not None
             calls["remembered"] = (resident, carried, *(
                 jax.ShapeDtypeStruct((self.slots, *field.shape), field.dtype, sharding=self._admitted)

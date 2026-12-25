@@ -1883,9 +1883,10 @@ class Server:
         No piece of a row's holds them, and where a step lays its prompts in lanes each piece writes its own
         alone in the row's history (`Admission.places`), so another program writes these (`history_program`),
         once a seating, before the row's first piece; and with them a preempted row's last draw where its next
-        block feeds that (`Row.unfed`), which no piece prefills."""
+        block feeds that (`Row.unfed`), which no piece prefills. None where the policy reads no row's tokens
+        (`Programs.recalls`): a burst over one long system prompt took a call for every lane a slot of it."""
         found: list[list[Shared]] = [[] for _ in self._local]
-        if (lane := self.sizes.lane) is None:
+        if (lane := self.sizes.lane) is None or not self.programs.recalls:
             return found
         size = self.slots // self.groups
         for slot, row in [pair for pair in self._rows.items() if not pair[1].told]:

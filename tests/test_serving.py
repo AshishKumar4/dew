@@ -273,6 +273,8 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         # A lane brings its own tokens, not its prompt's or its row's history.
         lanes = jax.tree.leaves(server.programs.blank(4, server.sizes.lane, ()))
         assert max(leaf.size // leaf.shape[0] for leaf in lanes) == server.sizes.lane < server.capacity
+        # Its policy reads what its rows hold, so the tokens they share are written there.
+        assert ("remembered" in server.programs.movers) == isinstance(flow.options["cache"], PagedKV)
     if name.startswith("offloaded"):
         pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
                   if leaf_name(path) in POOLED]
