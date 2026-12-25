@@ -723,7 +723,7 @@ def _published(source: Pretrained, variables: Variables, dtype: jnp.dtype) -> Pr
 
     kept, held = loop_release.held_apart(source.model, thaw(variables))
     published = replace(source, variables=kept).map_variables(lambda tree: _served(tree, dtype))
-    return replace(published, variables=loop_release.held_back(source.model, published.variables, held))
+    return replace(published, variables=loop_release.rejoined(source.model, published.variables, held))
 
 
 @dataclass(frozen=True)

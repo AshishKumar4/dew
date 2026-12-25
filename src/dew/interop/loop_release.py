@@ -260,7 +260,7 @@ def held_apart(model, variables: Variables) -> tuple[Variables, Mapping[tuple[st
     """`variables` (thawed: every parameter under `params`) without `model`'s loop's own parameters (`own`),
     and those by their paths in its decoder's parameters: none where it runs no residual-read loop. A
     publication casting a tree to its serving dtype holds them apart (`dew.inference.rollouts`), as the
-    release writes them in float32 (`loop_split`), so no cast rounds them first; `held_back` restores them."""
+    release writes them in float32 (`loop_split`), so no cast rounds them first; `rejoined` restores them."""
     if not held_loop(model):
         return variables, {}
     params = flatten_dict(dict(_decoder_params(model, variables)))
@@ -269,7 +269,7 @@ def held_apart(model, variables: Variables) -> tuple[Variables, Mapping[tuple[st
     return _with_decoder_params(model, variables, kept), held
 
 
-def held_back(model, variables: Variables, held: Mapping[tuple[str, ...], object]) -> Variables:
+def rejoined(model, variables: Variables, held: Mapping[tuple[str, ...], object]) -> Variables:
     """`variables` holding `model`'s loop's own parameters `held` again (`held_apart`'s inverse)."""
     if not held:
         return variables

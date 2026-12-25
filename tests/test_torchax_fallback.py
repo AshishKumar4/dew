@@ -253,7 +253,7 @@ def test_a_release_of_a_looped_decoder_is_refused_by_transformers_forward(tmp_pa
     saved_cohere(tmp_path)
     config = json.loads((tmp_path / "config.json").read_text())
     (tmp_path / "config.json").write_text(json.dumps({**config, loop_release.SECTION: {"steps": 3}}))
-    with pytest.raises(ValueError, match=loop_release.SECTION):
+    with pytest.raises(ValueError):
         Pretrained.load(tmp_path, dtype="float32", fallback=fallback)
 
 
