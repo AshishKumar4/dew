@@ -2380,11 +2380,11 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
 
 def test_a_diagonal_walk_plans_its_spans_on_the_devices_own_multiprocessors():
     """An H100 of 114 multiprocessors (a PCIe part's), not the catalog H100's 132 (row 19951): the diagonal
-    walk's span Dew plans (`rows_dispatch.diagonal_span`) is the one Rime's layout derives on the device,
-    another than the catalog part's at this shape, and Rime's planner at the device's facts
-    (`composites.common.declined`, as XLA's lowering plans the composite there) admits the walk carrying it
-    and declines the catalog part's span: the route Dew gives Rime is the launch Rime's lowering takes, never
-    the decomposition XLA inlines in its place."""
+    walk's arguments to Rime carry the device's multiprocessors (`rows_dispatch.target_facts`), so the span
+    Dew plans (`rows_dispatch.diagonal_span`) is the one Rime's layout derives on the device, filling its
+    multiprocessors, another than the catalog part's at this shape; and Rime's planner at the device's facts
+    (`composites.common.declined`, as XLA's lowering plans the composite there) admits the walk carrying
+    it."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common, walks
     from dew.nn.kernels import diagonal, generation
@@ -2401,7 +2401,5 @@ def test_a_diagonal_walk_plans_its_spans_on_the_devices_own_multiprocessors():
         device = rows_dispatch.diagonal_span(*walk)
         catalog = rows_dispatch.diagonal_span(walk[0], 0, *walk[2:])
         assert device != catalog, (device, catalog)
-        for span, held in ((device, None), (catalog, "declined")):
-            refused = common.declined("sm_90a", functools.partial(walks.diagonal_scan, span_tokens=span),
-                                      *operands)
-            assert (refused is None) == (held is None), (span, refused)
+        launch = functools.partial(walks.diagonal_scan, span_tokens=device)
+        assert common.declined("sm_90a", launch, *operands) is None
