@@ -692,8 +692,12 @@ class CausalTransformer(LinearProducts):
                                            if field.name not in resolved})
 
     def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
-        """The actual bank runs, split by layer spec, storage shape and adapter targets."""
-        return (DecoderBank((), self._planned_view(store), scanned=decoder_stages.banks_scanned()),)
+        """The actual bank runs, split by layer spec, storage shape and adapter targets: planned as their scan
+        reads them where it reads them (`decoder_stages.banks_scanned`), whatever the store holds now (its
+        layers, which a stack bound to them runs apart), else a layer each."""
+        scanned = decoder_stages.banks_scanned()
+        with generation.chosen(layer_scan="scanned" if scanned else "plain"):
+            return (DecoderBank((), self._planned_view(store), scanned=scanned),)
 
     def stored_view(self, store: Variables) -> StackView:
         """How `store` holds this decoder's layer stack (`SteppedFeedForward`): where a one-stage state holds
