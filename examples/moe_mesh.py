@@ -27,6 +27,7 @@ with a frame every `snapshot_every` steps and a last frame that routes the gener
 """
 import html
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,7 +46,7 @@ from dew.data.dataset import DataPartition
 from dew.distributed.batches import DevicePrefetchIterator, batch_shardings
 from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import Server
-from dew.mesh import logical_spec
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.backbones import CausalTransformer, Mixture
 from dew.nn.expert_exchange import exchange_share
 from dew.nn.sharding import RESIDUAL
@@ -67,7 +68,8 @@ class Config:
     dispatch: str = "auto"
     """`exchange` sends each token to the device that holds its expert (all-to-all);
     `global` computes every expert where the token is, and needs no expert axis; `auto`, the model's
-    default, exchanges on an expert axis that divides the experts, which the run records as it ran."""
+    default, exchanges over the axes the experts are split over where they divide them, which the run
+    records as it ran."""
     experts: int = 8
     top_k: int = 2
     steps: int = 300
@@ -126,8 +128,9 @@ class Placement:
 
 
 def placement(mesh, kernel: jax.Array, batch_shape: tuple[int, int, int], layout: Layout,
-              dispatch: str) -> Placement:
-    """Read the placement off the mesh, the expert kernel and the layout's activation rule."""
+              exchanged: tuple[str, ...]) -> Placement:
+    """Read the placement off the mesh, the expert kernel, the layout's activation rule and the axes the
+    experts' exchange runs over (none under the global dispatch)."""
     devices = list(mesh.devices.flat)
     stored = kernel.sharding.devices_indices_map(kernel.shape)
     held = [range(*stored[device][0].indices(kernel.shape[0])) for device in devices]
@@ -140,14 +143,14 @@ def placement(mesh, kernel: jax.Array, batch_shape: tuple[int, int, int], layout
     rows = [slice(*part.indices(batch_shape[0])[:2]) for part in rows]
     experts = kernel.shape[0]
     owner = np.tile(np.arange(len(devices))[:, None], (1, experts))
-    if dispatch == "exchange":
-        # The exchange's all-to-all runs over the expert axis alone: a device
-        # trades with the devices that share its place on every other axis.
+    if exchanged:
+        # The exchange's all-to-all runs over the axes the experts are split over: a device trades with
+        # the devices that share its place on every other axis.
         position = {device: np.argwhere(mesh.devices == device)[0] for device in devices}
-        axis = mesh.axis_names.index("expert")
+        axes = [mesh.axis_names.index(axis) for axis in exchanged]
         for index, device in enumerate(devices):
             group = [other for other, peer in enumerate(devices)
-                     if np.array_equal(np.delete(position[peer], axis), np.delete(position[device], axis))]
+                     if np.array_equal(np.delete(position[peer], axes), np.delete(position[device], axes))]
             for expert in range(experts):
                 (owner[index, expert],) = [peer for peer in group if expert in held[peer]]
     return Placement(mesh, devices, held, kernel_slices, rows, owner)
@@ -230,7 +233,6 @@ def main(config: Config) -> None:
     # The step holds the scan's run of layers stacked; its stored form reads layer 0's kernel by name.
     kernel = trainer.stored(state).variables["params"]["layers_0"]["mlp"]["experts"]["gate_proj"]["kernel"]
     print(f"Expert kernel {kernel.shape} placed as {kernel.sharding.spec}")
-    shards = mesh.shape["expert"]
     # The compiled step returns no routing, so a second forward over the
     # step's parameters and inputs reads the routers' sown selections.
     selections = jax.jit(lambda params, tokens: model.apply(params, tokens, mutable=["router"])[1]["router"])
@@ -242,12 +244,16 @@ def main(config: Config) -> None:
         operations, groups = all_to_all_ops(trainer.executable.as_text())
         print(f"The compiled training step holds {operations} all-to-all operations"
               + (f" over {groups}" if groups else ""))
-        # The dispatch the model ran on this mesh, by the rule its layers resolve it with: `auto`, the
-        # model's default, exchanges where an expert axis divides the experts. The compiled step's
-        # all-to-all count above is a diagnostic: XLA may add one resharding under the global dispatch.
-        dispatch = mixture.dispatch_over(shards)
+        # The axes the model's layers exchanged their tokens over on this mesh, under the layout's rules
+        # (`Mixture.exchange_axes`): those the experts lie on (the kernel's leading entry, None where its
+        # spec states none), where the stated dispatch exchanges (`auto`, the model's default, where they
+        # divide the experts); none under the global dispatch. The compiled step's all-to-all count above
+        # is a diagnostic: XLA may add one resharding under the global dispatch.
+        with nn.logical_axis_rules(trainer.layout.axis_rules):
+            exchanged = mixture.exchange_axes(mesh_axes((*kernel.sharding.spec, None)[0]), mesh)
+        dispatch, shards = "exchange" if exchanged else "global", math.prod(mesh.shape[a] for a in exchanged)
         where = placement(mesh, kernel, (config.batch_size, config.sequence_length, 64), trainer.layout,
-                          dispatch)
+                          exchanged)
         for current in range(1, config.steps + 1):
             # LMObjective predicts text[:, 1:] from text[:, :-1].
             inputs = batch["text"][:, :-1]
@@ -282,7 +288,7 @@ def main(config: Config) -> None:
         print(f"{start.lstrip()!r} -> {generation.text[0].split(chr(10))[0]!r}")
     sequences = np.concatenate([np.asarray(generation.tokens) for generation in generations])
     sequences_on_mesh = jax.device_put(sequences, batch_shardings(mesh, {"text": sequences})["text"])
-    inference = placement(mesh, kernel, (*sequences.shape, 64), trainer.layout, dispatch)
+    inference = placement(mesh, kernel, (*sequences.shape, 64), trainer.layout, exchanged)
     frames.append({
         "label": "after training: one forward over the prompts and their greedy continuations", "step": None,
         "loss": None,

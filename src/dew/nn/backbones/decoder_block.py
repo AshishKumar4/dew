@@ -37,7 +37,7 @@ from ..attention_residuals import (
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
 from ..engram import Engram
-from ..expert_routes import EXPERT_DISPATCHES
+from ..expert_routes import EXPERT_DISPATCHES, exchange_axes
 from ..flops import counted_flops, parameter_flops, projection_flops
 from ..gemma3n import AltUp, AltUpLayer, LaurelBlock
 from ..gemma4_moe import Gemma4Experts
@@ -417,6 +417,15 @@ class Mixture:
             return ("a capacity counts the row's tokens routed before each, which a window of forks "
                     "counts otherwise")
         return None
+
+    def exchange_axes(self, placed: tuple[str, ...], mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh
+                      ) -> tuple[str, ...]:
+        """The mesh axes its layers exchange their tokens over on `mesh`, their banks' experts placed over
+        `placed` (a bank's leading dimension's axes), under the rules in context: the leading part of the
+        axes the rules split the experts over that they lie on, where `dispatch` exchanges there
+        (`expert_routes.exchange_axes`, the one decision its layers, a run's memory and its placement
+        read); none where it dispatches globally."""
+        return exchange_axes(self.dispatch, self.experts, placed, mesh)
 
     @property
     def _routes_by_block(self) -> bool:
