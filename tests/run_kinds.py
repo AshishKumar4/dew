@@ -325,9 +325,12 @@ def blockwise(root: Path, drawn: bool, release: str = str(DIFFUSION_GEMMA), toke
 
 def blocked(root: Path, drawn: bool) -> RunConfig:
     """`decision`'s run as a fresh head over a tiny causal backbone whose full attention reads blocks
-    (`--source.attention`), whose rows a split takes, which a release's rows never are."""
-    return dataclasses.replace(decision(root, drawn), pretrained=str(QWEN_TINY), source=SourceOptions(
-        text_only=True, attention={"full_attention": "block_bidirectional"}))
+    (`--source.attention`), whose rows a split takes, which a release's rows never are: each row one block
+    (`whole`), so a split of its built-in rows reads them otherwise, the one its layout's own law makes (at
+    the question) among them, which a run that states none would train again to no change."""
+    return dataclasses.replace(decision(root, drawn), pretrained=str(QWEN_TINY),
+                               rows=RowBudgets(split="whole"), source=SourceOptions(
+                                   text_only=True, attention={"full_attention": "block_bidirectional"}))
 
 
 def saved_record(run: RunConfig, root: Path, name: str) -> Path:
