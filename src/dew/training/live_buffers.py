@@ -200,8 +200,8 @@ class _PlannedTensor(TypedDict):
     dtype: str
     kind: str
     number: int | None
-    first: int
-    last: int
+    first: int | None
+    last: int | None
     storage: int
     name: str | None
     names: list[str]
@@ -308,36 +308,44 @@ class RimePlan:
         """The temporaries live at the first step holding the most of them, with every output and parameter,
         each in a memory of its own as XLA's are in allocations of their own; the reservation they lie in,
         past their peak's arrays its unattributed rest (`Assignment.peak`'s fields)."""
-        temporary = [index for index, tensor in enumerate(self.tensors)
-                     if tensor["kind"] in ("temporary", "workspace")]
+        spans = {index: span for index, tensor in enumerate(self.tensors)
+                 if tensor["kind"] in ("temporary", "workspace") and (span := self.span(index)) is not None}
         rises = [0] * (len(self.steps) + 1)
-        for index in temporary:
-            tensor = self.tensors[index]
-            rises[tensor["first"]] += tensor["bytes"]
-            rises[tensor["last"] + 1] -= tensor["bytes"]
+        for index, (first, last) in spans.items():
+            rises[first] += self.tensors[index]["bytes"]
+            rises[last + 1] -= self.tensors[index]["bytes"]
         held, at, most = 0, None, 0
         for position, rise in enumerate(rises[:-1]):
             held += rise
             if held > most:
                 at, most = position, held
-        peaked = [index for index in temporary
-                  if at is not None and self.tensors[index]["first"] <= at <= self.tensors[index]["last"]]
+        peaked = [index for index, (first, last) in spans.items() if at is not None and first <= at <= last]
         others = [index for index, tensor in enumerate(self.tensors)
                   if tensor["kind"] in ("output", "parameter")]
         return (tuple(LiveBuffer(**self.described(index)) for index in (*peaked, *others)),
                 {"allocated": self.reserved, "arrays": most, "tables": 0, "no_peak": 0,
                  "unattributed": self.reserved - most})
 
+    def span(self, index: int) -> tuple[int, int] | None:
+        """The first and last steps tensor `index` lives in; None for one no step reads or writes (an input a
+        compile keeps unused, `keep_unused`), which lives at none."""
+        tensor = self.tensors[index]
+        first, last = tensor["first"], tensor["last"]
+        return None if first is None or last is None else (first, last)
+
     def intervals(self) -> tuple[LiveInterval, ...]:
         """Each tensor over its steps, one schedule the whole program's: its uses the steps reading it, each
-        with the name of what the step makes (the first tensor it writes)."""
+        with the name of what the step makes (the first tensor it writes); none for a tensor no step reads or
+        writes (`span`)."""
         named = [(self.tensors[step["writes"][0]]["name"] if step["writes"] else None) or ""
                  for step in self.steps]
+        lived = [(index, span) for index in range(len(self.tensors))
+                 if (span := self.span(index)) is not None]
         return tuple(LiveInterval(
             **self.described(index), allocation=0, trace=0, timeline=0, whole=True, complete=True,
-            start=tensor["first"], end=tensor["last"] + 1, buffer=index, storage=tensor["storage"],
+            start=first, end=last + 1, buffer=index, storage=self.tensors[index]["storage"],
             charged=True, uses=tuple((position, named[position]) for position in self.readers.get(index, ())))
-            for index, tensor in enumerate(self.tensors))
+            for index, (first, last) in lived)
 
 
 def peak_live(executable: jax.stages.Compiled) -> tuple[LiveBuffer, ...] | None:

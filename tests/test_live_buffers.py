@@ -620,7 +620,9 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
                tensor("workspace", 1024, 2, 2, f"{backward}/dot_general", shape=(1024,)),
                tensor("output", 64, 3, 3, f"{backward}/reduce_sum", number=0),
                tensor("temporary", 96, 0, 3, f"{forward}/while/body/dynamic_update_slice"),
-               tensor("temporary", 8, 0, 0, None)]
+               tensor("temporary", 8, 0, 0, None),
+               # An input the compile keeps that no step reads (`keep_unused`): Rime states no steps of it.
+               tensor("parameter", 16, None, None, number=2)]
     for index, each in enumerate(tensors):
         each["storage"] = index
     steps = [{"kind": "kernel", "reads": [0, 1], "writes": [2, 7, 8]},
@@ -635,7 +637,8 @@ def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_
     assert sorted((buffer.instruction, buffer.kind, buffer.role) for buffer in live) == sorted([
         ("tensor 2", "temporary", ""), ("tensor 4", "temporary", ""), ("tensor 5", "temporary", "workspace"),
         ("tensor 7", "temporary", ""), ("tensor 6", "output", ""), ("tensor 0", "parameter", ""),
-        ("tensor 1", "parameter", "")])
+        ("tensor 1", "parameter", ""), ("tensor 9", "parameter", "")])
+    assert 9 not in {interval.buffer for interval in read.intervals()}
     assert allocation == {"allocated": 2048, "arrays": 1888, "tables": 0, "no_peak": 0, "unattributed": 160}
 
     profile = LiveProfile.of(read.intervals(), frozenset({(1, 0)}))
