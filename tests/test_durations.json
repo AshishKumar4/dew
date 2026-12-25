@@ -72,7 +72,7 @@ null,
 "task"
 ],
 "tests/test_ahead_certification.py::test_a_scanned_compile_ahead_carries_the_unstack_its_fit_returns_through": [
-120.28,
+48.178,
 null,
 1529376768,
 "task"
@@ -3493,91 +3493,91 @@ null,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits": [
-5.218,
+2.733,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so": [
-0.008,
+0.012,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran": [
-6.75,
+4.428,
 null,
 417726464,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it": [
-6.146,
+5.425,
 null,
 405970944,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_module_imported_by_name_is_its_files_input_and_no_earlier_files[plain]": [
-5.922,
+4.451,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_module_imported_by_name_is_its_files_input_and_no_earlier_files[under pytest's assertion rewriting]": [
-7.143,
+4.705,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_module_imported_from_its_bytecode_alone_is_its_files_input": [
-4.042,
+2.782,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_config_read_none": [
-30.296,
+21.106,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_process_ending_1_after_its_tests_passed_is_red": [
-1.573,
+1.582,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_python_child_uv_runs_over_this_environment_joins_its_files_record": [
-10.2,
+2.8,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_a_release_runs_none_of_the_files_that_digest_dews_source_again": [
-7.713,
+5.878,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_an_edit_reruns_the_files_whose_run_executed_what_it_changed": [
-8.742,
+5.299,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_each_files_record_is_its_own_where_files_share_a_process[a process a file]": [
-7.826,
+6.307,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_each_files_record_is_its_own_where_files_share_a_process[one process]": [
-6.637,
+4.094,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_each_start_needs_its_own_record_though_two_start_alike": [
-6.995,
+4.365,
 3.699,
 453226496,
 "task"
@@ -3589,373 +3589,373 @@ null,
 "task"
 ],
 "tests/test_armada_recorder.py::test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written": [
-0.095,
+0.084,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_what_a_conftest_starts_before_any_test_is_every_files_input": [
-10.467,
+5.472,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_what_a_run_sees_of_code_it_never_entered_is_its_input": [
-12.183,
+8.033,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_what_compiling_a_body_makes_of_the_code_around_it_is_its_modules_input": [
-4.469,
+3.243,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_recorder.py::test_what_runs_after_the_last_test_is_every_files_input": [
-7.871,
+4.701,
 null,
 453226496,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run": [
-35.479,
+7.614,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplaced": [
-5.959,
+2.984,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller of a task cancelled]": [
-16.044,
+7.53,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller of a task whose artifacts are full]": [
-19.816,
+9.29,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller]": [
-27.521,
+9.357,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[task]": [
-25.353,
+9.647,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_whose_inputs_cannot_be_read_still_asks_for_its_epoch_and_revokes": [
-12.308,
+3.894,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_pinned": [
-11.361,
+3.248,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time": [
-17.593,
+3.859,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file": [
-15.587,
+4.156,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_task_its_cached_row_and_a_targeted_run_name_the_same_tests_a_cpu_can_run": [
-12.499,
+6.165,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_cause": [
-8.865,
+3.248,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_compile_invalid_standalone_string_before_future_import_invalidates_cached_row": [
-5.668,
+2.97,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse": [
-4.962,
+2.367,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_reuse.py::test_site_classes_keeps_eager_cell_draw_cpu_classes_while_site_costs_excludes_them": [
-0.124,
+0.113,
 null,
 276545536,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_capture_naming_no_owner_arms_under_child_groups_and_its_collector_dies_with_its_process": [
-0.622,
+0.259,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_cell_its_judge_stopped_past_its_sites_other_cells_draws_to_its_own_look_alone": [
-41.068,
+31.098,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_check1_site_whose_whole_run_fits_a_task_runs_inline_under_its_own_row": [
-2.18,
+1.286,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_cold_plans_tasks_are_keyed_as_the_same_tasks_under_the_cache_on": [
-0.096,
+0.047,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_deadline_is_told_beside_the_work_it_left_and_borrowed_by_another_interpreter": [
-0.091,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace": [
-1.115,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares": [
-0.094,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_green_runs_cold_seconds_and_peaks_are_recorded_only_where_they_moved_and_were_its_own": [
-0.072,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut": [
-0.072,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_judge_judges_its_map_tasks_pooled_draws_from_its_inputs_and_refuses_a_pool_short_of_them": [
-26.577,
-20.316,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_map_task_draws_into_the_artifacts_armada_names_it_and_exits_1_where_its_draws_fail": [
-2.482,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_map_tasks_record_says_its_first_draw_the_compiles_within_it_and_each_arms_seconds": [
-2.782,
-2.585,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them[check1_shards]": [
-0.104,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them[shards]": [
-0.088,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_plan_narrowed_by_the_fleets_entries_holds_every_row_once_its_sites_whole_on_one_side[check1_shards]": [
-0.227,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_plan_narrowed_by_the_fleets_entries_holds_every_row_once_its_sites_whole_on_one_side[shards]": [
-0.072,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_plan_of_one_file_reads_no_other_and_light_files_pack_by_their_cold_seconds": [
-0.084,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_draws_and_judges_it_again": [
-18.203,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls": [
-5.897,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept": [
-6.785,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_inline_as_pooled": [
-85.021,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_its_last_stop": [
-0.281,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_count_only_by_its_cold_rate": [
-0.088,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates": [
-0.069,
-null,
-516702208,
-"task"
-],
-"tests/test_armada_shards.py::test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares": [
 0.082,
 null,
 516702208,
 "task"
 ],
+"tests/test_armada_shards.py::test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace": [
+0.494,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_generated_cell_is_a_site_its_files_check1_shards_literal_declares": [
+0.046,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_green_runs_seconds_are_recorded_where_its_file_is_cut_badly_and_its_peaks_where_its_own": [
+0.045,
+null,
+425451520,
+"task"
+],
+"tests/test_armada_shards.py::test_a_heavy_site_cut_to_units_alone_keeps_its_told_rate_and_its_cut": [
+0.047,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_judge_judges_its_map_tasks_pooled_draws_from_its_inputs_and_refuses_a_pool_short_of_them": [
+13.28,
+20.316,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_map_task_draws_into_the_artifacts_armada_names_it_and_exits_1_where_its_draws_fail": [
+1.809,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_map_tasks_record_says_its_first_draw_the_compiles_within_it_and_each_arms_seconds": [
+1.303,
+2.585,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them[check1_shards]": [
+0.038,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_marked_site_plans_a_map_task_each_per_task_draws_and_a_judge_that_waits_on_them[shards]": [
+0.049,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_plan_narrowed_by_the_fleets_entries_holds_every_row_once_its_sites_whole_on_one_side[check1_shards]": [
+0.116,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_plan_narrowed_by_the_fleets_entries_holds_every_row_once_its_sites_whole_on_one_side[shards]": [
+0.038,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_plan_of_one_file_reads_no_other_and_light_files_pack_by_their_cold_seconds": [
+0.051,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_red_map_task_revokes_its_sites_green_on_every_class_so_the_next_plan_draws_and_judges_it_again": [
+11.405,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls": [
+2.581,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept": [
+3.03,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_inline_as_pooled": [
+35.808,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_site_past_the_floor_plans_its_later_draws_by_waves_of_its_looks_and_its_last_stop": [
+0.061,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_site_whose_draws_read_the_algebras_store_draws_past_its_declared_count_only_by_its_cold_rate": [
+0.052,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates": [
+0.075,
+null,
+516702208,
+"task"
+],
+"tests/test_armada_shards.py::test_a_site_whose_map_tasks_drew_one_unit_each_is_cut_no_finer_than_it_declares": [
+0.074,
+null,
+516702208,
+"task"
+],
 "tests/test_armada_shards.py::test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge[heavy]": [
-0.132,
+0.056,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge[long]": [
-0.094,
+0.056,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge[shards]": [
-0.098,
+0.057,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge[slow-inline]": [
-0.103,
+0.055,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge[unjudged]": [
-0.091,
+0.057,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_site_whose_whole_run_may_not_fit_a_task_keeps_its_map_tasks_and_judge[untold]": [
-0.09,
+0.058,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_cost_counts_what_its_draws_paid_once_with_its_setup": [
-0.066,
+0.091,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_final_red_on_another_class_revokes_its_green_on_every_class[inline]": [
-9.625,
+5.194,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_final_red_on_another_class_revokes_its_green_on_every_class[judge]": [
-13.203,
+5.59,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_green_on_these_inputs_is_kept_whole_where_its_draws_ran_and_never_stands_for_its_maps": [
-18.505,
+6.265,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_heavy_units_are_a_task_alone_and_its_light_ones_merge_by_each_spans_own_cost": [
-0.072,
+0.069,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_judge_keys_every_draw_its_pool_holds_a_cells_drawn_alone_among_them": [
-0.157,
+0.072,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorded": [
-0.054,
+0.073,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured": [
-0.222,
+0.101,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_tasks_peak_is_its_own_only_where_its_worker_says_its_cgroup_is": [
-3.449,
+1.42,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_told_sites_tasks_draw_past_their_declared_count_what_the_slowest_class_fits": [
-0.083,
+0.06,
 null,
 516702208,
 "task"
 ],
 "tests/test_armada_shards.py::test_the_slowest_class_paces_a_site_against_the_class_most_tasks_ran_on_and_its_inline_run": [
-0.13,
+0.046,
 null,
 516702208,
 "task"
@@ -7648,139 +7648,139 @@ null,
 "task"
 ],
 "tests/test_cleanup.py::test_a_group_owned_for_a_block_ends_with_it_and_a_failing_close_is_a_note_on_the_blocks_own_error": [
-0.382,
+0.126,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_group_whose_leader_was_reaped_is_signalled_only_where_its_owner_started_it": [
-1.027,
+0.227,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_group_whose_owner_is_killed_before_its_lifeline_knows_it_ends_with_its_owner": [
-4.161,
+2.474,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_groups_lifeline_ends_when_the_last_process_its_leader_left_ends": [
-0.507,
+0.215,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_leader_is_given_its_grace_to_end_by_its_own_hand_before_the_group_is_killed[False--9]": [
-1.341,
+0.511,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_leader_is_given_its_grace_to_end_by_its_own_hand_before_the_group_is_killed[True-5]": [
-0.357,
+0.076,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_leader_that_forks_and_exits_at_once_leaves_what_it_forked_to_its_lifeline": [
-11.016,
+3.149,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_process_ended_inside_its_callers_handler_raises_the_failure_its_own_ending_meets": [
-0.256,
+0.116,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_run_unwinding_with_its_own_failure_keeps_it_and_notes_its_rollouts_failed_close": [
-6.544,
+2.81,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_start_interrupted_as_a_descriptor_opens_leaves_it_closed[pipe-1]": [
-0.212,
+0.137,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_start_interrupted_as_a_descriptor_opens_leaves_it_closed[pipe-2]": [
-0.22,
+0.141,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_start_interrupted_as_a_descriptor_opens_leaves_it_closed[pipe2-1]": [
-0.206,
+0.112,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_start_interrupted_as_a_descriptor_opens_leaves_it_closed[pipe2-2]": [
-0.214,
+0.134,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_start_interrupted_as_a_descriptor_opens_leaves_it_closed[pipe2-3]": [
-0.198,
+0.126,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_start_interrupted_before_its_command_runs_leaves_nothing_behind": [
-29.03,
+13.392,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_started_command_meets_sigpipe_as_popen_leaves_it[SIG_DFL-False]": [
-2.333,
+1.274,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_started_command_meets_sigpipe_as_popen_leaves_it[SIG_IGN-False]": [
-2.661,
+1.524,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_started_command_meets_sigpipe_as_popen_leaves_it[SIG_IGN-True]": [
-3.083,
+1.326,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_a_started_command_that_cannot_execute_raises_its_error_as_popen_does_and_leaves_no_group": [
-0.22,
+0.116,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_an_interruption_at_any_line_its_caller_runs_in_start_reaches_it_as_raised": [
-1.203,
+0.701,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_ending_a_group_ends_the_child_its_leader_left_and_gives_the_leaders_code": [
-0.374,
+0.078,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_every_step_runs_and_each_failure_carries_its_own_step": [
-0.009,
+0.003,
 null,
 464437248,
 "task"
 ],
 "tests/test_cleanup.py::test_threads_starting_their_first_groups_at_once_in_a_process_without_dew_all_start_them": [
-9.043,
+4.606,
 null,
 464437248,
 "task"
@@ -8178,25 +8178,25 @@ null,
 "tests/test_compile_ahead.py::test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for": [
 21.828,
 68.591,
-2191351808,
+1173086208,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_fit_planned_ahead_with_no_tracker_reads_a_validation_its_previews_alone_consume": [
 0.026,
 null,
-2191351808,
+1173086208,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_fit[one microbatch]": [
 16.169,
 40.538,
-2191351808,
+1173086208,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_frontier_at_the_ladders_top_lists_its_offloaded_sibling_at_its_last_fit[several]": [
 51.723,
 53.389,
-2191351808,
+1173086208,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_gated_delta_steps_mosaic_kernels_compile_ahead_for_the_gpu_it_targets": [
@@ -8208,49 +8208,49 @@ null,
 "tests/test_compile_ahead.py::test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes[1]": [
 22.88,
 98.819,
-924102656,
+1811279872,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_gathered_loops_step_reduces_each_vectors_gradient_once_whatever_its_passes[2]": [
 20.722,
 112.223,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is[gpu-RESOURCE_EXHAUSTED-False]": [
 0.007,
 null,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is[rime_cuda-RESOURCE_EXHAUSTED-True]": [
 0.009,
 null,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is[tpu-INVALID_ARGUMENT-False]": [
 0.007,
 null,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compiled_is[tpu-RESOURCE_EXHAUSTED-True]": [
 0.121,
 null,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_program_compiled_for_a_compile_only_gpu_is_refused_by_the_keeper_not_crashed_on": [
 1.851,
 2.555,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_stated_link_is_the_one_a_step_compiled_ahead_records_and_a_handed_run_traces_with": [
 14.127,
 42.077,
-1157140480,
+841445376,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs[sm100]": [
@@ -8286,13 +8286,13 @@ null,
 "tests/test_compile_ahead.py::test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs[sm89]": [
 7.902,
 76.918,
-1700368384,
+1039872000,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs[sm90]": [
 8.164,
 36.535,
-1700368384,
+1039872000,
 "task"
 ],
 "tests/test_compile_ahead.py::test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus[sm100]": [
@@ -15470,31 +15470,31 @@ null,
 "tests/test_decode_cache.py::test_a_packed_prompts_continuation_reads_its_last_document_alone[padded]": [
 3.836,
 18.427,
-1216352256,
+718147584,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_packed_prompts_continuation_reads_its_last_document_alone[qsa]": [
 3.072,
 16.278,
-1216352256,
+718147584,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_packed_prompts_continuation_reads_its_last_document_alone[window]": [
 3.214,
 16.582,
-1216352256,
+718147584,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot[csa-None]": [
 7.476,
 31.969,
-1216352256,
+718147584,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot[csa2-None]": [
 4.257,
 17.226,
-1216352256,
+718147584,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot[k-pool-4]": [
@@ -15554,13 +15554,13 @@ null,
 "tests/test_decode_cache.py::test_a_selecting_layer_reading_to_its_rows_reach_draws_as_one_reading_every_slot[qsa-watched-None]": [
 15.869,
 60.128,
-1343541248,
+996982784,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes[own hybrid-None]": [
 33.451,
 94.414,
-1343541248,
+996982784,
 "task"
 ],
 "tests/test_decode_cache.py::test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes[own hybrid-paged]": [
@@ -17084,79 +17084,79 @@ null,
 ],
 "tests/test_diffusion_objective.py::test_a_host_master_step_draws_each_examples_noise_as_the_resident_step_does": [
 19.754,
-49.247,
+34.419,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_preview_of_rows_an_eight_way_explicit_axis_splits_cuts_its_four_where_they_lie_whole": [
 1.941,
-5.524,
+4.609,
 1028087808,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[Cosine-DEIS]": [
 0.795,
-8.37,
+3.208,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[Cosine-DPMSolverMultistep]": [
 1.129,
-8.909,
+8.631,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[Cosine-DPMSolverSinglestep]": [
 0.856,
-11.305,
+2.994,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[Cosine-PNDM]": [
 1.176,
-16.221,
+5.271,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[Cosine-UniPC]": [
 1.004,
-14.27,
+3.549,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[EDM-DPMSolverSDE]": [
 2.12,
-21.456,
+9.008,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[EDM-Euler]": [
 2.918,
-25.659,
+5.138,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[EDM-Heun]": [
 1.973,
-15.198,
+5.125,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[EDM-LMS]": [
 1.577,
-10.428,
+4.366,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_sample_compiles_ahead_for_two_gpus_none_attached[EDM-MultiStepDPM]": [
 1.121,
-9.473,
+3.007,
 1340989440,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_an_image_task_walks_under_cfg_plus_plus_and_a_brownian_solver": [
 8.382,
-27.464,
+18.826,
 1340989440,
 "task"
 ],
@@ -19098,49 +19098,49 @@ null,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_stopped[local-1]": [
-19.055,
+12.422,
 null,
 1969291264,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_stopped[persistent-1]": [
 15.656,
-71.017,
+22.883,
 1969291264,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_control_run_resumed_from_its_checkpoint_ends_as_the_run_that_never_stopped[persistent-2]": [
 10.206,
-34.158,
+11.91,
 1969291264,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_its_carry[restarting]": [
-6.091,
+2.959,
 null,
 1977180160,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_its_carry[rewinding]": [
 7.1,
-27.258,
+17.689,
 1977180160,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_control_run_rolled_back_inside_an_update_rewinds_its_simulator_with_its_carry[serving]": [
 4.8,
-5.237,
+4.848,
 1977180160,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_pool_is_refused_a_rollout_that_checkpoints_its_state_as_its_run_starts": [
-40.703,
+21.571,
 30.428,
 2237865984,
 "task"
 ],
 "tests/test_env_rollout.py::test_a_pools_split_scored_by_its_episodes_agrees_and_fails_together": [
-9.739,
+4.142,
 13.065,
 2237865984,
 "task"
@@ -24742,38 +24742,38 @@ null,
 "task"
 ],
 "tests/test_gpu_lane.py::test_a_file_that_does_not_collect_is_its_own_red_row_and_the_lanes_other_files_run": [
-19.515,
+8.147,
 null,
 2021449728,
 "task"
 ],
 "tests/test_gpu_lane.py::test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_share": [
-38.765,
+17.114,
 null,
 2021449728,
 "task"
 ],
 "tests/test_gpu_lane.py::test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_memory": [
-10.264,
+3.681,
 null,
 2021449728,
 "task"
 ],
-"tests/test_gpu_lane.py::test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_units_name": 4.901,
+"tests/test_gpu_lane.py::test_a_lanes_prepare_runs_each_process_on_the_cpu_under_its_word_and_its_units_name": 1.907,
 "tests/test_gpu_lane.py::test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files": [
-15.78,
+6.659,
 null,
 2021449728,
 "task"
 ],
 "tests/test_gpu_lane.py::test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file": [
-0.905,
+0.426,
 null,
 2021449728,
 "task"
 ],
 "tests/test_gpu_lane.py::test_plan_prices_actual_work_across_recuts_and_uses_a_measured_whole_file": [
-0.109,
+0.039,
 null,
 2021449728,
 "task"
@@ -28692,265 +28692,265 @@ null,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source[caused]": [
-0.011,
+0.007,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source[grouped]": [
-0.012,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source[named]": [
-0.137,
+0.098,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_field_no_compiled_step_reads_stays_on_the_host": [
-0.041,
+0.018,
 0.116,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_fit_inside_an_asyncio_loop_leaves_the_loop_its_signals": [
-0.815,
+0.291,
 0.335,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_killed_program_leaves_no_loading_worker_running": [
-11.778,
+5.564,
 5.05,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_native_iterable_with_a_missing_first_batch_closes_its_probe": [
-0.012,
+0.003,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_nested_mix_repeated_whole_counts_every_corpus_it_delivered_on_both_passes": [
-0.161,
+0.072,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_prefetcher_restores_reads_and_closes_its_source_on_one_thread_at_the_position_consumed": [
-0.062,
+0.039,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_process_that_ends_as_its_state_is_read_is_not_running": [
-0.021,
-null,
-1713307648,
-"task"
-],
-"tests/test_iterator_lifecycle.py::test_a_program_that_ends_without_closing_its_prefetcher_exits_cleanly": [
-6.743,
-null,
-1713307648,
-"task"
-],
-"tests/test_iterator_lifecycle.py::test_a_refusal_before_the_transfer_finalizes_the_untransferred_source": [
-0.933,
-0.505,
-1713307648,
-"task"
-],
-"tests/test_iterator_lifecycle.py::test_a_repeated_mix_restored_anywhere_counts_what_its_position_holds": [
-0.077,
-null,
-1713307648,
-"task"
-],
-"tests/test_iterator_lifecycle.py::test_a_replay_refuses_a_shorter_provider_and_releases_its_read[False]": [
 0.009,
 null,
 1713307648,
 "task"
 ],
+"tests/test_iterator_lifecycle.py::test_a_program_that_ends_without_closing_its_prefetcher_exits_cleanly": [
+2.612,
+null,
+1713307648,
+"task"
+],
+"tests/test_iterator_lifecycle.py::test_a_refusal_before_the_transfer_finalizes_the_untransferred_source": [
+0.492,
+0.505,
+1713307648,
+"task"
+],
+"tests/test_iterator_lifecycle.py::test_a_repeated_mix_restored_anywhere_counts_what_its_position_holds": [
+0.035,
+null,
+1713307648,
+"task"
+],
+"tests/test_iterator_lifecycle.py::test_a_replay_refuses_a_shorter_provider_and_releases_its_read[False]": [
+0.005,
+null,
+1713307648,
+"task"
+],
 "tests/test_iterator_lifecycle.py::test_a_replay_refuses_a_shorter_provider_and_releases_its_read[True]": [
-0.026,
+0.008,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_source_that_fails_to_close_is_reported_once_beside_the_failure_before_it[body]": [
-0.01,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_source_that_fails_to_close_is_reported_once_beside_the_failure_before_it[close]": [
-0.011,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_source_that_fails_to_close_is_reported_once_beside_the_failure_before_it[end]": [
-0.008,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_source_with_no_deadline_of_its_own_closes_when_its_finalization_ends": [
-6.013,
+2.735,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_stop_reaches_the_source_under_its_wrapper_as_it_reads_or_closes[closing-host]": [
-0.02,
+0.004,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_stop_reaches_the_source_under_its_wrapper_as_it_reads_or_closes[closing-mapped]": [
-0.008,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_stop_reaches_the_source_under_its_wrapper_as_it_reads_or_closes[reading-host]": [
-0.008,
+0.003,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_stop_reaches_the_source_under_its_wrapper_as_it_reads_or_closes[reading-mapped]": [
-0.01,
+0.004,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_stop_request_racing_the_workers_close_reaches_the_source_it_read": [
-1.049,
+0.463,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_training_stream_that_runs_out_closes_and_ends_the_run_at_its_last_batch": [
-0.894,
+0.401,
 0.558,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_a_worker_repeat_restored_ended_keeps_the_counts_its_position_holds": [
-0.013,
+0.007,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_chain_cancellation_during_opening_keeps_one_reader_on_the_worker": [
-0.034,
+0.015,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_chain_statistics_count_the_records_every_worker_read": [
-12.774,
+5.344,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_chain_statistics_follow_each_corpus_through_direct_reads_and_resume": [
-0.083,
+0.028,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_chain_statistics_publish_without_reading_the_workers_live_iterator[False]": [
-0.054,
+0.026,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_chain_statistics_publish_without_reading_the_workers_live_iterator[True]": [
-0.043,
+0.012,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_corpus_counts_hold_through_grains_restore_into_a_smaller_cycle": [
-0.04,
+0.018,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_failed_thread_creation_finalizes_the_unstarted_source": [
-0.01,
+0.004,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_metric_failure_closes_owned_iterators_before_it_escapes[0]": [
-0.764,
+0.315,
 0.476,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_metric_failure_closes_owned_iterators_before_it_escapes[2]": [
-0.741,
+0.307,
 0.378,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_repeated_bounded_fit_releases_each_source_and_reuses_checkpointer": [
-19.327,
+7.55,
 24.593,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_sigint_during_fit_restoration_closes_only_after_restoration_returns": [
-1.124,
+0.456,
 0.538,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_terminal_outcome_finalizes_with_a_full_data_queue[None]": [
-0.024,
+0.006,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_terminal_outcome_finalizes_with_a_full_data_queue[failure1]": [
-0.014,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_timeout_does_not_close_a_running_generator_and_can_be_rejoined": [
-0.019,
+0.009,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_unused_chain_cancellation_does_not_open_its_grain_reader[prefetch_close-False]": [
-0.013,
+0.006,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_unused_chain_cancellation_does_not_open_its_grain_reader[prefetch_close-True]": [
-0.011,
+0.005,
 null,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_unused_chain_cancellation_does_not_open_its_grain_reader[request_stop-False]": [
-2.07,
+0.837,
 2.221,
 1713307648,
 "task"
 ],
 "tests/test_iterator_lifecycle.py::test_unused_chain_cancellation_does_not_open_its_grain_reader[request_stop-True]": [
-0.013,
+0.008,
 null,
 1713307648,
 "task"
@@ -29704,13 +29704,13 @@ null,
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm80-part1]": [
 1.932,
 46.276,
-1146122240,
+715481088,
 "task"
 ],
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm80-part2]": [
 6.808,
 27.096,
-1420218368,
+715481088,
 "task"
 ],
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm80-part3]": [
@@ -29722,19 +29722,19 @@ null,
 "tests/test_kernel_configs.py::test_every_declared_kernel_config_compiles_on_tritons_compiler_within_its_block[sm80-part4]": [
 1.167,
 32.656,
-466345984,
+715481088,
 "task"
 ],
 "tests/test_kernel_configs.py::test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down": [
 0.182,
 null,
-466345984,
+715481088,
 "task"
 ],
 "tests/test_kernel_configs.py::test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block[sm120-kda-keys-256]": [
 13.27,
 71.611,
-466345984,
+715481088,
 "task"
 ],
 "tests/test_kernel_configs.py::test_kimi_delta_attentions_kernels_compile_on_tritons_compiler_within_each_gpus_block[sm120-kda]": [
@@ -31567,97 +31567,97 @@ null,
 "task"
 ],
 "tests/test_launch.py::test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts": [
-14.389,
+5.558,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu": [
-4.697,
+1.388,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_on_rimes_gpu_platform_places_a_process_on_each_gpu": [
-4.5,
+1.792,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks": [
-5.91,
+3.439,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank": [
-1.125,
+0.531,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_ranks_lines_reach_the_launch_while_the_rank_runs": [
-3.501,
+1.313,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[15]": [
-3.495,
+1.729,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[1]": [
-2.89,
+1.729,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[2]": [
-2.749,
+1.371,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun": [
-4.379,
+1.765,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus": [
-3.068,
+1.299,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place": [
-3.496,
+1.273,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu": [
-3.719,
+1.658,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh": [
-1.829,
+1.298,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_an_allocation_stating_one_task_a_node_starts_it_with_the_nodes_cpus": [
-4.82,
+2.886,
 null,
 629325824,
 "task"
 ],
 "tests/test_launch.py::test_dew_and_its_launcher_import_where_the_platform_has_no_posix_only_signals": [
-4.032,
+1.344,
 null,
 629325824,
 "task"
@@ -31665,67 +31665,67 @@ null,
 "tests/test_layer_boundary.py::test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_in_flight[mamba3-no copies]": [
 61.068,
 129.014,
-2479435776,
+1695215616,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_in_flight[qsa_attention-copies]": [
 35.984,
 151.753,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_layer_boundary_holds_the_inputs_cotangent_with_the_next_layers_gradients": [
 1.334,
 3.754,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_lone_layers_projections_keep_their_own_ties_and_each_later_layer_trades_them_for_a_boundary": [
 3.176,
 6.173,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_projection_leaves_out_its_own_tie_only_in_a_layer_its_stack_tied": [
 0.995,
 2.105,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_training_stack_ties_a_run_of_one_layer_only_after_another[a period scanned]": [
 2.421,
 5.705,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_training_stack_ties_a_run_of_one_layer_only_after_another[a run of one, then scanned]": [
 1.85,
 8.918,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_training_stack_ties_a_run_of_one_layer_only_after_another[four runs of one]": [
 2.527,
 18.592,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_training_stack_ties_a_run_of_one_layer_only_after_another[one layer]": [
 2.271,
 12.185,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_training_stack_ties_a_run_of_one_layer_only_after_another[one scanned run]": [
 2.166,
 null,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_training_stack_ties_a_run_of_one_layer_only_after_another[weights replicated]": [
 2.093,
 12.573,
-1757327360,
+1091284992,
 "task"
 ],
 "tests/test_layer_stack.py::test_a_banked_decode_keeps_its_cache_banked_and_reads_its_layers_as_the_per_layer_cache": [
@@ -32084,19 +32084,19 @@ null,
 "tests/test_lightning_template.py::test_an_h100s_lightning_training_under_the_accurate_forms_compiles_spilling_nothing[looping]": [
 37.61,
 62.69,
-1505316864,
+1071030272,
 "task"
 ],
 "tests/test_lightning_template.py::test_an_h100s_lightning_training_under_the_accurate_forms_compiles_spilling_nothing[one wave]": [
 41.681,
 58.966,
-1505316864,
+1071030272,
 "task"
 ],
 "tests/test_lightning_template.py::test_fused_norm_route_keeps_frozen_decay_symbolic": [
 10.343,
 16.997,
-1505316864,
+1071030272,
 "task"
 ],
 "tests/test_lineage.py::test_a_decision_run_lowers_the_verified_moe_from_headers_without_loading_its_weights": [
@@ -33304,7 +33304,7 @@ null,
 "tests/test_loop.py::test_a_gathered_loops_step_over_four_devices_is_one_devices[first exit]": [
 65.098,
 227.617,
-1802739712,
+1338957824,
 "task"
 ],
 "tests/test_loop.py::test_a_gathered_loops_step_over_four_devices_is_one_devices[messages]": [
@@ -33484,7 +33484,7 @@ null,
 "tests/test_loop.py::test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_matrices": [
 29.123,
 152.297,
-1401229312,
+932159488,
 "task"
 ],
 "tests/test_loop.py::test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed": [
@@ -33496,19 +33496,19 @@ null,
 "tests/test_loop.py::test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once[full]": [
 29.063,
 75.087,
-748605440,
+1246035968,
 "task"
 ],
 "tests/test_loop.py::test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once[offloading]": [
 25.225,
 null,
-748605440,
+1246035968,
 "task"
 ],
 "tests/test_loop.py::test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once[saving]": [
 29.859,
 35.842,
-737980416,
+1246035968,
 "task"
 ],
 "tests/test_loop.py::test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once[shared]": [
@@ -33664,7 +33664,7 @@ null,
 "tests/test_loop.py::test_an_implicit_loop_takes_the_theta_method[a rule over two passes]": [
 18.932,
 70.284,
-2411810816,
+1630052352,
 "task"
 ],
 "tests/test_loop.py::test_an_implicit_loop_takes_the_theta_method[a rule's row per pass]": [
@@ -33676,7 +33676,7 @@ null,
 "tests/test_loop.py::test_an_implicit_loop_takes_the_theta_method[a theta per pass, two passes of its three]": [
 17.796,
 156.595,
-1680728064,
+1089912832,
 "task"
 ],
 "tests/test_loop.py::test_an_implicit_loop_takes_the_theta_method[a theta per pass]": [
@@ -35127,25 +35127,25 @@ null,
 "tests/test_mamba3.py::test_a_tokens_turn_at_a_dtypes_edge_stays_its_exact_product[float64]": [
 4.675,
 4.304,
-1575391232,
+1036922880,
 "task"
 ],
 "tests/test_mamba3.py::test_a_tokens_turn_at_a_dtypes_edge_stays_its_exact_product[fp32]": [
 4.479,
 4.289,
-1575391232,
+1036922880,
 "task"
 ],
 "tests/test_mamba3.py::test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_the_template": [
 10.1,
 45.435,
-1575391232,
+1036922880,
 "task"
 ],
 "tests/test_mamba3.py::test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing": [
 95.467,
 91.228,
-1575391232,
+1036922880,
 "task"
 ],
 "tests/test_mamba3.py::test_an_fp16_calls_reads_past_fp16s_range_stay_finite": [
@@ -40074,7 +40074,7 @@ null,
 "tests/test_multimodal_model.py::test_source_processor_and_cached_generation_match_reference[gemma3]": [
 12.609,
 27.22,
-1499848704,
+2755346432,
 "task"
 ],
 "tests/test_multimodal_model.py::test_source_processor_and_cached_generation_match_reference[gemma3n]": [
@@ -40116,13 +40116,13 @@ null,
 "tests/test_multimodal_model.py::test_source_steps_match_reference[qwen35]": [
 14.745,
 24.478,
-1953472512,
+2755346432,
 "task"
 ],
 "tests/test_multimodal_model.py::test_source_trained_export_and_frozen_buffers_match_reference[gemma3]": [
 2.028,
 36.195,
-1953472512,
+2755346432,
 "task"
 ],
 "tests/test_multimodal_model.py::test_source_trained_export_and_frozen_buffers_match_reference[gemma3n]": [
@@ -41570,7 +41570,7 @@ null,
 "tests/test_norm_swiglu.py::test_the_contiguous_stream_read_differentiates_the_gates_in_their_input_layout": [
 3.144,
 2.627,
-1392738304,
+1041686528,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_bundle_another_machine_published_first_is_kept_and_the_task_runs": [
@@ -42493,13 +42493,13 @@ null,
 "task"
 ],
 "tests/test_perf_gate.py::test_a_step_compiled_ahead_for_an_absent_gpu_is_a_sample_of_its_planners_seconds": [
-61.364,
+24.498,
 33.522,
 1006186496,
 "task"
 ],
 "tests/test_perf_gate.py::test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source": [
-3.34,
+1.669,
 null,
 1006186496,
 "task"
@@ -45928,79 +45928,79 @@ null,
 "task"
 ],
 "tests/test_process_support.py::test_a_forked_worker_runs_its_script_as_a_fresh_interpreter_does": [
-11.931,
+7.842,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_failure[failed]": [
-0.447,
+0.201,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_failure[jax_slow]": [
-8.557,
+2.962,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_failure[slow]": [
-6.303,
+2.882,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_failure[stalled]": [
-4.21,
+2.015,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_run_queued_on_a_shared_pool_behind_one_that_stalls_aborts_the_pool_once": [
-10.254,
+5.673,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_worker_ends_with_its_owner_however_the_owner_dies[forked]": [
-14.489,
+7.386,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_worker_ends_with_its_owner_however_the_owner_dies[owned]": [
-1.194,
+0.675,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_a_worker_that_ends_by_itself_leaves_its_owner_nothing_running": [
-0.281,
+0.13,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_each_forked_worker_compiles_into_its_own_cache_directory_alone": [
-2.222,
+1.595,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_finalizer_kills_descendants_after_the_session_leader_exits": [
-0.312,
+0.153,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_forked_workers_hold_their_own_environments_devices_and_hash_seeds": [
-23.305,
+15.154,
 null,
 1910829056,
 "task"
 ],
 "tests/test_process_support.py::test_terminating_a_forked_worker_kills_what_it_started": [
-0.266,
+0.193,
 null,
 1910829056,
 "task"
@@ -47560,73 +47560,73 @@ null,
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rated scan, port]": [
 1.414,
 4.856,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rated scan, template]": [
 16.531,
 50.35,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rwkv4, rows' documents alone]": [
 2.672,
 null,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rwkv4]": [
 2.453,
 null,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[selective scan, rows' documents alone]": [
 0.572,
 null,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[selective scan]": [
 0.802,
 null,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_gated_delta_net_trains_on_the_template_on_a_tpu_core": [
 5.7,
 4.536,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws": [
 0.011,
 null,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_skips_pullback_joins_its_rows_bands_and_keeps_a_nan": [
 4.121,
 4.879,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it": [
 1.228,
 2.905,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_aligned_and_fla_site_arrays_trace_under_eval_shape": [
 1.929,
 2.632,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_an_interpreted_checked_maps_call_refuses_the_template_named": [
 0.04,
 0.152,
-1701675008,
+1114120192,
 "task"
 ],
 "tests/test_recurrence_chunk.py::test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel": [
@@ -48172,7 +48172,7 @@ null,
 "tests/test_recurrence_mosaic.py::test_a_kimi_layers_training_kernels_keep_programs_every_process_states": [
 28.725,
 59.398,
-1123106816,
+1530437632,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_cache": [
@@ -48262,43 +48262,43 @@ null,
 "tests/test_recurrence_mosaic.py::test_a_scoreboard_calls_start_holds_at_its_derived_plan[nemotron-h-4b-ssd-True-sm90]": [
 24.776,
 29.649,
-2368798720,
+1392914432,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_states_walk_keeping_its_memory_in_tensor_memory_is_the_walk_carrying_it[gated delta training]": [
 18.127,
 52.286,
-1944203264,
+1392914432,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_states_walk_keeping_its_memory_in_tensor_memory_is_the_walk_carrying_it[ssd forward]": [
 3.778,
 14.606,
-1944203264,
+1392914432,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_training_calls_launches_state_what_a_steps_planner_reads_of_them[decay a head]": [
 11.015,
 3.649,
-1944203264,
+1392914432,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_training_calls_launches_state_what_a_steps_planner_reads_of_them[decay a key dimension]": [
 5.009,
 25.732,
-1944203264,
+1392914432,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_training_launchs_backward_kernels_carry_its_launch": [
 21.566,
 106.007,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_verdict": [
 19.315,
 52.789,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_turned_call_on_the_template_is_on_par_with_the_portable_math_interpreted[packed]": [
@@ -48309,37 +48309,37 @@ null,
 "tests/test_recurrence_mosaic.py::test_each_launch_lowers_once_however_many_layers_call_it": [
 26.403,
 11.347,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks0-False]": [
 1.27,
 5.984,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks1-False]": [
 0.296,
 0.063,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks10-False]": [
 0.031,
 0.078,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks11-False]": [
 0.024,
 null,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks12-False]": [
 0.095,
 16.076,
-1290915840,
+696512512,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks13-False]": [
@@ -48489,25 +48489,25 @@ null,
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks6-False]": [
 6.132,
 13.183,
-1340743680,
+923275264,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks7-False]": [
 5.456,
 11.469,
-1340743680,
+923275264,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks8-False]": [
 0.033,
 0.054,
-1340743680,
+923275264,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_interpreted[hooks9-False]": [
 0.026,
 null,
-1340743680,
+923275264,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_launches_sharing_a_kernels_trace_each_name_their_own": [
@@ -48537,31 +48537,31 @@ null,
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm100-kimi-linear-kda-bfloat16-forward]": [
 18.029,
 67.716,
-1118081024,
+793722880,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm100-kimi-linear-kda-bfloat16-training-packed]": [
 29.643,
 85.389,
-1118081024,
+793722880,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm100-kimi-linear-kda-bfloat16-training]": [
 11.837,
 35.38,
-1118081024,
+793722880,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm100-minimax-text-01-lightning-bfloat16-forward]": [
 13.742,
 3.346,
-1118081024,
+793722880,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm100-minimax-text-01-lightning-bfloat16-training]": [
 7.842,
 null,
-1118081024,
+793722880,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm100-nemotron-h-4b-ssd-bfloat16-forward]": [
@@ -48765,37 +48765,37 @@ null,
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-kimi-linear-kda-bfloat16-training]": [
 21.18,
 48.804,
-720797696,
+937078784,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-minimax-text-01-lightning-bfloat16-forward]": [
 3.396,
 null,
-720797696,
+937078784,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-minimax-text-01-lightning-bfloat16-training]": [
 8.65,
 null,
-720797696,
+937078784,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-nemotron-h-4b-ssd-bfloat16-forward]": [
 3.015,
 5.646,
-720797696,
+937078784,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-nemotron-h-4b-ssd-bfloat16-training]": [
 10.181,
 null,
-720797696,
+937078784,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-qwen3.5-27b-gdn-bfloat16-forward]": [
 10.007,
 30.275,
-720797696,
+937078784,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_decides[sm86-qwen3.5-27b-gdn-bfloat16-training-packed]": [
@@ -49805,37 +49805,37 @@ null,
 ],
 "tests/test_recurrence_witness.py::test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures[delta-sm80]": [
 18.847,
-53.03,
+22.739,
 1246089216,
 "task"
 ],
 "tests/test_recurrence_witness.py::test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures[delta-sm90]": [
 22.205,
-65.967,
+25.311,
 1246089216,
 "task"
 ],
 "tests/test_recurrence_witness.py::test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures[keys gated-sm80]": [
 14.787,
-24.552,
+32.785,
 1246089216,
 "task"
 ],
 "tests/test_recurrence_witness.py::test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures[keys gated-sm90]": [
 11.966,
-23.666,
+24.649,
 1246089216,
 "task"
 ],
 "tests/test_recurrence_witness.py::test_a_key_decays_forward_on_an_a100s_bundle_is_witnessed_its_read_out_past_its_walk": [
 20.703,
-54.622,
+24.286,
 1246089216,
 "task"
 ],
 "tests/test_recurrence_witness.py::test_two_bf16_parts_of_a_value_sum_within_its_staged_reach": [
 0.807,
-1.42,
+0.544,
 1246089216,
 "task"
 ],
@@ -51437,73 +51437,73 @@ null,
 "tests/test_residual_reads.py::test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no_layer_draws[attention]": [
 16.905,
 81.028,
-1638121472,
+1198600192,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no_layer_draws[in-context memory]": [
 20.041,
 60.475,
-1638121472,
+1198600192,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_differential_loops_reference_norm_launches_on_each_shards_rows": [
 8.107,
 25.625,
-1647210496,
+1198600192,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone": [
 25.631,
 68.914,
-2155982848,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_decoders_count_holds_its_differential_attention_each_later_pass": [
 0.01,
 null,
-2155982848,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_decoders_count_holds_its_feed_forwards_reads_each_later_pass": [
 0.009,
 null,
-2155982848,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_spatial_attention_block_is_its_block_at_one_pass_and_refined_reads_each_sites_walk": [
 16.602,
 50.808,
-2155982848,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its_walk[dit]": [
 6.257,
 24.654,
-2155982848,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its_walk[u-net middle stage]": [
 9.012,
 31.758,
-2155982848,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_stacks_count_holds_a_core_read_each_pass[dit]": [
 0.009,
 null,
-1088020480,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_looped_stacks_count_holds_a_core_read_each_pass[u-net middle stage]": [
 0.015,
 null,
-1088020480,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_trains_its_strength[grouped query]": [
 5.568,
 22.14,
-1088020480,
+1382752256,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_trains_its_strength[heads of their own]": [
@@ -51725,43 +51725,43 @@ null,
 "tests/test_residual_reads.py::test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_their_checkpoints": [
 13.999,
 28.598,
-1965047808,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas": [
 0.0,
 null,
-1965047808,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen[one device]": [
 10.362,
 24.209,
-1965047808,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen[rows split by a data axis]": [
 5.769,
 27.81,
-1965047808,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_u_net_looping_by_pass_lists_no_refined_site_and_counts_no_query": [
 11.24,
 38.746,
-1951141888,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_walks_sown_ends_are_what_its_refined_query_reads": [
 22.645,
 49.989,
-1773776896,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_watched_read_site_reports_its_read[a feed-forward's read under its layers' checkpoint]": [
 1.073,
 9.563,
-2701975552,
+1186021376,
 "task"
 ],
 "tests/test_residual_reads.py::test_a_watched_read_site_reports_its_read[a feed-forward's read, one later pass]": [
@@ -55917,61 +55917,61 @@ null,
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[forward-1-sm100]": [
 0.613,
 0.728,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[forward-3-sm90]": [
 1.535,
 1.545,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[forward-32-sm100]": [
 4.613,
 4.298,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[training-1-sm90]": [
 1.954,
 2.322,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[training-3-sm100]": [
 3.217,
 21.21,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[training-32-sm90]": [
 8.015,
 30.4,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_named_template_refuses_a_state_row_no_bulk_copy_takes[2]": [
 0.293,
 null,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_named_template_refuses_a_state_row_no_bulk_copy_takes[6]": [
 0.271,
 null,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_routed_forked_training_step_compiles_spill_free[sm80]": [
 30.185,
 55.965,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_routed_forked_training_step_compiles_spill_free[sm90]": [
 22.722,
 31.308,
-1083723776,
+451465216,
 "task"
 ],
 "tests/test_selective_template.py::test_a_selective_scans_kernels_keep_programs_every_process_states": [
@@ -63175,49 +63175,49 @@ null,
 ],
 "tests/test_training_transactions.py::test_a_copys_partial_sum_takes_its_parameters_shard_into_its_own_window_alone[splits and replicas]": [
 0.905,
-1.126,
+0.419,
 957153280,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_copys_partial_sum_takes_its_parameters_shard_into_its_own_window_alone[splits]": [
 0.163,
-0.379,
+0.102,
 957153280,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_masked_diffusion_run_clips_its_attention_at_its_pooled_maxima[staged]": [
 26.877,
-38.123,
+25.833,
 957153280,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_masked_diffusion_run_clips_its_attention_at_its_pooled_maxima[whole]": [
 24.813,
-37.866,
+32.927,
 957153280,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_runs_average_holds_none_of_a_collection_that_holds_still": [
 0.118,
-0.193,
+0.177,
 957153280,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_window_commits_once_when_it_fills[1-2-4]": [
 17.208,
-35.847,
+17.488,
 974012416,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_window_commits_once_when_it_fills[2-1-3]": [
 26.144,
-55.175,
+31.869,
 926679040,
 "task"
 ],
 "tests/test_training_transactions.py::test_a_window_commits_once_when_it_fills[2-2-4]": [
 23.733,
-41.486,
+24.365,
 926679040,
 "task"
 ],
@@ -63342,235 +63342,235 @@ null,
 "task"
 ],
 "tests/test_tuning.py::test_a_build_id_is_read_past_a_note_aligned_to_eight_bytes": [
-0.006,
+0.003,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_calibrated_sweep_keeps_normalized_derived_baseline[admitted]": [
-0.178,
+0.048,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_calibrated_sweep_keeps_normalized_derived_baseline[unadmitted]": [
-0.134,
+0.036,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_candidate_whose_block_no_multiprocessor_launches_is_named_before_it_runs": [
-0.005,
+0.003,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_checkout_whose_kernel_drops_an_operand_keeps_the_others_picks_of_it": [
-4.695,
+2.493,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_held_profiler_stops_a_sweep_keeping_what_it_read": [
-0.155,
+0.032,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launch_and_its_pullback_are_ranked_as_two_sweeps": [
-0.007,
+1.753,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launch_is_chosen_for_the_gpu_its_mesh_names": [
-0.006,
+0.003,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launch_record_holds_no_tracer_of_the_trace_it_records": [
-0.107,
+0.05,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then[list]": [
-0.04,
+0.038,
 0.157,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then[read-only view of a dict]": [
-0.006,
+0.003,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement": [
-0.186,
+0.243,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it": [
-0.192,
+0.313,
 0.074,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any[inside a program]": [
 0.258,
-0.096,
+0.301,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any[outside any]": [
-0.054,
+0.027,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_loaded_tpu_librarys_timings_calibrate_that_binary_alone": [
-97.612,
+46.947,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals": [
-0.087,
+0.41,
 0.429,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_node_is_probed_once_and_an_idle_clock_never_scales_it": [
-0.047,
+0.029,
 0.03,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_pool_lowers_again_by_what_it_settled_whatever_another_thread_does_to_one_rank": [
-24.456,
+8.05,
 null,
 1993326592,
 "task"
 ],
 "tests/test_tuning.py::test_a_process_allowed_three_cpus_compiles_one_at_a_time_reading_no_quota": [
-0.007,
+0.003,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_block": [
-0.104,
+0.047,
 0.59,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_stale_verdict_cannot_accept_a_spilling_launch": [
-0.01,
+0.021,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_step_settles_each_distinct_launch_once": [
-4.865,
+1.095,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_steps_launches_take_pins_stored_picks_and_heuristics": [
-15.973,
+9.203,
 23.095,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alone": [
-0.042,
+0.012,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_sweep_prices_a_pulled_launch_by_the_program_it_times": [
 12.195,
-80.184,
+33.805,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_sweep_whose_ranked_picks_are_refused_measures_the_next_ranked_configs": [
-0.176,
+0.126,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_thread_reads_the_picks_its_own_stream_settled": [
-0.845,
+0.812,
 null,
 1993326592,
 "task"
 ],
 "tests/test_tuning.py::test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis": [
-0.01,
+0.005,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it": [
-0.008,
+0.004,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_verdicts_records_are_written_once_by_concurrent_writers": [
-0.021,
+0.011,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first[accepted]": [
-0.016,
+0.005,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first[refused]": [
-0.032,
+0.003,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_clock_reader_resolves_pci_bus_via_devices_gpu_place": [
-0.006,
+0.004,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_compile_ahead_tunes_off_a_gpu_only_where_the_oracle_simulates_it": [
-5.412,
+1.363,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_every_process_takes_rank_zeros_word_on_the_oracle": [
-0.01,
+0.007,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_only_competing_compiles_need_the_host_slot_count[1]": [
-0.334,
+0.221,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_only_competing_compiles_need_the_host_slot_count[2]": [
-0.012,
+0.04,
 null,
 1689239552,
 "task"
 ],
 "tests/test_tuning.py::test_the_oracles_switch_is_read_and_its_processes_are_stopped": [
-0.459,
+0.388,
 null,
 1689239552,
 "task"
@@ -63866,19 +63866,19 @@ null,
 "tests/test_wan_source.py::test_a_bfloat16_flow_is_as_exact_as_the_bfloat16_source[published]": [
 1.504,
 2.994,
-2148405248,
+1158348800,
 "task"
 ],
 "tests/test_wan_source.py::test_a_bfloat16_flow_is_as_exact_as_the_bfloat16_source[variant]": [
 1.377,
 2.84,
-2148405248,
+1158348800,
 "task"
 ],
 "tests/test_wan_source.py::test_a_text_free_walk_from_the_sources_own_encodings_matches_the_source": [
 22.474,
 135.45,
-2148405248,
+1158348800,
 "task"
 ],
 "tests/test_wan_source.py::test_a_trained_wan_step_exports_and_reloads": [
@@ -63908,37 +63908,37 @@ null,
 "tests/test_wan_source.py::test_pipeline_walk_matches_the_source[pipeline]": [
 38.298,
 129.905,
-2089779200,
+1197121536,
 "task"
 ],
 "tests/test_wan_source.py::test_pipeline_walk_matches_the_source[streamed]": [
 46.722,
 77.307,
-2089779200,
+1509269504,
 "task"
 ],
 "tests/test_wan_source.py::test_the_flow_and_its_gradients_are_as_exact_as_the_source[published]": [
 4.984,
 10.051,
-2089779200,
+1509269504,
 "task"
 ],
 "tests/test_wan_source.py::test_the_flow_and_its_gradients_are_as_exact_as_the_source[variant]": [
 4.633,
 9.56,
-2089779200,
+1509269504,
 "task"
 ],
 "tests/test_wan_source.py::test_the_scheduler_steps_as_the_source_on_the_same_model_outputs[10]": [
 1.228,
 2.159,
-2089779200,
+1509269504,
 "task"
 ],
 "tests/test_wan_source.py::test_the_scheduler_steps_as_the_source_on_the_same_model_outputs[50]": [
 1.404,
 2.168,
-2089779200,
+1509269504,
 "task"
 ],
 "tests/test_wan_vae.py::test_the_autoencoder_walks_in_chunks_and_holds_one_chunk": [
