@@ -475,41 +475,35 @@ def _window(attention: Attention, config: str) -> tuple[int, int]:
     return sides.get('left', -1), 0 if causal else sides.get('right', -1)
 
 
-def _reached(queries: int, keys: int, window: tuple[int, int]) -> int:
+def _reached(queries: int, keys: int, window: tuple[int, int], first: int, reads: int | None) -> int:
     """How many (query, key) pairs a fused attention computes: each query row
     reaches the keys its call's mask leaves it, under a causal mask the keys up
-    to its own position (aligned to the last key, as FlashAttention aligns
-    them) and within a sliding window the ones it spans, left of the query
-    and right of it (`window`, `_window`'s)."""
+    to its own position (the first query's own key `first`: FlashAttention aligns
+    the last query to the last key, Rime the first to the first) and within a
+    sliding window the ones it spans, left of the query and right of it
+    (`window`, `_window`'s), at most `reads` of them where given (a selection's
+    budget, QSA's)."""
     left, right = window
-    diagonal = np.arange(queries) + (keys - queries)
+    diagonal = np.arange(queries) + first
     low = np.maximum(diagonal - left, 0) if left >= 0 else np.zeros(queries, np.int64)
     high = np.minimum(diagonal + right, keys - 1) if right >= 0 else np.full(queries, keys - 1)
-    return int(np.clip(high - low + 1, 0, None).sum())
+    reached = np.clip(high - low + 1, 0, None)
+    return int((reached if reads is None else np.minimum(reached, reads)).sum())
 
 
 def _fused_attention_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]],
                            attention: Attention) -> tuple[float, float] | None:
     """A fused-attention call (cuDNN's or dew_flash_attn's) as its target states its operands
     (`Attention`), from the query, key and value it is given, the operands at its `query` and the two
-    after it, and the pairs of them its mask computes (`_reached`); None where they are not batched
+    after it, and the pairs of them its mask computes (`attention_work`); None where they are not batched
     `[batch, sequence, heads, width]` arrays the module states.
 
     The kernel keeps the scores off memory, so nothing in the module states
     its arithmetic; the operands do. They are `[batch, sequence, heads, width]`
     (checked against the calls XLA emits for `jax.nn.dot_product_attention`,
     including grouped-query and cross attention, where the key carries its own
-    head count and sequence, and against dew_flash_attn's). The forward pass's
-    `Q K^T` costs one multiply-add per pair, head and query width, and its
-    `P V` one per pair, head and value width, which a model may set apart
-    (MiMo's 192 and 128). The backward pass runs each product's two
-    transposes: dP and dV at the value's width, dQ and dK at the query's. A
-    causal mask leaves the kernels about half the square, which is what they
-    compute: on an H100, FlashAttention-3's causal call at 2 x 16 heads x 4096
-    x 128 counted the whole square, twice its work, before this read the mask.
-    The model's work and the hardware's: the backward recomputes the scores
-    it kept off memory, one `Q K^T` more at the query's width, the hardware's
-    alone.
+    head count and sequence, and against dew_flash_attn's), the last query
+    aligned to the last key.
     """
     query = attention.query
     if len(instruction.operands) < query + 3:
@@ -520,9 +514,34 @@ def _fused_attention_flops(instruction: _Instruction, shapes: dict[str, tuple[in
     if any(len(each) != 4 for each in (queries, key, value)):
         return None
     batch, length, heads, width = queries
-    pairs = _MAC * batch * heads * _reached(length, key[1], _window(attention, instruction.config))
-    model = (2 if attention.backward else 1) * pairs * (width + value[3])
-    return model, model + (pairs * width if attention.backward else 0.0)
+    return attention_work(length, key[1], _window(attention, instruction.config), first=key[1] - length,
+                          reads=None, rows=batch * heads, width=width, value=value[3],
+                          backward=attention.backward, keys_too=True)
+
+
+def attention_work(queries: int, keys: int, window: tuple[int, int], *, first: int, reads: int | None,
+                   rows: int, width: int, value: int, backward: bool, keys_too: bool) -> tuple[float, float]:
+    """A fused attention's work, the model's and the hardware's, over `rows` rows (its batch's times its query
+    heads) of `queries` queries and `keys` keys, the first query's own key `first`, each query reaching the
+    keys `window` leaves it, at most `reads` of them where given (`_window`'s, `_reached`): a cuDNN,
+    FlashAttention or Rime launch counted alike.
+
+    The forward's `Q K^T` costs one multiply-add per pair, head and query width,
+    and its `P V` one per pair, head and value width (`value`), which a model
+    may set apart (MiMo's 192 and 128). The backward runs each product's two
+    transposes: dP and dV at the value's width, dQ and dK at the query's; one
+    of the queries' gradient alone (`keys_too` False) runs dP and dQ. A causal
+    mask leaves the kernels about half the square, which is what they compute:
+    on an H100, FlashAttention-3's causal call at 2 x 16 heads x 4096 x 128
+    counted the whole square, twice its work, before this read the mask. The
+    model's work and the hardware's: the backward recomputes the scores it kept
+    off memory, one `Q K^T` more at the query's width, the hardware's alone."""
+    pairs = _MAC * rows * _reached(queries, keys, window, first, reads)
+    if not backward:
+        model = pairs * (width + value)
+        return model, model
+    model = (2 if keys_too else 1) * pairs * (width + value)
+    return model, model + pairs * width
 
 
 def call_scratch(target: str) -> bool:
@@ -727,6 +746,15 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
         declared = instruction.frontend.get(MODEL_FLOPS)
         return _Work(hardware if declared is None else float(declared), hardware,
                      instruction.frontend.get(BOUNDED) == "1")
+    if call.kind == 'rime':
+        # A Rime launch's work is its composite's statement of it (`dew._rime.composites.common.Work`): the
+        # model's (`MODEL_FLOPS`) and the hardware's (`HARDWARE_FLOPS`), at most its data's where it declares
+        # them the most (`BOUNDED`); unsized where it states none or declares its count cannot (`UNSIZED`).
+        declared = instruction.frontend.get(MODEL_FLOPS)
+        if declared is None or instruction.frontend.get(UNSIZED) == "1":
+            return None
+        return _Work(float(declared), float(instruction.frontend[HARDWARE_FLOPS]),
+                     instruction.frontend.get(BOUNDED) == "1")
     if call.kind == 'no_matmul':
         return _Work(0.0, 0.0)
     if call.kind == 'attention' and call.attention is not None:
@@ -743,6 +771,11 @@ whose target names no launch (`lowered.KernelCall.launched`)."""
 MODEL_FLOPS = "dew_model_flops"
 """The frontend attribute a kernel's launch declares the model's share of the work it states by (`declared`):
 the rest its own recomputation (attention's scores)."""
+
+HARDWARE_FLOPS = "dew_hardware_flops"
+"""The frontend attribute a launch that states no cost estimate (a Rime launch, `dew._rime.composites.common.
+Work`) declares the hardware's work by: the model's (`MODEL_FLOPS`) and what it recomputes (attention's
+scores)."""
 
 BOUNDED = "dew_bounded"
 """The frontend attribute ("1") a kernel's launch declares where the work it states is the most its data
@@ -836,10 +869,11 @@ def _launched(module: hlo.NativeModule) -> tuple[float, float]:
 def sizes(kind: str | None, stated: float | None) -> bool:
     """Whether the FLOP count sizes the work of a custom call of `kind` (`custom_call_kind`) whose kernel
     states `stated` FLOPs: a library's GEMM, convolution or batched attention by its shapes, a Pallas
-    kernel by the cost it states, a call that runs no matmul as none; never a packed attention, whose
-    sequences its shapes do not state, nor a call nothing here knows."""
+    kernel by the cost it states, a Rime launch by the work its composite states (`MODEL_FLOPS`), a call
+    that runs no matmul as none; never a packed attention, whose sequences its shapes do not state, nor a
+    call nothing here knows."""
     return (kind in ("gemm", "convolution", "attention", "no_matmul")
-            or (kind in PALLAS and stated is not None))
+            or (kind in (*PALLAS, "rime") and stated is not None))
 
 
 def _call_counts(instruction: _Instruction, caller: _Computation,

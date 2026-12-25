@@ -396,7 +396,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
 
         def gradient(tokens, cotangent, sizes, tables):
             made = plan(*gemm_xla.gathered((tokens, cotangent), tables), group_offsets(sizes),
-                        output_dtype=jnp.float32 if summed else out_dtype)
+                        output_dtype=jnp.float32 if summed else out_dtype, whole=case.kind.dense)
             return as_stated(made.astype(out_dtype))
 
         return gradient, (tokens, other, args[2], tables)

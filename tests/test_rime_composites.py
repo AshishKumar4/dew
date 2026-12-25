@@ -866,6 +866,91 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
+def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work():
+    """A step's FLOP count (`instrumentation.step_flops`, MFU's) sizes each of Rime's launches by the work its
+    composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMMs
+    three products of 2 x rows x depth x width, exact (its kernel gradient one group of every row); a causal
+    attention's forward, delta and backward the pairs its mask computes as a fused attention's are counted
+    (`instrumentation.attention_work`: its forward one product at each width, its delta none, its backward
+    two and the scores it recomputes, the hardware's alone), never its decomposition's walk of the square;
+    a selection's (QSA's: spans hiding keys, each query reading at most its budget, `reads`) the most its
+    spans let it read, a bound; a grouped weight gradient each row's product once, a bound, never its
+    decomposition's once a group. Every Rime launch went unsized and MFU counted none (row 20217)."""
+    from dew.nn.kernels import gemm, generation
+    from dew.telemetry.instrumentation import step_flops
+
+    def compiled(step, *specs):
+        with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+            lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in specs))
+            flops = step_flops(lowered.compile())
+        launched = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+        return launched, flops
+
+    rows, depth, width = 256, 128, 384
+
+    def project(x, w):
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.DEFAULT)
+
+    def projected(x, w, cotangent):
+        out, pull = jax.vjp(project, x, w)
+        return out, *pull(cotangent)
+
+    launched, flops = compiled(projected, ((rows, depth), jnp.bfloat16), ((width, depth), jnp.bfloat16),
+                               ((rows, width), jnp.float32))
+    product = 2.0 * rows * depth * width
+    assert launched and flops is not None, (launched, flops)
+    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (3 * product, 3 * product, 0, 0), (
+        launched, flops)
+
+    batch, length, head = 4, 128, 64
+    given = {"layout": "bhsd", "mask": "causal", "scale": 0.125}
+
+    def attended(q, k, v, cotangent):
+        out, lse, tail = composites.attention_surface(q, k, v, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+
+    launched, flops = compiled(attended, *([((batch, length, head), jnp.bfloat16)] * 4))
+    pairs = 2.0 * batch * (length * (length + 1) // 2)
+    forward = pairs * (head + head)
+    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
+    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
+        3 * forward, 3 * forward + pairs * head, 0, 0), (launched, flops)
+
+    reads = 32
+
+    def selected(q, k, v, cotangent, start, end):
+        spans = composites.Spans(start, end)
+        out, lse, tail = composites.attention_surface(q, k, v, spans=spans, reads=reads, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, spans=spans,
+                                                      **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, spans=spans,
+                                                           reads=reads, **given)
+
+    launched, flops = compiled(selected, *([((batch, length, head), jnp.bfloat16)] * 4),
+                               *([((batch, length), jnp.int32)] * 2))
+    chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
+    forward = chosen * (head + head)
+    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
+    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
+        3 * forward, 3 * forward + chosen * head, 0, 3 * forward + chosen * head), (launched, flops)
+
+    tokens, columns, groups = 512, 128, 4
+
+    def gradient(a, b, offsets):
+        return composites.grouped_tgmm(a, b, offsets)
+
+    launched, flops = compiled(gradient, ((tokens, depth), jnp.bfloat16), ((tokens, columns), jnp.bfloat16),
+                               ((groups + 1,), jnp.int32))
+    product = 2.0 * tokens * depth * columns
+    assert launched == ["grouped_tgmm"] and flops is not None, (launched, flops)
+    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (product, product, 0, product), (
+        launched, flops)
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
 def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups_on_rimes_gemm():
     """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last rows
     no group's): Rime's grouped GEMM takes it (a B300 compile-only), and run on the host (its composites'
