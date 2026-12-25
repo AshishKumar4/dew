@@ -113,7 +113,7 @@ def flow_task(kind: str) -> TextGeneration:
     rest: attention under a relative bias and each query's own sinks (`biased`), as Inkling 2's. Its weights
     lie on the host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which
     every stack holds one."""
-    from model_support import decoder, initialized, moved
+    from model_support import decoder, initialized
     from speculative_support import longrope_drafter
 
     from dew.nn.block_draft import MarkovBlockDraft
@@ -156,9 +156,11 @@ def flow_task(kind: str) -> TextGeneration:
     policy = alternating() if kind == "guided" else Sampling(
         eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0, **told,
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
-    # Over more tokens than the model has prediction depths.
-    variables = moved(initialized(model, jnp.ones((1, 4), jnp.int32)), jax.random.key(1), 0.3)
-    task = TextGeneration(model, jax.device_get(variables), sampling=policy)
+    # Over more tokens than the model has prediction depths; moved on the host, as drawing each leaf on the
+    # device compiles longer than the initializer.
+    rng, drawn = np.random.default_rng(1), jax.device_get(initialized(model, jnp.ones((1, 4), jnp.int32)))
+    task = TextGeneration(model, jax.tree.map(lambda leaf: (
+        leaf + 0.3 * rng.standard_normal(leaf.shape)).astype(leaf.dtype), drawn), sampling=policy)
     return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
 
 
