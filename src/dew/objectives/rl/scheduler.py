@@ -190,6 +190,7 @@ from .sessions import (
     check_truncation,
     local_task_ids,
     pack,
+    per_entry_routing,
     planned,
     planned_rows,
     pooled,
@@ -667,6 +668,16 @@ def _rollout_actor[L, E](objective: Scorer | Objective[L, E]) -> tuple[GRPOObjec
     return None, None
 
 
+def _routing_entries(actor: GRPOObjective | None) -> tuple[int, ...] | None:
+    """The stack layer each entry of `actor`'s policy's routing record runs (`RolloutScheduler._routing`),
+    where its model states them (`RoutingEntries`); None for no actor or another model, whose records the
+    trainer reads as its engine recorded them."""
+    from dew.nn.protocols import RoutingEntries
+
+    model = None if actor is None else actor.model
+    return model.routing_entries() if isinstance(model, RoutingEntries) else None
+
+
 @runtime_checkable
 class Scorer(Protocol):
     """The objective a rollout's packed rows train (`RolloutScheduler.scorer`): whether its model computes a
@@ -782,6 +793,10 @@ class RolloutScheduler:
         self.rescore_chunk = rescore_chunk
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
+        self._routing: tuple[int, ...] | None = None
+        """The stack layer each entry of the routing record of the policy the call trains runs
+        (`dew.nn.protocols.RoutingEntries`), each admitted rollout's records read so (`_settle`); None where
+        its model states none."""
         self._owned: tuple[Callable[[], None], ...] = ()
         """What it built itself and closes at its end (`served`'s source and server)."""
 
@@ -1023,7 +1038,9 @@ class RolloutScheduler:
         if updates - oldest > self.acquisition.lag:
             self._replace(group, sample, "stale", tally)
             return
-        group.done.append(dataclasses.replace(rollout, task=group.task.id, group=group.label,
+        # Its routing records read as the policy replays them before its group plans its rows (row 19904).
+        entered = rollout if self._routing is None else per_entry_routing(rollout, self._routing)
+        group.done.append(dataclasses.replace(entered, task=group.task.id, group=group.label,
                                               sample=sample.index, attempt=sample.attempt))
         # The future is done; its callback may still be on the resolving thread.
         finished = sample.finished[0] if sample.finished else time.perf_counter()
@@ -1157,6 +1174,7 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         actor, subtree = _rollout_actor(objective)
+        self._routing = _routing_entries(actor)
         share = _objective_shares(objective, self.share)
         # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
         # reads to copy the reference onto the devices the call samples on (`reads_reference`).

@@ -72,6 +72,8 @@ from dew.objectives.rl.sessions import (
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
     RESPONSE_MASK_KEY,
+    ROUTED_EXPERTS_KEY,
+    ROUTED_KEY,
     SEGMENT_IDS_KEY,
     SESSION_INDEX_KEY,
     SUPPORT_KEY,
@@ -410,6 +412,53 @@ def test_a_scheduler_packs_by_the_objective_it_runs_under_and_the_batch_its_pool
     assert SUPPORT_KEY in pooled
     for rows in (own, pooled):
         np.testing.assert_array_equal(rows[OLD_LOG_PROBS_KEY], scored_as(sharing, state, rows))
+
+
+class Routed:
+    """A collector of finished sessions of one prompt, each call's engine routing record given: sample 0's
+    `stack`, sample 1's `fresh` (`RolloutScheduler`'s cohort, row 19904)."""
+
+    width = 12
+
+    def __init__(self, stack: np.ndarray, fresh: np.ndarray):
+        self.records = (stack, fresh)
+
+    def rows(self, tasks: int, samples: int) -> int:
+        return tasks * samples
+
+    def collect(self, snapshot, tasks, samples: int):
+        def call(sample: int) -> Call:
+            return Call((1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0, raw_log_probs=(-1.25, -1.75),
+                        routed_experts=self.records[sample % 2])
+        return [[Session(str(task.id), str(task.id), sample, 0, (call(sample),), Status.COMPLETED,
+                         float(sample)) for sample in range(samples)] for task in tasks]
+
+
+def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_policy_replays_them():
+    """A looped mixture's GRPO cohort mixing a call whose engine recorded one routing entry a stack layer
+    (an engine replaying a layer's choice on every pass, a call an earlier Dew recorded so) with one
+    recording an entry each time a layer runs (row 19904): the scheduler reads each admitted rollout's
+    records as its policy replays them (`CausalTransformer.routing_entries`, `sessions.per_entry_routing`)
+    before its group plans its rows, so the pack lays both out at the policy's entries, the stack-layer
+    record each entry its own layer's, where the two layouts as recorded disagree and are refused."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    loop = Loop(3, layers=(1, 3), step_norm=False)
+    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=4, num_heads=2, mlp_features=16,
+                              max_seq_len=16, loop=loop, mixture=Mixture(experts=4, top_k=2))
+    physical = np.asarray(model.routing_entries())
+    forwarded = 4  # Its three prompt ids and its first sampled id: each a record's row.
+    stack = np.broadcast_to(np.stack([np.arange(4), (np.arange(4) + 1) % 4], -1), (forwarded, 4, 2))
+    fresh = np.full((forwarded, len(physical), 2), 3)
+    objective = GRPOObjective(model, 11)
+    state = trainer_of(objective, mesh=MeshSpec().build(jax.devices()[:1])).place()[0]
+    scheduler = RolloutScheduler(Synchronous(Routed(stack.astype(np.int32), fresh.astype(np.int32))),
+                                 groups=2, scorer=objective)
+    packed = scheduler(state, {"task_id": np.asarray([31], np.int32)}, jax.random.key(9), objective=objective)
+    records = np.asarray(packed[ROUTED_EXPERTS_KEY])[np.asarray(packed[ROUTED_KEY]) != 0]
+    assert records.shape[1:] == (len(physical), 2)
+    seen = {record.tobytes() for record in records}
+    assert seen == {np.asarray(each, records.dtype).tobytes() for each in (stack[0, physical], fresh[0])}
 
 
 COUNT_HIGH = 11
