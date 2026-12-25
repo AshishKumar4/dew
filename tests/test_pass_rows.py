@@ -177,7 +177,8 @@ def test_each_documents_time_reads_its_own_rows_on_rows_split_over_devices():
         rows = NamedSharding(mesh, PartitionSpec("data"))
         with jax.set_mesh(mesh):
             held = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
-            placed = jax.device_put((tokens, times, DOCUMENTS), rows)
+            # The float32 arm's times its own, placed whatever precision the check runs it under.
+            placed = jax.device_put((tokens, times.astype(np.float32), DOCUMENTS), rows)
             return jax.tree.map(np.asarray, query(model)(held, *placed))
 
     def alone(model):
