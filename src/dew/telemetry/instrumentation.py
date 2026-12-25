@@ -193,6 +193,14 @@ PALLAS = ("triton", "mosaic_gpu", "mosaic_tpu")
 """The kinds of custom call a Pallas kernel lowers to, whose work is the cost the kernel states."""
 
 
+def kernel_launch(target: str) -> bool:
+    """Whether `target` is a kernel launch's (a Pallas kernel's or Rime's, `custom_call_kind`): the custom
+    calls whose frontend attributes state their own outputs (`templates.outputs.OUTPUT_DIMS`). A library
+    call XLA makes of a composite's decomposition it inlines (a cuBLAS GEMM) carries the composite's
+    attributes too, which state the composite's outputs, none of its own."""
+    return custom_call_kind(target) in (*PALLAS, "rime")
+
+
 @dataclass(frozen=True)
 class _Convolution:
     """A convolution's dimension numbers and window as XLA's schema states them, an HLO convolution's and a
