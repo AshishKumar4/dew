@@ -36,32 +36,49 @@ forward derivative is one number, whose errors a window gives once: counted a wi
 a rate's undecided at 128 draws, and a scalar's test wants 32 examples a draw (`reference_error`)."""
 
 
-def _drawn(model, shape: tuple[int, int] = (2, 12)):
-    """A draw of a window's step: `model`'s parameters, their reads moved off their starts, tokens of `shape`,
-    a cotangent of its logits and a tangent of its parameters."""
+def _draws(model, shape: tuple[int, int] = (2, 12)):
+    """Draws of a window's step at each of a sequence of places, stacked on a leading axis and made at once:
+    `model`'s parameters, their reads moved off their starts, tokens of `shape`, a cotangent of its logits and
+    a tangent of its parameters, each place's from its own key and NumPy stream. A window's draws made one a
+    call were a check-1 draw's 33 initializations, moves and transfers apart."""
     from test_loop import VOCAB
     from test_residual_reads import moved_reads
 
-    init = jax.jit(functools.partial(model.init, train=True))
+    @jax.jit
+    @jax.vmap
+    def started(seed, tokens):
+        return moved_reads(nn.unbox(model.init(jax.random.key(seed), tokens, train=True)), seed)
 
-    def draw(seed: int):
-        rng = np.random.default_rng([19425, seed])
-        tokens = jnp.asarray(rng.integers(1, VOCAB, shape), jnp.int32)
-        variables = moved_reads(nn.unbox(init(jax.random.key(seed), tokens)), seed)
-        tangent = jax.tree.map(lambda leaf: jnp.asarray(0.1 * rng.normal(size=leaf.shape), leaf.dtype),
-                               variables["params"])
-        return variables, tokens, jnp.asarray(0.1 * rng.normal(size=(*shape, VOCAB)), jnp.float32), tangent
-    return draw
+    def drawn(places) -> tuple:
+        streams = [np.random.default_rng([19425, place]) for place in places]
+        tokens = np.stack([stream.integers(1, VOCAB, shape) for stream in streams]).astype(np.int32)
+        variables = started(jnp.asarray(list(places), jnp.int32), jnp.asarray(tokens))
+        tangent = jax.tree.map(lambda leaf: jnp.asarray(
+            np.stack([0.1 * stream.normal(size=leaf.shape[1:]) for stream in streams]), leaf.dtype),
+            variables["params"])
+        cotangent = np.stack([0.1 * stream.normal(size=(*shape, VOCAB)) for stream in streams])
+        return variables, jnp.asarray(tokens), jnp.asarray(cotangent, jnp.float32), tangent
+    return drawn
 
 
-def _windows(draw, last):
-    """A check-1 draw of `WINDOWS` windows `draw` draws apart, `last(place)` each one's last operand: the
-    first axis of every leaf is the windows', as `_each` takes them and `assert_as_exact`'s `examples` counts
-    them."""
+def _drawn(model, shape: tuple[int, int] = (2, 12)):
+    """A draw of a window's step at a seed: the seed's alone of `_draws`."""
+    draws = _draws(model, shape)
+    return lambda seed: jax.tree.map(lambda leaf: leaf[0], draws([seed]))
+
+
+def _first_window(draws) -> tuple:
+    """Place 0's draw of `draws` (`_draws`), of the program a check-1 draw of `_windows` compiled."""
+    return jax.tree.map(lambda leaf: leaf[0], draws(range(WINDOWS)))
+
+
+def _windows(draws, last):
+    """A check-1 draw of `WINDOWS` windows `draws` draws apart (`_draws`), `last(place)` each one's last
+    operand: the first axis of every leaf is the windows', as `_each` takes them and `assert_as_exact`'s
+    `examples` counts them."""
     def drawn(seed: int):
         places = range(WINDOWS * seed, WINDOWS * (seed + 1))
-        return jax.tree.map(lambda *leaves: jnp.stack(leaves),
-                            *((*draw(place), jnp.int32(last(place))) for place in places))
+        return (*draws(places), jnp.asarray([last(place) for place in places], jnp.int32))
     return drawn
 
 
@@ -219,11 +236,12 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
     one `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start,
     where two adjacent banks a pass kept them twice."""
     recomputed, kept = _window(remat=True), _window(remat=False)
-    draw = _drawn(kept)
+    draws = _draws(kept)
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
-                    _windows(draw, lambda place: (2, 4, 6)[place % 3]), "a window's one history of endpoints",
+                    _windows(draws, lambda place: (2, 4, 6)[place % 3]),
+                    "a window's one history of endpoints",
                     seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
-    variables, tokens, *rest = draw(0)
+    variables, tokens, *rest = _first_window(draws)
     program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
     assert _histories(program, (4, 2, *tokens.shape, recomputed.emb_features)) == 1
 
@@ -508,14 +526,15 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from dew.telemetry.instrumentation import hlo_instructions
 
     window, saving, offloading = _offloading_window()
-    draw = _drawn(window, (4, 8))
+    draws = _draws(window, (4, 8))
     assert_as_exact(_each(_step(window.clone(remat=offloading), scan="scanned")),
                     dew_path(_each(_step(window.clone(remat=saving), scan="scanned"))),
-                    _windows(draw, lambda place: (2, 4)[place % 2]), "an unrolled offloading window", seeds=8,
+                    _windows(draws, lambda place: (2, 4)[place % 2]), "an unrolled offloading window",
+                    seeds=8,
                     truth_fn=_each(_step(window.clone(dtype=jnp.float64), scan="scanned")), terms=False,
                     examples=True)
     offloaded = window.clone(remat=offloading)
-    assert np.isfinite(np.asarray(_manual_step(offloaded, draw(0), passes=4))).all()
+    assert np.isfinite(np.asarray(_manual_step(offloaded, _first_window(draws), passes=4))).all()
     compiled = _on_a_b300(offloaded, (4, 8))
     instructions = hlo_instructions(compiled).values()
     whiles = [each for each in instructions if each.op == "while"]
@@ -552,7 +571,7 @@ def test_an_unrolled_offloaded_counts_dropout_draws_what_the_saving_rungs_do():
     # The truth draws its float32 noise as the arms do and adds it in float64, so it runs as given.
     assert_as_exact(_each(dropped(dropping.clone(remat=offloading))),
                     dew_path(_each(dropped(dropping.clone(remat=saving)))),
-                    _windows(_drawn(dropping, (4, 8)), lambda place: place),
+                    _windows(_draws(dropping, (4, 8)), lambda place: place),
                     "an unrolled offloading count's dropout", seeds=8, examples=True,
                     truth_fn=as_given(jax.jit(_each(dropped(dropping.clone(dtype=jnp.float64))))))
 
