@@ -5,9 +5,9 @@ and what holds a data step's own code (`dew.data.plan.StepIdentity`), which read
 
 The walk is Rime's (`rime.StatedWalk`): its stack, its interning of each object in its context, Python's own
 scalars, containers and records, NumPy's arrays, and the graph's digest in O(V + E + B). This module owns the
-policy it asks of every other value (`_ask`): which code is stated with what it reads (modules, MROs,
-closures, bytecode reads, generated fields, `known`/`installed`/`_Entry` contexts), JAX's and Flax's values,
-and the refusals of a value with no form (`Unestablished`).
+Python reflection and policy boundary it asks of every other value (`_ask`): which code is stated with what
+it reads (modules, MROs, closures, bytecode reads, generated fields, `known`/`installed`/`_Entry` contexts),
+JAX's and Flax's values, and the refusals of a value with no form (`Unestablished`).
 """
 
 from __future__ import annotations
