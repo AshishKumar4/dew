@@ -72,7 +72,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Serving and RL measured where users run them. [5315, 5568, 20108, 20153, 20155]
 - P0 findings. [16709]
-- P1 findings. [20180]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
@@ -96,11 +95,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - XLA:CPU edges. [14456, 14606]
-- dew-ops: the land queue, the GPU fleet and its tier. [15400, 19469]
 - P0 findings. [16588, 20067, 20177]
 - Final post18 native wheels and Python correction. [19945]
 - The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - P1 findings. [19770, 19771, 20142, 20144, 20167, 20184]
 - Dew's CI, test cache and compile-ahead tests. [11756, 5670, 14356]
+- dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Other findings. [19664]
