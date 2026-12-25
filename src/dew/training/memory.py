@@ -45,7 +45,7 @@ from dew._records import JSON, integer, integers, json_value, listed, record
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import batch_axes, mesh_axes
+from dew.mesh import LogicalAxes, batch_axes, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
@@ -208,8 +208,8 @@ def _split_along_experts(path, leaf) -> bool | None:
     axes = declared_axes(path, leaf.ndim)
     if axes is None:
         return None
-    stacked = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
-    if leaf.ndim - stacked < 2 or not over_experts(axes[stacked:]):
+    stacked = _expert_dimension(axes)
+    if stacked is None:
         return False
     mesh, partitions = leaf.sharding.mesh, spec_partitions(leaf.sharding.spec, leaf.ndim)
     split = [index for index, assignment in enumerate(partitions) if index >= stacked
@@ -217,6 +217,14 @@ def _split_along_experts(path, leaf) -> bool | None:
     placed = mesh_axes(partitions[stacked])
     exchanged = exchange_axes(declared_dispatch(path), leaf.shape[stacked], placed, mesh)
     return split == [stacked] and placed == exchanged
+
+
+def _expert_dimension(axes: LogicalAxes) -> int | None:
+    """The dimension of a parameter of declared `axes` that holds a bank's experts, its leading one past its
+    stack's (`declared_axes` names no stacked dimension; `expert_parameters.over_experts`), of a matrix's
+    two or more; None for any other parameter."""
+    stacked = next((index for index, axis in enumerate(axes) if axis is not None), len(axes))
+    return stacked if len(axes) - stacked >= 2 and over_experts(axes[stacked:]) else None
 
 
 def layer_view(objective, tree):
@@ -437,12 +445,20 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
 
 def exchanges_experts[LossT, EffectsT](objective: Objective[LossT, EffectsT], variables: Variables,
                                        mesh: Mesh | AbstractMesh) -> bool:
-    """Whether a step of `objective` over `variables` exchanges experts' rows on `mesh`: a layer of its, as
-    its networks read it (`layer_view`, a stacked or banked run's too), holds a bank whose experts the rules
-    split over axes of more than one device (`exchanged_banks`)."""
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
-    return bool(exchanged_banks(objective, jax.eval_shape(lambda tree: layer_view(objective, tree), shapes),
-                                mesh))
+    """Whether a step of `objective` over `variables` exchanges experts' rows on `mesh`: a bank of its (its
+    experts' dimension past its stack's, `_expert_dimension`) whose experts the rules split over axes of
+    more than one device, which its mixture's dispatch exchanges them over (`expert_routes.exchange_axes`,
+    as `exchanged_banks` reads a layer's). Read off the stored leaves' declared axes and shapes, tracing
+    nothing: a step compiled ahead reads its options where a process traces no program
+    (`telemetry.compiles.ExecutableOnly`)."""
+    with objective.boxes():
+        for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]:
+            axes = declared_axes(path, leaf.ndim)
+            at = None if axes is None else _expert_dimension(axes)
+            if at is not None and exchange_axes(declared_dispatch(path), leaf.shape[at],
+                                                expert_axes(leaf.shape[at], mesh), mesh):
+                return True
+    return False
 
 
 def device_tokens[LossT, EffectsT](objective: Objective[LossT, EffectsT], batch: Batch, shards: int) -> float:
