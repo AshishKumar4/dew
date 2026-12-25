@@ -225,7 +225,8 @@ def test_a_module_rimes_plugin_compiles_states_the_links_the_run_measured_along_
     states that figure for Rime's PJRT plugin (`compiling.stated_links`, `rime.links`), which prices an
     exchange along the axis by it: no axis whose link went unmeasured, which the plugin keeps its own figure
     of, and none its mesh holds not (another mesh's), which the plugin refuses; a program of no mesh states
-    none."""
+    none. Its lowering keeps the module, compiled again under the figures then in context: other figures
+    replace the stated ones, and none measured leaves it stating none (row 20244)."""
     from jax.extend.mlir import ir
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
@@ -240,7 +241,14 @@ def test_a_module_rimes_plugin_compiles_states_the_links_the_run_measured_along_
         alone = jax.jit(lambda each: each * 2).lower(jnp.ones(8)).compiler_ir("stablehlo")
         for module in (meshed, alone):
             stated_links(module, link_rates())
-    stated = {named.name: ir.FloatAttr(named.attr).value
-              for named in ir.DictAttr(meshed.operation.attributes[RIME_LINKS])}
-    assert stated == {TENSOR_AXIS: 9e11}, stated
+    def stated():
+        return {named.name: ir.FloatAttr(named.attr).value
+                for named in ir.DictAttr(meshed.operation.attributes[RIME_LINKS])}
+
+    assert stated() == {TENSOR_AXIS: 9e11}, stated()
     assert RIME_LINKS not in alone.operation.attributes
+    with measured_links({"fsdp": Link(2e11, 1e12)}):
+        stated_links(meshed, link_rates())
+    assert stated() == {"fsdp": 2e11}, stated()
+    stated_links(meshed, link_rates())
+    assert RIME_LINKS not in meshed.operation.attributes

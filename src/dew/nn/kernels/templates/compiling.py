@@ -564,14 +564,19 @@ def stated_links(module: ir.Module, rates: Mapping[str, float]) -> None:
     (`RIME_LINKS`: the run's measured figures, `sharding.link_rates`), by which the plugin prices an exchange
     along them; an axis unmeasured, or one its mesh holds not, is left to the plugin's own figure, which
     refuses an attribute naming no axis of its mesh. XLA reads it not, and it keys the compile: a module
-    another platform compiles states none (`xla_compiled`)."""
+    another platform compiles states none (`xla_compiled`). The module is the one its lowering keeps
+    (`jax.stages.Lowered.compiler_ir`), compiled again under the figures in context then: each statement
+    replaces the last, and one of no figure its mesh holds removes it (row 20244)."""
     axes = {sdy.MeshAxisAttr(axis).name for op in module.body.operations if op.operation.name == "sdy.mesh"
             for axis in sdy.MeshAttr(op.operation.attributes["mesh"]).axes}
     held = {axis: rate for axis, rate in sorted(rates.items()) if axis in axes}
+    attributes = module.operation.attributes
     if held:
         with module.context, ir.Location.unknown():
-            module.operation.attributes[RIME_LINKS] = ir.DictAttr.get(
+            attributes[RIME_LINKS] = ir.DictAttr.get(
                 {axis: ir.FloatAttr.get(ir.F64Type.get(), rate) for axis, rate in held.items()})
+    elif RIME_LINKS in attributes:
+        del attributes[RIME_LINKS]
 
 
 class CompiledOnce:
