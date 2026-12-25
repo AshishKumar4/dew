@@ -52655,7 +52655,7 @@ null,
 1998766080,
 "task"
 ],
-"tests/test_rime_composites.py::test_delta_decode_rime_per_shard_compiles_with_shard_local_rows": [
+"tests/test_rime_decode.py::test_delta_decode_rime_per_shard_compiles_with_shard_local_rows": [
 2.35,
 5.147,
 1998766080,
@@ -52685,7 +52685,7 @@ null,
 1998766080,
 "task"
 ],
-"tests/test_rime_composites.py::test_rime_supplied_total_fusion_decode_and_blend_contracts": [
+"tests/test_rime_decode.py::test_rime_supplied_total_fusion_decode_and_blend_contracts": [
 12.088,
 17.269,
 1998766080,
