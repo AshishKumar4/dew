@@ -327,9 +327,38 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
     return splits
 
 
-def decode_planned(sm: str, *geometry: int | str, **flags: bool) -> bool:
-    """Whether Rime's plan admits a decode step of `geometry` and `flags` (`decode_splits`'s) on `sm`."""
-    return accepts(decode_splits, sm, *geometry, **flags)
+@functools.lru_cache(maxsize=512)
+def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                   value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
+                   spans: bool, sources: bool = False, in_key: bool = False) -> bool:
+    """Whether Rime's planner takes on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
+    keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
+    length, or within `spans` of its own, their values the keys' leading columns where `in_key`. The planner
+    is asked of the launches themselves, traced abstractly (`composites.declined`): a kernel for these heads
+    may take one of those forms and not another."""
+    if page_size:
+        pages = keys // page_size
+        lead, owner = (kv_heads, rows * pages, page_size), (rows, pages)
+    else:
+        lead, owner = (rows, keys, kv_heads), (rows,)
+    held, whole = (functools.partial(jax.ShapeDtypeStruct, dtype=each) for each in (dtype, jnp.int32))
+    operands = (held((rows, queries, heads, head_dim)), held((*lead, head_dim)), held((*lead, value_dim)),
+                whole(owner), whole((rows, queries)), whole((rows, queries)), whole((rows,)),
+                jax.ShapeDtypeStruct((heads,), jnp.float32))
+
+    def launch(query, key, value, owner, start, end, lengths, sink):
+        cache = composites.DecodeCache(key, None if in_key else value, table=owner if page_size else None,
+                                       sources=owner if sources else None,
+                                       value_dim=value_dim if in_key else None)
+        seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
+        return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None,
+                        softcap=1.0 if softcap else None, scale=None)
+
+    def asked() -> None:
+        if (reason := composites.declined(sm, launch, *operands)) is not None:
+            raise ValueError(reason)
+
+    return accepts(asked)
 
 
 def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
@@ -342,6 +371,13 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     to their furthest key. Rime's plan sizes its split (`decode_splits`): one runs `attention_decode_direct`,
     more `attention_decode_split_kv` at that count and `attention_decode_merge`, which folds the sinks; a host
     targeting no GPU runs the direct launch's meaning, which walks the keys once whatever the count."""
+    return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans, sinks=sinks,
+                    softcap=softcap, scale=scale)
+
+
+def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
+             *, sinks: jax.Array | None, softcap: float | None, scale: float | None) -> jax.Array:
+    """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast."""
     held = spans.per_query()
     rows, queries, heads, head_dim = query.shape
     if held.lengths is not None:
@@ -352,9 +388,7 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
                                      for each in (held.query_ids, held.key_ids, held.bits)))
         lengths = jnp.max(visible.end.reshape(rows, -1), axis=-1)
     scale = float(head_dim ** -0.5 if scale is None else scale)
-    accurate = generation.numerics().forms == "accurate"
     sinks = None if sinks is None else sinks.astype(jnp.float32)
-    sm = target_sm()
     splits = 1 if sm is None else decode_splits(
         sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,

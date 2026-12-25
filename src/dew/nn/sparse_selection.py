@@ -626,8 +626,8 @@ def _rime_planned(case: SparseCase, sm: str) -> bool:
 
     return attention_rime.decode_planned(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
-        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False, ids=False,
-        accurate=generation.numerics().forms == "accurate")
+        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
+        accurate=generation.numerics().forms == "accurate", spans=False, in_key=True)
 
 
 RIME_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (

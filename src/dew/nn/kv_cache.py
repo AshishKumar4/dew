@@ -1702,14 +1702,16 @@ def _rime_reads(query, pool, quantized: KVDtype | None) -> bool:
             and fmt.block_size in (None, 32))
 
 
-def _rime_planned(case: PagedCase, sm: str) -> bool:
-    """Whether Rime's plan admits `case`'s step on `sm` (`attention_rime.decode_planned`)."""
+def _rime_planned(case: PagedCase, sm: str, *, listed: bool = False) -> bool:
+    """Whether Rime's plan admits `case`'s step on `sm` (`attention_rime.decode_planned`), or a work list
+    (`listed`), each of whose queries reads its own span of its row's keys."""
     from dew.nn import attention_rime
 
     return attention_rime.decode_planned(
         sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
-        ids=False, accurate=generation.numerics().forms == "accurate")
+        accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
+        sources=listed and case.page_size is None)
 
 
 RIME_READS: tuple[Requirement[PagedCase], ...] = (
@@ -1735,7 +1737,7 @@ RIME_ROWS = rows_dispatch.rime_kernel(
                  row="roadmap: Rime's decode over a query's own sinks"),
      Requirement('biased', lambda case: not case.biased, "Rime's decode adds no relative bias to its logits",
                  row="roadmap: Rime's decode over a relative bias's band")),
-    _rime_planned,
+    functools.partial(_rime_planned, listed=True),
     lambda case: f"Rime's plan admits no decode of {case.rows} rows over {case.keys} keys on this GPU")
 """Rime's decode over a cache's rows as a serving step's work list (`KVStore.attend_rows`)."""
 

@@ -142,6 +142,8 @@ class AttentionCase:
     filled: bool = False
     """Whether the call weighs each key it hides at a logit of its own (`mask_fill`), which no decode kernel
     weighs: such a call is no decode step (`decodes`)."""
+    in_key: bool = False
+    """Whether the call's values are its keys' leading columns (`dew.nn.attention.KeyColumns`)."""
 
     @property
     def launched(self) -> tuple[int, int, int]:
@@ -573,7 +575,7 @@ plan's admission."""
 
 
 def _rime_decode_planned(case: AttentionCase) -> bool:
-    """Whether Rime's plan admits `case`'s step on the GPU it targets: its decode launches'
+    """Whether Rime's plan admits a device's part of `case`'s step on the GPU it targets: its decode launches'
     (`attention_rime.decode_planned`, the call's keys a dense cache), a quantized model's its quantized
     launch's (`_rime_planned`); a host targeting none runs the launches' meaning, which takes any."""
     if case.quantized is not None:
@@ -582,10 +584,11 @@ def _rime_decode_planned(case: AttentionCase) -> bool:
         return True
     from . import attention_rime
 
+    rows, heads, kv_heads = case.launched
     return attention_rime.decode_planned(
-        sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
-        jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks, ids=False,
-        accurate=case.form == "accurate")
+        sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
+        jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
+        accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key)
 
 
 RIME_DECODE_SUPPORTS = (
