@@ -797,10 +797,11 @@ class Programs:
 
         Pieces `waiting` for the step wait on no compile while a compiled one, by what every process `said` of
         its steps, can take them (`stand_in`): that one runs, and the size worth compiling is given last, for
-        `call_ahead` to compile behind the steps. Where none can, None runs `beside` rows that draw, the size
-        given last too. Where no row draws, what compiles behind the steps and can take them is waited for,
-        else one that takes every piece of their prompts compiles here (`Waiting.lasting`), as does a size
-        that did not compile behind the steps, or whose rows run at their own counts of a loop's passes."""
+        `call_ahead` to compile behind the steps. Where none can, None runs `beside` rows that draw, and given
+        last is one that takes every piece of their prompts (`Waiting.lasting`). Where no row draws, what
+        compiles behind the steps and can take them is waited for, else such a one compiles here, as does a
+        size that did not compile behind the steps, or whose rows run at their own counts of a loop's
+        passes."""
         whole = self.sizes.whole
         ready = {size for size in list(self.over.admits) if said and whole in held_by_all(
             held["admits"].get(repr(size), ()) for held in said)}
@@ -815,14 +816,15 @@ class Programs:
                     held for held, fits in known.items() if least_times(fits) >= 1]
                 if (held := stand_in(size, waiting, room)) is not None:
                     return held, known or {}, size
-                if beside and (size, whole) not in self._uncompiled:
-                    return None, known or {}, size
+                lasting = waiting.lasting(size)
+                if beside and (lasting, whole) not in self._uncompiled:
+                    return None, known or {}, lasting
                 if (behind := None if self.behind is None else self.behind[0][0]) is not None and stand_in(
                         size, waiting, [behind]) is not None:
                     if self._taken_behind() is not None:
                         ready.add(behind)
                     continue
-                if (lasting := waiting.lasting(size)) not in compiled:
+                if lasting not in compiled:
                     size = lasting
             if known is None:
                 return size, {}, None

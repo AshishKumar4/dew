@@ -268,9 +268,16 @@ class Flow:
                                              **options})
 
 
-class _Free(Padding):
+class _Clocked(Padding):
+    """A server's ledger that keeps the seconds it was given of its steps, or none, and no others."""
+
+    def timed(self, step, seconds):
+        pass
+
+
+class _Free(_Clocked):
     """A server's ledger of what its padding costs, every compile free: a smaller step is paid for as rows
-    first come to it."""
+    first come to it. It keeps no clock, so its steps take what the requests alone say."""
 
     def paid(self, ran, smaller):
         return next(iter(smaller), None)
@@ -282,20 +289,14 @@ def narrowing(server: Server) -> Server:
     return server
 
 
-class _Clocked(Padding):
-    """A server's ledger that keeps the seconds it was given of its steps and no others."""
-
-    def timed(self, step, seconds):
-        pass
-
-
 def clocked(server: Server, drawing: float, prompt: float) -> Server:
-    """`server`, its steps judged by the seconds given of an iteration that only draws and of a prompt's token
-    beside it, whatever a machine's clock reads (`_Clocked`)."""
+    """`server`, its steps judged by the seconds given of an iteration that only draws and of each of a
+    prompt's tokens beside it, whatever a machine's clock reads (`_Clocked`)."""
     whole = server.sizes.whole
     server.programs.padding = _Clocked(server.programs.padding.compile_s, {
         (None, whole): drawing * server.sizes.iterations(None),
-        (AdmittedSize(1, Piece(1)), whole): drawing + prompt})
+        **{(AdmittedSize(1, Piece(tokens)), whole): drawing + prompt * tokens
+           for tokens in (1 << power for power in range(18))}})
     return server
 
 

@@ -307,6 +307,11 @@ class Row:
     (`Server._grown`, `Server._settle`)."""
     due: int = 0
     """`held` once the call being prepared runs, which its dispatch makes `held` (`Server.step`)."""
+    read: int = 0
+    """The prompt tokens its steps read, a piece's rounded up to the narrowest a step pads it to: none of a
+    prefix it shares, and a preempted row's again."""
+    began: int = 0
+    """The iterations its server had run (`Server.steps`) as its first draw was read."""
     synced: int = 0
     """The pages of the row's table the device holds: an admission writes them all, a decoding row's grown
     ones its step writes (`Server._tables`)."""

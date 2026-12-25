@@ -184,14 +184,14 @@ class Waiting(NamedTuple):
     """The prompt pieces that wait for a step, by what a program takes to prefill them (`stand_in`): the
     `tokens` of the longest; `least`, the most of the shortest that each could be instead; `on`, the piece of
     a program that prefills them and what their prompts hold after them, each piece going on from the last;
-    whether each ends its prompt (`ending`); and what they wait between them where steps read a count of them
-    at a width (`serving_sizes.Padding.waits`), None where a step takes as many as it may."""
+    whether each ends its prompt (`ending`); and what they and the rows beside them lose where steps read a
+    count of them at a width (`serving_sizes.Padding`), None where a step takes as many as it may."""
 
     tokens: int
     least: int
     on: Piece
     ending: bool
-    waits: Callable[[int, int], float] | None = None
+    lost: Callable[[int, int], float] | None = None
 
     def lasting(self, size: AdmittedSize) -> AdmittedSize:
         """The admission of `size`'s rows and width that every later piece of their prompts can run in too:
@@ -204,7 +204,7 @@ class Waiting(NamedTuple):
 
 class Lacking(NamedTuple):
     """The admission of prompts that wait worth compiling behind the steps (`Programs.fitting`), and the share
-    of the running step's time by which it would have them wait less on average (`Waiting.waits`), None where
+    of the running step's time by which it would lose them less (`Waiting.lost`), None where
     the tokens it computes say it (`StepSizes.spared`)."""
 
     size: AdmittedSize
@@ -214,8 +214,8 @@ class Lacking(NamedTuple):
 def stand_in(size: AdmittedSize, waiting: Waiting, compiled: Iterable[AdmittedSize]) -> AdmittedSize | None:
     """Which of `compiled` prefills the pieces `waiting` for the admission of `size` while that compiles, with
     more rows or fewer, and each piece padded to its width or cut to it, the rest a later step's: the one that
-    has them wait least (`Waiting.waits`), or where nothing says what they wait computes the fewest tokens
-    for them, padding among them, in the fewest steps. None where none takes them: each prefills the fields
+    loses them least (`Waiting.lost`), or where nothing says what they lose computes the fewest tokens for
+    them, padding among them, in the fewest steps. None where none takes them: each prefills the fields
     it was compiled for, and one a cut goes on in is compiled for pieces that do."""
     def takes(held: AdmittedSize) -> bool:
         piece = size.piece if held.piece.width >= waiting.tokens else waiting.on
@@ -225,8 +225,8 @@ def stand_in(size: AdmittedSize, waiting: Waiting, compiled: Iterable[AdmittedSi
 
     def computes(held: AdmittedSize) -> tuple[float, int, AdmittedSize]:
         steps = -(-size.rows // held.rows) * -(-waiting.tokens // held.piece.width)
-        if waiting.waits is not None:
-            return waiting.waits(held.rows, held.piece.width), steps, held
+        if waiting.lost is not None:
+            return waiting.lost(held.rows, held.piece.width), steps, held
         return steps * held.rows * held.piece.width, steps, held
 
     return min(filter(takes, compiled), key=computes, default=None)

@@ -166,7 +166,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   tokens, on an attention-only model over Rime's kernels, one that drafts with its prediction depths over a
   paged cache among them, so only a prompt's last piece is padded. It padded every prompt of a step to the
   longest one's width. A prompt that does not fit goes on in the next step, and a server reads one a few
-  pieces a step beside rows that draw where its steps' own times say those rows lose less.
+  pieces a step beside rows that draw where its steps' own times say those rows lose less. Any other model's
+  prompts, padded a row each, are cut to a narrower width where that loses less.
 - Prompts that begin with one system prompt start from the state a hybrid model's recurrent layers left
   after it. A state was kept at each prompt's own end alone, so every prompt but a repeated one computed the
   shared part again.

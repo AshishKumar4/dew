@@ -9,7 +9,7 @@ import itertools
 import threading
 import time
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 import jax
@@ -587,6 +587,8 @@ def test_a_larger_pool_holds_the_step_a_waiting_prompt_takes_in_whichever_group_
         ("1" * 100, 120), ("2" * 8, 60), ("1" * 100 + "3" * 200, 4)]
     server, asked = Server.from_task(placed(lone, MESHES["groups"]()), slots=2, capacity=4 * crossover,
                                      decode_steps=4, cache=PagedKV(prefix_cache=True)), []
+    # A draw takes as long as a thousand tokens of a prompt, so no step cuts one.
+    clocked(server, drawing=1000, prompt=1)
     compile_ahead = server.programs.compile_ahead
 
     def watched(part, sizes=()):
@@ -729,14 +731,33 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
     assert slots < whole.slots and not traced
 
 
+def lost_by(steps: Iterable[tuple[float, int]], drawing: float, beside: int) -> float:
+    """What prompts and the `beside` rows that draw lose over `steps`, each the seconds one takes and how many
+    prompts end in it: each prompt's wait for its first token, the draws it misses in the steps before that
+    one, and what every step takes past a draw, which each row that draws and each prompt's last token waits
+    out."""
+    steps, clock, lost = list(steps), 0.0, 0.0
+    rows = beside + sum(ended for _, ended in steps)
+    for before, (seconds, ended) in enumerate(steps):
+        clock += seconds
+        lost += ended * (clock + before * drawing) + rows * (seconds - drawing)
+    return lost
+
+
+def doubled(count: int) -> int:
+    """The least power of two that holds `count`."""
+    return next(1 << power for power in range(20) if 1 << power >= count)
+
+
 def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_least():
-    """What prompts laid end to end in lanes lose (`Padding.lost`) is what playing their steps out comes to,
-    for any prompts, over one group of rows or two: each prompt's wait for the step that holds its last lane,
-    and what each of those steps takes every row drawing beside them past a draw. Where a draw lasts as long
-    as its weights take to read, a few lanes beside 64 rows cost next to nothing: a prompt of five goes two a
-    step beside 63 of them, and alone in two steps rather than one of eight. A server that has timed only a
-    full step tries the fewer lanes that might cost less and goes by what they take: it comes to the best
-    count, where few are cheap and where every step that reads any takes long."""
+    """What prompts laid end to end in lanes lose (`Padding.lost_in_lanes`) is what playing their steps out
+    comes to (`lost_by`), for any prompts, over one group of rows or two. Where a draw lasts as long as its
+    weights take to read, a few lanes beside 64 rows cost next to nothing: a prompt of five goes two a step
+    beside 63 of them, and alone in two steps rather than one of eight. A server that has timed only a full
+    step tries the fewer lanes that might cost less and goes by what they take: it comes to the best count,
+    where few are cheap and where every step that reads any takes long. Where the requests that end are each
+    followed by another like it, it reads no fewer lanes than come: a few a step left a queue of prompts
+    behind the one it read, and half the rows idle."""
     drawing, lane, whole = 300.0, serving_sizes.LEAST_PIECE, Held(4096, 1, 64)
 
     def floored(lanes: int) -> float:
@@ -750,15 +771,16 @@ def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_lea
     def step(lanes: int) -> tuple[AdmittedSize, Held]:
         return AdmittedSize(lanes, Piece(lane)), whole
 
-    def told(ledger: Padding, groups: list[list[int]], rows: int) -> Callable[[int, int], float]:
-        return ledger.lost([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1)
+    def told(ledger: Padding, groups: list[list[int]], rows: int) -> Callable[[int], float]:
+        lost = ledger.lost_in_lanes([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1,
+                                    groups=len(groups))
+        return lambda lanes: lost(lanes, lane)
 
-    def played(groups: list[list[int]], lanes: int, rows: int) -> float:
-        """What steps of `lanes` lanes a group lose reading `groups`' prompts, each of so many lanes."""
-        clock, lost, left, size = 0.0, 0.0, [list(prompts) for prompts in groups], lanes
+    def played(groups: list[list[int]], lanes: int) -> Iterator[tuple[float, int]]:
+        """The steps of `lanes` lanes a group that read `groups`' prompts, each of so many lanes."""
+        left, size = [list(prompts) for prompts in groups], lanes
         while any(left):
-            clock += floored(size)
-            lost += rows * (floored(size) - drawing)
+            ended = 0
             for prompts in left:
                 room = size
                 while prompts and room:
@@ -766,89 +788,135 @@ def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_lea
                     room, prompts[0] = room - taken, prompts[0] - taken
                     if not prompts[0]:
                         prompts.pop(0)
-                        lost += clock
+                        ended += 1
+            yield floored(size), ended
             # What is left goes in as many lanes, or in the fewest that hold it.
-            size = min(lanes, *(1 << power for power in range(9) if 1 << power >= max(map(sum, left))))
-        return lost
+            size = min(lanes, doubled(max(map(sum, left))))
 
     rng, timed = np.random.default_rng(0), Padding(took={(None, whole): drawing, **{
         step(1 << power): floored(1 << power) for power in range(7)}})
     for groups, rows in ((1, 0), (1, 63), (2, 5), (2, 200)):
         laid = [rng.integers(1, 9, rng.integers(1, 7)).tolist() for _ in range(groups)]
         for lanes in (1, 2, 4, 8, 16, 64):
-            lost = told(timed, laid, rows)(lanes, lane)
-            assert round(lost) == round(played(laid, lanes, rows)), (laid, lanes, rows)
+            lost = told(timed, laid, rows)(lanes)
+            assert round(lost) == round(lost_by(played(laid, lanes), drawing, rows)), (laid, lanes, rows)
     for rows, best in ((0, 4), (63, 2)):
-        assert serving_sizes.soonest((8, 4, 2, 1), lane, told(timed, [[5]], rows)) == best
+        assert min((8, 4, 2, 1), key=told(timed, [[5]], rows)) == best
 
     for takes, best in ((floored, 2), (started, 4)):
         ledger, tried = Padding(took={(None, whole): drawing, step(64): takes(64)}), []
         for _ in range(6):
-            tried.append(serving_sizes.soonest((4, 2, 1), lane, told(ledger, [[4]], 63)))
+            tried.append(min((4, 2, 1), key=told(ledger, [[4]], 63)))
             ledger.timed(step(tried[-1]), takes(tried[-1]))
         assert tried[0] < 4 and set(tried[-3:]) == {best}, (takes, tried)
 
+    # Rows that end are followed: prompts of 32 lanes, one an iteration to every 160 its row draws, fill two
+    # lanes a step no slower than those are read, so as many go as keep every row drawing.
+    assert min((32, 16, 8, 4, 2, 1), key=told(timed, [[32]], 63)) == 2
+    timed.served.extend([(32 * lane, 160)] * 8)
+    assert min((32, 16, 8, 4, 2, 1), key=told(timed, [[32]], 63)) > 63 * 32 / 160
 
-def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():
-    """Of the prompts that wait, a step takes the number whose waits are least by the seconds the server's
-    steps have taken (`Padding.waits`): each prompt's for its first token, the draws it misses while those
-    before it are read, and what each step that reads any takes past a draw. Sixty-four prompts of 256
+
+def test_a_step_takes_the_prompts_and_as_much_of_each_as_lose_the_least():
+    """What prompts padded a row each lose (`Padding.lost_in_rows`) is what playing their steps out comes to
+    (`lost_by`), whatever their lengths, the count a step reads and the width it cuts them to. By the seconds
+    a server's steps have taken it settles on the count that loses them least: sixty-four prompts of 256
     tokens in one step each waited 850 ms for the last one's; eight a step, their last tokens came later than
     all at once; and sixteen went one a step, at 33 ms each. A server that has timed nothing takes an
-    iteration for as long as a prompt, whose count has them wait less than a third longer than the best.
-    `prepare` compiles the count a full burst takes, and a server runs the best it has compiled until a better
-    has paid for its compile. One whose caller names its `admission` takes as many as that. A short prompt
-    beside a long one prefilled in pieces draws before that ends, whatever the seconds say. Each draws what
-    it draws alone."""
-    def waited(count: int, waiting: int, drawing: float, prompt: float, start: float = 0) -> float:
-        """What each of `waiting` prompts waits for its first and last tokens, `count` a step, the rows seated
-        drawing at every one, past the draws it waits for in any case."""
-        step, steps = drawing + start + count * prompt, -(-waiting // count)
-        return sum(step * (at // count + 1) + step * steps - drawing * (steps - at // count)
-                   for at in range(waiting)) / waiting
+    iteration for as long as a prompt, whose count loses them less than a third more than the best."""
+    whole = Held(384, 1, 64)
+
+    def played(groups: list[list[int]], rows: int, width: int, takes: Callable[[int], float]
+               ) -> Iterator[tuple[float, int]]:
+        """The steps that read `groups`' prompts, each of so many tokens, `rows` a group and `width` of each,
+        where one that reads so many `takes` those seconds."""
+        left, size = [list(prompts) for prompts in groups], rows * width
+        while any(left):
+            ended = 0
+            for prompts in left:
+                prompts[:rows] = [tokens - width for tokens in prompts[:rows]]
+                ended += sum(tokens <= 0 for tokens in prompts)
+                prompts[:] = [tokens for tokens in prompts if tokens > 0]
+            yield takes(size), ended
+            # The fewest rows that hold what goes on, at the least width that does.
+            size = min(rows, doubled(max(map(len, left)))) * max(
+                (min(width, max(64, doubled(tokens))) for prompts in left for tokens in prompts[:rows]),
+                default=0)
+
+    def floored(tokens: int) -> float:
+        """A step whose products compute no faster than its weights are read."""
+        return max(300.0, 1.5 * (64 + tokens)) + 40
+
+    rng, timed = np.random.default_rng(0), Padding(took={(None, whole): 300.0, **{
+        (AdmittedSize(1, Piece(1 << power)), whole): floored(1 << power) for power in range(6, 13)}})
+    for groups, beside in ((1, 0), (1, 63), (2, 5)):
+        prompts = [rng.integers(1, 600, rng.integers(1, 12)).tolist() for _ in range(groups)]
+        lost = timed.lost_in_rows(prompts, beside, 512, 1, groups=groups)
+        for rows, width in itertools.product((1, 2, 4, 8), (64, 128, 256, 512)):
+            steps = played(prompts, rows, width, floored)
+            assert round(lost(rows, width)) == round(lost_by(steps, 300.0, beside)), (prompts, rows, width)
+
+    def loses(count: int, waiting: int, drawing: float, prompt: float, start: float = 0) -> float:
+        """What `waiting` prompts of 256 tokens lose `count` a step, one that reads any taking `start` past a
+        draw and `prompt` for each."""
+        return lost_by(played([[256] * waiting], count, 256, lambda tokens: (
+            drawing + start + prompt * tokens / 256)), drawing, 0)
+
+    def counts(waiting: int) -> list[int]:
+        return [1 << power for power in reversed(range(doubled(waiting).bit_length()))]
 
     def best(waiting: int, drawing: float, prompt: float, start: float = 0) -> int:
-        counts = [2 ** at for at in reversed(range(9)) if 2 ** at < 2 * waiting]
-        return min(counts, key=lambda count: waited(count, waiting, drawing, prompt, start))
+        return min(counts(waiting), key=lambda count: loses(count, waiting, drawing, prompt, start))
 
     def taken(ledger: Padding, waiting: int, iterations: int = 1) -> int:
-        waits = ledger.waits(waiting, 256, 256, iterations)
-        return min((2 ** at for at in reversed(range(9)) if 2 ** at < 2 * waiting),
-                   key=lambda rows: waits(rows, 256))
+        lost = ledger.lost_in_rows([[256] * waiting], 0, 256, iterations, groups=1)
+        return min(counts(waiting), key=lambda rows: lost(rows, 256))
 
-    ledger, whole = Padding(), Held(384, 1, 64)
     for waiting in (1, 2, 3, 4, 15, 24, 64, 256):
-        assert (count := taken(ledger, waiting)) == best(waiting, 1, 1)
+        assert (count := taken(Padding(), waiting)) == best(waiting, 1, 1)
         for drawing in (0.5, 1, 2, 3):
-            least = waited(best(waiting, drawing, 1), waiting, drawing, 1)
-            assert waited(count, waiting, drawing, 1) < 4 / 3 * least, (waiting, drawing)
-    for step, seconds in (((None, whole), 0.03), ((None, whole._replace(rows=1)), 0.002),
-                          ((AdmittedSize(64, Piece(256)), whole), 0.03 + 64 * 0.0025),
-                          # A lone short prompt's step, over fewer slots than any drawing one timed.
-                          ((AdmittedSize(1, Piece(64)), whole._replace(slots=64, rows=1)), 0.004)):
-        ledger.timed(step, seconds)
-    # A call that draws eight tokens a row takes eight iterations' seconds, an admitting one's iteration one.
-    eight = Padding(took={**ledger.took, (None, whole): 8 * 0.03})
-    for waiting in (3, 24, 64):
-        assert taken(ledger, waiting) == taken(eight, waiting, 8) == best(waiting, 0.03, 0.0025)
-    assert taken(ledger, 64) > taken(Padding(), 64)
-    # What any step that reads a prompt takes at all, told by the least and the most prompts one was timed of.
-    ledger.took[AdmittedSize(1, Piece(256)), whole] = 0.03 + 0.05 + 0.0025
-    ledger.took[AdmittedSize(64, Piece(256)), whole] = 0.03 + 0.05 + 64 * 0.0025
-    assert taken(ledger, 64) == best(64, 0.03, 0.0025, 0.05) > best(64, 0.03, 0.0025)
+            least = loses(best(waiting, drawing, 1), waiting, drawing, 1)
+            assert loses(count, waiting, drawing, 1) < 4 / 3 * least, (waiting, drawing)
+
+    def settled(waiting: int, start: float) -> int:
+        """The count a server comes to that times each step it takes, one that reads any `start` past a draw:
+        a call that draws eight tokens a row takes eight iterations' seconds, an admitting one's iteration
+        one."""
+        ledger = Padding()
+        for step, seconds in (((None, whole), 8 * 0.03), ((None, whole._replace(rows=1)), 0.016),
+                              ((AdmittedSize(64, Piece(256)), whole), 0.03 + start + 64 * 0.0025),
+                              # A lone short prompt's step, over fewer slots than any drawing one timed.
+                              ((AdmittedSize(1, Piece(64)), whole._replace(slots=64, rows=1)), 0.004)):
+            ledger.timed(step, seconds)
+        for _ in range(12):
+            count = taken(ledger, waiting, 8)
+            ledger.timed((AdmittedSize(count, Piece(256)), whole), 0.03 + start + count * 0.0025)
+        return count
+
+    for waiting, start in itertools.product((4, 16, 64), (0, 0.05)):
+        assert settled(waiting, start) == best(waiting, 0.03, 0.0025, start), (waiting, start)
+    assert settled(64, 0.05) > settled(64, 0) > taken(Padding(), 64)
     # Three left over go one at a time, not padded to a step of eight, but where drawing is dear beside them;
     # sixteen all in one step, where one a step takes twice as long for each.
     for left, held, drawing, took, rows in ((3, (1, 8), 1, {1: 2}, 1), (3, (1, 8), 20, {1: 21}, 8),
                                             (4, (1, 16), 10, {1: 25, 16: 100}, 1),
                                             (16, (1, 16), 8, {1: 33, 16: 291}, 16)):
-        waits = Padding(took={(None, whole): drawing, **{
+        lost = Padding(took={(None, whole): drawing, **{
             (AdmittedSize(count, Piece(256)), whole): seconds for count, seconds in took.items()}}
-                        ).waits(left, 256, 256, 1)
-        stands = stand_in(AdmittedSize(2, Piece(256)), Waiting(256, 1, Piece(256), ending=True, waits=waits),
+                       ).lost_in_rows([[256] * left], 0, 256, 1, groups=1)
+        stands = stand_in(AdmittedSize(2, Piece(256)), Waiting(256, 1, Piece(256), ending=True, lost=lost),
                           [AdmittedSize(count, Piece(256)) for count in held])
         assert stands is not None and stands.rows == rows, (left, took)
 
-    lone, requests = task(GREEDY, capacity=128), [(str(at) * (1 + at % 3), 6) for at in range(8)]
+
+def test_a_server_reads_its_prompts_as_loses_them_the_least():
+    """`prepare` compiles the count of prompts a full burst takes a step (`Padding`), and a server runs the
+    best it has compiled until a better has paid for its compile. One whose caller names its `admission` takes
+    as many as that. A short prompt beside a long one prefilled in pieces draws before that ends, whatever the
+    seconds say; and one of 300 tokens beside seven rows that draw goes in 256 of them and 64, not in 512.
+    Each draws what it draws alone."""
+    # Each draws long enough that few prompts come while eight are read.
+    lone, requests = task(GREEDY, capacity=128), [(str(at) * (1 + at % 3), 40) for at in range(8)]
     server, named = (Server.from_task(lone, slots=8, capacity=128, admission=admission)
                      for admission in (None, 8))
     for each, compiled in ((server, {1, 4}), (named, {1, 8})):
@@ -885,6 +953,20 @@ def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():
         pieces.step()
     assert not long.tokens
     pieces.run()
+    assert_drawn_alone(tickets, lone, requests)
+
+    lone, requests = task(GREEDY, capacity=512), [*[(str(at), 40) for at in range(1, 8)], ("123" * 100, 4)]
+    cuts = narrowing(Server.from_task(lone, slots=8, capacity=512, cache=DenseKV()))
+    tickets = submitted(cuts, requests[:7])
+    while not all(ticket.tokens for ticket in tickets):
+        cuts.step()
+    tickets += submitted(cuts, requests[7:], first=7)
+    while cuts.busy:
+        stepped(cuts)
+    # Both its pieces in one step's program, so it waited for one compile.
+    assert {size.piece for size in sizes_run(cuts)} == {Piece(64), Piece(256, continues=True)}
+    # What the next prompts' share of a step is told by: the tokens read of the one that ended, and its draws.
+    assert (320, 4) in cuts.programs.padding.served
     assert_drawn_alone(tickets, lone, requests)
 
 
