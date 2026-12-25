@@ -1,7 +1,8 @@
 """A paged cache's pool read through its rows' page tables: the pool and its tables in their groups
 (`grouped`, `whole_pool_table`), its pages laid as rows (`gather_pages`), a slot leaf's entries where they
-lie (`PagedEntries`), which a kernel reads without gathering them, whether each device of a mesh reads its own
-group's part (`shards_are_groups`), and some of a cache's rows, each within its group (`GroupedRows`)."""
+lie (`PagedEntries`), which a kernel reads without gathering them, how a mesh lays what a decode's launch a
+device reads, its own group's part alone or not (`shard_specs`, `shards_are_groups`), and some of a cache's
+rows, each within its group (`GroupedRows`)."""
 
 from __future__ import annotations
 
@@ -13,8 +14,9 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from flax import struct
+from jax.sharding import PartitionSpec as P
 
-from dew.mesh import mesh_axes
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.scatter import DROPPED
 
 
@@ -51,12 +53,55 @@ class GroupedRows(NamedTuple):
         return self.apart(lambda part, within, entries: part[within[:, None], entries], held, entries)
 
 
+def shard_ways(split) -> int:
+    """How many ways the mesh in context splits a dimension laid on `split`, a spec's entry."""
+    mesh = jax.sharding.get_abstract_mesh()
+    return math.prod(mesh.shape[axis] for axis in mesh_axes(split))
+
+
 def shards_are_groups(groups: int, rows) -> bool:
     """Whether the shards of rows a mesh lays on `rows`, a spec's entry, are a pool's `groups`: a kernel run
     a shard then takes its own group's part of the pool, which its rows' tables name pages of. Else each
     shard takes the pool whole, the tables indexing all of it (`whole_pool_table`)."""
-    mesh = jax.sharding.get_abstract_mesh()
-    return 1 < groups == math.prod(mesh.shape[axis] for axis in mesh_axes(rows))
+    return 1 < groups == shard_ways(rows)
+
+
+DECODE_QUERY = ("activation_batch", "activation_heads", None)
+"""The logical axes of a decode query `[rows, heads, head_dim]`."""
+
+
+def query_shards(shape: tuple[int, ...]) -> tuple[int, int]:
+    """How many ways the mesh splits a decode query's rows, and its heads, its `shape` `[rows, heads, D]`."""
+    rows, heads = (*logical_spec(DECODE_QUERY, shape), None, None)[:2]
+    return shard_ways(rows), shard_ways(heads)
+
+
+class ShardSpecs(NamedTuple):
+    """How a mesh lays what a decode's launch a device takes (`shard_specs`): its `queries` `[rows, heads,
+    D]`; a cache's `pools`; its operands a row (lengths, spans, tables) by their `rows`; its sinks a head by
+    their `heads`; the pools' `scales`; and whether each device reads its own group's part of a pool alone
+    (`split`, `shards_are_groups`)."""
+
+    queries: P
+    pools: P
+    rows: P
+    heads: P
+    scales: P
+    split: bool
+
+
+def shard_specs(shape: tuple[int, ...], *, paged: bool, groups: int) -> ShardSpecs:
+    """The specs of a decode's launch a device over queries `shape` `[rows, heads, D]`, by its logical axes
+    (`DECODE_QUERY`): a pool's its key heads, `[heads, pages, page, D]`, and where the rows' shards are its
+    `groups` its pages, its scales alike (`[heads, pages, page]`); a dense cache's, `[rows, capacity, heads,
+    D]`, its rows and heads (scales `[rows, heads, capacity]`)."""
+    queries = logical_spec(DECODE_QUERY, shape)
+    # A spec leaves off trailing whole dimensions.
+    rows, heads = (*queries, None, None)[:2]
+    split = shards_are_groups(groups, rows)
+    pages = P(heads, rows) if split else P(heads)
+    return ShardSpecs(queries, pages if paged else P(rows, None, heads), P(rows), P(heads),
+                      pages if paged else P(rows, heads), split)
 
 
 def paged_places(table: jax.Array, rows: jax.Array | GroupedRows, positions: jax.Array, size: int, *,

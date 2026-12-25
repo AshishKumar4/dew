@@ -245,9 +245,9 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
         sm = target_sm()
     plan = rime.codegen_plan_attention_launch(sm, 1, 256, 1024, heads, kv_heads, 128, value_dim=128,
                                               kind="decode_direct", dtype="bfloat16", mask="full")
-    item = decode_tile(sm, 256, 1024, heads, kv_heads, 128, 128, "bfloat16", 0)
+    item = decode_tile(sm, 256, 1024, heads, kv_heads, 128, 128, "bfloat16", 0, softcap=False, sinks=False)
     assert item * plan["gqa_group_tile"] == plan["block_q"], (item, plan)
-    assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0) == 2
+    assert decode_tile(sm, 2, 1024, heads, kv_heads, 128, 128, "float32", 0, softcap=False, sinks=False) == 2
 
 
 @pytest.mark.mesh(devices=2)
