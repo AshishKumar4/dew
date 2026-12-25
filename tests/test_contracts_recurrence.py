@@ -38,6 +38,7 @@ from dew.nn.kernels import (
     recurrence,
     recurrence_chunk,
     recurrence_inner,
+    recurrence_mainloop,
     recurrence_selective,
     rwkv4,
     ssd,
@@ -232,9 +233,9 @@ def _chunked_delta_arms(packed: bool) -> tuple:
               if packed else None)
 
     def rule(query, key, value, g, beta):
-        return recurrence_chunk.xla_mainloop(recurrence_chunk.Tiles(16), query, key, value, g[..., 0], beta,
-                                             None, starts, scale=width ** -0.5, delta=True,
-                                             dtype=jnp.float32)[0]
+        return recurrence_mainloop.xla_mainloop(recurrence_mainloop.Tiles(16), query, key, value, g[..., 0],
+                                                beta, None, starts, scale=width ** -0.5, delta=True,
+                                                dtype=jnp.float32)[0]
 
     def recurrence(query, key, value, g, beta):
         return recurrence_chunk.recurrent_delta_rule(query, key, value, g, beta, starts=starts)[0]

@@ -32,7 +32,7 @@ from reference_error import (
 )
 
 from dew.nn import norms
-from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
+from dew.nn.kernels import generation, recurrence, recurrence_chunk, recurrence_mainloop, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
 from dew.nn.kernels.templates import bundles
 from dew.nn.precision import l2norm
@@ -480,8 +480,8 @@ def test_a_strided_walk_reads_every_strided_update_alone(stride, delta):
     (given,) = draw(hooks, packed=False, seed=15159, length=4 * CHUNK)
 
     def walked(query, readout_stride):
-        return recurrence_chunk.xla_mainloop(
-            recurrence_chunk.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
+        return recurrence_mainloop.xla_mainloop(
+            recurrence_mainloop.Tiles(CHUNK), query, given.key, given.value, given.log_decay, given.beta,
             scale=hooks.scale, delta=delta, readout_stride=readout_stride)
 
     out, final = walked(given.query, 1)
@@ -1379,7 +1379,7 @@ def test_a_rated_scan_traced_for_a_jvp_on_a_tpu_gives_its_tangent():
 @pytest.mark.parametrize("replicated", [(), (2, 5)], ids=["every operand split", "values and memory whole"])
 @pytest.mark.parametrize("entering", [False, True], ids=["zero memory", "a memory entering"])
 def test_the_derived_rule_runs_in_a_shard_map_that_checks_varying_axes(entering, replicated):
-    """The portable math's forms derived from the token update (`recurrence_chunk.xla_mainloop`, a CPU's
+    """The portable math's forms derived from the token update (`recurrence_mainloop.xla_mainloop`, a CPU's
     route, named `generation.chosen(gated_delta_rule='xla')`) inside a `shard_map` that checks varying
     axes over operands that vary by row, or with the values and the entering memory whole beside split keys
     and gates, from a zero memory and from one that enters: its carries vary as its operands do, and its
@@ -1464,8 +1464,8 @@ def test_the_scalar_replay_keeps_a_read_its_state_rescues_from_its_decay():
         draws = (rng.standard_normal(shape, np.float32) for shape in [(1, 64, 2, 8)] * 3 + [(1, 2, 8, 8)])
         return (*draws, np.full((1, 64, 2), -100 * np.log(2) / 64, np.float32))
 
-    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.xla_mainloop(
-        recurrence_chunk.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
+    chunked = jax.jit(lambda q, k, v, memory, g: recurrence_mainloop.xla_mainloop(
+        recurrence_mainloop.Tiles(16), q, k, v, g, 0 * g, memory, scale=8 ** -0.5, delta=True)[0])
     tokens = jax.jit(lambda q, k, v, memory, g: recurrence_chunk.recurrent_delta_rule(
         q, k, v, g[..., None], 0 * g, memory)[0])
     assert_as_exact(chunked, tokens, drawn, "a read through -100 log 2, no write", seeds=FEWEST_SEEDS)
