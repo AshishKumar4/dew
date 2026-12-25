@@ -427,23 +427,31 @@ def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_h
     return accepts(asked)
 
 
+def furthest(ends: jax.Array) -> jax.Array:
+    """One past the furthest key any query of each row sees, `[B]`, of its spans' `ends` `[B, Q]` or
+    `[B, Q, R]`."""
+    return jnp.max(ends.reshape(ends.shape[0], -1), axis=-1).astype(jnp.int32)
+
+
 def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
-           sinks: jax.Array | None = None, softcap: float | None = None,
+           reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
            scale: float | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
     (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
     each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
     own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads those; any
-    other its spans, to their furthest key. Rime's plan sizes its split (`decode_splits`): one runs
-    `attention_decode_direct`, more `attention_decode_split_kv` at that count and `attention_decode_merge`,
-    which folds the sinks; a host targeting no GPU runs the direct launch's meaning, which walks the keys once
-    whatever the count."""
-    return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans, sinks=sinks,
-                    softcap=softcap, scale=scale)
+    other its spans, to their furthest key: each row's `reach` `[B]` where its caller made it beside the spans
+    (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its split
+    (`decode_splits`): one runs `attention_decode_direct`, more `attention_decode_split_kv` at that count and
+    `attention_decode_merge`, which folds the sinks; a host targeting no GPU runs the direct launch's meaning,
+    which walks the keys once whatever the count."""
+    return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,
+                    reach=reach, sinks=sinks, softcap=softcap, scale=scale)
 
 
 def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
-             *, sinks: jax.Array | None, softcap: float | None, scale: float | None) -> jax.Array:
+             *, sinks: jax.Array | None, softcap: float | None, scale: float | None,
+             reach: jax.Array | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast."""
     held = spans.per_query()
     rows, queries, heads, head_dim = query.shape
@@ -453,7 +461,7 @@ def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites
         visible = composites.Spans(*(each.astype(jnp.int32) for each in (held.start, held.end)),
                                    *(None if each is None else each.astype(jnp.int32)
                                      for each in (held.query_ids, held.key_ids, held.bits)))
-        lengths = jnp.max(visible.end.reshape(rows, -1), axis=-1)
+        lengths = furthest(visible.end) if reach is None else reach
     scale = float(head_dim ** -0.5 if scale is None else scale)
     sinks = None if sinks is None else sinks.astype(jnp.float32)
     splits = 1 if sm is None else decode_splits(

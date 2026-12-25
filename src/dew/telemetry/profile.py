@@ -27,6 +27,7 @@ from typing import Literal, Protocol, Self, runtime_checkable
 
 import jax
 
+from dew._devices import is_gpu
 from dew._records import JSON
 from dew.telemetry.benchmark import UNGRAPHED_FLAG
 
@@ -64,9 +65,10 @@ manifest)."""
 
 
 def held_back(capture: Path, metadata: dict) -> list[str]:
-    """Reasons a stopped capture is partial. Only an accelerator expects device tracks. Check their
+    """Reasons a stopped capture is partial. Only an accelerator expects device tracks, a GPU under Rime's
+    PJRT plugin among them, whose kernels XLA's CUDA plugin records where it is open beside it. Check their
     counts here, leaving the kernels and their stats for readers that need them."""
-    if metadata.get("backend") not in ("gpu", "tpu"):
+    if (backend := metadata.get("backend", "")) != "tpu" and not is_gpu(backend):
         return []
     from dew.telemetry.trace import device_counts, newest
 
@@ -129,7 +131,7 @@ class CaptureOptions:
         options.enable_hlo_proto = hlo
         if jax.default_backend() == "tpu":
             options.advanced_configuration = {"tpu_trace_mode": "TRACE_COMPUTE_AND_SYNC"}
-        elif jax.default_backend() == "gpu":
+        elif is_gpu(jax.default_backend()):
             options.advanced_configuration = {"gpu_max_activity_api_events": self.activity_cap}
         return options
 

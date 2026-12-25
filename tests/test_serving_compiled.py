@@ -1,6 +1,7 @@
 """A server's own programs compiled for GPUs none of which is held: when each step's launches read its
 weights, and which stored picks and refusals they take."""
 
+import collections
 import contextlib
 import dataclasses
 import itertools
@@ -199,6 +200,31 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
     assert tabled, read
 
 
+def launched_alike(every: list[hlo.Instruction], steps: int) -> list[str] | None:
+    """What the loop of `steps` among a module's instructions launches in each step though every step's is the
+    same, made of what the loop carries unchanged, alone or beside what is made of nothing (a fill of its own
+    is written where it is read, and left out); None without the loop."""
+    held = collections.defaultdict(list)
+    for each in every:
+        held[each.computation].append(each)
+    for loop in every:
+        trips = hlo.while_trips(loop.proto.backend_config) if loop.opcode == "while" else None
+        if trips is None or trips.steps != steps:
+            continue
+        # The body is the one of the two whose root is the loop's own state, a tuple.
+        body, = (held[name] for name in loop.called if held[name][-1].proto.shape.tuple_shapes)
+        named, (root,) = {each.name: each for each in body}, (each for each in body if each.root)
+        made = {each.name for each in body if not each.operands and each.opcode != "parameter"}
+        same = {name for place, name in enumerate(root.operands)
+                if named[name].opcode == "get-tuple-element" and named[name].proto.tuple_index == place}
+        for each in body:
+            if each.name not in same and same.intersection(each.operands) and same | made >= {*each.operands}:
+                same.add(each.name)
+        return [each.name for each in body if each.name in same
+                and each.opcode in ("fusion", "custom-call", "copy", "reduce", "sort")]
+    return None
+
+
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
 @pytest.mark.parametrize("scan", ["plain", "scanned"])
@@ -208,8 +234,10 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
     for a GPU, its layers apart or scanned: nothing in it writes a matrix of its weights, which each kernel
     reads where it lies. Scanned, every such step, and every one that admits a prompt, copied each of them out
     of its stack first, for the Rime kernels that read them there (row 19991). A step of fewer rows on an H100
-    still turns two a layer (row 20007). A looped decoder's layers, which each pass of its block scans, are
-    stacked once, as it loads, and its prediction depths, which none does, lie apart."""
+    still turns two a layer (row 20007). Nor does its loop launch what every layer works out alike: one that
+    admits worked out each row's furthest key in every layer. A looped decoder's
+    layers, which each pass of its block scans, are stacked once, as it loads, and its prediction depths,
+    which none does, lie apart."""
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.kernels import generation
 
@@ -233,6 +261,8 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
               if (*part.dimensions[-2:],) in matrices]
     assert not copied, copied
+    alike = launched_alike(every, decoder.num_layers)
+    assert alike == ([] if scan == "scanned" else None), alike
 
 
 def loaded_server(depths: int, cache: DenseKV | PagedKV | None = None) -> Server:

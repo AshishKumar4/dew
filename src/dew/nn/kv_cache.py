@@ -1455,15 +1455,16 @@ class KVStore:
             size, ways = self.rows // sources.groups, shard_ways(specs.rows[0])
             group = jnp.arange(shape[0], dtype=jnp.int32) // (shape[0] // sources.groups)
             owner = sources.within + group % (sources.groups // ways) * size
-        bounds, held = jax.tree.flatten(spans)
+        # Each row's furthest key made outside the map, within which no loop over layers finds it (`hoisted`).
+        bounds, held = jax.tree.flatten((spans, attention_rime.furthest(spans.end)))
 
         def local(query, key, value, *extras):
             given = iter(extras)
-            spans = jax.tree.unflatten(held, [next(given) for _ in bounds])
+            spans, reach = jax.tree.unflatten(held, [next(given) for _ in bounds])
             at = {} if owner is None else {'table' if paged else 'sources': next(given)}
             each = None if sinks is None else next(given)
             cache = composites.DecodeCache(key, value, scales=tuple(given) or None, **at)
-            return attention_rime.decode(query, cache, spans, sinks=each, softcap=softcap)
+            return attention_rime.decode(query, cache, spans, reach=reach, sinks=each, softcap=softcap)
 
         extras = (*bounds, *(each for each in (owner, sinks) if each is not None), *scales)
         queries = P(specs.rows[0], None, specs.heads[0])
