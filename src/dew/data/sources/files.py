@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import csv
 import hashlib
@@ -17,7 +18,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from functools import cache, cached_property
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, BinaryIO, Literal, get_args
 from urllib.parse import urlsplit
@@ -1390,7 +1391,7 @@ class _TableRows:
     row 19534)."""
 
     def __init__(self, table: pa.Table):
-        self.rows = table.num_rows
+        self.rows, self.bytes = table.num_rows, table.nbytes
         self._columns = {name: _column_values(column)
                          for name, column in zip(table.column_names, table.columns, strict=True)}
 
@@ -1501,18 +1502,59 @@ class _ArrowFragment:
         return {"source": self.source, "index": self.index}
 
 
+class _HeldTables:
+    """The pieces' decoded tables a process reading a source by index keeps (`_ArrowRecords`), the least
+    lately read giving way once they outweigh its share (`_tables_share`): a whole-record shuffle reads
+    each record from a piece of its own, which a process keeping one table decoded again for nearly every
+    record (row 16800: 81 row groups' tables for 90 shuffled conversations, a third of the read)."""
+
+    def __init__(self, source: Files):
+        self.source = source
+        self._held: collections.OrderedDict[int, _ArrowFragment] = collections.OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, index: int) -> _ArrowFragment:
+        from dew.data.concurrent import READERS
+
+        with self._lock:
+            held = self._held.get(index)
+            if held is not None:
+                self._held.move_to_end(index)
+                return held
+        # Decoded outside the lock: another thread's read of another piece goes on meanwhile.
+        opened = _ArrowFragment(self.source, index)
+        size = opened.table.bytes
+        with self._lock:
+            if index not in self._held:
+                self._held[index] = opened
+                self._bytes += size
+            while self._bytes > _tables_share(READERS) and len(self._held) > 1:
+                _, dropped = self._held.popitem(last=False)
+                self._bytes -= dropped.table.bytes
+            return self._held.get(index, opened)
+
+
+@cache
+def _tables_share(readers: int) -> int:
+    """The bytes of decoded tables a process reading a source by index keeps (`_HeldTables`): half the
+    memory this process may still take (`dew.data.dataset.Host.current`, as automatic loading sizes its
+    buffers by half of it, `Loading.resolved`) over the `readers` beside it on its host
+    (`concurrent.READERS`), read once a count, at its first read: a worker forked from a process that read
+    records itself reads its own."""
+    from dew.data.dataset import Host
+
+    return Host.current().memory // 2 // readers
+
+
 class _ArrowRecords:
     def __init__(self, source: Files):
         self.source = source
         self.ranges = Ranges(tuple(int(rows) for rows in source._pieces.rows))
 
     @cached_property
-    def _group(self):
-        @lru_cache(maxsize=1)
-        def opened(index: int) -> _ArrowFragment:
-            return _ArrowFragment(self.source, index)
-
-        return opened
+    def _group(self) -> _HeldTables:
+        return _HeldTables(self.source)
 
     def __getstate__(self) -> Mapping[str, object]:
         return {key: value for key, value in self.__dict__.items() if key != "_group"}
