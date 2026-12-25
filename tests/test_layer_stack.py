@@ -27,7 +27,6 @@ from reference_error import (
     as_given,
     assert_as_exact,
     dew_path,
-    seeds_for,
     widened,
     without_ynn,
 )
@@ -775,6 +774,11 @@ FUSED_DELTA_STACK = {"layer_types": ("linear_attention",) * 4, "kinds": {
 """Four gated delta nets on Qwen3-Next's fused projections at a tiny width: no attention layer, whose query a
 rule giving the heads the stage axis places on it, which a stage's vmap refuses."""
 
+PIPED_DELTA_SEEDS = 512
+"""The piped delta nets' declared draws of token rows for check 1 against the plain step's, sized by
+`seeds_for` paired with the plain step on the CPU (its sizing, run at each call, was three quarters of the
+test's time)."""
+
 
 @pytest.mark.mesh(devices=4)
 def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_to_its_vmap():
@@ -795,10 +799,7 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     truth = stepped_twin(model, variables, 16)
     label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
-        # The draws its paired verdict needs, sized as it judges them (`seeds_for`): the fewest a site takes
-        # left it Inconclusive under jax 0.12.1's schedule of the pipeline.
-        seeds = seeds_for(plain, draw, label, truth_fn=truth, dew_fn=piped)
-        assert_as_exact(piped, plain, draw, label, seeds=seeds, truth_fn=truth)
+        assert_as_exact(piped, plain, draw, label, seeds=PIPED_DELTA_SEEDS, truth_fn=truth)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
