@@ -85,9 +85,16 @@ def test_a_worker_that_ends_by_itself_leaves_its_owner_nothing_running(tmp_path)
 
 
 def children() -> set[int]:
-    """This process's live children, every thread's (/proc's children lists)."""
-    return {int(pid) for task in Path("/proc/self/task").iterdir()
-            for pid in (task / "children").read_text().split()}
+    """This process's live children, every thread's (/proc's children lists): a thread that ends between
+    the listing of its process's threads and the read of its children's list has none."""
+    found = set()
+    for task in Path("/proc/self/task").iterdir():
+        try:
+            listed = (task / "children").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        found.update(map(int, listed.split()))
+    return found
 
 
 def gone_within(pid: int, seconds: float) -> bool:

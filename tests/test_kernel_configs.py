@@ -25,9 +25,8 @@ from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, grouped_quantized, targets, tuning
-from dew.nn.kernels.templates import assembled, compiling, report, resources, swizzling
-from dew.nn.kernels.templates.gemm import pricing, tiling
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
+from dew.nn.kernels.templates import assembled, compiling, report, swizzling
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -237,28 +236,34 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
     assert not compiles(0, scratch=(target.vmem_bytes + 2 * 2 ** 20) // row_bytes, **unbounded)
 
 
-TPU_STATED = {f"{tpu} {name} {role}": (tpu, role, depth, width, None, None)
-              for tpu in ("v5e", "v6e")
-              for name, (depth, width) in (("up", (2560, 9216)), ("down", (9216, 2560)))
-              for role in ("forward", "kernel gradient")}
-TPU_STATED["v6e down kernel gradient at 1152 x 1280 x 512"] = (
-    "v6e", "kernel gradient", 9216, 2560, tiling.Tiles(1152, 1280, 512, 2, 1, family="mxu"), None)
-TPU_STATED["v6e grouped kernel gradient at 512 x 512 x 1024"] = (
-    "v6e", "kernel gradient", 2560, 9216, tiling.Tiles(512, 512, 1024, 2, 1, family="mxu"),
-    (1000, 3000, 2500, 1692))
-TPU_STATED["v5e up kernel gradient at 640 x 1024 x 1024"] = (
-    "v5e", "kernel gradient", 2560, 9216, tiling.Tiles(640, 1024, 1024, 2, 1, family="mxu"), None)
-TPU_STATED["v5e square forward"] = ("v5e", "forward", 4096, 4096, None, None)
-TPU_STATED["v5e square kernel gradient"] = ("v5e", "kernel gradient", 4096, 4096, None, None)
-"""Qwen3.5-4B's up and down projections at 8192 tokens on a TPU v5e and v6e, forward and kernel gradient, at
-the tile each derives, the down projection's kernel gradient at the 1152 x 1280 x 512 tile it held past a
-v6e's scoped VMEM (row 14248), and the up projection's kernel gradient over four groups whose boundaries
-fall within 1024-row steps at 512 x 512 x 1024, whose neighbours' rows its boundary steps zero, past
-its statement selected whole (row 14327); the up projection's kernel gradient on a v5e at 640 x 1024 x 1024,
-past XLA's default scoped VMEM (`targets.GpuTarget.kernel_vmem`); a 4096-wide square projection's forward
-on a v5e, whose derived
-1024-deep tile held more than it stated, and its kernel gradient, whose left block the launch reads
-transposed (row 10152); a dense case's groups None."""
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+def test_a_program_past_its_devices_memory_is_refused_as_such_in_a_process_of_another_platforms():
+    """A program for a v5e that sorts 64 GiB, past its memory, compiled in a process of the CPU's: libtpu's
+    refusal, a RESOURCE_EXHAUSTED that states no cause, is one for its device's memory
+    (`compiling.OutOfDeviceMemory`), read from the program's own devices (row 20071: from the platform of
+    whoever met it, a server's prefill refused so on a mesh of another platform's stopped the server). A
+    smaller one compiles."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_tpus
+
+    device = compile_only_tpus(TPU_TOPOLOGIES["v5e"])[0]
+    placed = NamedSharding(Mesh(np.array([device]), ("x",)), PartitionSpec())
+
+    def compiled(rows: int) -> jax.stages.Compiled:
+        def program(x):
+            held = jnp.sort(jnp.outer(x, x), axis=0)
+            return jnp.vdot(held, held[::-1])
+
+        operand = jax.ShapeDtypeStruct((rows,), jnp.float32, sharding=placed)
+        lowered = jax.jit(program).trace(operand).lower(lowering_platforms=("tpu",))
+        return compiling.xla_compiled(lowered, None)
+
+    assert compiled(1 << 10).memory_analysis().temp_size_in_bytes > 0
+    with pytest.raises(compiling.OutOfDeviceMemory) as refused:
+        compiled(1 << 17)
+    assert refused.value.error_code_string == "RESOURCE_EXHAUSTED"
 
 
 @pytest.mark.parametrize("generation_name", generations("sm80"))
@@ -269,107 +274,6 @@ def test_a_program_that_launches_no_triton_kernel_gives_no_evidence(generation_n
     operand = jax.ShapeDtypeStruct((8,), jnp.float32)
     case = support.KernelCase("no Triton kernel", lambda: (lambda x: x * 2, (operand,)))
     assert failures(compile_kernels([case], generation_name))
-
-
-def _block_scaled(format_: str, blocks: tuple[int, ...]):
-    """One native product with `blocks` of 128 rows a matrix, 2048 deep and 768 wide."""
-    from mx_matrix import FORMATS
-
-    choice, form, product, _ = FORMATS[format_]
-
-    def run(rows, matrices):
-        with generation.chosen(**{choice: "mosaic"}):
-            return product(form.quantized(rows), form.quantized(matrices), jnp.asarray(blocks),
-                           out_dtype=jnp.bfloat16)
-
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
-
-
-def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
-    """A wider scale box reduces copy count but cannot issue ahead of the operand rings."""
-    from reference_error import assert_within_roundings
-
-    target = targets.TARGETS["sm103"]
-    fixed = 1e-6
-    clocks = dataclasses.replace(target.clocks, copy=(fixed, fixed / 65536))
-    slower = target.replace(clocked={**target.clocked, target.device_kind: clocks})
-    product, args = _block_scaled("nvfp4", (4,))
-    with generation.assumed("sm103"), tuning.seen() as seen:
-        jax.eval_shape(product, *args)
-        [(op, ba)] = [(c.op, c.arguments) for c in seen if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
-        narrow = tiling.Tiles(128, 128, 256, 2, 1, family="tcgen05")
-        deeper = dataclasses.replace(narrow, stages=3)
-        spanned = dataclasses.replace(narrow, scale_span=4)
-        fourth = dataclasses.replace(narrow, stages=4)
-        for tile in (narrow, deeper, spanned, fourth):
-            assert op.takes(ba, tile, slower)
-        # FP4 stages two codes a byte. Every legal slot is visible to the planner.
-        family = op.launch_family(ba, fourth, slower)
-        plan = resources.plan([op.launch_of(ba, fourth, slower)], family, slower, programs=1)
-        assert plan is not None and plan[0].stages >= fourth.stages
-        steps = []
-        for tile in (narrow, deeper, spanned):
-            walk = op._priced(ba, tile, slower)
-            assert walk is not None
-            steps.append(walk.step_seconds)
-        # Saturate the producer. Four times the scale bytes on one in four
-        # steps keeps the same mean. Only the third operand slot doubles the lead.
-        assert steps[2] == steps[0] == 2 * steps[1]
-        assert op._walk_seconds(ba, deeper, slower) < op._walk_seconds(ba, spanned, slower)
-        # Place the ordinary transfer under the product while exposing the
-        # wider box. Its excess shows up only at the two box boundaries.
-        codes = (narrow.block_m + narrow.block_n) * narrow.block_k // 2
-        scales = codes // 8  # one scale per sixteen FP4 codes
-        floor = op._priced_step(ba, narrow, slower, placed=False)[1]
-        assert floor is not None
-        per_byte = floor / (codes + scales)
-        clocks = dataclasses.replace(target.clocks, copy=(0.0, per_byte))
-        crossing = target.replace(clocked={**target.clocked, target.device_kind: clocks})
-        ordinary = op._priced_step(ba, narrow, crossing)[1]
-        peaked = op._priced_step(ba, spanned, crossing)[1]
-        assert peaked is not None and ordinary is not None and peaked > ordinary
-        # Rate, box transfer and the two weighted contributions round independently.
-        expected = ordinary + scales * per_byte * (1 - 1 / spanned.scale_span)
-        assert_within_roundings(peaked, expected, roundings=4, dtype=np.float64)
-
-
-@pytest.mark.parametrize("platform", ["sm100", "sm103"])
-def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
-    """Four K64s or K96+K96+K64 cover one E2M1 tile. Only the tensor time changes."""
-    from kernel_compile import _device, compiling_for
-    from reference_error import assert_within_roundings
-
-    from dew._rime import facts as cost
-    from dew.nn import programs
-    from dew.nn.kernels.templates import emission
-
-    with compiling_for(platform, _device(platform)):
-        rates = cost.rates(generation.gpu_target(), device=False)
-        assert rates.tensor is not None
-        for choice in ("nvfp4", "mxfp8"):
-            run, args = _block_scaled(choice, (2,))
-            body = jax.make_jaxpr(run)(*args).jaxpr
-            # The product's launch: the one native kernel stating FLOPs (its quantize launch, a row launch,
-            # states none, or no cost at all).
-            [kernel] = [eqn for eqn in programs.equations(body) if eqn.primitive in programs.NATIVE_KERNELS
-                        and (estimate := eqn.params.get("cost_estimate")) is not None and estimate.flops]
-            flops = 2 * 256 * 2048 * 768
-            assert kernel.params["cost_estimate"].flops == flops
-            work = emission.work_of(kernel)
-            assert work is not None
-            if choice == "mxfp8":
-                assert work.fp8_flops == flops
-            else:
-                wide = 3 * flops / 4 if platform == "sm103" else 0
-                assert work.nvfp4_flops == flops - wide
-                assert work.nvfp4_k96_flops == wide
-                # The clock cap, two mode rates, division by each, their sum and the reciprocal.
-                expected = rates.tensor * (16 / 3 if wide else 4)
-                measured = [cost.units(work, rates)[0].tensor,
-                            *(pricing._tensor_rate(rates, jnp.float4_e2m1fn, k) for k in (256, 128))]
-                assert_within_roundings(measured, [flops / expected, expected, rates.tensor * 4],
-                                        roundings=7, dtype=np.float64)
 
 
 def test_each_triton_call_needs_a_launch_of_its_own():
@@ -790,57 +694,6 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
         assert chosen == swizzling.UNSWIZZLED
     if row_bytes == 128:
         assert passes(swizzling.UNSWIZZLED) > phases
-
-
-def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_issues():
-    """A BF16 cotangent 96 columns wide needs three 64-byte gathers per four rows.
-    At 64 and 128 columns the ring uses 128-byte gathers. The two layouts cross over
-    to warp copies at different bandwidths."""
-    b200 = targets.TARGETS["sm100"]
-    per = 1e-6  # an instruction's seconds past any step's products or shared bytes
-    for bytes_per_gather in (128, 384, 1024):
-        copy = per / bytes_per_gather
-        clocks = dataclasses.replace(b200.clocks, gather=(0.0, per), copy=(0.0, copy))
-        stated = b200.replace(clocked={**b200.clocked, b200.device_kind: clocks})
-        for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
-            tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
-            step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
-                                        gathered_dtypes=((), (jnp.dtype(jnp.bfloat16),)), gathered_steps=True)
-            assert step == min(64 / pricing.GATHER_ROWS * pieces * per, 64 * block_n * 2 * copy)
-
-
-def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
-    """A decoder's q/k/v input gradient arms on a GH200 (apart, joined, side by side chained through fp32),
-    priced as the walk prices each launch with its stores' bytes: side by side cheaper than joined where it
-    ran faster and dearer where it ran slower, as measured."""
-    target = generation.gpu_target("NVIDIA GH200 480GB")
-    tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
-    step = pricing.step_seconds(tile, target, (2, 2), issued=jnp.bfloat16)
-
-    def launch(contraction: int, depth: int, width: int, stored: float) -> float:
-        walk = pricing.gmm_walk(tile, pricing.family_of(tile, jnp.bfloat16), rows=depth, called=depth,
-                                width=width, depth=contraction, groups=None).priced(
-            operand_bytes=contraction * (depth + width) * 2, held=depth, width=width, stored=stored,
-            uniform_depth=True, itemsizes=(2, 2), multiprocessors=target.multiprocessors, step_seconds=step,
-            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds)
-        return walk.seconds(1) + target.launch_seconds
-
-    def arms(rows: int, hidden: int, widths: tuple[int, ...]) -> dict[str, float]:
-        total = sum(widths)
-        forward = launch(hidden, rows, total, 2)
-        grads = sum(launch(rows, hidden, width, 2) for width in widths)
-        # Side by side: the input gradient's products chained last first, each adding the last's fp32 sum.
-        chain = [launch(width, rows, hidden, 4 + 4 * bool(at) if at < len(widths) - 1 else 2 + 4)
-                 for at, width in enumerate(widths[::-1])]
-        copies = 2 * 2 * 2 * (hidden * total + rows * total) / target.memory_rate
-        return {"beside": forward + sum(chain) + grads,
-                "joined": forward + launch(total, rows, hidden, 2) + launch(rows, hidden, total, 2) + copies}
-
-    ran_faster = {(2048, 2560, (8192, 1024, 1024)): True, (2048, 4096, (4096, 1024, 1024)): True,
-                  (12288, 4096, (4096, 1024, 1024)): False}
-    for (rows, hidden, widths), beside_faster in ran_faster.items():
-        priced = arms(rows, hidden, widths)
-        assert (priced["beside"] < priced["joined"]) == beside_faster, (rows, hidden, priced)
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():

@@ -4,10 +4,14 @@ coverage items, gangs and Pythons, and its slow tests. Loaded by tools/armada/ci
 replaced there is replaced for every caller."""
 
 import ast
+import collections
 import json
+import os
 import re
+import statistics
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -95,11 +99,10 @@ def folded(record: dict[str, float], verdict: dict, target: float, rows: dict[st
 
 def coverage_items(target: float, timings: dict, scenarios: bool = False) -> list[str]:
     """The coverage pass's armada map items (`coverage_report.items`): the plan's tasks for the oldest Python,
-    but its collections, a check-1 site's judge, which pools its map tasks' draws and has none to pool here,
-    and a dry prepare, which runs no test of its file (`dry_prepared`)."""
+    but its collections and a check-1 site's judge, which pools its map tasks' draws and has none to pool
+    here."""
     entries = [entry for entry in ci.plan(target, timings)
-               if entry["python"] == ci.PYTHONS[0] and entry["split"] != ci.COLLECT and "after" not in entry
-               and not entry["tests"].startswith(ci.prepares.TOKEN)]
+               if entry["python"] == ci.PYTHONS[0] and entry["split"] != ci.COLLECT and "after" not in entry]
     return ci.coverage_report.items(entries, ci.ARTIFACTS, scenarios)
 
 
@@ -144,26 +147,64 @@ def pythons(*, check: bool) -> int:
     return 1 if problems else 0
 
 
-def slow(verdict: dict, target: float, base: dict[str, float] | None = None) -> list[dict]:
+BESIDE = "DEW_VERDICTS_BESIDE"
+"""The files of recent whole verdicts a slow test's machine is judged by (`paces`), as `slow`'s caller names
+them: a variable, never a flag, as a commit's ci.py from before it refuses one it lacks."""
+FELT, PAIRS = 5.0, 20
+"""The least seconds a test takes for its time to say its machine's pace, and the least such tests a class
+shares with another for its own to be known (`paces`)."""
+
+
+def paces(verdicts: Sequence[dict]) -> dict[str, float]:
+    """How many times as long a test takes on each CPU class that ran `verdicts`' rows as on the fastest: the
+    median over the tests both it and one common class ran green, warm. A class that shares too few is left
+    out (nine verdicts of 2026-12-25: 2.05 on the class with half the runners' containers; with the paces, 65
+    tests of 18 files past the target where 173 of 41 were, each of them on the fastest class)."""
+    took: dict[str, dict[str, list[float]]] = {}
+    for verdict in verdicts:
+        for row_ in verdict["rows"]:
+            if row_.get("host") is None or row_.get("cached") or row_["exitCode"]:
+                continue
+            for test in (row_.get("tests") or {}).keys() - set(row_.get("cold", ())):
+                took.setdefault(test, {}).setdefault(row_["host"], []).append(row_["tests"][test])
+    timed = [{host: statistics.median(each) for host, each in hosts.items()}
+             for hosts in took.values() if len(hosts) > 1]
+    shared = collections.Counter(host for hosts in timed for host in hosts)
+    if not shared:
+        return {}
+    common = min(shared, key=lambda host: (-shared[host], host))
+    ratios = {host: [hosts[host] / hosts[common] for hosts in timed
+                     if min(hosts.get(host, 0.0), hosts.get(common, 0.0)) >= FELT] for host in shared}
+    known = {host: statistics.median(each) for host, each in ratios.items() if len(each) >= PAIRS}
+    return {host: pace / min(known.values()) for host, pace in known.items()}
+
+
+def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
+         paced: Mapping[str, float] | None = None) -> list[dict]:
     """Each test of `verdict`'s rows (`armada verdict <sha> --json`) whose own seconds pass `target`, the
     group target, slowest first: no cut brings its group within the target (every test past the
-    target is reported). With `base` (main's durations record), only the tests it lacks: a new slow test.
+    target is reported). Its seconds are as the fastest class would take them (`paced`, its own class's
+    `paces`; a reused row's, its green run's), as a slow machine makes no test slow: one of 95 s took 250 on
+    one. A test past what a task may take (`planning.wall_budget`) is reported as it ran, whatever ran it.
+    With `base` (main's durations record), only the tests it lacks: a new slow test.
     A check-1 site's map task past the plan's bound on one (`cut_draws`: four
     targets) is reported whatever the record holds (its test is recorded whole): its mark gives a task too
-    many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729: 1,366 s). A
-    dry prepare's row (`dry_prepared`) times its tests' prepares, not their runs, and reports none."""
-    found = []
+    many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729: 1,366 s)."""
+    found, budget = [], ci.planning.wall_budget()
     for row_ in verdict["rows"]:
-        if "name" in row_ and ci.prepared_row(row_["name"]):
-            continue
         drawn = ci.invocation.SITE.fullmatch(ci.parsed_row(row_["name"])[2]) if "name" in row_ else None
         mapped = drawn is not None and drawn["start"] is not None
-        most = target * ci.costs.SITE_TARGETS if mapped else target
-        for test, seconds in (row_.get("tests") or {}).items():
+        host = (row_.get("result_pointer") or {}).get("class") or row_.get("host")
+        for test, ran in (row_.get("tests") or {}).items():
+            seconds = ran / (paced or {}).get(host, 1.0)
+            most = target * ci.costs.SITE_TARGETS if mapped else target
+            if seconds <= most and ran > budget and not mapped:
+                seconds, most = ran, budget
             if seconds <= most or (base is not None and test in base and not mapped):
                 continue
             found.append({"test": test, "file": ci.grading.owning(test), "seconds": round(seconds, 1),
                           "target": most,
+                          **({"took": round(ran, 1), "host": host} if seconds != ran else {}),
                           **({"map_task": row_["name"], "fix": "fewer units a task (per_task, "
                               "conditioning_per_task)"} if mapped else {})})
     return sorted(found, key=lambda item: (-item["seconds"], item["test"]))
@@ -171,10 +212,13 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None) -> 
 
 def flagged(verdict: Path, new: Path | None) -> int:
     """`slow` on the verdict at `verdict` and this checkout's group target, each test a line of JSON; with
-    `new` (a durations record), 1 where any test that record lacks passes the target."""
+    `new` (a durations record), 1 where any test that record lacks passes the target. Its machines' paces are
+    its own and `BESIDE`'s verdicts' (`paces`)."""
     target = json.loads(Path(".armada.json").read_text())["target"]
     base = json.loads(new.read_text()) if new is not None else None
-    found = ci.slow(json.loads(verdict.read_text()), target, base)
+    graded, *beside = (json.loads(Path(each).read_text())
+                       for each in (verdict, *os.environ.get(BESIDE, "").split()))
+    found = ci.slow(graded, target, base, paces([graded, *beside]))
     for item in found:
         print(json.dumps(item))
     return 1 if found and base is not None else 0

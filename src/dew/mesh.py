@@ -360,6 +360,23 @@ def sums_taken[T](tree: T, *, axes: Collection[str] | None = None) -> T:
     return jax.tree.map(taken, tree)
 
 
+def over_arrays[Result](operation: Callable[..., Result], args: tuple, kwargs: dict
+                        ) -> tuple[Callable[..., Result], list[jax.Array]]:
+    """`operation` of `args` and `kwargs` as a function of their arrays alone, in order, and those arrays:
+    every other leaf held as given, as a map or a marked call takes a call's arrays alone."""
+    leaves, structure = jax.tree.flatten((args, kwargs))
+    at = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
+
+    def call(*arrays):
+        held = list(leaves)
+        for index, array in zip(at, arrays, strict=True):
+            held[index] = array
+        given, keywords = jax.tree.unflatten(structure, held)
+        return operation(*given, **keywords)
+
+    return call, [leaves[index] for index in at]
+
+
 def inferred_like[**Given, Out](function: Callable[Given, Out],
                                 like: jax.Array | jax.sharding.PartitionSpec) -> Callable[Given, Out]:
     """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
@@ -371,9 +388,8 @@ def inferred_like[**Given, Out](function: Callable[Given, Out],
     target: Callable[..., Out] = function
 
     def call(*args: Given.args, **kwargs: Given.kwargs) -> Out:
-        leaves, treedef = jax.tree_util.tree_flatten((args, kwargs))
-        array_positions = [position for position, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
-        dynamic = tuple(leaves[position] for position in array_positions)
+        rebuilt, arrays = over_arrays(target, args, kwargs)
+        dynamic = tuple(arrays)
         anchors = dynamic if isinstance(like, jax.sharding.PartitionSpec) else (like, *dynamic)
         chosen = next(
             (operand for operand in anchors
@@ -397,13 +413,6 @@ def inferred_like[**Given, Out](function: Callable[Given, Out],
             lead = ((None,) * like.ndim if placed is None else spec_partitions(placed.spec, like.ndim))
             out_spec = (jax.sharding.PartitionSpec(*lead) if placed is None
                         else with_partitions(placed.spec, lead, over=placed.spec.reduced))
-
-        def rebuilt(*arrays: jax.Array) -> Out:
-            filled = list(leaves)
-            for position, array in zip(array_positions, arrays, strict=True):
-                filled[position] = array
-            re_args, re_kwargs = jax.tree_util.tree_unflatten(treedef, filled)
-            return target(*re_args, **re_kwargs)
 
         exp_axes = frozenset(effective.explicit_axes)
         out_meta = with_partitions(out_spec, out_spec.partitions, over=out_spec.reduced & exp_axes)

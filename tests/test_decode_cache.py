@@ -390,6 +390,8 @@ INDEXERS = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": {
 SHARING = Loop(3, layers=(0, 2), step_norm=False, shared_cache=True)
 LOOPED = {
     "own": {"loop": Loop(3, layers=(0, 2), step_norm=False)},
+    "own hybrid": {"num_layers": 4, "kinds": MIXED, "loop": Loop(3, step_norm=False),
+                   "layer_types": ("linear_attention",) * 3 + ("full_attention",)},
     "heun": {"num_layers": 4, "loop": Loop(5, layers=(1, 3), **HEUN)},
     "shared": {"loop": SHARING},
     "shared hybrid": {"loop": SHARING, "kinds": MIXED,
@@ -608,13 +610,16 @@ def test_a_looped_decoders_cached_call_at_a_traced_count_exits_as_at_the_count_i
                          [tokens, *exits])
 
 
-@pytest.mark.parametrize("kind, cache", [("own", None), ("shared", "paged")])
+@pytest.mark.parametrize("kind, cache", [("own", None), ("own hybrid", None), ("own hybrid", "paged"),
+                                         ("shared", "paged")])
 def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(kind, cache):
     """A server of a looped decoder draws each request at the count of passes it asks for
     (`Server.submit`'s `loop_passes`), every pass where it asks none, requests at other counts side by side,
     over a dense cache, whose admitting step runs every slot's token and the prompts in one row, and over
     one cache its passes share in a pool of pages; a later round at other counts on the programs of the
-    first (rows 17291, 17480). A count that is none of its loop's is refused at the request."""
+    first (rows 17291, 17480). A hybrid's one attention layer counts a row's tokens for every pass, though
+    the passes past the row's count stand still (row 20125). A count that is none of its loop's is refused
+    at the request."""
     from steady_state import steady_state
 
     from dew.inference import TextGeneration

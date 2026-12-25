@@ -8,8 +8,6 @@ walk (`PersistentWalk`: its steps or segments, its once streams' slots), a tile'
 from __future__ import annotations
 
 import dataclasses
-import functools
-import math
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -120,30 +118,6 @@ def unwalked(family: Family) -> PersistentWalk:
         return start, family.started(shapes, initial)
 
     return PersistentWalk(walk)
-
-
-def heaviest_first(schedule: Callable, tiles: tuple[int, ...], axis: int) -> Callable:
-    """`schedule` (a persistent kernel's, `Family.persist`'s) visiting the grid `tiles` as though `axis` were
-    its outermost axis, last index first: where a tile's work grows along that axis (a causal attention's
-    query blocks, each reading the keys before it), the tiles `tiled` hands each program in turn come
-    heaviest first, the longest-processing-time order that leaves the shortest tiles to the last wave's
-    tail. Every program of a cluster maps an index alike, so their tiles stay one."""
-    others = tiles[:axis] + tiles[axis + 1:]
-    rest = math.prod(others)
-
-    def ordered(index):
-        placed = zip(tiles, index, strict=True)
-        flat = functools.reduce(lambda total, place: total * place[0] + place[1], placed, 0)
-        inner, unfolded = flat % rest, []
-        for size in reversed(others):
-            unfolded.append(inner % size)
-            inner = inner // size
-        unfolded.reverse()
-        unfolded.insert(axis, tiles[axis] - 1 - flat // rest)
-        return schedule(tuple(unfolded))
-
-    return ordered
-
 
 
 def tiled(tiles: tuple[int, ...], schedule: Callable, visit: Callable, *, axis: str,

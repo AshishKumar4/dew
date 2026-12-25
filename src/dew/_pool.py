@@ -47,13 +47,26 @@ def named_platforms(platforms: str | None) -> frozenset[str]:
     return frozenset(name.strip() for name in (platforms or "").split(",") if name.strip())
 
 
-def runs_on_gpu(env: Mapping[str, str]) -> bool:
-    """Whether `env` leaves jax the GPUs: JAX_PLATFORMS unset or naming them,
-    and CUDA_VISIBLE_DEVICES, where set, naming some (empty or -1 hides all)."""
+RIME_PLATFORMS = ('rime_cuda',)
+"""The platforms of Rime's PJRT plugins, which compile StableHLO to plans of their own, not XLA."""
+
+XLA_GPU_PLATFORMS = frozenset({"cuda", "gpu"})
+"""The JAX_PLATFORMS names of XLA's own GPU backend, whose setup (its pool's share, its communicators, its
+CUDA build) no other platform on the GPUs reads."""
+
+GPU_PLATFORMS = XLA_GPU_PLATFORMS | frozenset(RIME_PLATFORMS)
+"""The JAX_PLATFORMS names that run on the host's GPUs: XLA's GPU backend's and Rime's PJRT plugin's, which a
+launch places on the GPUs alike (`runs_on_gpu`)."""
+
+
+def runs_on_gpu(env: Mapping[str, str], platforms: frozenset[str] = GPU_PLATFORMS) -> bool:
+    """Whether `env` leaves jax the GPUs on one of `platforms` (any that runs on them, `GPU_PLATFORMS`; XLA's
+    own, `XLA_GPU_PLATFORMS`, for its setup alone), read before a backend opens: JAX_PLATFORMS unset or
+    naming one, and CUDA_VISIBLE_DEVICES, where set, naming some (empty or -1 hides all)."""
     named = named_platforms(env.get("JAX_PLATFORMS"))
     visible = env.get("CUDA_VISIBLE_DEVICES")
     hidden = visible is not None and visible.strip() in ("", "-1")
-    return not hidden and (not named or bool(named & {"cuda", "gpu"}))
+    return not hidden and (not named or bool(named & platforms))
 
 
 def answered(argv: Sequence[str], timeout: float = 60) -> str | None:

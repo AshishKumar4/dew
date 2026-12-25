@@ -9,6 +9,7 @@ flags as stated (`inline`), never a file's name."""
 
 from __future__ import annotations
 
+import functools
 import os
 from collections.abc import Callable
 
@@ -39,7 +40,7 @@ def backend_entries(*options: str) -> dict[str, str]:
 def spans(flags: str) -> list[tuple[str, str]]:
     """`flags` (an XLA_FLAGS value, a file of them read for its flags, `_stated`) as XLA splits it: each flag
     its name (`--xla_...`) and its span (`_lexed`)."""
-    return _lexed(_stated(flags))
+    return list(_lexed(_stated(flags)))
 
 
 def inline(flags: str) -> str:
@@ -129,13 +130,15 @@ def _stated(flags: str) -> str:
                                    f"flags, which cannot be read ({error.strerror})", flags) from error
 
 
-def _lexed(flags: str) -> list[tuple[str, str]]:
+@functools.lru_cache(maxsize=64)
+def _lexed(flags: str) -> tuple[tuple[str, str], ...]:
     """Flags as stated (`_stated`'s) as XLA splits them: each flag its name (`--xla_...`) and its whole span
     as written, a quoted value (`--name="a b"` or `'a b'`, a backslash escaping within double quotes) whole
     with its quotes, an unquoted one to the next of XLA's spaces (`SPACE`); read up to the first span that
     is no flag, as XLA gives up there, the rest kept as one span of no name. A quoted value the text ends
     before its closing quote, which XLA takes as ended there, is closed (`_quoted`), so text joined after it
-    is never read as more of its value."""
+    is never read as more of its value. Lexed once a text: a trace's context reads one flag of the process's
+    XLA_FLAGS at every call (`dew._devices.deterministic_ops_requested`)."""
     found, at, end = [], 0, len(flags)
     while at < end and flags[at] in SPACE:
         at += 1
@@ -162,7 +165,7 @@ def _lexed(flags: str) -> list[tuple[str, str]]:
             at += 1
     if at < end:
         found.append(("", flags[at:]))
-    return found
+    return tuple(found)
 
 
 def _unquoted(body: str, quote: str) -> str:

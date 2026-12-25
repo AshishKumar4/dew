@@ -865,12 +865,11 @@ def _compensated_values(issuer: Issuer, name: str, blocks: list) -> jax.Array:
     """The sum of `blocks`' products `lhs @ rhs` (`algebra.scores_gradient`'s `ds`, operands in bf16 parts)
     compensated across the blocks: each block's smaller parts' products in an accumulator of their own, then
     its leading parts' product in another, each such partial halved and added as it is read to a running total
-    with its rounding carried, the total and its carry rounded once and doubled (`precision.issued_total`, as
-    `templates.attention`'s compensated blocks sum). A cancellation among the blocks' products leaves
-    no residual the compensated sum's precision does not (rows 15301, 15314); halved, neither the running
-    total nor TwoSum's difference passes fp32's range before a later partial brings it back (a finite score
-    near fp32's largest read NaN or inf in fp32's own frame). Within one product the
-    tensor core's own order and truncation stand (row 15315)."""
+    with its rounding carried, the total and its carry rounded once and doubled (`precision.issued_total`). A
+    cancellation among the blocks' products leaves no residual the compensated sum's precision does not (rows
+    15301, 15314); halved, neither the running total nor TwoSum's difference passes fp32's range before a
+    later partial brings it back (a finite score near fp32's largest read NaN or inf in fp32's own frame).
+    Within one product the tensor core's own order and truncation stand (row 15315)."""
     def part(operand: Parts, index: int) -> Parts:
         return Parts((operand.refs[index],), operand.dtype if len(operand.refs) == 1 else jnp.bfloat16)
 

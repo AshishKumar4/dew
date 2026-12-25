@@ -17,7 +17,7 @@ from jax.typing import DTypeLike
 
 from dew.layout import Coordinates
 from dew.mesh import logical_spec
-from dew.nn.activations import GATE_ACTIVATIONS, logistic
+from dew.nn.activations import Gated, logistic
 from dew.nn.attention import (
     AttentionImpl,
     attention_case,
@@ -142,19 +142,17 @@ def temperature_scale(positions, floor_scale: float, attn_scale: float, *, dtype
 
 
 def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
-    """Scale `attention` by `GATE_ACTIVATIONS[activation](gate)` in `attention.dtype`."""
-    return attention * GATE_ACTIVATIONS[activation](gate).astype(attention.dtype)
+    """Scale `attention` by `GATE_ACTIVATIONS[activation](gate)` in `attention.dtype` (`Gated`)."""
+    return Gated(activation)(attention, gate)
 
 
 @functools.cache
-def _gate_of(activation: str) -> Callable:
-    """Cached output-hook callable for `gated(..., activation)`, entrywise at every extent, so a fast form's
-    epilogue may apply it (`attention_route.epilogue_hook`)."""
-    from dew.nn.kernels.templates.attention_route import epilogue_hook
+def _gate_of(activation: str) -> Gated:
+    """The output gate's hook function for `activation`, one a name, declared entrywise
+    (`hooks.epilogue_hook`)."""
+    from dew.nn.kernels.templates.hooks import epilogue_hook
 
-    def gate_hooked(output, gate):
-        return gated(output, gate, activation)
-    return epilogue_hook(gate_hooked)
+    return epilogue_hook(Gated(activation))
 
 
 def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Array:
@@ -1001,6 +999,14 @@ class CausalSelfAttention(nn.Module):
                             blocks=self.bidirectional_blocks)
 
     @property
+    def _cursor_step(self) -> bool:
+        """Whether a single-token cached step reads its cache through a cursor mask (`_decode_masks`), which
+        the decode routes read by identity (`_plain_step`, `_gathers_each`): every layer's but one with a
+        relative bias, whose step reads as a cached block's does (`_cached_call`), its bias the band about its
+        slot Rime's attention takes (`_logit_bias`), no mask or bias over the cache's every slot."""
+        return self.relative_bias is None
+
+    @property
     def _sows(self) -> bool:
         """Whether this call sows QK-Clip's per-head logit maxima (`QK`)."""
         return not self.is_initializing() and self.is_mutable_collection(QK)
@@ -1177,9 +1183,9 @@ class CausalSelfAttention(nn.Module):
                     paired: bool = False):
         """Combine ALiBi, caller position_bias, and optional relative bias; over a reference's paired heads
         (`paired`) each head's bias its pair's (`paired_bias`). A relative bias alone is `RelativeTerms`,
-        whose form its route takes, where the call is one work list (`_lists`), or its queries lie `in_turn`
-        among more keys than a band holds and no QK-Clip maxima are sown, whose probe writes every logit
-        out."""
+        whose form its route takes, where the call is one work list (`_lists`), or its queries, a decode
+        step's or ones `in_turn`, lie among more keys than a band holds and no QK-Clip maxima are sown, whose
+        probe writes every logit out."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
@@ -1206,7 +1212,7 @@ class CausalSelfAttention(nn.Module):
         if spec.temperature:
             states = self._tuned(states, places)
         if bias is None and (masking.listed or (
-                in_turn and not self._sows and band.band_width(spec.extent) < keys)):
+                (in_turn or decode) and not self._sows and band.band_width(spec.extent) < keys)):
             return RelativeTerms(states, self.relative_bank, query_slots, key_slots)
         relative = relative_logits(states, self.relative_bank, query_slots, key_slots)
         return relative if bias is None else bias + relative
@@ -1437,7 +1443,7 @@ class CausalSelfAttention(nn.Module):
             causal, window = False, None
         elif self.ctx.kv_shared and decode:
             key_places, history = held
-            if S == 1:
+            if S == 1 and self._cursor_step:
                 (mask, _), causal = self._decode_masks(positions, B, key.shape[-3], None, history), False
             else:
                 last = jnp.max(jnp.asarray(positions).reshape(B, S), axis=-1, keepdims=True)
@@ -1459,7 +1465,8 @@ class CausalSelfAttention(nn.Module):
         read_groups = ({name: history[name] if decode else jnp.asarray(raw, jnp.int32)
                         for name in self._group_fields()
                         if (raw := getattr(attention_metadata, name)) is not None}
-                       if prefix is None and not (decode and S == 1) and attention_metadata is not None
+                       if prefix is None and not (decode and S == 1 and self._cursor_step)
+                       and attention_metadata is not None
                        else {})
         groups = _Groups(read_groups.get("block_groups"), read_groups.get("image_groups"))
         if whole_blocks:
@@ -1525,7 +1532,7 @@ class CausalSelfAttention(nn.Module):
                                           else getattr(attention_metadata, name))
                       for name in self._group_fields()},
                    DOCUMENTS: append.documents(segment_ids)}
-        if S == 1:
+        if S == 1 and self._cursor_step:
             (mask, starts), causal = self._decode_masks(
                 positions, B, key.shape[-3], cached_validity(self, key.shape[-3]), history), False
             cursor = mask
@@ -1644,7 +1651,7 @@ class CausalSelfAttention(nn.Module):
             if self._hides_keys(masking, S):
                 return self._seen(masking, query, keys, store, append, turn, traced, gathers=gathers)
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
-                and masking.runs is None and masking.implementation in ("auto", "template")):
+                and masking.runs is None and masking.implementation in ("auto", "rime")):
             return Kept(runs=qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn,
                                       self.indexer, kept=x.size * x.dtype.itemsize))
 
@@ -1771,8 +1778,9 @@ class CausalSelfAttention(nn.Module):
         mixed step's rows do (`_one_work_list`), each row's keys read where they lie (`_spanned`): a
         speculative block's verify (`staged`, a few queries a row), whose forward read a dense copy of every
         row's pages a layer and found by a sort of each slot's document which its queries see; and any call
-        under a relative bias, a decode step's one query or an admission's prompts, which wrote its bias out
-        over every slot of the cache and turned every row's keys and values over to read them."""
+        under a relative bias, a decode step's one query or an admission's prompts, where the launch adds the
+        bias (`KVStore.attends_rows`' `biased`), which wrote its bias out over every slot of the cache and
+        turned every row's keys and values over to read them."""
         queries = masking.query.shape[1]
         if self.relative_bias is None and not (is_staged() and queries > 1):
             return False
@@ -1785,7 +1793,8 @@ class CausalSelfAttention(nn.Module):
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
-                and self._one_work_list(store, masking.query))
+                and self._one_work_list(store, masking.query, query_sinks=self.projected_sinks,
+                                        biased=self.relative_bias is not None))
 
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
@@ -1901,7 +1910,7 @@ class CausalSelfAttention(nn.Module):
         """Each query of `query` `[B, S, heads, width]` over the first `count` `[B, S]` of its own `slots`
         `[B, S, K]` of its row's cache, as a decode step's one reads its row (`_decode_step`): a paged cache's
         where they lie, else their copy (`KVStore.gather`). A query of no key (a padding one, or one whose
-        call hides every key from it) is zero, as attention over none gives it (`template.reference`'s zero
+        call hides every key from it) is zero, as attention over none gives it (the reference's zero
         row): the slot its launch reads instead is not its own."""
         B, S, K = slots.shape
 
@@ -1925,7 +1934,7 @@ class CausalSelfAttention(nn.Module):
     def _attended(self, masking: _Masking, positions, append, sinks, train: bool, *, bias=None,
                   prologues: tuple[Hook, Hook] | None = None, gate=None):
         """Run paged/decode-step or general attention (`scaled_dot_product_attention`) and optional QK sow; a
-        call `masking` has `listed` as one work list over its rows' keys, under its relative `bias` if any."""
+        call `masking` has `listed` as one work list over its rows' keys."""
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
@@ -1934,7 +1943,7 @@ class CausalSelfAttention(nn.Module):
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
             attention = self._spanned(append.store, query, append.positions, None, self.ctx.sliding_window,
-                                      sinks, bias)
+                                      sinks)
             if gate is not None:
                 attention = gated(attention, gate, self.ctx.output_gate_activation)
             return checkpoint_name(attention, Residual.CONTEXT)
@@ -2125,10 +2134,10 @@ class CausalSelfAttention(nn.Module):
             precision=self.ctx.precision, force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
             softcap=self.ctx.attn_logit_softcap, sinks=self.sinks)
         blocks, images = groups.get("block_groups"), groups.get("image_groups")
-        if chosen_attention() == 'template':
+        if chosen_attention() == 'rime':
             # A negative query slot reads nothing, as in the work list. These are the rows' own
             # coordinates; _mixed_attended refuses an additional arbitrary mask before writing the cache.
-            return attention(implementation='template', causal=True, sliding_window=window, key_valid=real,
+            return attention(implementation='rime', causal=True, sliding_window=window, key_valid=real,
                              query_slots=slots, block_groups=blocks, image_groups=images)
         keep = visibility_mask(queries.shape[1], keys.shape[1], causal=True, sliding_window=window,
                                key_valid=real, query_slots=slots, block_groups=blocks, image_groups=images)
@@ -2205,16 +2214,18 @@ class CausalSelfAttention(nn.Module):
         return layout.joined(read(rows, chosen[0], live, None),
                              read(prompted, chosen[1], prompt, layout.owners))
 
-    def _one_work_list(self, store: KVStore, query) -> bool:
-        """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap):
+    def _one_work_list(self, store: KVStore, query, *, query_sinks: bool = False,
+                       biased: bool = False) -> bool:
+        """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`, each query
+        its own sinks (`query_sinks`) or a relative bias scoring its logits (`biased`) where it has them."""
+        if not store.attends_rows(query, self.ctx.attn_logit_softcap, query_sinks=query_sinks, biased=biased):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,
                               force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                               softcap=self.ctx.attn_logit_softcap, named=chosen_attention())
-        return case.quantized is None and select(ATTENTION, case).kernel == 'template'
+        return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
     def _worked(self, store: KVStore, query, live, prompt, layout: AdmittedRows, window: int | None
                 ) -> jax.Array:
@@ -2236,17 +2247,17 @@ class CausalSelfAttention(nn.Module):
         return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: jax.Array | None,
-                 window: int | None, sinks: jax.Array | None, bias: RelativeTerms | None = None) -> jax.Array:
+                 window: int | None, sinks: jax.Array | None) -> jax.Array:
         """`query` `[B, T, heads, width]`, each at its slot of `slots` `[B, T]` (-1 a padding one's, which
-        reads no key), over the keys of row `sources[b]`, or its own where None, up to it, under its `window`,
-        its `sinks` (a head's, or its own) and its relative `bias` where it has them: read where they lie in
-        one launch (`KVStore.attend_rows`), no copy of the rows' keys made."""
-        from dew.nn.kernels.templates import attention as template
+        reads no key), over the keys of row `sources[b]`, or its own where None, up to it, under its `window`
+        and a head's `sinks` where it has them: read where they lie in one launch (`KVStore.attend_rows`), no
+        copy of the rows' keys made."""
+        from dew.nn.attention_masks import KeySpans
 
         ends = jnp.maximum(slots + 1, 0)
         firsts = jnp.zeros_like(ends) if window is None else jnp.maximum(ends - window, 0)
-        spans = template.KeySpans(firsts, ends, None, None, keys=store.keys_read)
-        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks, bias)
+        spans = KeySpans(firsts, ends, None, None, keys=store.keys_read)
+        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks)
 
     def _decode_call(self, reads, starts, sinks) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
@@ -2270,9 +2281,9 @@ class CausalSelfAttention(nn.Module):
         """The output hook gating an attention call by `gate` (`gated`), None without one."""
         if gate is None:
             return None
-        from dew.nn.kernels.templates import attention as template
+        from dew.nn.kernels.templates.hooks import Kind
 
-        return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, template.Kind.OUTPUT),))
+        return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, Kind.OUTPUT),))
 
     def _paged_route(self, store, query, windowed: bool, sunk: bool, at=None) -> Route | None:
         """Select the paged/quantized cache decode route without publishing it, or None if dense, or if each
@@ -2288,7 +2299,7 @@ class CausalSelfAttention(nn.Module):
     def _decode_masks(self, positions, rows: int, key_length: int, valid, history: dict[str, jax.Array]
                       ) -> tuple[jax.Array, jax.Array | None]:
         """Build single-step decode mask and per-row window/document start slot `[rows]` (or None)."""
-        from dew.nn.kernels.templates import attention as template
+        from dew.nn.attention_masks import dense
 
         own_start = None
         if DOCUMENTS in history and self.ctx.kv_cache.documents:
@@ -2307,7 +2318,7 @@ class CausalSelfAttention(nn.Module):
                           key_value_seq_lengths=jnp.maximum(slot[:, 0] + 1, 0),
                           block_groups=history.get("block_groups"), query_slots=slot, rows=rows)
         # The filled slots ANDed after the spans, which search no ids then (`causal_attention_mask`).
-        seen = template.dense(spans)[:, None]
+        seen = dense(spans)[:, None]
         if valid is not None:
             seen = seen & jnp.asarray(valid, bool)[:, None, None, :]
         first = spans.start[:, 0]

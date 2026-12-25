@@ -1,14 +1,14 @@
 """The fused linear cross-entropy's check-1 matrix (tests/kernel_matrix.py): an LM head's loss and its
-gradients through the template's fused kernel (`linear_ce.MOSAIC_LINEAR_CE`, the LM loss's arm of
+gradients through Rime's fused loss (`linear_ce.fused_linear_ce`, the LM loss's arm of
 `chunked.chunked_cross_entropy`, rows 6103, 12136) on par with the chunked XLA program, from the float64 loss
 of the dense logits.
 
-The kernel under test is the template, named where the cells run it (no receipt yet qualifies it, so its
-selector, `linear_ce.LINEAR_CE_OP`, takes it by name alone): the cells' `CHOICES` are `linear_ce`, the loss's
-own choice, which naming the grouped products' kernel leaves alone (row 12457).
+The kernel under test is Rime's, named where the cells run it: the cells' `CHOICES` are `linear_ce`, the
+loss's own choice (`linear_ce.LINEAR_CE_OP`), which naming the grouped products' kernel leaves alone (row
+12457).
 
 What the route serves is read from the loss's own selector: the loss traced for its shapes as the case's
-generation with the template named, the route its choice reports the template.
+generation with Rime named, the route its choice reports Rime's.
 """
 
 import functools
@@ -26,11 +26,12 @@ from dew.objectives.lm import chunked
 ROWS, DEPTH, VOCAB = 256, 256, 512
 """The loss's tokens, the head's depth and its vocabulary."""
 SEEDS = 8
-CHOICES = frozenset({"linear_ce"})
+CHOICES = frozenset({"linear_ce", "grouped_matmul"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
-`linear_ce` `mosaic` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"linear_ce": frozenset({"mosaic"})}
-"""The kernels under test of each choice the cells run: the template's fused linear cross-entropy."""
+`linear_ce` `rime` and every choice outside `CHOICES` at XLA, its bf16 head's gradients the grouped
+products' (`linear_ce.head_tile_gradients`, Rime's GEMMs where its fused loss is Rime's)."""
+KERNELS = {"linear_ce": frozenset({"rime"})}
+"""The kernels under test of each choice the cells run: Rime's fused linear cross-entropy."""
 
 
 def _operands(case: dict[str, str], seed: int) -> tuple:
@@ -57,17 +58,17 @@ def _loss(hidden, head, targets, bias):
 
 def supported(case: dict[str, str]) -> bool:
     """Whether the route serves `case` (tests/kernel_matrix.py): its loss traced for its shapes as its
-    generation within an abstract mesh of one of its devices, the template named, reports the template for
-    `linear_ce` (a refusal, a call it does not serve)."""
+    generation within an abstract mesh of one of its devices, Rime named, reports Rime's for `linear_ce` (a
+    refusal, a call it does not serve)."""
     def spec(array):
         return None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
 
     hidden, head, targets, bias, *_ = map(spec, _operands(case, 0))
     try:
-        routes = traced_routes(case["generation"], _loss, hidden, head, targets, bias, linear_ce="mosaic")
+        routes = traced_routes(case["generation"], _loss, hidden, head, targets, bias, linear_ce="rime")
     except selection.KernelRefused:
         return False
-    return [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic"]
+    return [route.kernel for route in routes if route.choice == "linear_ce"] == ["rime"]
 
 
 CASES = (
@@ -118,19 +119,18 @@ def _truth(hidden, head, targets, bias, cotangent, partition):
 
 @matrix_cell("linear_ce", CASES)
 def a_linear_ce_loss_is_on_par(case: tuple[str, ...]) -> None:
-    """The LM loss of `case` on its GPU through the template's fused linear cross-entropy, its losses, log
-    partitions and gradients (a z-loss's cotangent on every other row) on par with the chunked XLA
-    program's (check 1), from the float64 loss of the dense logits. Each arm's routes, read apart as it
-    traces, run `linear_ce` as it names it, the template's arm `mosaic` and the reference's `xla`, and
-    every other choice at XLA."""
+    """The LM loss of `case` on its GPU through Rime's fused linear cross-entropy, its losses, log partitions
+    and gradients (a z-loss's cotangent on every other row) on par with the chunked XLA program's (check 1),
+    from the float64 loss of the dense logits. Each arm's routes, read apart as it traces, run `linear_ce`
+    as it names it, Rime's arm `rime` and the reference's `xla`, and every other choice at XLA."""
     combination = dict(zip(AXES["linear_ce"], case, strict=True))
     draw = functools.partial(_operands, combination)
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(_step("mosaic")), jax.jit(_step("xla")), draw, "-".join(case), seeds=SEEDS,
+        assert_as_exact(jax.jit(_step("rime")), jax.jit(_step("xla")), draw, "-".join(case), seeds=SEEDS,
                         truth_fn=_truth)
-    # The gate's own call's routes: each arm's loss ran the kernel it named (`Route.forced`), the template's
-    # `mosaic` and the reference's `xla`, and every other choice XLA.
+    # The gate's own call's routes: each arm's loss ran the kernel it named (`Route.forced`), Rime's `rime`
+    # and the reference's `xla`, and every other choice XLA.
     ce = {(found.forced, found.kernel) for found in routes if found.choice == "linear_ce"}
     unnamed = sorted({(found.choice, found.kernel) for found in routes
                       if found.choice not in CHOICES and found.kernel != "xla"})
-    assert ce == {("mosaic", "mosaic"), ("xla", "xla")} and not unnamed, (sorted(ce), unnamed)
+    assert ce == {("rime", "rime"), ("xla", "xla")} and not unnamed, (sorted(ce), unnamed)

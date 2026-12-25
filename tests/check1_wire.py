@@ -3,6 +3,9 @@
 environment that runs a site's test as a map task or as their judge; the units its stages draw are
 `dew.parity_stages`'. Standard library alone, so the plan reads it without JAX."""
 
+import json
+import os
+
 DRAWS = "DEW_CHECK1_DRAWS"
 """The environment variable that runs every sharded site as one map task: `start:stop`, the units the
 task does (check 1's: its seeds), its records written to RECORDS (`map_judge.record_units`). The site
@@ -36,9 +39,18 @@ queue's census run), each red it finds filed and judged Dew's or XLA:CPU's (row 
 docs/design/testing.md, "the YNNPACK switch")."""
 
 STAGES = "DEW_CHECK1_STAGES"
-"""The file check 1 appends each judgement it completes to, its stage and look among it
-(`check1_judge._logged`), whose latest look the plan's next first wave draws to (tools/armada's
-`stopped`)."""
+"""The file each judgement that completes is appended to (`judged`), its look among it, check 1's its stage
+too (`check1_judge._logged`) and a sharded site's its units (`map_judge.sharded`): the latest is what the
+plan's next first wave draws to (tools/armada's `stopped`)."""
+
+
+def judged(path: str | None, **entry: object) -> None:
+    """The running test's judgement appended to the log at `path` (STAGES), a line of JSON; none at None."""
+    if path:
+        site = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0]
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"site": site, **entry}) + "\n")
+
 
 QUALIFY = "DEW_CHECK1_QUALIFY"
 """The environment variable that makes each check-1 site size itself before its verdict

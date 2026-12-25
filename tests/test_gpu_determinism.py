@@ -5,7 +5,6 @@ in any order and the template sums in a fixed one, the same program on the same 
 giving the same bits (`gpu_flow.repeats_bit_for_bit`) under the lane's deterministic ops
 (tests/lane_environment.py):
 
-- a decode step's merge of eight slices' states by their masses (`merged.merged_padded`);
 - a fused RMS norm's weight gradient, each program's partial row summed after it.
 
 Each cell's programs run on its GPU, its bits its property: no check-1 site, so its part's prepare passes it
@@ -19,10 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from gpu_flow import Cell, repeats_bit_for_bit, run_cells
-from test_merged import SPECS, WIDTH, _drawn
 from test_norm_swiglu import fused_seam
-
-from dew.nn.kernels.templates import merged
 
 pytestmark = pytest.mark.gpu(reason="each ordered schedule's kernels: their partials' order on the GPU")
 
@@ -36,15 +32,6 @@ BITWISE = "a bitwise check of its programs' runs on its GPU, no check-1 site"
 def _normal(seed: int, shape: tuple[int, ...], dtype=np.float32) -> np.ndarray:
     """A draw of standard normals of `shape` in `dtype`, NumPy's (a prepare computes on no device)."""
     return np.random.default_rng(seed).standard_normal(shape, np.float32).astype(dtype)
-
-
-def a_decode_merge_of_eight_slices_repeats_bit_for_bit() -> None:
-    """A decode step's merge of eight slices' states (`merged.merged_padded`, the fold a split step selects),
-    one of them of no mass: its sums over the slices the same bits each run."""
-    padded, stacked = _drawn(0)[:2]
-    merge = jax.jit(lambda padded, stacked: merged.merged_padded(SPECS["fold"], padded, stacked, queries=4,
-                                                                 width=WIDTH))
-    repeats_bit_for_bit(merge, padded, stacked, runs=RUNS)
 
 
 def a_norms_weight_gradient_repeats_bit_for_bit() -> None:
@@ -67,8 +54,6 @@ def test_every_ordered_schedule_repeats_bit_for_bit_on_this_gpu():
     """Every cell above on this GPU (`gpu_flow.run_cells`), each one's failure kept and all raised
     together."""
     run_cells([
-        Cell("a decode merge of eight slices repeats bit for bit",
-             a_decode_merge_of_eight_slices_repeats_bit_for_bit, at_run=BITWISE),
         Cell("a norm's weight gradient repeats bit for bit", a_norms_weight_gradient_repeats_bit_for_bit,
              at_run=BITWISE),
     ])

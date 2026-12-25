@@ -17,7 +17,7 @@ from dew._devices import (
     DEW_SHARE,
     FRACTIONS,
     backend_open,
-    pool_statement,
+    cuda_pool,
     preallocate_gpu_pool,
     refuse_cpu_only_jax,
 )
@@ -45,7 +45,10 @@ def pooled(*, joins: bool) -> None:
         # them: NCCL's own pick can be a link-local interface (a BMC's USB LAN) whose accept never returns.
         os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
     if backend_open():
-        if pool_statement()["source"] == "jax":
+        from jax.extend.backend import backends
+
+        # Any backend the process opened, its default or not: a run's mesh may name either's devices.
+        if "cuda" in backends() and cuda_pool()["source"] == "jax":
             _log.warning("JAX's backend opened before Dew sized its GPU pool, so this run's plans are held "
                          "to JAX's 75%% of each GPU; call dew.training.prepare_process() before the "
                          "process's first JAX computation (a key, a model's init), or set %s=%s before it "

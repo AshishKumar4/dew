@@ -14,7 +14,6 @@ import jax.numpy as jnp
 import numpy as np
 from flax.typing import Dtype
 
-from dew import _facts
 from dew._rime.op_work import eight
 from dew.nn import programs
 from dew.nn.float_bits import widened_exactly
@@ -103,8 +102,6 @@ def promoted(*, above: bool, outputs: tuple) -> bool:
 
 def _refusal(compute: jnp.dtype, operands: tuple, above: bool, precision: jax.lax.PrecisionLike = None
              ) -> str | None:
-    if _facts.x64():
-        return "x64 widens the kernels' int32 group offsets"
     if not eight(compute) and not exact_products(precision, compute):
         return ("a declared dot algorithm narrows or widens the products, which the kernels multiply whole "
                 "with fp32 sums")
@@ -330,7 +327,7 @@ class Exact:
 class Scaled:
     """A register operand stored scaled, its product taken back by `2**exponent` (traced: an fp16 part held
     at its tile's, or each row's, largest magnitude's scale; or a static number: a scaled walk's small
-    weights, `attention_algebra.small_parts`): a mainloop issues its product into an accumulator of its own,
+    weights): a mainloop issues its product into an accumulator of its own,
     which no unscaled product shares, and restores it. A pytree of both, so a branch's parts leave it
     (`lax.cond`)."""
 

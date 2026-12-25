@@ -1410,14 +1410,16 @@ class Server:
             self.rows.sessions.settled([*self._rows.values(), *list(self._waiting.queue)])
         part = self._grown(retired)
         size, share = self.slots // self.groups, self.admission // self.groups
-        # Another process's groups hold no slot this one seats.
+        # Another process's groups hold no slot this one seats; none is looked for while no request waits.
+        waiting = bool(self._waiting.queue)
         free = [[slot for slot in range(group * size, (group + 1) * size)
                  if slot not in self._rows and slot not in self._holding and slot not in self._retiring]
-                if group in self._local else [] for group in range(self.groups)]
+                if waiting and group in self._local else [] for group in range(self.groups)]
         # Each group's prompt pieces left this step: its share, less its rows still prefilling, which take
         # theirs first (`pending` below).
-        room = [share - sum(slot // size == group and row.prefilled < len(row.prompt)
-                            for slot, row in self._rows.items()) for group in range(self.groups)]
+        room = [share] * self.groups
+        for slot, _ in self._prefilling():
+            room[slot // size] -= 1
         self.rows.fetch_ahead(self._waiting.queue, self.slots)
         seated = [] if part else self.rows.seat(self._waiting.queue, free, room, self._claimed)
         if not part:
@@ -1439,11 +1441,10 @@ class Server:
                 self._restores.append((slot, row.restore))
         moves = self._compacted()
         pending: list[list[tuple[int, Row]]] = [[] for _ in range(self.groups)]
-        for slot, row in self._rows.items():
-            waiting = pending[slot // size]
-            if row.prefilled < len(row.prompt) and len(waiting) < share:
-                waiting.append((slot, row))
-        drawing = [row for row in self._rows.values() if row.prefilled == len(row.prompt)]
+        prefilling = self._prefilling()
+        for slot, row in prefilling:
+            if len(pending[slot // size]) < share:
+                pending[slot // size].append((slot, row))
         # Each group's rows that go on this step, oldest first, by their next pieces.
         pieces = [[group, [self._next_piece(row) for _, row in waiting]]
                   for group, waiting in enumerate(pending) if waiting]
@@ -1452,23 +1453,29 @@ class Server:
         # Whether work is left once the seating dropped each request cancelled as it waited (row 17725: read
         # before it, a cancelled request's place in the queue launched a call that drove no row).
         busy = self._busy()
-        reach = [row.due for row in drawing] + [self._due(row, self._next_piece(row).end)
-                                                for row in self._rows.values() if row not in drawing]
+        # A row still prefilling was due no more than its next piece reaches.
+        reach = [row.due for row in self._rows.values()]
+        reach += [self._due(row, self._next_piece(row).end) for _, row in prefilling]
         return pending, {"busy": busy, "pieces": pieces,
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
                          "retired": retired, "running": len(self._rows), "retiring": bool(self._retiring),
                          "holding": bool(self._holding), "part": part, "ready": self.programs.larger_ready(),
                          "ahead": (ahead := self.programs.foreseen()), "deepest": self._deepest(),
                          "sizes": self._waiting_sizes() if ahead or part else [],
-                         "draws": bool(drawing),
+                         "draws": len(prefilling) < len(self._rows),
                          "decodes": [list(held) for held in sorted(self.programs.over.decodes)],
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
                                      for size, compiled in list(self.programs.over.admits.items())}
                                     if self.pooled or any(pending) else {}),
-                         "refuses": self.programs.refuses(),
+                         # Before what is refused: with none behind, that holds what the last one was.
+                         "calls_behind": self.programs.compiles_behind, "refuses": self.programs.refuses(),
                          "took": 0.0 if (last := self.programs.padding.last) is None else last[1],
-                         "calls_behind": self.programs.compiles_behind, "moves": moves,
-                         "rows": self._highest(), "packed": self._fullest(), "reach": max(reach, default=0)}
+                         "moves": moves, "rows": self._highest(), "packed": self._fullest(),
+                         "reach": max(reach, default=0)}
+
+    def _prefilling(self) -> list[tuple[int, Row]]:
+        """Each seated row whose prompt has pieces left, with its slot."""
+        return [(slot, row) for slot, row in self._rows.items() if row.prefilled < len(row.prompt)]
 
     def _highest(self) -> int:
         """How many slots of its group the highest of this process's rows takes, which a step runs
@@ -1478,6 +1485,8 @@ class Server:
     def _fullest(self) -> int:
         """The most rows a group of this process's holds, whose highest takes that many slots once moved down
         (`_compacted`)."""
+        if self.groups == 1:
+            return len(self._rows)
         return max(Counter(slot // self.sizes.group for slot in self._rows).values(), default=0)
 
     def _compacted(self) -> list[list[int]]:
@@ -1628,13 +1637,21 @@ class Server:
         seated last (`_preempted`), as vLLM's scheduler preempts its newest request. A row none was seated
         after asks a pool that grows whether or not its programs are ready, and at its most gives way itself:
         a pool never holds less than a lone row's most (`PagedRows.refuse`)."""
-        rows = self.rows
-        short = [0] * self.groups
-        for slot, row in sorted(self._rows.items(), key=lambda pair: pair[1].seat):
-            if slot not in self._rows or row.prefilled < len(row.prompt):
+        rows, written = self.rows, self.sizes.written
+        size = rows.pages[0].size if isinstance(rows, PagedRows) else None
+        reaching = []
+        for slot, row in self._rows.items():
+            if row.prefilled < len(row.prompt):
                 continue
-            row.due = min(row.most, row.held + self.sizes.written)
-            if not isinstance(rows, PagedRows):
+            row.due = min(row.most, row.held + written)
+            # A row crosses into a new page once in a page's steps: no other asks the pool for one.
+            if size is not None and row.due > len(row.pages) * size:
+                reaching.append((slot, row))
+        if not isinstance(rows, PagedRows):
+            return 0
+        short = [0] * self.groups
+        for slot, row in sorted(reaching, key=lambda pair: pair[1].seat):
+            if slot not in self._rows:
                 continue
             while not rows.grow(row):
                 last = max(((other, held) for other, held in self._rows.items() if held.group == row.group),
@@ -1646,7 +1663,7 @@ class Server:
                 self.preempted += 1
                 if last[0] == slot:
                     break
-        return rows.wanted(max(short)) if isinstance(rows, PagedRows) and any(short) else 0
+        return rows.wanted(max(short)) if any(short) else 0
 
     def _grow_pool(self, part: int, sizes: Sequence[AdmittedSize]) -> None:
         """Grow each group's part of the pool to `part` pages or the least size past it compiled already,
@@ -1660,8 +1677,7 @@ class Server:
                 pages.extend(part)
             _log.info("a server's pool grew to %d pages a group of rows, as its rows' draws reached them",
                       part)
-            self._resident, self._carried = split_donated(
-                moved(self.variables, joined(self._resident, self._carried)))
+            self._resident, self._carried = moved(self.variables, self._resident, self._carried)
         self.model = self.programs.over.model
 
     def _tables(self) -> tuple[list[np.ndarray], bool]:
@@ -1676,8 +1692,8 @@ class Server:
         updates = np.zeros((3, len(self._local), count), np.int32)
         updates[0] = size
         filled = [0] * len(self._local)
-        for slot, row in self._rows.items():
-            if row.prefilled < len(row.prompt) or row.synced == len(row.pages):
+        for slot, row in [pair for pair in self._rows.items() if pair[1].synced != len(pair[1].pages)]:
+            if row.prefilled < len(row.prompt):
                 continue
             position = self._local.index(slot // size)
             at = slice(filled[position], filled[position] + len(row.pages) - row.synced)
@@ -1913,36 +1929,42 @@ class Server:
         if draws is None:
             return
         # Python's own numbers, made of every row's at once: a step of many rows waits on this loop.
-        drawn, tokens, behavior, raw, stopped = (leaf.tolist() for leaf in (
-            draws.drawn, draws.token, draws.behavior, draws.raw, draws.stopped))
-        for step in range(len(drawn)):
+        columns = [leaf.tolist() for leaf in (
+            draws.drawn, draws.stopped, draws.token, draws.behavior, draws.raw)]
+        pending = None if draws.pending is None else draws.pending.tolist()
+        for step, (drawn, stopped, tokens, behavior, raw) in enumerate(zip(*columns, strict=True)):
             for place, row, seat in ran:
                 slot = row.slot
                 # A row that left its seat since, or was seated again, draws these tokens again itself.
                 if row.seat != seat or self._rows.get(slot) is not row:
                     continue
-                kept = [at for at, took in enumerate(drawn[step][place]) if took]
-                if not kept:
+                took = drawn[place]
+                if not any(took):
                     continue
                 if row.ticket.first is None:
                     row.ticket.first = now
-                for held, given in ((row.tokens, tokens), (row.behavior, behavior), (row.raw, raw)):
-                    held.extend([given[step][place][at] for at in kept])
-                row.unfed = row.tokens[-1] if draws.pending is not None and draws.pending[step, place] else -1
+                given = tokens[place], behavior[place], raw[place]
+                if not all(took):
+                    given = [list(itertools.compress(part, took)) for part in given]
+                row.tokens += given[0]
+                row.behavior += given[1]
+                row.raw += given[2]
+                row.unfed = row.tokens[-1] if pending is not None and pending[step][place] else -1
                 row.acceptance = None if draws.acceptance is None else draws.acceptance[step, place]
                 if draws.head_ids is not None and draws.head_log_probs is not None:
-                    row.head_ids.extend(draws.head_ids[step, place, kept])
-                    row.head_log_probs.extend(draws.head_log_probs[step, place, kept])
+                    row.head_ids.extend(draws.head_ids[step, place, took])
+                    row.head_log_probs.extend(draws.head_log_probs[step, place, took])
                 drew[slot] = row
-                if stopped[step][place] or len(row.tokens) >= row.budget:
+                if stopped[place] or len(row.tokens) >= row.budget:
                     del self._rows[slot]
                     self._kept_history(slot, row)
                     self.rows.release(row)
                     del drew[slot]
                     row.streamed()
                     self._finish(row, terminated=bool(draws.ended[step, place]))
+        written = self.sizes.written
         for row in drew.values():
-            row.held = min(row.held, len(row.asked) + len(row.tokens) + self.sizes.written)
+            row.held = min(row.held, row.length + len(row.tokens) + written)
             row.streamed()
 
     def _kept_history(self, slot: int, row: Row) -> None:

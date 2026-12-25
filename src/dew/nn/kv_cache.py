@@ -49,15 +49,16 @@ from typing_extensions import TypeIs
 
 from dew import _cache
 from dew._records import ADDED
+from dew._rime import composites, rows_dispatch
 from dew.layout import Forks, prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
+from dew.nn.attention_masks import spans as key_spans
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
 from dew.nn.host_memory import Index, fetched, fetched_at, on_host, placed_like, stored_at
-from dew.nn.kernels import decode_attention, generation
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend, published
 from dew.nn.kernels.selection import Kernel, Op, Requirement, decided, forced
-from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.kv_formats import KVDtype, ScalePair, dequantize, format_of, hadamard, quantize, rotated
 from dew.nn.paged_entries import (
     GroupedRows,
@@ -74,12 +75,11 @@ from dew.nn.scatter import DROPPED
 from dew.nn.sharding import automatic_axes, manual_map, sequence_shards
 
 if TYPE_CHECKING:
-    from dew.nn.attention_terms import RelativeTerms
     from dew.nn.inputs import Admitted
 
 _log = logging.getLogger(__name__)
 
-PagedKernel = Literal["template", "triton", "tpu"]
+PagedKernel = Literal["rime", "tpu"]
 """The paged decode kernels `KVStore.paged_kernel` returns and `KVStore.decode` runs."""
 _PAGED_KERNELS: frozenset[str] = frozenset(get_args(PagedKernel))
 
@@ -97,8 +97,8 @@ POSITION = "next_position"
 """A wrapper's per-row next position, past the last its row holds (`dew.nn.inputs.next_position`),
 which for a text row is its cursor's count of tokens."""
 LAYERS_ALIKE = frozenset({TABLE, CURSOR})
-"""The leaves every layer of a run holds alike, whatever it holds of its own: a call gives each its same
-tokens, and an admission its same pages (`cache_at_layer`'s `entering`)."""
+"""The leaves every layer a row runs holds alike, a loop's pass past its count aside: a call gives each its
+same tokens, and an admission its same pages (`cache_at_layer`'s `entering`)."""
 ROW_CURSORS = frozenset({CURSOR, POSITION})
 """The per-row cursors a paged server seats a row at, from the row's own place in its pages."""
 PLACES = "cached_places"
@@ -443,10 +443,10 @@ def row_axis(path: tuple[jax.tree_util.KeyEntry, ...]) -> int:
     `dew.nn.backbones.decoder_stack.StackView`), the first elsewhere. A paged pool keeps no rows; under a
     bank, its own axes follow the layers' too."""
     # The stack's naming imports the mixers, which import this module.
-    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.backbones.layer_names import stacks
 
-    banked = any(isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
-                 and len(group_layers(key.key) or ()) > 1 for key in path)
+    banked = any(isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str) and stacks(key.key)
+                 for key in path)
     return int(banked)
 
 
@@ -732,7 +732,7 @@ class Banked(struct.PyTreeNode):
 
 
 def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | None = None, *,
-                   entering: Mapping, hosted: jax.Array | None = None) -> dict:
+                   entering: Mapping | None = None, hosted: jax.Array | None = None) -> dict:
     """A scanned run's cache, each leaf `[layers, ...]`, as its layer `layer` reads it: each key and value
     storage leaf (`POOLED`), and a page table, written as a prompt is admitted alone, the run's bank with the
     layer (`Banked`), read and written in place, one in host memory at the layer as `hosted` counts it where a
@@ -746,7 +746,7 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
 
     def at(path, leaf, entered):
         name = leaf_name(path)
-        bank, place = (entered, 0) if name in LAYERS_ALIKE else (leaf, layer)
+        bank, place = (entered, 0) if entering is not None and name in LAYERS_ALIKE else (leaf, layer)
         if name == TABLE:
             return Banked(bank, place)
         held = None if name in POOLED else jax.lax.dynamic_index_in_dim(bank, place, 0, keepdims=False)
@@ -758,7 +758,7 @@ def cache_at_layer(cache: Mapping, layer: jax.Array | int, rows: jax.Array | Non
         return held if held is not None else Banked(leaf, hosted if hosted is not None and on_host(leaf)
                                                     else layer)
 
-    return jax.tree_util.tree_map_with_path(at, cache, entering)
+    return jax.tree_util.tree_map_with_path(at, cache, cache if entering is None else entering)
 
 
 @dataclasses.dataclass
@@ -817,13 +817,12 @@ def deferred_runs(cache) -> frozenset[tuple[str, ...]] | None:
 
 def _run_of(path: tuple[jax.tree_util.KeyEntry, ...]) -> tuple[str, ...]:
     """The keys of `path` through its scanned run's (the bank's key, `row_axis`), its module path."""
-    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.backbones.layer_names import stacks
 
     keys = []
     for key in path:
         keys.append(str(key.key) if isinstance(key, jax.tree_util.DictKey) else str(key))
-        if (isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
-                and len(group_layers(key.key) or ()) > 1):
+        if isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str) and stacks(key.key):
             return tuple(keys)
     raise ValueError(f"{jax.tree_util.keystr(path)} lies under no scanned run's bank")
 
@@ -843,14 +842,14 @@ def pooled_in(cache) -> Callable[[tuple[jax.tree_util.KeyEntry, ...]], bool]:
     return lambda path: leaf_name(path) in POOLED and path[:-1] in paged
 
 
-def cache_from_layer(cache: Mapping, written: Mapping, layer: Index) -> dict:
+def cache_from_layer(cache: Mapping, written: Mapping, layer: Index, *, alike: bool = False) -> dict:
     """The run's cache after its layer `layer`, handed it as `cache_at_layer` hands it, left `written`: each
-    bank as written in place, what the layer left of the cursor and table it was handed alike with the others
-    (`LAYERS_ALIKE`) as every layer's, and every other leaf's slice written back at the layer."""
+    bank as written in place, every other leaf's slice written back at the layer, but where the layers were
+    handed one cursor and table (`alike`, `entering`'s), what the layer left of them as every layer's."""
     def left(path, leaf, value):
         if isinstance(value, Banked):
             return value.bank
-        if leaf_name(path) in LAYERS_ALIKE:
+        if alike and leaf_name(path) in LAYERS_ALIKE:
             return jnp.broadcast_to(value, leaf.shape)
         return jax.lax.dynamic_update_index_in_dim(leaf, value, layer, 0)
     return jax.tree_util.tree_map_with_path(left, cache, written)
@@ -1398,62 +1397,48 @@ class KVStore:
             scale = None if scale is None else jnp.swapaxes(scale if rows is None else rows.of(scale), 1, 2)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
-    def attends_rows(self, query: jax.Array, softcap: float | None) -> bool:
-        """Whether the fast mixed work list reads this cache for `query`: its rows' keys as the template reads
-        them (`_template_reads`), a paged pool's pages each whole tiles or tiles of whole pages
-        (`TEMPLATE_PAGED_SUPPORTS`), on a GPU its Mosaic mainloop is qualified on, no mesh axis left to XLA to
-        split them around its one launch (`sharding.per_shard`); and no other kernel is named for the steps
-        that read it (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
-        from dew.nn.kernels.templates import attention as template, attention_mosaic_program
-
-        if forced(Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'template'):
+    def attends_rows(self, query: jax.Array, softcap: float | None, *, query_sinks: bool = False,
+                     biased: bool = False) -> bool:
+        """Whether Rime's decode reads this cache for `query` as one work list (`attend_rows`): its rows'
+        keys as it reads them (`RIME_ROWS`: a 16-bit query over keys of its dtype or codes it dequantizes),
+        each query head's sinks a head's (`query_sinks`: `[H]`, not each query's own) and no relative bias
+        scoring its logits (`biased`), on a GPU whose plan admits the step; no mesh axis left to XLA to split
+        the rows around its one launch (`sharding.per_shard`), and no other kernel named for the steps that
+        read it (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
+        if automatic_axes() or forced(
+                Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'rime'):
             return False
         pool = self._get(self.payloads[0][0])
-        if not (template.on_gpu() and decode_attention.fast_form() and not automatic_axes()
-                and _template_reads(query.dtype, pool.dtype, self.layout.quantized)):
-            return False
-        if self.layout.page_size is None:
-            family = attention_mosaic_program.bundle(generation.gpu_target().generation, query.dtype)
-            return family is not None
-        case = PagedCase(heads=query.shape[2], kv_heads=pool.shape[0], head_dim=query.shape[3],
+        case = PagedCase(heads=query.shape[2], kv_heads=self.kv_heads, head_dim=query.shape[3],
                          value_dim=self._value_width(), dtype=query.dtype,
                          pool=pool.dtype, page_size=self.layout.page_size, quantized=self.layout.quantized,
                          groups=self.layout.groups, head_shards=1, softcap=softcap, arithmetic=False,
-                         named='auto', rows=query.shape[0], queries=query.shape[1], keys=self.keys_read)
-        return PAGED.kernel('template').refused(case) is None
+                         named='auto', rows=query.shape[0], queries=query.shape[1], keys=self.keys_read,
+                         query_sinks=query_sinks, biased=biased)
+        return RIME_ROWS.refused(case) is None
 
     def attend_rows(self, query: jax.Array, spans, sources: jax.Array | None, softcap: float | None,
-                    sinks: jax.Array | None = None, bias: RelativeTerms | None = None) -> jax.Array:
-        """`query` `[B, T, H, D]` through the attention template's decode over this cache's rows
-        (`attends_rows`): batch row `b` over row `sources[b]`'s keys, its own where None, under `spans`
-        (`attention.KeySpans`), read where they lie: a dense cache's rows by `sources`, a paged pool's by
-        their tables, each query head from its sink's value-free logit where the layer has `sinks` (`[H]`, or
-        each query's own `[B, T, H]`), its logits plus the relative `bias` of `query` at its slots where it
-        has one (`RelativeTerms.sides`). One call over a serving step's work list (ledger 3623)."""
-        from dew.nn.kernels.templates import attention as template, attention_decode
+                    sinks: jax.Array | None = None) -> jax.Array:
+        """`query` `[B, T, H, D]` through Rime's decode over this cache's rows (`attends_rows`): batch row
+        `b` over row `sources[b]`'s keys, its own where None, under `spans` (`attention.KeySpans`), read where
+        they lie, a dense cache's rows by `sources`, a paged pool's by those rows' tables, a quantized cache's
+        codes dequantized in the walk by their scales (`scale_shape`: a cache keeping its keys as its values
+        reads the keys' twice), each query head from its sink's value-free logit where the layer has `sinks`
+        `[H]`. One call over a serving step's work list (ledger 3623)."""
+        from dew.nn import attention_rime
 
-        initial = None if sinks is None else template.sinks(sinks, query.shape[0], query.shape[1],
-                                                             self._value_width())
-        hooks = template.Hooks(score=template.biased(None if softcap is None else template.Capped(softcap),
-                                                     () if bias is None else bias.sides()), initial=initial)
-        interpret = generation.placed_platform() != "gpu"
         pools = [self._get(name) for name, _ in self.payloads]
-        # A quantized cache's codes read as they lie, dequantized in the walk by their scales (`scale_shape`):
-        # the keys' and the values' (a cache keeping its keys as its values reads the keys' twice).
-        held = None
+        scales = None
         if self.layout.quantized is not None:
-            held = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
+            scales = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
         if self.layout.page_size is None:
-            keys, values = (pools[0], pools[-1]) if held is not None else self.read()
-            return attention_decode.attend(query, keys, values, spans, hooks, interpret=interpret,
-                                           sources=sources, scales=held)
-        table = self._absolute(self._table())
-        if sources is not None:
-            table = table[sources]
-        # `[KV, P, page]` at each call row's pages: `[B, KV, keys]` (`template_quantized`'s).
-        scales = None if held is None else (_rows_ordered(held[0], table), _rows_ordered(held[1], table))
-        return attention_decode.attend(query, pools[0], pools[-1], spans, hooks, interpret=interpret,
-                                       table=table, scales=scales)
+            keys, values = (pools[0], pools[-1]) if scales is not None else self.read()
+            cache = composites.DecodeCache(keys, values, sources=sources, scales=scales)
+        else:
+            table = self._absolute(self._table())
+            cache = composites.DecodeCache(pools[0], pools[-1], scales=scales,
+                                           table=table if sources is None else table[sources])
+        return attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
         """The store's `table` indexing its whole pool, as a kernel over one pool reads it
@@ -1536,31 +1521,25 @@ class KVStore:
         `dew.nn.qsa.decode_slots`). The kernel reads a paged pool as pages of one slot then, the slots'
         own places its table, so no kept key is copied out and a query of few reads few.
 
-        Decode runs the paged `kernel` the step's selection gave it (`paged_kernel`: the device's, or the
-        attention template's decode where the GPU's refuses the pool). The TPU kernel does not scale
-        the logits, so the query is multiplied by 1/sqrt(head_dim) first, the
-        same scale every other attention path applies. A Mosaic kernel cannot
-        be partitioned automatically, and neither can the GPU's Pallas kernel,
-        so on a mesh each runs per shard (`manual_map`): each holds its rows'
-        queries, lengths and page tables, and the key heads of the pool its
-        query heads read, with its own group's pages where the shards are the
-        pool's groups (`shards_are_groups`), else with every page, as the
-        tables then index the whole pool.
+        Decode runs the paged `kernel` the step's selection gave it (`paged_kernel`: Rime's decode on a
+        GPU, jax's paged kernel on a TPU). The TPU kernel does not scale the logits, so the query is
+        multiplied by 1/sqrt(head_dim) first, the same scale every other attention path applies. Neither
+        launch is partitioned automatically, so on a mesh each runs per shard (`manual_map`): each holds its
+        rows' queries, lengths and page tables, and the key heads of the pool its query heads read, with its
+        own group's pages where the shards are the pool's groups (`shards_are_groups`), else with every
+        page, as the tables then index the whole pool.
         """
         def local(query, key, value, lengths, table, *extras):
             # The optional operands as `decode` gave them: the window's starts, the sinks, then a quantized
             # pool's scales.
             starts = extras[0] if given else None
             sinks = extras[len(given)] if sunk else None
-            if kernel == 'template' and dequantizes:
-                key_scale, value_scale = extras[-2:]
-                return template_quantized(query, key, value, table if paged else None, lengths, key_scale,
-                                          value_scale, starts, sinks, softcap=softcap)
-            if kernel == 'template':
-                return template_paged(softcap)(query, key, value, table, lengths, starts, sinks)
-            if kernel == 'triton':
+            if kernel == 'rime':
                 pair = ScalePair(*extras[-2:]) if dequantizes else None
-                return gpu_paged(softcap)(query, key, value, table, lengths, starts, sinks, pair)
+                if paged:
+                    return rime_paged(softcap)(query, key, value, table, lengths, starts, sinks, pair)
+                return _rime_forward(query, key, value, None, lengths, starts, sinks, pair,
+                                     softcap=softcap)[0]
             from jax.experimental.pallas.ops.tpu.paged_attention import paged_attention
 
             scaled = query * jnp.asarray(1.0 / math.sqrt(self.head_dim), query.dtype)
@@ -1574,11 +1553,9 @@ class KVStore:
         given = () if starts is None else (starts,)
         sunk = () if sinks is None else (sinks,)
         pools = [self._get(name) for name, _ in self.payloads]
-        # A quantized pool's codes and their scales (`scale_shape`), read in place by template (scalar) or
-        # triton (block-32 E8M0 MXFP8).
-        dequantizes = self.layout.quantized is not None and (
-            kernel == 'template'
-            or (kernel == 'triton' and format_of(self.layout.quantized).block_size is not None))
+        # A quantized pool's codes and their scales (`scale_shape`), read in place by Rime's decode (a key's
+        # scale, or block-32 E8M0 MXFP8's).
+        dequantizes = self.layout.quantized is not None and kernel == 'rime'
         scales = (tuple(self._get(scale) for _, scale in self.payloads) * 2)[:2] if dequantizes else ()
         size = self.layout.page_size
         # A spec ends at its last placed dimension: with no mesh, or none splitting the rows, before them.
@@ -1631,7 +1608,7 @@ DECODE_QUERY = ("activation_batch", "activation_heads", None)
 def _rule_owned() -> bool:
     """Whether a quantized model's rule owns the products of the call being traced and quantizes them
     (`attention_quantized.quantizing`), every `PagedCase` built reading it where it is built."""
-    from dew.nn.kernels.templates import attention_quantized
+    from dew.nn import attention_quantized
 
     return attention_quantized.quantizing() is not None
 
@@ -1646,8 +1623,9 @@ class PagedCase:
     (`head_shards`); the layer's `softcap`; whether its arithmetic is the reference path's alone
     (`arithmetic`); the `AttentionImpl` it `named`; its `rows`, each one's `queries` and the `keys` each
     reads (its table's slots of pages, or a compact cache's capacity), which a kernel that plans the step
-    plans it over (`_template_tiles`); whether it reads each row from its window's first key (`windowed`);
-    whether the layer has attention sinks (`sinks`); and whether a quantized model's rule owns the step's
+    plans it over (`_rime_planned`); whether it reads each row from its window's first key (`windowed`);
+    whether the layer has attention sinks (`sinks`), each query its own (`query_sinks`, `[B, T, H]`); whether
+    a relative bias scores its logits (`biased`); and whether a quantized model's rule owns the step's
     products and quantizes them (`owned`, read where the case is built, `_rule_owned`), which every paged
     kernel forms inside its launch, past the rule: the gathered rows through the layer's attention, which
     routes by the rule (`dew.nn.attention`'s `AttentionCase.quantized`), take it there."""
@@ -1670,6 +1648,8 @@ class PagedCase:
     keys: int
     windowed: bool = False
     sinks: bool = False
+    query_sinks: bool = False
+    biased: bool = False
     owned: bool = dataclasses.field(init=False, default_factory=_rule_owned)
 
 
@@ -1681,117 +1661,62 @@ _OWNED: Requirement[PagedCase] = Requirement('owned', lambda case: not case.owne
 """The requirement every paged kernel holds (`PagedCase.owned`): the complexity audit's A1 at a paged step."""
 
 
-def _paged_layout(device: str) -> tuple[Requirement[PagedCase], ...]:
-    """What either device's paged kernel needs of the pool and the step: pages of bf16 (or block-scaled E8M0
-    MXFP8 on GPU Triton), ungrouped, keys and values of one width, a mesh's query-head split within the
-    pool's key heads, and arithmetic other than the reference path's."""
-    mxfp8_gpu = device == 'GPU'
-    mx_fmt = format_of('mxfp8')
-    assert mx_fmt.block_size is not None
-    mx_depth = mx_fmt.block_size
-    return (
-        decode_attention.FAST_FORM,
-        _OWNED,
-        Requirement('pages', lambda case: case.page_size is not None, "the cache keeps no pages",
-                    row=INHERENT),
-        Requirement('quantized',
-                    lambda case: (not case.quantized
-                                  or (mxfp8_gpu and case.quantized == 'mxfp8'
-                                      and case.head_dim % mx_depth == 0)),
-                    f"the {device} kernel reads bf16 pages"
-                    + (f" or block-{mx_depth} mxfp8 pages" if mxfp8_gpu else "")
-                    + "; other quantized pools read through the template or gather",
-                    row='roadmap: paged decode over quantized pools'),
-        Requirement('dtype',
-                    lambda case: (
-                        (case.pool == jnp.bfloat16 and case.dtype == case.pool)
-                        or (mxfp8_gpu and case.quantized == 'mxfp8'
-                            and case.pool == mx_fmt.code_dtype
-                            and case.dtype in (jnp.bfloat16, jnp.float16))),
-                    lambda case: f"the {device} kernel reads a bf16 query over bf16 pages"
-                                 + (" (or 16-bit query over mxfp8 pages)" if mxfp8_gpu else "")
-                                 + f", not {case.dtype} over {case.pool}", row=INHERENT),
-        Requirement('widths', lambda case: case.value_dim == case.head_dim,
-                    "the paged kernels read keys and values of one width; narrower values take the "
-                    "gathered rows, which the attention core widens", row=INHERENT),
-        Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
-                    "a mesh splits the query heads past the pool's key heads, whose pages the kernel reads "
-                    "per shard", row=INHERENT),
-        Requirement('arithmetic', lambda case: not case.arithmetic,
-                    "the step asks for arithmetic only the reference path computes (`reference_only`)",
-                    row=INHERENT),
-    )
+FAST_FORM = Requirement[object]('form', lambda case: generation.numerics().forms == "fast",
+                               "jax's TPU paged kernel has no accurate form", row=INHERENT)
+"""The TPU paged kernel's fast arithmetic alone: an accurate step reads the gathered rows."""
 
-
-TRITON_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    decode_attention.CUDA,
-    *_paged_layout('GPU'),
-    decode_attention.PAGED_GEOMETRY,
+TPU_LAYOUT: tuple[Requirement[PagedCase], ...] = (
+    FAST_FORM,
+    _OWNED,
+    Requirement('pages', lambda case: case.page_size is not None, "the cache keeps no pages", row=INHERENT),
+    Requirement('quantized', lambda case: not case.quantized,
+                "the TPU kernel reads bf16 pages; quantized pools read through the gathered rows",
+                row='roadmap: paged decode over quantized pools'),
+    Requirement('dtype', lambda case: case.pool == jnp.bfloat16 and case.dtype == case.pool,
+                lambda case: f"the TPU kernel reads a bf16 query over bf16 pages, not {case.dtype} over "
+                             f"{case.pool}", row=INHERENT),
+    Requirement('widths', lambda case: case.value_dim == case.head_dim,
+                "the TPU kernel reads keys and values of one width; narrower values take the gathered rows, "
+                "which the attention core widens", row=INHERENT),
+    Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
+                "a mesh splits the query heads past the pool's key heads, whose pages the kernel reads per "
+                "shard", row=INHERENT),
+    Requirement('arithmetic', lambda case: not case.arithmetic,
+                "the step asks for arithmetic only the reference path computes (`reference_only`)",
+                row=INHERENT),
 )
-"""Dew's Pallas paged decode kernel (`decode_attention.attend_paged`). Its derivatives at every order
-are the gathered attention's, through the attention dispatch (`gpu_paged`), so neither a backward's
-kernel nor forward mode limits it."""
-
-def _template_tiles(case: PagedCase) -> bool:
-    """Whether the attention template's decode reads `case`'s pool: its work list derives a launch on the
-    GPU for the step itself (`attention_decode.planned`, as `attention_decode.attend` plans it), its rows,
-    queries, keys, value width, codes and hooks the case's, a key tile whole in a page or a page's keys
-    whole in its tiles where its family copies them in pieces, within its shared memory (a tile of 16-key
-    pages an A100's copies join, which no tile of its holds at width 128, dd-q5p4)."""
-    from dew.nn.kernels.templates import attention as template, attention_decode
-
-    rows, keys, page = case.rows, case.keys, case.page_size
-    query = jax.ShapeDtypeStruct((rows, case.queries, case.heads, case.head_dim), case.dtype)
-    stored = case.dtype if case.quantized is None else format_of(case.quantized).code_dtype
-    if page is None:
-        pools = [jax.ShapeDtypeStruct((rows, keys, case.kv_heads, width), stored)
-                 for width in (case.head_dim, case.value_dim)]
-        table = None
-    else:
-        pools = [jax.ShapeDtypeStruct((case.kv_heads, rows * keys // page, page, width), stored)
-                 for width in (case.head_dim, case.value_dim)]
-        table = jax.ShapeDtypeStruct((rows, keys // page), jnp.int32)
-    scale = jax.ShapeDtypeStruct((rows, case.kv_heads, keys), jnp.float32)
-    scales = None if case.quantized is None else (scale, scale)
-    sinks = jax.ShapeDtypeStruct((case.heads,), jnp.float32) if case.sinks else None
-    derived = []
-
-    def planned(query, key, value, table, scales, sinks):
-        spans = template.spans(case.queries, keys, rows, lengths=jnp.full((rows,), keys, jnp.int32))
-        initial = None if sinks is None else template.sinks(sinks, rows, case.queries, case.value_dim)
-        capped = None if case.softcap is None else template.Capped(case.softcap)
-        hooks = template.Hooks(score=Hook(capped), initial=initial)
-        derived.append(attention_decode.planned(query, key, value, spans, hooks, table=table,
-                                                scales=scales)[0])
-        return query
-
-    jax.eval_shape(planned, query, *pools, table, scales, sinks)
-    return derived[0] is not None
+"""What the TPU's paged kernel needs of the pool and the step: bf16 pages, keys and values of one width, a
+mesh's query-head split within the pool's key heads, and arithmetic other than the reference path's."""
 
 
-def _template_reads(query, pool, quantized: KVDtype | None) -> bool:
-    """Whether the template reads a `query` over a `pool` of keys: a 16-bit query over pages of its dtype, or
-    per-head scalar codes `quantized` the current GPU's template converts (`mosaic.converts`: int8 on any,
-    per-head FP8 on sm_89 on; block-32 MXFP8 runs on `triton` `attend_paged`)."""
-    from dew.nn.kernels.templates import mosaic
-
+def _rime_reads(query, pool, quantized: KVDtype | None) -> bool:
+    """Whether Rime's decode reads a `query` over a `pool` of keys: a 16-bit query over keys of its dtype, or
+    over codes `quantized` it dequantizes in its walk (int8 or FP8 e4m3 under a key's scale, MXFP8 under
+    block-32 E8M0 scales)."""
     if jnp.dtype(query) not in (jnp.bfloat16, jnp.float16):
         return False
     if quantized is None:
         return jnp.dtype(pool) == jnp.dtype(query)
     fmt = format_of(quantized)
-    return fmt.block_size is None and mosaic.converts(fmt.code_dtype)
+    return (jnp.dtype(fmt.code_dtype) in (jnp.dtype(jnp.int8), jnp.dtype(jnp.float8_e4m3fn))
+            and fmt.block_size in (None, 32))
 
 
-TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
-    decode_attention.FAST_FORM,
+def _rime_planned(case: PagedCase, sm: str) -> bool:
+    """Whether Rime's plan admits `case`'s step on `sm` (`attention_rime.decode_planned`)."""
+    from dew.nn import attention_rime
+
+    return attention_rime.decode_planned(
+        sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
+        jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
+        ids=False, accurate=generation.numerics().forms == "accurate")
+
+
+RIME_READS: tuple[Requirement[PagedCase], ...] = (
     _OWNED,
-    Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
-                "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
-    decode_attention.CUDA,
-    Requirement('dtype', lambda case: _template_reads(case.dtype, case.pool, case.quantized),
-                lambda case: f"the template's decode reads a 16-bit query over pages of its dtype or of "
-                             f"codes it dequantizes, not {case.dtype} over {case.pool}", row='ledger 3624'),
+    Requirement('dtype', lambda case: _rime_reads(case.dtype, case.pool, case.quantized),
+                lambda case: f"Rime's decode reads a 16-bit query over keys of its dtype or of codes it "
+                             f"dequantizes, not {case.dtype} over {case.pool}", row=INHERENT),
     Requirement('head_shards', lambda case: case.kv_heads % case.head_shards == 0,
                 "a mesh splits the query heads past the pool's key heads, whose pages the kernel reads "
                 "per shard", row=INHERENT),
@@ -1799,16 +1724,35 @@ TEMPLATE_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
                 "the step asks for arithmetic only the reference path computes (`reference_only`)",
                 row=INHERENT),
 )
-"""The attention template's decode over the pages (`attention_decode.attend`'s `table`): a GPU's paged
-step where Dew's Pallas kernel turns the pool down (its values narrower than its keys, a 16-bit query of
-fp16, a pool split into groups, read through its table's pages past each group's part's start,
-`KVStore._absolute`, a quantized pool's codes dequantized in its walk, `template_quantized`), its derivatives
-at every order the gathered attention's (`template_paged`)."""
+"""What Rime's decode needs of a cache and a step (`attention_rime.decode`): keys it reads, a mesh's
+query-head split within the pool's key heads, and arithmetic other than the reference path's; its plan's
+admission beside them (`_rime_planned`)."""
+
+RIME_ROWS = rows_dispatch.rime_kernel(
+    (*RIME_READS,
+     Requirement('query_sinks', lambda case: not case.query_sinks,
+                 "Rime's decode folds a head's sinks, not each query's own",
+                 row="roadmap: Rime's decode over a query's own sinks"),
+     Requirement('biased', lambda case: not case.biased, "Rime's decode adds no relative bias to its logits",
+                 row="roadmap: Rime's decode over a relative bias's band")),
+    _rime_planned,
+    lambda case: f"Rime's plan admits no decode of {case.rows} rows over {case.keys} keys on this GPU")
+"""Rime's decode over a cache's rows as a serving step's work list (`KVStore.attend_rows`)."""
+
+RIME_PAGED = rows_dispatch.rime_kernel(
+    (Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
+                 "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
+     *RIME_READS),
+    _rime_planned,
+    lambda case: f"Rime's plan admits no decode over pages of {case.page_size} keys on this GPU")
+"""Rime's decode over the pages (`rime_paged`, a dense quantized cache's codes alike, `_rime_forward`): a
+GPU's paged step, its fast or accurate form the run's, its derivatives at every order the gathered
+attention's."""
 
 TPU_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
     Requirement('capability', lambda case: generation.backend() == 'tpu',
                 "the paged attention kernel runs on a TPU", row=INHERENT),
-    *_paged_layout('TPU'),
+    *TPU_LAYOUT,
     Requirement('slots', lambda case: case.page_size != 1,
                 "a TPU tiles an array's last two dimensions, so a page of one key (a query's own slots, or a "
                 "pool of one-slot pages) fills a whole tile; the gathered copy takes whole tiles",
@@ -1837,35 +1781,24 @@ TPU_PAGED_SUPPORTS: tuple[Requirement[PagedCase], ...] = (
 def _paged_preferred(case: PagedCase) -> str:
     """The device's paged kernel where the layer's `AttentionImpl` leaves the choice to it ('auto', or the
     fused kernel the device's own decode would take, 'cudnn' or 'tpu'), else the gathered rows through
-    the layer's own kernel. On a GPU the attention template's decode over the pages, Dew's Pallas kernel
-    where the template takes no such step: on a GH200 the template's paged step took 0.65 to 0.89 of the
-    Pallas kernel's time (B32 x 4096 keys, 16-key pages 176.6 against 269.8 us, 64-key 174.7 against
-    215.4; B1 x 32768 64.8 against 85.0 and 64.7 against 72.8; 32 query heads over 8, 128 wide, bf16), 1 to
-    2% over its own dense read (M-DD-2, CUPTI step sums, three interleaved rounds, W5-gh200)."""
+    the layer's own kernel: Rime's decode over the pages on a GPU, jax's paged kernel on a TPU."""
     device = generation.backend()
     if device == 'gpu' and case.named in ('auto', 'cudnn'):
-        return 'template'
+        return 'rime'
     if device == 'tpu' and case.named in ('auto', 'tpu'):
         return 'tpu'
     return 'gathered'
 
 
 PAGED: Op[PagedCase] = Op(Choice.PAGED_DECODE, (
-    Kernel('triton', TRITON_PAGED_SUPPORTS),
-    decode_attention.IndexedKernel[PagedCase]('template', TEMPLATE_PAGED_SUPPORTS, tiles=Requirement(
-        'tiles', _template_tiles,
-        lambda case: f"the attention template's decode derives no launch over pages of {case.page_size} keys "
-                     "on this GPU", row='ledger 3648')),
+    RIME_PAGED,
     Kernel('tpu', TPU_PAGED_SUPPORTS),
     Kernel('gathered', (), generic=True, portable=True),
 ), _paged_preferred)
-"""The paged selector: a decode step over a paged pool reads it on a GPU through the attention template's
-decode where its requirements hold (`TEMPLATE_PAGED_SUPPORTS`, `_paged_preferred`'s receipt), else Dew's
-Pallas kernel where its requirements hold (`TRITON_PAGED_SUPPORTS`), on a TPU through jax's paged kernel
-(`TPU_PAGED_SUPPORTS`), else the gathered rows through the layer's attention
-(`CausalSelfAttention._decode_attention`). The direct paged kernels implement only the fast form. An
-accurate step gathers the visible rows' full key and value capacities (dequantized for a coded pool)
-and applies its lengths, window and sinks in the layer, rather than reading only the live pages."""
+"""The paged selector: a decode step over a paged pool (or a quantized cache's codes) reads it on a GPU
+through Rime's decode where its requirements and its plan hold (`RIME_PAGED`), on a TPU through jax's paged
+kernel (`TPU_PAGED_SUPPORTS`), else the gathered rows through the layer's attention
+(`CausalSelfAttention._decode_attention`)."""
 
 
 def _head_shards(query: jax.Array) -> int:
@@ -1902,15 +1835,6 @@ def _gathered_tangent(*operands, softcap=None):
         return _gathered_attention(*operands, softcap=softcap)
 
 
-def _paged_forward(query, key, value, table, lengths, starts=None, sinks=None,
-                   scales: ScalePair | None = None, *, softcap=None):
-    # Interpreted where the arrays lie off a GPU (Triton compiles on one alone), whatever GPU the step is
-    # chosen for (`generation.assumed`), matching `_template_forward`.
-    return decode_attention.attend_paged(
-        query, key, value, table, lengths, starts, softcap=softcap, sinks=sinks,
-        scales=scales, interpret=generation.placed_platform() != "gpu"), ()
-
-
 def _paged_backward(saved, operands, cotangent, live, *, softcap=None):
     """The cotangents of the operands' leaves at `live`, those a reverse pass differentiates, from the
     gathered attention's pullback (`_gathered_attention`)."""
@@ -1919,18 +1843,6 @@ def _paged_backward(saved, operands, cotangent, live, *, softcap=None):
     pulled = jax.vjp(functools.partial(_gathered_attention, softcap=softcap), *operands)[1](cotangent)
     formed = jax.tree.leaves(with_gradients_formed_at(tuple(pulled), (6,)))
     return tuple(formed[index] for index in live)
-
-
-@functools.cache
-def gpu_paged(softcap: float | None):
-    """Dew's Pallas decode kernel over the pages (`decode_attention.attend_paged`) under the layer's
-    `softcap`, over `(query, key, value, table, lengths, starts, sinks)`, the last two None where the
-    step has none; its derivatives at every order are the gathered attention's
-    (`bind`'s stated reverse), the sinks' among them: reverse mode runs the backward of whichever
-    kernel the dispatch takes for it (`_gathered_attention`), a call cuDNN's width and determinism limits
-    turn down included, and forward mode takes the forward-mode path's tangent (`_gathered_tangent`),
-    with no context of the caller's."""
-    return _paged(_paged_forward, softcap)
 
 
 def _paged(forward: Callable, softcap: float | None) -> Callable:
@@ -1944,51 +1856,29 @@ def _paged(forward: Callable, softcap: float | None) -> Callable:
                             pulled=functools.partial(_paged_backward, softcap=softcap), forward=stepped))
 
 
-def _template_forward(query, key, value, table, lengths, starts=None, sinks=None, *, softcap=None,
-                      scales=None):
-    """The attention template's decode over the pages (`attention_decode.attend`): one query a row over its
-    keys from `starts` (a window's first, where given) to `lengths`, under the `softcap` and the `sinks`
-    `[heads]` the layer has."""
-    from dew.nn.kernels.templates import attention as template, attention_decode
+def _rime_forward(query, key, value, table, lengths, starts=None, sinks=None,
+                  scales: ScalePair | None = None, *, softcap=None):
+    """Rime's decode over the pages (`attention_rime.decode`), or a dense cache's rows where `table` is None:
+    one query a row over its keys from `starts` (a window's first, where given) to `lengths`, under the
+    `softcap` and the `sinks` `[heads]` the layer has, a quantized pool's codes dequantized in the walk by
+    `scales` (a paged pool's `[KV, P, page]` or block-32 `[KV, P, page, D / 32]`, a dense cache's
+    `[rows, KV, capacity]`)."""
+    from dew.nn import attention_rime
 
-    rows = query.shape[0]
-    keys = key.shape[1] if table is None else table.shape[1] * key.shape[2]
-    spans = template.spans(1, keys, rows, lengths=lengths, starts=starts)
-    hooks = template.Hooks(score=Hook(None if softcap is None else template.Capped(softcap)),
-                           initial=None if sinks is None else template.sinks(sinks, rows, 1, value.shape[-1]))
-    # Interpreted where the arrays lie off a GPU (Mosaic GPU compiles on one alone), whatever GPU the step
-    # is chosen for (`generation.assumed`).
-    out = attention_decode.attend(query[:, None], key, value, spans, hooks, table=table,
-                                  interpret=generation.placed_platform() != "gpu", scales=scales)
-    return out[:, 0], ()
-
-
-def template_quantized(query, key, value, table, lengths, key_scale, value_scale, starts=None, sinks=None, *,
-                       softcap=None):
-    """The attention template's decode over a quantized pool (`_template_forward`'s): its codes `key` and
-    `value` read as they are and dequantized in the walk by their scales (`attention_decode.attend`'s
-    `scales`, ledger 3624): a paged pool's `[KV, P, page, D]` and `[KV, P, page]`, its scales put in each
-    row's key order by its `table`; a dense cache's `[rows, capacity, KV, D]` and head-major `[rows, KV,
-    capacity]`, as they lie (`table` None)."""
-    if table is None:
-        return _template_forward(query, key, value, None, lengths, starts, sinks, softcap=softcap,
-                                 scales=(key_scale, value_scale))[0]
-    return _template_forward(query, key, value, table, lengths, starts, sinks, softcap=softcap,
-                             scales=(_rows_ordered(key_scale, table), _rows_ordered(value_scale, table)))[0]
-
-
-def _rows_ordered(scale: jax.Array, table: jax.Array) -> jax.Array:
-    """A paged pool's scales `[KV, P, page]` at each row's pages of `table` `[rows, pages a row]`, in the
-    row's key order, heads first: `[rows, KV, keys]`, the paged read's (`gather_pages`) heads moved."""
-    return jnp.swapaxes(gather_pages(scale, table, 1), 1, 2)
+    cache = composites.DecodeCache(key, value, table=table,
+                                   scales=None if scales is None else (scales.keys, scales.values))
+    spans = key_spans(1, cache.length, query.shape[0], lengths=lengths, starts=starts)
+    return attention_rime.decode(query[:, None], cache, spans, sinks=sinks, softcap=softcap)[:, 0], ()
 
 
 @functools.cache
-def template_paged(softcap: float | None):
-    """The attention template's decode over the pages (`_template_forward`) under the layer's `softcap`,
-    over `(query, key, value, table, lengths, starts, sinks)` as `gpu_paged` takes them, its derivatives at
-    every order the gathered attention's (`bind`'s stated reverse), as `gpu_paged`'s."""
-    return _paged(_template_forward, softcap)
+def rime_paged(softcap: float | None):
+    """Rime's decode over the pages (`_rime_forward`) under the layer's `softcap`, over `(query, key, value,
+    table, lengths, starts, sinks, scales)`, the last three None where the step has none; its derivatives at
+    every order the gathered attention's (`bind`'s stated reverse: reverse mode runs the backward of
+    whichever kernel the dispatch takes for it, forward mode the forward-mode path's tangent), the sinks'
+    among them."""
+    return _paged(_rime_forward, softcap)
 
 
 @dataclasses.dataclass(frozen=True)

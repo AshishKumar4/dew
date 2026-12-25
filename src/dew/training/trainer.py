@@ -434,7 +434,8 @@ class Trainer(Generic[Loss, Effects]):
         # A step compiled ahead is taken once the process is readied (`_handed_ahead`): constructing a trainer
         # opens no backend.
         self._ahead_handed = advanced.ahead
-        self._compiler = StepCompiler(objective, links, None, self.phase_passes, fit.remat)
+        self._compiler = StepCompiler(objective, links, None, self.phase_passes, fit.remat,
+                                      run=None if checkpoints is None else checkpoints.directory)
         self._compiled: Compiled | None = None
         # Whether a step has run since the last compile proved its plan fits (`memory`).
         self._unproven = False
@@ -1604,6 +1605,7 @@ class Trainer(Generic[Loss, Effects]):
                     ("Primed stream", unopened),
                     ("Profiler", stop_trace), ("Profile export", exported),
                     ("Checkpoint wait", None if checkpoints is None else checkpoints.wait),
+                    ("Kept step", self._compiler.steps_kept),
                     ("Display", self._display.close))
         try:
             attempted([(f"{label} cleanup", cleanup) for label, cleanup in cleanups if cleanup is not None],
@@ -1854,9 +1856,9 @@ class Trainer(Generic[Loss, Effects]):
             return None
         begun = self._start_compiling(run, fresh) if fresh.resume is None else None
         with run.startup.phase("compile", "compiling the step"), run.held():
-            # As the loop hands its step the batch, planned once: where the layout's choice did, not again.
-            if run.searched != self._compiler.plan_signature(
-                    batch := handed(placed, self._shape.examples), self._shape):
+            # As the loop hands its step the batch, planned once: not past the layout's choice or an admission
+            over = self._compiler.plan_signature(batch := handed(placed, self._shape.examples), self._shape)
+            if run.searched != over and self._compiler.unplaced_validation(over) is None:
                 self._planned_unplaced(run, fresh, batch)
             mesh = self.device_mesh
             if fresh.resume is None:

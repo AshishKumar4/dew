@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 
-from dew._devices import gpu_free_bytes
+from dew._devices import gpu_free_bytes, is_gpu
 from dew.telemetry.instrumentation import CompiledMemory
 
 
@@ -52,7 +52,8 @@ def spare_bytes(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: 
     (`placeable_beside`); with the temporaries they need the free bytes in all (`available`). A search that
     builds what its step builds before it runs reads where those landed (copies built after a reading took
     the one block the temporaries were admitted to by it). Where the state is not `placed` yet, placing it
-    reshapes the blocks, so the free bytes in all judge the temporaries too. What each device's pool can
+    reshapes the blocks, so the free bytes in all judge the temporaries too. What a device holds for its
+    programs' temporaries (`reserved`) they take first. What each device's pool can
     still take (`unclaimed`) is asked of its driver, but where the caller read it with `memory` (`grows`)."""
     if not stated(memory):
         return None
@@ -62,7 +63,8 @@ def spare_bytes(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: 
     margins = []
     for held, free in zip(memory, grows, strict=True):
         block = placeable_beside(held, free, beside) if placed else available(held, free)
-        margins.append(min(block - temporaries, available(held, free) - beside - temporaries))
+        past = max(temporaries - reserved(held), 0)
+        margins.append(min(block - past, available(held, free) - beside - past))
     return min(margins)
 
 
@@ -72,12 +74,21 @@ def stated(memory: Sequence[Mapping[str, int]]) -> bool:
     return all('bytes_limit' in m and 'bytes_in_use' in m for m in memory)
 
 
+def reserved(memory: Mapping[str, int]) -> int:
+    """The bytes a device holds for the temporaries of the programs it has loaded (`bytes_reserved`), beside
+    those in use: under Rime's plugin one workspace, as large as the most any of them needs, that each takes
+    its own from as it runs, one at a time. No array is placed there. None where its allocator states none,
+    as XLA's pool, which takes a program's temporaries as it runs it."""
+    return memory.get('bytes_reserved', 0)
+
+
 def available(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
     """Return the bytes a device's allocator can give in all, given the `memory` it reports: its free
-    bytes, those its pool holds free and those it can still take (`placeable`'s growth), in whatever
-    blocks. A state the devices do not hold yet is judged by them (`Stepping.unplaced`): where it lands
-    reshapes the free blocks, which the allocator's reading once it is placed says."""
-    free = memory['bytes_limit'] - memory['bytes_in_use']
+    bytes but those it holds for its programs (`reserved`), those its pool holds free and those it can still
+    take (`placeable`'s growth), in whatever blocks. A state the devices do not hold yet is judged by them
+    (`Stepping.unplaced`): where it lands reshapes the free blocks, which the allocator's reading once it is
+    placed says."""
+    free = memory['bytes_limit'] - memory['bytes_in_use'] - reserved(memory)
     if 'pool_bytes' not in memory or unclaimed is None:
         return free
     return min(free, memory['pool_bytes'] - memory['bytes_in_use'] + unclaimed)
@@ -86,11 +97,11 @@ def available(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
 def unclaimed(device, memory: Mapping[str, int]) -> int | None:
     """Return the bytes free on a GPU whose pool grows (`gpu_free_bytes`), or None for any other device.
 
-    That is the most a new region of the pool can take.
+    That is the most a new region of the pool can take, whichever plugin runs the GPU: a limit read as it
+    opened says nothing of what another process, or this one's other plugin, has taken since.
     """
-    if device.platform != 'gpu' or memory.get('pool_bytes', memory['bytes_limit']) >= memory['bytes_limit']:
-        return None
-    return gpu_free_bytes(device.local_hardware_id)
+    grows = memory.get('pool_bytes', memory['bytes_limit']) < memory['bytes_limit']
+    return gpu_free_bytes(device.local_hardware_id) if grows and is_gpu(device.platform) else None
 
 
 BFC_SPLIT = 128 << 20
@@ -103,6 +114,15 @@ def _splits(block: int, request: int) -> bool:
     """Whether a BFC pool gives a `request` its own bytes alone of the free `block` it takes it from, leaving
     the rest free, or hands it the whole block (`BFC_SPLIT`)."""
     return 2 * request <= block or block - request >= BFC_SPLIT
+
+
+def _in_blocks(memory: Mapping[str, int]) -> bool:
+    """Whether an allocator's free bytes lie in blocks, as XLA's BFC pool's do, which states its size and its
+    largest free block. Of any other its free bytes are all there is to read: one that states no pool (a
+    TPU's, cuda_async), or its pool and no block of it (CUDA's own pool under Rime's plugin, whose driver
+    remaps what it holds free, and may still refuse an allocation they would hold: a refusal the caller
+    meets)."""
+    return 'pool_bytes' in memory and 'largest_free_block_bytes' in memory
 
 
 def placeable_beside(memory: Mapping[str, int], unclaimed: int | None, beside: int) -> int:
@@ -118,9 +138,9 @@ def placeable_beside(memory: Mapping[str, int], unclaimed: int | None, beside: i
     what the growth leaves, `G - 2B` at least, lies in at most the last region's rest and the growth past
     it, so half of it is one block: `(G - 2B) / 2`. `B` is what the pool charges, each request rounded up to
     its allocation unit (`dew.distributed.placement.allocated_bytes`, as a step's held bytes count them)."""
-    free = memory['bytes_limit'] - memory['bytes_in_use']
-    if 'pool_bytes' not in memory:
-        return free - beside
+    if not _in_blocks(memory):
+        return available(memory, unclaimed) - beside
+    free = memory['bytes_limit'] - memory['bytes_in_use'] - reserved(memory)
     largest = memory['largest_free_block_bytes']
     growth = memory['bytes_limit'] - memory['pool_bytes']
     if unclaimed is not None:
@@ -139,8 +159,8 @@ def placeable(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
     XLA's GPU pool, its BFC allocator, reports its size (pool_bytes) and its
     largest free block. A pool that grows (XLA_PYTHON_CLIENT_PREALLOCATE=false) can
     also take a new block from the part of its limit it has not taken yet, up to
-    the GPU's `unclaimed` free bytes. cuda_async and a TPU's allocator report no
-    pool, so their free bytes are all there is to read.
+    the GPU's `unclaimed` free bytes. Of any other allocator its free bytes are
+    all there is to read (`_in_blocks`).
     """
     return placeable_beside(memory, unclaimed, 0)
 
@@ -148,11 +168,12 @@ def placeable(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
 def placeable_in_turn(memory: Mapping[str, int], unclaimed: int | None, requests: Iterable[int]) -> bool:
     """Whether a device gives each of `requests`, its `memory` read, one after another: each from its largest
     free block while that holds it, less by the request or gone whole (`_splits`), else from the growth of its
-    pool, or the free bytes of an allocator that reports none, beside those that took of it before
+    pool, or the free bytes of an allocator of no blocks, beside those that took of it before
     (`placeable_beside`). One the pool finds a smaller block for leaves the largest at least as large. Each is
     what the pool charges it (`dew.distributed.placement.allocated_bytes`)."""
-    largest = memory['largest_free_block_bytes'] if 'pool_bytes' in memory else 0
-    beside, elsewhere = 0, {**memory, 'largest_free_block_bytes': 0}
+    beside = 0
+    largest, elsewhere = ((memory['largest_free_block_bytes'], {**memory, 'largest_free_block_bytes': 0})
+                          if _in_blocks(memory) else (0, memory))
     for request in requests:
         if request <= largest:
             largest = largest - request if _splits(largest, request) else 0

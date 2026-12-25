@@ -17,7 +17,7 @@ from dew.nn import derivative_kinds, derivatives
 
 def uses_over_rings(family, after_walks: tuple, *, over_rings: bool) -> bool:
     """Whether `after_walks` aliases the ring slots via `over_rings_plan` (row 8800): one decision shared by
-    `scoped` and resource accounting (`attention_mosaic_program.launch_scope`)."""
+    `scoped` and resource accounting."""
     return bool(after_walks) and over_rings and family.stages_over_rings and not family.walks_scoped
 
 

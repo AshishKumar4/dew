@@ -97,8 +97,8 @@ ARMS = {
     "joint": (SegmentLayout.joint_row(max_len=1536), qwen35,
              lambda: JointSchemaHead(64, width=32, routing_layers=1, layers=1, heads=2, feedforward=64)),
     "marker": (ROWS, qwen35, lambda: DecisionHead(64, layers=1)),
-    # The parallel arm's decoder, which reads the layout's key runs as its spans on the attention template
-    # (`ARM_KERNELS`; `DecisionModel._read`, row 1835).
+    # The parallel arm's decoder, which reads the layout's key runs as its spans (`DecisionModel._read`, row
+    # 1835).
     "parallel": (replace(ROWS, parallel=True), attention_decoder, lambda: DecisionHead(32, layers=1)),
     # A row a question, packed beside others (`shared_state=1`).
     "readout": (replace(ROWS, head_max_len=128, option_tokens=24, labels=LABELS, shared_state=1), qwen35,
@@ -106,14 +106,9 @@ ARMS = {
     "packed": (PACKED, qwen35, lambda: LabelReadout(64, LABELS.ids(TOKENIZER, 3))),
 }
 """Joint rows under the joint schema head and rows of one question under the marker head,
-both over Qwen3.5; parallel options, whose key runs Gated DeltaNet refuses, over the attention template;
+both over Qwen3.5; parallel options, whose key runs Gated DeltaNet refuses, over an attention decoder;
 options under labels read at each row's answer cue by the backbone's own logits, over Qwen3.5, a row a
 question or a packed joint row of every question, each at its own cue."""
-
-ARM_KERNELS = {"parallel": "template"}
-"""The attention kernel an arm's packed and lone rows run on (`generation.chosen(attention=...)`), the
-selector's own where it names none: the parallel arm's the template, which reads its key runs as spans."""
-
 
 def objective_for(arm: str) -> DecisionObjective:
     layout, backbone, head = ARMS[arm]
@@ -410,7 +405,7 @@ def packed_rows_decided_alone(arm: str) -> None:
     objective = objective_for(arm)
     assert_rows_decided_alone(objective, (objective.model.backbone.clone(dtype=jnp.float64),
                                           objective.model.head.clone(dtype=jnp.float64)), PACKING_SEEDS[arm],
-                              arm, PACKING_WINDOWS.get(arm, 2), kernel=ARM_KERNELS.get(arm))
+                              arm, PACKING_WINDOWS.get(arm, 2))
 
 
 def a_bf16_joint_head_on_flash_reads_each_packed_row_alone(without_deterministic_ops):
@@ -470,8 +465,8 @@ readout arm's 8 is an A100's (SF-readout-sizing), an H100's and armada's. The GP
 the head's gradients whose float64 truth is zero by symmetry, which both arms err at by 0 to 3 fp32
 ulps: the marker and parallel arms' scorer_out bias, shared by a question's options, and the joint arm's
 attention key biases (ledger 1548). Twice the rows a draw took the same counts on an A100 (node receipts
-SF-packing-scale2-sizing), each draw twice the work. The parallel arm's 64 since its head runs on the
-template too (row 11938: one kernel a run names, `ARM_KERNELS`), whose 64-row tiles round its scorer's
+SF-packing-scale2-sizing), each draw twice the work. The parallel arm's 64 since its head ran on the
+attention template too (row 11938: one kernel a run names), whose 64-row tiles rounded its scorer's
 inputs otherwise: 8 read its scorer_out bias Inconclusive (pooled 1.105, [0.760, 1.694] over 40), and 64,
 128 and 256 each passed on armada (run-tests IG-PAR-* at API02c), the plain pair unsizable where the site
 judges by its terms (`seeds_for`'s "not the plain pair's")."""

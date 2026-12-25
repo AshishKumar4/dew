@@ -185,12 +185,13 @@ def cross_document_mask(segment_ids: CrossDocuments, *, causal: bool,
 
 def _spanned(segment_ids) -> jax.Array:
     """The keys each query of a call of documents `segment_ids` sees by its documents alone, `[B, Q, K]`:
-    every key in reach, the ids keeping each query to its own, padding none, as spans (`template.dense`)."""
-    from dew.nn.kernels.templates import attention as template
+    every key in reach, the ids keeping each query to its own, padding none, as spans
+    (`attention_masks.dense`)."""
+    from dew.nn.attention_masks import KeySpans, dense
 
     queries, keys = document_ids(segment_ids)
     end = jnp.where(queries == 0, 0, keys.shape[1]).astype(jnp.int32)
-    return template.dense(template.KeySpans(jnp.zeros_like(end), end, queries, keys, keys.shape[1], "spans"))
+    return dense(KeySpans(jnp.zeros_like(end), end, queries, keys, keys.shape[1], "spans"))
 
 
 class DocumentWindows(NamedTuple):
