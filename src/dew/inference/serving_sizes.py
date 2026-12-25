@@ -51,7 +51,7 @@ class Padding:
 
     compile_s: float = 0.0
     """The seconds making the last step compiled took, on the slowest process: here, or in the process that
-    kept it, where this one only read it (`restarts.making`)."""
+    kept it, where this one only read it (`telemetry.compiles.making`)."""
     took: dict[Step, float] = dataclasses.field(default_factory=dict)
     """The least seconds each step has run for (`timed`)."""
     spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
