@@ -277,8 +277,8 @@ def diagonal_planned(sm: str, sm_count: int, batch: int, seq_len: int, channels:
 def diagonal_span(sm: str, sm_count: int, batch: int, seq_len: int, channels: int, io_dtype: str,
                   gate_dtype: str, gate_group: int, has_starts: bool) -> int:
     """The tokens of a span of Rime's channel walk on `sm`'s part of `sm_count` multiprocessors (its layout's,
-    which the multiprocessors it fills derive), at which the forward returns each span's entering state: the
-    composites' `span_tokens`, which Rime refuses where its layout on the device derives another."""
+    as many spans as fill the device's multiprocessors), at which the forward returns each span's entering
+    state: the composites' `span_tokens`."""
     walk = _rime.codegen_emit_diagonal_scan_ptx(sm, batch, seq_len, channels, io_dtype=io_dtype,
                                                 gate_dtype=gate_dtype, gate_group=gate_group,
                                                 has_starts=has_starts, sm_count=sm_count)
