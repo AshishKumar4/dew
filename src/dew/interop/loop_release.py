@@ -256,21 +256,42 @@ def unlooped(model: nn.Module, config: Mapping[str, object]) -> tuple[nn.Module,
     return _with_decoder(model, decoder.clone(loop=None)), without_section(config)
 
 
+def held_apart(model, variables: Variables) -> tuple[Variables, Mapping[tuple[str, ...], object]]:
+    """`variables` (thawed: every parameter under `params`) without `model`'s loop's own parameters (`own`),
+    and those by their paths in its decoder's parameters: none where it runs no residual-read loop. A
+    publication casting a tree to its serving dtype holds them apart (`dew.inference.rollouts`), as the
+    release writes them in float32 (`loop_split`), so no cast rounds them first; `rejoined` restores them."""
+    if not held_loop(model):
+        return variables, {}
+    params = flatten_dict(dict(_decoder_params(model, variables)))
+    kept = unflatten_dict({path: leaf for path, leaf in params.items() if not own(path)})
+    held = {path: leaf for path, leaf in params.items() if own(path)}
+    return _with_decoder_params(model, variables, kept), held
+
+
+def rejoined(model, variables: Variables, held: Mapping[tuple[str, ...], object]) -> Variables:
+    """`variables` holding `model`'s loop's own parameters `held` again (`held_apart`'s inverse)."""
+    if not held:
+        return variables
+    params = flatten_dict(dict(_decoder_params(model, variables)))
+    return _with_decoder_params(model, variables, unflatten_dict({**params, **held}))
+
+
 def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
                ) -> tuple[Variables, Mapping[str, np.ndarray]]:
     """`model`'s export tree `values` (`Pretrained.export`'s, every weight as it writes them: merged,
-    thawed, folded) without its loop's own parameters, and those as the release writes them (module
-    docstring), float32 under its decoder's prefix in a release of `config`, each read home as it is read
-    (`dew.collective.read_home`): none where it runs no residual-read loop."""
+    thawed, folded) without its loop's own parameters (`held_apart`), and those as the release writes them
+    (module docstring), float32 under its decoder's prefix in a release of `config`, each read home as it is
+    read (`dew.collective.read_home`): none where it runs no residual-read loop."""
     if not held_loop(model):
         return values, {}
     at = prefix(config)
-    params = flatten_dict(dict(_decoder_params(model, values)))
+    kept, params = held_apart(model, values)
     names: dict[str, tuple[tuple[str, ...], bool]] = {}
     for path in params:
         if (layer := _routed_delta(path)) is not None:
             names[f"{at}layers.{layer}.mlp.gate.{ROUTER_DELTA}"] = (path, True)
-        elif own(path):
+        else:
             names[at + ".".join(path)] = (path, False)
 
     shapes = jax.tree.map(np.shape, {path: params[path] for path, _ in names.values()})
@@ -285,9 +306,8 @@ def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]
         value = read_home(params[path]).astype(np.float32)
         return np.ascontiguousarray(np.swapaxes(value, 1, 2)) if swapped else value
 
-    kept = unflatten_dict({path: leaf for path, leaf in params.items() if not own(path)})
     tensors = LazyTensors({name: spec(*held) for name, held in names.items()}, build)
-    return _with_decoder_params(model, values, kept), tensors
+    return kept, tensors
 
 
 def loop_tensors(names, at: str) -> frozenset[str]:
