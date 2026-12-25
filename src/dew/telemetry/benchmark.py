@@ -398,6 +398,8 @@ class DeviceTime:
         `active_profile`): what CUPTI raises there is the extension's to word, and on a GH200 the CUDA
         plugin's Mosaic GPU extension (jax 0.12.2.post10) raised every error of its CUPTI calls as an
         untranslated nanobind SystemError, its words lost (row 15015)."""
+        from jax.experimental.mosaic.gpu import profiler
+
         from dew.telemetry.profile import active_profile
 
         if (capture := active_profile()) is not None:
@@ -408,10 +410,8 @@ class DeviceTime:
         self._subscribed = True
         try:
             _, read = self._cupti.measure(fn, aggregate=False)(*args)
-        except RuntimeError as error:
-            if "another subscriber" in str(error):
-                raise CuptiHeld(str(error)) from error
-            raise
+        except profiler.CuptiHeldError as error:
+            raise CuptiHeld(str(error)) from error
         if not read:
             raise NoKernels(f"{fn} launched no kernel CUPTI timed, so it has no device time")
         return tuple(KernelTime(name, milliseconds) for name, milliseconds in read)
@@ -426,9 +426,8 @@ class DeviceTime:
             return
         try:
             profiler.Cupti().measure(_nothing, aggregate=False)()
-        except RuntimeError as error:
-            if "another subscriber" not in str(error):
-                raise
+        except profiler.CuptiHeldError:
+            pass
 
 
 def _nothing() -> None:
