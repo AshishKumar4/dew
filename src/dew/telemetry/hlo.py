@@ -37,6 +37,7 @@ import itertools
 import json
 import logging
 import re
+import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -437,12 +438,21 @@ def scheduled(module: NativeModule | Module | bytes) -> dict[str, tuple[str, ...
             for number, order in walked.schedule.items()}
 
 
-def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule]:
+def compiled_modules(compiled: jax.stages.Compiled) -> tuple[NativeModule, ...]:
     """The optimized HLO modules of `compiled`'s executable, none where its compile holds no executable (a
     compile-only one's) or Rime compiled it (`rime_compiled`): every reader's, of a program of any size
-    (`walk`)."""
-    executable = compiled.runtime_executable()
-    return [] if executable is None or rime_compiled(compiled) else executable.hlo_modules()
+    (`walk`). Read once an executable, as long as it lives: its FLOP count, its buffers' walk, its kernels'
+    and its convolutions' checks each read a compiled step, and each read took its modules from XLA again
+    (eight reads of a frontier step compiled ahead for eight sm103 GPUs, 2.1 s of its start, row 16049)."""
+    if compiled not in _MODULES:
+        executable = compiled.runtime_executable()
+        _MODULES[compiled] = (() if executable is None or rime_compiled(compiled)
+                              else tuple(executable.hlo_modules()))
+    return _MODULES[compiled]
+
+
+_MODULES: weakref.WeakKeyDictionary[jax.stages.Compiled, tuple[NativeModule, ...]] = (
+    weakref.WeakKeyDictionary())
 
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
