@@ -297,10 +297,11 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
     scatter onto as many rows as it scatters (row 16616); the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each expert bank's gradient
-    sums across its shards in bf16, the dtype its dispatch reads the bank in, as a dense kernel's does,
-    never widened to fp32 for its derivative, twice the bytes over the wire (row 16705); and every expert
-    MLP's route is decided, never refused unpriced (row 16713): apart, as no launch takes its pair."""
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each device holds its experts
+    whole, the four split over the expert and weight axes together, so no expert bank's gradient is summed
+    onto shards across the wire, where a bank split within its experts reduce-scattered it (rows 16442,
+    16509; in bf16 there, never widened to fp32, row 16705); and every expert MLP's route is decided, never
+    refused unpriced (row 16713): apart, as no launch takes its pair."""
     from moe_support import exchange_read
 
     from dew.nn.kernels import generation
@@ -340,7 +341,7 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     keys = {entry[1] for entry in found if entry[0] == "sort"}
     assert "ui16" in keys and "i16" not in keys, keys
     banks = [(entry[1], entry[2]) for entry in found if entry[0] == "bank gradient"]
-    assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
+    assert not banks, banks
 
 
 def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[tuple[int, float]]:

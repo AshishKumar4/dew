@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol, overload
 import jax
 import jax.numpy as jnp
 import optax
-from flax import linen as nn
+from flax import linen as nn, struct
 from flax.core import meta
 from flax.typing import Initializer
 from jax._src import ad_util, config as jax_config, core as jax_core
@@ -2126,14 +2126,39 @@ _BOXED: contextvars.ContextVar[Mapping[Suffix, LogicalAxes]] = contextvars.Conte
     "boxed", default=types.MappingProxyType({}))
 """The axes a run's modules box their parameters in where they make them (`boxed_axes` of the objective's
 draw, `Objective.parameter_axes`), which `declared_axes` reads while `boxed` holds them."""
+_DISPATCHED: contextvars.ContextVar[Mapping[Suffix, str]] = contextvars.ContextVar(
+    "dispatched", default=types.MappingProxyType({}))
+"""The dispatch each expert bank's mixture states where it makes it (`boxed_dispatches` of the objective's
+draw, `Objective.boxes`), which `declared_dispatch` reads while `boxed` holds them."""
 
 
-def declared(init: Initializer, axes: LogicalAxes | None) -> Initializer:
+class ExpertBox(nn.LogicallyPartitioned):
+    """The box an expert bank is drawn in (`declared` with a `dispatch`): its logical axes, as any
+    parameter's, and the dispatch its mixture states (`expert_routes.EXPERT_DISPATCHES`), which decides with
+    the bank's placement whether a step exchanges its experts' rows or gathers the bank whole
+    (`expert_routes.exchange_axes`), so a run's memory and its placement read the decision the dispatch
+    takes (row 19577). Unboxed
+    as every box is (`dew.batch.unboxed`, `nn.unbox`): its value alone."""
+
+    dispatch: str = struct.field(default="auto", pytree_node=False)
+
+
+def declared(init: Initializer, axes: LogicalAxes | None, dispatch: str | None = None) -> Initializer:
     """`init` drawing a parameter whose module declares its logical `axes` where it makes it
     (`nn.with_logical_partitioning`: the axes travel with the parameter, as Flax's partitioning reads
-    them), or `init` itself for `axes` None, a parameter its module names no axes of. A module's `param`
-    hands back the array a box holds, so its draw reads as any initializer's."""
-    return init if axes is None else nn.with_logical_partitioning(init, axes)
+    them), an expert bank's in an `ExpertBox` naming its mixture's `dispatch`, or `init` itself for `axes`
+    None, a parameter its module names no axes of. A module's `param` hands back the array a box holds, so
+    its draw reads as any initializer's."""
+    if axes is None:
+        return init
+    if dispatch is None:
+        return nn.with_logical_partitioning(init, axes)
+
+    @functools.wraps(init)
+    def drawn(*args, **kwargs) -> ExpertBox:
+        return ExpertBox(init(*args, **kwargs), axes, dispatch=dispatch)
+
+    return drawn
 
 
 def boxed_axes(tree) -> dict[Suffix, LogicalAxes]:
@@ -2142,6 +2167,13 @@ def boxed_axes(tree) -> dict[Suffix, LogicalAxes]:
     (`Objective.parameter_axes`) and a tree given to `Layout` names its own; `nn.unbox` drops them."""
     boxes = jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, nn.Partitioned))
     return {parameter_path(path): tuple(box.names) for path, box in boxes if isinstance(box, nn.Partitioned)}
+
+
+def boxed_dispatches(tree) -> dict[Suffix, str]:
+    """The dispatch each expert bank's box names (`ExpertBox`), by its full path, collection first: the
+    table `boxed_axes` reads beside, off the same draw."""
+    boxes = jax.tree_util.tree_leaves_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, nn.Partitioned))
+    return {parameter_path(path): box.dispatch for path, box in boxes if isinstance(box, ExpertBox)}
 
 
 def abstract[TreeT](fn: Callable[..., TreeT], *args) -> TreeT:
@@ -2218,8 +2250,10 @@ def _bound_under() -> Mapping[Suffix, LogicalAxes]:
 
 
 @contextlib.contextmanager
-def boxed(table: Mapping[Suffix, LogicalAxes]) -> Iterator[None]:
-    """Read `table`'s boxed axes ahead of the suffix table while the block runs. The facts read within reach
+def boxed(table: Mapping[Suffix, LogicalAxes], dispatches: Mapping[Suffix, str] | None = None
+          ) -> Iterator[None]:
+    """Read `table`'s boxed axes ahead of the suffix table while the block runs, and the expert banks'
+    `dispatches` (`declared_dispatch`) where given, else those bound already. The facts read within reach
     every enclosing recording but the block's own answers, each read of the table it binds (`boxed_at`'s and
     a block's within, `_bound_under`'s), which its table gives, not the context around it: recorded, a trace
     reading a parameter's axes under its caller's table and again within its own block kept the block's
@@ -2229,10 +2263,17 @@ def boxed(table: Mapping[Suffix, LogicalAxes]) -> Iterator[None]:
     _bound_under()
     with _facts.answering(boxed_at, _bound_under):
         token = _BOXED.set(dict(table))
+        stated = _DISPATCHED.set(_DISPATCHED.get() if dispatches is None else dict(dispatches))
         try:
             yield
         finally:
+            _DISPATCHED.reset(stated)
             _BOXED.reset(token)
+
+
+def current_dispatches() -> Mapping[Suffix, str]:
+    """The expert banks' dispatches `declared_dispatch` reads now, whole (`boxed`)."""
+    return _DISPATCHED.get()
 
 
 ADAPTER_RANK = "adapter_rank"
@@ -2283,23 +2324,37 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     parameter (a factored moment) takes the trailing names.
     """
     names = parameter_path(path)
-    layers = stacked_layers(path)
-    stacked, keys = (0, (names,)) if layers is None else (layers[1], (parameter_path(layers[0][0]), names))
-
-    def candidates(key: Suffix) -> tuple[Suffix, ...]:
-        # A frozen parameter (`dew.batch.freeze`) is the parameter its module made.
-        unfrozen = ("params", *key[1:]) if key[:1] == (FROZEN,) else key
-        return key, ("params", *key), unfrozen
-
+    stacked, keys = _declared_keys(path)
     # A declaration of no axes, a scalar's `()`, is a declaration all the same.
-    found = [declared for key in keys for candidate in candidates(key)
-             if (declared := boxed_at(candidate)) is not None]
+    found = [declared for key in keys if (declared := boxed_at(key)) is not None]
     if not found:
         return None
     axes = found[0]
     if ndim - stacked > len(axes):
         raise ValueError(f"{'/'.join(names)} has the axes {axes}, which cannot name its {ndim} dimensions")
     return (*(None,) * stacked, *axes[len(axes) - (ndim - stacked):])
+
+
+def _declared_keys(path) -> tuple[int, list[Suffix]]:
+    """The keys a declaration of the parameter at `path` is held under in a run's tables (`declared_axes`,
+    `declared_dispatch`), in the order they are read, and the dimensions a stage-local run's leaf stacks its
+    layers over before the parameter's own (`stacked_layers`): its whole path, a leaf of a tree that mirrors
+    the params collection under `params`, and a frozen parameter (`dew.batch.freeze`) as the parameter its
+    module made."""
+    names = parameter_path(path)
+    layers = stacked_layers(path)
+    stacked, keys = (0, (names,)) if layers is None else (layers[1], (parameter_path(layers[0][0]), names))
+    unfrozen = [("params", *key[1:]) if key[:1] == (FROZEN,) else key for key in keys]
+    return stacked, [candidate for key, made in zip(keys, unfrozen, strict=True)
+                     for candidate in (key, ("params", *key), made)]
+
+
+def declared_dispatch(path) -> str:
+    """The dispatch the mixture of the expert bank at `path` states (`ExpertBox`), read from the run's table
+    (`boxed`) as its axes are (`declared_axes`): 'auto', the mixtures' default, for a bank no box names
+    one of (a held tree's, drawn by no module of the run)."""
+    table = _DISPATCHED.get()
+    return next((table[key] for key in _declared_keys(path)[1] if key in table), "auto")
 
 
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.

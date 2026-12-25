@@ -84,7 +84,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import refusals
 from dew.nn.numerics import Numerics
 from dew.nn.protocols import GATHERED_COPY
-from dew.nn.sharding import Link, Schedule, boxed, prefix_whole, tracing
+from dew.nn.sharding import Link, Schedule, prefix_whole, tracing
 from dew.objectives.base import (
     Aux,
     Initializer,
@@ -722,7 +722,7 @@ class Trainer(Generic[Loss, Effects]):
         """The context in which the layout, the optimizer and the step read the axes the objective's
         modules box: every one, which placement filters by its rules (`Layout._declared`), each rule a
         stage-local run's leaves as its layers (`StageLocal.held`)."""
-        return self._staging.held(boxed(self.objective.parameter_axes))
+        return self._staging.held(self.objective.boxes())
 
     def _shardings(self, state: TrainState) -> Placement[TrainState]:
         mesh = self.state_mesh
