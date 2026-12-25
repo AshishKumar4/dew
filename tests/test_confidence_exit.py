@@ -177,6 +177,7 @@ def _candidates(least: np.ndarray) -> list[float]:
 
 @attending("xla")
 @pytest.mark.parametrize("arm", ["labels", "joint", "driven"])
+@pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its_last_where_not(arm):
     """Scoring under a confidence exit answers each row as the loop's first pass does where every answer of
     that pass is at least the threshold sure, and as its last pass does where not: its logits on par with
