@@ -798,21 +798,26 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
     beside.write_text(json.dumps({"rows": [on("fast", **shared)]}))
     verdict.write_text(json.dumps({"rows": [
         on("slow", **{name: 3 * seconds for name, seconds in shared.items()}, test_even=600.0,
-           test_long=780.0, test_past_a_task=690.0), on("fast", test_long_there=250.0)], "sha": "0" * 40}))
+           test_long=780.0, test_past_a_task=690.0), on("fast", test_long_there=250.0),
+        {**on("rare"), "tests": {"tests/test_rare.py::test_seldom": 900.0}}], "sha": "0" * 40}))
     (tmp_path / ".armada.json").write_text(json.dumps({"target": 240}))
-    assert slow() == (0, ["test_even", "test_long", "test_long_there", "test_past_a_task"])
+    assert slow() == (0, ["test_even", "test_long", "test_long_there", "test_past_a_task", "test_seldom"])
     monkeypatch.setenv(ci.verdicts.BESIDE, str(beside))
-    assert slow() == (0, ["test_long", "test_long_there", "test_past_a_task"])
+    assert slow() == (0, ["test_long", "test_long_there", "test_past_a_task", "test_seldom"])
     assert slow("--new", str(base))[0] == 1
     monkeypatch.setattr(sys, "argv", ["ci.py", "paces", str(verdict)])
     assert ci.main() == 0 and json.loads(capsys.readouterr().out) == {"fast": 1.0, "slow": 3.0}
-    # Main's durations record takes them as the faster would, too.
+    # Main's durations record takes them as the faster would, too, and none from a class no verdict paces.
+    written(tmp_path, {"test_rare.py": "def test_seldom(): pass\n"})
+    record = tmp_path / "tests/test_durations.json"
+    record.write_text(json.dumps({"tests/test_rare.py::test_seldom": 100.0}))
     monkeypatch.setattr(ci.verdicts.subprocess, "run",
                         lambda *_, **__: subprocess.CompletedProcess([], 0, "", ""))
     monkeypatch.setattr(sys, "argv", ["ci.py", "durations", str(verdict)])
     assert ci.main() == 0
-    recorded = json.loads((tmp_path / "tests/test_durations.json").read_text())
-    assert recorded["tests/test_paced.py::test_even"] == 200.0
+    recorded = json.loads(record.read_text())
+    assert (recorded["tests/test_paced.py::test_even"], recorded["tests/test_rare.py::test_seldom"]) == (
+        200.0, 100.0)
 
 
 def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_derived(ci):
