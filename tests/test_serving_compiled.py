@@ -118,25 +118,35 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     one query padded to the piece's length. On a mesh that splits two groups of rows and the heads each
     device's launch reads its own group's, two rows and a piece (row 20132: any mesh sent the step to a copy
     of every row's pages), and so does the step that only draws, its two rows'; under heads 96 wide, which
-    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh)."""
-    model = wide_decoder(vocab_size=1024, emb_features=1024, head_dim=width, max_seq_len=1024)
+    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh). It scores a token
+    a slot over the vocabulary, the piece's end in its slot's place: scored beside them, it was a second tile
+    of rows through the output head."""
+    model = wide_decoder(vocab_size=640, emb_features=1024, head_dim=width, max_seq_len=1024)
     server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
                          cache=PagedKV(page_size=16, prefix_cache=True))
     # The launch reading the pool through its table takes each item's row's pages, 1024 slots of 16 a row.
     step = step_compiled(server, target, admitting=admitting)
     assert _reads_its_table(step, (items, 1024 // 16)), target
+    if mesh is None:
+        (module,) = hlo.compiled_modules(step)
+        shapes = [tuple(part.dimensions) for each in hlo.instructions(module)
+                  for part in each.proto.shape.tuple_shapes or [each.proto.shape]]
+        scored = {math.prod(shape[:-1]) for shape in shapes if shape and shape[-1] == model.vocab_size}
+        assert max(scored - {model.emb_features}) == 4, scored
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
 def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(target):
     """A server's decoding step that drafts and verifies blocks of four over 16-key pages, compiled for
-    `target`: its verify's queries read the pool through their rows' table, and nothing in the step gathers
-    the keys or values of every row (row 19915: each layer copied them, and sorted each slot's document to
-    find which a query sees). Nor does it copy a pool of pages to hold it as it was before the draft wrote
-    them. It writes the tokens a row keeps into its history once, where no criterion reads one between."""
+    `target`: its verify's queries read the pool through their rows' table, as do those that hand the block's
+    states from one prediction depth to the next, and nothing in the step gathers the keys or values of every
+    row (row 19915: each layer copied them, and sorted each slot's document to find which a query sees; row
+    20224: so did each depth but the last). Nor does it copy a pool of pages to hold it as it was before the
+    draft wrote them. It writes the tokens a row keeps into its history once, where no criterion reads one
+    between."""
     from dew.sampling import Speculative
 
-    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=1)
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=2)
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           initialized(decoder, jnp.ones((1, 4), jnp.int32)))
     policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))

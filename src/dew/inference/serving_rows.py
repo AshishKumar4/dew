@@ -125,14 +125,18 @@ class RowField(NamedTuple):
 
 
 def row_fields(width: int, grouped: Sequence[str], *, key: KeyData, slots: int, pages: int, capacity: int,
-               passes: int, opening: np.ndarray | None,
-               context: tuple[int, int, DTypeLike] | None) -> dict[str, RowField]:
+               passes: int, opening: np.ndarray | None, context: tuple[int, int, DTypeLike] | None,
+               laned: bool = False) -> dict[str, RowField]:
     """What each row of an admission holds, by name: its piece padded to `width` tokens with the `grouped`
     fields some piece carries (prompts without groups keep the causal call); its request's data, the slot
     past its group's `slots` where it admits none; its `key`, its table of `pages`, its history of `capacity`
     slots and its count of a looped model's `passes`, every one where its request gives none; where rows
     draft by price what each opens at (`opening`); and its cross-attention's context (its slots, features and
-    dtype), which every piece carries, so a row going on over a former occupant's slot reads its own."""
+    dtype), which every piece carries, so a row going on over a former occupant's slot reads its own. Where
+    several pieces are one prompt's (`laned`, `StepSizes.lane`), each names the place its own tokens take in
+    the row's history, and whether that is empty before them, in the whole history's stead."""
+    history = {"places": RowField(()), "opens": RowField((), np.bool_)} if laned else {
+        "history": RowField((capacity,)), "history_valid": RowField((capacity,), np.bool_)}
     return {
         "tokens": RowField((width,)), VALIDITY_FIELD: RowField((width,), np.bool_),
         **dict.fromkeys(grouped, RowField((width,), fill=-1)),
@@ -142,8 +146,27 @@ def row_fields(width: int, grouped: Sequence[str], *, key: KeyData, slots: int, 
         **dict.fromkeys(("adapters", "pending"), RowField((), fill=-1)),
         "slots": RowField((), fill=slots), "keys": RowField(key.shape, key.dtype),
         "tables": RowField((pages,)), "final": RowField((), np.bool_), "passes": RowField((), fill=passes),
-        "history": RowField((capacity,)), "history_valid": RowField((capacity,), np.bool_),
+        **history,
         **({} if opening is None else {"acceptance": RowField(opening.shape, opening.dtype, opening)})}
+
+
+class Shared(NamedTuple):
+    """Tokens a row shares with a prompt before its own, which no piece of it holds (`Server._recalled`)."""
+
+    slot: int
+    """The row's slot within its group."""
+    place: int
+    """Where the first of them lies in the row's history (`Admission.places`)."""
+    opens: bool
+    """Whether they are the first of the row's the history holds."""
+    tokens: np.ndarray
+
+
+def shared_fields(lane: int, *, slots: int) -> dict[str, RowField]:
+    """What each lane of `lane` tokens a row shares holds as it is written in the row's history, in the order
+    `serving_kernel.remembered` takes them, the slot past its group's `slots` where it writes none."""
+    return {"slots": RowField((), fill=slots), "places": RowField(()), "opens": RowField((), np.bool_),
+            "tokens": RowField((lane,)), "real": RowField((lane,), np.bool_)}
 
 
 def admission_of(held: Mapping[str, jax.Array], grouped: Sequence[str]) -> Admission:
@@ -258,6 +281,9 @@ class Row:
     ran: int = 0
     """The prompt tokens after which the row's slot holds its drafter's last states (`Admission.ran`): those
     its own pieces ran, and a shared prefix's where a state was restored with them."""
+    told: bool = False
+    """Whether its slot's history on the device holds its tokens, where pieces write it: what the slot's last
+    row left there went as the first of its own were written (`Admission.opens`)."""
     snapshots: tuple[int, ...] = ()
     """The prompt lengths, page boundaries past its shared prefix, after which the row's state is kept for a
     later prompt that shares its pages (`PagedRows.boundaries`)."""
@@ -281,6 +307,11 @@ class Row:
     (`Server._grown`, `Server._settle`)."""
     due: int = 0
     """`held` once the call being prepared runs, which its dispatch makes `held` (`Server.step`)."""
+    read: int = 0
+    """The prompt tokens its steps read, a piece's rounded up to the narrowest a step pads it to: none of a
+    prefix it shares, and a preempted row's again."""
+    began: int = 0
+    """The iterations its server had run (`Server.steps`) as its first draw was read."""
     synced: int = 0
     """The pages of the row's table the device holds: an admission writes them all, a decoding row's grown
     ones its step writes (`Server._tables`)."""

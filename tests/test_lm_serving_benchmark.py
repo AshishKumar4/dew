@@ -1,5 +1,6 @@
 """The serving benchmark (tools/benchmark_lm_serving.py), run end to end on the CPU."""
 
+import argparse
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from process_support import device_flags
+from tool_support import load
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,19 +20,23 @@ def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
     """A multimodal model's wrapper hands the layout asked for to its text decoder, which holds the
     cache: `--kv dense` and `--kv paged` serve a Qwen3.5 wrapper, whose delta-net layers keep each
     row's state beside the attention layers' pages, and a Gemma 3 one, every requested token, of prompts of
-    one length or of unlike ones (`--prompt-spread`)."""
+    one length and answers of another or of unlike ones (`--prompt-spread`, `--output-spread`)."""
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT / "src"),
            "XLA_FLAGS": device_flags(1)}
+    spread = "0.5" if kv == "paged" else "0"
     done = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_lm_serving.py"),
                            "--backend", "dew", "--model", str(ROOT / "tests" / "fixtures" / "hf" / fixture),
-                           "--slots", "2", "--requests", "4", "--prompt", "6", "--output", "8",
+                           "--slots", "2", "--requests", "4", "--prompt", "4", "--output", "3",
                            "--vocab-limit", "200", "--repeats", "1", "--kv", kv,
-                           "--prompt-spread", "0.5" if kv == "paged" else "0",
+                           "--prompt-spread", spread, "--output-spread", spread,
                            "--out", str(tmp_path / "out.json")],
                           env=env, cwd=ROOT, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-3000:]
     record = json.loads((tmp_path / "out.json").read_text())
-    assert record["sweep"][0]["repeats"][0]["output_tokens"] == 4 * 8
+    asked = load("benchmark_lm_serving").budgets_for(2, 4, argparse.Namespace(
+        output=3, output_spread=float(spread)))
+    assert record["sweep"][0]["repeats"][0]["output_tokens"] == sum(asked)
+    assert (asked == [3] * 4) == (kv == "dense")
     assert record["kv"] == kv and record.get("page_size") == (16 if kv == "paged" else None)
     assert record["text_only"] is False and record["peak_mode"] == "isolated"
     assert record["hardware"]["model_class"] == "MultimodalTransformer"

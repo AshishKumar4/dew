@@ -19,7 +19,7 @@ from arm_arithmetic import float64_held
 from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import attending, decoder, initialized, moved, serving_task as task
-from reference_error import as_given, assert_as_exact, dew_path
+from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path
 from serving_support import (
     BUDGETS,
     PROMPTS,
@@ -35,6 +35,7 @@ from serving_support import (
     flow_task,
     hybrid_model,
     hybrid_task,
+    kernels_of,
     narrowing,
     paged_rows,
     parallel_hybrid_model,
@@ -77,9 +78,19 @@ LAUNCHED = ((tuple(1 + at * 5 % 11 for at in range(40)), 2),
 """Requests of a few tokens each, for a flow that runs each launch's meaning, and one whose prompt fills more
 than a tile of the launch's queries (`kv_cache.WorkList`)."""
 
-LANES = tuple((tuple(1 + at * 5 % 11 for at in range(length)), budget)
-              for length, budget in ((100, 3), (70, 4), (3, 5), (66, 2), (120, 3)))
-"""Prompts of a lane or two (`StepSizes.lane`), each the first tokens of the longest."""
+
+
+def laned(*asked: tuple[int, int]) -> tuple:
+    """Prompts of so many tokens and their budgets, each the first tokens of the longest, whose every lane
+    (`StepSizes.lane`) holds pairs of tokens no other does."""
+    return tuple((tuple(1 + (at ** 3 // 5 + at) % 11 for at in range(length)), budget)
+                 for length, budget in asked)
+
+
+LANES = laned((100, 3), (70, 4), (3, 5), (66, 2), (120, 3))
+"""Prompts of a lane or two."""
+CROSSING = laned((110, 5), (78, 5), (14, 6), (66, 5))
+"""Prompts of a lane or two, three of which draw past the page they end in."""
 IN_LANES = {"admission": None, "capacity": 128}
 """A server that chooses what a step takes, so its prompts lie in lanes."""
 
@@ -150,13 +161,21 @@ FLOWS = {
     # Each device's launch over its group's rows and pieces, its heads and the pages they lie in (row 20132).
     "tensor, launched": Flow("wide", (LAUNCHED,), {"cache": unshared(32)}, mesh="tensor", slots=4,
                              admission=4, target="sm90"),
-    # Prompts of unlike lengths laid end to end, two lanes of one in a step, over whole rows and over pages,
-    # whose prompts name the pages one before them writes in that step; and in each of two groups (row 20219).
+    # Prompts of unlike lengths laid end to end, two lanes of one in a step, over whole rows; over pages,
+    # whose prompts name the pages one before them writes in that step, and which their draws outgrow; and in
+    # each of two groups (row 20219). Each draw reads its row's whole history, which its lanes write (row
+    # 20221).
     "lanes, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, target="sm90"),
-    "lanes over pages, launched": Flow("wide", (LANES,), {"cache": PagedKV(
-        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, hits=224, target="sm90"),
-    "lanes in groups, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, mesh="groups",
-                                      target="sm90"),
+    "lanes over pages, launched": Flow("wide", (CROSSING,), {"cache": PagedKV(
+        page_size=16, pages=10, prefix_cache=True), **IN_LANES}, hits=192, preempts=True, target="sm90"),
+    "lanes in groups, launched": Flow("wide", (LANES,), {"cache": PagedKV(
+        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
+    # Rows that draft: a prompt's lanes hand its depths' states on in one step, and its slot keeps the last's.
+    "lanes drafted, launched": Flow("wide depths", (laned((104, 12), (72, 10), (8, 10), (66, 10)),), {
+        "cache": PagedKV(page_size=16, pages=10, prefix_cache=True), **IN_LANES}, preempts=True,
+        target="sm90"),
+    "lanes drafted in groups, launched": Flow("wide depths", (LANES,), {"cache": PagedKV(
+        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
     # Rows whose recurrent state a prompt's later piece reads as its earlier one leaves it: none in lanes.
     "recurrent, unlike, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
                                         target="sm90"),
@@ -250,12 +269,41 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
     assert (server.sizes.lane is not None) == name.startswith("lanes")
+    if server.sizes.lane is not None:
+        # A lane brings its own tokens, not its prompt's or its row's history.
+        lanes = jax.tree.leaves(server.programs.blank(4, server.sizes.lane, ()))
+        assert max(leaf.size // leaf.shape[0] for leaf in lanes) == server.sizes.lane < server.capacity
+        # Its policy reads what its rows hold, so the tokens they share are written there.
+        assert ("remembered" in server.programs.movers) == isinstance(flow.options["cache"], PagedKV)
     if name.startswith("offloaded"):
         pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
                   if leaf_name(path) in POOLED]
         assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
     if name == "states past the host's pages":
         assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
+
+
+def test_a_prompts_lanes_in_one_step_leave_its_drafter_what_a_piece_a_step_does():
+    """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths as a
+    piece of a lane a step leaves them, to a few units of the dtype they round in. A draw hardly hangs on the
+    one entry a depth makes of the state before a lane, so no flow sees that taken from anywhere else."""
+    flow, prompt = Flow("wide depths", (), target="sm90"), laned((120, 1))[0][0]
+    left = []
+    with kernels_of(flow.target):
+        for steps, options in ((1, IN_LANES), (2, {"admission": 1, "capacity": 128, "chunk": 64})):
+            server = dataclasses.replace(flow, slots=2, options={"cache": unshared(16, page_size=16),
+                                                                 **options}).opened()
+            assert (server.sizes.lane is None) == (steps == 2)
+            server.submit(prompt, 8, key=0)
+            for _ in range(steps):
+                server.step()
+            left.append({jax.tree_util.keystr(path): np.asarray(leaf.astype(jnp.float32))
+                         for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)})
+    lanes, pieces = left
+    assert lanes.keys() == pieces.keys() and any("mtp" in name for name in lanes)
+    for name, held in pieces.items():
+        width = held.shape[-1] if held.ndim > 1 else 1
+        assert_rows_near(lanes[name].reshape(-1, width), held.reshape(-1, width), name, scaled=2 ** -5)
 
 
 def test_a_step_is_handed_its_rows_counts_and_pages_once_whatever_its_layers():

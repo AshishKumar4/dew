@@ -113,7 +113,7 @@ def flow_task(kind: str) -> TextGeneration:
     rest: attention under a relative bias and each query's own sinks (`biased`), as Inkling 2's. Its weights
     lie on the host, as a load's do, so its decode scans each run of like layers (`tasks.resident`), of which
     every stack holds one."""
-    from model_support import decoder, initialized, moved
+    from model_support import decoder, initialized
     from speculative_support import longrope_drafter
 
     from dew.nn.block_draft import MarkovBlockDraft
@@ -140,7 +140,7 @@ def flow_task(kind: str) -> TextGeneration:
                                            head_dim=16, num_nextn_predict_layers=1,
                                            mixer=AttentionMixer(projected_sinks=True)),
         "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
-                                           num_nextn_predict_layers=1),
+                                           num_nextn_predict_layers=2),
         "biased": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
                                       mixer=AttentionMixer(projected_sinks=True, relative_bias=RelativeBias(
                                           rank=3, extent=5, clip=2.0)))}
@@ -150,12 +150,17 @@ def flow_task(kind: str) -> TextGeneration:
             "wide depths": {}, "sunk depths": {},
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
+    # A draw that hangs on every pair of tokens its row holds, in order, and goes back to those it drew.
+    told = {"no_repeat_ngram_size": 2, "frequency_penalty": -4.0} if kind in (
+        "wide", "wide depths") else {}
     policy = alternating() if kind == "guided" else Sampling(
-        eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0,
+        eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0, **told,
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
-    # Over more tokens than the model has prediction depths.
-    variables = moved(initialized(model, jnp.ones((1, 4), jnp.int32)), jax.random.key(1), 0.3)
-    task = TextGeneration(model, jax.device_get(variables), sampling=policy)
+    # Over more tokens than the model has prediction depths; moved on the host, as drawing each leaf on the
+    # device compiles longer than the initializer.
+    rng, drawn = np.random.default_rng(1), jax.device_get(initialized(model, jnp.ones((1, 4), jnp.int32)))
+    task = TextGeneration(model, jax.tree.map(lambda leaf: (
+        leaf + 0.3 * rng.standard_normal(leaf.shape)).astype(leaf.dtype), drawn), sampling=policy)
     return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
 
 
@@ -263,9 +268,16 @@ class Flow:
                                              **options})
 
 
-class _Free(Padding):
+class _Clocked(Padding):
+    """A server's ledger that keeps the seconds it was given of its steps, or none, and no others."""
+
+    def timed(self, step, seconds):
+        pass
+
+
+class _Free(_Clocked):
     """A server's ledger of what its padding costs, every compile free: a smaller step is paid for as rows
-    first come to it."""
+    first come to it. It keeps no clock, so its steps take what the requests alone say."""
 
     def paid(self, ran, smaller):
         return next(iter(smaller), None)
@@ -277,20 +289,14 @@ def narrowing(server: Server) -> Server:
     return server
 
 
-class _Clocked(Padding):
-    """A server's ledger that keeps the seconds it was given of its steps and no others."""
-
-    def timed(self, step, seconds):
-        pass
-
-
 def clocked(server: Server, drawing: float, prompt: float) -> Server:
-    """`server`, its steps judged by the seconds given of an iteration that only draws and of a prompt's token
-    beside it, whatever a machine's clock reads (`_Clocked`)."""
+    """`server`, its steps judged by the seconds given of an iteration that only draws and of each of a
+    prompt's tokens beside it, whatever a machine's clock reads (`_Clocked`)."""
     whole = server.sizes.whole
     server.programs.padding = _Clocked(server.programs.padding.compile_s, {
         (None, whole): drawing * server.sizes.iterations(None),
-        (AdmittedSize(1, Piece(1)), whole): drawing + prompt})
+        **{(AdmittedSize(1, Piece(tokens)), whole): drawing + prompt * tokens
+           for tokens in (1 << power for power in range(18))}})
     return server
 
 

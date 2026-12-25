@@ -35,6 +35,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct
 from jax import lax
+from jax.extend import core
 from jax.sharding import NamedSharding, PartitionSpec
 
 from dew._distributions import wellformed
@@ -1437,6 +1438,30 @@ def finish(stopping: Finishing) -> Callable[[StepState, jax.Array], Finish]:
         return Finish(ended | cut, ended)
 
     return finished
+
+
+def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *, width: int, vocab: int
+                  ) -> bool:
+    """Whether a policy's `transforms` or criteria read the tokens a row holds (`StepState.tokens`, `valid`),
+    as a penalty, a banned n-gram or a stop string does, and not its scores, its counts and its last draw
+    alone: told by a trace of them, a caller's own among them, over a row of `width` slots and `vocab`
+    scores."""
+    def drawn(state: StepState, logits: jax.Array, token: jax.Array) -> tuple[jax.Array, Finish]:
+        return chain(transforms)(state, logits), finish(stopping)(state, token)
+
+    def held() -> tuple[StepState, jax.Array, jax.Array]:
+        """What a step hands a policy of one row: its state, its scores and its draw."""
+        count = jnp.zeros(1, jnp.int32)
+        state = StepState(jnp.zeros((1, width), jnp.int32), jnp.zeros((1, width), bool), count,
+                          jnp.zeros(1, bool), jax.random.split(jax.random.key(0), 1),
+                          prompt_width=width // 2, budget=count)
+        return state, jnp.zeros((1, vocab), jnp.float32), count
+
+    program = jax.make_jaxpr(drawn)(*jax.eval_shape(held)).jaxpr
+    read = {operand for equation in program.eqns for operand in equation.invars
+            if not isinstance(operand, core.Literal)}
+    # The state's first two leaves are its tokens and which of them are real.
+    return any(slots in read for slots in program.invars[:2])
 
 
 def criterion(stopping: Finishing | Sequence[Stopping]) -> Callable[[StepState, jax.Array], jax.Array]:

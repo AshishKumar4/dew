@@ -162,6 +162,17 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   checkpoint's load is checked against: the compilation cache keeps each as JAX exports it, beside its
   executable, for the same Dew, packages, device and settings. Programs that hold your own code are traced by
   each process, as before. JAX writes an export with `flatbuffers`, which Dew now requires.
+- A server whose caller names no `admission` lays the prompts a step takes end to end in pieces of 64
+  tokens, on an attention-only model over Rime's kernels, one that drafts with its prediction depths over a
+  paged cache among them, so only a prompt's last piece is padded. It padded every prompt of a step to the
+  longest one's width. A prompt that does not fit goes on in the next step, and a server reads one a few
+  pieces a step beside rows that draw where its steps' own times say those rows lose less. Any other model's
+  prompts, padded a row each, are cut to a narrower width where that loses less.
+- Prompts that begin with one system prompt start from the state a hybrid model's recurrent layers left
+  after it. A state was kept at each prompt's own end alone, so every prompt but a repeated one computed the
+  shared part again.
+- A paged server that drafts with several prediction depths reads their keys where the pool keeps them.
+  Every step copied each row's pages for every depth but the last.
 - A prompt whose admitting step is not compiled yet waits in its slot while that step compiles behind, and the
   rows beside it draw on. They waited out the compile.
 - `Server.draft_price` times the server's own steps, and asks for an idle server. It read XLA's cost analysis,
