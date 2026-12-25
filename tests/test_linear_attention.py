@@ -30,7 +30,8 @@ from reference_error import as_given, assert_as_exact, widened, without_ynn
 from dew.nn.inputs import MixerCall
 from dew.nn.kernels import generation, recurrence as kernel
 from dew.nn.kernels.recurrence import CHUNK_SIZE
-from dew.nn.kernels.recurrence_chunk import Tiles, chunk_gated_delta_rule, xla_mainloop
+from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
+from dew.nn.kernels.recurrence_mainloop import Tiles, xla_mainloop
 from dew.nn.linear import KEY_STEP, STEP, GatedDeltaNet, recurrent_gated_delta_rule
 from dew.nn.mixers.mamba2 import SSD
 from dew.nn.precision import l2norm
@@ -67,7 +68,7 @@ def decode_operands(rng, rows: int, heads: int, width: int, held=jnp.float32):
 
 
 def portable(query, key, value, g, beta, state=None, starts=None, chunk: int = CHUNK_SIZE):
-    """The gated rule on the portable math (`recurrence_chunk.xla_mainloop`), the port of
+    """The gated rule on the portable math (`recurrence_mainloop.xla_mainloop`), the port of
     `torch_chunk_gated_delta_rule` a GPU does not run: it runs fla's kernels, held to fla's numbers
     (tests/test_fla_gdn.py). A decay a key dimension's `[..., K]`, a head's as given."""
     if g.ndim == 4 and g.shape[-1] == 1:

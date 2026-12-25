@@ -13,7 +13,7 @@ import pytest
 from fla_gdn_support import fla_prefix
 from reference_error import with_gradients
 
-from dew.nn.kernels import fla_gdn, recurrence_chunk
+from dew.nn.kernels import fla_gdn, recurrence_chunk, recurrence_mainloop
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 
 CHUNKED = 64
@@ -304,12 +304,12 @@ def fla_run(script: str, given: dict, *arguments: str) -> dict:
 
 
 def math(q, k, v, g, beta, h0, starts=None):
-    """The portable rule (`recurrence_chunk.xla_mainloop`), value heads reading their key head, a decay per
+    """The portable rule (`recurrence_mainloop.xla_mainloop`), value heads reading their key head, a decay per
     head `[B, T, H]` or per key dimension `[B, T, H, K]`, a row's packed documents starting at `starts`
     (`[B, T]`), as the port runs them."""
     starts = None if starts is None else jnp.asarray(starts)
-    tiles = recurrence_chunk.Tiles(CHUNK_SIZE)
-    return recurrence_chunk.xla_mainloop(tiles, q, k, v, g, beta, h0, starts, scale=k.shape[-1] ** -0.5,
+    tiles = recurrence_mainloop.Tiles(CHUNK_SIZE)
+    return recurrence_mainloop.xla_mainloop(tiles, q, k, v, g, beta, h0, starts, scale=k.shape[-1] ** -0.5,
                                          delta=True)
 
 

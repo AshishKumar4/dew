@@ -1245,7 +1245,7 @@ The templates compute by their derived forms where the declarations state the wa
 derived one replaced is deleted with it, check 1 holding the derived forms to XLA's reference:
 
 - The recurrence. The plain-JAX path runs `derive_scan`'s chunk forms with their carry split
-  (`recurrence_chunk.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
+  (`recurrence_mainloop.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
   token update's replay (reverse mode the forms' `backward`, forward mode and every higher order their
   `replay`, below; never the forms' own derivative), its
   carries typed as every operand varies, each span's decay sum its own within a segment that ends at a token

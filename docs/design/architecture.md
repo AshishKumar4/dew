@@ -144,7 +144,7 @@ A template's algebra is derived from a declaration of what the operation compute
 *Where it lives: `dew.algebra.derive` (`Reduction`, `derive`), `dew.algebra.scan` (`Scan`, `derive_scan`),
 `dew.algebra.carry`, `dew.algebra.forms` (`Derived`, `derived`), `dew.algebra.cost` (`work`, `fused`,
 `walk`), `dew._rime.facts` (`Work`, `walked`),
-`recurrence_chunk.xla_mainloop`.*
+`recurrence_mainloop.xla_mainloop`.*
 
 ## Lowering to machine code
 
