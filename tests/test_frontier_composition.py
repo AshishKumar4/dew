@@ -490,6 +490,70 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
                for direction in ("fwd", "delta", "bwd")), kernels
 
 
+def test_a_qsa_decoders_step_states_its_attentions_work_at_the_keys_its_selection_keeps():
+    """A bf16 decoder of one QSA attention layer, its training step lowered for a B300 (sm103): each of
+    Rime's attention launches states its work (`common.Work`, which MFU's FLOP count reads) bounded at the
+    keys its selection lets a query read, its kept windows' and its unfinished prefix's (`QSA.kept_keys`, its
+    bits' `KeyBits.reads`), of those its causality leaves it (`KeySpans.reached`); never every pair of the
+    square, which its static mask, full over spans, leaves it, eight times its work at a release's budget."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.qsa import QSA as Spec
+    from dew.training import MeshSpec
+
+    keys, batch = 256, 4
+    attention = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": QSA}}}
+    model = CausalTransformer(**{**SHAPE, "max_seq_len": keys, "dtype": "bfloat16"}, num_layers=1,
+                              layer_types=("full_attention",), kinds=attention)
+    lowered = lowered_step(model, "sm103", 1, MeshSpec(), keys)
+    attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
+    stated = {direction: {call.flops for call in attending if f'direction = "{direction}"' in call.config}
+              for direction in ("forward", "backward")}
+    kept = Spec(**QSA).kept_keys
+    # Two FLOPs a multiply-add over each row's (its batch's and heads') reached pairs; the forward one product
+    # at the queries' width and one at the values', the backward two of each and the scores it recomputes.
+    width = SHAPE["head_dim"]
+    pairs = 2.0 * batch * SHAPE["num_heads"] * sum(min(query + 1, kept) for query in range(keys))
+    assert stated == {"forward": {pairs * 2 * width}, "backward": {pairs * 5 * width}}, (stated, pairs, kept)
+
+
+@pytest.mark.parametrize(("window", "sinks"), [(None, False), (64, False), (64, True)],
+                         ids=["documents", "window", "window and sinks"])
+def test_a_causal_call_over_spans_states_its_launches_work_within_its_causality_and_window(window, sinks):
+    """A causal bf16 attention call whose spans narrow its keys (packed documents, a sliding window) on
+    Rime's launches for a B300 (sm103), forward and back: each launch states its work (`common.Work`, which
+    MFU's FLOP count reads) within the call's causality and window (`KeySpans.reached` and `reads`), which
+    its static mask, full over spans, does not state; never every pair of the square, twice a causal call's
+    work and `S / W` times a windowed one's. A call with sinks takes its delta's products form, which
+    recomputes the scores and `dP` over the same pairs."""
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    batch, length, heads, width = 2, 256, 4, 64
+    narrowed = {"sliding_window": window} if window is not None else {}
+
+    def attended(query, key, value, documents, logits):
+        given = narrowed or {"segment_ids": documents}
+        out = scaled_dot_product_attention(query, key, value, implementation="rime", causal=True,
+                                           sinks=logits if sinks else None, **given)
+        return jnp.sum(out.astype(jnp.float32))
+
+    operands = [jax.ShapeDtypeStruct((batch, length, heads, width), jnp.bfloat16)] * 3
+    documents = jax.ShapeDtypeStruct((batch, length), jnp.int32)
+    logits = jax.ShapeDtypeStruct((heads,), jnp.float32)
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        lowered = jax.jit(jax.grad(attended, argnums=(0, 1, 2))).lower(*operands, documents, logits)
+    attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
+    stated = {direction: {call.flops for call in attending if f'direction = "{direction}"' in call.config}
+              for direction in ("forward", "delta", "backward")}
+    # Two FLOPs a multiply-add over each row's (its batch's and heads') pairs within its causality and
+    # window; the forward one product at the queries' width and one at the values', the backward two of each
+    # and the scores it recomputes; the delta's output form none, its products form the forward's again.
+    pairs = 2.0 * batch * heads * sum(min(query + 1, window or length) for query in range(length))
+    assert stated == {"forward": {pairs * 2 * width}, "delta": {pairs * 2 * width if sinks else 0.0},
+                      "backward": {pairs * 5 * width}}, (stated, pairs)
+
+
 def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():
     """A bf16 decoder of one QSA attention layer at a release's widths (heads 256 wide, a quarter
     turned; four 128-wide indexer heads keeping 2048 keys a query in blocks of four), its training step over

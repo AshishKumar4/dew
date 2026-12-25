@@ -81,6 +81,13 @@ class Statics(NamedTuple):
     queries_normed: bool = False
     key_rope: tuple[str, str] | None = None
     accurate: bool = False
+    reads: int | None = None
+    """The most keys any query sees where its spans state one (`KeySpans.reads`), its launches' stated
+    work's bound."""
+    reached: tuple[int, int] = (-1, -1)
+    """The keys left and right of its own a query reaches beside its spans (`KeySpans.reached`: its static
+    causality and window, which its static mask, full over spans, does not state), its launches' stated
+    work's bound."""
 
 
 class Parts(NamedTuple):
@@ -163,7 +170,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if gate is None else (gate.activation, float(gate.scale)),
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
-                      None if key_angles is None else key_rope, generation.numerics().forms == "accurate")
+                      None if key_angles is None else key_rope, generation.numerics().forms == "accurate",
+                      spans.reads, spans.reached)
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -204,7 +212,7 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
         spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
         dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
         gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-        accurate=statics.accurate)
+        accurate=statics.accurate, reads=statics.reads, reached=statics.reached)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -273,7 +281,7 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
-             "accurate": statics.accurate}
+             "accurate": statics.accurate, "reads": statics.reads, "reached": statics.reached}
     gated = parts.gate(statics, gate)
     # A row a sink dominates holds a `dP - D` all but zero, which the output's rounding would swamp: its `D`
     # is its keys' weights' (the products form), as a dropping call's is.
