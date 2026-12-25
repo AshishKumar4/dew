@@ -12,7 +12,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
-- Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19914, 19956, 19967, 19980, 20007]
 - P0 findings. [16706, 20045, 20046, 20063]
@@ -23,6 +22,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
+- The JAX fork, releases and installs. [15342, 15345, 3569, 4092, 16578, 16580, 19946]
 - P1 findings. [19588, 19665, 19759, 19773, 19868, 20044, 20181, 20191, 20250]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084]
@@ -33,7 +33,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
 - P2 findings. [17163, 17164]
-- Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15464]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
 
@@ -93,8 +92,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [16588]
 - Final post18 native wheels and Python correction. [19945]
-- The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - P1 findings. [19771, 20142, 20144, 20167, 20184]
-- Dew's CI, test cache and compile-ahead tests. [11756, 5670, 14356]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
+- Dew's CI, test cache and compile-ahead tests. [11756, 14356]
