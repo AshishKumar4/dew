@@ -1797,6 +1797,26 @@ def _write_sleeper(script: Path, pid_file: Path, *, burn: float = 0.0) -> None:
     )
 
 
+def test_a_shards_task_compiles_into_the_programs_its_host_laid_for_it(tmp_path):
+    """A task whose host laid it a directory of programs keeps its own there, and one with none its process's
+    ordinary place."""
+    import os
+    import subprocess
+
+    repo, temp = tmp_path / "dew", tmp_path / "temp"
+    (repo / "tools/armada").mkdir(parents=True)
+    (repo / "tools/armada/ci.py").write_text("import os\nprint(os.environ.get('DEW_XLA_CACHE_ROOT'))\n")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "a tree"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *command], cwd=repo, check=True)
+    laid = temp / "task-0/programs"
+    laid.mkdir(parents=True)
+    ran = load("shard_task", "tools/armada").run_shard(
+        base_repo=repo, input_sha="HEAD", shard_id=3, mainline="", runner_tmp=temp, workers=2, cpu_class="c",
+        tasks=[{"idx": idx, "name": "a", "python": "3.12", "tests": "tests/test_a.py"} for idx in range(2)],
+        base_env={name: value for name, value in os.environ.items() if name != "DEW_XLA_CACHE_ROOT"})
+    assert [ran[idx]["tail"].split()[-1] for idx in "01"] == [str(laid), "None"]
+
+
 def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept(tmp_path):
     """A GitHub shard runs its tasks as tools/armada/shard_task.py runs each: a finished task keeps its exit,
     output, and CPU; a SIGKILL-terminated task preserves negative signal exit `-9` for OOM receipt detection;

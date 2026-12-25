@@ -555,6 +555,9 @@ def _run_one_shard_task(
             # with no record of a runner's green, the next train ran the row again, none of its inputs changed.
             "DEW_RAN": str(task_art / "ran"),
         }
+        if (programs := task_root / "programs").is_dir():
+            # Its host laid here the programs that its file's earlier runs compiled, and keeps what it uses.
+            env["DEW_XLA_CACHE_ROOT"] = str(programs)
         cmd = [
             "python3",
             "tools/armada/ci.py",
