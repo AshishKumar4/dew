@@ -1098,6 +1098,30 @@ def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_stor
     assert outside == apart == 0 < min(over), (outside, apart, over)
 
 
+def test_a_decode_within_a_trainers_scope_lays_out_its_store_by_its_own_layout():
+    """A decode's copy of a state on its layers (`TextGeneration.placed`, an in-fit preview's over a DiLoCo
+    run's state) within a trainer's scope stacks none of its runs: its store laid out by the decode's own
+    layout (`decoder_stages.decoding`), not by the trainer's default stacking of its state (the default's
+    train review: such a preview stacked a whole copy of the weights)."""
+    import optax
+
+    from dew.inference import TextGeneration
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.sampling import Sampling
+    from dew.training import Trainer
+    from dew.training.distributed import trainer_scope
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1)
+    variables = model.init(jax.random.key(0), jnp.ones((2, SEQ_LEN), jnp.int32))
+    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec())
+    with trainer_scope(trainer):
+        placed = TextGeneration(model, variables, sampling=Sampling(temperature=0.0)).placed
+    names = {key.key for path, _ in jax.tree_util.tree_leaves_with_path(placed) for key in path
+             if isinstance(key, jax.tree_util.DictKey)}
+    assert "stages" not in names and {f"layers_{index}" for index in range(4)} <= names, sorted(names)
+
+
 def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_back_by_layer(tmp_path):
     """A run under a trainer's default scan, its step's state holding its runs stacked
     (`decoder_stages.stored_scanned`), resumes a checkpoint a run saved on its layers (an unrolled run's, as

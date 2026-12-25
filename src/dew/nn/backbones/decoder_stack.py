@@ -559,6 +559,13 @@ class Loop:
     (`dew.training.startup.computation_differs`)."""
 
     @property
+    def planned_read(self) -> bool:
+        """Whether its block's read in a training step is its plan's to choose (`gathered` unstated, False):
+        gathered once where the copy fits (`dew.training.planning.FitSearch.gathered_copy`), else where it
+        lies, by its stored layers either way."""
+        return self.gathered is False
+
+    @property
     def checkpoints(self) -> bool:
         """Whether a training step recomputes each pass whole (`spanned.recomputed_pass`): its `remat` says
         so, or an `auto` one's resolution (`planned_remat`) does."""

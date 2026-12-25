@@ -75,11 +75,8 @@ def trained() -> Iterator[None]:
     runs them apart, stacking none in its steps. A run's config names no other form
     (`dew.config.Diagnostics`); the unrolled loop a caller names (`generation.chosen(layer_scan="plain")`)
     is a check's reference arm alone."""
-    token = TRAINED.set(True)
-    try:
+    with _records.scoped(TRAINED, True):
         yield
-    finally:
-        TRAINED.reset(token)
 
 
 def stored_scanned(decoder: CausalTransformer) -> bool:
@@ -94,7 +91,7 @@ def stored_scanned(decoder: CausalTransformer) -> bool:
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    return TRAINED.get() and not (decoder.loop is not None and decoder.loop.gathered is False)
+    return TRAINED.get() and not (decoder.loop is not None and decoder.loop.planned_read)
 
 
 def scanned(decoder: CausalTransformer | None = None) -> bool:
@@ -192,8 +189,11 @@ def decoding(model: nn.Module, layout: Stacking | None = None) -> Iterator[None]
     from dew.nn.kernels import generation
 
     layout = stacking(model) if layout is None else layout
+    # A decode lays out its store by its own layout alone, within a trainer's programs too (an in-fit
+    # preview's): a trainer's default stacking (`TRAINED`) is how its state is stored, which no decode's
+    # copy of it follows (the default's train review: a preview over a state on its layers stacked a copy).
     with (generation.chosen(layer_scan="scanned") if layout.layers else contextlib.nullcontext(),
-          _records.scoped(DECODED, layout.depths)):
+          _records.scoped(DECODED, layout.depths), _records.scoped(TRAINED, False)):
         yield
 
 

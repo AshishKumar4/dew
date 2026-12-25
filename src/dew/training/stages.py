@@ -630,7 +630,7 @@ def gathering_planned(objective, variables) -> bool:
 
     looped = objective.looped(variables)
     decoder = None if looped is None else looped[0]
-    return isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.gathered is False
+    return isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.planned_read
 
 
 def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local: StageLocal, *,
