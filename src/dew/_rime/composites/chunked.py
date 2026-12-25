@@ -126,8 +126,9 @@ def _queried(gc, readout: str):
 
 def _read(readout: str, ranks: int):
     """Whether a chunk's token `i` reads token `j`'s write, `[C, C]`: `j <= i` after its update, `j < i`
-    before it, `j / R < i / R` apart from its group's."""
-    i, j = np.arange(CHUNK)[:, None], np.arange(CHUNK)[None, :]
+    before it, `j / R < i / R` apart from its group's. Formed of iotas in the trace that reads it, as the
+    dense table is (`dense_table`): no constant a decomposition closes over."""
+    i, j = (lax.broadcasted_iota(jnp.int32, (CHUNK, CHUNK), axis) for axis in (0, 1))
     return {"after": j <= i, "before": j < i, "apart": j // ranks < i // ranks}[readout]
 
 
@@ -137,7 +138,7 @@ def _decays(gc, documents, *, per_key: bool, readout: str = "after", ranks: int 
     the cumulative exponents a chunk's, `gq` the queries' (`_queried`)."""
     g, gq = jnp.moveaxis(gc, 2, 3), jnp.moveaxis(_queried(gc, readout), 2, 3)
     relative = gq[..., :, None, :] - g[..., None, :, :] if per_key else gq[..., :, None] - g[..., None, :]
-    read = jnp.asarray(_read(readout, ranks))
+    read = _read(readout, ranks)
     read = read[..., None] if per_key else read
     one = (documents[..., :, None] == documents[..., None, :])[:, :, None]
     read = read & (one[..., None] if per_key else one)
