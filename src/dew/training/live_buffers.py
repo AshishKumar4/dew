@@ -34,7 +34,7 @@ import functools
 import itertools
 import json
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, TypedDict
 
 import jax
 from jax._src import ad_checkpoint
@@ -192,6 +192,66 @@ def _rime_compiled(executable: jax.stages.Compiled) -> bool:
     return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
 
 
+class _PlannedTensor(TypedDict):
+    """A tensor of a Rime memory plan (`rime.plan`, format 1), as `RimePlan` reads it."""
+
+    bytes: int
+    shape: list[int]
+    dtype: str
+    kind: str
+    number: int | None
+    first: int
+    last: int
+    storage: int
+    name: str | None
+    names: list[str]
+    source: str | None
+
+
+class _PlannedStep(TypedDict):
+    """A step of a Rime memory plan: its kind (a kernel's, a library call's), the tensors it reads and those
+    it writes, its results then its scratch."""
+
+    kind: str
+    reads: list[int]
+    writes: list[int]
+
+
+class _PlannedLoop(TypedDict):
+    """A loop of a Rime memory plan: its first and last steps and the state tensors it writes a row a turn."""
+
+    start: int
+    end: int
+    stacked: list[int]
+
+
+class _Plan(TypedDict):
+    """A Rime memory plan (`rime.plan`, format 1): its temporaries' reservation, steps, tensors and loops."""
+
+    format: int
+    temporary_bytes: int
+    steps: list[_PlannedStep]
+    tensors: list[_PlannedTensor]
+    loops: list[_PlannedLoop]
+
+
+class _Described(TypedDict):
+    """`LiveBuffer`'s fields of a planned tensor (`RimePlan.described`)."""
+
+    bytes: int
+    shape: tuple[int, ...]
+    dtype: str
+    kind: str
+    instruction: str
+    op_name: str
+    source: str
+    names: tuple[str, ...]
+    parameter: int | None
+    role: str
+    dims: tuple[None, ...]
+    stack: tuple[int, int] | None
+
+
 class RimePlan:
     """A compile of Rime's PJRT plugin read as `Assignment` reads XLA's (`assignment_of`): its memory plan
     (`rime.plan`, read off the executable Rime serializes), each tensor one memory over one flat order of
@@ -205,9 +265,9 @@ class RimePlan:
     provenance it states none of (`LiveBuffer.dims`: each None), so no buffer of it scales with a
     microbatch's rows by what made it."""
 
-    def __init__(self, plan: Mapping[str, Any]):
-        self.tensors: Sequence[Mapping[str, Any]] = plan["tensors"]
-        self.steps: Sequence[Mapping[str, Any]] = plan["steps"]
+    def __init__(self, plan: _Plan):
+        self.tensors = plan["tensors"]
+        self.steps = plan["steps"]
         self.reserved: int = plan["temporary_bytes"]
         self.buffers = self.tensors
         # Each stack's loop and its place among the loop's stacks (`LiveBuffer.stack`).
@@ -229,7 +289,7 @@ class RimePlan:
         read = RimePlan(json.loads(rime.plan(serialized)))
         return read if read.buffers else None
 
-    def described(self, index: int) -> dict[str, Any]:
+    def described(self, index: int) -> _Described:
         """`LiveBuffer`'s fields of tensor `index`: a library call's scratch a temporary of the role
         `workspace`, which a recomputation frees none of."""
         tensor = self.tensors[index]
