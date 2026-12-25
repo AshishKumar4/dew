@@ -140,11 +140,20 @@ def absl_flags_parsed() -> None:
         flags.FLAGS.mark_as_parsed()
 
 
-def started_worker(*index: int) -> None:
-    """A Grain worker's start (`worker_init_fn`): Abseil's flags parsed (`absl_flags_parsed`), and its end
-    tied to its parent's (`dies_with_parent`)."""
+READERS = 1
+"""The processes reading a loader's records on this host beside one another: a Grain worker's count of its
+pool (`started_worker`), one in a process that reads its records itself. What a read's per-process holdings
+are shared by (`dew.data.sources.files._HeldTables`)."""
+
+
+def started_worker(index: int, count: int) -> None:
+    """A Grain worker's start (`worker_init_fn`, handed its index and its pool's `count`): Abseil's flags
+    parsed (`absl_flags_parsed`), the readers beside it (`READERS`), and its end tied to its parent's
+    (`dies_with_parent`)."""
+    global READERS
     absl_flags_parsed()
-    dies_with_parent(*index)
+    READERS = count
+    dies_with_parent(index, count)
 
 
 def dies_with_parent(*_: int) -> None:
@@ -155,7 +164,7 @@ def dies_with_parent(*_: int) -> None:
     left its workers reading into a queue no one empties: 81 of them on one host, 47 GB between
     them, a day later. A spawned worker holds its parent's sentinel, a pipe only the parent
     writes, which reads as ended once the parent has exited; a thread waits on it and ends the
-    worker. Grain hands a worker its index and their count, which it reads none of."""
+    worker. Grain hands a worker its index and their count, which `started_worker` reads."""
     import multiprocessing.connection
     import os
     import threading
