@@ -588,7 +588,7 @@ def test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse
     from armada_support import apart
 
     _, stored, _ = cache_worker
-    # Outer strict Modal worker `DEW_CPU_CLASSES` must be cleared by `apart`/`loaded` so nested
+    # An outer strict worker's `DEW_CPU_CLASSES` must be cleared by `apart`/`loaded` so nested
     # `cached_checkout` tests faking GenuineIntel-6-143 do not inherit an AMD worker's class filter.
     monkeypatch.setenv("DEW_CPU_CLASSES", "AuthenticAMD-25-1")
     apart(monkeypatch)
