@@ -101,7 +101,8 @@ def _attending(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpa
     mask, held = rime_spans(spans)
     out = composites.attention_surface(query_codes, key_codes, value_codes, scale=1.0, mask=mask, spans=held,
                                        bias=scored.bias, softcap=scored.softcap, query_scales=query_scale,
-                                       key_scales=key_scale, rounds=BOUND)[0]
+                                       key_scales=key_scale, rounds=BOUND, reads=spans.reads,
+                                       reached=spans.reached)[0]
     return (out * columns).astype(query.dtype)
 
 

@@ -137,25 +137,34 @@ def mode_served_refusals(args) -> dict:
     return {"scoring": scoring, "compiled": compiled.count, "refused": refused}
 
 
-def mode_served_kept_parts(args) -> dict:
-    """A server keeping one part over weights both processes hold (`KeptParts.pooled`), each process asking
-    over its states in its own order, so a pass finds one process's part held and the other's not: they fill
-    and continue together, each process's answers beside a server keeping none's (row 19871)."""
+def _pooled_task(budget):
+    """`test_decision_serving`'s task under `budget`, its weights held whole on every process's devices."""
     from dataclasses import replace
 
     import jax
-    from test_decision_serving import ANOTHER, TICKET, _numbers, _task, asked_one
+    from test_decision_serving import _task
 
     from dew.batch import unboxed
-    from dew.decision.task import Budget
-    from dew.inference.scoring import ScoringServer
     from dew.training import MeshSpec
 
     mesh = MeshSpec(fsdp=jax.device_count()).build()
     pooled = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    task = replace(_task(seed=0), budget=Budget(options=4, lengths=1, counts=("most",)))
-    task = replace(task, variables=jax.tree.map(lambda leaf: jax.make_array_from_callback(
+    task = replace(_task(seed=0), budget=budget)
+    return replace(task, variables=jax.tree.map(lambda leaf: jax.make_array_from_callback(
         np.shape(leaf), pooled, lambda index: np.asarray(leaf)[index]), unboxed(task.variables)))
+
+
+def mode_served_kept_parts(args) -> dict:
+    """A server keeping one part over weights both processes hold (`KeptParts.pooled`), each process asking
+    over its states in its own order, so a pass finds one process's part held and the other's not: they fill
+    and continue together, each process's answers beside a server keeping none's (row 19871)."""
+    import jax
+    from test_decision_serving import ANOTHER, TICKET, _numbers, asked_one
+
+    from dew.decision.task import Budget
+    from dew.inference.scoring import ScoringServer
+
+    task = _pooled_task(Budget(options=4, lengths=1, counts=("most",)))
     asks = [(TICKET, "team"), (TICKET, "urgent"), (ANOTHER, "team")]
     order = asks if jax.process_index() == 0 else asks[::-1]
     kept, plain = ScoringServer(*task.scoring(kept_parts=1)), ScoringServer(*task.scoring())
@@ -163,6 +172,29 @@ def mode_served_kept_parts(args) -> dict:
     return {"computed": [computed for _, computed in answers],
             "numbers": [_numbers([answer]) for answer, _ in answers],
             "alone": [_numbers([asked_one(plain, state, name)[0]]) for state, name in order]}
+
+
+def mode_served_kept_warm(args) -> dict:
+    """A server keeping parts over weights both processes hold, each process's request over a part of its own
+    pass length (a state past a quarter window, one within it) and a question of its own width (three
+    options, two), warmed ahead (`compile_waiting`), then served: the programs its pass compiles as it runs
+    (row 19939)."""
+    import jax
+    from test_decision_serving import ANOTHER, TICKET, WIRE
+
+    from dew.decision.task import Budget
+    from dew.inference.scoring import ScoringServer
+    from dew.telemetry.compiles import Compiles
+
+    task = _pooled_task(Budget(options=None, lengths=2, counts=("most",)))
+    state, name = (" ".join([TICKET] * 3), "team") if jax.process_index() == 0 else (ANOTHER, "urgent")
+    server = ScoringServer(*task.scoring(kept_parts=1))
+    future = server.submit({"state": state, "questions": {name: WIRE[name]}})
+    server.compile_waiting()
+    with Compiles(None) as compiles:
+        server.run()
+    return {"compiled": [program.name for program in compiles.programs if program.kind == "compiled"],
+            "answered": bool(future.result())}
 
 
 def served_run(records: list) -> tuple:
@@ -246,7 +278,8 @@ def mode_served_step_failure(args) -> dict:
 MODES: dict[str, Callable[..., dict]] = {"served_refusals": mode_served_refusals,
                                          "served_rollout": mode_served_rollout,
                                          "served_step_failure": mode_served_step_failure,
-                                         "served_kept_parts": mode_served_kept_parts}
+                                         "served_kept_parts": mode_served_kept_parts,
+                                         "served_kept_warm": mode_served_kept_warm}
 
 
 if __name__ == "__main__":

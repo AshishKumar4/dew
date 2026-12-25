@@ -9,6 +9,7 @@ tree, the logits, the decode path, the loss and the gradients to the plain
 loop's, with the largest observed difference written beside each bound.
 """
 
+import contextlib
 import functools
 import json
 from pathlib import Path
@@ -27,7 +28,6 @@ from reference_error import (
     as_given,
     assert_as_exact,
     dew_path,
-    seeds_for,
     widened,
     without_ynn,
 )
@@ -687,7 +687,7 @@ def test_a_pipelines_boxed_parameters_train_as_its_unboxed_ones(explicit):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8}
+PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8, "depth": 16}
 """Each pipeline cell's declared draws of token rows for check 1 against its plain step's (`assert_as_exact`),
 sized by `seeds_for` paired with the plain step on the CPU, which every lane keeps for float64."""
 
@@ -764,6 +764,28 @@ def test_a_pipeline_whose_rows_no_axis_splits_computes_the_whole_stacks_step(spe
                     truth_fn=stepped_twin(model, variables, 16))
 
 
+LIGHTNING_STACK = {"layer_types": ("lightning",) * 4, "kinds": {"lightning": {"mixer": {
+    "class": "lightning_attention", "fields": {"num_hidden_layers": 4, "block_size": 4}}}}}
+"""Four of MiniMax's lightning layers, each computing its heads' rates by its place in the stack
+(`MixerBase.reads_depth`)."""
+
+
+@mesh_lane
+def test_a_pipeline_of_layers_reading_their_depth_trains_the_loss_of_the_plain_loop():
+    """Two stages of two lightning layers over four microbatches, each layer reading its place in the stack
+    (`LayerInputs.depth`, one index a layer every row shares, `[1, 1, layers]`), which every microbatch takes
+    whole (`sharding.layered_parts`), where cutting it by rows reshaped its one row into four microbatches'
+    and the trace raised (the train review of layer_scan's head); its loss and gradients on par with the
+    plain loop's against its float64 twin (check 1), each stage's layers reading their own places."""
+    model = tiny(max_seq_len=16, **LIGHTNING_STACK)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
+    objective = LMObjective(model, 16)
+    assert_as_exact(stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=4),
+                    dew_path(stepped(objective, variables, MeshSpec(fsdp=4))),
+                    token_rows_draw(PIPELINED_ROWS, 17, 0xDE9), "a pipeline of layers reading their depth",
+                    seeds=PIPELINE_SEEDS["depth"], truth_fn=stepped_twin(model, variables, 16))
+
+
 GLM5_SCAN_SEEDS = 8
 """GLM-5-Next's scanned forward's declared draws of tokens for check 1 against the unrolled one's, sized by
 `seeds_for` paired with the unrolled forward on the CPU."""
@@ -774,6 +796,11 @@ FUSED_DELTA_STACK = {"layer_types": ("linear_attention",) * 4, "kinds": {
         "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4, "fused_in_proj": True}}}}}
 """Four gated delta nets on Qwen3-Next's fused projections at a tiny width: no attention layer, whose query a
 rule giving the heads the stage axis places on it, which a stage's vmap refuses."""
+
+PIPED_DELTA_SEEDS = 512
+"""The piped delta nets' declared draws of token rows for check 1 against the plain step's, sized by
+`seeds_for` paired with the plain step on the CPU (its sizing, run at each call, was three quarters of the
+test's time)."""
 
 
 @pytest.mark.mesh(devices=4)
@@ -795,10 +822,7 @@ def test_a_pipeline_of_delta_nets_split_over_the_sequence_leaves_the_stage_axis_
     truth = stepped_twin(model, variables, 16)
     label = "delta nets piped over the sequence"
     with nn.logical_axis_rules((("activation_heads", "stage"), *DEFAULT_RULES)):
-        # The draws its paired verdict needs, sized as it judges them (`seeds_for`): the fewest a site takes
-        # left it Inconclusive under jax 0.12.1's schedule of the pipeline.
-        seeds = seeds_for(plain, draw, label, truth_fn=truth, dew_fn=piped)
-        assert_as_exact(piped, plain, draw, label, seeds=seeds, truth_fn=truth)
+        assert_as_exact(piped, plain, draw, label, seeds=PIPED_DELTA_SEEDS, truth_fn=truth)
 
 
 @pytest.mark.usefixtures("scanned_stacks")
@@ -993,3 +1017,170 @@ def test_a_scanned_stack_under_a_scoped_capture_of_a_method_keeps_its_non_array_
     assert layers == [f"layers_{index}" for index in range(4)], layers
     for index in range(4):
         assert not isinstance(kept[f"layers_{index}"]["mlp"]["_activation"][0], jax.Array)
+
+
+STORES = ("stacked", "diloco", "whole")
+"""The stores a trainer keeps its state in: its runs stacked by default (`decoder_stages.trained`), and on
+its layers in a DiLoCo run (its groups' copies stack apart) and one keeping every layer whole
+(`Layout(stage_local=False)`)."""
+
+
+def _advanced(store: str) -> dict:
+    """The fields of a `TrainerAdvanced` keeping its state in `store` (`STORES`)."""
+    from dew.training import DiLoCo
+
+    return {"stacked": {}, "diloco": {"diloco": DiLoCo(every=2)},
+            "whole": {"layout": Layout(stage_local=False)}}[store]
+
+
+@pytest.mark.parametrize("store", STORES)
+def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_stacked(store):
+    """A trainer's state stores its decoder's runs of like layers stacked as their scan reads them where
+    nothing names a layer scan (`decoder_stages.trained`), and its step scans them where they lie so
+    (`decoder_stages.scanned`): it loops over its layers as a step naming the scan does, where the unrolled
+    reference arm's loops over none. A state its run keeps on its layers (`STORES`) steps as the reference
+    arm does, stacking none of its layers in its step (the default's head review: each step stacked them
+    all, a 4-layer 2048-wide step's temporaries 575 MB against 284 MB stored stacked). A run's config naming
+    the unrolled loop is refused (`dew.config.Diagnostics`)."""
+    import optax
+    from model_support import stacked
+
+    from dew.config import Diagnostics
+    from dew.kernels import Kernels
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.training import Trainer, TrainerAdvanced
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1)
+    batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
+
+    def compiled(scope: bool | None = None) -> tuple[int, bool]:
+        trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0),
+                          mesh=MeshSpec(), advanced=TrainerAdvanced(**_advanced(store)))
+        trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+        with contextlib.nullcontext() if scope is None else stacked(scope):
+            state = trainer._as_step(trainer.initial_state())
+            trainer.compile(state, batch)
+        return trainer.executable.as_text().count(" while("), "stages" in state.variables["params"]
+
+    (default, held), (reference, laid) = compiled(), compiled(scope=False)
+    if store == "stacked":
+        (named, stacks) = compiled(scope=True)
+        assert default > reference < named and held and stacks and not laid, (default, named, reference)
+    else:
+        assert default == reference and not held and not laid, (default, reference)
+    with pytest.raises(ValueError):
+        Diagnostics(kernels=Kernels(layer_scan="plain"))
+
+
+def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_store():
+    """A run sampling its rollouts from its state (`TrainerAdvanced.rollout`) keeps it on its layers, where
+    a decode's scan of a stacked store copies every layer out of it for a kernel XLA has no FFI handler for
+    (row 19991; the default's head review: its sampler read the trainer's stacked state). Within a trainer's
+    scope a call follows the store it is bound to (`decoder_stages.scanned`): a store on its layers runs them
+    apart, as outside it, and one stacked by stage or banked by run (`dew.inference.banks`) scans them."""
+    import optax
+    from model_support import stacked as scanned_named
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.rl import GRPOObjective, RolloutScheduler
+    from dew.sampling import Sampling
+    from dew.training import Trainer, TrainerAdvanced
+    from dew.training.distributed import trainer_scope
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1)
+    objective = GRPOObjective(model, SEQ_LEN)
+    rollout = RolloutScheduler.sampled(objective, lambda text, record: float(len(text)), groups=2,
+                                       max_new_tokens=4, sampling=Sampling(temperature=1.0))
+
+    def stacks(given) -> bool:
+        policy = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
+                         advanced=TrainerAdvanced(rollout=given))
+        policy.device_mesh = MeshSpec().build(jax.devices()[:1])
+        params = policy._as_step(policy.initial_state()).variables["params"]
+        return any(key.key == "stages" for path, _ in jax.tree_util.tree_leaves_with_path(params)
+                   for key in path if isinstance(key, jax.tree_util.DictKey))
+
+    assert stacks(None) and not stacks(rollout)
+
+    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec())
+    trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+    tokens = jnp.ones((2, SEQ_LEN), jnp.int32)
+    variables = model.init(jax.random.key(0), tokens)
+    stacked = trainer._as_step(trainer.initial_state()).variables
+    with scanned_named(scanned=True):  # banked by run as a scan plans them (`HeldBanks.place`), read unnamed
+        banked = HeldBanks(variables).place(model)
+
+    def scans(store) -> int:
+        return str(jax.make_jaxpr(lambda held: model.apply(held, tokens))(store)).count("scan[")
+
+    outside = scans(variables)
+    with trainer_scope(trainer):
+        apart, over = scans(variables), [scans({"params": stacked["params"]}), scans(banked)]
+    assert outside == apart == 0 < min(over), (outside, apart, over)
+
+
+def test_a_decode_within_a_trainers_scope_lays_out_its_store_by_its_own_layout():
+    """A decode's copy of a state on its layers (`TextGeneration.placed`, an in-fit preview's over a DiLoCo
+    run's state) within a trainer's scope stacks none of its runs: its store laid out by the decode's own
+    layout (`decoder_stages.decoding`), not by the trainer's default stacking of its state (the default's
+    train review: such a preview stacked a whole copy of the weights)."""
+    import optax
+
+    from dew.inference import TextGeneration
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.sampling import Sampling
+    from dew.training import Trainer
+    from dew.training.distributed import trainer_scope
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1)
+    variables = model.init(jax.random.key(0), jnp.ones((2, SEQ_LEN), jnp.int32))
+    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec())
+    with trainer_scope(trainer):
+        placed = TextGeneration(model, variables, sampling=Sampling(temperature=0.0)).placed
+    names = {key.key for path, _ in jax.tree_util.tree_leaves_with_path(placed) for key in path
+             if isinstance(key, jax.tree_util.DictKey)}
+    assert "stages" not in names and {f"layers_{index}" for index in range(4)} <= names, sorted(names)
+
+
+def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_back_by_layer(tmp_path):
+    """A run under a trainer's default scan, its step's state holding its runs stacked
+    (`decoder_stages.stored_scanned`), resumes a checkpoint a run saved on its layers (an unrolled run's, as
+    every run saved before the default) and trains on as that run does, to two programs' rounding, the state
+    it returns on its layers (`Trainer.stored`, what an export writes) that run's tree; and an unrolled run
+    resumes the checkpoint it saves to the same state."""
+    import optax
+    from model_support import stacked
+    from reference_error import assert_rows_near
+
+    from dew.checkpoints import Checkpoints
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.training import Trainer
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1, dtype="float32")
+    batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
+
+    def run(directory=None) -> Trainer:
+        trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
+                          checkpoints=None if directory is None else Checkpoints(str(directory)))
+        trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+        return trainer
+
+    with stacked(scanned=False):
+        run(tmp_path / "run").fit(batch, steps=1, checkpoint_every=1, log_every=100)
+        laid = run().fit(batch, steps=2, log_every=100)
+    resumed = run(tmp_path / "run")
+    state = resumed.fit(batch, steps=2, resume="require", checkpoint_every=1, log_every=100)
+    assert int(state.step) == 2 and "stages" in resumed._as_step(state).variables["params"]
+    with stacked(scanned=False):
+        back = run(tmp_path / "run").fit(batch, steps=2, resume="require", log_every=100)
+    stored = state.variables["params"]
+    for read in (laid, back):
+        assert jax.tree.structure(stored) == jax.tree.structure(read.variables["params"])
+        for (path, got), want in zip(jax.tree_util.tree_leaves_with_path(stored),
+                                     jax.tree.leaves(read.variables["params"]), strict=True):
+            assert_rows_near(np.atleast_2d(np.asarray(got)), np.atleast_2d(np.asarray(want)),
+                             jax.tree_util.keystr(path), scaled=2.0 ** -14)

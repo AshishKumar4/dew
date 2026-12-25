@@ -363,18 +363,30 @@ def packed_variables(variables) -> dict:
     return {"params": unflatten_dict(params), QUANTIZATION: unflatten_dict(banks)}
 
 
+E2M1_VALUES = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+"""Each E2M1 code's value by its 4-bit code, its sign bit 3 (OCP Microscaling Formats v1.0, 5.3.3)."""
+
+
 def exact_banks(taken) -> dict:
     """What a packed flow's programs take (`packed_variables`) with each NVFP4 bank its exact matrix, in its
     tensor scale's dtype (float64 where check 1 widens it), computed in that dtype from the bank's bits: each
-    code's E2M1 value read from its stored word by integer arithmetic and casts alone (`NvFp4.codes`), times
-    its block's scale and its expert's, which float64 holds exactly (2 + 3 + 24 significant bits); still
-    frozen where the bank lay, so a truth differentiates the parameters alone."""
+    code's E2M1 value selected by its nibble of its stored word (`E2M1_VALUES` at that width; the decode's
+    own, `NvFp4.codes`, forms a subnormal code's value in a float32 multiply, a float32 result the truth then
+    read, refused as a narrow truth in a packed flow's prepare), times its block's scale and its expert's,
+    which float64 holds exactly (2 + 3 + 24 significant bits); still frozen where the bank lay, so a truth
+    differentiates the parameters alone."""
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION
 
     def exact(bank: NvFp4) -> jax.Array:
         dtype = jnp.result_type(bank.scale)
-        codes = bank.codes(dtype)
+        # A word's eight codes its consecutive depths, code `i` at bits `4i`, as its words lie `[..., width,
+        # words]`; the matrix's own depth, depth-major.
+        words = jnp.asarray(bank.words, jnp.uint32)
+        nibbles = (words[..., None] >> (4 * jnp.arange(8, dtype=jnp.uint32))) & jnp.uint32(15)
+        laid = nibbles.reshape(*words.shape[:-1], -1)[..., :bank.shape[-2]]
+        codes = jnp.swapaxes(jnp.asarray(E2M1_VALUES, dtype)[laid], -1, -2)
         blocks = jnp.repeat(jnp.swapaxes(jnp.asarray(bank.scales), -1, -2).astype(dtype), 16, axis=-2)
         return codes * blocks * jnp.asarray(bank.scale, dtype)[..., None, None]
 

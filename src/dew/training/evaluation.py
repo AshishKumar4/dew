@@ -49,7 +49,7 @@ from dew.distributed.batches import (
 )
 from dew.distributed.placement import Layout, MeshSpec, Placement
 from dew.nn.kernels.options import collecting, program, shapes_of
-from dew.nn.sharding import Link, boxed, tracing
+from dew.nn.sharding import Link, tracing
 from dew.objectives.base import Effects, Loss, Metric, Objective, Ratio, Shown, Step, TrainingScalar, Weighted
 from dew.objectives.passes import PassReports
 from dew.scores import Summary, recorded_name
@@ -1576,7 +1576,7 @@ class Evaluator[L, E]:
         """What an evaluation traces its programs under (`evaluate`, `warmed_ahead`), as a step traces
         (`dew.nn.sharding.tracing`): the mesh's `links` and the axes the objective's modules declared."""
         with tracing(self.layout, self.layout.axis_rules, self.microbatches, links,
-                     boxed(self.objective.parameter_axes)):
+                     self.objective.boxes()):
             yield
 
     def averaged(self, state: TrainState, shardings: Placement[TrainState]) -> Variables | None:

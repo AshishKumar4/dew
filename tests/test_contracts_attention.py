@@ -26,6 +26,7 @@ from dew.nn.kernels import generation
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.mla import MultiHeadLatentAttention
+from dew.nn.paged_entries import shard_specs
 from dew.nn.qsa import QSA
 from dew.nn.rope import YarnScaling
 from dew.nn.sharding import manual_map
@@ -91,8 +92,9 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16
         def local(q_in, k_in, v_in, lens_in, tab_in, sinks_in):
             return kv_cache.rime_paged(None)(q_in, k_in, v_in, tab_in, lens_in, None, sinks_in)
 
-        specs, out = kv_cache.decode_specs(query.shape, paged=True, sinks=True)
-        return manual_map(local, specs, out)(query, key, value, lengths, table, sinks)
+        laid = shard_specs(query.shape, paged=True, groups=1)
+        return manual_map(local, (laid.queries, laid.pools, laid.pools, laid.rows, laid.rows, laid.heads),
+                          laid.queries)(query, key, value, lengths, table, sinks)
 
     def plain(query, key, value, sinks):
         keys, values = (jnp.repeat(jnp.moveaxis(pool[:, table], 0, 3).reshape(2, 2 * page, 2, 64), 2, axis=2)

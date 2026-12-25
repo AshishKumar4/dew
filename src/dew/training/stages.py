@@ -172,6 +172,8 @@ class StageLocal:
         exact short of each layer a leaf of its own, which one program holds on every stage alone, so the
         run keeps every layer whole on every stage, as `Layout(stage_local=False)` does, said once and
         named in its plan (`read_whole`). Dew's own optimizers read a stacked leaf as its layers."""
+        from dew.nn.kernels.generation import Choice, kernel_named
+
         stages = mesh.shape.get(STAGE_AXIS, 1)
         if not local:
             return cls((), mesh)
@@ -184,6 +186,12 @@ class StageLocal:
                           "its state keeps every layer whole on every stage", type(objective).__name__,
                           stages)
             return cls((), mesh)
+        if stages == 1 and kernel_named(Choice.LAYER_SCAN) is None and gathering_planned(objective, shapes):
+            # Its plan may read the looped block gathered once, which reads the state's stored layers beside
+            # no run stacked of any decoder (`StepCompiler.stated_gathering`): one stage's scan keeps every
+            # run on its layers (the scanned default's review: a PPO critic stacked beside a looped actor kept
+            # the actor's block from its gathered read).
+            return cls((), mesh)
         # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
         # every collection, which the pipeline restacks as it would any stored layers; so does a looped
         # block whose passes read it gathered by layer (`DecoderBank.gathered`).
@@ -193,9 +201,10 @@ class StageLocal:
             site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values())), mesh)
         whole = whole_reading(optimizer, shapes, staged, progressed=progressed)
         if whole and stages == 1:
-            # One stage's scan stacks its runs within each step instead, as a state on its layers holds them.
+            # One stage's state keeps its runs on their layers, which its step runs apart (`scanned`).
             _log.info("the optimizer given built may read a stacked leaf otherwise than layer by layer (%s), "
-                      "so the scan stacks its runs within each step", "; ".join(whole))
+                      "so the state keeps its runs on their layers, each run's layers run apart",
+                      "; ".join(whole))
             return cls((), mesh)
         if whole:
             _log.warning("the optimizer given built may read a stacked leaf otherwise than layer by layer "
@@ -612,6 +621,16 @@ def _stacked_ahead(count: int, row_shape: tuple[int, ...], dtype, row_sharding: 
 def _layered_entries(sites: tuple[DecoderBank, ...], stacked: tuple[Mapping, ...]) -> tuple[dict, ...]:
     return tuple(site.view.layer_form({"stages": held}, _layer_rows)
                  for site, held in zip(sites, stacked, strict=True))
+
+
+def gathering_planned(objective, variables) -> bool:
+    """Whether `objective`'s looped decoder over `variables` (arrays or shapes) leaves its block's read to the
+    plan (`Loop.gathered` unstated), which may read it gathered once (`FitSearch.gathered_copy`)."""
+    from dew.nn.protocols import Looped
+
+    looped = objective.looped(variables)
+    decoder = None if looped is None else looped[0]
+    return isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.planned_read
 
 
 def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local: StageLocal, *,

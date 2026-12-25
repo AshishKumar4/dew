@@ -37,7 +37,7 @@ from .decoder_stack import (
     stored_by_stage,
     weights_on_host,
 )
-from .layer_names import group_layers, stacks_run, stage_count
+from .layer_names import group_layers, holds_banks, stacks_run, stage_count
 
 if TYPE_CHECKING:
     from dew.batch import Variables
@@ -48,8 +48,15 @@ if TYPE_CHECKING:
 LOOPED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("looped", default=False))
 """Whether the stack runs a part of a looped decoder's walk (`looping._part`): its prelude, a pass of its
-block or its coda, whose like layers it scans where the run names no layer scan (`scanned`). The outer
-trace's state, no kernel's price."""
+block or its coda, whose like layers it scans where the run names no layer scan (`scanned`), outside a
+trainer's programs too. The outer trace's state, no kernel's price."""
+
+TRAINED: contextvars.ContextVar[bool] = _cache.untraced(contextvars.ContextVar("trained", default=False))
+"""Whether a trainer whose state stores its runs stacked works here (`trained`): how a one-stage state stores
+them (`stored_scanned`), which every stack follows by the store it is bound to (`scanned`), so no trace
+reads it to make its program, whose arguments' tree states the store; untraced, a step its trainer compiled
+and its caller calls outside the trainer's scope keys its traces alike (the scope's own first review: a
+host step's startup pass traced its read again where it was held to its loaded programs)."""
 
 DECODED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("decoded", default=False))
@@ -58,16 +65,47 @@ depths too (`decoder_predictions.depth_sites`): a training step runs each depth 
 sequence."""
 
 
+@contextlib.contextmanager
+def trained() -> Iterator[None]:
+    """Within the block, a trainer's programs (`dew.training.distributed.trainer_scope`): a one-stage state
+    stores its decoders' runs of like layers stacked as their scan reads them (`stored_scanned`), and its
+    stacks scan them where they lie so (`scanned`), one body traced, lowered and compiled for each run, where
+    an unrolled stack traced, lowered and compiled every layer apart (minutes of a deep model's first step). A
+    state its run keeps on its layers (a DiLoCo run's, one keeping every layer whole, `Layout.stage_local`)
+    runs them apart, stacking none in its steps. A run's config names no other form
+    (`dew.config.Diagnostics`); the unrolled loop a caller names (`generation.chosen(layer_scan="plain")`)
+    is a check's reference arm alone."""
+    with _records.scoped(TRAINED, value=True):
+        yield
+
+
+def stored_scanned(decoder: CausalTransformer) -> bool:
+    """Whether a one-stage state holds `decoder`'s runs stacked as their scan reads them
+    (`CausalTransformer.stage_sites`): where the run names the scan (`layer_scan="scanned"`), and under a
+    trainer's default scan (`trained`), which would otherwise run them apart (a 4-layer 2048-wide step's
+    temporaries 575 MB stacked inside the step against 284 MB stored stacked, on an H100 and a B300 alike),
+    but for a looped block whose read its plan chooses (`Loop.gathered` unstated): a block read gathered
+    reads its stored layers (`dew.training.planning.FitSearch.gathered_copy`)."""
+    from dew.nn.kernels.generation import Choice, kernel_named
+
+    named = kernel_named(Choice.LAYER_SCAN)
+    if named is not None:
+        return named == "scanned"
+    return TRAINED.get() and not (decoder.loop is not None and decoder.loop.planned_read)
+
+
 def scanned(decoder: CausalTransformer | None = None) -> bool:
     """Whether a stack scans its like layers, as the run names (`layer_scan`) or, where it names neither form,
-    as follows. Layers a store holds apart, a training step's, run as separate calls: a scan saves compilation
-    work but can copy residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped
-    decoder's parts scan their like layers: each part, and each pass of its block again, would trace, lower
-    and compile every layer (rows 16223, 16551). So does `decoder`, bound to a store that holds its
-    parameters' runs stacked on one stage (a decode's, `decoding`): each layer reads its rows where the run
-    lies, which separate calls would cut out of it again, and the program holds each run's body once whatever
-    its depth. On an Explicit mesh (such as a gathered loop's region, `loop_gathering._placed_passes`),
-    stackability is derived from actual per-layer leaf placements (`_explicit_stackable`, row 17118)."""
+    as follows. A looped decoder's parts scan them: each part, and each pass of its block again, would trace,
+    lower and compile every layer (rows 16223, 16551). So does `decoder`, bound to a store that holds its
+    parameters' runs stacked on one stage (a trainer's, `trained`, or a decode's, `decoding`) or banked by
+    run (a host layout's, `banks_scanned`): each layer reads its rows where the run lies, which separate calls
+    would cut out of it again, and the program holds each run's body once whatever its depth. Elsewhere layers
+    a store holds apart run as separate calls, a trainer's (a DiLoCo run's, `Layout.stage_local`'s) and a
+    decode's within its fit (a rollout's, row 19991) alike: the scan follows the store, so no step stacks a
+    store's layers. On an Explicit mesh (such as a gathered loop's region,
+    `loop_gathering._placed_passes`), stackability is derived from actual per-layer leaf placements
+    (`_explicit_stackable`, row 17118)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
@@ -75,8 +113,29 @@ def scanned(decoder: CausalTransformer | None = None) -> bool:
         return named == "scanned"
     if LOOPED.get():
         return True
-    held = {} if decoder is None else decoder.variables.get('params', {})
-    return stacks_run(held) and stage_count(held) == 1
+    if decoder is None:
+        return False
+    held = decoder.variables.get('params', {})
+    return (stacks_run(held) and stage_count(held) == 1) or banked_store(decoder.variables)
+
+
+def banked_store(variables: Mapping) -> bool:
+    """Whether a stack's `variables` hold its runs banked, its scan's to fetch a row an iteration: a host
+    layout's banks by their runs' names (`holds_banks`, a frozen collection's among them) or a disk stream's
+    handles (`streaming`, `dew.inference.banks.SafetensorsBanks.stream`)."""
+    return 'streaming' in variables or any(holds_banks(tree) for name, tree in variables.items()
+                                           if name != 'cache')
+
+
+def banks_scanned() -> bool:
+    """Whether a stack a store holds banked by run (`banked_store`: a host layout's, a disk stream's) is
+    scanned, each scan fetching one of its rows an iteration, as a stack bound to its banks follows them
+    (`scanned`): but
+    under a caller naming the plain loop (a check's reference arm), whose layer fetches the compiler hoists
+    together, which a host layout refuses (`dew.training.execution.unscanned`)."""
+    from dew.nn.kernels.generation import Choice, kernel_named
+
+    return kernel_named(Choice.LAYER_SCAN) != "plain"
 
 
 class Stacking(NamedTuple):
@@ -130,8 +189,11 @@ def decoding(model: nn.Module, layout: Stacking | None = None) -> Iterator[None]
     from dew.nn.kernels import generation
 
     layout = stacking(model) if layout is None else layout
+    # A decode lays out its store by its own layout alone, within a trainer's programs too (an in-fit
+    # preview's): a trainer's default stacking (`TRAINED`) is how its state is stored, which no decode's
+    # copy of it follows (the default's train review: a preview over a state on its layers stacked a copy).
     with (generation.chosen(layer_scan="scanned") if layout.layers else contextlib.nullcontext(),
-          _records.scoped(DECODED, layout.depths)):
+          _records.scoped(DECODED, layout.depths), _records.scoped(TRAINED, value=False)):
         yield
 
 

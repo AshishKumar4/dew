@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import csv
 import hashlib
@@ -14,10 +15,12 @@ import os
 import posixpath
 import re
 import threading
+import uuid
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from functools import cached_property
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, BinaryIO, Literal, get_args
 from urllib.parse import urlsplit
@@ -1391,6 +1394,8 @@ class _TableRows:
 
     def __init__(self, table: pa.Table):
         self.rows = table.num_rows
+        # Its buffers and what reading a list column of numbers copies of them (`_listed`).
+        self.bytes = table.nbytes + sum(map(_listed_bytes, table.columns))
         self._columns = {name: _column_values(column)
                          for name, column in zip(table.column_names, table.columns, strict=True)}
 
@@ -1402,13 +1407,27 @@ type _Value = Batch | list | str | bytes | int | float | bool | None
 """A row's value as `_TableRows` hands it on: Arrow's Python value of it."""
 
 
+def _numbers_listed(kind: pa.DataType) -> bool:
+    """Whether a column of `kind` is a list of integers or of 32- or 64-bit floats, read off its chunks'
+    buffers (`_listed`)."""
+    return (pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
+        pa.types.is_integer(kind.value_type) or kind.value_type in (pa.float32(), pa.float64()))
+
+
+def _listed_bytes(column: pa.ChunkedArray) -> int:
+    """The bytes reading `column`'s rows copies of its chunks (`_listed`): a chunk holding a null number its
+    numbers filled and its nulls' flags, one holding an absent list its lists' flags."""
+    if not _numbers_listed(column.type):
+        return 0
+    return sum((chunk.values.nbytes + len(chunk.values) if chunk.values.null_count else 0)
+               + (len(chunk) if chunk.null_count else 0) for chunk in column.chunks)
+
+
 def _column_values(column: pa.ChunkedArray) -> Callable[[int], _Value]:
     """`column`'s value at a row (`_TableRows`) as Arrow spells it in Python: a list of integers or of 32- or
     64-bit floats off its chunk's buffer (`_listed`), the chunk's read prepared as a row of it is first
     read; any other value Arrow's own."""
-    kind = column.type
-    if not ((pa.types.is_list(kind) or pa.types.is_large_list(kind)) and (
-            pa.types.is_integer(kind.value_type) or kind.value_type in (pa.float32(), pa.float64()))):
+    if not _numbers_listed(column.type):
         return lambda index: column[index].as_py()
     starts = np.cumsum([0, *(len(chunk) for chunk in column.chunks)])
     prepared: dict[int, Callable[[int], _Value]] = {}
@@ -1501,28 +1520,97 @@ class _ArrowFragment:
         return {"source": self.source, "index": self.index}
 
 
+class _HeldTables:
+    """The decoded tables of the pieces a process reads by index (`_ArrowRecords`), of every source it reads,
+    the least lately read giving way once they outweigh its share (`concurrent.TABLES`, else half the
+    memory the process may still take, `Host.current`): a whole-record shuffle reads each record from a
+    piece of its own, which a process keeping one table decoded again for nearly every record (row 16800:
+    81 row groups' tables for 90 shuffled conversations, a third of the read). Each entry is a source's
+    piece by the source's read's own number (`_ArrowRecords.number`, unique across the processes that read
+    it), so no source is held by it."""
+
+    def __init__(self) -> None:
+        self._held: collections.OrderedDict[tuple[int, int], _TableRows] = collections.OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+        # The reads that ended (`retired`), their tables dropped at the next read under the lock: a collection
+        # may end one inside `table`, its lock held by the very thread the collection runs in.
+        self._retired: collections.deque[int] = collections.deque()
+
+    def table(self, key: tuple[int, int], read: Callable[[], _TableRows]) -> _TableRows:
+        """The table of `key`'s piece, held, or `read` now and held in its place."""
+        with self._lock:
+            self._dropped()
+            held = self._held.get(key)
+            if held is not None:
+                self._held.move_to_end(key)
+                return held
+        # Decoded outside the lock: another thread's read of another piece goes on meanwhile.
+        opened = read()
+        with self._lock:
+            if key not in self._held:
+                self._held[key] = opened
+                self._bytes += opened.bytes
+            while self._bytes > _tables_share() and len(self._held) > 1:
+                _, dropped = self._held.popitem(last=False)
+                self._bytes -= dropped.bytes
+            return self._held.get(key, opened)
+
+    def retired(self, number: int) -> None:
+        """The read numbered `number` has ended (`_ArrowRecords`): its tables leave now where the lock is
+        free, else at the next read. It never waits on the lock, as a collection's finalizer may run it where
+        the lock is held, by its own thread among others."""
+        self._retired.append(number)
+        if self._lock.acquire(blocking=False):
+            try:
+                self._dropped()
+            finally:
+                self._lock.release()
+
+    def _dropped(self) -> None:
+        """The tables of the reads that ended (`retired`) dropped, its lock held."""
+        ended = set()
+        while self._retired:
+            ended.add(self._retired.popleft())
+        if ended:
+            for key in [key for key in self._held if key[0] in ended]:
+                self._bytes -= self._held.pop(key).bytes
+
+
+_TABLES = _HeldTables()
+"""This process's decoded tables (`_HeldTables`), one budget over every source it reads by index."""
+
+
+
+def _tables_share() -> int:
+    """The bytes of decoded tables this process keeps (`_HeldTables`): its read's share
+    (`concurrent.TABLES`), else half the memory it may still take (`dew.data.dataset.Host.current`)."""
+    from dew.data import concurrent
+    from dew.data.dataset import Host
+
+    tables = concurrent.TABLES
+    if tables is None:
+        tables = Host.current().memory // 2
+        concurrent.hold_tables(tables)
+    return tables
+
+
 class _ArrowRecords:
     def __init__(self, source: Files):
         self.source = source
         self.ranges = Ranges(tuple(int(rows) for rows in source._pieces.rows))
-
-    @cached_property
-    def _group(self):
-        @lru_cache(maxsize=1)
-        def opened(index: int) -> _ArrowFragment:
-            return _ArrowFragment(self.source, index)
-
-        return opened
-
-    def __getstate__(self) -> Mapping[str, object]:
-        return {key: value for key, value in self.__dict__.items() if key != "_group"}
+        # Its pieces' tables held by this number in each process reading it (`_HeldTables`): one no other
+        # read takes, in the process that made it or in a worker it is handed to; dropped as it ends.
+        self.number = int(uuid.uuid4())
+        weakref.finalize(self, _TABLES.retired, self.number)
 
     def __len__(self) -> int:
         return len(self.ranges)
 
     def __getitem__(self, index: int) -> Batch:
         group, row = self.ranges.locate(index)
-        return self._group(group)[row]
+        return _TABLES.table((self.number, group), lambda: _TableRows(
+            self.source._fragment_table(self.source._piece(group))))[row]
 
 
 class _IndexedLines:

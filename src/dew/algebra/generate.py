@@ -511,14 +511,16 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
         # overflows before its sum is refused here as there, never contracted into a finite multiply-add.
         second = (None if primals is None else options.owned_program(
             _as_written(functools.partial(_second_order, candidate, primals=primals))))
-        # As an FTZ target computes it, compiled once for every draw as the second order is (op-by-op
-        # dispatch of its every equation and flush took most of the range checks' time at each draw).
-        flushing = options.owned_program(_flushing(candidate))
+        flushing = None
         for label, drawn in cases.judged():
             for seed in range(cases.seeds):
                 values, along, base, true = drawn_at(label, drawn, seed)
                 if label == LEAST_NORMAL:
-                    # As an FTZ target computes it: no normal truth flushed to zero.
+                    # As an FTZ target computes it: no normal truth flushed to zero. Compiled once for every
+                    # draw as the second order is (op-by-op dispatch of its every equation and flush took most
+                    # of the range checks' time at each draw), where a case's families hold the least normals.
+                    if flushing is None:
+                        flushing = options.owned_program(_flushing(candidate))
                     with algebra.passes(on=False):
                         mine = flushing(*values)
                     if _flushed_away(mine, true):
@@ -866,8 +868,11 @@ class _TangentCase:
 
         def gate(candidate: Callable, reference: Callable) -> bool:
             # A float64 case is held in range alone (`own`): check 1 judges no float64 form, its truth of
-            # its own precision, where a ratio of two forms' roundings decides nothing.
-            return transposes(candidate) and (wide or checked(both(candidate), both(reference)))
+            # its own precision, where a ratio of two forms' roundings decides nothing. A reference JAX does
+            # not transpose (one never admitted, `error._chosen`'s `bars`) holds no candidate against it.
+            if not transposes(candidate):
+                return False
+            return wide or (transposes(reference) and checked(both(candidate), both(reference)))
 
         # The accurate numerics' float64 case keeps every normal value of its truth (`in_range`'s `kept`).
         kept = wide and policy == "accurate"

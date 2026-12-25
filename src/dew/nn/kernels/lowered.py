@@ -20,8 +20,10 @@ from jax.extend.mlir.dialects import stablehlo
 from dew.nn.kernels.templates import compiling, kernel_names
 from dew.telemetry.instrumentation import (
     BOUNDED,
+    HARDWARE_FLOPS,
     LAUNCH,
     MODEL_FLOPS,
+    UNSIZED,
     call_weights,
     counted_trips,
     custom_call_kind,
@@ -362,12 +364,16 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     if rime_launch(operation) is not None:
         attrs = (str(operation.attributes["composite_attributes"])
                  if "composite_attributes" in operation.attributes else "{}")
+        metadata = _frontend(operation.attributes)
+        hardware, model = _rime_work(metadata)
         return KernelCall(
             kind="rime",
             name=target.removeprefix("rime."),
             ir=b"",
             config=attrs,
-            flops=None,
+            flops=hardware,
+            model_flops=model,
+            bounded=metadata.get(BOUNDED) == "1",
             signature=(typed(operation.operands), typed(operation.results)),
         )
     kind = custom_call_kind(target)
@@ -416,8 +422,9 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
                           bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
     if kind == "rime":
         config = str(attributes["backend_config"]) if "backend_config" in attributes else ""
-        return KernelCall("rime", target, b"", config, None, model_flops=_model_flops(metadata),
-                          caller=metadata.get(LAUNCH))
+        hardware, model = _rime_work(metadata)
+        return KernelCall("rime", target, b"", config, hardware, model_flops=model,
+                          bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
     if kind == "mosaic_tpu":
         config = _tpu_config(attributes)
         return KernelCall(kind, ir.StringAttr(attributes["kernel_name"]).value, config["body"].encode(), "",
@@ -440,6 +447,15 @@ def _model_flops(attributes) -> float | None:
     they declare none."""
     declared = attributes.get(MODEL_FLOPS)
     return None if declared is None else float(declared)
+
+
+def _rime_work(attributes) -> tuple[float | None, float | None]:
+    """The hardware's and the model's FLOPs a Rime launch's frontend attributes state (`instrumentation.
+    HARDWARE_FLOPS` and `MODEL_FLOPS`, its composite's `Work`), None where it states none or declares its
+    work unsized (`instrumentation.UNSIZED`)."""
+    if MODEL_FLOPS not in attributes or attributes.get(UNSIZED) == "1":
+        return None, None
+    return float(attributes[HARDWARE_FLOPS]), float(attributes[MODEL_FLOPS])
 
 
 def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:

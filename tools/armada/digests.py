@@ -49,12 +49,8 @@ def code_of(name: str) -> bytes:
     return CODES[text]
 
 
-def _stripped_tree(data: bytes, name: str) -> ast.Module | None:
-    """Parsed AST of `data` with docstrings and standalone string expressions removed, or None."""
-    built = compiled(data, name)
-    if isinstance(built, str):
-        return None
-    tree = built[0]
+def _without_wording(tree: ast.Module) -> ast.Module:
+    """`tree` with its docstrings and standalone string expressions removed."""
     # Standalone strings also document constants and branches, not only definitions. A string
     # assigned, passed, or returned remains a real input. Keep a placeholder in required suites.
     for node in ast.walk(tree):
@@ -77,10 +73,10 @@ def code_digest(data: bytes, name: str) -> bytes:
     comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
     (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
     compile."""
-    tree = _stripped_tree(data, name)
-    if tree is None:
+    built = compiled(data, name)
+    if isinstance(built, str):
         return hashlib.sha256(b"uncompiled\0" + data).digest()
-    return hashlib.sha256(ast.dump(tree).encode()).digest()
+    return hashlib.sha256(ast.dump(_without_wording(built[0])).encode()).digest()
 
 
 SHARED_DISTRIBUTIONS = re.compile(r"pytest|pytest-.+|pluggy|jax|jaxlib|jax-.+|libtpu.*|nvidia-.+")
@@ -226,15 +222,17 @@ def unit(path: str, name: str) -> bytes:
     """The digest of unit `name` of code module `path`, which a run executed (followed.py's `code_unit`):
     a function outside any function, by its qualified name (a method's by its class's), its text whole, the
     functions and classes nested in it among it; or the module's top level (`followed.TOP`), its text with
-    every such function's body left out but what a function value shows without running it (its docstring,
-    whether it is a generator): its imports, its constants, its classes' bodies, and its functions'
-    signatures, defaults and decorators, which run as it is imported. Two functions of one name (a
-    property's getter and setter, a definition under each branch) are one unit. Positions are none of it, so
-    moving code reruns nothing; a run that reads a module's text (a traceback, inspect) reads its file
-    whole, which keys it whole, and one that takes a function's code (`__code__`) records its unit; a test
-    asserting a source position it never read is out of contract (the test rules ban pinning source
-    text or positions). A module that does not compile is its text in every unit, and a unit it no longer
-    holds is `MISSING`."""
+    every such function's body left out but whether it is a generator, which a function value shows without
+    running it: its imports, its constants, its classes' bodies, and its functions' signatures, defaults
+    and decorators, which run as it is imported. Two functions of one name (a property's getter and setter,
+    a definition under each branch) are one unit. Positions and docstrings are none of it, as they are none
+    of the harness's own (`code_digest`), so moving code or rewording it reruns nothing (2026-12-25: a
+    function's docstring, reworded, reran 901 test files whose runs only imported its module); a run that
+    reads a module's text (a traceback, inspect) reads its file whole, which keys it whole, and one that
+    takes a function's code (`__code__`) records its unit; a test asserting a docstring, or a source
+    position it never read, is out of contract (the test rules ban pinning wording, source text or
+    positions). A module that does not compile is its text in every unit, and a unit it no longer holds is
+    `MISSING`."""
     found = units(path)
     return found.get(name, MISSING) if isinstance(found, dict) else found
 
@@ -312,18 +310,16 @@ def units(path: str) -> dict[str, bytes] | bytes:
 def digested(source: bytes, path: str) -> dict[str, bytes] | None:
     """The digest of each unit of module text `source` (`unit`), or None where it does not compile
     (`compiled`): a body left out would hide what fails it. The top level holds, beside its text with each
-    outermost function's body left out but its docstring, what compiling a body makes of the code around it
-    (`shapes`): whether a function is a generator or a coroutine, and the cells a class body makes for its
-    methods (super())."""
+    outermost function's body left out, what compiling a body makes of the code around it (`shapes`): whether
+    a function is a generator or a coroutine, and the cells a class body makes for its methods (super())."""
     built = compiled(source, path)
     if isinstance(built, str):
         return None
-    tree, code = built
+    tree, code = _without_wording(built[0]), built[1]
     found: dict[str, list[str]] = collections.defaultdict(list)
 
     class Hollow(ast.NodeTransformer):
-        """The module's top level: each outermost function's text kept under its name, its body left out but
-        its docstring, which the function value shows without running."""
+        """The module's top level: each outermost function's text kept under its name, its body left out."""
 
         def __init__(self) -> None:
             self.scope: list[str] = []
@@ -336,8 +332,7 @@ def digested(source: bytes, path: str) -> dict[str, bytes] | None:
 
         def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.AST:
             found[".".join([*self.scope, node.name])].append(ast.dump(node))
-            documented = ast.get_docstring(node, clean=False) is not None
-            node.body = [*node.body[:1 if documented else 0], ast.Pass()]
+            node.body = [ast.Pass()]
             return node
 
         visit_AsyncFunctionDef = visit_FunctionDef

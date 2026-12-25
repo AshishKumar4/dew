@@ -336,6 +336,18 @@ def routed_physical(loop: Loop | None, layers: int) -> tuple[int, ...]:
     return tuple(entries)
 
 
+def per_entry[Record: (np.ndarray, jax.Array)](record: Record, physical: Sequence[int]) -> Record:
+    """A routing record `[..., entries, top_k]` with an entry each time a layer runs, `physical` the stack
+    layer each runs (`routed_physical`): a record of one entry a stack layer (an engine's that replays a
+    layer's choice on every pass, or one an earlier Dew recorded so) takes each entry's layer's; any other
+    as it is. The one reading of a record a model replays (`CausalTransformer`) and a rollout's calls are
+    packed by (`dew.objectives.rl.sessions.per_entry_routing`)."""
+    layers = max(physical) + 1
+    if record.ndim >= 2 and record.shape[-2] == layers != len(physical):
+        return record[..., np.asarray(physical), :]
+    return record
+
+
 def _coda_start(loop: Loop, layers: int) -> int:
     """The first layer of the coda after the loop's last block (`Loop.schedule`)."""
     return loop.schedule(layers)[-1][1]
@@ -611,8 +623,10 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     shift it was handed, as its input's dtype kept it, taken back off its output, so the stream keeps the
     layer's own update. Its state, `a` plus every layer's update, and its sub-blocks' offsets in at least
     float32. Its routers read the reads' row weights on their rows of change (`Loop.router_deltas`),
-    whoever evaluates it: a pass, a refined query. Outside training a pass's tables, its reads', its
-    controls' and its routers', are cut to the rows its weights reach (`pass_rules.active_rows`)."""
+    whoever evaluates it: a pass, a refined query. Outside training its weights run over the rows they reach
+    (`pass_rules.active_rows`), a token's own where its time is (a packed document's): its controls' tables
+    mixed at each token's run alone (`pass_rules.mixed_table`), its reads' and routers' cut to the one run
+    every token reads (`pass_rules.weighed_rows`)."""
     if not stack.keywords["train"]:
         weights = active_rows(weights, reads.read_at.active_rows, reads.read_at.knot_rows)
     with passed_with(weights if module.loop.router_deltas else None):

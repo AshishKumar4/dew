@@ -1915,14 +1915,14 @@ class RunConfig:
         resume, checkpoints = self.trainer.resume, read.checkpoints
 
         def check_resumed() -> tuple[int | None, Mapping[str, object] | None, JSON]:
-            from dew.training.distributed import under_numerics
+            from dew.training.distributed import trainer_scope
             from dew.training.restoring import admit_checkpoint
             from dew.training.startup import resumed_step
 
             # A saved task includes the widths of its training data. Admit the same declaration
             # that fit will use, even for an objective a Python caller built from scratch.
             built.objective.bind_widths(dataset.widths)
-            with self.traced(), under_numerics(built.numerics):
+            with self.traced(), trainer_scope(built):
                 step = resumed_step(built, resume)
             if step is None:
                 return None, None, None

@@ -40,7 +40,12 @@ A decoder that keeps a row's own state beside its pages (a recurrent mixer's
 memory, latent attention's index keys) reads a prefix with the state its
 prompt left at the prefix's end as well, which `States` names as vLLM's
 hybrid prefix caching does: a row reuses pages only as deep as a state is
-held, and starts from that state.
+held, and starts from that state. A prompt leaves one at its own last full
+page, which only a prompt that agrees with it that far reads. So one that
+parts sooner from what an earlier prompt computed, two questions after one
+system prompt, leaves one where they part too (`Pages.parting`), and those
+that share as much wait for it (`Pages.waits`): the first prompt pays for
+the prefix, the second finds where it ends, every later one reads it.
 
 Prompts seated in one step share a page a prompt seated before them writes in
 that step, where it prefills its whole prompt there and no row state goes with
@@ -508,8 +513,14 @@ class Pages:
         self._writing: Counter[bytes] = Counter()
         """The prefix hashes of full prompt pages rows hold and have not yet published: a prompt that
         shares one waits for it (`waits`), so it reads those keys where it would write them again."""
+        self._leaving_states: Counter[bytes] = Counter()
+        """The pages, by hash, after which rows still prefilling will leave their state (`States`): a prompt
+        that shares one waits for it as for a page's keys."""
+        self._drawn: set[bytes] = set()
+        """The pages finished requests' histories alone named (`publish`'s `history`): the prompt that goes on
+        from such a history parts from no other where it ends (`parting`)."""
         self._transient: set[int] = set()
-        """Pages a finished request's history named past what its prompt did (`publish`'s `transient`), and
+        """Pages a finished request's history named past what its prompt did (`publish`'s `history`), and
         those a session now closed alone read (`closed`): released, they are the first reclaimed, and
         reclaimed they are freed, never kept on the host, so a history gives way to every prompt's prefix; a
         later prompt that reads one makes it a prefix's."""
@@ -568,26 +579,42 @@ class Pages:
     def _matched(self, prompt: np.ndarray, salt: bytes) -> tuple[list[int], bytes | None, int]:
         """`shared`'s pages, the digest of the last of them (None for none) and the prompt tokens they
         hold."""
+        names = self._shareable(prompt, salt)
+        pages = self._read(names)
+        return pages, names[len(pages) - 1] if pages else None, len(pages) * self.size
+
+    def _shareable(self, prompt: np.ndarray, salt: bytes) -> list[bytes]:
+        """The hashes of the full pages `prompt` may share under `salt`, every one but its last token's."""
+        return self.names(prompt, self.whole(len(prompt) - 1), salt) if self.prefix_cache else []
+
+    def _read(self, names: Sequence[bytes]) -> list[int]:
+        """The pages of `names`, a prompt's in order, it can start from now (`shared`)."""
         pages: list[int] = []
-        depth, last = 0, None
-        if not self.prefix_cache:
-            return [], None, 0
-        for digest in self.names(prompt, self.whole(len(prompt) - 1), salt):
+        depth = 0
+        for digest in names:
             page = self._located(digest)
             if page is None:
                 break
             pages.append(page)
             if self.states is None or digest in self.states:
-                depth, last = len(pages), digest
-        return pages[:depth], last, depth * self.size
+                depth = len(pages)
+        return pages[:depth]
+
+    def parting(self, prompt: np.ndarray, salt: bytes = b"") -> int:
+        """The full pages `prompt` shares under `salt` with the prompts before it, a state kept after them or
+        not, but its last token's: where it parts from them, past what it can start from where the pool's
+        rows keep states. A page no prompt has read, a finished history's own, is none of them."""
+        names = self._shareable(prompt, salt)
+        return next((depth for depth, digest in enumerate(names)
+                     if self._located(digest) is None or digest in self._drawn), len(names))
 
     def promised(self, prompt: np.ndarray, salt: bytes = b"") -> int:
-        """The full pages `prompt` shares under `salt` once each row still writing some of them has (`waits`):
-        those it shares now where it is read with a row state, which no row has promised yet."""
-        shared = self._matched(prompt, salt)[2] // self.size
-        if not self.prefix_cache or self.states is not None:
-            return shared
-        names = self.names(prompt, self.whole(len(prompt) - 1), salt)
+        """The full pages `prompt` shares under `salt` once each row still writing some of them, or still to
+        leave its state after one, has (`waits`)."""
+        names = self._shareable(prompt, salt)
+        if self.states is not None:
+            return max(len(self._read(names)), *(
+                depth for depth, digest in enumerate(names, 1) if digest in self._leaving_states), 0)
         return next((depth for depth, digest in enumerate(names)
                      if self._located(digest) is None and digest not in self._writing), len(names))
 
@@ -596,12 +623,20 @@ class Pages:
         is writing it in a later step, so it reads that page once the row publishes it (`publish`) instead
         of writing its keys a second time: as vLLM's prefix caching shares a running prompt's blocks, the
         samples of one prompt prefill it once. A page a row seated this step writes in it is named now
-        (`reserve`'s `whole`)."""
-        if not self.prefix_cache:
-            return False
-        shared = self._matched(prompt, salt)[2] // self.size
-        return (shared < self.whole(len(prompt) - 1)
-                and self.names(prompt, shared + 1, salt)[-1] in self._writing)
+        (`reserve`'s `whole`). So too a page past them after which a row will leave its state."""
+        names = self._shareable(prompt, salt)
+        past = names[len(self._read(names)):]
+        return bool(past) and (past[0] in self._writing
+                               or any(digest in self._leaving_states for digest in past))
+
+    def leaving(self, digests: Sequence[bytes]) -> None:
+        """A row seated now will leave its state after each page of `digests` (`Row.leaving`)."""
+        self._leaving_states.update(digests)
+
+    def left(self, digests: Sequence[bytes]) -> None:
+        """Its states after the pages of `digests` are kept, or never will be: no prompt waits for them."""
+        self._leaving_states.subtract(digests)
+        self._leaving_states = +self._leaving_states
 
     def reserve(self, prompt: np.ndarray, total: int, salt: bytes = b"", *, whole: bool = False,
                 session: str | None = None) -> tuple[list[int], int, int | None, tuple[bytes, ...]] | None:
@@ -819,12 +854,13 @@ class Pages:
         """Forget whose `digest`'s page was, once the pool holds it nowhere and no row writes it."""
         if not self.holds(digest) and digest not in self._writing:
             self.owners.gone(digest)
+            self._drawn.discard(digest)
 
     def publish(self, prompt: np.ndarray, pages: Sequence[int], salt: bytes = b"", *,
-                transient: bool = False, session: str | None = None) -> None:
+                history: bool = False, session: str | None = None) -> None:
         """Name the row's full prompt pages by their prefix hash under `salt`, once their keys are written,
-        its request's `session` owning them (`Owners`); the pages a `transient` call names (a finished
-        request's history, `_transient`) give way first."""
+        its request's `session` owning them (`Owners`). Those a finished request's `history` alone names
+        (`_drawn`) give way first where no session goes on from it (`_transient`)."""
         if not self.prefix_cache:
             return
         for digest, page in zip(self.names(prompt, self.whole(len(prompt)), salt), pages, strict=False):
@@ -832,10 +868,14 @@ class Pages:
             if digest not in self._by_hash and page not in self._hash_of:
                 self._by_hash[digest] = page
                 self._hash_of[page] = digest
-                if transient:
+                if history and session is None:
                     self._transient.add(page)
             if digest in self._by_hash:
                 self.owners.claimed(digest, session, found=found)
+            if not history:
+                self._drawn.discard(digest)
+            elif not found:
+                self._drawn.add(digest)
 
     def release(self, pages: Sequence[int]) -> None:
         """A row gives its pages back; a page nobody holds is cached or freed.
@@ -869,6 +909,7 @@ class Pages:
         self._by_hash.clear()
         self._hash_of.clear()
         self._transient.clear()
+        self._drawn.clear()
         self._leaving.clear()
         self._on_host.forget()
         self.owners.forget()

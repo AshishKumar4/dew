@@ -17,12 +17,15 @@ from generation_support import INTERPRETS
 from model_support import TINY_DECODER, allocated_cache
 from reference_error import as_given, assert_as_exact, equations
 
+from dew.layout import coordinates
 from dew.nn import attention_masks, kv_cache, kv_formats
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.documents import cross_document_mask
+from dew.nn.inputs import Admitted
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, rime_paged
+from dew.nn.kernels.selection import decided
+from dew.nn.kv_cache import PAGED, KVCache, KVSpec, KVStore, PagedCase, _gathered_attention, rime_paged
 from dew.nn.mixers.attention import cached_documents
 from dew.nn.paged_entries import GroupedRows, gather_pages
 
@@ -151,7 +154,8 @@ class Store(nn.Module):
         store = KVStore.open(self, KVSpec(self.layout, ROWS, CAPACITY, KV_HEADS, WIDTH, keys.dtype,
                                           value_dim=values.shape[-1]))
         if query is not None:
-            kernel = self.kernel or store.paged_kernel(query, softcap=None, arithmetic=False, named="auto")
+            kernel = self.kernel or store.paged_kernel(
+                query, softcap=None, arithmetic=False, named="auto", sinks=None)
             assert kernel is not None
             return store.decode(query, lengths, kernel, None, at=at)
         store.write(keys.at[:, 5].set(0), values.at[:, 5].set(0),
@@ -286,6 +290,53 @@ def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target
                     f"{groups}, {own}, {devices}", seeds=8)
     gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
     assert not gathers, gathers
+
+
+@pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
+def test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds(quantized):
+    """Rime's decode for heads 8 wide reads 16-bit keys and no codes, where the one for heads 32 wide reads
+    either: a quantized pool of narrow heads takes another kernel, whose route says so (it was given Rime's
+    by its shape as if it held 16-bit keys, and XLA ran the launch's arithmetic in its place)."""
+    def route(width: int) -> str:
+        case = PagedCase(heads=8, kv_heads=2, head_dim=width, value_dim=width, dtype=jnp.dtype(jnp.bfloat16),
+                         pool=KVCache(page_size=16, quantized=quantized).storage(jnp.dtype(jnp.bfloat16)),
+                         page_size=16, quantized=quantized, groups=1, head_shards=1, softcap=None,
+                         arithmetic=False, named="auto", rows=4, queries=1, keys=64, windowed=False,
+                         sinks=False, query_sinks=False, biased=False)
+        with generation.assumed("sm90"):
+            return decided(PAGED, case).kernel
+
+    assert route(32) == "rime" and (route(8) == "rime") == (quantized is None), (quantized, route(8))
+
+
+@pytest.mark.parametrize("quantized, sinks, listed", [("int8", True, False), ("int8", False, True),
+                                                      (None, True, True)])
+def test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks(quantized, sinks, listed):
+    """A mixed serving step's attention is one launch of Rime's decode where its plan takes that launch, the
+    layer's attention sinks among what it is asked: over int8 pages it takes one without sinks and none with
+    them, which ran as XLA's arithmetic in the launch's place, every row's pages read whole (row 20180). Its
+    drawing rows then decode in a launch of a query each, which the plan takes, apart from its prompts."""
+    rows, width = 4, 6
+    model = CausalTransformer(vocab_size=50, attention_sinks=sinks, **{
+        **TINY_DECODER, "num_layers": 1, "num_kv_heads": 2, "head_dim": 64, "max_seq_len": 128,
+        "dtype": jnp.bfloat16}, kv_cache=KVCache(page_size=16, pages=rows * 8, quantized=quantized))
+    params = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
+    admitted = Admitted(slots=jnp.asarray([3, rows]), cursors=jnp.asarray([0, 0]), continuing=True,
+                        tables=jnp.arange(16, dtype=jnp.int32).reshape(2, 8))
+
+    def step(params):
+        cache = model.apply(params, rows, method="init_cache", mutable=["cache"])[1]["cache"]
+        valid = jnp.ones((1, rows + 2 * width), bool)
+        return model.apply({**params, "cache": cache}, jnp.zeros(valid.shape, jnp.int32),
+                           jnp.asarray([[0, 1]]), decode=True, mutable=["cache"], admitted=admitted,
+                           coordinates=coordinates(valid.shape, valid=valid), method="states_and_logits_at")
+
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(step)(params).jaxpr
+    queries = {equation.invars[0].aval.shape[1] for equation in equations(traced)
+               if equation.primitive.name == "composite"
+               and equation.params["name"] == "rime.attention_decode_direct"}
+    assert queries == {width if listed else 1}
 
 
 @pytest.mark.usefixtures("scanned_stacks")

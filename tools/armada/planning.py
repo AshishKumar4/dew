@@ -32,13 +32,11 @@ if TYPE_CHECKING:
 
 
 CLASSES = ("GenuineIntel-6-106", "AuthenticAMD-25-17", "AuthenticAMD-25-1", "AuthenticAMD-26-2",
-           "GenuineIntel-6-173", "GenuineIntel-6-207", "GenuineIntel-6-143", "GenuineIntel-6-85",
-           "AuthenticAMD-23-49")
+           "GenuineIntel-6-173", "GenuineIntel-6-207")
 """The CPU classes CI's tasks land on where .armada.json pins none (the train CI's A10s, and the GitHub
-runners and Modal containers its stateless shards run on), as `cpu_class` names them: a row green on any of
-them is reused on any (a GPU/TPU library's CI is held by no CPU model), each row still recorded under the
-class it ran on. A class its tasks land on that is not here records rows no plan finds, which then run again
-each train."""
+runners its stateless shards run on), as `cpu_class` names them: a row green on any of them is reused on any
+(a GPU/TPU library's CI is held by no CPU model), each row still recorded under the class it ran on. A class
+its tasks land on that is not here records rows no plan finds, which then run again each train."""
 
 
 CPU_CLASSES = "DEW_CPU_CLASSES"
@@ -154,7 +152,7 @@ def _over_processes(work: Callable[[list[tuple[str, str]]], tuple],
 def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict[str, int],
              changed: dict[str, float] | None = None, weights: Mapping[tuple[str, str], float] | None = None,
              alone: dict[str, float] | None = None,
-             impact: dict | None = None
+             impact: dict | None = None, proved: dict[str, dict] | None = None
              ) -> dict[tuple[str, str], str]:
     """The rows of `rows` (each a file and its group, "" for the whole file) that ran green on exactly these
     inputs (`common`, and each file's own, `fresh`) on any class the tasks run on (`pinned_classes`),
@@ -169,7 +167,9 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     container a task; the suite pinned to 25/17 and 26/17). Why each other row was not,
     counted in `missed` (`green_record`'s word); and, where `changed` is given, what changed for it since its
     last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
-    (`weights`, a row's planned seconds, one where none is given)."""
+    (`weights`, a row's planned seconds, one where none is given). `proved`, where given, takes each kept row
+    by its name, as its green run left it (`hit_row`), for a caller that would else read every one again
+    (2026-12-25: 1,275 of a warm plan's 8,638 reads, 0.8 of its 2.8 GB)."""
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
     # A lookup the plan cannot make is said, each row counted under why (2026-12-13: a plan with no read token
     # kept nothing and said nothing).
@@ -188,6 +188,7 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
         """The rows of `some` kept, and each one's misses, changes and probes; and what the kept records
         name in common, and of how many (`KeyCoverage`)."""
         coverage = KeyCoverage()
+        greens: dict[str, dict] = {}
         misses: dict[tuple[str, str], list[str]] = {each: [] for each in some}
         changes: dict[tuple[str, str], list[list[str]]] = {each: [] for each in some}
         probes: dict[tuple[str, str], list[dict[str, str]]] = {each: [] for each in some}
@@ -202,19 +203,23 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
             exact, each = found
             if impact is not None and not ci.invocation.SITE.fullmatch(group):
                 coverage.observe(exact.get("parts"))
+            greens[ci.row(python, name, group)] = hit_row(exact, each, None)
             return f"{each}:{exact['key']}"
 
         with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
             kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
-        return kept, misses, changes, probes, coverage.parts, coverage.rows
+        return kept, misses, changes, probes, coverage.parts, coverage.rows, greens
 
     kept: dict[tuple[str, str], str] = {}
     misses: dict[tuple[str, str], list[str]] = {}
     changes: dict[tuple[str, str], list[list[str]]] = {}
     probes: dict[tuple[str, str], list[dict[str, str]]] = {}
     coverage = KeyCoverage()
-    for each_kept, each_misses, each_changes, each_probes, parts, observed in _over_processes(looked, rows):
+    for each_kept, each_misses, each_changes, each_probes, parts, observed, greens in _over_processes(
+            looked, rows):
         kept.update(each_kept)
+        if proved is not None:
+            proved.update(greens)
         misses.update(each_misses)
         changes.update(each_changes)
         probes.update(each_probes)
@@ -642,8 +647,8 @@ def site_classes(python: str, name: str, test: str) -> list[str]:
     return sorted({record["host"] for record in records})
 
 
-def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
-               common: str | None) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
+def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]", common: str | None,
+               proved: dict[str, dict] | None) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
     """The check-1 sites of `marked` (`sites`, by its file) under `python`, and those kept whole: a site whose
     verdict ran green on exactly these inputs, its map tasks' among them (its judge's key covers every draw's
     executed inputs, `run_keys.site_inputs`), its judge's row read where it was found, no draw and no judge
@@ -651,7 +656,7 @@ def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     (`afforded`), so the queue runs the site again whole."""
     sites = [(name, test) for name, held in marked.items() for test in held]
     missed: dict[str, int] = {}
-    found = ci.reusable(python, sites, common, missed) if common is not None else {}
+    found = ci.reusable(python, sites, common, missed, proved=proved) if common is not None else {}
     if sites:
         print(f"plan: {python}: sites kept {len(found)} of {len(sites)}; not kept: {missed}", file=sys.stderr)
     return sites, found
@@ -672,7 +677,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     (`rate`: its first wave runs every time, so a later task its judge has not asked for since weighs what
     its seeds take), else the target: armada keeps the measures of the tasks a run named, so a site the last
     run reused has none, and the durations record times its judge's pooling, no measure of its draws
-    (`folded`); a judge, its row's pooling as armada measured it, else the target. A judge
+    (`folded_entries`); a judge, its row's pooling as armada measured it, else the target. A judge
     names no row: armada reads one whose map tasks did not all pass red under its task's name, naming them,
     which a named row would leave not graded. A check-1 site's tasks past its first wave are later, each
     wave's (`costs.waves_of`, its `later` the wave) run only where its judge asks for it past the waves
@@ -743,7 +748,7 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
     pool reads each once (`map_judge.pooled_units`)."""
     if not cells:
         return []
-    most = target * ci.costs.SITE_TARGETS if ceiling is None else min(target * ci.costs.SITE_TARGETS, ceiling)
+    most = ci.costs.site_most(target, ceiling)
     share = None if cost is None else dataclasses.replace(
         cost, unit=cost.unit / len(cells), cold=None if cost.cold is None else cost.cold / len(cells),
         spans=tuple((start, stop, rate / len(cells)) for start, stop, rate in cost.spans))
@@ -908,10 +913,11 @@ def _task_entries(
 
 
 def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None,
-         key_impact: dict | None = None,
+         key_impact: dict | None = None, proved: dict[str, dict] | None = None,
          selected: tuple[str, Sequence[str]] | None = None) -> list[dict]:
     """The matrix's entries: about `target` seconds of files each, for each Python (or strictly `selected`
-    `(python, files)` before mark validation and packing so unrelated files never block a scoped query)."""
+    `(python, files)` before mark validation and packing so unrelated files never block a scoped query).
+    `proved`, where given, takes the rows it kept (`reusable`)."""
     cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
     stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
     budget = wall_budget()
@@ -955,7 +961,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         }
         impact = {} if key_impact is not None else None
         common = ci.shared(python) if cache != "off" else None
-        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact) \
+        found = ci.reusable(python, rows_of, common, missed, changed, weighed, sole, impact, proved) \
             if common is not None else {}
         if impact is not None and key_impact is not None and common is not None:
             key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
@@ -968,7 +974,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        sites, site_found = kept_sites(python, marked, common)
+        sites, site_found = kept_sites(python, marked, common, proved)
         # Ordinary kept rows can execute cold on a cache miss, so pack under both cold additive weight and
         # any active unresolved-deadline bound (`19236`, `19259`). Kept check-1 site judges are lookup-only
         # (`afforded` emits stale on miss), so keep them under lookup-count and byte budgets (`19255`).

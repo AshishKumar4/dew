@@ -122,6 +122,29 @@ def test_a_conversation_reads_its_history_back_from_the_host_to_the_bit(kind, as
     assert_same_generation(*generations)
 
 
+def test_a_conversations_next_turn_computes_the_rest_of_its_prompt_in_one_piece():
+    """A hybrid's second turn starts from the state its first one's prompt left, past which the finished
+    history holds a page no other prompt read. It keeps no state at that page's end (`Pages.parting`),
+    which would cut its prompt in two: its first token comes in as many steps as that of a prompt
+    sharing nothing."""
+    lone = greedy("hybrid")
+    server = serving(lone, pages=64, prefix_states=8)
+    _, history = turn(server, lone, [*prompt(0), 3])
+
+    def steps(asked: list[int]) -> int:
+        """The steps `asked` waits for its first token."""
+        ticket, waited = server.submit(asked, BUDGET, key=0), 0
+        while not ticket.tokens:
+            server.step()
+            waited += 1
+        server.run()
+        return waited
+
+    before = server.prefix_hits
+    assert steps([*history, 3, 4, 5]) == steps([12, 11, *history[2:], 3, 4, 5])
+    assert server.prefix_hits - before == 12
+
+
 def test_a_waiting_requests_prefix_comes_back_while_another_draws():
     """One slot, and a prompt whose pages lie on the host alone submitted behind a request that draws: its
     pages are on the device before its seat, and it draws what it draws alone."""

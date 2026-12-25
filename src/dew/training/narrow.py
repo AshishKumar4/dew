@@ -14,13 +14,16 @@ copy's reduce-scatter) and is widened where it is read, and every sum of
 them, over a weight's several reads (a tied table's lookup and head), a
 loop's passes, a window's microbatches and the commit, is fp32. A weight one
 narrowing read reads once (`Reads.once`: a scanned stack's layer each its
-slice), in a window of one microbatch under no loss scale, for an optimizer
-that widens each gradient itself (`dew.optim.widens`), is differentiated at
-its copy instead (`at_copies`): its one read's cotangent is its gradient,
+slice), in a window of one microbatch under no loss scale, is differentiated
+at its copy instead (`at_copies`): its one read's cotangent is its gradient,
 in the compute dtype, as exact as its widening, and the update widens it in
-each of its reads. Widened at the read, a gradient the update reads more
-than once was a second copy of its weight in fp32 from the backward to the
-update (an expert bank's, read by the norm, the clip and Muon's stack).
+each of its reads (an optimizer that widens each gradient itself,
+`dew.optim.widens`, in its own reads; any other as the step hands it over,
+`dew.training.transaction._handed`). Widened at the read, a gradient the
+update reads more than once was a second copy of its weight in fp32 from the
+backward to the update (an expert bank's, read by the norm, the clip and
+Muon's stack), and a scanned stack's, its rows written whole in fp32 as the
+scan formed them, was a second stack of its weights in fp32.
 
 Which weights: the trainable parameters some of whose reads in the loss are
 that cast, all to one dtype (`program_reads`' `casts`,
@@ -58,7 +61,6 @@ from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import mixed_reads, narrowed_reads, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
 from dew.nn.sharding import spec_partitions
-from dew.optim import widens
 
 
 class Reads(NamedTuple):
@@ -334,17 +336,19 @@ def holds_copies(compute: Variables | None, copies: dict[tuple[str, ...], jnp.dt
 
 
 def at_copies(once: frozenset[tuple[str, ...]], copies: dict[tuple[str, ...], jnp.dtype], *, window: int,
-              scaled: bool, apart: bool, optimizer) -> frozenset[tuple[str, ...]]:
+              scaled: bool, apart: bool) -> frozenset[tuple[str, ...]]:
     """The parameters whose gradient a step takes at their compute copies, in the copy's dtype: of those it
     holds a copy of (`copies`), the ones one narrowing read reads once (`once`, `Reads.once`), so that read's
     cotangent is the whole gradient, as exact as its widening; in a window of one microbatch, which sums no
-    gradients and pools none apart (`apart`), under no loss scale, whose division would round it, and for
-    an optimizer that reads each gradient widened itself (`dew.optim.widens`). Any other optimizer, a
-    caller's own optax transformation among them, reads every gradient in its parameter's dtype as
-    before. Their gradient is held in the compute dtype from the backward to the update, where in fp32 it
-    was a second copy of the parameter's width (a B300's reduce-scattered expert bank: 128 MiB a bank a
-    layer on each device)."""
-    if window != 1 or scaled or apart or not widens(optimizer):
+    gradients and pools none apart (`apart`), under no loss scale, whose division would round it. Every
+    optimizer reads them widened as before: one that widens each gradient itself (`dew.optim.widens`) in
+    its reads, any other, a caller's own optax transformation among them, in its parameter's dtype as the
+    step hands it over (`dew.training.transaction._handed`), the same values. Their gradient is held in the
+    compute dtype from the backward to the update, where in fp32 it was a second copy of the parameter's
+    width (a B300's reduce-scattered expert bank: 128 MiB a bank a layer on each device), and a scanned
+    stack's rows were written whole in fp32 (a routed decoder's expert banks, which update after the
+    backward: twice its gradients' bytes a layer)."""
+    if window != 1 or scaled or apart:
         return frozenset()
     return frozenset(path for path in once if path in copies)
 

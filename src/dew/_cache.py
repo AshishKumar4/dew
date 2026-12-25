@@ -703,6 +703,12 @@ sampler's generation), which no training step does: an expert layer's exchange t
 recipe's codes and scales (`moe.ExpertMLP`, `moe.rows_wire`), keyed on as `GATHERED` is, so a program
 traced moving them so is never run where a step trains, nor the other way."""
 
+EXCHANGED = _context(default_value=(), priced=False)
+"""The mesh axes the expert exchange tracing runs over (`dew.nn.moe`'s map of it, `expert_routes.exchanged`),
+none outside one: the axes its banks' experts split over, a device's linear index over them naming its own
+experts, which an adapter's groups read where they lie (`expert_routes.Groups.first`), keyed on as `GATHERED`
+is, so a program traced for one exchange's devices is never run for another's."""
+
 REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart
 (`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a
@@ -764,6 +770,13 @@ def collecting[Context: Hashable](context: Context, attribute: str | None = None
     return context
 
 
+def _collectors() -> tuple[Hashable, ...]:
+    """The contexts registered as collecting (`COLLECTING`), read in one step: a module registering its own
+    (`collecting`, on its first import) in another thread while a trace reads them grows the registry, which
+    a loop over it would be walking."""
+    return tuple(COLLECTING)
+
+
 def _listed(context: Hashable, collection) -> list:
     """The list `collection`, `context`'s, collects into (`collecting`'s attribute of it, or itself)."""
     attribute = COLLECTING[context].attribute
@@ -792,7 +805,7 @@ def collecting_as_stated() -> Iterator[None]:
     """A block in which each collecting context holding a collection (`COLLECTING`) holds `COLLECTS`: a held
     trace's key read in it states whether each collects, never which collection, as JAX keys on it."""
     with contextlib.ExitStack() as stack:
-        for context in COLLECTING:
+        for context in _collectors():
             if _held_by(context) is not None:
                 stack.enter_context(_holding(context, COLLECTS))
         yield
@@ -804,7 +817,7 @@ def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
     into the block around it only where its trace is taken (`collect_again`), its first time too."""
     found: list[tuple[Hashable, tuple]] = []
-    fresh = [(context, type(held)()) for context in COLLECTING if (held := _held_by(context)) is not None]
+    fresh = [(context, type(held)()) for context in _collectors() if (held := _held_by(context)) is not None]
     with contextlib.ExitStack() as stack:
         for context, made in fresh:
             stack.enter_context(_holding(context, made))
@@ -818,7 +831,7 @@ def collectors_key() -> tuple:
     context collecting replayable facts that holds a collection (`COLLECTING`: what the trace collected is
     collected again wherever it is taken, `collect_again`), so a trace made where none collected is no
     weighing's."""
-    return tuple(context for context in COLLECTING if _held_by(context) is not None)
+    return tuple(context for context in _collectors() if _held_by(context) is not None)
 
 
 def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:

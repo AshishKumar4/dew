@@ -12,7 +12,7 @@ import optax
 import pytest
 from flax import linen as nn
 from map_judge import marked_seeds
-from model_support import TINY_DECODER, scanning, stacked_as, under_kernels, unrolled
+from model_support import TINY_DECODER, saved_past_arguments, scanning, stacked_as, under_kernels, unrolled
 from reference_error import assert_as_exact, dew_path, widened
 from token_support import token_rows
 
@@ -127,27 +127,33 @@ def test_a_run_updating_in_its_backward_moves_as_the_whole_steps_update_would(ba
 @pytest.mark.parametrize("generation, dtype, width", [("sm80", "bfloat16", None), ("sm80", "bfloat16", 512)])
 def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, width):
     """The scanned step that updates in its backward (row 4098), compiled for a GPU (`compile_ahead`), under
-    bf16 copies of float32 weights too, where the masters' update is the backward's, holds no more
-    temporaries than its reference: the same scanned step under global-norm clipping, whose compile holds
-    the layers' gradient whole, less that gradient (each of the layers' weights at the dtype the step
-    differentiates it in, its compute copy's where the step reads one), plus one layer's rows of the state
-    the walk moves (the layers' weights as the state holds them and the optimizer's moments of them, over
-    the run's layers): the rows a layer's update reads, which XLA keeps beside the stacks or fuses into
-    their writes as it fuses (row 7953: one barrier in the loss flipped which). A regression bound, read
-    off the clipped step's own input state: at width 512 on an A100 it catches a walk that kept slices of
-    the stacks past a layer's writes (row 8389)."""
+    bf16 copies of float32 weights too, where the masters' update is the backward's, holds no layer's gradient
+    past its update: as its layers grow from half to all of `LAYERS`, its temporaries grow by less than the
+    layers' gradient does (each of the layers' weights at the dtype the step differentiates it in, its compute
+    copy's where the step reads one), which a step holding every layer's gradient to its update grows by at
+    least: the same scanned step under global-norm clipping, whose compile holds the layers' gradient whole,
+    the bound's witness where its gradient is its temporaries' (at width 512; the narrow model's clipped step
+    holds its few gradient bytes elsewhere). Its premise: what each layer's forward saves for its reverse
+    (`model_support.saved_past_arguments`), which the step holds a layer of beside its update, grows by less
+    than the layers' gradient, so the growth measures a gradient held alone. What is constant in depth
+    cancels: one layer's update and every per-layer temporary of its walk, its attention's reverse among
+    them, whose Rime launches on sm80 (row 20211) left the clipped step 4 MB leaner than XLA's walk of its
+    composites, past a bound read off that step's whole temporaries. It catches a walk that kept slices of the
+    stacks past a layer's writes (row 8389), which grow by a layer's rows a layer."""
     wider = {} if width is None else {"emb_features": width, "mlp_features": 4 * width,
                                       "num_heads": max(2, width // 64)}
+    tokens = jax.ShapeDtypeStruct((1, SEQ), jnp.int32)
 
-    def built(optimizer: OptimConfig | optax.GradientTransformation):
+    def built(optimizer: OptimConfig | optax.GradientTransformation, layers: int) -> tuple[Trainer, int]:
+        """A run of `layers` and its step's temporaries."""
         gpu = compile_only_gpus(generation, 1, 80 * 2**30)
-        model = decoder(dtype=dtype, num_layers=LAYERS, **wider)
+        model = decoder(dtype=dtype, num_layers=layers, **wider)
         run = Trainer(LMObjective(model, SEQ), optimizer, key=jax.random.key(0), mesh=MeshSpec().build(gpu),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=TINY_SHARD)), split=1,
                       checkpoints=None,
                       tracker=None)
         run.validate(steps=8)
-        return run
+        return run, compile_ahead(run, token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
 
     def layer_leaves(tree) -> list:
         # The layers' leaves: under a layer's own tree (`layers_<i>`) or a run's stacked one
@@ -161,19 +167,43 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
     def held(leaves) -> int:
         return sum(int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in leaves)
 
-    updating = compile_ahead(built(ADAMW), token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
-    # Its clipping read through a chain, which reads its gradients as given (`dew.optim.widens`): the step
-    # differentiates the masters, as the step updating in its backward does, and takes no gradient at a
-    # compute copy (`dew.training.narrow.at_copies`), which would hold it narrower than the bound reads.
-    run = built(optax.chain(dataclasses.replace(ADAMW, clip=1.0).build(8)))
-    clipped = compile_ahead(run, token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
-    executable = run.executable
-    assert executable is not None
-    (state, *_), _ = executable.args_info
-    # Each layer's gradient as its backward forms it: in its compute copy's dtype where the step reads one.
-    gradient = held(layer_leaves(merge(state.variables["params"], (state.compute or {}).get("params", {}))))
-    rows = (held(layer_leaves(state.variables["params"])) + held(layer_leaves(state.opt_state))) // LAYERS
-    assert updating <= clipped - gradient + rows, (updating, clipped, gradient, rows)
+    def read(run: Trainer):
+        # The parameters as the step reads them: each its compute copy where the step holds one.
+        executable = run.executable
+        assert executable is not None
+        (state, *_), _ = executable.args_info
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
+                            merge(state.variables["params"], (state.compute or {}).get("params", {})))
+
+    def gradient(run: Trainer) -> int:
+        # The layers' gradient as its backward forms it: in its compute copy's dtype where the step reads one.
+        return held(layer_leaves(read(run)))
+
+    def saved(run: Trainer) -> int:
+        # What the model's forward saves for its reverse over its tokens, each value whose shape holds their
+        # rows and positions side by side: its rows' activations, never a parameter's copy, which the step
+        # reads as its argument.
+        model = run.objective.model
+        variables = run.objective.model_variables(run.objective.drawn_shapes())
+        constants = {key: value for key, value in variables.items() if key != "params"}
+
+        def loss(params, tokens):
+            return jnp.sum(jnp.asarray(model.apply({"params": params, **constants}, tokens), jnp.float32))
+
+        return sum(aval.size * aval.dtype.itemsize for aval in saved_past_arguments(loss, read(run), tokens)
+                   if any(aval.shape[at:at + 2] == tokens.shape for at in range(aval.ndim - 1)))
+
+    depths = (LAYERS // 2, LAYERS)
+    updating = [built(ADAMW, layers) for layers in depths]
+    grown = updating[1][1] - updating[0][1]
+    gradients = gradient(updating[1][0]) - gradient(updating[0][0])
+    saves = saved(updating[1][0]) - saved(updating[0][0])
+    assert saves < gradients, (saves, gradients)
+    assert grown < gradients, (grown, gradients, saves)
+    if width is not None:
+        clipped = [built(optax.chain(dataclasses.replace(ADAMW, clip=1.0).build(8)), layers)[1]
+                   for layers in depths]
+        assert clipped[1] - clipped[0] >= gradients, (clipped, gradients)
 
 
 LAYERS = 8

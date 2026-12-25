@@ -815,6 +815,30 @@ def planned_rows(plans: Sequence[Planned], width: int) -> int:
     return windows_needed(lengths, width, keys=[key for plan in shared for key in plan.keys(layout)])
 
 
+def per_entry_routing(session: Session, physical: Sequence[int]) -> Session:
+    """`session` with each call's routing record (`Draw.routed_experts`, each site's where it is keyed) an
+    entry each time a layer of the policy runs, `physical` the stack layer each runs
+    (`dew.nn.protocols.RoutingEntries`): a record of one entry a stack layer (an engine's that replays a
+    layer's choice on every pass, a run's an earlier Dew recorded so and a journal restores) takes each
+    entry's layer's (`looping.per_entry`), as the policy replays it. A cohort mixing such records with
+    fresh ones then chains, plans, packs and agrees on one layout (`_merged`, `agreed_records`), which
+    records of two forms disagree on (row 19904)."""
+    from dew.nn.backbones.looping import per_entry
+
+    def read(record: np.ndarray) -> np.ndarray:
+        return per_entry(np.asarray(record), physical)
+
+    def entered(call: Call) -> Call:
+        record = call.routed_experts
+        if record is None:
+            return call
+        held = ({site: read(value) for site, value in record.items()} if isinstance(record, Mapping)
+                else read(record))
+        return replace(call, routed_experts=held)
+
+    return replace(session, calls=tuple(entered(call) for call in session.calls))
+
+
 def packed_rows(sessions: Sequence[Session], width: int, *, truncation: str, share: bool = False) -> int:
     """How many `width`-id rows `pack` fills with `sessions`' chains under `truncation`, their group's
     prompts shared where `share` (`pack`)."""

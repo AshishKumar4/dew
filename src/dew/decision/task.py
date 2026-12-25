@@ -46,7 +46,7 @@ from dew.decision.data import Example
 from dew.decision.head import Head
 from dew.decision.images import Images
 from dew.decision.inputs import OPTION_TILE, DecisionInputs
-from dew.decision.kept_parts import KeptParts, rows_placed
+from dew.decision.kept_parts import Continued, KeptParts, rows_placed
 from dew.decision.laya import LAYA
 from dew.decision.layout import (
     QUESTION_FIELDS,
@@ -1358,11 +1358,15 @@ class Decide(SavedRunTask, InItsForm):
     def _part_empty(self, variables: Variables, shared: SharedPart, length: int) -> Variables:
         """An empty decode cache of the shapes and placement `_part_cached` leaves of `shared`, computed by no
         call: what a padding pass continues where no process of its pool fills a part."""
+        return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype, device=leaf.sharding),
+                            self._part_shapes(variables, shared, length))
+
+    def _part_shapes(self, variables: Variables, shared: SharedPart, length: int) -> Variables:
+        """The shapes and placement of the decode cache `_part_cached` leaves of `shared`, traced, not run."""
         plan, given = self._part_given(variables, shared, length)
         shapes = jax.eval_shape(functools.partial(type(self.model).part_cached, self.model), variables,
                                 *given)
-        return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype, device=leaf.sharding),
-                            rows_placed(shapes, plan))
+        return rows_placed(shapes, plan)
 
     def _part_cached(self, variables: Variables, shared: SharedPart, length: int) -> Variables:
         """The decode cache rows over `shared` continue, computed in a call of `length` tokens
@@ -1916,28 +1920,42 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         if planned.rows[0].media is not None:
             return self.decide._seen_pass(planned, variables, counted=self.passes,
                                           confidence_exit=self.confidence_exit, depths=self.depths)
-        shared = None if self.kept is None else shared_part(planned.rows[0].encoded)
-        continued, whole = (False, True) if self.kept is None else self.kept.continues(shared)
+        encoded = self._encoded(planned)
+        if self.kept is None:
+            return self._whole(variables, encoded)
+        # Every process continues its own part's cache at the pool's shape, or, where its rows continue none
+        # beside a pool's that do, pads that pass; the rows over no part run whole, as a server keeping none
+        # runs them, at the shape every process's pass takes, rows over a part padding it, their answers the
+        # continuation's (`KeptParts.pooled`, rows 19931, 19939).
+        shared = shared_part(planned.rows[0].encoded)
+        # The pool's votes follow a warm-up compiling behind (`_pool_warmed`), which votes as these do.
+        scoring.before_admission()
+        pool = self.kept.pooled(self.kept.weighed(variables), shared, self._continuing(planned, shared),
+                                encoded, self.decide, joins=self.confidence_exit is None)
         scores: list[RowScores] = []
-        if continued:
-            assert self.kept is not None
-            # Every process continues its own part's cache at the pool's shape, or, where its rows continue
-            # none beside a pool's that do, pads that pass (`KeptParts.continues`, `agreed`).
-            cache = self.kept.read(variables, shared, counted=self.passes)
-            over = (None if shared is None else
-                    planned.over([continuing(row.encoded) for row in planned.rows]))
-            continuation = self.kept.decide._pass(self.kept.agreed(over), variables, counted=self.passes,
-                                                  cache=cache)
-            scores = continuation if shared is not None else scores
-        if not whole:
+        if pool.continuation is not None:
+            assert pool.fill is not None
+            cache = self.kept.read(variables, shared, pool.fill, counted=self.passes)
+            scores = self.kept.decide._pass(pool.continuation, variables, counted=self.passes, cache=cache)
+        if pool.whole is None:
             return scores
-        # The rows over no part run whole, as a server keeping none runs them; a pool keeping parts runs that
-        # pass at the shape every process's takes, rows over a part padding it, their answers the
-        # continuation's (row 19931).
-        encoded = planned.over([row.encoded for row in planned.rows])
-        joins = self.confidence_exit is None
-        text = (encoded if self.kept is None else
-                self.kept.agreed(None if shared is not None else encoded, self.decide, joins=joins))
+        found = self._whole(variables, pool.whole)
+        return scores if shared is not None else found
+
+    @staticmethod
+    def _encoded(planned: PlannedPass[_Row]) -> PlannedPass[Encoded]:
+        """`planned`'s rows whole, as laid out (`_Row.encoded`)."""
+        return planned.over([row.encoded for row in planned.rows])
+
+    @staticmethod
+    def _continuing(planned: PlannedPass[_Row], shared: SharedPart | None) -> PlannedPass[Encoded] | None:
+        """`planned`'s rows continuing `shared`, the part its first row is over; None where it is over
+        none."""
+        return None if shared is None else planned.over([continuing(row.encoded) for row in planned.rows])
+
+    def _whole(self, variables: Variables, text: PlannedPass[Encoded]) -> list[RowScores]:
+        """`text` run whole, in the parts its admitted width takes (`_admitted`), its rows' scores in
+        order."""
         (width,), _ = self._admitted(variables, [text])
         found = {}
         for indices, windows in text.parts(width):
@@ -1945,7 +1963,7 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                                      confidence_exit=self.confidence_exit, depths=self.depths)
             if indices:
                 found.update(zip(indices, part, strict=True))
-        return scores if shared is not None else [found[i] for i in range(len(text))]
+        return [found[i] for i in range(len(text))]
 
     def _admitted(self, variables: Variables, texts: Sequence[PlannedPass[Encoded]]
                   ) -> tuple[list[int], Collection[PassShape]]:
@@ -2047,16 +2065,40 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
         return self._warm(variables, self.decide._probes(), ())
 
     def compile_passes(self, variables: Variables, passes: Sequence[Sequence[_Row]]) -> tuple[PassShape, ...]:
-        texts, images, over = [], [], []
-        for planned in map(self._placed, passes):
-            if planned.rows[0].media is not None:
-                images.append(planned)
-            elif self.kept is not None and (shared := shared_part(planned.rows[0].encoded)) is not None:
-                over.append((shared, planned.over([continuing(row.encoded) for row in planned.rows])))
-            else:
-                texts.append(planned.over([row.encoded for row in planned.rows]))
-        ahead = () if self.kept is None else self.kept.compiled(variables, over)
-        return (*ahead, *(self._warm(variables, texts, images) if texts or images else ()))
+        placed = list(map(self._placed, passes))
+        images = [planned for planned in placed if planned.rows[0].media is not None]
+        texts = [planned for planned in placed if planned.rows[0].media is None]
+        if self.kept is None:
+            return self._warm(variables, [self._encoded(planned) for planned in texts], images)
+        return (*self._pool_warmed(variables, texts), *(self._warm(variables, [], images) if images else ()))
+
+    def _pool_warmed(self, variables: Variables, texts: Sequence[PlannedPass[_Row]]) -> tuple[PassShape, ...]:
+        """Compile the programs a pool keeping parts runs for `texts`, each process's passes in turn as its
+        live passes take them (`KeptParts.pooled`, row 19939): the parts each fill computes at the pool's
+        length beside the parts its earlier passes leave held (`KeptParts.hold`), the continuations and
+        whole passes at the pool's shapes, a process of fewer passes padding the rest (`KeptParts.agreed`'s
+        None)."""
+        kept = self.kept
+        assert kept is not None
+        held = kept.accounted(variables)
+        count = max(passes for (passes,) in kept.votes([len(texts)]))
+        continued: list[Continued] = []
+        whole: list[PlannedPass[Encoded]] = []
+        for index in range(count):
+            planned = texts[index] if index < len(texts) else None
+            shared = None if planned is None else shared_part(planned.rows[0].encoded)
+            encoded = None if planned is None else self._encoded(planned)
+            pool = kept.pooled(held, shared, None if planned is None else self._continuing(planned, shared),
+                               encoded, self.decide, joins=self.confidence_exit is None)
+            if pool.continuation is not None:
+                assert pool.fill is not None
+                continued.append((shared, pool.fill, pool.continuation))
+                if shared is not None:
+                    kept.hold(held, shared, None)
+            if pool.whole is not None:
+                whole.append(pool.whole)
+        ahead = kept.warmed(variables, continued) if continued else ()
+        return (*ahead, *(self._warm(variables, whole, ()) if whole else ()))
 
     def _warm(self, variables, texts, images):
         widths, warmed = self._admitted(variables, texts)

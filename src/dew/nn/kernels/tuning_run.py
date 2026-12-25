@@ -1587,6 +1587,17 @@ def tuning_mode(
     return "oracle" if oracle_enabled(target) else "off"
 
 
+@contextlib.contextmanager
+def lowering(*, collective: bool) -> Iterator[None]:
+    """What `tuned` lowers a program in, which keys what is kept of it: the stored picks read, and in a pool's
+    work (`collective`) those its processes settled alone (`tuning.settled_only`)."""
+    from dew.nn.kernels.tuning import settled_only
+
+    settled = collective and _coordination.pool_size() > 1
+    with reading(), settled_only() if settled else contextlib.nullcontext():
+        yield
+
+
 def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
           collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
@@ -1597,8 +1608,6 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     oracle_active = oracle_enabled(collective=collective)
     if not (generation.triton_runs() or _on_its_tpu() or oracle_active):
         return Tuned(lower(), None)
-    from dew.nn.kernels.tuning import settled_only
-
     local_rank = not collective or jax.process_index() == 0
     measurer = _measurer(measure) if local_rank else None
     evidence_target = (
@@ -1609,7 +1618,7 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     use_settled = collective and _coordination.pool_size() > 1
     with reading(), tuning_evidence.measuring(evidence_target):
         while True:
-            with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
+            with lowering(collective=collective), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
             # Every process the same reach before any returns or raises: terminate on `_settle_step`'s

@@ -140,11 +140,26 @@ def absl_flags_parsed() -> None:
         flags.FLAGS.mark_as_parsed()
 
 
-def started_worker(*index: int) -> None:
-    """A Grain worker's start (`worker_init_fn`): Abseil's flags parsed (`absl_flags_parsed`), and its end
-    tied to its parent's (`dies_with_parent`)."""
+TABLES: int | None = None
+"""The bytes of decoded tables this process keeps of the sources it reads by index
+(`dew.data.sources.files._HeldTables`): its share of its read's memory budget (`Loading.tables_share`), handed
+a Grain worker as its parent sized it (`started_worker`) and set by a read in its own process as it opens
+(`hold_tables`); None where no read set it."""
+
+
+def hold_tables(tables: int) -> None:
+    """This process keeps `tables` bytes of decoded tables (`TABLES`)."""
+    global TABLES
+    TABLES = tables
+
+
+def started_worker(index: int, count: int, *, tables: int) -> None:
+    """A Grain worker's start (`worker_init_fn`, handed its index and its pool's `count`, and the `tables`
+    bytes its parent's read gives it, `functools.partial`): Abseil's flags parsed (`absl_flags_parsed`), its
+    tables' share held (`hold_tables`), and its end tied to its parent's (`dies_with_parent`)."""
     absl_flags_parsed()
-    dies_with_parent(*index)
+    hold_tables(tables)
+    dies_with_parent(index, count)
 
 
 def dies_with_parent(*_: int) -> None:
@@ -155,7 +170,7 @@ def dies_with_parent(*_: int) -> None:
     left its workers reading into a queue no one empties: 81 of them on one host, 47 GB between
     them, a day later. A spawned worker holds its parent's sentinel, a pipe only the parent
     writes, which reads as ended once the parent has exited; a thread waits on it and ends the
-    worker. Grain hands a worker its index and their count, which it reads none of."""
+    worker. Grain hands a worker its index and their count, which `started_worker` reads."""
     import multiprocessing.connection
     import os
     import threading

@@ -286,7 +286,7 @@ def a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel: str, *,
     bits = selected_bits(mask, groups, own)
     runs = selected_runs(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks),
                          jnp.asarray(bounds.astype(np.int32)), own=own, causal=False)
-    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32 + 1, queries)
+    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, -(-keys // 32), queries)
     def kept(within):
         return np.asarray(attention_masks.dense(attention_masks.spans(queries, keys, rows, runs=within)))
 
@@ -300,13 +300,13 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     a_top_k_mask_is_its_selection_and_its_keys_bits_are_its_runs(kernel, traced=kernel == "rime")
 
 
-def test_a_selection_of_no_keys_packs_one_empty_word():
-    """`selected_bits` of a call with no keys reads no choice: its words are the one past its keys its
-    attention's walks read (`bits_words`), none set."""
+def test_a_selection_of_no_keys_packs_no_word():
+    """`selected_bits` of a call with no keys reads no choice and packs no word: as many as hold its keys,
+    which its attention's walks read (`key_words`)."""
     from dew.nn.sparse_selection import selected_bits
 
     bits = selected_bits(jnp.zeros((2, 4, 0), jnp.bool_), jnp.zeros((2, 0), jnp.int32))
-    np.testing.assert_array_equal(np.asarray(bits.words), np.zeros((2, 1, 4), np.int32))
+    assert bits.words.shape == (2, 0, 4), bits.words.shape
 
 
 def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
@@ -1017,7 +1017,7 @@ def _check_sm103_chunked_qsa_compile():
     from kernel_compile import lowered_for
 
     from dew.nn import programs
-    from dew.nn.attention_masks import bits_words
+    from dew.nn.attention_masks import key_words
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls, operations
     from dew.nn.kernels.templates import assembled, compiling
@@ -1069,19 +1069,19 @@ def _check_sm103_chunked_qsa_compile():
     assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
     v_pack = [c for c in v_calls if c.name.startswith("packed_slot_bits")]
     assert v_pack, [c.name for c in v_calls]
-    expected_words = bits_words(16384)
+    expected_words = key_words(16384)
     assert all(out_shape == (1, expected_words, 32)
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
     pack_grids = [e.params["grid_mapping"].grid for e in programs.equations(piece_traced.jaxpr)
                   if e.params.get("name") == "packed_slot_bits"]
     assert pack_grids == [(1, (expected_words + 7) // 8, 1)], pack_grids
     # Row 19554: `packed_bits` derives split parallelism from usable CTA residency on B300:
-    # unpacked B=1 Q=8192 launches full (1, 33, 128) = 4224 CTAs with zero `filled` kernel;
+    # unpacked B=1 Q=8192 launches full (1, 32, 128) = 4096 CTAs with zero `filled` kernel;
     # long B=1 Q=32768 launches resident splits (1, 5, 512) = 2560 CTAs over document-local spans.
     from dew.nn.kernels.packed_bits import packed_bits
 
     def _compile_packed(length: int):
-        words = bits_words(length)
+        words = key_words(length)
         chosen_s = jax.ShapeDtypeStruct((1, length, length // 4), jnp.int8)
         entry_s = jax.ShapeDtypeStruct((1, 32 * words), jnp.int32)
         q_doc = jax.ShapeDtypeStruct((1, length), jnp.int32)
@@ -1094,10 +1094,10 @@ def _check_sm103_chunked_qsa_compile():
         return low, grids
 
     low_8k, grids_8k = _compile_packed(8192)
-    assert grids_8k == [(1, (bits_words(8192) + 7) // 8, 128)], grids_8k
+    assert grids_8k == [(1, (key_words(8192) + 7) // 8, 128)], grids_8k
     low_32k, grids_32k = _compile_packed(32768)
     assert len(grids_32k) == 1 and grids_32k[0][0] == 1 and grids_32k[0][2] == 512, grids_32k
-    assert 1 < grids_32k[0][1] < (bits_words(32768) + 7) // 8, grids_32k
+    assert 1 < grids_32k[0][1] < (key_words(32768) + 7) // 8, grids_32k
     for mod, names in (
         (lowered, ("indexer_scores",)),
         (lowered_p, ("indexer_scores", "packed_slot_bits")),

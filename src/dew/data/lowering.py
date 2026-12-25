@@ -75,7 +75,7 @@ from dew.data.completion import (
     released,
     released_in_place,
 )
-from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
+from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, hold_tables, started_worker
 from dew.data.dataset import (
     SHARED_BYTES,
     DataPartition,
@@ -1176,6 +1176,8 @@ class _Build:
     spans: dict[tuple[tuple[int, ...], int, TokenSplit, int], list[tuple[int, int, int]]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
+    tables: int = 0
+    """Each reading process's bytes of decoded tables (`concurrent.TABLES`), as `made` shares them out."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -1306,7 +1308,7 @@ class _Build:
         workers to filter after them instead (`MapDataset.mp_prefetch`). The workers are the ones
         written (`.workers(n)`), else the loading's; a corpus of a mixture that writes its own reads
         in those."""
-        count = _workers(pipeline, self.loading)
+        count = worker_stage(pipeline, self.loading).count
         written = any(isinstance(stage, Workers) for stage in _steps(pipeline))
         # An elastic read reads its inputs as workers do, by index (`_InputOrder`) or as a stream
         # (`_StreamOrder`), none of them too, so its position is the same whatever their count; after its
@@ -1664,7 +1666,7 @@ class _Build:
         the bound whole before it cuts its shares. Each loading worker reads its own slice of its share's
         root (`dew.data.shards`), a copy of the stages after it, so a bound the workers would each take whole
         is dealt to their slices as a pool's shares are dealt theirs."""
-        one_reader = partition.count == 1 and _workers(pipeline, self.loading) < 2
+        one_reader = partition.count == 1 and worker_stage(pipeline, self.loading).count < 2
         if self.global_order or not self.training or one_reader:
             return None
         return examples_limit(pipeline.stages)
@@ -2026,7 +2028,7 @@ class _Build:
                 pygrain.MultiprocessingOptions(
                     num_workers=stage.count, per_worker_buffer_size=stage.buffer
                 ),
-                worker_init_fn=started_worker,
+                worker_init_fn=functools.partial(started_worker, tables=self.tables),
             )
         elif isinstance(stage, Native):
             # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
@@ -2182,7 +2184,7 @@ class _Build:
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *,
              fill: bool = True) -> Lowered:
         """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
-        making = dataclasses.replace(self, noted={})
+        making = dataclasses.replace(self, noted={}, tables=self.loading.tables_share(pipeline))
         stream, after = making.batched(pipeline, partition, offset, fill=fill)
         return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 
@@ -2360,9 +2362,11 @@ class _Build:
         with the loading's own workers last when the pipeline names none. Host steps run in the
         reader that wraps this stream."""
         stages = [(at, pipeline.stages[at]) for at in after]
-        if self.loading.workers and self.pool is None and _at(pipeline.stages, Workers) is None:
-            workers = Workers(self.loading.worker_count, self.loading.ahead)
-            stages.append((len(pipeline.stages), workers))
+        if self.pool is None and _at(pipeline.stages, Workers) is None:
+            if self.loading.workers:
+                stages.append((len(pipeline.stages), Workers(self.loading.worker_count, self.loading.ahead)))
+            else:
+                hold_tables(self.tables)
         for at, stage in stages:
             # A pooled read's workers read before its batch (`pooled`).
             if not isinstance(stage, MapBatch) and not (isinstance(stage, Workers) and self.pool is not None):
@@ -2417,10 +2421,6 @@ def worker_stage(pipeline: Pipeline, loading: Loading) -> Workers:
     its loading holds ready (`Loading.ahead`)."""
     return next((stage for stage in pipeline.stages if isinstance(stage, Workers)),
                 Workers(loading.worker_count, loading.ahead))
-
-
-def _workers(pipeline: Pipeline, loading: Loading) -> int:
-    return worker_stage(pipeline, loading).count
 
 
 @dataclasses.dataclass(frozen=True)

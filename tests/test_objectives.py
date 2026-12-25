@@ -150,9 +150,12 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
         next_s, loss_s, *_ = step_s(state_s, batch)
         assert_computes_the_oracle(np.asarray(loss_g), np.asarray(loss_s),
                                    "gathered vs sharded PPO loss", roundings=10_000)
+        # Each trainer's state on its layers (`Trainer.stored`): the sharded twin's stores its runs stacked
+        # (`decoder_stages.trained`), the gathered one's on its layers, where its plan reads its block.
+        stored_g, stored_s = trainer_g.stored(next_g), trainer_s.stored(next_s)
         for part_name in ("policy", "critic"):
-            g_leaves = jax.tree.leaves(next_g.variables["params"][part_name])
-            s_leaves = jax.tree.leaves(next_s.variables["params"][part_name])
+            g_leaves = jax.tree.leaves(stored_g.variables["params"][part_name])
+            s_leaves = jax.tree.leaves(stored_s.variables["params"][part_name])
             assert any(not np.array_equal(np.asarray(a), b)
                        for a, b in zip(g_leaves, before[part_name], strict=True))
             for idx, (got, ref) in enumerate(zip(g_leaves, s_leaves, strict=True)):

@@ -955,13 +955,18 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     19758); positions an Explicit axis splits are each device's own blocks, summed over the devices
     (`shard_map`, `psum`), but over an axis the kernel is `reduced` on (a gathered weight's,
     `Loop(gathered='sharded')`): there each device's sum is left its partial, typed `unreduced` as JAX types
-    a reduced operand's cotangent, which the gather's transpose sums (row 19781). Chosen by the platform a
-    program lowers for, an accelerator's the plain product, its program a `dot_general` to every reader of it
-    (flops, the fuser, GEMM routing): the CPU's choice stages the transpose's one equation there, its blocks
-    traced by a CPU's lowering alone (row 19737; row 19735: a context of no tokens). None where the product is
-    no such kernel's: another contraction, a parameter on the left, an operand of partial sums
-    (`holds_partial`)."""
-    if parameter != 1 or _cache.INLINE_DEFAULT.value or not _float32_products(*operands):
+    a reduced operand's cotangent, which the gather's transpose sums (row 19781). A CPU's trace, which may
+    lower for another platform (`TRACED_MARKED`), chooses by the platform a program lowers for, an
+    accelerator's the plain product, its program a `dot_general` to every reader of it (flops, the fuser,
+    GEMM routing), its blocks traced by a CPU's lowering alone (row 19735: a context of no tokens). None where
+    the call's code is chosen for an accelerator (`generation.backend`), whose trace then stages no CPU arm
+    of a layer's product nor its derivative (row 19737: an accelerator's fit staged both arms of each
+    projection), or where the product is no such kernel's: another contraction, a parameter on the left, an
+    operand of partial sums (`holds_partial`)."""
+    from dew.nn.kernels.generation import backend
+
+    if (parameter != 1 or _cache.INLINE_DEFAULT.value or backend() != "cpu"
+            or not _float32_products(*operands)):
         return None
     if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
         return None
@@ -1003,25 +1008,13 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     landed = None if placed is None else jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
         *(spec_partitions(placed.spec, rhs.ndim)[axis] for axis in laid), unreduced=partial))
 
-    def aligned(cotangent: jax.Array) -> jax.Array:
-        """The output's cotangent placed as the input places its batches and positions, its columns on the
-        axes those leave it: a stated output's otherwise (`out_sharding`, row 19758: a replicated one beside
-        positions an Explicit axis splits), which the contraction over the positions could not read."""
-        given = explicit_placement(jax.typeof(cotangent))
-        if given is None:
-            return cotangent
-        taken = {name for entry in read for name in mesh_axes(entry)}
-        left = kept_axes(given.spec, lambda name: name not in taken)
-        columns = spec_partitions(left, cotangent.ndim)[len(read):]
-        return resharded_as(given.spec.update(partitions=(*read, *columns)), cotangent)
-
     def kernel_cotangent(lhs: jax.Array, rhs: jax.Array, cotangent: jax.Array) -> jax.Array:
         def local(cotangent, lhs, out_sharding):
             return positions_dot_p.bind(cotangent, lhs, dimension_numbers=summed, precision=stated,
                                         preferred_element_type=result_dtype, out_sharding=out_sharding)
 
         with contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-            cotangent = aligned(cotangent)
+            cotangent = _read_as_placed(cotangent, read)
             if mesh is None or not across:
                 part = local(cotangent, lhs, landed)
             else:
@@ -1057,6 +1050,20 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     blocked = bind(Statement("test_a_cpu_sum_of_products_holds_every_order", meaning=written),
                    Realization(written, pulled=pulled))
     return jax.lax.platform_dependent(lhs, rhs, cpu=blocked, default=written)
+
+
+def _read_as_placed(cotangent: jax.Array, read: tuple) -> jax.Array:
+    """A product's output `cotangent` placed as its input places its batches and positions (`read`, their
+    entries), its columns on the axes those leave it (`_parameter_blocked`'s kernel cotangent): a stated
+    output's otherwise (`out_sharding`, row 19758: a replicated one beside positions an Explicit axis splits),
+    which the contraction over the positions could not read."""
+    given = explicit_placement(jax.typeof(cotangent))
+    if given is None:
+        return cotangent
+    taken = {name for entry in read for name in mesh_axes(entry)}
+    left = kept_axes(given.spec, lambda name: name not in taken)
+    columns = spec_partitions(left, cotangent.ndim)[len(read):]
+    return resharded_as(given.spec.update(partitions=(*read, *columns)), cotangent)
 
 
 def _wide(product: Callable[..., jax.Array], preferred_element_type, *operands) -> jax.Array:

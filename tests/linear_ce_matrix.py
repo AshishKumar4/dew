@@ -56,16 +56,22 @@ def _loss(hidden, head, targets, bias):
     return loss, log_z
 
 
+def _gradient(hidden, head, targets, bias):
+    """`_loss`'s gradients of the states and the head, which a backward that takes none of the head's form
+    refuses a pin of (`linear_ce.takes_head_gradients`; its bias the products' epilogue adds)."""
+    return jax.grad(lambda a, b: jnp.sum(_loss(a, b, targets, bias)[0]), argnums=(0, 1))(hidden, head)
+
+
 def supported(case: dict[str, str]) -> bool:
-    """Whether the route serves `case` (tests/kernel_matrix.py): its loss traced for its shapes as its
-    generation within an abstract mesh of one of its devices, Rime named, reports Rime's for `linear_ce` (a
-    refusal, a call it does not serve)."""
+    """Whether the route serves `case`: its loss and its gradients traced for its
+    shapes as its generation within an abstract mesh of one of its devices, Rime named, report Rime's for
+    `linear_ce` (a refusal, a call it does not serve)."""
     def spec(array):
         return None if array is None else jax.ShapeDtypeStruct(array.shape, array.dtype)
 
     hidden, head, targets, bias, *_ = map(spec, _operands(case, 0))
     try:
-        routes = traced_routes(case["generation"], _loss, hidden, head, targets, bias, linear_ce="rime")
+        routes = traced_routes(case["generation"], _gradient, hidden, head, targets, bias, linear_ce="rime")
     except selection.KernelRefused:
         return False
     return [route.kernel for route in routes if route.choice == "linear_ce"] == ["rime"]

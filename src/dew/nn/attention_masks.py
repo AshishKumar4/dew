@@ -120,9 +120,10 @@ def combined_attention_mask(query_length: int, key_length: int, causal: bool,
 @dataclasses.dataclass(frozen=True)
 class KeyBits:
     """Each query's visible keys packed 32 to a word, `words` `[B, W, Q]` int32 (`[1, W, Q]` every row's):
-    bit b of word w whether query q may see key `32 w + b`, `W` at least `ceil(K / 32)`, a bit past the keys
-    none. `scaled_dot_product_attention`'s `key_runs` given so are the union its runs would state, packed as
-    Rime's walks read it (queries last, a query block's word one contiguous read): a selection
+    bit b of word w whether query q may see key `32 w + b`, `W` at least `ceil(K / 32)` (`key_words`,
+    the words a call reads), a bit past the keys none. `scaled_dot_product_attention`'s `key_runs` given so
+    are the union its runs would state, packed as Rime's walks read it (queries last, a query block's word
+    one contiguous read): a selection
     builds it at once (`dew.nn.sparse_selection.selected_bits`), no run list or scatter between them. The
     call's other bounds (causality, documents, lengths, starts, validity) still narrow it; it takes no chunk,
     window over places or block and image groups, whose narrowings read runs. Every route but Rime's
@@ -131,11 +132,14 @@ class KeyBits:
     no ids beside them (`spans`, which narrows any bits by the call's key validity itself).
     `bounded` bits already lie within the call's causality, documents and key validity besides (a selection
     formed within them, `dew.nn.qsa.qsa_bits`): `spans` narrows them by the lengths and starts a
-    call gives alone, so its walks read the words as they were written, no pass over them between."""
+    call gives alone, so its walks read the words as they were written, no pass over them between. `reads`,
+    where given, the most keys any query's bits set (a selection's budget, `qsa_bits`'), which bounds the
+    work its launches state (`KeySpans.reads`)."""
 
     words: jax.Array
     documented: bool = dataclasses.field(default=False, metadata={"static": True})
     bounded: bool = dataclasses.field(default=False, metadata={"static": True})
+    reads: int | None = dataclasses.field(default=None, metadata={"static": True})
 
     def over(self, keys: int) -> Self:
         """These bits of a call over `keys` keys, none set past their own: a selection formed over the slots a
@@ -155,7 +159,9 @@ class KeySpans:
     lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, each at
     most `keys` (its caller's bound, a cache's cursor within its capacity, made once where the lengths come
     in: `dew.nn.kv_cache.KVStore.decode`), every query's interval `[0, length)`, which `start` and `end`
-    state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them."""
+    state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them; `reads`,
+    the most keys any query sees where its bits or its window state one (`KeyBits.reads`), which the
+    launches' stated work takes as its bound (`dew._rime.composites.attention_surface`'s `reads`)."""
 
     start: jax.Array
     end: jax.Array
@@ -167,6 +173,11 @@ class KeySpans:
     excluded: bool = dataclasses.field(default=True, metadata={"static": True})
     bits: jax.Array | None = None
     lengths: jax.Array | None = None
+    reads: int | None = dataclasses.field(default=None, metadata={"static": True})
+    reached: tuple[int, int] = dataclasses.field(default=(-1, -1), metadata={"static": True})
+    """The keys left and right of its own index a query reaches (-1 unbounded), by the call's static causality
+    and index window where its own key is its index (`attention_masks.spans`), which the launches' stated
+    work takes as its bound beside `reads`."""
 
     def per_query(self) -> Self:
         if self.per_span == 1:
@@ -382,6 +393,8 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         place = jnp.broadcast_to(jnp.asarray(slots, jnp.int32), (batch, queries))
         end = jnp.where(place < 0, 0, end)
         start = jnp.where(place < 0, 0, start)
+    # Whether each query's own key is its index, which a bound by its index then states (`KeySpans.reached`).
+    indexed = place is index
     if causal:
         end = jnp.minimum(end, place + 1)
     # The query's own key, which its block holds: a query placed before its document's keys has none.
@@ -403,6 +416,9 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         end = jnp.minimum(end, place + after + 1)
     if causal and keys > 0:
         start, end = _grouped(start, end, place, own, (floor, bound), block_groups, image_groups)
+    reached, reads = _reached(causal, sliding_window if positions is None else None, queries, keys,
+                              indexed=indexed, widened=block_groups is not None or image_groups is not None,
+                              reads=runs.reads if packed else None)
     # Each narrowing by places a run takes alone: its keys' values in index order, never decreasing within a
     # run, and each query's least and greatest it keeps (`_within_runs`).
     by_places = []
@@ -440,8 +456,11 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
     bits = None
     if packed:
+        # The words Rime's walks read of the call's keys (`key_words`): a selection's words past them, none
+        # set, left (`worded`, none where it wrote as many).
+        words = worded(runs.words, key_words(keys))
         held = runs.bounded and lengths is None and starts is None
-        bits = runs.words if held else clipped_bits(runs.words, start, end, marked)
+        bits = words if held else clipped_bits(words, start, end, marked)
     if packed and (runs.documented or segment_ids is None):
         # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
         # ids beside them, a padding query's interval already empty.
@@ -450,8 +469,25 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     alone = (lengths is not None and not causal and all(x is None for x in others)
              and positions is None and block_groups is None and image_groups is None)
     given = jnp.asarray(lengths, jnp.int32).reshape(-1) if alone else None
-    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits, lengths=given), causal,
+    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits, lengths=given,
+                            reads=reads, reached=reached), causal,
                    sliding_window, chunk, segment_ids, valid, runs, slots)
+
+
+def _reached(causal: bool, window: int | None, queries: int, keys: int, *, indexed: bool, widened: bool,
+             reads: int | None) -> tuple[tuple[int, int], int | None]:
+    """A call's static bounds beside its spans (`KeySpans.reached` and `reads`): the keys left and right of
+    its own a query reaches, its causality's and its index `window`'s (`window_sides`), where its own key is
+    its index (`indexed`); and the most keys any query sees, its bits' `reads` and its window's keys wherever
+    it lies. Its bits' alone where a block or an image group widens a query's keys past the rest (`widened`,
+    `_grouped`)."""
+    if widened:
+        return (-1, -1), reads
+    if window is None:
+        return ((-1, 0 if causal else -1) if indexed else (-1, -1)), reads
+    before, after = window_sides(causal, min(window, queries + keys + 1))
+    count = before + after + 1
+    return ((before, after) if indexed else (-1, -1)), count if reads is None else min(reads, count)
 
 
 def _by_row(spans: KeySpans, causal: bool, *narrowings) -> KeySpans:
@@ -627,22 +663,20 @@ def moved_places(places: jax.Array, by: int) -> jax.Array:
 
 
 def key_words(keys: int) -> int:
-    """The words holding `keys` keys' bits (`KeyBits`), 32 keys a word: their payload, which a caller keeping
-    them counts (`qsa.qsa_bits`' `kept`), beside the word past them `bits_words` lays."""
+    """The words holding `keys` keys' bits (`KeyBits`), 32 keys a word: the words Rime's attention reads of
+    a call's keys, its launch's bits operand `[B, ceil(K / 32), Q]` as its kernel's ABI states it. A
+    selection writing as many (`sparse_selection.selected_bits`) hands a call its bits with no pad or slice
+    between them and the kernel; a word past them failed that ABI, and Rime declined every such call."""
     return -(-keys // 32)
 
 
-def bits_words(keys: int) -> int:
-    """The words of `keys` keys' bits (`KeyBits`) a call's walks read: each key's word (`key_words`) and one
-    past, none set. A selection writing as many (`sparse_selection.selected_bits`) hands a call whose tiles
-    end at its last key its bits with no pad between them and the kernel (`worded`)."""
-    return key_words(keys) + 1
-
-
 def worded(bits: jax.Array, words: int) -> jax.Array:
-    """Packed keys' bits `[B, W, Q]` at `words` words: their first `words`, or past their own none set."""
+    """Packed keys' bits `[B, W, Q]` at `words` words: as they are where they hold as many, else their first
+    `words`, or past their own none set."""
     held = bits.shape[1]
-    return bits[:, :words] if held >= words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
+    if held == words:
+        return bits
+    return bits[:, :words] if held > words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
