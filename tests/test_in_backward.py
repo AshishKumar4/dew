@@ -2,6 +2,7 @@
 4796): the same step as the one that takes the whole gradient first, without holding it."""
 
 import dataclasses
+import functools
 from collections.abc import Mapping
 
 import jax
@@ -345,7 +346,11 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
             "layout": layout, "input_lm": input_lm,
             "context_encoder": "backbone" if context_backbone else "table"}
     seed = DecisionObjective(backbone(), **opts)
-    batch = next(decision_rows(examples, rows, objective=seed.data()).train(DataPartition()))
+
+    @functools.cache
+    def batch():
+        # Read at the first draw, as the arms are built: a judge pools its map tasks' draws and reads none.
+        return next(decision_rows(examples, rows, objective=seed.data()).train(DataPartition()))
 
     def built(*, exact: bool = False) -> Trainer:
         model = backbone(dtype="float64" if exact else "float32")
@@ -356,10 +361,8 @@ def test_a_decision_step_over_a_scanned_backbone_trains_as_its_ordinary_backward
         run.validate(steps=2)
         return run
 
-    with jax.enable_x64(new_val=False):
-        start = unrolled(built)().initial_state()
-    initial = drawn_states(start, seed.init)
-    compared_steps(built, initial, lambda _: [batch, batch], lambda seed: (np.int64(seed),),
+    initial = drawn_states(lambda: unrolled(built)().initial_state(), seed.init)
+    compared_steps(built, initial, lambda _: [batch(), batch()], lambda seed: (np.int64(seed),),
                    "a decision step over a scanned backbone", seeds=seeds, updates=2, backbone=True)
 
 
@@ -608,9 +611,8 @@ def _on_par_unrolled(dtype: str, clip: float, objective: str, *, periodic: bool,
         run.validate(steps=4)
         return run
 
-    with jax.enable_x64(new_val=False):
-        start = unrolled(built)().initial_state()
-    initial = drawn_states(start, decoder(dtype=dtype, **extra).init, jnp.zeros((1, SEQ), jnp.int32))
+    initial = drawn_states(lambda: unrolled(built)().initial_state(), decoder(dtype=dtype, **extra).init,
+                           jnp.zeros((1, SEQ), jnp.int32))
 
     def draw(seed):
         # Four batches of four rows, two updates of two batches each, no token the padding one. Each batch
