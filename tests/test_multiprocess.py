@@ -434,6 +434,19 @@ def test_a_pooled_decision_server_keeps_each_processs_parts_filling_them_togethe
 
 
 @pytest.mark.distributed
+def test_a_pooled_decision_servers_warm_up_compiles_the_passes_its_pool_runs(tmp_path):
+    """A decision server keeping parts over weights two processes hold, each process's request over a part
+    of its own pass length and a question of its own width, warmed ahead (`compile_waiting`), compiles the
+    fill and the continuation its pool's pass runs, at the length and widths the processes agree
+    (`KeptParts.pooled`), so serving compiles nothing on either (row 19939: each process warmed its own
+    length and width, which the pool's live pass voted past)."""
+    reports = run_pool("served_kept_warm", tmp_path, 2, timeout=300,
+                       script=Path(__file__).with_name("serving_pool_worker.py"))
+    assert [report["compiled"] for report in reports] == [[], []], reports
+    assert all(report["answered"] for report in reports), reports
+
+
+@pytest.mark.distributed
 def test_a_pool_draws_its_rollouts_ahead_from_one_server_it_steps_together(tmp_path):
     """A GRPO run over two processes whose rollouts are served (`RolloutScheduler.served`) draws them from
     one server over both processes' devices, which every process steps together on its run's own thread
