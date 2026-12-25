@@ -20,16 +20,7 @@ from flax.typing import PrecisionLike
 from dew import _cache
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
-from dew.nn.kernels.gemm import (
-    _UNBUILT,
-    _gemm,
-    _gemm_call,
-    _gemm_t,
-    _matrix_refused,
-    _meaning_of,
-    _pulled_by,
-    _summed_dtype,
-)
+from dew.nn.kernels.gemm import _UNBUILT, _gemm, _gemm_call, _gemm_t, _meaning_of, _pulled_by, _summed_dtype
 from dew.nn.kernels.grouped_rows import Gather, routed_rows
 from dew.nn.kernels.templates.gemm import sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import (
@@ -306,26 +297,6 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
     return hooks, summed
 
 
-def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
-    """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is)
-    with a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their
-    axes and its outputs' dtypes): their results, where the plain product runs on Rime's GEMMs and the hooked
-    one runs there too, both asked as `_gemm` emits them (`_launched`), at the rows a launch reads: on each
-    device where a mesh splits them alone (`device_rows`); else refused (`KernelRefused`), the program kept
-    as written (a product XLA runs gains nothing of a hook)."""
-    hook, sides, axes, dtypes = consumers
-    if launched_whole(d, matrix, *sides):
-        return _consumed(consumers, d, matrix, group_sizes, stored, summed, options)
-
-    def local(d, matrix, sizes, *sides):
-        return _consumed((hook, sides, axes, dtypes), d, matrix, sizes, stored, summed, options)
-
-    mapped = device_rows(local, d, matrix, group_sizes, sides, axes, dense=options['dense'])
-    if mapped is None:
-        raise _unconsumed("where a mesh splits its rows alone")
-    return mapped
-
-
 def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes: tuple, *, dense: bool,
                 extra: tuple = ()):
     """`run(lhs, matrix, sizes, *sides, *extra)` on each device's rows where a mesh splits `lhs`'s rows alone
@@ -356,34 +327,12 @@ def device_rows(run: Callable, lhs, matrix, group_sizes, sides: tuple, side_axes
                      whole=(1, *range(2, start), *rowless, *extras))
 
 
-def _consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
-    """`consumed`'s launch at the rows it reads whole: the plain and the hooked input gradient asked of the
-    selector as `_gemm` emits them (`_launched`), the hooked one emitted where both are Rime's GEMMs', else
-    refused."""
-    hook, sides, axes, dtypes = consumers
-    found = _launched(d, matrix, group_sizes, hook, sides, ((stored,), dtypes), (summed,), options,
-                      side_axes=axes)
-    if found is None or found[0] != (grouped_matmul.RIME.name,) * 2:
-        raise _unconsumed("both on Rime's GEMMs")
-    made = _gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes, several=len(dtypes) > 1,
-                 summed_as=(summed,), **options)
-    return tuple(made) if len(dtypes) > 1 else (made,)
-
-
-def _unconsumed(where: str) -> selection.KernelRefused:
-    """A rows' cotangent's consumers refused as an input gradient's epilogue but `where` they fuse
-    (`consumed`): the program kept as written."""
-    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "rime", selection.Refusal(
-        "cotangent_side", f"a rows' cotangent's consumers fuse in a plain call's input gradient {where}"),
-        iter(()))
-
-
 def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,
               options: dict, *, side_axes: tuple | None = None,
               plain: tuple = (None, (), ())) -> tuple | None:
     """The kernels `grouped_matmul.GROUPED` chooses for `lhs @ rhs` plain and with `hook` its epilogue over
     `sides` (`outs`, each one's outputs), read without reporting them (`selection.selected`), and their
-    cases (`_keeps_launch`'s, `consumed`'s); None where a chosen kernel refuses the hooked one."""
+    cases (`_keeps_launch`'s); None where a chosen kernel refuses the hooked one."""
     # A question its call's launches answer, which no program emits as traced: they certify nothing
     # (`_cache.trial`), the call `_gemm` makes after it certifying its own.
     side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
@@ -592,62 +541,44 @@ def side_by_side(candidate: Beside) -> generation.Route | None:
 
 
 def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Array | Gather | None = None, *,
-                            out_dtype, precision: PrecisionLike, interpret_on_cpu: bool,
-                            epilogue: Callable | None = None) -> tuple:
+                            out_dtype, precision: PrecisionLike, interpret_on_cpu: bool) -> tuple:
     """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
     one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: a gated
     MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is bound by
     (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
     `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read
-    there by the one launch. Each gradient stored through `epilogue` where given (one hook of every
-    cotangent's, `_matrix_hooked`'s), which only the one launch takes: refused (`KernelRefused`) where Mosaic
-    GPU's takes the cotangents apart, never a hook run on each apart (`gemm._gradients_together`'s)."""
+    there by the one launch."""
     first, dense = cotangents[0], group_sizes is None
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
 
     def apart(lhs, sizes, table, *cotangents):
         tables = None if table is None else (table, None)
         return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
-                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables,
-                             epilogue=epilogue) for each in cotangents)
+                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables)
+                     for each in cotangents)
 
     if (part_counts(lhs.dtype, first.dtype, precision) is not None
             or any(each.dtype != first.dtype or each.shape[0] != first.shape[0] for each in cotangents)):
-        if epilogue is not None:
-            raise _matrix_refused()
         return apart(lhs, sizes, table, *cotangents)
     compute = product_dtype(lhs.dtype, first.dtype)
-    summed = _summed_dtype(epilogue, out_dtype, lhs, first)
-    product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, first.dtype))
+    product = declared(compute, precision, outputs=(out_dtype,), operands=(lhs.dtype, first.dtype))
 
-    def routed(lhs, sizes, table, *cotangents, interpret):
+    def together(lhs, sizes, table, *cotangents, interpret):
         # Their one launch's call made once (`grouped_matmul.grouped_case`, its operands' placement read), its
         # route (`_rime_route`: False where Rime's GEMMs take them apart), its admission and its launch read
-        # in this context (the admission's, and each `together`'s).
+        # in this context; Rime's GEMMs refusing the cotangents side by side, or another route chosen, runs
+        # them apart.
         tables = None if table is None else (table, None)
         call = grouped_matmul.tgmm_call(
             lhs.astype(compute), cotangents[0].astype(compute), sizes, (), tables, out_dtype=out_dtype,
-            hooks=NO_HOOKS if epilogue is None else Hooks(None, (), epilogue, ()), interpret=interpret,
-            promoted=product.promoted, dense=dense, summed_as=None if epilogue is None else summed,
+            hooks=NO_HOOKS, interpret=interpret, promoted=product.promoted, dense=dense,
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
         case = grouped_matmul.grouped_case(*call, product=product,
                                            whole=launched_whole(lhs, sizes, table, *cotangents))
-        return case, _rime_route(case)
-
-    # Hooked, admitted only where Rime's GEMMs take it (`together`), as it decides, unreported.
-    if epilogue is not None and not routed(lhs, sizes, table, *cotangents, interpret=False)[1]:
-        raise _matrix_refused()
-
-    def together(lhs, sizes, table, *cotangents, interpret):
-        # Rime's GEMMs refusing the cotangents side by side, or another route chosen, runs them apart
-        # unhooked; a hooked one (admitted by the same decision) never runs its hook on each apart, the
-        # portable pair a stand-in for its launch only where weighed unbuilt.
-        case, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
+        route = _rime_route(case)
         launched = route and grouped_matmul.case_launch(case, selected=route)
         if callable(launched) and not _UNBUILT.get():
             return tuple(launched())
-        if epilogue is not None and not callable(launched):
-            raise _matrix_refused()
         return apart(lhs, sizes, table, *cotangents)
 
     # The groups and the table operands of the call (a vmapped grouped pullback's, each batch's own), never
@@ -659,15 +590,11 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
 
     @dispatched.def_vmap
     def batched(axis_size, in_batched, lhs, sizes, table, *cotangents):
+        del axis_size
         if not any(jax.tree.leaves(in_batched)):
             return dispatched(lhs, sizes, table, *cotangents), (False,) * len(cotangents)
-        if epilogue is None:
-            axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
-            return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
-        # Hooked: each item its own one launch (`together`, as admitted), never the hook run on each apart.
-        stacked = jax.tree.map(lambda value, batched: value if batched else jnp.broadcast_to(
-            value, (axis_size, *jnp.shape(value))), (lhs, sizes, table, *cotangents), tuple(in_batched))
-        return jax.lax.map(lambda operands: dispatched(*operands), stacked), (True,) * len(cotangents)
+        axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
+        return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
 
     differentiable = bind(
         Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
