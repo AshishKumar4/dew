@@ -434,19 +434,29 @@ class Routed:
                          float(sample)) for sample in range(samples)] for task in tasks]
 
 
-def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_policy_replays_them():
+@pytest.mark.parametrize("wrapped", [False, True], ids=["a decoder", "a multimodal wrapper's decoder"])
+def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_policy_replays_them(wrapped):
     """A looped mixture's GRPO cohort mixing a call whose engine recorded one routing entry a stack layer
     (an engine replaying a layer's choice on every pass, a call an earlier Dew recorded so) with one
     recording an entry each time a layer runs (row 19904): the scheduler reads each admitted rollout's
-    records as its policy replays them (`CausalTransformer.routing_entries`, `sessions.per_entry_routing`)
-    before its group plans its rows, so the pack lays both out at the policy's entries, the stack-layer
-    record each entry its own layer's, where the two layouts as recorded disagree and are refused."""
+    records as its policy replays them (`RoutingEntries`: the decoder's, a wrapper's its decoder's, row
+    20166; `sessions.per_entry_routing`) before its group plans its rows, so the pack lays both out at the
+    policy's entries, the stack-layer record each entry its own layer's, where the two layouts as recorded
+    disagree and are refused."""
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import GemmaProjector, SiglipVision
 
     loop = Loop(3, layers=(1, 3), step_norm=False)
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_layers=4, num_heads=2, mlp_features=16,
-                              max_seq_len=16, loop=loop, mixture=Mixture(experts=4, top_k=2))
-    physical = np.asarray(model.routing_entries())
+    decoder = CausalTransformer(vocab_size=16, emb_features=8, num_layers=4, num_heads=2, mlp_features=16,
+                                max_seq_len=16, loop=loop, mixture=Mixture(experts=4, top_k=2))
+    model = decoder if not wrapped else MultimodalTransformer(
+        decoder, SiglipVision(hidden_size=16, intermediate_size=32, num_layers=1, num_heads=2, image_size=8,
+                              patch_size=4),
+        GemmaProjector(text_width=8, patches_per_side=2, tokens_per_side=1), family="gemma3",
+        image_token_id=15)
+    physical = np.asarray(decoder.routing_entries())
+    assert np.array_equal(model.routing_entries(), physical)
     forwarded = 4  # Its three prompt ids and its first sampled id: each a record's row.
     stack = np.broadcast_to(np.stack([np.arange(4), (np.arange(4) + 1) % 4], -1), (forwarded, 4, 2))
     fresh = np.full((forwarded, len(physical), 2), 3)
