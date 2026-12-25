@@ -569,7 +569,9 @@ def test_a_turned_call_on_rimes_launches_reads_its_documents_frames():
     query, key, state, _, _ = turned.bound(query, key, given.value, given.state, None, given.turn,
                                            given.starts, None)
     framed = dataclasses.replace(given, query=query, key=key, state=state, turn=None)
-    with generation.assumed("sm90" if interprets() else None, interpreted=interprets()):
+    # Lowered for an H100 off a GPU, its launches their composites' meaning there: an interpreted assumption
+    # targets no GPU compiler, whose Rime launches no selector admits (`generation.rime_capability`).
+    with generation.assumed("sm90" if interprets() else None):
         out, final = chunk_on('rime', TURNED, given, chunk_size=CHUNK)
         unturned = dataclasses.replace(TURNED, turns=0)
         plain_out, plain_final = chunk_on('rime', unturned, framed, chunk_size=CHUNK)
