@@ -155,7 +155,7 @@ def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refu
     from dew.training.targets import AheadTarget
 
     _, topology, data, _, untuned = ahead
-    trained(run(tmp_path, STEPS, data), tmp_path, "stopped", trainer={"steps": 3, "checkpoint_every": 1})
+    trained(run(tmp_path, STEPS, data), tmp_path, "stopped", trainer={"steps": 3, "checkpoint_final": True})
     resumed_target = AheadTarget("sm90", 8, path=str(tmp_path / "resumed.ahead"), topology=str(topology))
     with pytest.raises(ValueError) as resumed:
         trained(run(tmp_path, STEPS, data), tmp_path, "stopped", lowering=resumed_target,
@@ -165,7 +165,7 @@ def test_a_phased_decision_run_resumes_with_its_loops_passes_recomputed_and_refu
     assert untuned == (program_digest(refused.lowered),)
 
     recomputed = run(tmp_path, STEPS, data, dataclasses.replace(LOOP, remat=True, theta_init=0.5))
-    again, _ = trained(recomputed, tmp_path, "stopped", trainer={"steps": 4, "checkpoint_every": 1})
+    again, _ = trained(recomputed, tmp_path, "stopped", trainer={"steps": 4, "checkpoint_final": True})
     assert int(again.step) == 4
     assert not np.any(theta(again) == 0.5)
     with pytest.raises(ValueError):
