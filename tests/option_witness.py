@@ -97,12 +97,14 @@ def _called_alike(member: type, protocol: type) -> bool:
     return True
 
 
-WITNESSES = {Reads: (Reads((("row", "self", "whole"),)), Reads((("row", "self", "causal"),))),
+WITNESSES = {Reads: (Reads((("row", "self", "causal"),)), Reads((("row", "self", "whole"),))),
              tuple[RowSegment, ...]: (built_in(None, "question_first"),)}
 """Values of Dew's classes that build from no defaults, and of tuples of them, each one a run here trains
-with: a row's reads of its streams (`Reads`), here its one stream reading its whole document both ways,
-or up to each token (a bidirectional backbone's rows read so apart), and a question layout's own row
-written as its segments (`built_in`)."""
+with: a row's reads of its streams (`Reads`), here its one stream reading up to each token (a bidirectional
+backbone's rows read so apart, a decision release's among them, which reads its rows whole unstated, so the
+first value tried is one it answers apart by: row 20227, its whole reading tried first trained twice to no
+change), or its whole document both ways; and a question layout's own row written as its segments
+(`built_in`)."""
 
 
 def members_built(member: type) -> list[object]:
