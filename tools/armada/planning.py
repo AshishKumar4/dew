@@ -5,6 +5,7 @@ so one replaced there is replaced for every caller."""
 
 import concurrent.futures
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -193,16 +194,15 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
 
         def hit(each_row: tuple[str, str]) -> str | None:
             name, group = each_row
-            for each in held:
-                found = ci.green_record(python, name, group, common, token, [each], reading, misses[each_row],
-                                        changes[each_row], probes[each_row], placed=False)
-                # An unplaced lookup proves the exact current-epoch green once on `reading`.
-                if found is not None:
-                    exact = found[0]
-                    if impact is not None and not ci.invocation.SITE.fullmatch(group):
-                        coverage.observe(exact.get("parts"))
-                    return f"{each}:{exact['key']}"
-            return None
+            # An unplaced lookup proves the exact current-epoch green once on `reading`.
+            found = ci.green_record(python, name, group, common, token, held, reading, misses[each_row],
+                                    changes[each_row], probes[each_row], placed=False)
+            if found is None:
+                return None
+            exact, each = found
+            if impact is not None and not ci.invocation.SITE.fullmatch(group):
+                coverage.observe(exact.get("parts"))
+            return f"{each}:{exact['key']}"
 
         with concurrent.futures.ThreadPoolExecutor(EACH_AT_ONCE) as pool:
             kept = {each: at for each, at in zip(some, pool.map(hit, some), strict=True) if at}
@@ -292,13 +292,13 @@ def deferred_limits() -> set[str]:
 
 
 def usable_record(record, *, placed: bool, inline: bool, why: list[str] | None = None,
-                  epoch: str | None = None) -> TypeGuard[dict]:
+                  epoch: Callable[[], str | None] | None = None) -> TypeGuard[dict]:
     """A planner has no destination cgroup, save any limit `UNIFORM_LIMITS` declares invariant across tasks.
     An inline site owns its draws; a pooled row does not."""
     if record is None or record.get("depends") is None:
         return False
     if not placed and any(limit in record["depends"] for limit in deferred_limits()):
-        if why is not None and epoch is not None and record.get("key") and ci.standing(record, epoch):
+        if why is not None and epoch is not None and record.get("key") and ci.standing(record, epoch()):
             why.append(PLACEMENT)
         return False
     return not inline or bool(record["row"].get("inline"))
@@ -320,85 +320,103 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
     two reads now). A hit is sound: its key equals a green run's only where every input that run executed,
     its units among them, holds here what it held then. A miss says why in `why`, a class at a time
     (records.py's `MISSED`), and, where `changed` is given, what changed since its last run: every one of its
-    key's parts that differ (`run_keys.changed_parts`), or of what every row shares where no run on these
-    shared inputs is found, `shared: ` before its name; and in `probed`, a probe its sole change, both answers
-    stated (`run_keys.probe_miss`)."""
+    key's parts that differ (`run_keys.changed_parts`), or of what every row shares where no class has a run
+    on these shared inputs, `shared: ` before its name; and in `probed`, a probe its sole change, both answers
+    stated (`run_keys.probe_miss`).
+
+    The shared store gives 450 reads a second, however many ask (2026-12-24: 57 of a plan's 66 s went to
+    20,476 of them), so one listing names the classes the row ran on, and each is asked only what can change
+    its answer: its epoch once a green run may stand in it, and no green run whose key is known not to hold
+    here."""
     reading = ci.run_keys.Reading() if reading is None else reading
     place = ci.row(python, name, split)
-    for each in classes:
-        try:
-            current = ci.epoch(python, place, each, common, token, until)[0]
-        except ci.Unread:
-            why.append(ci.records.MISSED["unread"])
-            continue
-        if current is None:
-            why.append(ci.records.MISSED["shared"])
-            if changed is not None:
-                # What every row shares, and the row's own parts at the same boundary: its last run's executed
-                # set read here against the parts that run kept, so a shared change and an edit of the row's
-                # own files at once name both. Where that run kept neither, its own change is unknown
-                # (`run_keys.UNRECORDED`), and no part is its sole one (train 1562's review: a row file
-                # edited beside a shared file was credited to that file alone).
-                last = ci.recorded(ci.record_key(python, place, each), token, until=until) or {}
-                unrecorded = last.get("parts") is None or not usable_record(last, placed=placed, inline=inline)
-                own = ([ci.run_keys.UNRECORDED] if unrecorded else
-                       ci.run_keys.changed_parts(last["parts"], ci.run_keys.part_digests(
-                           ci.run_keys.key_parts(name, split, last["depends"], reading))))
-                changed.append(["shared: " + part for part in ci.run_keys.changed_parts(
-                    last.get("shared"), ci.run_keys.SHARED_PARTS.get(common, {}))] + own)
-            continue
+    base = os.environ.get("DEW_GRADED_RESULT_BASE") or ci.mainline()
+    try:
+        ran = ci.records.ran_on(python, place, common, token, until=until)
+    except ci.Unread:
+        why.append(ci.records.MISSED["unread"])
+        return None
+
+    def on(each: str) -> dict | None:
+        """The green record of a run on class `each` that stands here, if any."""
         found = ci.recorded(ci.record_key(python, place, each, common), token, until=until)
+        epoch = functools.cache(lambda: ci.epoch(python, place, each, common, token, until)[0])
         # The last run's inputs hashed once: its own key where fresh (`fresh`), else the green run of exactly
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
-        admitted = usable_record(found, placed=placed, inline=inline, why=why, epoch=current)
+        admitted = usable_record(found, placed=placed, inline=inline, why=why, epoch=epoch)
         recorded_set = found["depends"] if admitted else None
         parts = None if recorded_set is None else ci.run_keys.key_parts(name, split, recorded_set, reading)
         key = None if parts is None else ci.run_keys.hashed(common, parts)
         why.append("task placement or inline provenance required" if found and not admitted
-                   else ci.records.missed(found, key, current))
-        if changed is not None and found is not None and why[-1] == ci.records.MISSED["inputs"]:
+                   else ci.records.missed(found, key, epoch() if found and key == found["key"] else None))
+        if found is None:
+            return None
+        if changed is not None and why[-1] == ci.records.MISSED["inputs"]:
             changed.append(ci.run_keys.changed_parts(found.get("parts"), ci.run_keys.part_digests(parts)))
             if probed is not None and (miss := ci.run_keys.probe_miss(changed[-1], found, parts or [])):
                 probed.append(miss)
+
+        def stands(record: dict | None, at: str) -> TypeGuard[dict]:
+            return (usable_record(record, placed=placed, inline=inline, why=why, epoch=epoch)
+                    and (at == key and record["depends"] == recorded_set
+                         or ci.run_keys.cache_key(common, name, split, record["depends"], reading) == at)
+                    and _valid_green(record, place, at, epoch(), placed=placed, inline=inline,
+                                     lookup=(each, token, reading), until=until))
+
+        def green(at: str) -> dict | None:
+            return ci.recorded(ci.green_key(python, place, each, at), token, until=until)
+
         if key is not None:
-            if (placed and os.environ.get("DEW_PUBLISH_RESULT_POINTERS") != "1"
-                    and _valid_green(found, place, key, current, placed=placed, inline=inline,
-                                 lookup=(each, token, reading), until=until)):
-                return found, each
-            kept = ci.recorded(ci.green_key(python, place, each, key), token, until=until)
-            if (_valid_green(kept, place, key, current, placed=placed, inline=inline,
-                             lookup=(each, token, reading), until=until)
-                    and (kept["depends"] == recorded_set
-                         or ci.run_keys.cache_key(common, name, split, kept["depends"], reading) == key)):
-                return kept, each
+            if (placed and os.environ.get("DEW_PUBLISH_RESULT_POINTERS") != "1" and key == found["key"]
+                    and stands(found, key)):
+                return found
+            if stands(kept := green(key), key):
+                return kept
         # The last green run on these shared inputs, where the last run, a red, executed another set: named
         # by its key alone (`last_green_key`), read where every green is (`green_key`), and standing where
         # every red since it ran on inputs some part of which differs here (`outlasts`).
-        hint = ci.recorded(ci.last_green_key(python, place, each, common), token, until=until)
+        asked = {key, found["key"]}
+        hint = (ci.recorded(ci.last_green_key(python, place, each, common), token, until=until)
+                if found["key"] is None else None)
         last_key = hint.get("key") if isinstance(hint, dict) else None
-        if isinstance(last_key, str) and last_key != key:
-            last = ci.recorded(ci.green_key(python, place, each, last_key), token, until=until)
-            if (usable_record(last, placed=placed, inline=inline, why=why, epoch=current)
-                    and _valid_green(last, place, last_key, current, placed=placed, inline=inline,
-                                     lookup=(each, token, reading), until=until)
-                    and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last_key):
-                return last, each
+        if isinstance(last_key, str) and last_key not in asked:
+            if stands(last := green(last_key), last_key):
+                return last
+            asked.add(last_key)
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit.
-        base = os.environ.get("DEW_GRADED_RESULT_BASE") or ci.mainline()
         named = {} if base is None else ci.recorded(
             ci.main_key(base, python, place, each), token, until=until,
         ) or {}
-        main_run = (
-            None if not named else ci.recorded(
-                ci.green_key(python, place, each, named["key"]), token, until=until,
-            )
-        )
-        if (usable_record(main_run, placed=placed, inline=inline, why=why, epoch=current)
-                and _valid_green(main_run, place, named["key"], current, placed=placed, inline=inline,
-                                 lookup=(each, token, reading), until=until)
-                and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]):
-            return main_run, each
+        if named and named["key"] not in asked and stands(main_run := green(named["key"]), named["key"]):
+            return main_run
+        return None
+
+    for each in classes:
+        if each not in ran:
+            why.append(ci.records.MISSED["shared"])
+            continue
+        try:
+            if (record := on(each)) is not None:
+                return record, each
+        except ci.Unread:
+            why.append(ci.records.MISSED["unread"])
+    if changed is None or not ran.isdisjoint(classes):
+        return None
+    for each in classes:
+        # What every row shares, and the row's own parts at the same boundary: its last run's executed
+        # set read here against the parts that run kept, so a shared change and an edit of the row's
+        # own files at once name both. Where that run kept neither, its own change is unknown
+        # (`run_keys.UNRECORDED`), and no part is its sole one.
+        last = ci.recorded(ci.record_key(python, place, each), token, until=until) or {}
+        unrecorded = last.get("parts") is None or not usable_record(last, placed=placed, inline=inline)
+        own = ([ci.run_keys.UNRECORDED] if unrecorded else
+               ci.run_keys.changed_parts(last["parts"], ci.run_keys.part_digests(
+                   ci.run_keys.key_parts(name, split, last["depends"], reading))))
+        changed.append(["shared: " + part for part in ci.run_keys.changed_parts(
+            last.get("shared"), ci.run_keys.SHARED_PARTS.get(common, {}))] + own)
+        if not unrecorded:
+            break
     return None
 
 

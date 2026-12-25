@@ -65,9 +65,20 @@ def record_key(python: str, row_name: str, held: str, inputs: str | None = None)
     """Where the record of `row_name` on class `held` (`device_class`) lives: the last run's, or with
     `inputs`, the last of the runs on those shared inputs (`shared`), apart from the last runs' list
     (`listed`). Any run of another commit replaces the last record, so a commit's retry reads its own
-    under its inputs first (`reused`). The Worker's key alphabet has no colon or hash."""
-    at = f"{CACHE_PREFIX}/{python}" if inputs is None else f"{CACHE_PREFIX}-inputs/{inputs[:16]}/{python}"
-    return f"{at}/{row_place(row_name, held)}"
+    under its inputs first (`reused`), its class last, so one listing names each the row ran on (`ran_on`).
+    The Worker's key alphabet has no colon or hash."""
+    at = row_place(row_name, held)
+    return (f"{CACHE_PREFIX}/{python}/{at}" if inputs is None else
+            f"{CACHE_PREFIX}-inputs/{inputs[:16]}/{python}/{at.removeprefix(f'{held}/')}/{held}")
+
+
+def ran_on(python: str, row_name: str, inputs: str, token: str, *, until: float | None = None) -> set[str]:
+    """The classes with a run of `row_name` on shared inputs `inputs` (`record_key`); `Unread` where the
+    Worker did not list them."""
+    try:
+        return set(store(token).keys(record_key(python, row_name, "", inputs), until=until))
+    except (r2.R2Error, ValueError) as error:
+        raise Unread(f"the runs of {row_name} were not listed: {error}") from error
 
 
 def last_green_key(python: str, row_name: str, held: str, inputs: str) -> str:
@@ -158,7 +169,8 @@ def epoch_key(python: str, row_name: str, held: str, common: str) -> str:
 
 
 class Unread(Exception):
-    """The Worker gave no answer for a row's epoch: no green run of it stands, none is recorded as one."""
+    """The Worker gave no answer for a row's runs or epoch: no green run of it stands, none is recorded as
+    one."""
 
 
 UNREAD = "unread"
