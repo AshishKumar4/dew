@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 import rime as _rime
 from jax import lax
 
 from .common import (
+    AttrInput,
     CompositeOut,
+    Work,
     _dtype_from_tag,
     _dtype_tag,
     _emit,
@@ -16,6 +20,8 @@ from .common import (
     _gelu_tanh_f32,
     _silu_f32,
     _take_optional,
+    bounded_products_work,
+    products_work,
 )
 from .rows import _quantize_blocks_f32
 
@@ -415,8 +421,9 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
+    # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit(
-        "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra,
+        "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra, work=bounded_products_work,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
         *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
@@ -464,6 +471,18 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     return dw.astype(out_dt)
 
 
+def _grouped_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+                       hook: str | None = None, **attrs: AttrInput) -> Work:
+    """`rime.grouped_tgmm`'s work: each row's product into its group's matrix once, its decomposition's over
+    one group of every row (whose masks take every row's product once a group, `_grouped_tgmm_decomp`), its
+    rows' codes decoded however laid or packed; the most its groups take, their sizes data. Its epilogue
+    program does no product."""
+    del hook
+    a, b, offsets, *rest = operands
+    return bounded_products_work(decomposition, (a, b, jax.ShapeDtypeStruct((2,), offsets.dtype), *rest),
+                                 **attrs)
+
+
 def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
     """A scaled kernel gradient's operand in FP32, its rows first (`[M, N]`): blockwise FP8 codes `[M, N]`
     each 128-row step's scaled by its columns' (`scales`, `[M / 128, N]`); block-scaled codes transposed
@@ -502,8 +521,8 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     every other)."""
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
-                 scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
-                 accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
+                 work=_grouped_tgmm_work, scale_mode=None if scale_mode == "none" else scale_mode,
+                 gather_mode=gather_mode, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
                  output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None, hook=hook)
 
 
@@ -550,9 +569,11 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
                 requested_splits: int = 1, uses_pdl: bool = False, accurate: bool = False,
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.splitk_gemv` for skinny-M dense `[N, K]` or routed `[E, N, K]` decode."""
+    # A routed call's work its routes' products, the most its routes take (one past the bank runs none).
     return _emit(
         "rime.splitk_gemv", _splitk_gemv_decomp, x, w, *extra,
-        epilogue=epilogue, routed=routed, accumulate=accumulate, round_pre_act=round_pre_act,
+        work=bounded_products_work if routed else products_work, epilogue=epilogue, routed=routed,
+        accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
 

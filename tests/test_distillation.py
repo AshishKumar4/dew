@@ -890,7 +890,7 @@ def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(
             jax.jit(functools.partial(student_gradient, objective)).trace(*given)
     every = hlo_instructions(compiled)
     heads = [each for each in every.values() if any("distill_tiled" in traced for traced in each.traced)]
-    # The fused kernels: Rime's launches (`__rime$kernel`, whose work the count does not size), sized calls.
+    # The fused kernels: Rime's launches (`__rime$kernel`, its work sized or not), sized calls.
     kernels = [each for each in heads
                if each.op == "custom-call" and (each.flops or each.target == "__rime$kernel")]
     products = kernels + [each for each in heads if each.op == "dot" or "dot" in each.fused]

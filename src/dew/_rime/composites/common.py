@@ -9,7 +9,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -94,12 +94,49 @@ def _verdict(plan: XlaCompositePlanDict) -> str | None:
     return None if plan["admitted"] else (plan["reason"] or "declined")
 
 
-def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
+class Work(NamedTuple):
+    """A launch's work as its composite states it (`WorkRule`), which Dew's FLOP count reads its custom call
+    by (`instrumentation.MODEL_FLOPS`, `HARDWARE_FLOPS`, `BOUNDED`; `StepFlops`): the model's FLOPs, the
+    hardware's (the model's and what it recomputes), and whether those are the most its data takes, not its
+    count (a grouped product's, whose groups' sizes are data)."""
+
+    model: float
+    hardware: float
+    bounded: bool
+
+
+type WorkRule = Callable[..., Work]
+"""The work a composite's launch states (`Work`) from its decomposition and its operands' types, its
+attributes its keywords as its decomposition takes them. Raises `dew.nn.flops.MissingFlopsCount` where it
+cannot state it, the launch then unsized."""
+
+
+def products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                  **attrs: AttrInput) -> Work:
+    """A launch's work as its decomposition's products (`dew.nn.flops.traced_flops`), model and hardware: the
+    arithmetic XLA inlines in its place, so a step counts a launch as it counted that (a GEMM's, a
+    convolution's, a recurrence's chunks', a rows composite's none)."""
+    from dew.nn.flops import traced_flops
+
+    flops = traced_flops(functools.partial(decomposition, **attrs), *operands)
+    return Work(flops, flops, bounded=False)
+
+
+def bounded_products_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                          **attrs: AttrInput) -> Work:
+    """`products_work`, the most a launch's data takes: its decomposition's products over every row its
+    operands hold, of which its data (a grouped product's groups' sizes, a decode's cached lengths) runs
+    some."""
+    return products_work(decomposition, operands, **attrs)._replace(bounded=True)
+
+
+def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, work: WorkRule = products_work,
+             **attrs: AttrInput) -> T:
     """Emit a version-1 `stablehlo.composite` op with normalized attributes, its value the composite's (Rime's
     launch where the lowering takes it) and its tangent its decomposition's (`declared_tangent`): every
     transformation differentiates the meaning the launch holds to, whatever stages the call (a jit's, a
-    remat's), and reverse mode transposes that tangent. Within `planned`, its decomposition and the planner's
-    verdict on it instead."""
+    remat's), and reverse mode transposes that tangent; its launch's work as `work` states it (`Work`).
+    Within `planned`, its decomposition and the planner's verdict on it instead."""
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
@@ -127,7 +164,7 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     # (`_stated_work`); any other's walk and FLOP count read the decomposition XLA inlines.
     sm = target_sm()
     dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
-    stated = {} if dims is None else {OUTPUT_DIMS: dims, **_stated_work(decomposition, clean, args)}
+    stated = {} if dims is None else {OUTPUT_DIMS: dims, **_stated_work(work, decomposition, clean, args)}
 
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every
@@ -146,32 +183,30 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     return declared(*args)
 
 
-def _stated_work(decomposition: Callable, attrs: Mapping[str, AttrInput], operands: tuple[jax.Array, ...]
-                 ) -> dict[str, str]:
-    """The work a launch states, which Dew's FLOP count reads its custom call by (`instrumentation.
-    MODEL_FLOPS`, `StepFlops`): its meaning's products (`dew.nn.flops.traced_flops` of its decomposition,
-    the arithmetic XLA would inline in its place, so a step counts a launch as it counted that), or unsized
-    where that count cannot state them (`instrumentation.UNSIZED`: a loop of products whose trips it
-    does not know). Once for each decomposition, attributes and operand types (`_work_of`)."""
-    from dew.telemetry.instrumentation import MODEL_FLOPS, UNSIZED
+def _stated_work(work: WorkRule, decomposition: Callable, attrs: Mapping[str, AttrInput],
+                 operands: tuple[jax.Array, ...]) -> dict[str, str]:
+    """The frontend attributes a launch states its work by (`Work`, `work`'s), or unsized where `work` cannot
+    state it (`instrumentation.UNSIZED`: a loop of products whose trips its decomposition does not state).
+    Once for each rule, decomposition, attributes and operand types (`_work_of`)."""
+    from dew.telemetry.instrumentation import BOUNDED, HARDWARE_FLOPS, MODEL_FLOPS, UNSIZED
 
-    flops = _work_of(decomposition, tuple(sorted(attrs.items())),
-                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
-    if isinstance(flops, str):
-        _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", flops)
+    stated = _work_of(work, decomposition, tuple(sorted(attrs.items())),
+                      tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
+    if isinstance(stated, str):
+        _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", stated)
         return {UNSIZED: "1"}
-    return {MODEL_FLOPS: repr(flops)}
+    return {MODEL_FLOPS: repr(stated.model), HARDWARE_FLOPS: repr(stated.hardware),
+            **({BOUNDED: "1"} if stated.bounded else {})}
 
 
 @functools.lru_cache(maxsize=1024)
-def _work_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
-             operands: tuple[jax.ShapeDtypeStruct, ...]) -> float | str:
-    """The FLOPs of `decomposition`'s products at `operands` (`traced_flops`), or why that count cannot
-    state them."""
-    from dew.nn.flops import MissingFlopsCount, traced_flops
+def _work_of(work: WorkRule, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> Work | str:
+    """`work`'s statement of a launch of `decomposition` at `operands`, or why it cannot state it."""
+    from dew.nn.flops import MissingFlopsCount
 
     try:
-        return traced_flops(functools.partial(decomposition, **dict(attrs)), *operands)
+        return work(decomposition, operands, **dict(attrs))
     except MissingFlopsCount as missing:
         return str(missing)
 
