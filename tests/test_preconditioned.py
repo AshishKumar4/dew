@@ -184,23 +184,33 @@ def sixteen_bit_read_erase(seed):
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)
-@pytest.mark.parametrize('kernel', ['mosaic_gpu', 'rime'], ids=['template', 'rime'])
-def test_a_grouped_read_erase_is_as_exact_as_its_heads_apart(kernel, request):
+def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart(request):
     """A 16-bit delta rule erasing along reads of its own, apart from its keys, through the chunked op on the
-    template and on Rime's launches (`kernel`), its keys and reads a key head's over two value heads each
-    (`TEMPLATED`), on par from float64 with the same call whose keys and reads are repeated a value head's
-    each before it (check 1, the truth its recurrence a token at a time): its output, final memory and every
-    operand's gradient, the key heads' summed over their value heads by the repeat's own derivative. A value
-    head reading another key head's keys or reads, a read taken for a key, or a gradient summed onto the
-    wrong key head, moves its leaves far past the repeated call's, whose arithmetic is the grouped call's
-    (head review of 410aee86f). Its seeds two tasks' (row 20088: a task of all 16 ran past a task's
-    bound)."""
+    template, its keys and reads a key head's over two value heads each (`TEMPLATED`), on par from float64
+    with the same call whose keys and reads are repeated a value head's each before it (check 1, the truth
+    its recurrence a token at a time): its output, final memory and every operand's gradient, the key heads'
+    summed over their value heads by the repeat's own derivative. A value head reading another key head's
+    keys or reads, or a gradient summed onto the wrong key head, moves its leaves far past the repeated
+    call's, whose arithmetic is the grouped call's (head review of 410aee86f). Its seeds two tasks' (row
+    20088: a task of all 16 ran past a task's bound)."""
     group = TEMPLATED[3] // TEMPLATED[2]
-    erased = functools.partial(read_erased_on_the_template, kernel=kernel)
-    assert_as_exact(jax.jit(with_gradients(erased)),
-                    jax.jit(with_gradients(functools.partial(erased, group=group))),
-                    sixteen_bit_read_erase, f"a grouped read erase on {kernel}",
+    assert_as_exact(jax.jit(with_gradients(read_erased_on_the_template)),
+                    jax.jit(with_gradients(functools.partial(read_erased_on_the_template, group=group))),
+                    sixteen_bit_read_erase, "a grouped read erase on the template",
                     seeds=marked_seeds(request), truth_fn=jax.jit(with_gradients(read_erased)))
+
+
+@pytest.mark.check1_shards(seeds=16, per_task=8)
+def test_a_grouped_read_erase_on_rimes_launches_is_as_exact_as_the_templates(request):
+    """The same 16-bit grouped read erase, its reads apart from its keys, on Rime's chunked launches, on par
+    from float64 with the template's call (check 1, the truth its recurrence a token at a time): an
+    implementation of its own at the same roundings (16-bit products into fp32 sums), so a read Rime's
+    launches take from its keys, or drop, on every call moves its leaves far past the template's; its
+    output, final memory and every operand's gradient. Its seeds two tasks'."""
+    assert_as_exact(jax.jit(with_gradients(functools.partial(read_erased_on_the_template, kernel="rime"))),
+                    jax.jit(with_gradients(read_erased_on_the_template)), sixteen_bit_read_erase,
+                    "a grouped read erase on Rime's launches", seeds=marked_seeds(request),
+                    truth_fn=jax.jit(with_gradients(read_erased)))
 
 
 @pytest.mark.check1_shards(seeds=16, per_task=8)
