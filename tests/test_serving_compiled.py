@@ -13,6 +13,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
+from serving_support import MESHES, placed
 
 from dew import _cache
 from dew._rime import composites
@@ -30,23 +31,33 @@ from dew.telemetry import hlo
 GREEDY = Sampling(temperature=0, pad_token_id=0)
 
 
-def on_gpus(target: str, devices: int = 1):
-    """A mesh of `devices` compile-only GPUs of `target`, and a tree's arrays as shapes replicated on it."""
-    mesh = Mesh(np.array(generation.compile_only_gpus(target, devices)), ("data",))
-    sharding = NamedSharding(mesh, PartitionSpec())
+def on_gpus(target: str, like: Mesh | None = None):
+    """A mesh of one compile-only GPU of `target`, or of as many as `like` holds laid as they are, and a
+    tree's arrays as shapes on it, each split as it lies on `like`, whole on every device else."""
+    if like is None or like.size == 1:
+        mesh, like = Mesh(np.array(generation.compile_only_gpus(target, 1)), ("data",)), None
+    else:
+        gpus = np.array(generation.compile_only_gpus(target, like.size)).reshape(like.devices.shape)
+        mesh = Mesh(gpus, like.axis_names, axis_types=like.axis_types)
+    whole = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
-        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(
-            leaf.shape, leaf.dtype, sharding=sharding.with_memory_kind("pinned_host") if on_host(leaf)
-            else sharding), tree)
+        def shape(leaf):
+            split = like is not None and getattr(getattr(leaf, "sharding", None), "mesh", None) == like
+            sharding = NamedSharding(mesh, leaf.sharding.spec) if split else whole
+            return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=(
+                sharding.with_memory_kind("pinned_host") if on_host(leaf) else sharding))
+        return jax.tree.map(shape, tree)
 
-    return mesh, sharding, placed
+    return mesh, whole, placed
 
 
-def bf16_server(model, slots: int, **options) -> Server:
-    """A greedy server of `model`'s drawn weights, held in the bf16 its projections read."""
+def bf16_server(model, slots: int, *, mesh: str | None = None, **options) -> Server:
+    """A greedy server of `model`'s drawn weights, held in the bf16 its projections read, on a `mesh` of
+    `serving_support.MESHES` where given."""
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16), initialized(model))
-    return Server.from_task(TextGeneration(model, params, sampling=GREEDY), slots=slots, **options)
+    task = TextGeneration(model, params, sampling=GREEDY)
+    return Server.from_task(task if mesh is None else placed(task, MESHES[mesh]()), slots=slots, **options)
 
 
 def wide_decoder(**fields) -> CausalTransformer:
@@ -64,8 +75,8 @@ def step_rest(server: Server) -> tuple:
 
 def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax.stages.Compiled:
     """`server`'s step that admits a prompt piece of up to 128 tokens, or the one that admits none, compiled
-    for `target`."""
-    mesh, _, placed = on_gpus(target)
+    for `target`, on as many of its GPUs as the server's mesh holds."""
+    mesh, _, placed = on_gpus(target, server.programs.mesh)
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
     with compiling_for(target, mesh):
@@ -94,15 +105,19 @@ def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
     return any((4, rows_pages) in [shape[call.computation, at] for at in call.operands] for call in launches)
 
 
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
-def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target):
+@pytest.mark.parametrize("target, mesh, rows", [("sm90", None, 5), ("sm100", None, 5), ("sm103", None, 5),
+                                                pytest.param("sm90", "tensor", 3,
+                                                             marks=pytest.mark.mesh(devices=4))])
+def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(target, mesh, rows):
     """A server's admitting step of a prompt piece beside its decoding rows (five rows, a span a query), over
     16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's launch over
-    each row's pages where they lie, none gathered out of the pool (row 19742's step)."""
-    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, capacity=1024,
-                         admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
-    # The launch reading the pool through its table takes each row's pages, 1024 slots of 16 a row of five.
-    assert _reads_its_table(step_compiled(server, target), (5, 1024 // 16)), target
+    each row's pages where they lie, none gathered out of the pool (row 19742's step). On a mesh that splits
+    two groups of rows and the heads each device's launch reads its own group's, two rows and a piece (row
+    20132: any mesh sent the step to a copy of every row's pages)."""
+    server = bf16_server(wide_decoder(vocab_size=1024, emb_features=1024, max_seq_len=1024), 4, mesh=mesh,
+                         capacity=1024, admission=2, cache=PagedKV(page_size=16, prefix_cache=True))
+    # The launch reading the pool through its table takes each row's pages, 1024 slots of 16 a row.
+    assert _reads_its_table(step_compiled(server, target), (rows, 1024 // 16)), target
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])

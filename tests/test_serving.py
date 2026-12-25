@@ -69,7 +69,7 @@ SHORT = tuple((tuple(map(int, prompt)), budget)
 OUTGROWING = tuple((prompt, 12) for prompt, _ in SHORT)
 """Five requests whose rows seat in a pool of eight pages of four and draw past it."""
 LAUNCHED = tuple((prompt, budget) for (prompt, _), budget in zip(SHORT, (2, 3, 2, 3, 2), strict=True))
-"""Requests of a few tokens each, for a flow whose every launch is interpreted."""
+"""Requests of a few tokens each, for a flow that runs each launch's meaning."""
 
 
 def states(first: tuple[int, ...], *flips: tuple[int, ...]) -> tuple:
@@ -132,7 +132,11 @@ FLOWS = {
     "biased, launched": Flow("biased", (LAUNCHED[:3],), {"cache": DenseKV()}, slots=2, target="sm90"),
     # Weights on a mesh, a group of rows a device.
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
-    "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
+    "groups, launched": Flow("wide", (LAUNCHED,), {"cache": DenseKV()}, mesh="groups", slots=4,
+                             target="sm90"),
+    # Each device's launch over its group's rows and pieces, its heads and the pages they lie in (row 20132).
+    "tensor, launched": Flow("wide", (LAUNCHED,), {"cache": unshared(32)}, mesh="tensor", slots=4,
+                             target="sm90"),
     "tensor": Flow("sampled", (APART, ((SHORT[2]),)), {"cache": PAGES, "chunk": 3}, mesh="tensor", slots=8),
     # Each prompt's chunk and cache whole on its positions' axis, over which Rime's attention maps
     # (row 17061).
