@@ -868,14 +868,14 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 @NATIVE_RIME
 def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work():
     """A step's FLOP count (`instrumentation.step_flops`, MFU's) sizes each of Rime's launches by the work its
-    composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMM
-    three products of 2 x rows x depth x width; a causal attention's forward, delta and backward the pairs
-    its mask computes as a fused attention's are counted (`instrumentation.attention_work`: its forward one
-    product at each width, its delta none, its backward two and the scores it recomputes, the hardware's
-    alone), never its decomposition's walk of the square; a selection's (QSA's: spans hiding keys, each
-    query reading at most its budget, `reads`) the most its spans let it read, a bound; a grouped weight
-    gradient each row's product once, a bound, never its decomposition's once a group. Every Rime launch
-    went unsized and MFU counted none (row 20217)."""
+    composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMMs
+    three products of 2 x rows x depth x width, exact (its kernel gradient one group of every row); a causal
+    attention's forward, delta and backward the pairs its mask computes as a fused attention's are counted
+    (`instrumentation.attention_work`: its forward one product at each width, its delta none, its backward
+    two and the scores it recomputes, the hardware's alone), never its decomposition's walk of the square;
+    a selection's (QSA's: spans hiding keys, each query reading at most its budget, `reads`) the most its
+    spans let it read, a bound; a grouped weight gradient each row's product once, a bound, never its
+    decomposition's once a group. Every Rime launch went unsized and MFU counted none (row 20217)."""
     from dew.nn.kernels import gemm, generation
     from dew.telemetry.instrumentation import step_flops
 

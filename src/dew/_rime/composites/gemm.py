@@ -471,16 +471,21 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     return dw.astype(out_dt)
 
 
-def _grouped_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
-                       hook: str | None = None, **attrs: AttrInput) -> Work:
-    """`rime.grouped_tgmm`'s work: each row's product into its group's matrix once, its decomposition's over
-    one group of every row (whose masks take every row's product once a group, `_grouped_tgmm_decomp`), its
-    rows' codes decoded however laid or packed; the most its groups take, their sizes data. Its epilogue
-    program does no product."""
+def _whole_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *,
+                     hook: str | None = None, **attrs: AttrInput) -> Work:
+    """`rime.grouped_tgmm`'s work where its groups hold every row (`whole`, a dense kernel gradient's one
+    group): each row's product into its group's matrix once, its decomposition's over one group of every row
+    (whose masks take every row's product once a group, `_grouped_tgmm_decomp`), its rows' codes decoded
+    however laid or packed. Its epilogue program does no product."""
     del hook
     a, b, offsets, *rest = operands
-    return bounded_products_work(decomposition, (a, b, jax.ShapeDtypeStruct((2,), offsets.dtype), *rest),
-                                 **attrs)
+    return products_work(decomposition, (a, b, jax.ShapeDtypeStruct((2,), offsets.dtype), *rest), **attrs)
+
+
+def _grouped_tgmm_work(decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...],
+                       **attrs: AttrInput) -> Work:
+    """`_whole_tgmm_work`, the most its groups take where their sizes are data (a routed bank's)."""
+    return _whole_tgmm_work(decomposition, operands, **attrs)._replace(bounded=True)
 
 
 def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
@@ -510,18 +515,20 @@ def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
                  scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
-                 uses_pdl: bool = False, accurate: bool = False,
-                 output_dtype: jnp.dtype | None = None, hook: str | None = None) -> jax.Array:
+                 uses_pdl: bool = False, accurate: bool = False, output_dtype: jnp.dtype | None = None,
+                 hook: str | None = None, whole: bool = False) -> jax.Array:
     """Emit `rime.grouped_tgmm` expert weight-gradient GEMM `[G, N, K]`: each group's rows of `a` (`[M, N]`)
     transposed times its rows of `b` (`[M, K]`); scaled (`scale_mode`) by the two scale operands after the
     offsets, blockwise FP8's each 128-row step's (`[M / 128, N]`, `[M / 128, K]`), or block-scaled codes laid
     transposed (`[N, M]`, `[K, M]`) with their blocks' scales along the rows (`[N, M / 32]`, `[K, M / 32]`,
     NVFP4's sixteen; rank-4 where in their tiles); stored through the epilogue program `hook` where given
     (its one output, each group's sums whole at each element of `[G, N, K]`, its sides the operands after
-    every other)."""
+    every other). Its launch states its work a bound, its groups' sizes data, but `whole`: its groups hold
+    every row (a dense kernel gradient's one group)."""
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
-                 work=_grouped_tgmm_work, scale_mode=None if scale_mode == "none" else scale_mode,
+                 work=_whole_tgmm_work if whole else _grouped_tgmm_work,
+                 scale_mode=None if scale_mode == "none" else scale_mode,
                  gather_mode=gather_mode, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
                  output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None, hook=hook)
 
