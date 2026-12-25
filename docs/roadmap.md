@@ -78,7 +78,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [20183, 20220]
+- P1 findings. [20183]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - P2 findings. [20216]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
