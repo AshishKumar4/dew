@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from reference_error import assert_as_exact, dew_path
+from reference_error import as_given, assert_as_exact, dew_path
 from test_residual_reads import decoder, moved_draw
 
 from dew.nn.backbones.decoder_stack import Loop
@@ -172,11 +172,13 @@ def test_each_documents_time_reads_its_own_rows_on_rows_split_over_devices():
 
         return jax.jit(at)
 
+    @as_given
     def split(variables, tokens):
         rows = NamedSharding(mesh, PartitionSpec("data"))
         with jax.set_mesh(mesh):
             held = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
-            return query(model)(held, *jax.device_put((tokens, times, DOCUMENTS), rows))
+            placed = jax.device_put((tokens, times, DOCUMENTS), rows)
+            return jax.tree.map(np.asarray, query(model)(held, *placed))
 
     def alone(model):
         return lambda variables, tokens: query(model)(variables, tokens, times, DOCUMENTS)
