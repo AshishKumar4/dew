@@ -34,8 +34,8 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
     refused under `terms` unnamed, the XLA program running it (`linear_ce._preferred` prefers it for an fp32
     head alone), and refuses a `linear_ce='rime'` pin under `terms` in the tiled loss, the default whole
     head's gradient (`chunked._whole_head_terms`) and the fused head loss (`chunked._fused_terms`) alike, as
-    an fp32 head does under `dtype`; a biased tiled head takes its bias forward and back (row 20139), its
-    gradients XLA's."""
+    an fp32 head does under `dtype`; a biased tiled head takes its bias forward and back (row 20139; its
+    gradients' check 1, `test_a_biased_bf16_heads_gradients_hold_check_1`)."""
     x, w, t = _drawn_head(12136, 64, 64, 128)
     scale = jnp.asarray(np.random.default_rng(12136).uniform(0.8, 1.2, size=(128,)), jnp.float32)
     head = OutputTable(w, vocab_major=True, precision=chunked.BF16)
@@ -74,24 +74,12 @@ def test_a_heads_terms_beyond_rimes_loss_refuse_its_pin_and_its_predictions_take
                   pytest.raises(selection.KernelRefused) as refused):
                 way(terms, predict=False, **kwargs)
             assert refused.value.first.code == "terms", (name, way.__name__, refused.value)
-    # A biased tiled head takes its bias forward and back: its backward's first product adds it past the
-    # rounding in the epilogue that forms the logits' cotangent, its gradient each tile's columns' sums.
+    # A biased tiled head takes its bias forward and back: a pin of Rime refuses neither.
     bias = jnp.asarray(np.random.default_rng(20126).standard_normal(128) * 0.25, jnp.float32)
-
-    def biased_gradients(x, bias):
-        def summed(x, bias):
-            biased = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
-            return jnp.sum(loss(biased, x=x, predict=False)[0])
-
-        return jax.grad(summed, argnums=(0, 1))(x, bias)
-
-    with generation.assumed("sm90"), generation.chosen(linear_ce="xla"):
-        held = biased_gradients(x, bias)
+    biased = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
     with generation.assumed("sm90"), generation.chosen(linear_ce="rime"), generation.routes() as taken:
-        got = biased_gradients(x, bias)
+        jax.eval_shape(jax.grad(lambda x: jnp.sum(loss(biased, x=x, predict=False)[0])), x)
     assert [route.kernel for route in taken if route.choice == generation.Choice.LINEAR_CE] == ["rime"], taken
-    assert_rows_near(got[0], held[0], "a biased head's state gradients", scaled=1e-3)
-    assert_rows_near(got[1][None], held[1][None], "a biased head's bias gradient", scaled=2e-3)
     wide = OutputTable(w.astype(jnp.float32), vocab_major=True)
     with (generation.assumed("sm90"), generation.chosen(linear_ce="rime"),
           pytest.raises(selection.KernelRefused) as refused):
@@ -317,6 +305,37 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits(gpu: str):
         lowered = lowered_for(terms, (states, table, targets), gpu)
     assert {call.name.split("__")[0] for call in kernel_calls(lowered)} >= LAUNCHES, kernel_calls(lowered)
     lowered.compile()
+
+
+def test_a_biased_bf16_heads_gradients_hold_check_1():
+    """A biased bf16 head's gradients on Rime's launches (`linear_ce='rime'`, an sm90's launches as the
+    composites' decomposition runs them; row 20139): its states', table's and bias's, on par with XLA's
+    chunked head (check 1) against the float64 head whose logits round to bf16 before the bias, its bias's
+    gradient each column's sum of the fp32 cotangent as XLA's (row 20147). Operands of eighths, so every
+    product's sum is exact in any order."""
+    def draw(seed):
+        x, w, t = _drawn_head(seed, 64, 64, 128)
+        return x, w, t, jnp.asarray(np.random.default_rng(seed).standard_normal(128) * 0.25, jnp.float32)
+
+    def gradients(kernel):
+        def run(x, w, t, bias):
+            def summed(x, w, bias):
+                head = OutputTable(w, vocab_major=True, bias=bias, precision=chunked.BF16)
+                return jnp.sum(chunked.chunked_cross_entropy(x, head, t, chunks=2, tile=(64, 64),
+                                                             predict=False)[0])
+
+            with generation.assumed("sm90"), generation.chosen(linear_ce=kernel):
+                return jax.grad(summed, argnums=(0, 1, 2))(x, w, bias)
+        return run
+
+    def truth(x, w, t, bias):
+        x64, w64 = x.astype(jnp.float64), w.astype(jnp.float64)
+        logits = rounded_to(x64 @ w64.T, jnp.bfloat16) + bias.astype(jnp.float64)
+        cotangent = jax.nn.softmax(logits, axis=-1) - jax.nn.one_hot(t, logits.shape[-1], dtype=jnp.float64)
+        return cotangent @ w64, cotangent.T @ x64, jnp.sum(cotangent, axis=0)
+
+    assert_as_exact(jax.jit(gradients("rime")), jax.jit(gradients("xla")), draw,
+                    "a biased bf16 head's gradients", seeds=16, truth_fn=as_given(truth))
 
 
 def test_a_target_past_the_vocabulary_scores_its_partition_on_the_fused_loss():

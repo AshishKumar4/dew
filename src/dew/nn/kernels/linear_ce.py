@@ -257,11 +257,13 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     """A bf16 head's gradients at one vocabulary tile (`takes_head_gradients`): the states' `[tokens,
     features]` share, the tile's own `[columns, features]` and its column `bias`'s `[columns]` (None where it
     has none), all fp32, from its logits' cotangent (`_LogitsCotangent`) formed in the epilogue of the tile's
-    product over every token and rounded to bf16 as the head's backward reads it, then its two products
-    (`gemm`, `gemm_t`) and its columns' sums, no fp32 logits held. `states` and `matrix` (the tile's
-    `[columns, features]` rows of the head) bf16, `targets` each row's target counted from the tile's first
-    column. `beside`, a loss's further cotangent of the tile's logits (a distillation's forward KL), is added
-    to the cross entropy's in the same epilogue, its sides read past the cross entropy's and the bias."""
+    product over every token, then its two products (`gemm`, `gemm_t`), which read it rounded to bf16 as the
+    head's backward does, no logits held. A biased head's epilogue stores the cotangent in fp32, its bias's
+    gradient each column's sum of it as XLA's head sums it (`chunked._head_backward`, before the rounding);
+    any other's stores it rounded. `states` and `matrix` (the tile's `[columns, features]` rows of the head)
+    bf16, `targets` each row's target counted from the tile's first column. `beside`, a loss's further
+    cotangent of the tile's logits (a distillation's forward KL), is added to the cross entropy's in the same
+    epilogue, its sides read past the cross entropy's and the bias."""
     rows = tuple(hooks.Side(vector.astype(jnp.float32), ("rows",))
                  for vector in (targets, peaks, masses, rests, d_loss, d_partition))
     columns = hooks.Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
@@ -270,10 +272,12 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     further = None if beside is None or beside.fn is None else beside
     epilogue = hooks.Hook(_LogitsCotangent(bias is not None, None if further is None else further.fn),
                           (*rows, columns, *biased, *(() if further is None else further.sides)))
-    d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16, epilogue=epilogue)
+    stored = jnp.bfloat16 if bias is None else jnp.float32
+    cotangent = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=stored, epilogue=epilogue)
+    d_logits = cotangent.astype(jnp.bfloat16)
     d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32)
     d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32)[0]
-    d_bias = None if bias is None else jnp.sum(d_logits, axis=0, dtype=jnp.float32)
+    d_bias = None if bias is None else jnp.sum(cotangent, axis=0)
     return d_states, d_matrix, d_bias
 
 
