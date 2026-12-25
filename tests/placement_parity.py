@@ -1,6 +1,8 @@
 """A run under one layout held to the same run under another by check 1 (`layouts_agree`): two layouts
 compile two programs, which XLA holds to no common bits (docs/design/testing.md)."""
 
+import weakref
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,20 +17,31 @@ def x64() -> bool:
     return jnp.zeros(()).dtype == jnp.float64
 
 
+_STARTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+"""Each trainer's placed start (`widened_start`), by the trainer."""
+
+
 def widened_start(trainer) -> object:
     """`trainer`'s start placed, and in float64 (`x64`) the float32 run's own start, drawn by `trainer`
     narrow, every floating leaf widened as a float64 truth holds it (`arm_arithmetic.float64_held`): a
     float64 truth steps the arms' start, where the objective's float literals would be drawn anew in
-    float64."""
+    float64. Placed once a trainer and handed anew at each call, a fresh copy laid and held where it was
+    (its host-memory leaves in host memory): a step donates the state it steps, and every check-1 draw's
+    arms start from the same one, whose placing anew was a third of a host table's draws (row 20196)."""
     from arm_arithmetic import float64_held
 
-    if not x64():
-        return trainer.place()[0]
-    with jax.enable_x64(new_val=False):
-        start = trainer.place()[0]
-    # Its keys and counters as they are: a floating leaf alone widens.
-    return jax.tree.map(lambda leaf: float64_held(leaf) if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf,
-                        start)
+    if trainer not in _STARTS:
+        with jax.enable_x64(new_val=False):
+            _STARTS[trainer] = trainer.place()[0]
+    wide = x64()
+
+    def fresh(leaf):
+        # Its keys and counters as they are: a floating leaf alone widens.
+        if wide and jnp.issubdtype(leaf.dtype, jnp.floating):
+            return float64_held(leaf)
+        return jax.device_put(leaf, leaf.sharding, may_alias=False)
+
+    return jax.tree.map(fresh, _STARTS[trainer])
 
 
 def floats(state) -> dict[str, np.ndarray]:
