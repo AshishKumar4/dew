@@ -11,7 +11,8 @@ import dataclasses
 import functools
 import itertools
 import math
-from collections.abc import Collection, Iterable, Mapping, Sequence
+import operator
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 import numpy as np
 from flax import linen as nn
@@ -45,24 +46,29 @@ class Padding:
     """What a server's steps spend past what their rows take, by the smaller step that would not, which
     compiles once that comes to what a compile costs (`paid`). So whatever requests come, a server's compiles
     behind its steps take no longer than the padding they end had already taken, a size its rows pass through
-    compiles none, and one the persistent cache holds, whose compile is a read, comes at once. Every process
-    holds the same but its own clock (`last`, `read_at`): each other number is one they agreed on."""
+    compiles none, and one an earlier process kept, whose compile is a read, comes at once. Every process
+    holds the same but its own clock (`last`, `ended`): each other number is one they agreed on."""
 
     compile_s: float = 0.0
-    """The seconds the last step compiled took, on the slowest process."""
+    """The seconds making the last step compiled took, on the slowest process: here, or in the process that
+    kept it, where this one only read it (`restarts.making`)."""
     took: dict[Step, float] = dataclasses.field(default_factory=dict)
     """The least seconds each step has run for (`timed`)."""
     spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))
     """The seconds each smaller step would have saved at most of those that ran in its place."""
     last: tuple[Step, float] | None = None
-    """The step whose draws this process read last, and the seconds it ran for as this process saw it."""
-    read_at: float = 0.0
-    """When it read them."""
+    """The step whose draws this process read last, and the most seconds it ran for as this process saw it."""
+    ended: float = 0.0
+    """When the last step whose draws this process `waited` for ended (`ran`)."""
 
-    def ran(self, step: Step, launched: float, now: float) -> None:
-        """This process read at `now` the draws of `step`, which ran since it was `launched`, or since the
-        step before it ended."""
-        self.last, self.read_at = (step, now - max(launched, self.read_at)), now
+    def ran(self, step: Step, launched: float, now: float, *, waited: bool) -> None:
+        """This process read at `now` the draws of `step`, which ran since its launch began (`launched`), or
+        since the step before it ended: when its draws were read, where the read `waited` for them. Draws
+        read late had been there for a while, in which this step ran already: counted from then, one of 290 ms
+        read as 10 and, the least there was, stayed its time."""
+        self.last = step, now - max(launched, self.ended)
+        if waited:
+            self.ended = now
 
     def timed(self, step: Step, seconds: float) -> None:
         """`step` ran for `seconds` on the slowest process, by every process's `last`. The least is its time:
@@ -80,6 +86,49 @@ class Padding:
             return None
         del self.spent[chosen]
         return chosen
+
+    def waits(self, waiting: int, tokens: int, width: int, iterations: int) -> Callable[[int, int], float]:
+        """The seconds the `waiting` prompts, at most `tokens` left to read of each and `width` as a step pads
+        them, wait between them where a step reads a count of rows, each padded to a width: called with both.
+        Each waits for its first token until its step ends, and for its last through what every step takes
+        past a draw, its padding read too, and an iteration more for each step before its own, whose draw it
+        missed. Read all in one step every prompt waits for the last one's tokens; one a step, most miss the
+        draws of many. The rows drawing beside them draw at every step.
+
+        A step takes what an iteration that only draws does, of the `iterations` a call of those runs, its
+        rows' tokens, and what any step that reads some takes at all, by the least seconds each has run for
+        (`took`): the line through the steps timed of the most tokens and the fewest, each past the longest
+        that only draws over no more rows and slots than it, as a larger one's seconds say nothing of it, or
+        from no tokens at none where that one takes less. Until two such steps have been timed an iteration is
+        taken to last as long as one prompt's tokens do: the best count at that has them wait less than a
+        third longer than the best there is, for an iteration of between a half and three times as long."""
+        draws = [(held, seconds / iterations) for (size, held), seconds in self.took.items() if size is None]
+        timed = []
+        for (size, held), seconds in self.took.items():
+            within = [drew for drawn, drew in draws if all(map(operator.le, drawn, held))]
+            if size is not None and size.rows and not size.alone and within and seconds > max(within):
+                timed.append((size.rows * size.piece.width, seconds - max(within), max(within)))
+        (read, beside, drawing), (least, sooner, _) = (
+            pick(timed, default=(width, 1.0, 1.0)) for pick in (max, min))
+        token = beside / read
+        if least < read:
+            token = min(token, max(beside - sooner, 0.0) / (read - least))
+        start = beside - token * read
+
+        def waited(rows: int, padded: int) -> float:
+            steps, pieces = -(-waiting // rows), -(-tokens // padded)
+            # The steps each prompt waits for, its own among them, over all of them.
+            behind = pieces * (steps * waiting - rows * steps * (steps - 1) / 2)
+            past = start + rows * padded * token
+            return behind * (drawing + past) + (behind - waiting) * drawing + steps * pieces * waiting * past
+
+        return waited
+
+
+def soonest(counts: Collection[int], width: int, waits: Callable[[int, int], float]) -> int:
+    """Which of `counts` of rows a step, padded to `width`, has the prompts wait least (`Padding.waits`), the
+    most of those alike."""
+    return max(counts, key=lambda rows: (-waits(rows, width), rows))
 
 
 def reads_to_reach(model: nn.Module, rows: Rows) -> bool:
@@ -114,6 +163,9 @@ class StepSizes:
     (`Server.from_task`), an admitting one every row, each size compiled as a step first needs it, none behind
     the steps: else a step waits on no compile where a compiled one holds its rows, and its prompts run padded
     or cut to that one (`stand_in`), so the same requests run other widths once more has compiled."""
+    spreads: bool = False
+    """Whether a step takes no more of the prompts that wait than have them all wait least
+    (`Server._spread`), as where the caller names no admission; else as many as wait, `share` at most."""
 
     @property
     def whole(self) -> Held:
@@ -297,21 +349,22 @@ class StepSizes:
             return Piece(width, width)
         return Piece(width, self.apart_slots(max(through, *(end for _, end, _ in spans))), continues=True)
 
-    def waiting(self, pieces: Sequence[NextPiece]) -> Waiting:
-        """What a program takes to prefill `pieces`, the next of their prompts (`stand_in`)."""
+    def waiting(self, pieces: Sequence[NextPiece], waits: Callable[[int, int], float] | None) -> Waiting:
+        """What a program takes to prefill `pieces`, the next of their prompts, and what they wait between
+        them for it (`stand_in`)."""
         spans = [(piece.start, piece.end, piece.most) for piece in pieces]
         return Waiting(max(piece.end - piece.start for piece in pieces),
                        max(piece.least - piece.start for piece in pieces),
                        self.piece(spans, max(piece.length for piece in pieces)),
-                       all(piece.final for piece in pieces))
+                       all(piece.final for piece in pieces), waits)
 
     def apart_slots(self, end: int) -> int:
         """The slots of each row a prefill on a mesh of its own runs over whose pieces end by `end`; 0 where
         the prompts prefill beside the rows."""
         return 0 if not self.apart else min(shape_bucket(end, LEAST_PIECE), self.capacity)
 
-    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int
-                 ) -> dict[AdmittedSize, set[Held]]:
+    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int, *,
+                 counted: bool = False) -> dict[AdmittedSize, set[Held]]:
         """The admitting steps the prompts of `rows`, each with its pieces, run in where at most `most` of
         them are seated together, by what each reads and feeds a row: the one plan `Server.prepare` and a pool
         compiled behind the steps (`Programs.compile_ahead`) read. A repeatable server's is every one they
@@ -320,10 +373,11 @@ class StepSizes:
         number over the `whole` rows, of which it compiles one prompt's and the most its devices have room
         for: those take every number between padded until its own step pays for its compile (`Padding`). With
         the group fields each carries and those all do together, at rows' own counts of a loop's passes where
-        one gives one, and those that end no prompt alone where they may run so (`Dense.alone`)."""
+        one gives one or a row drawing beside them did (`counted`), and those that end no prompt alone where
+        they may run so (`Dense.alone`)."""
         share = self.share
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
-        any_counted = any(row.passes is not None for row, _ in rows)
+        any_counted = counted or any(row.passes is not None for row, _ in rows)
         counts = admission_counts(most, share)
         placement = self.rows.placement
         writes = admitted_writes(placement.plan, mixed=placement.mixed)
@@ -332,13 +386,13 @@ class StepSizes:
         for row, held in rows:
             reach = self.reached(len(row.prompt) + writes) or self.capacity
             reaches = [slots for slots in self.buckets() if slots >= reach]
-            fields, counted = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
+            fields, owns = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = {
                 piece._replace(slots=self.apart_slots(max(piece.slots, other.slots)), continues=True): unended
                 for piece, unended in held.items() for other in pieces if other.continues}
             for (piece, unended), count, carried, own in itertools.product(
-                    (*beside.items(), *held.items()), counts, fields, counted):
+                    (*beside.items(), *held.items()), counts, fields, owns):
                 for lone in {False, self.iterates and unended}:
                     sizes.setdefault(AdmittedSize(count, piece, carried, own, lone), set()).update([
                         Held(slots, fed, self.group) for slots in reaches

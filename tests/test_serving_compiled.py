@@ -80,7 +80,7 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     variables, model, rest = placed(server.variables), server.model, step_rest(server)
     shapes = placed(serving_kernel.joined(server._resident, server._carried))
     with compiling_for(target, mesh):
-        formats, _ = serving_kernel.resident_formats(
+        formats, *_ = serving_kernel.resident_formats(
             model, variables, server.pad_id, server.rows.placement, 1, shapes,
             serving_kernel.state_shardings(
                 mesh, shapes, offloaded=any(map(on_host, jax.tree.leaves(shapes)))), None, *rest)
