@@ -87,16 +87,14 @@ def stored_scanned(decoder: CausalTransformer) -> bool:
     (`CausalTransformer.stage_sites`): where the run names the scan (`layer_scan="scanned"`), and under a
     trainer's default scan (`trained`), which would otherwise run them apart (a 4-layer 2048-wide step's
     temporaries 575 MB stacked inside the step against 284 MB stored stacked, on an H100 and a B300 alike),
-    but for a looped decoder: its parts scan within each pass (`LOOPED`) over a state on its layers, as
-    before the default, which its plan's gathered read takes (`FitSearch.gathered_copy`) and its passes'
-    reads of a sharded block were measured against (a PPO actor stored stacked under
-    `Loop(gathered="sharded")` trained 3.3e-2 rms in float64 from its twin on its layers)."""
+    but for a looped block whose read its plan chooses (`Loop.gathered` unstated): a block read gathered
+    reads its stored layers (`dew.training.planning.FitSearch.gathered_copy`)."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    return TRAINED.get() and decoder.loop is None
+    return TRAINED.get() and not (decoder.loop is not None and decoder.loop.gathered is False)
 
 
 def scanned(decoder: CausalTransformer | None = None) -> bool:
