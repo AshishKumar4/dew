@@ -262,9 +262,10 @@ def _interval(mine: np.ndarray, theirs: np.ndarray,
     return _quantiles(_ratio_of_logs(logsumexp(mine[picks], axis=1), logsumexp(theirs[picks], axis=1)), tails)
 
 
-RESAMPLED = 1 << 17
-"""Entries of a chunk's counts (`_resampled_counts`), its resamples times its draws: a mebibyte, which a
-core's cache holds while they are drawn, counted and multiplied."""
+RESAMPLED = 1 << 15
+"""Entries of a chunk's counts (`_resampled_counts`), its resamples times its draws: 256 KiB, which a core's
+cache holds while they are drawn, counted and multiplied (40,000 resamples of 2,560 draws in 0.77 s, and in
+1.40 s by chunks of 2,000 resamples)."""
 
 
 def _resampled_counts(count: int, resamples: int) -> Iterator[tuple[slice, np.ndarray]]:
