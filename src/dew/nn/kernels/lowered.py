@@ -362,12 +362,15 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
     if rime_launch(operation) is not None:
         attrs = (str(operation.attributes["composite_attributes"])
                  if "composite_attributes" in operation.attributes else "{}")
+        # The work its composite states (`instrumentation.MODEL_FLOPS`), its meaning's, model and hardware.
+        stated = _model_flops(_frontend(operation.attributes))
         return KernelCall(
             kind="rime",
             name=target.removeprefix("rime."),
             ir=b"",
             config=attrs,
-            flops=None,
+            flops=stated,
+            model_flops=stated,
             signature=(typed(operation.operands), typed(operation.results)),
         )
     kind = custom_call_kind(target)
@@ -416,7 +419,8 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
                           bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
     if kind == "rime":
         config = str(attributes["backend_config"]) if "backend_config" in attributes else ""
-        return KernelCall("rime", target, b"", config, None, model_flops=_model_flops(metadata),
+        stated = _model_flops(metadata)
+        return KernelCall("rime", target, b"", config, stated, model_flops=stated,
                           caller=metadata.get(LAUNCH))
     if kind == "mosaic_tpu":
         config = _tpu_config(attributes)

@@ -120,18 +120,19 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
         return decomposition(*operands, **clean)
 
     # A program traced for a CUDA target, where Rime's lowering takes the composite as its launch, states
-    # the launch's dimensions as its kernel's contract does (`_launch_dims`); any other's walk reads the
-    # decomposition XLA inlines.
+    # the launch's dimensions as its kernel's contract does (`_launch_dims`) and its work as its meaning's
+    # (`_stated_work`); any other's walk and FLOP count read the decomposition XLA inlines.
     sm = target_sm()
     dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
+    stated = {} if dims is None else {OUTPUT_DIMS: dims, **_stated_work(decomposition, clean, args)}
 
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every
         # operation its decomposition traces too, a composite JAX writes among them (`chlo.top_k`) included.
         made = composite(*operands, **clean)
-        if dims is None:
+        if not stated:
             return made
-        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **{OUTPUT_DIMS: dims}), made)
+        return jax.tree.map(lambda leaf: set_xla_metadata(leaf, **stated), made)
 
     def tangent(primals, tangents):
         # The value the declared function's own, so a derivative of this rule meets the rule again.
@@ -140,6 +141,31 @@ def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **att
     declared = contracted("test_silu_holds_every_order")(
         declared_tangent(KernelGlue(), launched, tangent))
     return declared(*args)
+
+
+def _stated_work(decomposition: Callable, attrs: Mapping[str, AttrInput], operands: tuple[jax.Array, ...]
+                 ) -> dict[str, str]:
+    """The work a launch states, which Dew's FLOP count reads its custom call by (`instrumentation.
+    MODEL_FLOPS`, `StepFlops`): its meaning's products (`dew.nn.flops.traced_flops` of its decomposition,
+    the arithmetic XLA would inline in its place, so a step counts a launch as it counted that), or unsized
+    where that count cannot state them (`instrumentation.UNSIZED`: a loop of products whose trips it
+    does not know). Once for each decomposition, attributes and operand types (`_work_of`)."""
+    from dew.telemetry.instrumentation import MODEL_FLOPS, UNSIZED
+
+    flops = _work_of(decomposition, tuple(sorted(attrs.items())),
+                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
+    return {UNSIZED: "1"} if flops is None else {MODEL_FLOPS: repr(flops)}
+
+
+@functools.lru_cache(maxsize=1024)
+def _work_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> float | None:
+    from dew.nn.flops import MissingFlopsCount, traced_flops
+
+    try:
+        return traced_flops(functools.partial(decomposition, **dict(attrs)), *operands)
+    except MissingFlopsCount:
+        return None
 
 
 def _launch_dims(plan: XlaCompositePlanDict) -> str | None:

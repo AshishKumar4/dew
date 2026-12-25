@@ -866,6 +866,35 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
+def test_a_steps_flop_count_sizes_rimes_launches_by_their_meanings_products():
+    """A step's FLOP count (`instrumentation.step_flops`, MFU's) sizes each of Rime's launches by the work
+    its composite states, its meaning's products (`instrumentation.MODEL_FLOPS`): a projection and its
+    gradients on Rime's GEMM compiled for a B300, three products of 2 x rows x depth x width each, model and
+    hardware, none unsized, where every Rime launch went unsized and MFU counted none (row 20217)."""
+    from dew.nn.kernels import gemm, generation
+    from dew.telemetry.instrumentation import step_flops
+
+    rows, depth, width = 256, 128, 384
+
+    def project(x, w):
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32)
+
+    def step(x, w, cotangent):
+        out, pull = jax.vjp(project, x, w)
+        return out, *pull(cotangent)
+
+    specs = tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
+        ((rows, depth), jnp.bfloat16), ((width, depth), jnp.bfloat16), ((rows, width), jnp.float32)))
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        lowered = jax.jit(step).lower(*specs)
+        flops = step_flops(lowered.compile())
+    assert [call.kind for call in kernel_calls(lowered)].count("rime") >= 1
+    assert flops is not None and (flops.model, flops.hardware, flops.unsized) == (
+        3 * 2.0 * rows * depth * width, 3 * 2.0 * rows * depth * width, 0.0), flops
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
 def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups_on_rimes_gemm():
     """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last rows
     no group's): Rime's grouped GEMM takes it (a B300 compile-only), and run on the host (its composites'

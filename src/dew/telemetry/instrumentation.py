@@ -727,6 +727,14 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
         declared = instruction.frontend.get(MODEL_FLOPS)
         return _Work(hardware if declared is None else float(declared), hardware,
                      instruction.frontend.get(BOUNDED) == "1")
+    if call.kind == 'rime':
+        # A Rime launch's work is its meaning's products as its composite states them (`MODEL_FLOPS`,
+        # `dew._rime.composites.common._stated_work`): the arithmetic XLA inlines in its place, the model's
+        # and the hardware's alike; unsized where it states none or that count cannot state them (`UNSIZED`).
+        declared = instruction.frontend.get(MODEL_FLOPS)
+        if declared is None or instruction.frontend.get(UNSIZED) == "1":
+            return None
+        return _Work(float(declared), float(declared))
     if call.kind == 'no_matmul':
         return _Work(0.0, 0.0)
     if call.kind == 'attention' and call.attention is not None:
@@ -836,10 +844,11 @@ def _launched(module: hlo.NativeModule) -> tuple[float, float]:
 def sizes(kind: str | None, stated: float | None) -> bool:
     """Whether the FLOP count sizes the work of a custom call of `kind` (`custom_call_kind`) whose kernel
     states `stated` FLOPs: a library's GEMM, convolution or batched attention by its shapes, a Pallas
-    kernel by the cost it states, a call that runs no matmul as none; never a packed attention, whose
-    sequences its shapes do not state, nor a call nothing here knows."""
+    kernel by the cost it states, a Rime launch by the work its composite states (`MODEL_FLOPS`), a call
+    that runs no matmul as none; never a packed attention, whose sequences its shapes do not state, nor a
+    call nothing here knows."""
     return (kind in ("gemm", "convolution", "attention", "no_matmul")
-            or (kind in PALLAS and stated is not None))
+            or (kind in (*PALLAS, "rime") and stated is not None))
 
 
 def _call_counts(instruction: _Instruction, caller: _Computation,
