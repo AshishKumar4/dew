@@ -141,9 +141,21 @@ def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim:
     weights alone (`moe.pass_weighed`: a plain loop's `Loop.router_weights`, a residual-read pass's rows) and
     a message merge's (its depth query a product of two of its parameters): a product of no operand the
     axes split, which JAX types no reduced operand of (`sharding.gathered_over`)."""
+    return ndim >= 2 and _summed_leaf(loop, span, path)
+
+
+def summed_vector(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
+    """A vector the passes may sum across them as `summed_reads`' matrices, where its every read is a row
+    operation's weight (`PassReads.vectors`: a norm's scale, read beside each device's rows in its map,
+    `weighed_rows.rows_weighed_first`), so each pass's gradient of it stays each device's partial, reduced
+    once (row 19914: a loop's every pass all-reduced each norm's scale)."""
+    return ndim == 1 and _summed_leaf(loop, span, path)
+
+
+def _summed_leaf(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
     weighed = loop.router_deltas and pass_weighed(path)
     merged = any(name.startswith(MERGE_PREFIX) for name in path)
-    return (ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
+    return (gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
             and not weighed and not merged)
 
 
@@ -155,12 +167,14 @@ the span, the step's mode and the trace's states (`dew._cache.trace_states`)."""
 
 class PassReads(NamedTuple):
     """How a gathered pass reads the matrices its region sums (`read_dtypes`): the narrower dtype every read
-    of one computes it in, by its path, where every read narrows it to one; and the paths of those a value of
+    of one computes it in, by its path, where every read narrows it to one; the paths of those a value of
     the pass's own rows meets outside a product (`programs.mixed_reads`), whose copies are held whole, not
-    reduced (`sharding.gathered_over`)."""
+    reduced (`sharding.gathered_over`); and the paths of the vectors (`summed_vector`) no such value meets
+    outside a row operation's weights, which the region sums as it does its matrices."""
 
     dtypes: Mapping[tuple[str, ...], np.dtype]
     mixed: frozenset[tuple[str, ...]]
+    vectors: frozenset[tuple[str, ...]]
 
 
 def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool, store: Mapping | None
@@ -171,17 +185,23 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
     may write. A read computing with one as stored keeps it so: a router's fp32 kernel, a low-precision
     recipe's, a mixer built at a dtype of its own. Held per trace (`_READS`): a step traced again (a plan's
     next rung) reads its passes' matrices as before and traces no second pass. A matrix the caller hands a
-    copy of (`GATHERED_COPY`) is read as handed (`_gathered_params`), so none is read here, and a region
-    handed every one traces no pass (row 16599)."""
+    copy of (`GATHERED_COPY`) is read as handed (`_gathered_params`), so none is read here (row 16599); the
+    vectors are read here whatever the caller handed (row 20072), and a region with neither to read traces
+    no pass."""
     params = model.variables.get('params', {})
     handed = {path for path, _ in _named_leaves(model.variables.get(GATHERED_COPY, {}))}
-    summed = [(path, raw) for where, value in jax.tree_util.tree_leaves_with_path(
-                  params, is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
-              if summed_reads(model.loop, span, path := parameter_path(where), (raw := unboxed(value)).ndim)
-              and path not in handed and jnp.issubdtype(raw.dtype, jnp.floating)
-              and not model.reads_in_place(path, raw.ndim)]
+    named = [(parameter_path(where), unboxed(value)) for where, value in jax.tree_util.tree_leaves_with_path(
+        params, is_leaf=lambda value: isinstance(value, meta.AxisMetadata))]
+    floating = [(path, raw) for path, raw in named
+                if path not in handed and jnp.issubdtype(raw.dtype, jnp.floating)
+                and not model.reads_in_place(path, raw.ndim)]
+    # The matrices the region sums but those handed, then the vectors it may (each read beside the rows its
+    # question), whatever it was handed: an accumulating split step's window hands every matrix, and its
+    # passes still reduce each vector's gradient once (row 20072). A region with neither traces none.
+    summed = [(path, raw) for path, raw in floating if summed_reads(model.loop, span, path, raw.ndim)]
+    summed += [(path, raw) for path, raw in floating if summed_vector(model.loop, span, path, raw.ndim)]
     if not summed:
-        return PassReads({}, frozenset())
+        return PassReads({}, frozenset(), frozenset())
     unbound = model.clone(parent=None)
     held = None if store is None else dict(store)
     rngs = {name: jax.random.key(0) for name in model.scope.rngs}
@@ -223,14 +243,21 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
             out, written = out if mutable is not False else (out, {})
             return out, {name: value for name, value in written.items() if name not in model.variables}
 
-        traced = jax.make_jaxpr(one_pass)([jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed],
-                                          [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype)
-                                           for index in rows])
+        # Its row operations naming their weights (`weighed_rows.rows_weighed_first`), which mix nothing.
+        with _cache.READS_TRACED(new_value=True):
+            traced = jax.make_jaxpr(one_pass)(
+                [jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed],
+                [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype) for index in rows])
         matrices, given = traced.jaxpr.invars[:len(summed)], traced.jaxpr.invars[len(summed):]
         narrowed = programs.narrow_reads(traced.jaxpr, matrices)
-        mixed = programs.mixed_reads(traced.jaxpr, matrices, given)
-        dtypes = {path: dtype for path, dtype in zip(paths, narrowed, strict=True) if dtype is not None}
-        return PassReads(dtypes, frozenset(path for path, met in zip(paths, mixed, strict=True) if met))
+        mixed = {path for path, met in zip(paths, programs.mixed_reads(traced.jaxpr, matrices, given),
+                                           strict=True) if met}
+        dtypes = {path: dtype for path, (_, raw), dtype in zip(paths, summed, narrowed, strict=True)
+                  if dtype is not None and raw.ndim >= 2}
+        return PassReads(dtypes, frozenset(path for path, (_, raw) in zip(paths, summed, strict=True)
+                                           if raw.ndim >= 2 and path in mixed),
+                         frozenset(path for path, (_, raw) in zip(paths, summed, strict=True)
+                                   if raw.ndim == 1 and path not in mixed))
 
     return _cache.holding(_READS, key, made, 64)
 
@@ -511,7 +538,7 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             # A table its layer looks rows up in, read where its rows lie (`LoopGathering.reads_in_place`), as
             # the layout places it: typed on the region's mesh, which an operation inside mixes with no other.
             return jax.sharding.reshard(raw, layout.leaf_spec(mesh, keys, raw))
-        summed = summed_reads(loop, span, path, raw.ndim)
+        summed = summed_reads(loop, span, path, raw.ndim) or path in reads.vectors
         if path in handed and summed:
             spec = layout.leaf_spec(stored_on(mesh), keys, raw)
             if path in copies:

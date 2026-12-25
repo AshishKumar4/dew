@@ -90,7 +90,7 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[..., Value], *, wr
 def read_over[Model: nn.Module, Read](model: Model, store: Mapping, read: Callable[[Model], Read]) -> Read:
     """`read` of `model` bound to the shapes of the variables `store`: through its own `apply`, which an
     adapted model runs under its interceptor, so what it reads of its layers is what its forward meets (a run
-    split where its adapter's targets differ, `CausalTransformer.scanned_like`), a model within
+    split where its adapter's targets differ, `CausalTransformer.scanned_like`, `depth_like`), a model within
     it at the path the forward runs it at; of a model already bound, as it is. It comes back as `read` returns
     it: Flax types `apply`'s result as anything or a pair."""
     if model.scope is not None:

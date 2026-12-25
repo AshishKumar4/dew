@@ -617,7 +617,7 @@ class Issuer[Accumulator](abc.ABC):
     @property
     def prologue_home(self) -> "RegisterHome":
         """Where a tile formed before its walk's products lives in registers (a forward's staged query
-        prologue, `attention_mosaic_forward._prologued`): its family's own layouts (a TPU core's, which holds
+        prologue): its family's own layouts (a TPU core's, which holds
         none, as a GPU accumulator's), a tile whole. A home whose accumulators live in tensor memory forms it
         in a register layout of its own (`placed.Tcgen05Placed`'s)."""
         return RegisterHome(None, None, None, None, self.sliced_columns)
@@ -1095,8 +1095,7 @@ class Issuer[Accumulator](abc.ABC):
     @abc.abstractmethod
     def register_products(self, acc: Accumulator, parts, rhs) -> Accumulator:
         """`acc` with `parts`' products with `rhs` issued into it in place, each part's left operand in
-        registers, `parts` an iterable that may form each as it is taken
-        (`attention_algebra.formed_parts`)."""
+        registers, `parts` an iterable that may form each as it is taken."""
 
     def deferred_products(self, acc: Accumulator, lhs: jax.Array, rhs) -> Accumulator:
         """`register_products` of `lhs` with `rhs`, retired by a later `settled` (a deferred walk's)."""
@@ -1201,9 +1200,9 @@ class Issuer[Accumulator](abc.ABC):
 
     def keys_read(self, tile) -> tuple[jax.Array, int]:
         """A values tile `tile` `[keys, columns]` in shared memory read for its keys' largest magnitudes, and
-        the axis its columns lie along, which the one rule reduces (`attention_algebra.magnitudes`): read
+        the axis its columns lie along, which the one rule reduces: read
         transposed, its keys an accumulator tile's columns, so the reduction over its columns is in a
-        column's layout (`column`, a logits tile's keys'), as `attention_algebra.weighed_reach` reads it; no
+        column's layout (`column`, a logits tile's keys'); no
         pass over the values outside the launch. In the values' own dtype (a magnitude's maximum is exact in
         any), so the tile holds half an fp32 tile's registers. A value narrower than the accumulator layout's
         rows is read in four warps of a quarter of its rows each, whose column vector is the accumulator's

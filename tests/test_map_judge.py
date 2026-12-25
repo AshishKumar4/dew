@@ -4,7 +4,7 @@ check 1's draws are tested beside the gate (tests/test_reference_error.py)."""
 import json
 
 import pytest
-from check1_wire import DRAWS, LATER, POOL, RECORDS
+from check1_wire import DRAWS, LATER, POOL, RECORDS, STAGES
 from map_judge import LaterUnits, PoolRefused, drawing, pooled_units, record_units, sharded
 
 
@@ -55,6 +55,13 @@ def test_a_sharded_sites_judge_short_of_its_units_asks_its_later_map_tasks_for_t
     monkeypatch.delenv(LATER)
     with pytest.raises(PoolRefused):
         sharded("units", lambda first, last: list(range(first, last)), 9)
+    # Over them all it judges, and says how many it took, which the next plan draws at once.
+    recorded(monkeypatch, tmp_path / "whole", [(0, 4), (4, 9)])
+    monkeypatch.setenv(STAGES, str(tmp_path / "stages.jsonl"))
+    assert [square for found in sharded("units", lambda first, last: [], 9) for square in found] == [
+        unit * unit for unit in range(9)]
+    [said] = [json.loads(line) for line in (tmp_path / "stages.jsonl").read_text().splitlines()]
+    assert (said["label"], said["look"]) == ("units", 9) and "::test_a_sharded_sites_judge" in said["site"]
 
 
 def test_outside_a_map_task_or_a_judge_nothing_is_recorded_or_pooled(monkeypatch, tmp_path):

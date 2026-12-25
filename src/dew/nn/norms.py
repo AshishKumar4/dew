@@ -47,6 +47,7 @@ from .sharding import (
     sums_first,
     whole_along,
 )
+from .weighed_rows import rows_weighed_first
 
 
 class NormSite(enum.StrEnum):
@@ -151,7 +152,7 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
                                  weight_first=weight_first)[1]
 
 
-@sums_first
+@rows_weighed_first
 def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset: bool,
                           scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
                           axes=None, activation=None, weight_first: bool = False):
@@ -216,7 +217,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                 Realization(portable, launch=True))(*operands)
 
 
-@sums_first
+@rows_weighed_first
 def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_offset: bool,
                              scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
                              axes=None, activation=None, weight_first: bool = False):
@@ -266,7 +267,7 @@ class Injected(NamedTuple):
     injection: jax.Array
 
 
-@sums_first
+@rows_weighed_first
 def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str, *,
                          implementation: str = 'auto', axes=None, form: str = 'gate after'):
     """Qwen3-Next's gated norm (`Qwen3NextRMSNormGated`,
@@ -596,7 +597,7 @@ class RMSNorm(nn.Module):
         """Its arithmetic on rows of `dtype` as plain jnp (`RowNorm`), its `weight` (`weight`'s) given apart,
         where its call's portable arithmetic is that: statistics in fp32, one group, no activation, its
         output in the rows' dtype (or its own `dtype`, the rows' too) rather than its weight's, and a weight a
-        kernel holds as stored (no wider than the fp32 it keeps a side at, `templates.attention.kept_dtype`:
+        kernel holds as stored (no wider than the fp32 it keeps a side at:
         a loaded float64 scale of 2^130 narrowed there is inf, row 15217), at the rows' logical `axes` its
         call places them by (`RowNorm.whole`); None elsewhere, where only its call computes it."""
         retyped = self.dtype is not None and jnp.dtype(self.dtype) != jnp.dtype(dtype)

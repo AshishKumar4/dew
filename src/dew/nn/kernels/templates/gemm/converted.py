@@ -14,8 +14,8 @@ import jax.numpy as jnp
 
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.kernels import gemm, gemm_words, generation, selection, targets, xla_products
-from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import exact_float32
+from dew.nn.sharding import launched_whole
 
 FP8_CODES_ROW = "ledger 8548"
 

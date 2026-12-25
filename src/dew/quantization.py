@@ -2261,4 +2261,4 @@ def quantize_saved_for_serving(model: nn.Module, variables: Variables, saved: Va
 
 
 __all__ = ["InputQuantization", "Quantization", "QuantizedProducts", "QuantizedTrace", "decoded_stored",
-           "moving_weights", "quantize_with", "split_columns"]
+           "moving_weights", "mxfp8_experts", "quantize_with", "split_columns"]

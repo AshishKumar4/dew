@@ -62,13 +62,13 @@ from dew.nn.attention_kernels import SPLASH_BLOCK, SPLASH_LANES
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.options import program
-from dew.nn.kernels.templates import attention_algebra, product
+from dew.nn.kernels.templates import product
 from dew.nn.precision import compensated_sum, configured_precision, fp32_sum, products_dtype
 
 # Dew: a hidden key's logit -inf, not upstream's finite -0.7 * float32's largest, which outweighed a row's
 # own keys below it (a causal first query's one key at -3e38 read the hidden keys' values); a row's state
 # that has seen no key stays -inf, its weights and rescale taken against 0 (`_shift`), its output and
-# weights 0 (`attention_algebra.inverse` of its denominator).
+# weights 0 (`_inverse` of its denominator).
 DEFAULT_MASK_VALUE = -float("inf")
 NUM_LANES = 128
 NUM_SUBLANES = 8
@@ -546,7 +546,7 @@ def _forward_kernel(
     @pl.when(j == grid_width - 1)
     def end():
         total = l_scratch_ref[...]
-        l_inv = jnp.tile(attention_algebra.inverse(total), (1, pl.cdiv(head_dim_v, NUM_LANES)))[
+        l_inv = jnp.tile(_inverse(total), (1, pl.cdiv(head_dim_v, NUM_LANES)))[
             ..., : o_scratch_ref.shape[-1]]
         o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
         if statistics_ref is not None:
@@ -1126,9 +1126,8 @@ _NONDIFF = ("blocks", "call")
 
 def _weights(logits: jax.Array, peak: jax.Array, inverse: jax.Array) -> jax.Array:
     """Dew: the backward's weights of `logits`, exp(s - m) over the query's denominator (`inverse`, 1 / l),
-    from the forward's maximum and denominator, as the template's backward takes them
-    (`attention_gradient.normalized`). Upstream's exp(s - lse) carried its log-sum-exp's rounding, a few of
-    its ulps, into every weight of the query alike."""
+    from the forward's maximum and denominator. Upstream's exp(s - lse) carried its log-sum-exp's rounding, a
+    few of its ulps, into every weight of the query alike."""
     return jnp.exp(logits - _shift(peak)) * inverse
 
 
@@ -1192,7 +1191,7 @@ def _attention_bwd(blocks: BlockSizes, call: _Call, saved: tuple, operands: tupl
     """dQ, dK and dV from the delta pass, the dK/dV kernel and the dQ kernel; the sinks' gradient."""
     fwd_mask_info, dq_mask_info, dkv_mask_info, q, k, v, segment_ids, sinks = operands
     peak, total = saved
-    inverse = attention_algebra.inverse(total)
+    inverse = _inverse(total)
     # Dew: di is each query's sum_k p * dp from the dQ kernel's own pass, not rowsum(o * do).
     di = _dq(
         q, k, v, segment_ids, sinks, peak, inverse, do, None, blocks=blocks, mask_info=dq_mask_info, call=call
@@ -1528,3 +1527,10 @@ def block_sizes(q_len: int, kv_len: int, *, width: int, itemsize: int, softcap: 
         block_q=block_q, block_kv=block_kv, block_kv_compute=block_kv,
         block_q_dkv=back_q, block_kv_dkv=back_kv, block_kv_dkv_compute=back_kv,
         block_q_dq=back_q, block_kv_dq=back_kv)
+
+
+def _inverse(total: jax.Array) -> jax.Array:
+    """Each query's `1 / total`, zero where it saw nothing (a total holding no mass, `total > 0` false), NaN
+    where its total is (a row of no mass a call hides no key of)."""
+    held = total > 0
+    return jnp.where(held, 1.0 / jnp.where(held, total, 1.0), jnp.where(total != total, total, 0.0))

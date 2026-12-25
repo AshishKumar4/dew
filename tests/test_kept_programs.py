@@ -76,6 +76,28 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
             assert (costs.totals["deserialized_seconds"] > 0) == (device == first)
 
 
+def test_programs_kept_for_a_backend_this_process_lacks_compile_every_call(tmp_path):
+    """A file kept for Rime's plugin, opened by a process without it, hands nothing: each call compiles
+    and computes as it would without the file."""
+    import dataclasses
+
+    from dew.nn.kernels.options import owned_program
+    from dew.telemetry.compiles import Costs
+    from dew.training.ahead import keeping, kept
+
+    values = jnp.arange(12, dtype=jnp.float32)
+    with keeping() as programs:
+        np.asarray(owned_program(lambda held: held * 3)(values))
+    saved = programs.save(tmp_path / "kept.programs")
+    rimes = dataclasses.replace(saved, target=dataclasses.replace(saved.target, compiler="rime", cpu=None))
+    rimes.save(tmp_path / "rimes.programs")
+    costs = Costs()
+    with kept(tmp_path / "rimes.programs"), costs:
+        answer = owned_program(lambda held: held * 3)(values)
+    np.testing.assert_array_equal(np.asarray(answer), np.asarray(values) * 3)
+    assert costs.totals["deserialized_seconds"] == 0
+
+
 def test_two_lowerings_of_one_text_reading_other_arguments_or_typing_other_results_are_two_programs():
     """JAX prunes an argument a program never reads, so `x * 2` and `y * 2` of `(x, y)` lower to one text
     over one arguments' types, as do a weak-typed result (`1.0`) and a strong one (`jnp.float32(1.0)`):

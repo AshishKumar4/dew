@@ -148,23 +148,30 @@ def draw(seed):
 
 def initials(model, optimizer, variables=None, *, ema: float | None = 0.9):
     """Draw variables once per seed, sharing the optimizer's fixed initial state."""
-    with jax.enable_x64(new_val=False):
+    def started():
         one = trainer(model, optimizer, MeshSpec(), 1, variables=None if variables is None else variables(0),
                       ema=ema)
         one.validate(steps=STEPS)
-        start = one.initial_state()
-    return drawn_states(start, model.init, jnp.zeros((1, SEQ), jnp.int32), variables=variables)
+        return one.initial_state()
+    return drawn_states(started, model.init, jnp.zeros((1, SEQ), jnp.int32), variables=variables)
 
 
-def drawn_states(start, init, *arguments, variables=None):
+def drawn_states(started, init, *arguments, variables=None):
     """Reuse each draw across arms. Keep fresh variables and any associated averages in the
-    parameter dtypes of the run, even for a draw requested under float64."""
+    parameter dtypes of the run, even for a draw requested under float64. The run's initial state
+    (`started()`, a trainer's) is built at the first draw: a check-1 site's judge, which draws none and
+    pools its map tasks' draws (`map_judge.judging`), builds no trainer (row 20093: a judge spent 300 s
+    planning the one whose state it never read)."""
     draw = jax.jit(init)
-    made = {}
+    made: dict = {}
+    held: list = []
 
     def initial(seed):
         if seed not in made:
             with jax.enable_x64(new_val=False):
+                if not held:
+                    held.append(started())
+                start = held[0]
                 tree = (nn.unbox(draw(jax.random.key(seed), *arguments))
                         if variables is None else variables(seed))
                 tree = jax.tree.map(lambda old, leaf: jnp.asarray(leaf, old.dtype), start.variables, tree)
@@ -173,7 +180,6 @@ def drawn_states(start, init, *arguments, variables=None):
                 made[seed] = dataclasses.replace(start, variables=tree, ema=ema)
         return made[seed]
     return initial
-
 
 def wide(state):
     """`state` as a float64 truth's inputs (`widened`), its PRNG keys copies of its own, which a step

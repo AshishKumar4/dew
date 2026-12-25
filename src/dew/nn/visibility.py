@@ -19,8 +19,8 @@ def windowed(query, key, window: int, *, causal: bool):
     """Whether each key coordinate lies within the window of each query coordinate (broadcast), the keys
     `window_sides` keeps before and after it: a causal window bounds the keys behind the query, keeping
     it and the w - 1 before it, and a two-sided one those within w - 1 of it on either side. It bounds
-    distance alone; causality is `visible`'s. The scalar form of the template's spans' window
-    (`dew.nn.kernels.templates.attention.spans`), for coordinates no span holds: a stated mask's places,
+    distance alone; causality is `visible`'s. The scalar form of the spans' window
+    (`dew.nn.attention_masks.spans`), for coordinates no span holds: a stated mask's places,
     which need not run in order, and a banded layout's rows."""
     before, after = window_sides(causal, window)
     # NumPy coordinates stay NumPy's, so a program that traces knows a static window as it traces.
@@ -65,8 +65,8 @@ def chunk_of(places: np.ndarray | int, chunk: int) -> np.ndarray: ...
 
 def chunk_of(places: jax.Array | np.ndarray | int, chunk: int) -> jax.Array | np.ndarray:
     """Each place's chunk number of `chunk` places, in the places' own dtype: `place // chunk`, a chunk wider
-    than the dtype holds every place of one sign. The template's spans (`dew.nn.kernels.templates.attention
-    .spans`) and `same_chunk` count chunks by it; NumPy places stay NumPy's, as `windowed`'s do."""
+    than the dtype holds every place of one sign. The spans (`dew.nn.attention_masks.spans`)
+    and `same_chunk` count chunks by it; NumPy places stay NumPy's, as `windowed`'s do."""
     xp = jnp if isinstance(places, jax.Array) else np
     places = xp.asarray(places)
     if chunk > xp.iinfo(places.dtype).max:

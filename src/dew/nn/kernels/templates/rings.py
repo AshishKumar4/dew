@@ -129,8 +129,8 @@ class Rows:
     `rows` rows, at run `table[start + i]` of the array's rows (`table` an int32 ref, its entries in runs),
     its other block indices `rest`: a gathered stream's (`Transport.gathers_rows`), each run copied by the
     loading warpgroup (`gathered.Ring`), or interpreted where no lane-level copy runs, a piece of its own
-    (`viewed`'s `Pieces`). A paged pool's key tile across the pages it spans takes a run a key
-    (`attention_mosaic_forward.paged_reads`). `tiled`, whether its runs are the same at every step of a tile
+    (`viewed`'s `Pieces`). A paged pool's key tile across the pages it spans takes a run a key.
+    `tiled`, whether its runs are the same at every step of a tile
     (a gathered product's rows: `start` the tile's, the step in `rest`), so a load reading them ahead reads
     them once a tile (`Ahead`). `slots`, each entry's run its quotient by them (a gathered product's sorted
     slots read as their tokens, `gemm.Gather`'s), taken as each entry is read."""

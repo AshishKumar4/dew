@@ -62,10 +62,11 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
     """How the mesh axes left to the partitioner split `bank`, of logical `axes`, where a map over them can
     hand each device its share: as its type places it on an Explicit mesh, else as the rule table does
     (`_parameter_specs`); a packed bank's as each of its leaves lies (`leaf_axes`), its codes and block scales
-    split alike, so each device's share is a packed bank of its own. None where no axis is left, so a launch
+    split alike, so each device's share is a packed bank of its own (a matrix padded past its own depth,
+    `NvFp4.depth`, split along its codes' whole depth, `on_shares`). None where no axis is left, so a launch
     reads the bank whole already; where one splits its experts, which a launch reads together; where a packed
-    bank's codes and scales split apart, or a matrix padded past its codes' depth (`NvFp4.depth`) splits
-    along it; and for a bank a run's recipe takes, whose products map themselves."""
+    bank's codes and scales split apart; and for a bank a run's recipe takes, whose products map
+    themselves."""
     automatic = set(automatic_axes())
     stack = bank.stack if isinstance(bank, Layered) else bank
     if not automatic or not isinstance(stack, (jax.Array, *PACKED_BANKS)) or recipe_takes_experts(stack):
@@ -76,7 +77,7 @@ def bank_shares(bank: Bank, axes: LogicalAxes) -> Shares | None:
         codes, scales = (_split(getattr(stack, name), leaves[name], automatic, explicit)
                          for name in list(leaves)[:2])
         experts, width, depth = codes
-        if codes != scales or (depth and isinstance(stack, formats.NvFp4) and stack.depth is not None):
+        if codes != scales:
             return None
     else:
         experts, depth, width = _split(stack if not isinstance(bank, Layered) else bank, axes, automatic,
@@ -108,7 +109,9 @@ def gated_shares(gate: Bank, up: Bank, down: Bank) -> tuple[Shares, ...] | None:
         return None
     gates, ups, downs = shares
     hidden = not gates.depth and not ups.depth and gates.width == ups.width == downs.depth
-    return shares if hidden else None
+    # Each device's hidden features are its share of the gates' width, which a down bank split along a depth
+    # its codes hold past its own (`_laid_depth`) does not lay alike: each projection then maps on its own.
+    return shares if hidden and not (downs.depth and _padded(down)) else None
 
 
 def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gathered, banks: tuple[Bank, ...],
@@ -124,12 +127,39 @@ def on_shares(product: Callable, shares: Sequence[Shares], x: jax.Array | Gather
         """`value` whole on every device: each of its arrays unsplit, its absent fields absent."""
         return jax.tree.map(lambda _: P(), value)
 
+    x, banks = _laid_depth(x, banks, shares[0])
     tokens = whole(x)._replace(tokens=rows) if isinstance(x, Gathered) else rows
     landed = (whole(scatter)._replace(initial=None if scatter.initial is None else columns)
               if isinstance(scatter, Combined) else whole(scatter))
     placed = (tokens, tuple(each.placed(bank) for each, bank in zip(shares, banks, strict=True)), P(), landed,
               None if bias is None else columns)
     return manual_map(product, placed, columns)(_widened(x), banks, jnp.asarray(group_sizes), scatter, bias)
+
+
+def _padded(bank: Bank) -> tuple[formats.NvFp4, int] | None:
+    """An NVFP4 bank's matrices (a stack's) and the depths its codes hold past their own (`NvFp4.depth`: zero
+    codes under zero scales, gpt-oss's 2880 held as 3072); None for any other bank, or one holding none
+    past."""
+    stack = bank.stack if isinstance(bank, Layered) else bank
+    if not isinstance(stack, formats.NvFp4) or stack.depth is None:
+        return None
+    return stack, 8 * stack.words.shape[-1] - stack.depth
+
+
+def _laid_depth(x: jax.Array | Gathered, banks: tuple[Bank, ...], first: Shares) -> tuple:
+    """The rows and banks as a split of the first bank's depth lays them: a bank whose codes hold depths past
+    its own (`_padded`) is split along their whole depth, the rows zero past their own, so each device's share
+    of the rows meets its share of the codes, the zero codes past the depth adding zeros to its partial sum;
+    as given where nothing splits the depth or the bank holds none past its own."""
+    bank = banks[0]
+    if not first.depth or (padded := _padded(bank)) is None:
+        return x, banks
+    stack, past = padded
+    whole = dataclasses.replace(stack, depth=None)
+    tokens = x.tokens if isinstance(x, Gathered) else x
+    padded = jnp.pad(tokens, ((0, 0), (0, past)))
+    laid = bank.replace(stack=whole) if isinstance(bank, Layered) else whole
+    return (x._replace(tokens=padded) if isinstance(x, Gathered) else padded), (laid, *banks[1:])
 
 
 def _widened(x: jax.Array | Gathered) -> jax.Array | Gathered:

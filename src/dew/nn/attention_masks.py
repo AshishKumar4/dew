@@ -5,7 +5,8 @@ and grouped key heads repeated to the query's (`repeat_kv_heads`).
 
 import dataclasses
 import math
-from typing import TYPE_CHECKING, Self
+from collections.abc import Callable
+from typing import Self
 
 import jax
 import jax.numpy as jnp
@@ -13,12 +14,9 @@ import numpy as np
 
 from dew.mesh import mesh_axes
 
-from .documents import CrossDocuments, document_ids
+from .documents import CrossDocuments, aligned_places, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
-from .visibility import same_chunk, window_sides
-
-if TYPE_CHECKING:
-    from .kernels.templates import attention as template
+from .visibility import block_ends, block_starts, chunk_of, same_chunk, window_sides
 
 
 def repeat_kv_heads(x, num_heads: int):
@@ -124,15 +122,15 @@ class KeyBits:
     """Each query's visible keys packed 32 to a word, `words` `[B, W, Q]` int32 (`[1, W, Q]` every row's):
     bit b of word w whether query q may see key `32 w + b`, `W` at least `ceil(K / 32)`, a bit past the keys
     none. `scaled_dot_product_attention`'s `key_runs` given so are the union its runs would state, packed as
-    the template's walks read it (queries last, a query block's word one contiguous read): a selection
+    Rime's walks read it (queries last, a query block's word one contiguous read): a selection
     builds it at once (`dew.nn.sparse_selection.selected_bits`), no run list or scatter between them. The
     call's other bounds (causality, documents, lengths, starts, validity) still narrow it; it takes no chunk,
-    window over places or block and image groups, whose narrowings read runs. Every route but the template
-    writes out its mask (`template.dense`). `documented` bits already hold the call's documents, each set
-    for a key of the query's own document alone (`selected_bits` given them), so the template's walks read
-    no ids beside them (`template.spans`, which narrows any bits by the call's key validity itself).
+    window over places or block and image groups, whose narrowings read runs. Every route but Rime's
+    writes out its mask (`dense`). `documented` bits already hold the call's documents, each set
+    for a key of the query's own document alone (`selected_bits` given them), so Rime's walks read
+    no ids beside them (`spans`, which narrows any bits by the call's key validity itself).
     `bounded` bits already lie within the call's causality, documents and key validity besides (a selection
-    formed within them, `dew.nn.qsa.qsa_bits`): `template.spans` narrows them by the lengths and starts a
+    formed within them, `dew.nn.qsa.qsa_bits`): `spans` narrows them by the lengths and starts a
     call gives alone, so its walks read the words as they were written, no pass over them between."""
 
     words: jax.Array
@@ -142,41 +140,537 @@ class KeyBits:
     def over(self, keys: int) -> Self:
         """These bits of a call over `keys` keys, none set past their own: a selection formed over the slots a
         cached call's rows reach (`dew.nn.kv_cache.reaching`), read against a cache whose keys lie whole."""
-        from .kernels.templates import attention as template
-
-        words = template.key_words(keys)
+        words = key_words(keys)
         return self if self.words.shape[1] >= words else dataclasses.replace(
-            self, words=template.worded(self.words, words))
+            self, words=worded(self.words, words))
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class KeySpans:
+    """Per-query key visibility intervals `[start, end)` (`[B, Q]` or `[B, Q, R]`), optional document IDs,
+    static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag;
+    `bits`, a call whose keys come packed (`dew.nn.attention_masks.KeyBits`), its words `[B, W, Q]` within
+    each query's interval already, which every walk reads in place of runs; `lengths`, a call whose key
+    lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, each at
+    most `keys` (its caller's bound, a cache's cursor within its capacity, made once where the lengths come
+    in: `dew.nn.kv_cache.KVStore.decode`), every query's interval `[0, length)`, which `start` and `end`
+    state formed: a walk reading its bounds by position takes them whole, so no XLA op forms them."""
+
+    start: jax.Array
+    end: jax.Array
+    query_ids: jax.Array | None
+    key_ids: jax.Array | None
+    keys: int = dataclasses.field(metadata={"static": True})
+    form: str = dataclasses.field(default="spans", metadata={"static": True})
+    per_span: int = dataclasses.field(default=1, metadata={"static": True})
+    excluded: bool = dataclasses.field(default=True, metadata={"static": True})
+    bits: jax.Array | None = None
+    lengths: jax.Array | None = None
+
+    def per_query(self) -> Self:
+        if self.per_span == 1:
+            return self
+        start, end = (jnp.repeat(bound, self.per_span, axis=1) for bound in (self.start, self.end))
+        return dataclasses.replace(self, start=start, end=end, per_span=1)
+
+
+def within(keys: jax.Array, start: jax.Array, end: jax.Array,
+           ids: tuple[jax.Array, jax.Array] | None = None) -> jax.Array:
+    """Visibility predicate for `keys` against `[start, end)` (or multi-run union) and document `ids`."""
+    if start.ndim > keys.ndim:
+        def sees(i):
+            return (keys >= start[..., i]) & (keys < end[..., i])
+
+        seen = jax.lax.fori_loop(1, start.shape[-1], lambda i, mask: mask | sees(i), sees(0))
+    else:
+        seen = (keys >= start) & (keys < end)
+    return seen if ids is None else seen & (ids[0] == ids[1])
+
+
+def dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
+    """Dense `[B, Q, K]` visibility mask for `spans` (or selected `columns`), each row by its own
+    (`row_shards`)."""
+    from .sharding import row_shards
+
+    return row_shards(_dense, spans) if columns is None else row_shards(_dense, spans, whole=(columns,))
+
+
+def _dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
+    spans = spans.per_query()
+    every = columns is None
+    if not every and not spans.keys:
+        return jnp.zeros((*spans.start.shape[:2], columns.shape[0]), bool)
+    columns = jnp.arange(spans.keys) if every else columns
+    keys = columns[None, None, :]
+    key_ids = (spans.key_ids if every or spans.key_ids is None
+               else spans.key_ids[:, jnp.minimum(columns, spans.keys - 1)])
+    ids = (None if spans.query_ids is None or key_ids is None
+           else (spans.query_ids[:, :, None], key_ids[:, None, :]))
+    # A run axis stays last (`within`), the keys' axis beside the queries'.
+    start, end = ((spans.start[:, :, None, :], spans.end[:, :, None, :]) if spans.start.ndim == 3
+                  else (spans.start[:, :, None], spans.end[:, :, None]))
+    visible = within(keys, start, end, ids)
+    if spans.bits is not None:
+        visible = visible & unpacked(spans.bits, columns)
+    return visible if every else visible & (keys < spans.keys)
+
+
+def unpacked(bits: jax.Array, columns: jax.Array) -> jax.Array:
+    """Packed keys' bits `[B, W, Q]` (`KeyBits`' words) at the keys `columns` `[C]`, `[B, Q, C]` bool: each
+    key's word's bit, a key past the words none."""
+    words = bits.shape[1]
+    held = jnp.take(bits, jnp.clip(columns // 32, 0, words - 1), axis=1)  # [B, C, Q]
+    seen = (jax.lax.shift_right_logical(held, (columns % 32).astype(bits.dtype)[None, :, None]) & 1) != 0
+    return jnp.swapaxes(seen & (columns < 32 * words)[None, :, None], 1, 2)
+
+
+def clipped_bits(words: jax.Array, start: jax.Array, end: jax.Array, valid: jax.Array | None = None
+                 ) -> jax.Array:
+    """Packed keys' bits `words` `[B, W, Q]` (`KeyBits`) each query's within its interval `[start, end)`
+    `[B, Q]` alone, one pass over the words: word w keeps its bits from `start - 32 w` to `end - 32 w`,
+    clamped to the word, a shift by 32 clearing all; and the keys `valid` `[B, K]` marks alone where
+    given, each word's keys' validity packed as its bits are."""
+    first = 32 * jnp.arange(words.shape[1], dtype=jnp.int32)[None, :, None]
+    low, high = (jnp.clip(bound[:, None, :] - first, 0, 32).astype(jnp.uint32) for bound in (start, end))
+    every = np.uint32(0xFFFFFFFF)
+    kept = jax.lax.shift_left(every, low) & ~jax.lax.shift_left(every, high)
+    if valid is not None:
+        batch, keys = valid.shape
+        marked = jnp.pad(valid, ((0, 0), (0, 32 * words.shape[1] - keys))).reshape(batch, -1, 32)
+        bit = jax.lax.shift_left(jnp.uint32(1), jnp.arange(32, dtype=jnp.uint32))
+        # The bits of a word's keys are distinct powers of two: their sum is their or.
+        kept = kept & jnp.sum(jnp.where(marked, bit, jnp.uint32(0)), axis=-1, dtype=jnp.uint32)[..., None]
+    return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(words, jnp.uint32) & kept, jnp.int32)
+
+
+def reads(spans: KeySpans) -> jax.Array:
+    """Whether each query sees a key, `[B, Q]`: one of its intervals holds one, of its document where the
+    call has ids, counted among that document's keys in index order however the documents lie (`_runs`),
+    each row by its own (`row_shards`)."""
+    from .sharding import row_shards
+
+    return row_shards(_reads, spans)
+
+
+def _reads(spans: KeySpans) -> jax.Array:
+    spans = spans.per_query()
+    if spans.bits is not None:
+        # Its bits within each query's interval already (`clipped_bits`): any word holds one where no ids
+        # narrow them further.
+        if spans.query_ids is None or spans.key_ids is None:
+            return jnp.any(spans.bits != 0, axis=1)
+        return jnp.any(_dense(spans), axis=-1)
+    start, end = spans.start, spans.end
+    runs = start.ndim == 3
+    if spans.query_ids is None or spans.key_ids is None:
+        held = end > start
+        return jnp.any(held, axis=-1) if runs else held
+    batch, queries = start.shape[:2]
+    order, lo, hi = _runs(spans.query_ids, spans.key_ids, batch, queries, spans.keys)
+    if runs:
+        count = start.shape[2]
+        lo, hi = (jnp.repeat(bound, count, axis=1) for bound in (lo, hi))
+        start, end = start.reshape(batch, -1), end.reshape(batch, -1)
+    held = _searched(order, lo, hi, end, "left") > _searched(order, lo, hi, start, "left")
+    return jnp.any(held.reshape(batch, queries, -1), axis=-1) if runs else held
+
+
+def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int,
+          keys: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Each row's key indices in document order `[B, K]`, and where each query's document runs in it,
+    `[lo, hi)` `[B, Q]` int32: a stable sort of the keys' ids (in any order), so a document's keys keep
+    their index order; without ids, every key in index order, one run."""
+    from .kernels import generation
+
+    if key_ids is None:
+        order = jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys))
+        return order, jnp.zeros((batch, queries), jnp.int32), jnp.full((batch, queries), keys, jnp.int32)
+
+    order = jnp.argsort(key_ids, axis=1, stable=True)
+    ordered = jnp.take_along_axis(key_ids, order, axis=1)
+
+    def searches(*, launched: bool):
+        # Unrolled binary search into one fused elementwise kernel where loop trips are GPU launches
+        # (`generation.by_trips`, avoiding CUB sort + scatter command-buffer breaks on every layer,
+        # row 15740); `method="sort"` elsewhere so XLA:CPU avoids chaining unrolled gathers into
+        # `_searched` (tests/test_kv_cache.py's greedy decodes).
+        method = "scan_unrolled" if launched else "sort"
+
+        def row(keys_sorted, wanted):
+            return (jnp.searchsorted(keys_sorted, wanted, side="left", method=method).astype(jnp.int32),
+                    jnp.searchsorted(keys_sorted, wanted, side="right", method=method).astype(jnp.int32))
+
+        return lambda: jax.vmap(row)(ordered, query_ids)
+
+    lo, hi = generation.by_trips(searches)
+    return order.astype(jnp.int32), lo, hi
+
+
+def _indexed(order: jax.Array, at: jax.Array, fill: int) -> jax.Array:
+    """`order[b, at[b, q]]` `[B, Q]`, `fill` where `order` has no entries."""
+    if order.shape[1] == 0:
+        return jnp.full(at.shape, fill, jnp.int32)
+    return jnp.take_along_axis(order, jnp.clip(at, 0, order.shape[1] - 1), axis=1)
+
+
+def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array, side: str) -> jax.Array:
+    """`jnp.searchsorted` of each query's `wanted` `[B, Q]` within its own run `[lo, hi)` of `values`
+    `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
+    it (`'right'`), `hi` where none."""
+    from .kernels import generation
+
+    def step(_, bounds):
+        low, high = bounds
+        middle = low + (high - low) // 2
+        value = _indexed(values, middle, 0)
+        right = (value < wanted) if side == "left" else (value <= wanted)
+        live = low < high
+        return jnp.where(live & right, middle + 1, low), jnp.where(live & ~right, middle, high)
+
+    steps = max(values.shape[1], 1).bit_length()
+
+    def search(*, launched: bool) -> Callable[[], jax.Array]:
+        return lambda: jax.lax.fori_loop(0, steps, step, (lo, hi), unroll=launched)[0]
+
+    # Unrolled into one program where a loop's trips are launches of their own (`generation.by_trips`, a
+    # GPU's: `dew.nn.documents._searched`), a loop elsewhere: unrolled on a CPU, its steps' shared selects and
+    # shifts sent XLA:CPU's LLVM loop vectorizer into a recursion exponential in them (VPlan's
+    # `onlyFirstLaneUsed`, a walk of each value's users with no visited set; LLVM 7a1922aff makes it a
+    # worklist, past stock jaxlib's LLVM), its compile of a prefix run's step unfinished past 900 s (rolled
+    # there, 80 s).
+    return generation.by_trips(search)
+
+
+def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_window: int | None = None,
+          chunk: int | None = None, positions: tuple[jax.Array, jax.Array] | None = None, segment_ids=None,
+          lengths: jax.Array | None = None, starts: jax.Array | None = None,
+          block_groups: jax.Array | None = None, image_groups: jax.Array | None = None,
+          valid: jax.Array | None = None, runs=None,
+          slots: jax.Array | None = None) -> KeySpans:
+    """Build `KeySpans` from attention visibility parameters (causality, window, chunks, documents,
+    lengths/starts, block/image groups, key validity, explicit runs or their packed bits (`KeyBits`), and
+    cache slots)."""
+    packed = isinstance(runs, KeyBits)
+    if packed and (chunk is not None or (sliding_window is not None and positions is not None)
+                   or block_groups is not None or image_groups is not None):
+        raise ValueError("a call's keys given as bits (`KeyBits`) take no chunk, window over places or block "
+                         "and image groups, whose narrowings read each run of keys")
+
+    index = jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries))
+    place = index
+    start = jnp.zeros((batch, queries), jnp.int32)
+    end = jnp.full((batch, queries), keys, jnp.int32)
+    # Each query's document's first key and one past its last, which bound a block's keys; 0 for padding.
+    floor, bound = start, end
+    query_ids, key_ids = (None, None) if segment_ids is None else document_ids(segment_ids)
+    order, run_lo, run_hi = _runs(query_ids, key_ids, batch, queries, keys)
+    present = run_hi > run_lo
+    if segment_ids is not None:
+        # A document's first and last keys in document order are its smallest and largest key index.
+        first = jnp.where(present, _indexed(order, run_lo, 0), 0)
+        last = jnp.where(present, _indexed(order, run_hi - 1, -1) + 1, 0)
+        padding = query_ids == 0
+        start = jnp.where(padding, 0, jnp.maximum(start, first))
+        end = jnp.where(padding, 0, jnp.minimum(end, last))
+        floor, bound = start, end
+        if isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None) and keys > 0:
+            # A cross call's query sits at its rank among its document's keys, counted from the
+            # document's first key (`cross_document_mask`).
+            place = first + aligned_places(segment_ids).astype(jnp.int32)
+    if slots is not None:
+        place = jnp.broadcast_to(jnp.asarray(slots, jnp.int32), (batch, queries))
+        end = jnp.where(place < 0, 0, end)
+        start = jnp.where(place < 0, 0, start)
+    if causal:
+        end = jnp.minimum(end, place + 1)
+    # The query's own key, which its block holds: a query placed before its document's keys has none.
+    own = (place >= start) & (place < keys)
+    if sliding_window is not None and positions is not None and runs is None:
+        # The query's document's keys within the window's places run together in document order, since
+        # their places never decrease along it, and their first and last key indices bound the span.
+        before, after = window_sides(causal, sliding_window)
+        query_places, key_places = widened_places(positions)
+        ordered = _least_after(jnp.take_along_axis(key_places, order, axis=1),
+                               None if key_ids is None else jnp.take_along_axis(key_ids, order, axis=1))
+        start, end = _narrowed(start, end, order, run_lo, run_hi, ordered,
+                               moved_places(query_places, -before), moved_places(query_places, after))
+    elif sliding_window is not None and positions is None:
+        # No two places of the call lie further apart than its queries and keys, so a wider window
+        # keeps what that one does, and its bounds stay within int32.
+        before, after = window_sides(causal, min(sliding_window, queries + keys + 1))
+        start = jnp.maximum(start, place - before)
+        end = jnp.minimum(end, place + after + 1)
+    if causal and keys > 0:
+        start, end = _grouped(start, end, place, own, (floor, bound), block_groups, image_groups)
+    # Each narrowing by places a run takes alone: its keys' values in index order, never decreasing within a
+    # run, and each query's least and greatest it keeps (`_within_runs`).
+    by_places = []
+    if chunk is not None:
+        # Without places a chunk counts a query by its own key's index (`slots`, a cross call's aligned
+        # place, else its own index).
+        query_places, key_places = (
+            (place, jnp.broadcast_to(jnp.arange(keys, dtype=jnp.int32)[None, :], (batch, keys)))
+            if positions is None else positions)
+        wanted = chunk_of(query_places, chunk)
+        by_places.append((chunk_of(key_places, chunk), wanted, wanted))
+        if runs is None:
+            # The query's document's keys of its chunk run together in document order, since their places
+            # never decrease along it, and their first and last key indices bound the span.
+            numbers = jnp.take_along_axis(by_places[-1][0], order, axis=1)
+            start, end = _narrowed(start, end, order, run_lo, run_hi, numbers, wanted, wanted)
+    if runs is not None and not packed:
+        sides = None if sliding_window is None or positions is None else window_sides(causal, sliding_window)
+        start, end = _read_runs(jnp.asarray(runs, jnp.int32), start, end, keys,
+                                (by_places, sides, positions), (place, own, block_groups))
+    # The call's hard bounds last, once, on every path: a block widens a query's keys past its causal and
+    # window bounds alone (`_grouped`, `_whole_blocks`), never past its row's lengths or starts.
+    if lengths is not None:
+        end = jnp.minimum(end, lengths.astype(jnp.int32).reshape(-1, *(1,) * (end.ndim - 1)))
+    if starts is not None:
+        start = jnp.maximum(start, starts.astype(jnp.int32).reshape(-1, *(1,) * (start.ndim - 1)))
+    blocks = True if causal and (block_groups is not None or image_groups is not None) else None
+    others = (sliding_window, chunk, segment_ids, starts, blocks, valid, runs, slots)
+    form = ("spans" if lengths is not None or any(narrowing is not None for narrowing in others)
+            else "causal" if causal else "full")
+    if valid is not None:
+        query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
+    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
+    # bound but given lengths and starts already (`KeyBits.bounded`).
+    marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
+    bits = None
+    if packed:
+        held = runs.bounded and lengths is None and starts is None
+        bits = runs.words if held else clipped_bits(runs.words, start, end, marked)
+    if packed and (runs.documented or segment_ids is None):
+        # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
+        # ids beside them, a padding query's interval already empty.
+        query_ids = key_ids = None
+    # The call's lengths as given where they alone bound its keys, each at most `keys` (`KeySpans.lengths`).
+    alone = (lengths is not None and not causal and all(x is None for x in others)
+             and positions is None and block_groups is None and image_groups is None)
+    given = jnp.asarray(lengths, jnp.int32).reshape(-1) if alone else None
+    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits, lengths=given), causal,
+                   sliding_window, chunk, segment_ids, valid, runs, slots)
+
+
+def _by_row(spans: KeySpans, causal: bool, *narrowings) -> KeySpans:
+    """`spans` one interval a row (`KeySpans.per_span` its queries) where lengths and starts alone bound a
+    call's keys, every query's alike, which a program reads by position, so no block map is formed over its
+    queries (a grouped decode step's packed heads, `dew.nn.decode_geometry.grouped_query`); else as they
+    are. `narrowings` are the call's others: a window, a chunk, documents, validity, runs and slots."""
+    queries = spans.start.shape[1]
+    if spans.form != "spans" or queries <= 1 or causal or any(x is not None for x in narrowings):
+        return spans
+    return dataclasses.replace(spans, start=spans.start[:, :1], end=spans.end[:, :1], query_ids=None,
+                               key_ids=None, per_span=queries)
+
+
+def _grouped(start: jax.Array, end: jax.Array, place: jax.Array, own: jax.Array,
+             document: tuple[jax.Array, jax.Array] | None, block_groups, image_groups=None, *,
+             runs: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+    """Widen `[start, end)` by `block_groups` (both ends) and `image_groups` (end only) for each query whose
+    own key (`own`, at `place`) lies in a group, clamped to `document` (`(floor, bound)`) or, when `runs`
+    `[B, Q, R, 2]` is given, to the run holding `place`."""
+
+    if runs is not None:
+        floor, bound = runs[..., 0], runs[..., 1]
+        single = start.ndim == 2
+        if single:
+            start, end = start[..., None], end[..., None]
+    else:
+        assert document is not None
+        floor, bound = document
+        single = False
+    for groups, from_start in ((block_groups, True), (image_groups, False)):
+        if groups is None:
+            continue
+        groups = jnp.asarray(groups)
+        at = jnp.clip(place, 0, groups.shape[1] - 1)
+        inside = own & (jnp.take_along_axis(groups, at, axis=1) >= 0)
+        ends = jnp.take_along_axis(block_ends(groups), at, axis=1)
+        if runs is not None:
+            inside = (floor <= place[..., None]) & (place[..., None] < bound) & inside[..., None]
+            ends = ends[..., None]
+        end = jnp.where(inside, jnp.maximum(end, jnp.minimum(ends, bound)), end)
+        if from_start:
+            begins = jnp.take_along_axis(block_starts(groups), at, axis=1)
+            if runs is not None:
+                begins = begins[..., None]
+            start = jnp.where(inside, jnp.minimum(start, jnp.maximum(begins, floor)), start)
+    return (start[..., 0], end[..., 0]) if single else (start, end)
+
+
+def _read_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int, narrowings: tuple,
+               blocks: tuple) -> tuple[jax.Array, jax.Array]:
+    """`spans`' intervals over its key `runs` (`_within_runs`), each narrowed by places (`narrowings`, the
+    spans' `by_places` and a window's sides over the call's `positions`, None for none), then the block
+    holding each query's own key whole within its run (`blocks`, `(place, own, block_groups)`,
+    `_grouped`) where the call has block groups. No run a query (R = 0, a selection of nothing) is one
+    empty run `[0, 0)`, no key, so every path reads one representation of it and no reduction over runs
+    (`block_map`'s, the reference's) is over an empty axis."""
+    if runs.shape[-2] == 0:
+        runs = jnp.zeros((*runs.shape[:-2], 1, 2), runs.dtype)
+    by_places, windowed, positions = narrowings
+    if windowed is not None:
+        before, after = windowed
+        query_places, key_places = widened_places(positions)
+        by_places = [*by_places, (key_places, moved_places(query_places, -before),
+                                  moved_places(query_places, after))]
+    start, end = _within_runs(runs, start, end, keys, by_places)
+    place, own, block_groups = blocks
+    if block_groups is None:
+        return start, end
+    return _grouped(start, end, place, own, None, block_groups, runs=jnp.clip(runs, 0, keys))
+
+
+def _narrowed(start: jax.Array, end: jax.Array, order: jax.Array, run_lo: jax.Array, run_hi: jax.Array,
+              values: jax.Array, low: jax.Array, high: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Each query's `[start, end)` narrowed to its document's keys whose `values` (`[B, K]` in document
+    order, `order`, never decreasing along a document's run `[run_lo, run_hi)`) lie in `[low, high]`: they
+    run together, and their first and last key indices bound the span, which is empty where none do. The
+    first key at or above `low` bounds the start whether or not any lies within, so a key a block or image
+    later adds past the end stays within the lower bound (past every key where none lies at or above it)."""
+    inside_lo = _searched(values, run_lo, run_hi, low, "left")
+    inside_hi = _searched(values, run_lo, run_hi, high, "right")
+    held = inside_hi > inside_lo
+    return (jnp.maximum(start, jnp.where(inside_lo < run_hi, _indexed(order, inside_lo, 0), values.shape[1])),
+            jnp.where(held, jnp.minimum(end, _indexed(order, inside_hi - 1, -1) + 1), 0))
+
+
+def _within_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int,
+                 by_places: list[tuple[jax.Array, jax.Array, jax.Array]]) -> tuple[jax.Array, jax.Array]:
+    """Each query's `runs` `[B, Q, R, 2]` within its interval `[start, end)` `[B, Q]`, `[B, Q, R]` each (one
+    run a query `[B, Q]`, the one interval every mainloop walks), and each run's keys within each narrowing
+    by places (`by_places`: its keys' values `[B, K]`, a window's places or a chunk's numbers, and each
+    query's least and greatest it keeps `[B, Q]`), searched in the run alone, along which a run's places
+    never decrease where the call's may restart between runs."""
+    lo = jnp.maximum(jnp.clip(runs[..., 0], 0, keys), start[..., None])
+    hi = jnp.maximum(jnp.minimum(jnp.clip(runs[..., 1], 0, keys), end[..., None]), lo)
+    batch, _, count = lo.shape
+    for values, least, greatest in by_places:
+        flat_lo, flat_hi = lo.reshape(batch, -1), hi.reshape(batch, -1)
+        first = _searched(values, flat_lo, flat_hi, jnp.repeat(least, count, axis=1), "left")
+        last = _searched(values, flat_lo, flat_hi, jnp.repeat(greatest, count, axis=1), "right")
+        lo, hi = first.reshape(lo.shape), jnp.maximum(last, first).reshape(hi.shape)
+    return (lo[..., 0], hi[..., 0]) if count == 1 else (lo, hi)
+
+
+def _valid_ids(query_ids: jax.Array | None, key_ids: jax.Array | None, valid: jax.Array, batch: int,
+               queries: int) -> tuple[jax.Array, jax.Array]:
+    """The queries' and keys' ids that hide the keys `valid` `[B, K]` does not mark: a key's own id where it
+    is valid, else 0, which no query matches; without documents every query and valid key 1."""
+    if query_ids is None or key_ids is None:
+        return jnp.ones((batch, queries), jnp.int32), valid.astype(jnp.int32)
+    return query_ids, jnp.where(valid, key_ids, jnp.zeros((), key_ids.dtype))
+
+
+def _least_after(places: jax.Array, ids: jax.Array | None) -> jax.Array:
+    """Each of `places` `[B, K]`, in document order, as the least place at or after it in its document's run
+    of equal `ids` (the whole row without them): the places themselves where they never decrease along a
+    document, and never decreasing however a padding slot was placed."""
+    if places.shape[1] == 0:
+        return places
+    # A run's last key, where the reversed scan starts again.
+    rows, keys = places.shape
+    changes = jnp.zeros((rows, keys - 1), bool) if ids is None else ids[:, 1:] != ids[:, :-1]
+    ends = jnp.concatenate([changes, jnp.ones((rows, 1), bool)], axis=1)
+
+    def least(left, right):
+        return jnp.where(right[1], right[0], jnp.minimum(left[0], right[0])), left[1] | right[1]
+
+    return jax.lax.associative_scan(least, (places, ends), reverse=True, axis=1)[0]
+
+
+def widened_places(positions: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+    """The queries' and keys' places in one integer dtype that holds both, in which a window's bounds move
+    (`moved_places`): a bound past the narrower one's range is still a place the other may hold. A signed
+    and an unsigned dtype that no enabled integer dtype holds both of (int64 beside uint64; int32 beside
+    uint32 without x64), whose promotion would leave integers or narrow one, are refused for one dtype."""
+    query_places, key_places = (jnp.asarray(places) for places in positions)
+    ranges = [jnp.iinfo(places.dtype) for places in (query_places, key_places)]
+    least, largest = min(int(bounds.min) for bounds in ranges), max(int(bounds.max) for bounds in ranges)
+    for wide in map(jnp.dtype, ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64")):
+        holds = jnp.iinfo(wide)
+        enabled = jax.dtypes.canonicalize_dtype(wide) == wide
+        if enabled and int(holds.min) <= least and largest <= int(holds.max):
+            return query_places.astype(wide), key_places.astype(wide)
+    raise ValueError(f"query places of {query_places.dtype} and key places of {key_places.dtype} share no "
+                     "integer dtype that holds both: pass them in one")
+
+
+def moved_places(places: jax.Array, by: int) -> jax.Array:
+    """`places` moved by `by`, exactly, in their own integer dtype, held at its least and largest rather
+    than wrapping: a window's bound past either end of the dtype keeps every place on that side. The move
+    runs on the places' distances from the dtype's least, unsigned, which hold any shift a window makes."""
+    limits = jnp.iinfo(places.dtype)
+    span = int(limits.max) - int(limits.min)
+    if by == 0:
+        return places
+    if abs(by) > span:
+        return jnp.full(places.shape, limits.min if by < 0 else limits.max, places.dtype)
+    word = jnp.dtype(f"uint{8 * places.dtype.itemsize}")
+
+    def unsigned(value: int) -> jax.Array:
+        return jnp.asarray(value, word)
+
+    flip = unsigned(-int(limits.min))
+    # A signed place's distance from the least is its two's complement word with the sign bit flipped.
+    distance = jax.lax.bitcast_convert_type(places, word) ^ flip
+    if by < 0:
+        moved = jnp.where(distance < unsigned(-by), unsigned(0), distance - unsigned(-by))
+    else:
+        moved = jnp.where(distance > unsigned(span - by), unsigned(span), distance + unsigned(by))
+    return jax.lax.bitcast_convert_type(moved ^ flip, places.dtype)
+
+
+
+
+def key_words(keys: int) -> int:
+    """The words holding `keys` keys' bits (`KeyBits`), 32 keys a word: their payload, which a caller keeping
+    them counts (`qsa.qsa_bits`' `kept`), beside the word past them `bits_words` lays."""
+    return -(-keys // 32)
+
+
+def bits_words(keys: int) -> int:
+    """The words of `keys` keys' bits (`KeyBits`) a call's walks read: each key's word (`key_words`) and one
+    past, none set. A selection writing as many (`sparse_selection.selected_bits`) hands a call whose tiles
+    end at its last key its bits with no pad between them and the kernel (`worded`)."""
+    return key_words(keys) + 1
+
+
+def worded(bits: jax.Array, words: int) -> jax.Array:
+    """Packed keys' bits `[B, W, Q]` at `words` words: their first `words`, or past their own none set."""
+    held = bits.shape[1]
+    return bits[:, :words] if held >= words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
               segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *, block_groups=None,
               image_groups=None, key_valid=None, key_runs=None, places=None, chunk: int | None = None,
-              query_slots=None, rows: int | None = None) -> "template.KeySpans":
-    """The keys each query of a call sees as the template's spans (`template.spans`), from the
+              query_slots=None, rows: int | None = None) -> KeySpans:
+    """The keys each query of a call sees as Rime's spans (`spans`), from the
     coordinates `scaled_dot_product_attention` takes: causality, a window, a chunk of `chunk` places
     (`chunk_mask`), documents (`CrossDocuments` aligned to their last keys), key lengths and starts, block
     and image groups, and the keys' validity `key_valid` `[B, K]`, and each query's key runs `key_runs`
     `[B, Q, R, 2]`, every row's `[Q, R, 2]` or every query's `[R, 2]`, whose union it may see
-    (`template.spans`'s `runs`), its rows taken from the leading axis of the 4-D form alone so a shared
+    (`spans`'s `runs`), its rows taken from the leading axis of the 4-D form alone so a shared
     form's queries or runs are never misread as rows, or that union packed (`KeyBits`, `[B, W, Q]`
     or every row's `[1, W, Q]`). `places` `[B, S]` are a call's own
     tokens' places a window or a chunk counts by (`counted_places`), by default their indices, or a pair,
     its queries' `[B, Q]` and its keys' `[B, K]`. `query_slots` `[B, Q]` are the queries' own keys in a
-    cache call, -1 for padding (`template.spans`' `slots`). `rows` is the call's batch, by default the
+    cache call, -1 for padding (`spans`' `slots`). `rows` is the call's batch, by default the
     coordinates' own, or one where none carries it, which every row shares."""
-    from .kernels.templates import attention as template
-
     pair = places if isinstance(places, tuple) else (places, places)
     packed = isinstance(key_runs, KeyBits)
     if packed:
         words = key_runs.words
         if (jnp.ndim(words) != 3 or words.shape[2] != query_length
-                or words.shape[1] < template.key_words(key_length)
+                or words.shape[1] < key_words(key_length)
                 or jnp.dtype(words.dtype) != jnp.dtype(jnp.int32)):
             raise ValueError(f"key bits of shape {jnp.shape(words)} and dtype {words.dtype} are no int32 "
                              f"[B, W, Q] of {query_length} queries and at least "
-                             f"{template.key_words(key_length)} words")
+                             f"{key_words(key_length)} words")
     elif key_runs is not None:
         shape = jnp.shape(key_runs)
         queries = {4: shape[1:2], 3: shape[:1], 2: (query_length,)}.get(len(shape))
@@ -209,7 +703,7 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     else:
         runs = None if key_runs is None else jnp.broadcast_to(
             key_runs, (rows, query_length, *jnp.shape(key_runs)[-2:]))
-    return template.spans(query_length, key_length, rows, causal=causal, sliding_window=sliding_window,
+    return spans(query_length, key_length, rows, causal=causal, sliding_window=sliding_window,
                           chunk=chunk, positions=positions, segment_ids=segment_ids, lengths=lengths,
                           starts=starts, block_groups=block_groups, image_groups=image_groups, valid=valid,
                           runs=runs, slots=slots)
@@ -220,11 +714,9 @@ def visibility_mask(query_length: int, key_length: int, causal: bool, sliding_wi
                     block_groups=None, image_groups=None, key_valid=None, key_runs=None,
                     places=None, chunk: int | None = None, query_slots=None) -> jax.Array:
     """The keys each query sees, `[B or 1, 1, Q, K]`: the call's spans (`key_spans`) as a mask
-    (`template.dense`), narrowed by `mask`. It is the mask a call's coordinates mean on the paths
+    (`dense`), narrowed by `mask`. It is the mask a call's coordinates mean on the paths
     whose kernel does not read them all."""
-    from .kernels.templates import attention as template
-
-    seen = template.dense(key_spans(query_length, key_length, causal, sliding_window, segment_ids,
+    seen = dense(key_spans(query_length, key_length, causal, sliding_window, segment_ids,
                                     key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                                     image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
                                     places=places, chunk=chunk, query_slots=query_slots))[:, None]
@@ -258,14 +750,12 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
     on every implementation (`scaled_dot_product_attention`): a softmax over
     no keys has no value, and a kernel left to it returns the mean of the
     values or, in Splash's backward, gradients from a uniform weight over
-    masked keys. The call's spans decide a row (`template.reads`); an
+    masked keys. The call's spans decide a row (`reads`); an
     explicit mask is reduced over its keys, folded with them
     (`visibility_mask`). Without a mask, key bounds, key validity, counted
     places or another sequence's documents, a row sees its own key where the keys reach it,
     which the program knows as it traces, unless it is a packed row's padding.
     """
-    from .kernels.templates import attention as template
-
     if (mask is None and key_value_seq_lengths is None and key_value_seq_starts is None and key_valid is None
             and key_runs is None and places is None and query_slots is None
             and not isinstance(segment_ids, CrossDocuments)):
@@ -282,7 +772,7 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
                           key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                           query_slots=query_slots)
-        return template.reads(spans)[:, :, None, None]
+        return reads(spans)[:, :, None, None]
     seen = jnp.any(visibility_mask(query_length, key_length, causal, sliding_window, mask, segment_ids,
                                    key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                                    image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,

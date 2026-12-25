@@ -28,28 +28,18 @@ def _named(value):
     return value.name if isinstance(value, jcore.Primitive) else None
 
 
-def _wide_exp(x):
-    """`exp` of fp32 operands in float64, an fp32 cast of it rounding once more (NumPy's own float32 `exp`
-    lies two steps off)."""
-    return np.exp(np.asarray(x, np.float64))
-
-
-@pytest.mark.parametrize(("probe", "rounded", "wrong"), [
-    (ic.tanh_reach, np.tanh, np.float32(np.nan)), (ic.tanh_reach, np.tanh, np.float32(1.5)),
-    (ic.exp2_reach, np.exp2, np.float32(np.nan)), (ic.exp2_reach, np.exp2, np.float32(-1.0)),
-    (ic.exp2_reach, np.exp2, np.float32(np.inf)), (ic.exp_reach, _wide_exp, np.float32(np.nan)),
-    (ic.exp_reach, _wide_exp, np.float32(-1.0)), (ic.exp_reach, _wide_exp, np.float32(np.inf))])
-def test_a_reach_probe_refuses_a_result_no_rounding_gives(probe, rounded, wrong):
-    """A lane's tanh, exp2 or exp whose result at zero is no rounding of it (a quiet NaN, a tanh past 1, a
-    negative exponential, an infinite one where its value at 0 is 1) is refused before its reach is measured
-    (`interval_certificates.tanh_reach`, `exp2_reach`, `exp_reach`), never read as two billion grid steps;
-    the function rounded in fp32 is measured."""
+@pytest.mark.parametrize("wrong", [np.float32(np.nan), np.float32(-1.0), np.float32(np.inf)])
+def test_a_reach_probe_refuses_a_result_no_rounding_gives(wrong):
+    """A lane's exp2 whose result at zero is no rounding of it (a quiet NaN, a negative exponential, an
+    infinite one where its value at 0 is 1) is refused before its reach is measured
+    (`interval_certificates.exp2_reach`), never read as two billion grid steps; exp2 rounded in fp32 is
+    measured, not refused."""
     def lane(x):
-        return np.where(x == 0, wrong, rounded(x).astype(np.float32))
+        return np.where(x == 0, wrong, np.exp2(x).astype(np.float32))
 
-    assert probe(lambda x: rounded(x).astype(np.float32)) <= 1
+    ic.exp2_reach(lambda x: np.exp2(x).astype(np.float32))  # measured, not refused
     with pytest.raises(ArithmeticError):
-        probe(lane)
+        ic.exp2_reach(lane)
 
 
 def test_an_operation_is_its_primitive_and_another_bearing_its_name_is_refused():

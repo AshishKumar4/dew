@@ -28,8 +28,8 @@ _SCALAR_LIMITS = {"int8": 127.0, "float8_e4m3fn": E4M3_MAX}
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class ScalePair:
-    """Paired key/value scale buffers for a quantized paged KV pool (`decode_attention.attend_paged`,
-    `decode_launch.PagedDecodeAttention`, `kv_cache.KVStore.decode`)."""
+    """Paired key/value scale buffers for a quantized paged KV pool (`kv_cache.KVStore.decode`,
+    Rime's decode dequantizing in its walk: `composites.DecodeCache`)."""
 
     keys: jax.Array
     values: jax.Array

@@ -5,6 +5,7 @@ reach them."""
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import secrets
 import time
@@ -329,11 +330,16 @@ class Row:
         """The request's own prompt, without the draws a preemption folded into `prompt`."""
         return self.prompt[:len(self.prompt) - self.resumed]
 
-    @property
+    @functools.cached_property
+    def length(self) -> int:
+        """The tokens of the request's own prompt (`asked`), the same however often the row is preempted."""
+        return len(self.asked)
+
+    @functools.cached_property
     def most(self) -> int:
         """The slots the row's cache ever holds (`written_slots`) of its request's prompt and budget, a token
         a step or a speculative block a step, as a server draws them."""
-        return written_slots(len(self.asked), self.budget)
+        return written_slots(self.length, self.budget)
 
 
 def _seated_in(group: int, free: list[list[int]], taken: list[int], row: Row) -> tuple[int, Row]:

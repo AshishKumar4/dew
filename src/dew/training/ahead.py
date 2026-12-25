@@ -67,12 +67,13 @@ import numpy as np
 import rime as _rime
 from jax._src import cache_key
 from jax.experimental import serialize_executable
+from jax.extend.backend import backends
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
-from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
+from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
 from dew._records import JSON, boolean, record
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
     from dew.data.pipeline import Dataset
     from dew.state import TrainState
     from dew.training._fit import FitArguments, FitPlan, Resumed, Start
+    from dew.training.candidate import ProgramRole
     from dew.training.compiler import HostStartup
     from dew.training.planning import Companion, Planned
     from dew.training.trainer import Trainer
@@ -253,12 +255,14 @@ class Executable:
     def loaded(self, devices: Sequence) -> jax.stages.Compiled:
         """The executable, loaded onto `devices` (the ones it was compiled for, which its loader checks:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
-        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`)."""
+        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`). Devices with no memory
+        for it refuse it as they do one compiled (`compiling.OutOfDeviceMemory`)."""
         with measured("deserialized"):
             _wheel_targets_registered()
             in_tree, out_tree = self.trees
-            loaded = serialize_executable.deserialize_and_load(
-                self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
+            with compiling.refusals_told(devices):
+                loaded = serialize_executable.deserialize_and_load(
+                    self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
         communicators.admit(loaded)
         return loaded
 
@@ -371,6 +375,10 @@ class AheadOfTime:
     """The inspection variant, sharing the step's XLA options."""
     prepare: AheadProgram | None = None
     """The split `DeviceStep` + admission companion, sharing the step's XLA options (row 18939)."""
+    commit: AheadProgram | None = None
+    """The window's commit, of a step that runs it apart (`_candidates.commits_apart`): one a run compiled for
+    itself and kept (`dew.training.kept_steps`). None where the step's own program commits, as one compiled
+    ahead does."""
     built: BuildTarget | None = None
     """Compatibility facts checked before loading."""
     refusals: tuple = ()
@@ -383,6 +391,8 @@ class AheadOfTime:
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
     threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
     JAX, Rime, or Mosaic (row 18761); None on artifacts saved before pre-trace caching."""
+    own: bool = False
+    """Whether an earlier process of the run that takes it compiled it, on its own devices (`kept_steps`)."""
     copies: tuple[tuple[tuple[str, ...], str], ...] = ()
     """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
     reconstruct `Candidate.copies` without tracing the loss."""
@@ -415,6 +425,7 @@ class AheadOfTime:
         if (
             sampled_program is not None
             or prepare_program is not None
+            or self.commit is not None
             or self.starts
             or self.copies
             or self.refusals
@@ -427,6 +438,8 @@ class AheadOfTime:
             }
             if prepare_program is not None:
                 bundle_fields["prepare"] = prepare_program
+            if self.commit is not None:
+                bundle_fields["commit"] = self.commit.program
             bundle_digest = _stated.config_key(
                 "dew.ahead.bundle.v1",
                 bundle_fields,
@@ -456,7 +469,7 @@ class AheadOfTime:
         scope. Each program must still match its own lowering before the first load or reuse."""
         @functools.cache
         def devices() -> list:
-            found = jax.devices() if self.built is None else self.built.own_devices()
+            found = jax.devices() if self.built is None else self.built.loaded_devices()
             self.held(found)
             return found
 
@@ -511,7 +524,12 @@ class AheadOfTime:
     @staticmethod
     def load(path: str | Path) -> AheadOfTime:
         """The step `save` wrote to `path`."""
-        step = _saved(path, AheadOfTime, "step")
+        return AheadOfTime.read(Path(path).read_bytes(), path)
+
+    @staticmethod
+    def read(whole: bytes, path: str | Path) -> AheadOfTime:
+        """The step a file at `path` holds as `whole` (`filed`)."""
+        step = _saved(whole, path, AheadOfTime, "step")
         if step.binding_version != _BINDING_VERSION:
             raise ValueError(
                 f"{path} holds a step with program binding version {step.binding_version!r} "
@@ -521,7 +539,8 @@ class AheadOfTime:
             raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
                              "(`autotuned`); compile it ahead again")
         companions: list[Executable] = []
-        for companion, label in ((step.sampled, "a sampled step"), (step.prepare, "a prepare companion")):
+        for companion, label in ((step.sampled, "a sampled step"), (step.prepare, "a prepare companion"),
+                                 (step.commit, "a window's commit")):
             if companion is not None:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
@@ -535,7 +554,7 @@ class AheadOfTime:
         devices' own compile of it (`compiling.compiled_as_here`: untuned where they tune, or a choice left to
         run time, `at_run`): a load direct or through `taken` admits it as a run handed it does (`runnable`;
         rows 8957, 8986)."""
-        found = jax.devices() if self.built is None else self.built.own_devices()
+        found = jax.devices() if self.built is None else self.built.loaded_devices()
         self.held(found)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             raise ValueError((AT_RUN if self.at_run else UNTUNED) % self.generation)
@@ -618,32 +637,28 @@ class AheadOfTime:
     def load_pretraced(
         self, *, devices: Sequence, has_sampled: bool, has_prepare: bool = False,
         load_exe: Callable[[Executable, list], jax.stages.Compiled | None] | None = None,
-    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None, jax.stages.Compiled | None] | None:
-        """Deserialize the step and its admitted companions (`sampled`, `prepare`) after `pretrace_admits`
-        was agreed across every rank (rows 18790, 18939, 18941)."""
-        found = list(devices)
-        loader = (lambda exe, devs: exe.loaded(devs)) if load_exe is None else load_exe
-        step_exe = loader(self.executable, found)
-        if step_exe is None:
+    ) -> dict[ProgramRole, jax.stages.Compiled] | None:
+        """Deserialize the step and its admitted companions, each by its role, after `pretrace_admits` was
+        agreed across every rank (rows 18790, 18939, 18941); None where one is missing or does not load."""
+        if has_prepare and self.prepare is None:
             return None
-        sampled_exe = None
-        if has_sampled and self.sampled is not None:
-            sampled_exe = loader(self.sampled.executable, found)
-            if sampled_exe is None:
+        companions: dict[ProgramRole, AheadProgram | None] = {
+            "sampled": self.sampled if has_sampled else None,
+            "prepare": self.prepare if has_prepare else None, "commit": self.commit}
+        asked: dict[ProgramRole, Executable] = {"step": self.executable, **{
+            role: held.executable for role, held in companions.items() if held is not None}}
+        found, loaded = list(devices), {}
+        for role, held in asked.items():
+            executable = held.loaded(found) if load_exe is None else load_exe(held, found)
+            if executable is None:
                 return None
-        prepare_exe = None
-        if has_prepare:
-            if self.prepare is None:
-                return None
-            prepare_exe = loader(self.prepare.executable, found)
-            if prepare_exe is None:
-                return None
-        return step_exe, sampled_exe, prepare_exe
+            loaded[role] = executable
+        return loaded
 
     def pretrace_loaded(
         self, live_key: dict[str, JSON] | None, *, devices: Sequence,
         has_sampled: bool, has_prepare: bool = False,
-    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None, jax.stages.Compiled | None] | None:
+    ) -> dict[ProgramRole, jax.stages.Compiled] | None:
         """Load the step and admitted companions without tracing JAX, Rime, or Mosaic when `pretrace_admits`
         holds (rows 18761, 18939); returns None on legacy artifacts or any mismatch so the caller falls back
         to trace-and-verify (`taken`)."""
@@ -653,9 +668,10 @@ class AheadOfTime:
         return self.load_pretraced(devices=devices, has_sampled=has_sampled, has_prepare=has_prepare)
 
 
-def autotune_digest(devices: Sequence) -> str:
+def autotune_digest(devices: Sequence, *, picks: bool = True) -> str:
     """Digest of autotune state affecting compiled executables: GPU `compiling.autotuned(devices)` plus any
-    loaded autotune results file or per-fusion autotune cache directory from `XLA_FLAGS` (row 18761)."""
+    loaded autotune results file or, where `picks`, per-fusion autotune cache directory from `XLA_FLAGS` (row
+    18761)."""
     found = list(devices)
     tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
     parts: list[object] = [tuned]
@@ -669,7 +685,7 @@ def autotune_digest(devices: Sequence) -> str:
                 parts.append((name, hashlib.sha256(path.read_bytes()).hexdigest()))
             else:
                 parts.append((name, str(path)))
-        elif name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
+        elif picks and name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
             path = Path(span.split("=", 1)[1].strip("'\""))
             if path.is_dir():
                 entries = sorted(
@@ -686,9 +702,12 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
                      mesh_shape: Mapping[str, int], links: Mapping[str, Link],
                      gathered: int | None, inspection: bool, sampled_passes: bool,
                      staging_sites: Sequence[str], split: int,
-                     rung: Mapping[str, JSON], examples: int | None = None) -> dict[str, JSON] | None:
+                     rung: Mapping[str, JSON], examples: int | None = None, own: bool = False
+                     ) -> dict[str, JSON] | None:
     """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
-    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994)."""
+    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994). A
+    run's `own` step (`AheadOfTime.own`) states no cache of XLA's picks: its executable holds those it took,
+    and the run's later programs, its validation's among them, add theirs (row 19952)."""
     if digest is None:
         return None
     found = list(devices)
@@ -709,7 +728,7 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
         "program": digest,
         "xla_flags": " ".join(computation_flags()),
         "topology": topology_record,
-        "autotune": autotune_digest(found),
+        "autotune": autotune_digest(found, picks=not own),
         "links": link_records,
         "gathered": gathered,
         "examples": examples,
@@ -814,19 +833,26 @@ class BuildTarget:
     """The mapped TPU compiler identity (`dew._builds.tpu_compiler_identity`) a TPU build compiled under,
     enforced at `BuildTarget.differences` across every executable load boundary (`loaded`, `taken`, `taking`,
     `runnable`, `pretrace_admits`; row 18876). None for non-TPU builds or unsealed legacy files."""
+    compiler: str = "xla"
+    """What compiled the programs (`compiler_of`): 'xla', any of XLA's backends, or 'rime', Rime's PJRT
+    plugin (`RIME_PLATFORMS`), which serializes executables of its own. A CUDA GPU's programs read the same
+    generation under both, so this alone keeps one's executables from the other's loader. A file an earlier
+    Dew saved, which states none, was XLA's: the class's default reads for it."""
 
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
               topology: bytes | None = None, chips: str | None = None,
-              device_kind: str | None = None, require_tpu_compiler: bool = True) -> BuildTarget:
+              device_kind: str | None = None, require_tpu_compiler: bool = True,
+              compiler: str = "xla") -> BuildTarget:
         """The build for `devices` devices of the GPU `target` (its generation and multiprocessors), each
         holding the `memory` its plan states, over the serialized `topology` of a host's own GPUs where it
         was given one, under this process's JAX, jaxlib, computing XLA flags and host, and for a CUDA GPU
-        (one of a compute capability) its CUDA plugin and libraries: the one place a build's environment is
-        read. Publishing a new TPU build requires a verifiable `libtpu` compiler identity (row 18876)."""
+        (one of a compute capability) its CUDA plugin and libraries, compiled by `compiler` (`compiler_of` its
+        devices): the one place a build's environment is read. Publishing a new TPU build requires a
+        verifiable `libtpu` compiler identity (row 18876)."""
         cuda = capability(target.generation) is not None
-        compiler = tpu_compiler_identity() if tpu(target) else None
-        if require_tpu_compiler and tpu(target) and compiler is None:
+        tpu_compiler = tpu_compiler_identity() if tpu(target) else None
+        if require_tpu_compiler and tpu(target) and tpu_compiler is None:
             raise ValueError(f"cannot publish a {target.generation} TPU ahead-of-time build without "
                              "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
@@ -834,7 +860,7 @@ class BuildTarget:
                            computation_flags(), platform.machine(), memory,
                            plugin=plugin_builds() if cuda else "", libraries=cuda_libraries() if cuda else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
-                           device_kind=device_kind, tpu_compiler=compiler)
+                           device_kind=device_kind, tpu_compiler=tpu_compiler, compiler=compiler)
 
     @staticmethod
     def of(devices: Sequence) -> BuildTarget:
@@ -853,7 +879,8 @@ class BuildTarget:
         own = targets[0]
         # No topology: the attached GPUs' serialization differs call to call (`topology`).
         built = BuildTarget.built(own, len(devices), min(limits, default=None), chips=tpu_chips(devices),
-                                  device_kind=held_kind(devices), require_tpu_compiler=False)
+                                  device_kind=held_kind(devices), require_tpu_compiler=False,
+                                  compiler=compiler_of(devices))
         # A CPU's program is its host's code (`cpu`).
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
@@ -897,7 +924,7 @@ class BuildTarget:
         flags = tuple(span for span in self.flags if span.startswith("-"))
         libraries = {name: version for name, version in self.libraries if version is not None}
         return _stated.config_key(
-            "dew.ahead.build_target.v1",
+            "dew.ahead.build_target.v2",
             {
                 "generation": self.generation,
                 "multiprocessors": self.multiprocessors,
@@ -912,15 +939,44 @@ class BuildTarget:
                 "chips": self.chips,
                 "device_kind": self.device_kind,
                 "tpu_compiler": self.tpu_compiler,
+                "compiler": self.compiler,
             },
             "BuildTarget",
         )
 
     def own_devices(self) -> list:
         """This process's devices of the build's platform, which its loaders load onto and check (`held`):
-        the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs, else the
-        process's own."""
-        return jax.devices("cpu") if self.cpu is not None else jax.devices()
+        the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs; else those
+        of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's its CUDA
+        backend's for a CUDA GPU's build (one of a compute capability), whichever backend is the process's
+        default, else the process's own."""
+        return jax.devices(self.own_backend)
+
+    @property
+    def in_process(self) -> bool:
+        """Whether this process has the backend whose devices are its own (`own_backend`)."""
+        return (backend := self.own_backend) is None or backend in backends()
+
+    def loaded_devices(self) -> list:
+        """Its own devices (`own_devices`), which a loader loads onto and checks (`held`): a process without
+        their backend is refused as another target, the backend named."""
+        if not self.in_process:
+            raise ValueError(f"these programs were compiled for devices of {self.own_backend}, which this "
+                             "process has none of")
+        return self.own_devices()
+
+    @property
+    def own_backend(self) -> str | None:
+        """The backend whose devices are its own (`own_devices`): the host's for a CPU's build, Rime's
+        plugin's for Rime's, CUDA's for a CUDA GPU's build, the TPU's for a TPU's (whose compiler it seals,
+        `tpu_compiler`, or whose chips it lays out, `chips`); None for the process's default."""
+        if self.cpu is not None:
+            return "cpu"
+        if self.compiler == "rime":
+            return RIME_PLATFORMS[0]
+        if self.tpu_compiler is not None or self.chips is not None:
+            return "tpu"
+        return "cuda" if capability(self.generation) is not None else None
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` under this process's JAX, XLA flags and host are not
@@ -928,6 +984,12 @@ class BuildTarget:
         if differences := self.differences(BuildTarget.of(devices)):
             raise ValueError(f"these programs were compiled for another target than this process's: "
                              f"{'; '.join(differences)}")
+
+
+def compiler_of(devices: Sequence) -> str:
+    """What compiles programs for `devices` (`BuildTarget.compiler`): 'rime' on Rime's PJRT plugin
+    (`RIME_PLATFORMS`), else 'xla'."""
+    return "rime" if devices[0].platform in RIME_PLATFORMS else "xla"
 
 
 def tpu_chips(devices: Sequence) -> str | None:
@@ -996,7 +1058,7 @@ class AheadPrograms:
     @staticmethod
     def load(path: str | Path) -> AheadPrograms:
         """The programs `save` wrote to `path`."""
-        programs = _saved(path, AheadPrograms, "programs")
+        programs = _saved(Path(path).read_bytes(), path, AheadPrograms, "programs")
         if programs.kept is not None and programs.kept_binding_version != _BINDING_VERSION:
             raise ValueError(
                 f"{path} holds kept programs with binding key version {programs.kept_binding_version!r} "
@@ -1013,7 +1075,7 @@ class AheadPrograms:
         or its host are not the target they were built for, and where they would not run as this process's
         own compile of them (`compiling.compiled_as_here`: untuned where it tunes, or a choice left to run
         time, `at_run`); each is admitted as a compiled program is (`dew.communicators.admit`)."""
-        devices = self.target.own_devices()[:self.target.devices]
+        devices = self.target.loaded_devices()[:self.target.devices]
         self.target.held(devices)
         if not compiling.compiled_as_here(devices, tuned=self.tuned, at_run=bool(self.at_run)):
             raise ValueError(
@@ -1028,9 +1090,11 @@ class AheadPrograms:
         return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
-_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies"})
+_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own"})
 """Optional cache-only `AheadOfTime` fields added after initial release; prior artifacts migrate cleanly with
-defaults (`None`, `()`) so they still reach trace-and-fingerprint admission (row 18795)."""
+defaults (`None`, `()`, `False`) so they still reach trace-and-fingerprint admission (row 18795). A step that
+ran its commit apart was never saved before one could say so (`AheadOfTime.commit`), nor one its own run
+compiled (`AheadOfTime.own`)."""
 
 
 class _AheadUnpickler(pickle.Unpickler):
@@ -1047,12 +1111,13 @@ class _AheadUnpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
-def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Saved], what: str) -> Saved:
-    """What a `save` of `kind` wrote to `path`, refused where it is not one (`what` it holds), or where it
-    was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`), migrating known
-    optional pre-trace cache fields and pre-cutover `_rime` handles on prior artifacts."""
+def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, kind: type[Saved], what: str
+                                                ) -> Saved:
+    """What a `save` of `kind` wrote to `path`, the file's `whole`, refused where it is not one (`what` it
+    holds), or where it was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`),
+    migrating known optional pre-trace cache fields and pre-cutover `_rime` handles on prior artifacts."""
     try:
-        loaded = _AheadUnpickler(io.BytesIO(Path(path).read_bytes())).load()
+        loaded = _AheadUnpickler(io.BytesIO(whole)).load()
     except (ModuleNotFoundError, AttributeError, ValueError, TypeError, pickle.UnpicklingError) as err:
         raise ValueError(
             f"{path} holds {what} saved by an incompatible Dew ({err}): compile it ahead again"
@@ -1141,10 +1206,10 @@ class KeptProgram:
     devices: tuple[int, ...]
     """The ids of the devices it runs on, among the devices of its file's target (`jax.devices()`)."""
 
-    def loaded(self) -> jax.stages.Compiled:
-        """The executable, loaded onto this process's devices of the ids it was compiled for; refused,
-        naming them, where the process holds none of an id."""
-        held = {device.id: device for device in jax.devices()}
+    def loaded(self, devices: Sequence) -> jax.stages.Compiled:
+        """The executable, loaded onto those of `devices`, its file's target's own (`own_devices`), of the
+        ids it was compiled for; refused, naming them, where `devices` hold none of an id."""
+        held = {device.id: device for device in devices}
         if missing := [number for number in self.devices if number not in held]:
             raise ValueError(f"a kept program runs on devices {list(self.devices)}, and this process holds "
                              f"none of {missing}")
@@ -1260,8 +1325,16 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
     if programs.kept is None:
         raise ValueError(f"{path} holds programs compiled ahead by name, none kept by its program "
                          "(`keeping`)")
-    here = BuildTarget.of(jax.devices())
-    differences = ([] if here.cpu is not None or jax.devices()[0].platform != "cpu"
+    # Its own backend's devices (`own_devices`), which a process holding several runs its programs on; a
+    # process without that backend compiles every call.
+    if not programs.target.in_process:
+        _log.warning("the programs kept at %s were compiled for devices of %s, which this process has none "
+                     "of, and every call compiles", path, programs.target.own_backend)
+        yield programs
+        return
+    devices = programs.target.own_devices()
+    here = BuildTarget.of(devices)
+    differences = ([] if here.cpu is not None or devices[0].platform != "cpu"
                    else ["this host states no processor"]) + programs.target.differences(here)
     if differences:
         _log.warning("the programs kept at %s were compiled for another target than this process's, and "
@@ -1270,7 +1343,8 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         return
     # Each entry carries its native `PlacedProgramKey` (`options.placed`) straight from save to load,
     # so a call matches only when lowered to the same program over those exact devices in order.
-    with options.taking({key: each.loaded for key, each in programs.kept.items()}):
+    loaders = {key: functools.partial(each.loaded, devices) for key, each in programs.kept.items()}
+    with options.taking(loaders):
         yield programs
 
 
@@ -1397,8 +1471,8 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     need = programs_need(gpus[0], [(executable.memory, 0, 0) for executable in built.values()])
     left = tuple(name for name, compiled in zip(programs, executables, strict=True)
                  if compiling.left_at_run(compiled))
-    return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind), built, tuned=tuned,
-                         at_run=left)
+    return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
+                         built, tuned=tuned, at_run=left)
 
 
 def dumps(directory: Path, environment: Mapping[str, str]) -> dict[str, str]:
@@ -1448,8 +1522,16 @@ def handed(ahead: AheadOfTime | None) -> Iterator[None]:
     if ahead is None:
         yield
         return
-    with refusals.scope(), assumed(ahead.derived_for(gpu_target())), stepping_whole():
+    with refusals.scope(), reproducing(ahead.derived_for(gpu_target())):
         refusals.refuse(ahead.refusals)
+        yield
+
+
+@contextlib.contextmanager
+def reproducing(target: GpuTarget) -> Iterator[None]:
+    """Within the block, a step is traced and stated as a run handed it reproduces it (`handed`): its launches
+    derived for `target`, its window committed in its own program."""
+    with assumed(target), stepping_whole():
         yield
 
 
@@ -1945,7 +2027,7 @@ def _phase_plan[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], state: Train
              **({FSDP_AXIS: stated[FSDP_AXIS]} if FSDP_AXIS in stated else {})}
     compiler = StepCompiler(phases.base, links, None, phases,
                             trainer.fit_policy.remat, executables=trainer._compiler._executables,
-                            remat_stated=trainer._compiler.remat_stated)
+                            remat_stated=trainer._compiler.remat_stated, run=trainer._compiler.run)
     stepping = dataclasses.replace(trainer._stepping(phases.base, compiler), shape=trainer._afresh_shape())
     try:
         compiler._plan(stepping, state, batch, None, provisional=True)
@@ -2055,7 +2137,9 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     devices = list(trainer.device_mesh.devices.flat)
     generations = {gpu_target(device.device_kind).generation for device in devices}
     found = frozenset(device.platform for device in devices)
-    if found not in platforms or len(generations) != 1:
+    # GPUs of XLA's backend or of Rime's plugin (`is_gpu`), one compiler's for all (`compiler_of`).
+    kinds = frozenset("gpu" if is_gpu(platform) else platform for platform in found)
+    if kinds not in platforms or len(found) != 1 or len(generations) != 1:
         raise ValueError(f"{what} compiles for the compile-only devices of one generation a trainer's mesh "
                          "is built over (MeshSpec.build(compile_only_gpus(generation, count)), or a TPU "
                          f"topology's, compile_only_tpus(topology)); this mesh holds "
@@ -2106,7 +2190,10 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
-    with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
+    # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel
+    # languages.
+    rime = not on_tpus and compiler_of(devices) == "rime"
+    with under_numerics(trainer.numerics), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             resume_shape(trainer, start)
@@ -2145,7 +2232,7 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
     except Unlowerable as refused:
         raise refused.refusing("step") from refused
     built = BuildTarget.built(target, len(devices), None, topology=topology, chips=tpu_chips(devices),
-                              device_kind=targeted.kind)
+                              device_kind=targeted.kind, compiler=compiler_of(devices))
     return _packaged(trainer, targeted, planned, starts, built, target, began)
 
 
@@ -2165,15 +2252,9 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     programs = _step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
-    pretrace_info = trainer._compiler._last_pretrace
-    pretrace_key = None
-    if pretrace_info is not None:
-        pretrace_key = pretrace_key_for(
-            pretrace_info.digest, target=target, devices=devices,
-            mesh_shape=trainer.device_mesh.shape, links=trainer._compiler.links(trainer.device_mesh),
-            gathered=pretrace_info.gathered, inspection=pretrace_info.inspection,
-            sampled_passes=pretrace_info.sampled_passes, staging_sites=pretrace_info.staging_sites,
-            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples)
+    pretrace_info, mesh = trainer._compiler._last_pretrace, trainer.device_mesh
+    pretrace_key = None if pretrace_info is None else pretrace_info.key(
+        target=target, mesh=mesh, links=trainer._compiler.links(mesh), split=planned.split)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     return AheadOfTime(

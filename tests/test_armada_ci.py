@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import types
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
@@ -50,8 +49,7 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
 
 def test_a_task_whose_fixtures_did_not_arrive_rows_each_file_as_the_machines_fault(ci, tmp_path, monkeypatch):
     """A fixture fetch that may pass again (exit 75) rows every file of its task `fixture_infra`, a kept
-    split's and a kept dry prepare's under the names the plan gave them (row 19183); a fetch that failed for
-    good raises."""
+    split's under the name the plan gave it (row 19183); a fetch that failed for good raises."""
     interpreter(tmp_path, "3.12")
     out, exits = tmp_path / "verdict.json", [75]
     monkeypatch.setattr(ci.digests.fetched, "absent", lambda root=None: {"tests/fixtures/x.npz": {}})
@@ -62,9 +60,8 @@ def test_a_task_whose_fixtures_did_not_arrive_rows_each_file_as_the_machines_fau
     for tests, names in (
             ("tests/test_a.py", ["tests/test_a.py"]),
             (" ".join((kept("tests/test_split.py", "1/2", "a:key"),
-                       ci.prepares.TOKEN + kept("tests/test_gpu.py", "1/2@prepare-sm90", "b:key"),
                        kept("tests/test_whole.py", "", "c:key"))),
-             ["tests/test_split.py#1/2", "tests/test_gpu.py#1/2@prepare-sm90", "tests/test_whole.py"])):
+             ["tests/test_split.py#1/2", "tests/test_whole.py"])):
         monkeypatch.setattr(sys, "argv", ["ci.py", "task", "--python=3.12", f"--tests={tests}", "--split=",
                                           f"--out={out}", "--deadline=60", "--cache=off"])
         assert ci.main() == RED_EXIT
@@ -80,8 +77,8 @@ def test_a_bundle_states_each_files_weight_and_a_kept_one_what_its_rows_cost_whe
                                                                                             monkeypatch):
     """Files packed into one task each keep their weight (`row_weights`, row 19193). Rows kept on an earlier
     green are one lookup task of a second each, whose `fallback_weight` says what they cost should they miss,
-    an open deadline among them, never its weight (rows 19236, 19259); a kept site's judge and a kept dry
-    prepare, which run nothing on a miss, state none (19255, 19258). A deadline's older readings (`extra`)
+    an open deadline among them, never its weight (rows 19236, 19259); a kept site's judge,
+    which runs nothing on a miss, states none (19255). A deadline's older readings (`extra`)
     each stand with the tests they held (19182)."""
     light, late = [f"tests/test_light_{name}.py" for name in "ab"], "tests/test_late.py"
     written(tmp_path, {**{f"test_light_{name}.py": f"def test_{name}():\n    pass\n" for name in "ab"},
@@ -116,12 +113,6 @@ def test_a_bundle_states_each_files_weight_and_a_kept_one_what_its_rows_cost_whe
     monkeypatch.setattr(ci.run_keys, "sites", lambda name: {"test_a": mark} if name in light else {})
     judges = [entry for entry in planned(light, ran) if any("#test_a" in row for row in entry["rows"])]
     assert costs(judges) == [(2.0, None, 2)]
-    monkeypatch.setattr(ci, "prepare_shared", lambda python: "prepares")
-    monkeypatch.setattr(ci.prepares, "collected_plan", lambda *rest, **named: (
-        [], [(name, "1/1@prepare-sm90", 150.0) for name in light]))
-    prepares = ci.prepares.entries(ci, "3.12", {}, 200.0, "on", {"cache": "on", "census": "0", "main": ""},
-                                   object())
-    assert costs(prepares) == [(2.0, None, 2)]
 
 
 def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
@@ -381,15 +372,6 @@ def test_a_direct_main_reuses_the_prior_graded_lineage_hidden_by_a_lane(
     monkeypatch.setenv("DEW_GRADED_RESULT_BASE", base)
     hit = ci.reused("3.12", name, "", common)
     assert hit and hit["cached"] == pointer["key"] and ci.mainline() == tip
-    _, _, requests = cache_worker
-    split = "1/2@prepare-sm90"
-    prepare = ci.row("3.12", name, split)
-    held = ci.run_keys.device_class()
-    ci.begun("3.12", prepare, held, common, "token")
-    requests.clear()
-    assert ci.green_record("3.12", name, split, common, "token", [held], None, []) is None
-    assert "/" + ci.main_key(tip, "3.12", prepare, held) in requests
-    assert "/" + ci.main_key(base, "3.12", prepare, held) not in requests
     (fixtures / "main").write_text("real change")
     assert ci.reused("3.12", name, "", common) is None
 
@@ -778,7 +760,7 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
     """A test whose own seconds in a task's run pass the group target (.armada.json's `target`) is flagged
     from the verdict's rows, as no cut can bring its group within the target (every test past the
     target is reported); and with main's durations record, a test it lacks fails the check, while one main
-    holds already passes (a new slow test fails its lane's check)."""
+    holds already passes (a new slow test fails its lane's check). A slow machine makes no test slow."""
     interpreter(tmp_path, "3.12")
     written(tmp_path, {"test_slow.py": "import time\nimport pytest\n"
                        "def test_old(): time.sleep(0.4)\n"
@@ -804,102 +786,23 @@ def test_a_test_past_the_group_target_is_flagged_and_a_new_one_fails(ci, tmp_pat
     assert slow() == (0, ["test_new", "test_old", "test_sized[1]", "test_sized[big]"])
     assert slow("--new", str(base)) == (1, ["test_new", "test_sized[big]"])
 
+    # A class that takes the tests it shares with another three times as long: a test is slow by what the
+    # faster would take, or by what a task may, once the verdicts that say so are named.
+    def on(host: str, **tests: float) -> dict:
+        return {"name": f"3.12:tests/test_{host}.py", "exitCode": 0, "host": host,
+                "tests": {f"tests/test_paced.py::{name}": seconds for name, seconds in tests.items()}}
 
-def test_dry_prepare_cuts_for_and_typed_causes_attribute_without_unrelated_nodes(ci):
-    """`prepares.cuts_for` restricts hashed cuts strictly to requested nodes, and `prepares.graded` records
-    typed `prepare_causes` and `prepare_nodes` before `as_ran` rewrites `kind` and `failed`."""
-    nodes = [f"tests/test_gpu_demo.py::test_{i}" for i in range(5)]
-    cuts = ci.prepares.cuts_for(
-        nodes, {nodes[1], nodes[3], nodes[4]}, dict.fromkeys(nodes, 100.0), bound=150.0,
-    )
-    assert len(cuts) == 3
-    selected = [ci.prepares.members_of(cut, nodes) for cut in cuts]
-    assert selected == [[nodes[1]], [nodes[3]], [nodes[4]]]
-    assert ci.prepares.cuts_for(nodes, {"tests/test_gpu_demo.py::test_absent"}) == []
-
-    def grade(found: dict, records: list[dict], before: set | str | None = None) -> dict:
-        [row] = ci.prepares.graded(
-            [found], {"tests/test_gpu_demo.py": records}, set() if before is None else before, "sm90",
-            lambda named: named.split(":", 1)[1].partition("#")[0], ci.grading.STALE, "capped",
-        )
-        return row
-
-    base_row = {
-        "name": "3.13:tests/test_gpu_demo.py#@prepare-sm90",
-        "exitCode": 0,
-        "output": "",
-        "failed": [],
-    }
-    rec_a = {"test": nodes[1], "where": "tests/test_gpu_demo.py:10", "error": "unprepared", "kind": "site"}
-    rec_cap = {"test": nodes[2], "where": "capped", "error": "cap", "kind": "site"}
-
-    # Green row emits neither prepare_causes nor prepare_nodes.
-    green = grade(base_row, [])
-    assert "prepare_causes" not in green and "prepare_nodes" not in green
-
-    # Pure new_unprepared emits exact typed cause and node ID.
-    unprep = grade(base_row, [rec_a])
-    assert unprep["kind"] == "group" and unprep["failed"] == []
-    assert unprep["prepare_causes"] == ["new_unprepared"]
-    assert unprep["prepare_nodes"] == [nodes[1]]
-
-    # Pure pytest node failure retains its blamed node IDs across as_ran.
-    failed = grade({**base_row, "exitCode": 1, "kind": "nodes", "failed": [nodes[3]]}, [])
-    assert failed["kind"] == "group" and failed["failed"] == []
-    assert failed["prepare_causes"] == ["nodes"]
-    assert failed["prepare_nodes"] == [nodes[3]]
-
-    # Deadline, whole-file crash, capped, and unread baseline keep typed cause and omit prepare_nodes.
-    deadline = grade({**base_row, "exitCode": 1, "kind": "deadline", "failed": []}, [rec_a])
-    assert deadline["prepare_causes"] == ["deadline", "new_unprepared"] and "prepare_nodes" not in deadline
-    capped = grade(base_row, [rec_a, rec_cap])
-    assert capped["prepare_causes"] == ["new_unprepared"] and "prepare_nodes" not in capped
-    unread = grade(base_row, [rec_a], before=ci.prepares.UNREAD)
-    assert unread["kind"] == ci.grading.STALE
-    assert unread["prepare_causes"] == [ci.grading.STALE] and "prepare_nodes" not in unread
-
-
-def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_path):
-    """Planning and split drop `compiles_at_run` nodes; a file of only those plans no prepare."""
-    mixed = "tests/test_prepare_mixed.py"
-    at_run_only = "tests/test_prepare_at_run_only.py"
-    written(tmp_path, {
-        "test_prepare_mixed.py": (
-            "import pytest\n"
-            "@pytest.mark.gpu\n"
-            "@pytest.mark.parametrize('i', range(2))\n"
-            "def test_lane(i):\n    open('ran', 'a').write(f'lane{i}\\n')\n"
-            "@pytest.mark.gpu\n"
-            "@pytest.mark.users_process\n"
-            "def test_users():\n    open('ran', 'a').write('users\\n')\n"
-            "@pytest.mark.gpu\n"
-            "@pytest.mark.compiles_at_run(reason='runtime only')\n"
-            "def test_at_run():\n    raise AssertionError('no prepare work')\n"
-        ),
-        "test_prepare_at_run_only.py": (
-            "import pytest\n"
-            "@pytest.mark.gpu\n"
-            "@pytest.mark.compiles_at_run(reason='runtime only')\n"
-            "def test_only_at_run():\n    pass\n"
-        ),
-    })
-    interpreter(tmp_path, "3.12")
-    entries = ci.prepares.entries(ci, "3.12", {}, 750, "off", {})
-    assert {ci.parsed_row(row)[1] for e in entries for row in e["rows"]} == {mixed}
-    selected = ci.collection.selected("3.12", ci.prepares.PREPARE_MARKS,
-                                      [mixed, at_run_only], tolerant=True).nodes
-    assert at_run_only not in selected
-    assert len(selected[mixed]["lane"]) == 2 and selected[mixed]["users"] == [f"{mixed}::test_users"]
-    env = {**os.environ, "DEW_SPLIT_EVENLY": "1", "PYTHONPATH": str(Path(ci.prepares.__file__).parent)}
-    for _, group, _ in ci.prepares.planned(selected, {}, "3.12", "@", 750):
-        cut, process = group.split("@")
-        cmd = [".venv-3.12/bin/python", "-m", "pytest", "-q", "-p", "split", f"--ci-group={cut}", mixed]
-        users = "1" if process.endswith("-users") else ""
-        subprocess.run(cmd, env={**env, "DEW_TEST_USERS_ARITHMETIC": users}, check=True)
-    assert sorted((tmp_path / "ran").read_text().splitlines()) == ["lane0", "lane1", "users"]
-    timed = {f"3.12:{mixed}#@prepare-sm90": {selected[mixed]["lane"][0]: 10.0}}  # its other node weighs 10 s
-    planned = ci.prepares.planned(selected, timed, "3.12", "@", 300)
-    assert sum(not group.endswith("-users") for _, group, _ in planned) == 1
+    shared = {f"test_{at}": 10.0 for at in range(ci.verdicts.PAIRS)}
+    beside = tmp_path / "beside.json"
+    beside.write_text(json.dumps({"rows": [on("fast", **shared)]}))
+    verdict.write_text(json.dumps({"rows": [
+        on("slow", **{name: 3 * seconds for name, seconds in shared.items()}, test_even=600.0,
+           test_long=780.0, test_past_a_task=690.0), on("fast", test_long_there=250.0)]}))
+    (tmp_path / ".armada.json").write_text(json.dumps({"target": 240}))
+    assert slow() == (0, ["test_even", "test_long", "test_long_there", "test_past_a_task"])
+    monkeypatch.setenv(ci.verdicts.BESIDE, str(beside))
+    assert slow() == (0, ["test_long", "test_long_there", "test_past_a_task"])
+    assert slow("--new", str(base))[0] == 1
 
 
 def test_a_case_that_missed_a_shared_store_is_cold_whether_it_compiled_or_only_derived(ci):
@@ -986,72 +889,16 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         ),
     ]
     for idx, (payload, stderr_msg) in enumerate(bad_payloads):
-        def crashed(cmd, *, stderr, _payload=payload, _said=stderr_msg, **_kwargs):
+        def crashed(cmd, *, _payload=payload, _said=stderr_msg, **_kwargs):
             sel = next(arg.partition("=")[2] for arg in cmd if arg.startswith("--selection-out="))
             Path(sel).write_bytes(_payload)
-            stderr.write(_said)
-            return types.SimpleNamespace(wait=lambda _within: 1)
+            return subprocess.CompletedProcess(cmd, 1, "", _said)
 
-        monkeypatch.setattr(ci.collection.subprocess, "Popen", crashed)
+        monkeypatch.setattr(ci.collection.subprocess, "run", crashed)
         bad_out = tmp_path / f"bad_verdict_{idx}.json"
         assert ci.collect("3.14", ["tests/test_fine.py"], bad_out, 120.0) == 0
         bad_row, = json.loads(bad_out.read_text())["rows"]
         assert bad_row["exitCode"] == 1 and stderr_msg in bad_row["output"]
-
-
-def test_gpu_prepare_planning_collects_without_markexpr_and_replays_broken_files_under_collect(
-    ci, tmp_path, monkeypatch,
-):
-    """GPU prepare planning collects without `-m` (matching `ci.collect`), filters items via
-    `is_prepare_item`, and schedules broken/skipped-import GPU files under the replayable `collect` split."""
-    written(tmp_path, {
-        "conftest.py": (
-            "def pytest_collection_modifyitems(config, items):\n"
-            "    if config.option.markexpr:\n"
-            "        raise RuntimeError('prepare planning must collect without -m')\n"
-        ),
-        "test_gpu_selected.py": (
-            "import pytest\n"
-            "@pytest.mark.gpu\ndef test_gpu_prepare_kept(): pass\n"
-            "@pytest.mark.gpu\n@pytest.mark.network\ndef test_gpu_network_excluded(): pass\n"
-            "def test_cpu_excluded(): pass\n"
-        ),
-        "test_gpu_missing_import.py": (
-            "import pytest\npytestmark = pytest.mark.gpu\n"
-            "pytest.importorskip('no_such_gpu_dep')\ndef test_gpu_never(): pass\n"
-        ),
-    })
-    interpreter(tmp_path, "3.14")
-    broken, planned = ci.prepares.collected_plan(ci, "3.14", {}, {})
-    kept_cuts = [cut for name, cut, _ in planned if name == "tests/test_gpu_selected.py"]
-    assert kept_cuts and ci.prepares.members_of(
-        kept_cuts[0].split("@")[0], ["tests/test_gpu_selected.py::test_gpu_prepare_kept"]
-    ) == ["tests/test_gpu_selected.py::test_gpu_prepare_kept"]
-    miss_entry, = [e for e in broken if e["tests"] == "tests/test_gpu_missing_import.py"]
-    assert not miss_entry["tests"].startswith(ci.prepares.TOKEN)
-    assert miss_entry["split"] == ci.COLLECT
-    miss_out = tmp_path / "miss_verdict.json"
-    monkeypatch.setattr(sys, "argv", [
-        "ci.py", "task", "--python", miss_entry["python"], "--tests", miss_entry["tests"],
-        "--split", miss_entry["split"], "--cache", "off", "--out", str(miss_out), "--deadline", "120",
-    ])
-    assert ci.main() == 0
-    miss_row, = json.loads(miss_out.read_text())["rows"]
-    assert miss_row["name"] == miss_entry["rows"][0]
-    assert miss_row["exitCode"] == 1 and miss_row["kind"] == ci.COLLECT
-    (tmp_path / "tests/test_gpu_missing_import.py").write_text(
-        "import pytest\npytestmark = pytest.mark.gpu\ndef test_gpu_ok(): pass\n"
-    )
-    base_out = tmp_path / "base_verdict.json"
-    monkeypatch.setattr(sys, "argv", [
-        "ci.py", "task", "--python", miss_entry["python"], "--tests", miss_entry["tests"],
-        "--split", miss_entry["split"], "--cache", "off", "--out", str(base_out), "--deadline", "120",
-    ])
-    assert ci.main() == 0
-    base_row, = json.loads(base_out.read_text())["rows"]
-    assert base_row["name"] == miss_entry["rows"][0] and base_row["exitCode"] == 0
-
-
 
 
 def test_a_whole_verdict_whose_rows_are_not_its_files_collected_tests_is_named(

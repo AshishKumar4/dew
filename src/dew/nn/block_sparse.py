@@ -9,9 +9,9 @@ compressed branch's weights (`nsa_selection`), MiniMax's learned indexer max-poo
 forced first and local blocks, and its loss `msa_query_kls`), InfLLM-V2's two-window pooling
 (`infllm_selection`; its attention, dense below 8192 keys, `infllm_attention`) or a caller's block mask
 (`masked_selection`). `dew.nn.sparse_selection.selected_attention` runs it, each selected block one of the
-key runs `scaled_dot_product_attention` takes (`key_runs`), which the template's mainloops walk as the
-selected tiles alone (`attention_mosaic_program.indexed_walk`): work a query block's selected blocks, not
-its keys. A selection takes no gradient."""
+key runs `scaled_dot_product_attention` takes (`key_runs`), which Rime's launch walks as the selected
+blocks alone (`rime.attention`'s spans): work a query block's selected blocks, not its keys. A selection
+takes no gradient."""
 
 import dataclasses
 import functools
@@ -26,17 +26,10 @@ from flax.linen.dtypes import promote_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
-from dew.nn.attention import (
-    AttentionImpl,
-    attention_implementation,
-    reference_scores,
-    scaled_dot_product_attention,
-    score_precision,
-)
+from dew.nn.attention import AttentionImpl, reference_scores, scaled_dot_product_attention, score_precision
 from dew.nn.dense import Dense
 from dew.nn.documents import CrossDocuments, DocumentWindows, document_windows
 from dew.nn.inspection import INDEXER_COLLECTION, QK
-from dew.nn.kernels.templates import attention_route
 from dew.nn.kv_cache import cached_validity
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import AttentionMixer, CausalSelfAttention, gated
@@ -300,25 +293,20 @@ def _selected_tokens(selected: jax.Array, keys: int, block: int) -> jax.Array:
     return chosen & (jnp.arange(keys)[None, :] <= jnp.arange(queries)[:, None])
 
 
-def msa_scores(dtype, precision, *, wide_logits: bool = False,
-               route: AttentionImpl = 'reference') -> Callable:
+def msa_scores(dtype, precision, *, wide_logits: bool = False) -> Callable:
     """The logits MSA's attention forms of one head's query `[B, S, D]` and keys `[B, T, D]` (`_msa`, its
     selected attention in jax.nn's form, `scale_logits`: each logit the fp32 sum of its product, then the
-    scale) on the `route` its attention takes (`sparse_selection.indexed_route`): its teacher's
-    (`msa_query_kls`), so the indexer trains toward the weights the attention gives (a teacher scaling its
-    query first saw bf16's 0.70703125 where the attention scaled after, 0.70710677). On
-    the template's walk, as that walk weighs them, its policy the template's own
-    (`attention_route.softmax_logits`: the fast fold, its rewalk past its reach, or the accurate form's raw
-    differences, over the keys the row weighs, `allowed`); on any other, as the
-    reference path forms them (`attention.reference_scores`, jax.nn's form), at the call's
-    `dtype`, logit width and `score_precision` of its precision, its fp32 sums (a bf16 teacher's 4096 and
-    4097 kept apart, audit 2026-11-27 P01)."""
+    scale), as every route forms them (Rime's launch alike) and the reference path states them
+    (`attention.reference_scores`): its teacher's (`msa_query_kls`), so the indexer trains toward the weights
+    the attention gives (a teacher scaling its query first saw bf16's 0.70703125 where the attention scaled
+    after, 0.70710677), at the call's `dtype`, logit width and `score_precision` of its precision, its fp32
+    sums (a bf16 teacher's 4096 and 4097 kept apart, audit 2026-11-27 P01). The keys a row weighs
+    (`allowed`) take their logits alike."""
     def scores(query: jax.Array, key: jax.Array, allowed: jax.Array) -> jax.Array:
+        del allowed
         query, key = promote_dtype(query, key, dtype=dtype)
-        if route != 'template':
-            return reference_scores(query, key, 'bsd,btd->bst', precision=score_precision(precision),
-                                    wide_logits=wide_logits, scale_logits=True)
-        return attention_route.softmax_logits(query, key, allowed, 'bsd,btd->bst')
+        return reference_scores(query, key, 'bsd,btd->bst', precision=score_precision(precision),
+                                wide_logits=wide_logits, scale_logits=True)
 
     return scores
 
@@ -675,8 +663,7 @@ class BlockSparseSelfAttention(CausalSelfAttention):
         route = indexed_route(prepared)
         # Its indexer's loss per query, as an objective training an indexer reads it
         # (`IndexerTraining`, `mla.indexer_kl`'s collection).
-        teacher = msa_scores(self.ctx.dtype, self.ctx.precision, wide_logits=self.ctx.wide_logits,
-                             route=attention_implementation(route.kernel))
+        teacher = msa_scores(self.ctx.dtype, self.ctx.precision, wide_logits=self.ctx.wide_logits)
         self.sow(INDEXER_COLLECTION, "kl", msa_query_kls(
             scores, query, key, selected, block=self.block, scale=query.shape[-1] ** -0.5,
             teacher=teacher))

@@ -135,8 +135,8 @@ overflows (`tests/contract_support.py`).
 The engine sees through every site (a `Protected` body it reads and leaves as written): it rewrites inside each
 custom VJP's and JVP's forward and backward bodies, by the site's declared class:
 
-- **Kernel** (the norm and SwiGLU kernels, the GEMM and attention templates, the recurrence kernels, the paged and
-  Splash attention kernels): the launches are opaque leaves and their XLA glue is `KernelGlue`, rewritten freely.
+- **Kernel** (the norm and SwiGLU kernels, the GEMM template, Rime's attention launches, the recurrence kernels,
+  the paged and Splash attention kernels): the launches are opaque leaves and their XLA glue is `KernelGlue`, rewritten freely.
   A kernel site's `linear_tangent` portable tangents are ordinary math and are rewritten as well.
 - **Numerics** (`nn.categorical`'s label, soft-label and divergence tangents, `sampling.flow`'s range-safe KL,
   `nn.precision`'s compensated and correctly rounded functions, the recurrence algebra's decay prefix and readout,
@@ -1244,26 +1244,6 @@ walked elements, each other axis's extent past one and the kernel tile's equal e
 The templates compute by their derived forms where the declarations state the walk; each hand-written form a
 derived one replaced is deleted with it, check 1 holding the derived forms to XLA's reference:
 
-- The attention forward. Every mainloop's step, merge and finish take the declaration's forms, with the sums
-  in the mainloop's own accumulator and every product through its own issuer. (Today a finish of a state
-  already normalized, a merge of finished states (`finished_merged`), takes its sums as its output by hand,
-  `finish`'s `normalized`.) The declaration covers
-  natural and base-2 exponents, keys-first tiles, initial states, dropout and score hooks; its products sum
-  in fp32. Every forward step, dropping calls included, takes the derived forms
-  (`attention_algebra.plain_step`). A walk's merge and finish name
-  the forms they read by the walk's tiles (`Derived.merge`, `finish`: a state's values alone name no walk, a
-  bf16 walk's fp32 sums being an fp32 walk's too); the attention state's merge and finish read the same
-  forms at any keys a tile or values' dtype, so the template names its base's walk at the state's rows and
-  width (`attention_algebra._stated`), whatever walk came before, over every row of states of any leading
-  axes (a split decode's, `_rows`).
-- The attention backward. The plain-JAX mainloop walks dQ over the keys and dK and dV over the queries by
-  the backward declaration's forms, each launch's tile reader and hook gradients shared with its
-  hand-written algebra; its dP sums in fp32, its score cotangents are masked where the tile's queries see
-  no key, before and after a hook's derivative (`softmax_cotangents`, `pulled`: an empty query's product or
-  a padded query's hook derivative need not be finite), and they take the scale before their products, the
-  reference's order. Every Mosaic backward launch takes its tiles' weights and score cotangents from the
-  tile declaration (`softmax_cotangents`) over its own products. Both cover hooks' slopes, dropout, the
-  first pass's D and initial states.
 - The recurrence. The plain-JAX path runs `derive_scan`'s chunk forms with their carry split
   (`recurrence_chunk.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
   token update's replay (reverse mode the forms' `backward`, forward mode and every higher order their
@@ -1295,12 +1275,8 @@ a derived form replaces a hand-written one only where it states the walk, passes
   (`Reduction.rescale`, the language's binary `rescale`, `terms.RESCALE`, which no rule rewrites), and may
   hold its largest weight to 1 by a select (`exp(where(x < b, x - b, 0))`, `b` the broadcast of `x`'s own
   maximum). A compensated walk's running sums are the mainloop's own additions over the derived forms
-  (`Derived.step`'s `stepped`, the mainloop's one step over each sum's parts, `Accumulated` and `Added`). The
-  attention template runs these forms: its step, its merge and its output are the derived ones
-  (`attention_algebra.plain_step`, `merge` and `finish`, through `plain_step`, `merge` and
-  `_derived_output`), compensated, scaled and dropping walks among them. One hand branch remains: a
-  normalized state's output, whose sums are its output already. The guard's shifted sums follow, its
-  control flow the template's. Error-aware
+  (`Derived.step`'s `stepped`, the mainloop's one step over each sum's parts, `Accumulated` and `Added`).
+  Error-aware
   extraction (§1.5) waits for a cell whose cheapest form fails check 1 where an equal one passes: row 3310's
   was the test's schedule, not a form.
 - The chunk's decays (`scan._decays_value`: each span's sum and its exponential) and a gram's evaluation by
@@ -1445,7 +1421,7 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
   The walked length affects chunk geometry and the coupled range bound, not the token program.
   A rotating state uses the [recurrence template's document frames](kernel-templates.md#appendix-b-coverage-linear-recurrence)
   (`recurrence.Hooks.turns`), outside the scan declaration.
-- The hand-written forms (`attention_algebra`, `recurrence_algebra`) are adapted to the same coarse interface.
+- The hand-written forms (`recurrence_algebra`) are adapted to the same coarse interface.
 - A generated form replaces the hand-written one when it meets both bars of §4, its efficiency and its
   accuracy. Its internals need not decompose into the hand-written functions. The replacement deletes
   what it replaces in the same change: no switch keeps a hand form beside its derived one.
@@ -1715,10 +1691,10 @@ at least 2: no term, sum or derivative leaves the format where the masses and ou
 whole (XLA's merge, the one a program differentiates) take the mean's derivative as each mass times its
 output's gap from the mean over their sum, so a derivative along a mass is a cotangent of its gap,
 `(o_k - o) / W`. A natural
-walk's factor is `exp(s (m_k - M))` and a fold's `exp2((m_k - M) s log2(e))`, as each weighs a key. One
-function (`merged_state_chunked`) serves XLA and the decode merge's kernels, in two
-passes over its chunks: the anchors' join, then the shares' sums, the mean so far weighed by its masses' share
-of the grown sum. A zero total weighs none but moves the masses' sum along its own total;
+walk's factor is `exp(s (m_k - M))` and a fold's `exp2((m_k - M) s log2(e))`, as each weighs a key. The merge
+(`merged_state`) takes two passes over the states: the anchors' join, then the shares' sums (a decode's split
+keys merge in Rime's launch, `rime.attention_decode_merge`). A zero total weighs none but moves the masses' sum
+along its own total;
 an empty walk's nonfinite anchor and its stored total, output and directions are ignored.
 
 Weighted moments exclude nonfinite observations of exactly zero weight, including their weight

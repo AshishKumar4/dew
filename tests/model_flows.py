@@ -107,7 +107,7 @@ class Flow:
     -SM90, 2026-11-14)."""
     apart: bool = False
     """Whether each of its kinds prepares in a process of its own (`prepares`): its kinds' prepares, one
-    after another, would near a dry prepare's bound (`tools/armada/prepares.py`'s `budget`) on a busy CPU."""
+    after another, would near a prepare's bound on a busy CPU."""
     @property
     def precision(self) -> str | None:
         """The default matmul precision its programs trace at (`jax_default_matmul_precision`): the lane's,
@@ -416,13 +416,11 @@ choice's selections report: a recurrence's reports its forward's and its trainin
 runs, so a route set cannot tell one pass from another (check 1 judges the passes that run)."""
 
 EVERY = "every"
-"""A program's route whose every selection is off the reference path: a choice each pass selects as it runs
-(the template's mainloop, its forward's and its backward's alike), so a pass on the plain-JAX path is seen."""
+"""A program's route whose every selection is off the reference path: a choice each pass selects as it runs,
+its forward's and its backward's alike, so a pass on the plain-JAX path is seen."""
 
-TEMPLATE = {"attention": NATIVE, "attention_mainloop": EVERY}
-"""An attention program's routes on the template: its attention off the reference path, and every pass of
-the template on a GPU's own mainloop, not its plain-JAX one (`templates.attention_route.MAINLOOP`), which a
-template call would otherwise take unseen."""
+ATTENTION = {"attention": NATIVE}
+"""An attention program's route: its attention off the reference path, on Rime's launch on a GPU."""
 
 DENSE = {"hidden_size": 512, "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 128,
          "intermediate_size": 1024, "num_hidden_layers": 2, "vocab_size": 512,
@@ -484,7 +482,7 @@ LIGHTNING = {"hidden_size": 512, "num_hidden_layers": 2, "head_dim": 128, "num_a
 
 FLOWS = (
     Flow("dense bf16, the lane's", "llama-tiny", DENSE, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}),
+         {"train": ATTENTION, "decode": {**ATTENTION, "decode": NATIVE}}),
     # A user's attention a native kernel's, the cell's own on each GPU: FlashAttention's, or on an A100
     # 'flash_inference' (its backward the template's, FlashAttention-2's failing check 1 there, row 13288).
     Flow("dense bf16, a user's", "llama-tiny", DENSE, "bfloat16",
@@ -492,29 +490,29 @@ FLOWS = (
          apart=True),
     Flow("dense fp32", "llama-tiny", DENSE, "float32", {"train": {}, "decode": {}}),
     Flow("window and softcap, the lane's", "gemma2-tiny", GEMMA2, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, apart=True),
+         {"train": ATTENTION, "decode": {**ATTENTION, "decode": NATIVE}}, apart=True),
     Flow("window and softcap, a user's", "gemma2-tiny", GEMMA2, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, lane=False, apart=True),
+         {"train": ATTENTION, "decode": {**ATTENTION, "decode": NATIVE}}, lane=False, apart=True),
     Flow("sinks, the lane's", "gpt-oss-tiny", GPT_OSS, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, seeds={"train": 128, "decode": 8},
+         {"train": ATTENTION, "decode": {**ATTENTION, "decode": NATIVE}}, seeds={"train": 128, "decode": 8},
          apart=True),
     # Its experts packed NVFP4 banks (`GPT_OSS_PACKED`), its training named onto the packed GEMM, which its
     # selector takes at a decode step's rows alone.
     Flow("sinks, a user's", "gpt-oss-tiny", GPT_OSS_PACKED, "bfloat16",
-         {"train": {**TEMPLATE, "nvfp4": EVERY}, "decode": {**TEMPLATE, "decode": NATIVE, "nvfp4": NATIVE}},
+         {"train": {**ATTENTION, "nvfp4": EVERY}, "decode": {**ATTENTION, "decode": NATIVE, "nvfp4": NATIVE}},
          lane=False, packed=True, chosen={"train": {"nvfp4": "packed"}}, seeds={"train": 128, "decode": 8},
          apart=True),
     Flow("latent attention, the lane's", "deepseek-v2-tiny", MLA, "bfloat16",
-         {"train": TEMPLATE, "decode": {}}),
+         {"train": ATTENTION, "decode": {}}),
     Flow("latent attention, a user's", "deepseek-v2-tiny", MLA, "bfloat16",
          {"train": {"attention": NATIVE}, "decode": {}}, lane=False),
     Flow("delta attention (KDA)", "kimi-linear-tiny", KDA, "bfloat16",
-         {"train": {**TEMPLATE, "gated_delta_rule": NATIVE, "short_conv": NATIVE},
+         {"train": {**ATTENTION, "gated_delta_rule": NATIVE, "short_conv": NATIVE},
           "decode": {"gated_delta_rule": NATIVE, "short_conv": NATIVE, "delta_decode": NATIVE}},
          seeds={"train": 64, "decode": 8}, apart=True),
     Flow("gated delta net and its short conv", "qwen3-next-tiny", GDN, "bfloat16",
-         {"train": {**TEMPLATE, "gated_delta_rule": NATIVE, "short_conv": NATIVE},
-          "decode": {**TEMPLATE, "decode": NATIVE, "gated_delta_rule": NATIVE, "short_conv": NATIVE,
+         {"train": {**ATTENTION, "gated_delta_rule": NATIVE, "short_conv": NATIVE},
+          "decode": {**ATTENTION, "decode": NATIVE, "gated_delta_rule": NATIVE, "short_conv": NATIVE,
                      "delta_decode": NATIVE}}, seeds={"train": 64, "decode": 8}, apart=True),
     Flow("state-space duality (SSD), bf16", "mamba2-tiny", SSD, "bfloat16",
          {kind: {"ssd": NATIVE, "short_conv": NATIVE} for kind in KINDS}, seeds={"train": 16, "decode": 8}),
@@ -524,8 +522,8 @@ FLOWS = (
     Flow("selective scan", "mamba-tiny", SELECTIVE, "bfloat16",
          {kind: {"selective_scan": NATIVE, "short_conv": NATIVE} for kind in KINDS}, apart=True),
     Flow("lightning attention", "minimax-tiny", LIGHTNING, "bfloat16",
-         {"train": {**TEMPLATE, "gated_delta_rule": NATIVE},
-          "decode": {**TEMPLATE, "decode": NATIVE, "gated_delta_rule": NATIVE}}, apart=True),
+         {"train": {**ATTENTION, "gated_delta_rule": NATIVE},
+          "decode": {**ATTENTION, "decode": NATIVE, "gated_delta_rule": NATIVE}}, apart=True),
     ImageFlow("UNet denoiser bf16", "bfloat16", {"train": {}, "forward": {}}),
     ImageFlow("UNet denoiser fp32", "float32", {"train": {}, "forward": {}}),
 )

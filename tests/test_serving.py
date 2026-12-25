@@ -9,6 +9,7 @@ likelihoods are held to a full forward's by check 1, over each arithmetic a serv
 import contextlib
 import dataclasses
 import functools
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -133,15 +134,17 @@ FLOWS = {
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
     "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
     "tensor": Flow("sampled", (APART, ((SHORT[2]),)), {"cache": PAGES, "chunk": 3}, mesh="tensor", slots=8),
-    # Each prompt's chunk and cache whole on its positions' axis, over which the template maps (row 17061).
+    # Each prompt's chunk and cache whole on its positions' axis, over which Rime's attention maps
+    # (row 17061).
     "sequence": Flow("sampled", (APART,), {"cache": PAGES, "chunk": 4}, mesh="sequence", slots=8,
-                     chosen={"attention": "template"}),
+                     chosen={"attention": "rime"}),
     "experts": Flow("experts", (APART,), {"decode_steps": 4}, mesh="experts", slots=8, admission=8),
     # Pools their rows outgrow, and fill to the last page.
     "tight": Flow("guided", (OUTGROWING,), {"cache": PagedKV(page_size=4, pages=8), "decode_steps": 2},
                   slots=3, preempts=True),
     "tight, drafted": Flow("depths", ((((1, 2, 3, 4, 5, 6, 7), 24), ((1, 2, 3), 24)), OUTGROWING),
-                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg"),
+                           {"cache": unshared(11), "decode_steps": 4}, slots=3, preempts=True, impl="rbg",
+                           chosen=SCANNED),
     "seated as preempted": Flow("depths", tuple((((1, 2, 3, 4), 14), ((5, 6, 7, 8, 9, 1)[:length], 14))
                                                 for length in range(1, 7)),
                                 {"cache": unshared(26, page_size=1)}, slots=3, preempts=True),
@@ -177,6 +180,9 @@ FLOWS = {
     "offloaded": Flow("hybrid", (SHORT,), {"cache": DenseKV(KVCache(offloaded=True))}, chosen=SCANNED),
     "offloaded, drafted": Flow("depths", (SHORT,), {"cache": PagedKV(
         layout=KVCache(page_size=16, offloaded=True))}, chosen=SCANNED),
+    # Its depths' keys stacked alike on the prefill's mesh, which holds none in host memory, and its own.
+    "apart, offloaded, drafted": Flow("depths", (SHORT,), {"chunk": 5, "cache": PagedKV(
+        layout=KVCache(page_size=16, offloaded=True))}, apart=True, chosen=SCANNED),
 }
 """Each flow, by what it is there for."""
 
@@ -208,6 +214,34 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
     if name == "states past the host's pages":
         assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
+
+
+def test_a_step_is_handed_its_rows_counts_and_pages_once_whatever_its_layers():
+    """Layers that lie apart hold one count of each row's tokens and one page table between them: a step of
+    five layers takes as many integer arrays as one of three. Each layer brought its own two, so a call
+    passed two more a layer, and the step worked out the same places, positions and rotary angles in each
+    (row 20125)."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.options import keeping
+
+    def handed(layers: int) -> set[int]:
+        """How many integer arrays each of a server's compiled steps takes."""
+        counts = set()
+
+        def heard(program, lowered, executable):
+            if program.called.endswith("._stepped"):
+                counts.add(sum(jnp.issubdtype(given.dtype, jnp.signedinteger)
+                               for given in jax.tree.leaves(executable.in_avals)))
+
+        model = decoder().clone(max_seq_len=64, num_layers=layers, mlp_features=24)
+        lone = TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
+                              sampling=Sampling(temperature=0, eos_token_ids=None))
+        with generation.chosen(layer_scan="plain"), keeping(heard):
+            served(Server.from_task(lone, slots=2, capacity=64, cache=PAGES), SHORT[:2])
+        return counts
+
+    three, five = handed(3), handed(5)
+    assert three and three == five
 
 
 def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
@@ -522,8 +556,6 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
 def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
     """A server built at its first load, a second thread loading a later version as the first still builds:
     one server is built, and the later version is the one it serves and its draws report (row 19921)."""
-    import threading
-
     from dew.inference.rollouts import NativeRolloutServer
 
     lone, building, built = task(Sampling(temperature=0.0)), threading.Event(), []
@@ -547,48 +579,62 @@ def test_two_threads_that_load_a_deferred_rollout_server_first_build_one():
         server.close()
 
 
+def loading_as_it_draws(lone: TextGeneration, reading, **options):
+    """A rollout server of `lone` that waits for `ready` before its first step and takes version 1 after its
+    second, and the list it then puts what `reading` says in. Both are on the thread that steps it, so no step
+    falls between, however late the test's own thread runs, which found a draw it asked after ended."""
+    from dew.inference.rollouts import NativeRolloutServer
+
+    ready, said = threading.Event(), []
+
+    class Loading(Server):
+        def step(self) -> None:
+            ready.wait()
+            super().step()
+            if self.steps >= 2 and not said:
+                server.load(lone.variables, 1)
+                said.append(reading())
+
+    server = NativeRolloutServer(Loading.from_task(lone, slots=1, **options))
+    return server, ready, said
+
+
 def test_a_draw_that_waits_as_weights_load_reports_the_version_that_draws_it():
     """Two rollouts of one prompt on Dew's own server of one slot, new weights loaded as the first draws: the
     first reports the version it began under, and the second, which waited for it, the one loaded meanwhile,
     no rollout of either refused by its prompt source. So does a long prompt whose slot it had, its pieces
     still prefilling as the weights load, which prefills again under them (row 19887)."""
-    import time
-
     from dew.data.prompts import PromptRecord
-    from dew.inference.rollouts import NativeRolloutServer
     from dew.objectives.rl.sessions import Status, Task
     from dew.objectives.rl.sources import PromptSource
 
-    lone = task(Sampling(temperature=0.0))
-    inner = Server.from_task(lone, slots=1, capacity=128)
-    server = NativeRolloutServer(inner)
+    server, ready, said = loading_as_it_draws(
+        task(Sampling(temperature=0.0)), lambda: [source.oldest_version(rollout) for rollout in rollouts],
+        capacity=128)
     source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=96)
     try:
         rollouts = source.submit(Task("both", {"prompt": (1, 2, 3), "record": PromptRecord()}), 2, version=0,
                                  key=jax.random.key(0))
-        while inner.steps < 2:
-            time.sleep(0.001)
-        server.load(lone.variables, 1)
-        assert [source.oldest_version(rollout) for rollout in rollouts] == [0, None]
+        ready.set()
         sessions = [rollout.result() for rollout in rollouts]
     finally:
+        ready.set()
         source.close()
         server.close()
+    assert said == [[0, None]]
     assert [session.status for session in sessions] == [Status.TRUNCATED] * 2
     assert [call.version for session in sessions for call in session.calls] == [0, 1]
 
-    lone = task(Sampling(temperature=0.0), 1024)
-    inner = Server.from_task(lone, slots=1, capacity=1024, chunk=2)
-    server = NativeRolloutServer(inner)
+    server, ready, said = loading_as_it_draws(
+        task(Sampling(temperature=0.0), 1024), lambda: server.drawing_version(draw), capacity=1024, chunk=2)
     try:
         draw = server.submit([1 + at % 9 for at in range(800)], 2, key=1)
-        while inner.steps < 2:
-            time.sleep(0.001)
-        server.load(lone.variables, 1)
-        assert server.drawing_version(draw) is None
+        ready.set()
         assert draw.result().version == 1
     finally:
+        ready.set()
         server.close()
+    assert said == [None]
 
 
 # --- the weights a server draws with ------------------------------------------------------------------------
@@ -840,10 +886,9 @@ def test_a_server_scores_its_draws_over_a_quantized_cache_as_its_rounding_does(c
 def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_keys(spec):
     """A server over FP8 pages on a two-device mesh types its rows' states as it starts
     (`serving_kernel.admitted_types`), tracing a prefill whose attention asks the paged selector for an H100's
-    launch under the server's mesh, its axis automatic: the template takes the step, its split walks' merge
-    priced there with no mesh in context (`launches.priced_trace`), and the states are typed as on any
-    device. The merge's launch traced under the server's mesh was refused (`sharding.per_shard`), so no such
-    server started (row 19910)."""
+    launch under the server's mesh, its axis automatic: Rime's paged decode takes the step, and the states
+    are typed as on any device. A merge's launch traced under the server's mesh was refused
+    (`sharding.per_shard`), so no such server started (row 19910)."""
     from dew.inference.serving_kernel import admitted_types
     from dew.nn.kernels import generation
 
@@ -860,7 +905,7 @@ def test_a_paged_server_on_a_mesh_types_its_rows_for_a_gpu_that_splits_their_key
                                server.progress)
     assert types == programs.types
     assert {route.kernel for route in routes
-            if route.choice is generation.Choice.PAGED_DECODE} == {"template"}, routes
+            if route.choice is generation.Choice.PAGED_DECODE} == {"rime"}, routes
 
 @pytest.mark.mesh(devices=4)
 def test_a_server_on_a_mesh_scores_its_draws_as_a_full_forward():

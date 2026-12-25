@@ -199,3 +199,101 @@ def test_a_program_rime_compiles_runs_rime_and_jax_kernels_and_refuses_xla_kerne
                                  "program")
     compiled_by_xla = selection.decided(selection.Op(choice, (mosaic, rime, xla)), "a call XLA compiles")
     assert compiled_by_xla.kernel == "mosaic"
+
+
+def test_a_call_on_rimes_plugin_reads_its_gpus_generation_and_fuses_on_rimes_gemm(monkeypatch):
+    """A call placed on Rime's plugin in a process whose default backend is another reads its GPU's
+    generation, as one on XLA's CUDA backend does; a GEMM's fused epilogue and prologue, which run in Rime's
+    grouped GEMM, and an adapter's joined product, which runs the GEMM's own selection, are taken there.
+    Where the process opened both CUDA lowerings, each platform's branch of a kernel's call chooses for its
+    own compiler, whatever the call is placed on."""
+    import jax
+    import jax.numpy as jnp
+    from jax._src import xla_bridge
+
+    from dew.nn.kernels import fused_gemm, low_rank, selection
+
+    class RimeDevice:
+        """A device of Rime's PJRT plugin for CUDA, a B200, as a call's placement reads it."""
+
+        platform = "rime_cuda"
+        compute_capability = "10.0"
+
+    with jax.default_device(RimeDevice()):
+        assert generation.device_generation() == "sm100"
+        for stage in (fused_gemm.EPILOGUE, fused_gemm.PROLOGUE):
+            assert selection.decided(stage, fused_gemm.Tiling(())).kernel == "fused"
+        adapter = low_rank.LowRankCase(quantized=False, dtype=jnp.dtype(jnp.bfloat16))
+        assert selection.decided(low_rank.LOW_RANK, adapter).kernel == "fused"
+    opened = dict.fromkeys(("cpu", "cuda", "rime_cuda"))
+    monkeypatch.setattr(xla_bridge, "backends", lambda: opened)
+    branches = generation.lowered_by_each(lambda: generation.xla_lowers())
+    assert {platform: branch() for platform, branch in branches.items()} == {"cuda": True, "rime_cuda": False}
+    with jax.default_device(RimeDevice()):
+        assert branches["cuda"]() and not generation.xla_lowers()
+
+
+def test_a_call_on_xlas_gpu_where_rimes_plugin_is_the_default_reads_its_gpus_generation(monkeypatch):
+    """A process holding both CUDA backends, Rime's plugin its default, places a call on a device of XLA's
+    CUDA backend: the call reads that GPU's generation, not its platform's name."""
+    import jax
+
+    class Client:
+        platform_version = "cuda 13.4"
+
+    class CudaDevice:
+        """An H100 of XLA's CUDA backend, as a call's placement reads it."""
+
+        platform = "gpu"
+        compute_capability = "9.0"
+        client = Client()
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "rime_cuda")
+    with jax.default_device(CudaDevice()):
+        assert generation.device_generation() == "sm90"
+
+
+def test_a_call_on_a_gpu_the_process_runs_on_reads_its_generation_whatever_the_default(monkeypatch):
+    """A process whose default backend is the host's CPU (`JAX_PLATFORMS=cpu,cuda`) places a call on a device
+    of XLA's CUDA backend that it runs on: the call reads that GPU's generation, not its platform's name."""
+    import jax
+
+    class Client:
+        platform_version = "cuda 13.4"
+        runtime_type = "stream_executor"
+
+    class CudaDevice:
+        """An H100 of XLA's CUDA backend, as a call's placement reads it."""
+
+        platform = "gpu"
+        compute_capability = "9.0"
+        client = Client()
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    with jax.default_device(CudaDevice()):
+        assert generation.device_generation() == "sm90"
+
+
+def test_an_assumption_that_rimes_plugin_compiles_lowers_none_of_xlas_kernel_languages():
+    """A step planned ahead for Rime's plugin (`assumed(..., rime=True)`) lowers for Rime's composites on its
+    generation's GPU, and none of XLA's kernel languages, which an assumption for XLA lowers."""
+    with generation.assumed("sm100"):
+        assert generation.xla_lowers() and generation.lowering_platform() == "cuda"
+        assert generation.lowering_capability() == (10, 0)
+    with generation.assumed("sm100", rime=True):
+        assert not generation.xla_lowers() and generation.lowering_platform() == "rime_cuda"
+        assert generation.lowering_capability() is None and generation.rime_capability() == (10, 0)
+
+
+def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
+    """Each CUDA lowering's branch (`generation.lowered_by_each`) prices its kernels for its own compiler: a
+    price states which, so neither branch's kernels are priced and lowered afresh, and one's kept kernels are
+    not the other's."""
+    from jax._src import xla_bridge
+
+    from dew.nn.kernels import options
+
+    monkeypatch.setattr(xla_bridge, "backends", lambda: dict.fromkeys(("cpu", "cuda", "rime_cuda")))
+    branches = generation.lowered_by_each(options.price_context)
+    prices = {platform: branch() for platform, branch in branches.items()}
+    assert None not in prices.values() and prices["cuda"] != prices["rime_cuda"], prices

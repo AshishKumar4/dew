@@ -804,9 +804,10 @@ class Decide(SavedRunTask, InItsForm):
                 raise NotOneModel(f"the run in {directory} differs from {runs[0]} in its "
                                   f"{', '.join(differing)}, so their weights are not one task's to average")
         average = averaged_pinned(pinned, ema=ema)
-        task = cls._recorded(runs[0], recorded[0], average.model.build(), average.variables,
-                             Weights(average.runs[0][1], ema=False, averaged=average.runs), None)
-        task = pinned[0].formed(replace(task, variables=_served(task.model, task.variables)))
+        averaged = cls._recorded(runs[0], recorded[0], average.model.build(), average.variables,
+                                 Weights(average.runs[0][1], ema=False, averaged=average.runs), None)
+        task = pinned[0].formed(lambda: replace(
+            averaged, variables=_served(averaged.model, averaged.variables)))
         # A pass's question slots are its windows' (`pass_shapes`); the runs' widest options pad its
         # questions.
         widest = max((own.options for own in settings if own.options is not None), default=None)
@@ -1961,6 +1962,8 @@ class _DecideScoring[RequestT, PayloadT, AnswerT](
                          None)
             if isinstance(local, jax.Device):
                 mesh = jax.sharding.Mesh(np.asarray([local]), ("data",))
+        # On Rime's plugin a device refuses a pass itself: the pinned release's programs each hold a workspace
+        # its bytes in use count, which a compiled pass's own would be counted beside.
         if mesh is None or not any(
                 d.platform == "gpu" or stated_share(d) is not None for d in mesh.local_devices):
             return [text.shape.rows for text in texts], ()

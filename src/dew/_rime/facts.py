@@ -429,8 +429,8 @@ def calibrated_seconds(
 
 
 class EmittedLaunch(NamedTuple):
-    """Single typed emitted-launch record shared by `quote_emitted`, `emission.quote_launches`, `merged`,
-    and `attention_mosaic` (rows 18914, 18984)."""
+    """Single typed emitted-launch record shared by `quote_emitted` and `emission.quote_launches` (rows
+    18914, 18984)."""
 
     name: str
     work: Work
