@@ -59,7 +59,7 @@ _log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from dew.data.mixing import CorpusCounts, Left, _Frontier
-    from dew.data.pipeline import DeviceStep
+    from dew.data.pipeline import DeviceStep, Pipeline
     from dew.data.plan import DataResume, Plan
 
 
@@ -640,18 +640,18 @@ class Loading:
         workers = min(self.worker_count, sized.budget // (held + sized.buffers))
         return dataclasses.replace(self, workers=workers, sized=sized)
 
-    def tables_share(self, readers: int) -> int:
-        """The bytes of decoded tables (`dew.data.sources.files._HeldTables`) each of `readers` processes
-        reading these settings' records keeps: what the memory budget leaves past the workers' own bytes and
-        buffers where `resolved` sized them (`Sized`); else the budget, `ram_budget_mb` or half the memory
-        `host` may still take (this process's share of its host, `Host.current`), as `resolved` sizes it,
-        over the readers."""
+    def tables_share(self, pipeline: Pipeline) -> int:
+        """The bytes of decoded tables (`dew.data.sources.files._HeldTables`) each process reading
+        `pipeline`'s records by these settings keeps (`Pipeline.readers`): what the memory budget leaves past
+        the workers' own bytes and buffers where `resolved` sized them (`Sized`); else the budget,
+        `ram_budget_mb` or half the memory `host` may still take (this process's share of its host,
+        `Host.current`), as `resolved` sizes it, over the readers."""
         if self.sized is not None:
             left = self.sized.budget - self.worker_count * (self.sized.worker_bytes + self.sized.buffers)
         else:
             host = Host.current() if self.host is None else self.host
             left = host.memory // 2 if self.ram_budget_mb is None else self.ram_budget_mb * 2**20
-        return max(0, left) // max(1, readers)
+        return max(0, left) // pipeline.readers(self.worker_count)
 
     def unsized(self) -> Loading:
         """This loading for a read automatic loading sizes nothing for, a pass that is no run's training

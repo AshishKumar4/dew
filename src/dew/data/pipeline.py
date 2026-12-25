@@ -1944,6 +1944,13 @@ class Pipeline(Dataset):
         (`dew.data.Loading.kept_up`)."""
         return any(isinstance(stage, Workers) for stage in self.stages)
 
+    def readers(self, pool: int) -> int:
+        """The processes reading its records beside one another: the workers each of its chains writes
+        (`.workers(n)`) and `pool`, its loading's, where it writes none itself; else this process alone."""
+        written = sum(stage.count for chain in chains(self) for stage in chain.stages
+                      if isinstance(stage, Workers))
+        return max(1, written + (0 if self.writes_workers else pool))
+
     def _chain(self) -> Pipeline:
         return self
 
