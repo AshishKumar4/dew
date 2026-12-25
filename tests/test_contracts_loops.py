@@ -484,29 +484,51 @@ def _assert_one_function(dew_fn, draws, theirs, site: str) -> None:
         certified(index, *given)
 
 
-@pytest.mark.mesh(devices=2)
-def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
-    """With `Loop.remat` off and a rung that offloads (`RematPolicy.offload`), a loop unrolls its scan of
-    passes alone before it differentiates (`_Passes.scan`), computing what the rung that saves the residual on
-    the device does: over a cut window of experts at a skipped and a full count (check 1), over a count that
-    cuts nothing whose passes draw dropout masks, a draw after the loop from the same stream among them, and
-    under a `shard_map` whose Manual axis it checks. A B300 compiles it with no while loop of its passes, its
-    sub-blocks' own kept, and offloads."""
+def _offloading_window():
+    """A four-layer loop of a cut window over two experts, its later passes reading every read of
+    `WINDOW_READS` a layer at a time, and the rungs that save and offload its queries' projections
+    (`RematPolicy`): the window an unrolled offloaded pass scan is held on."""
     from test_loop import tiny
-
-    from dew.telemetry.instrumentation import hlo_instructions
 
     rule = dataclasses.replace(WINDOW_READS, block_size=1)
     saving, offloading = (RematPolicy(**{kind: (Residual.Q_PROJ,)}) for kind in ("save", "offload"))
     window = tiny(**{**NARROW, "num_layers": 4}, dtype="float32", mixture=Mixture(experts=2, top_k=2),
                   loop=Loop(4, layers=(1, 3), step_norm=False, backprop_steps=2, sampler="exp", rule=rule))
+    return window, saving, offloading
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
+    """With `Loop.remat` off and a rung that offloads (`RematPolicy.offload`), a loop unrolls its scan of
+    passes alone before it differentiates (`_Passes.scan`), computing what the rung that saves the residual on
+    the device does: over a cut window of experts at a skipped and a full count (check 1), and under a
+    `shard_map` whose Manual axis it checks. A B300 compiles it with no while loop of its passes, its
+    sub-blocks' own kept, and offloads. A count of its passes that cuts nothing and draws dropout masks:
+    `test_an_unrolled_offloaded_counts_dropout_draws_what_the_saving_rungs_do`."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    window, saving, offloading = _offloading_window()
     draw = _drawn(window, (4, 8))
     assert_as_exact(_each(_step(window.clone(remat=offloading), scan="scanned")),
                     dew_path(_each(_step(window.clone(remat=saving), scan="scanned"))),
                     _windows(draw, lambda place: (2, 4)[place % 2]), "an unrolled offloading window", seeds=8,
                     truth_fn=_each(_step(window.clone(dtype=jnp.float64), scan="scanned")), terms=False,
                     examples=True)
+    offloaded = window.clone(remat=offloading)
+    assert np.isfinite(np.asarray(_manual_step(offloaded, draw(0), passes=4))).all()
+    compiled = _on_a_b300(offloaded, (4, 8))
+    instructions = hlo_instructions(compiled).values()
+    whiles = [each for each in instructions if each.op == "while"]
+    assert whiles and not [each for each in whiles if any("window_passes" in at for at in each.traced)]
+    assert compiled.memory_analysis().host_temp_size_in_bytes > 0
 
+
+def test_an_unrolled_offloaded_counts_dropout_draws_what_the_saving_rungs_do():
+    """An offloading rung's unrolled scan of passes
+    (`test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu`) over a count that cuts
+    nothing, whose passes draw dropout masks, a draw after the loop from the same stream among them: its
+    logits and gradients are the saving rung's (check 1)."""
+    window, saving, offloading = _offloading_window()
     dropping = window.clone(attention_dropout_rate=0.2, mixture=None, loop=dataclasses.replace(
         window.loop, steps=3, backprop_steps=None))
 
@@ -533,13 +555,6 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
                     _windows(_drawn(dropping, (4, 8)), lambda place: place),
                     "an unrolled offloading count's dropout", seeds=8, examples=True,
                     truth_fn=as_given(jax.jit(_each(dropped(dropping.clone(dtype=jnp.float64))))))
-    offloaded = window.clone(remat=offloading)
-    assert np.isfinite(np.asarray(_manual_step(offloaded, draw(0), passes=4))).all()
-    compiled = _on_a_b300(offloaded, (4, 8))
-    instructions = hlo_instructions(compiled).values()
-    whiles = [each for each in instructions if each.op == "while"]
-    assert whiles and not [each for each in whiles if any("window_passes" in at for at in each.traced)]
-    assert compiled.memory_analysis().host_temp_size_in_bytes > 0
 
 
 LOOP_SHAPES = {
