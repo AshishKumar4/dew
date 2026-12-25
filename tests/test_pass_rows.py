@@ -83,6 +83,18 @@ def test_a_times_derivative_at_a_knot_reaches_both_knots_beside_it(read_at, step
             np.testing.assert_array_equal(cut, every, err_msg=f"knot {knot}, part {part}")
 
 
+def walked(model, variables, tokens, segments):
+    """A walk's anchor and the point `refined_point` forms halfway between its ends' offsets (a memory's
+    banks' points), as its forward over `tokens`, its documents `segments`, sows them (`REFINEMENT`)."""
+    from dew.nn.backbones.looping import refined_point
+    from dew.nn.pass_rules import bank_point
+    from dew.nn.protocols import REFINEMENT
+
+    walk = model.apply(variables, tokens, segment_ids=segments, mutable=[REFINEMENT])[1][REFINEMENT]
+    ends = (bank_point(walk[end][0]) for end in ("first", "last"))
+    return walk["anchor"][0], refined_point(*ends, jnp.full(tokens.shape, 0.5))
+
+
 DOCUMENTS = np.asarray([[1] * 5 + [2] * 7, [1] * 8 + [2] * 4], np.int32)
 """Two packed documents in each row of a draw's twelve tokens (`moved_draw`), numbered from 1."""
 
@@ -90,7 +102,7 @@ DOCUMENTS = np.asarray([[1] * 5 + [2] * 7, [1] * 8 + [2] * 4], np.int32)
 @pytest.mark.parametrize("rule, tau, segments", [
     (ResidualReads(1, TimeReads(5), adapter_rank=2), 0.5, None),
     (ResidualReads(1, TimeReads(5, anchor_shift=True), adapter_rank=2, memory_lanes=2, step_gate=True),
-     np.asarray([[0.0, 0.5, 0.75], [0.0, 0.25, 0.6]], np.float32), DOCUMENTS),
+     [[0.0, 0.5, 0.75], [0.0, 0.25, 0.6]], DOCUMENTS),
 ], ids=["a scalar time", "each document's time"])
 def test_a_refined_querys_time_derivative_outside_training_is_trainings(rule, tau, segments):
     """The public refined query outside training, its reads cut to their run, has training's derivative in
@@ -99,22 +111,19 @@ def test_a_refined_querys_time_derivative_outside_training_is_trainings(rule, ta
     running from each token's own knot, its anchor shift, step gate and memory mixed at each token's run and
     its reads at every row, documents at knots and between them; the memory update's derivative is the knot
     witness's (`test_a_times_derivative_at_a_knot_...`)."""
-    from dew.nn.backbones.looping import refined_point
-    from dew.nn.protocols import REFINEMENT
-
     model = decoder(Loop(3, step_norm=False, rule=rule))
-    times = jnp.asarray(tau)
+    # In float64 as a Python time is, so the float64 truth's weights are its own: float32 elsewhere.
+    times = np.asarray(tau, np.float64)
 
     def tangent(model, *, train: bool):
         def at(variables, tokens):
-            walk = model.apply(variables, tokens, segment_ids=segments, mutable=[REFINEMENT])[1][REFINEMENT]
-            point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.5))
+            anchor, point = walked(model, variables, tokens, segments)
 
             def field(tau):
-                return model.apply(variables, walk["anchor"][0], point, tau, tokens, segment_ids=segments,
+                return model.apply(variables, anchor, point, tau, tokens, segment_ids=segments,
                                    train=train, method="refined")
 
-            return jax.jvp(field, (times,), (jnp.ones_like(times),))[1]
+            return jax.jvp(field, (times,), (np.ones_like(times),))[1]
 
         return jax.jit(at)
 
@@ -150,19 +159,15 @@ def test_each_documents_time_reads_its_own_rows_on_rows_split_over_devices():
     the tables whole on every device, computes the query on one device (check 1)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    from dew.nn.backbones.looping import refined_point
-    from dew.nn.protocols import REFINEMENT
-
     rule = ResidualReads(1, TimeReads(5, anchor_shift=True), adapter_rank=2, memory_lanes=2, step_gate=True)
     model = decoder(Loop(3, step_norm=False, rule=rule))
-    times = np.asarray([[0.0, 0.5, 0.75], [0.0, 0.25, 0.6]], np.float32)
+    times = np.asarray([[0.0, 0.5, 0.75], [0.0, 0.25, 0.6]], np.float64)
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
 
     def query(model):
         def at(variables, tokens, times, segments):
-            walk = model.apply(variables, tokens, segment_ids=segments, mutable=[REFINEMENT])[1][REFINEMENT]
-            point = refined_point(walk["first"][0], walk["last"][0], jnp.full(tokens.shape, 0.5))
-            return model.apply(variables, walk["anchor"][0], point, times, tokens, segment_ids=segments,
+            anchor, point = walked(model, variables, tokens, segments)
+            return model.apply(variables, anchor, point, times, tokens, segment_ids=segments,
                                method="refined")
 
         return jax.jit(at)
