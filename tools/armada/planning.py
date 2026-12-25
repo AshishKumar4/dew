@@ -741,7 +741,7 @@ def cell_entries(python: str, name: str, test: str, mark: "Mark", cells: Mapping
     pool reads each once (`map_judge.pooled_units`)."""
     if not cells:
         return []
-    most = target * ci.costs.SITE_TARGETS if ceiling is None else min(target * ci.costs.SITE_TARGETS, ceiling)
+    most = ci.costs.site_most(target, ceiling)
     share = None if cost is None else dataclasses.replace(
         cost, unit=cost.unit / len(cells), cold=None if cost.cold is None else cost.cold / len(cells),
         spans=tuple((start, stop, rate / len(cells)) for start, stop, rate in cost.spans))
