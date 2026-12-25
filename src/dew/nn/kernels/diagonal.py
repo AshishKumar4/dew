@@ -140,7 +140,7 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
     """`diagonal_scan` on Rime's walk, its reverse Rime's backward walk (`rime.diagonal_scan_bwd`) from the
     forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
     `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
-    (`rows_dispatch.diagonal_span`). A decay a group's gradient is its channels' shares summed."""
+    (`rows_dispatch.diagonal_span`). The walk sums each decay's gradient over its group's channels."""
 
     def value(x, g, state, starts):
         return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])
@@ -154,12 +154,9 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
         # never are).
         x, g, _, starts = operands
         dy, dfinal = cotangents
-        dx, shares, dstate = _rime_composites.diagonal_scan_bwd(
+        formed = _rime_composites.diagonal_scan_bwd(
             x, g, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32), starts,
             span_tokens=span_tokens)
-        group = x.shape[-1] // g.shape[-1]
-        dg = shares if group == 1 else jnp.sum(shares.astype(jnp.float32).reshape(*g.shape, group), axis=-1)
-        formed = (dx, dg.astype(g.dtype), dstate)
         return tuple(formed[index] for index in live)
 
     def portable(x, g, state, starts):
