@@ -533,10 +533,10 @@ class Completed:
 class Regrouping:
     """A strategy whose decode reparents its rows (`DecodeOps.reindex`: a beam's branches), `width` rows
     a prompt, each row writing its next token alone between two regroupings. `generate` decodes it over
-    its model's layout as `dew.nn.kv_cache.regrouped_layout` lays it: a pool split among groups unpaged,
-    an undivided one keeping its pages, sized for the search, where a regrouped row shares its parent's
-    written pages (`dew.nn.kv_cache.gather_cache_rows`). `Beam` is such; your own strategy that regroups
-    its rows inherits it."""
+    its model's layout as `dew.nn.kv_cache.regrouped_layout` lays it, a paged pool sized for the search,
+    where a regrouped row shares its parent's written pages (`dew.nn.kv_cache.gather_cache_rows`). `Beam`
+    is such; your own strategy that regroups its rows inherits it. A row's parent is one of its own
+    prompt's rows: another prompt's is refused as the draws are read."""
 
     width: int
     """The rows each prompt's search holds, which a regrouping strategy states (`Beam`'s field)."""
