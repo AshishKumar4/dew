@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from dew.nn.kernels import formats, gemm, generation
+from dew.nn.kernels.templates.hooks import Hook
 
 
 def _exact(seed: int, shape: tuple[int, ...], *, exponents=(0, 1, 2)) -> np.ndarray:
@@ -93,6 +94,28 @@ def test_an_mx_product_of_gathered_rows_and_its_kernel_gradient_run_rimes_block_
                                                 generation.Choice.MXFP8)
     assert kernels == {"rime"}, kernels
     np.testing.assert_array_equal(on_rime, on_xla)
+
+
+def test_an_mx_kernel_gradients_epilogue_takes_its_launchs_sums_and_its_route_says_why():
+    """An MX kernel gradient through an epilogue on a B200 (row 20287): Rime's kernel gradient takes no
+    program, so XLA's epilogue takes its launch's fp32 sums (`rime_sums`), its route naming the preferred
+    launch and why it did not run (`program`); the decoded operands' own product, doubled."""
+    rows, depth, width = 256, 256, 256
+    blocks = jnp.asarray([1, 1], jnp.int32)
+    tokens = formats.MxFp8.quantized(jnp.asarray(_exact(11, (rows, depth))), transpose=True)
+    cotangent = formats.MxFp8.quantized(jnp.asarray(_exact(12, (rows, width))), transpose=True)
+
+    def kernel_gradient(tokens, cotangent):
+        return gemm.block_scaled_gradient(tokens, cotangent, blocks, gemm.MXFP8, decoded=jnp.float32,
+                                          epilogue=Hook(lambda summed: 2 * summed))
+
+    with generation.assumed("sm100"), generation.routes() as routes:
+        on_rime = jax.jit(kernel_gradient)(tokens, cotangent)
+    with generation.assumed("sm100"), generation.chosen(mxfp8="xla"):
+        on_xla = jax.jit(kernel_gradient)(tokens, cotangent)
+    (route,) = (route for route in routes if route.choice is generation.Choice.MXFP8)
+    assert (route.kernel, route.preferred, route.refusal.code) == ("rime_sums", "rime", "program"), route
+    np.testing.assert_array_equal(np.asarray(on_rime), np.asarray(on_xla))
 
 
 def test_an_nvfp4_block_product_runs_rimes_block_scaled_launch_its_tensor_scales_its_own():

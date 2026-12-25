@@ -1262,17 +1262,24 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
 @dataclasses.dataclass(frozen=True)
 class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): why Rime's
-    GEMMs do not take its launch (`declined`, asked once and only where its selector weighs them: no Rime
-    lowering, no target naming Rime's GPU, or their planner's verdicts at its operands), None where they
-    take it; and why Rime's element programs do not say its epilogue (`untranslated`, `_scaled_program`),
-    None where they do or it has none."""
+    GEMMs do not take its launch (`declined`, its epilogue's program in it, asked once and only where its
+    selector weighs them: no Rime lowering, no target naming Rime's GPU, or their planner's verdicts at its
+    operands), None where they take it; why Rime's element programs do not say its epilogue (`untranslated`,
+    `_scaled_program`), None where they do or it has none; and why Rime's GEMMs do not take the launch storing
+    its fp32 sums for XLA's epilogue (`summed`, `STEP_SCALED_SUMS`'s), None where that launch is `declined`'s,
+    no program in it."""
 
     declined: Callable[[], str | None]
     untranslated: str | None = None
+    summed: Callable[[], str | None] | None = None
 
     @functools.cached_property
     def refusal(self) -> str | None:
         return self.declined()
+
+    @functools.cached_property
+    def summed_refusal(self) -> str | None:
+        return self.refusal if self.summed is None else self.summed()
 
 
 def _rime_declined(launch: Callable, *operands) -> Callable[[], str | None]:
@@ -1283,13 +1290,18 @@ def _rime_declined(launch: Callable, *operands) -> Callable[[], str | None]:
     return functools.partial(rime.declined_here, launch, *operands)
 
 
-def _rime_takes(product: str, kind: str = 'capability') -> selection.Requirement[ScaledCase]:
-    """A scaled selector's Rime kernel's one requirement: Rime's GEMMs take the launch (`ScaledCase`), its
-    refusal naming the `product` and Rime's reason; `kind`, `selection.Requirement`'s (a 'handoff' passes a
-    call naming Rime on to the op's next kernel, a 'capability' refuses it)."""
+def _rime_takes(product: str, kind: str = 'capability', *, summed: bool = False
+                ) -> selection.Requirement[ScaledCase]:
+    """A scaled selector's Rime kernel's requirement: Rime's GEMMs take its launch (`ScaledCase.refusal`, or
+    the launch storing the fp32 sums where `summed`, `ScaledCase.summed_refusal`), its refusal naming the
+    `product` and Rime's reason; `kind`, `selection.Requirement`'s (a 'handoff' passes a call naming Rime on
+    to the op's next kernel, a 'capability' refuses it)."""
+    def refusal(case: ScaledCase) -> str | None:
+        return case.summed_refusal if summed else case.refusal
+
     return selection.Requirement[ScaledCase](
-        'rime', lambda case: case.refusal is None,
-        lambda case: f"Rime's GEMMs do not take {product} here: {case.refusal}", generation.INHERENT,
+        'rime', lambda case: refusal(case) is None,
+        lambda case: f"Rime's GEMMs do not take {product} here: {refusal(case)}", generation.INHERENT,
         kind=kind)
 
 
@@ -1301,18 +1313,27 @@ _PROGRAM_SAID = selection.Requirement[ScaledCase](
 the launch stores its fp32 sums for XLA's epilogue (`STEP_SCALED_SUMS`, a handoff)."""
 
 
-def _scaled_kernels(product: str, kind: str = 'capability') -> tuple[selection.Kernel[ScaledCase], ...]:
-    """A scaled selector's kernels, in order: Rime's launch, its epilogue in it (`STEP_SCALED`); Rime's launch
-    storing its fp32 sums, XLA's epilogue on them (`STEP_SCALED_SUMS`); XLA's product. `product` and `kind`
-    are its launches' requirement's (`_rime_takes`)."""
-    takes = _rime_takes(product, kind)
-    return (selection.Kernel[ScaledCase]('rime', (takes, _PROGRAM_SAID), rime=True),
-            selection.Kernel[ScaledCase]('rime_sums', (takes,), rime=True),
-            selection.Kernel('xla', (), generic=True, portable=True))
+def _scaled_op(choice: generation.Choice, product: str, kind: str = 'capability') -> selection.Op[ScaledCase]:
+    """A scaled selector: its kernels, in order, Rime's launch, its epilogue in it (`STEP_SCALED`); Rime's
+    launch storing its fp32 sums, XLA's epilogue on them (`STEP_SCALED_SUMS`); XLA's product. `product` and
+    `kind` are its launches' requirement's (`_rime_takes`). It prefers the first, so a call its epilogue hands
+    to the second, or that XLA takes, reports why in its route (`_launch_first`)."""
+    kernels = (
+        selection.Kernel[ScaledCase]('rime', (_rime_takes(product, kind), _PROGRAM_SAID), rime=True),
+        selection.Kernel[ScaledCase]('rime_sums', (_rime_takes(product, kind, summed=True),), rime=True),
+        selection.Kernel('xla', (), generic=True, portable=True))
+    return selection.Op(choice, kernels, _launch_first)
 
 
-BLOCKWISE_FP8: selection.Op[ScaledCase] = selection.Op(
-    generation.Choice.BLOCKWISE_FP8, _scaled_kernels("a blockwise FP8 product"))
+def _launch_first(case: ScaledCase) -> str:
+    """A scaled selector's preference (`_scaled_op`): Rime's launch with its epilogue in it (`STEP_SCALED`),
+    whose refusal the route of a call another kernel takes then states (`selection.select`)."""
+    del case
+    return STEP_SCALED.name
+
+
+BLOCKWISE_FP8: selection.Op[ScaledCase] = _scaled_op(generation.Choice.BLOCKWISE_FP8,
+                                                     "a blockwise FP8 product")
 """A blockwise-scaled FP8 product's selector (`blockwise_fp8_product`, its kernel gradient, an epilogue's
 several outputs): Rime's step-scaled grouped GEMMs (`STEP_SCALED`: `rime.grouped_gmm`'s and
 `rime.grouped_tgmm`'s `step_scales_1x128`, each 128-deep step's fp32 partial scaled before it is added)
@@ -1341,10 +1362,21 @@ def _rime_scaled(route: generation.Route) -> bool:
     return route.kernel in (STEP_SCALED.name, STEP_SCALED_SUMS.name)
 
 
+def _no_sides(sides: tuple) -> tuple:
+    """The sides a launch with no epilogue program reads: none."""
+    del sides
+    return ()
+
+
+NO_PROGRAM: tuple[None, Callable[[tuple], tuple]] = (None, _no_sides)
+"""A scaled launch's epilogue program and its sides' reads (`_scaled_program`'s) where it stores its fp32
+sums: none."""
+
+
 def _summed_on(route: generation.Route, program: str | None, read: Callable) -> tuple[str | None, Callable]:
     """A scaled launch's epilogue program and its sides' reads on `route` (`_scaled_program`'s): none where
     the route stores its fp32 sums for XLA's epilogue (`STEP_SCALED_SUMS`)."""
-    return (None, lambda sides: ()) if route.kernel == STEP_SCALED_SUMS.name else (program, read)
+    return NO_PROGRAM if route.kernel == STEP_SCALED_SUMS.name else (program, read)
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
@@ -1360,13 +1392,13 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     from dew.nn.kernels import grouped_matmul
 
     if epilogue is None:
-        return None, lambda sides: (), None
+        return *NO_PROGRAM, None
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
                   out_forms=out_forms)
     try:
         program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
     except rime_hooks.Untranslatable as untranslatable:
-        return None, lambda sides: (), str(untranslatable)
+        return *NO_PROGRAM, str(untranslatable)
     return program, functools.partial(grouped_matmul.read_sides, hooks, 'epilogue', dtype=jnp.float32), None
 
 
@@ -1428,15 +1460,19 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
     per = kernel.shape[1] // column_scales.shape[-1]
 
-    def launch(lhs, kernel, sizes, row_scales, column_scales, *sides):
-        from dew._rime import composites as rime
+    def launched(program, read):
+        def launch(lhs, kernel, sizes, row_scales, column_scales, *sides):
+            from dew._rime import composites as rime
 
-        # Rime reads a scale a column (`[groups, depth / 128, width]`): a weight block's, each of its columns.
-        columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
-        made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
-                                columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
-                                output_dtype=_scaled_stored(program, epilogue, dtypes), hook=program)
-        return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
+            # Rime reads a scale a column (`[groups, depth / 128, width]`): a weight block's, each of its
+            # columns.
+            columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
+            made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
+                                    columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
+                                    output_dtype=_scaled_stored(program, epilogue, dtypes), hook=program)
+            return _scaled_outputs(made, sides, epilogue, program, dtypes, out_forms)
+
+        return launch
 
     def portable(lhs, kernel, sizes, row_scales, column_scales, *sides):
         # Each product of two FP8 values is exact in bfloat16's range and in fp32.
@@ -1446,11 +1482,12 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         return _finished(summed, sides, epilogue, dtypes, out_forms)
 
     operands = (lhs, kernel, group_sizes, row_scales, column_scales, *sides)
-    case = ScaledCase(_rime_declined(launch, *_abstract(*operands)), untranslated)
+    abstract = _abstract(*operands)
+    case = ScaledCase(_rime_declined(launched(program, read), *abstract), untranslated,
+                      None if program is None else _rime_declined(launched(*NO_PROGRAM), *abstract))
     route = selection.select(BLOCKWISE_FP8, case)
-    # The launch's epilogue as its route has it, which `launch` reads when it runs: its program, or XLA's.
-    program, read = _summed_on(route, program, read)
-    return _scaled_run(route, launch, portable, *operands)
+    # The launch its route runs: its epilogue's program in it, or its fp32 sums for XLA's epilogue.
+    return _scaled_run(route, launched(*_summed_on(route, program, read)), portable, *operands)
 
 
 def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes: tuple,
@@ -1515,20 +1552,13 @@ def _blocks_summed(lhs_t, rhs_t, group_blocks, row_scales, column_scales) -> jax
     return jax.lax.fori_loop(0, blocks, block, jnp.zeros((groups, depth, width), jnp.float32))
 
 
-def _block_scaled_op(choice: generation.Choice, product: str, *, kind: str = 'capability'
-                     ) -> selection.Op[ScaledCase]:
-    """A block-scaled product's selector (`ScaledPlan`): Rime's GEMMs scaling each block in the instruction
-    (`block_scaled_mxfp8`, `block_scaled_nvfp4`: Blackwell's block-scaled tensor cores) wherever their
-    planner takes the launch, tried first as any call's; else the decoded operands' product in XLA.
-    `product` names the format in its refusal; `kind`, its requirement's (`_rime_takes`)."""
-    return selection.Op(choice, _scaled_kernels(product, kind), None)
+MXFP8 = _scaled_op(generation.Choice.MXFP8, "an MX product")
+"""An MX product's selector (`mxfp8_product`, `ScaledPlan`, `_scaled_op`): Rime's GEMMs scaling each block in
+the instruction (`block_scaled_mxfp8`: Blackwell's block-scaled tensor cores) wherever their planner takes the
+launch; else the decoded operands' product in XLA."""
 
-
-MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
-"""An MX product's selector (`mxfp8_product`, `_block_scaled_op`)."""
-
-BLOCKWISE_MX = _block_scaled_op(generation.Choice.BLOCKWISE_FP8, "a blockwise FP8 product's MX form",
-                                kind='handoff')
+BLOCKWISE_MX = _scaled_op(generation.Choice.BLOCKWISE_FP8, "a blockwise FP8 product's MX form",
+                          kind='handoff')
 """The blockwise FP8 recipe's products on Blackwell's block-scaled tensor cores (`projections.as_mx`: each
 power-of-two block scale its 32-deep blocks' E8M0), its choice and routes the recipe's own (`BLOCKWISE_FP8`):
 named or pinned as the recipe is, the step-scaled product's selector deciding wherever Rime takes no MX
@@ -1606,7 +1636,9 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
         return marked(Protected(), decoded_product)
 
     abstract = (*_abstract(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks), *_abstract(*sides))
-    case = ScaledCase(_rime_declined(launched(lhs, rhs), *abstract))
+    # A kernel gradient's launch takes no program (row 20075): its epilogue XLA's on its fp32 sums.
+    untranslated = None if epilogue.fn is None else "a kernel gradient's epilogue"
+    case = ScaledCase(_rime_declined(launched(lhs, rhs), *abstract), untranslated)
     route = selection.decided(op, case)
 
     def run(lhs, rhs, group_blocks, *values):
@@ -1683,7 +1715,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
     mode = _scale_mode(lhs.codes)
 
-    def launched(lhs, matrices):
+    def launched(lhs, matrices, program, read):
         def launch(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
             from dew._rime import composites as rime
 
@@ -1716,10 +1748,11 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
 
     abstract = _abstract(lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
                          *sides)
-    case = ScaledCase(_rime_declined(launched(lhs, matrices), *abstract), untranslated)
+    summed = None if program is None else _rime_declined(launched(lhs, matrices, *NO_PROGRAM), *abstract)
+    case = ScaledCase(_rime_declined(launched(lhs, matrices, program, read), *abstract), untranslated, summed)
     route = selection.decided(op, case)
-    # The launch's epilogue as its route has it, which `launch` reads when it runs: its program, or XLA's.
-    program, read = _summed_on(route, program, read)
+    # The launch its route runs: its epilogue's program in it, or its fp32 sums for XLA's epilogue.
+    ran = _summed_on(route, program, read)
 
     def run(lhs, matrices, group_blocks, *sides):
         if tensor_scaled:
@@ -1735,14 +1768,15 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
                 sides = sides[:-1]
             sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
         operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-        return _scaled_run(generation.published(route), launched(lhs, matrices), portable(lhs, matrices),
-                           *operands)
+        return _scaled_run(generation.published(route), launched(lhs, matrices, *ran),
+                           portable(lhs, matrices), *operands)
 
     return ScaledPlan(route, (lhs, matrices, group_blocks, *tiles), run)
 
 
-NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
-"""An NVFP4 block product's selector (`nvfp4_block_product`, `_block_scaled_op`)."""
+NVFP4_BLOCK_OP = _scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
+"""An NVFP4 block product's selector (`nvfp4_block_product`, `_scaled_op`), as `MXFP8`'s
+(`block_scaled_nvfp4`)."""
 
 
 def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *, out_dtype,

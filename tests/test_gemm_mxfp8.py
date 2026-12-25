@@ -907,7 +907,8 @@ def _dense_chain(rows, gate, up, down):
 def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     """A B200's dense MX chain (a gated MLP's), lowered: its rows' and its three matrices' scales written in
     the template's tiles by their quantizations, so the one scale laid out apart is the hidden activation's,
-    which the up product's epilogue stores in rows, in XLA on the launch's fp32 sums (`rime_sums`)."""
+    which the up product's epilogue stores in rows, in XLA on the launch's fp32 sums (`rime_sums`, row 20286:
+    its route states the preferred launch's refusal)."""
     rng = np.random.default_rng(43)
     rows, gate, up, down = (jnp.asarray(rng.standard_normal(shape) * 0.1, jnp.bfloat16)
                             for shape in ((512, 256), (256, 512), (256, 512), (512, 256)))
@@ -916,7 +917,11 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
           generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
         lowered = jax.jit(_dense_chain).lower(*specs)
-    assert {r.kernel for r in routes if r.choice == generation.Choice.MXFP8} == {"rime", "rime_sums"}, routes
+    taken = [r for r in routes if r.choice == generation.Choice.MXFP8]
+    assert {r.kernel for r in taken} == {"rime", "rime_sums"}, routes
+    # Unforced, the quantizing epilogue's launch names the launch it preferred and why that did not run.
+    summed = [(r.preferred, r.refusal and r.refusal.code) for r in taken if r.kernel == "rime_sums"]
+    assert set(summed) == {("rime", "program")}, routes
     # Every scale a swizzle moves is one of the hidden activation's 512 x 16, none of the rows' or a matrix's
     # 4096 (512 x 8, 256 x 16).
     moved = [int(np.prod(operands[0][0])) for operands in _scale_swizzles(lowered)]
