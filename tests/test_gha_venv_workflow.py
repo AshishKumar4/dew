@@ -318,12 +318,13 @@ def test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_beca
 
 
 def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next(tmp_path: Path) -> None:
-    """A CPU class's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
+    """A target's kept programs (tools/armada/compiled.py) are laid as JAX reads them, and gain those
     each runner's green bundles added and its algebra's derivations, by the steps that leave and fetch them,
     each bundle's own archive: not a red one's between them, though the packing before it was cut short (row
     19754), a host's own readings nor a program a killed test left cut short; past their size they lose
     first what no shard has read or written for longest: a program an older train compiled and this one read
-    outlives a later one nobody read."""
+    outlives a later one nobody read. The step that names a runner's target names it by what its tests compile
+    for: alike each time, and apart where that is another instruction set."""
     compiled = load("compiled", "tools/armada")
     kept, day = tmp_path / ".cache/dew-programs", 86_400 * 10**9
     program = bytes(range(256))
@@ -381,6 +382,13 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         (left := tmp_path / f"left/{number}").mkdir(parents=True)
         for archive in glob.glob(uploading["with"]["path"].replace("${{ runner.temp }}", str(work))):
             shutil.copy(archive, left)
+    [naming] = [step["run"] for step in running["steps"] if step.get("id") == "compiled-for"]
+    for name in ("src", "tests"):
+        (work / name).symlink_to(ROOT / name)
+    for isa in ("AVX2", "AVX2", "AVX"):
+        ran(naming, work, GITHUB_OUTPUT=str(work / "named"), XLA_FLAGS=f"--xla_cpu_max_isa={isa}")
+    first, again, narrower = (work / "named").read_text().split()
+    assert first == again != narrower
     whole = 4 * len(program) + len(b"form")
     ran(joining, tmp_path, KEPT_BYTES=str(whole))
     assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}
@@ -413,7 +421,7 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
     """A landed commit's programs are all those its shards left under its whole name, in every run of it,
     stopped or not, as a train takes a stopped run's finished shards (row 19712): never one's that only
     bears its title, another branch's workflow, another account's, another commit's of the same first nine
-    digits (row 19604); and never one that has expired. Once kept they replace their class's caches of
+    digits (row 19604); and never one that has expired. Once kept they replace their target's caches of
     earlier landings and never a later landing's, after which an older one's job adds nothing (row
     19605)."""
     compiled, world, deleted = load("compiled", "tools/armada"), tmp_path / "world.json", tmp_path / "deleted"
@@ -452,7 +460,7 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
 
     def found() -> dict[str, list[str]]:
         [line] = said("find")
-        return {each["class"]: each["archives"].split() for each in json.loads(line.partition("=")[2])}
+        return {each["target"]: each["archives"].split() for each in json.loads(line.partition("=")[2])}
 
     told(kept)
     assert found() == {"A-1": ["21", "40", "41"], "B": ["42"]}
