@@ -1519,12 +1519,10 @@ class Objective(ABC, Generic[Loss, Effects]):
         return {**self.tower_axes(), **boxed_axes(drawn)}
 
     def boxes(self) -> contextlib.AbstractContextManager[None]:
-        """Its modules' boxes bound while the block runs (`sharding.boxed`): their axes, and the dispatch each
-        expert bank's mixture states (`sharding.ExpertBox`) off the draw `parameter_axes` reads (row 4260),
-        which decides with its placement whether a step exchanges its rows (`expert_routes.exchange_axes`, row
-        19577)."""
-        axes = self.parameter_axes  # Its draw records the banks' dispatches (`_drawn_dispatches`) beside.
-        return boxed(axes, self.__dict__.get("_drawn_dispatches", {}))
+        """Its modules' boxes bound while the block runs (`sharding.boxed`): their axes and each expert bank's
+        stated dispatch (`sharding.ExpertBox`, `expert_routes.exchange_axes`), off the draw `parameter_axes`
+        reads, which records the banks' dispatches beside its axes (`_drawn_dispatches`)."""
+        return boxed(self.parameter_axes, self.__dict__.get("_drawn_dispatches", {}))
 
     def tower_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the frozen towers this objective holds beside its draw were drawn in, by their paths in
