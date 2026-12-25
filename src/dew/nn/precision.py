@@ -955,13 +955,18 @@ def _parameter_blocked(product: Callable[..., jax.Array], preferred_element_type
     19758); positions an Explicit axis splits are each device's own blocks, summed over the devices
     (`shard_map`, `psum`), but over an axis the kernel is `reduced` on (a gathered weight's,
     `Loop(gathered='sharded')`): there each device's sum is left its partial, typed `unreduced` as JAX types
-    a reduced operand's cotangent, which the gather's transpose sums (row 19781). Chosen by the platform a
-    program lowers for, an accelerator's the plain product, its program a `dot_general` to every reader of it
-    (flops, the fuser, GEMM routing): the CPU's choice stages the transpose's one equation there, its blocks
-    traced by a CPU's lowering alone (row 19737; row 19735: a context of no tokens). None where the product is
-    no such kernel's: another contraction, a parameter on the left, an operand of partial sums
-    (`holds_partial`)."""
-    if parameter != 1 or _cache.INLINE_DEFAULT.value or not _float32_products(*operands):
+    a reduced operand's cotangent, which the gather's transpose sums (row 19781). A CPU's trace, which may
+    lower for another platform (`TRACED_MARKED`), chooses by the platform a program lowers for, an
+    accelerator's the plain product, its program a `dot_general` to every reader of it (flops, the fuser,
+    GEMM routing), its blocks traced by a CPU's lowering alone (row 19735: a context of no tokens). None where
+    the call's code is chosen for an accelerator (`generation.backend`), whose trace then stages no CPU arm
+    of a layer's product nor its derivative (row 19737: an accelerator's fit staged both arms of each
+    projection), or where the product is no such kernel's: another contraction, a parameter on the left, an
+    operand of partial sums (`holds_partial`)."""
+    from dew.nn.kernels.generation import backend
+
+    if (parameter != 1 or _cache.INLINE_DEFAULT.value or backend() != "cpu"
+            or not _float32_products(*operands)):
         return None
     if (key := _contraction(product, preferred_element_type)) is None or key[0] is not jax.lax.dot_general:
         return None

@@ -28,6 +28,7 @@ from dew.nn.blocks import table_rows
 from dew.nn.dense import Dense
 from dew.nn.kernels import formats, gemm, generation, low_rank, projections, router
 from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
+from dew.nn.programs import equations
 from dew.nn.sharding import gathered_over, gathered_whole
 from dew.quantization import packed_values
 
@@ -657,7 +658,8 @@ def test_a_cpu_sum_of_products_holds_every_order(monkeypatch, wide):
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("placement", ["no positions", "columns", "features", "positions", "stated output",
-                                       "gathered kernel", "named precision", "configured precision"])
+                                       "gathered kernel", "named precision", "configured precision",
+                                       "an accelerator's trace"])
 def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, placement):
     """A layer's kernel gradient on a CPU (`float32_dot_general`, `precision.positions_dot_p`): over a
     context of no positions, zeros, where the blocks sliced an empty axis as they traced (row 19735); with the
@@ -672,7 +674,9 @@ def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, pl
     shard (row 19781: a reduced kernel kept XLA:CPU's host-sized sum); its
     tangent (forward over reverse) at a precision the layer names (`highest`); and the gradient
     at the precision the run configured where it was traced (F16_F16_F32, its operands rounded to fp16),
-    lowered past the setting, where the CPU's blocks read the setting as they lowered."""
+    lowered past the setting, where the CPU's blocks read the setting as they lowered. A trace for an
+    accelerator stages the plain product's transpose alone, no CPU's blocks beside it (row 19737: an
+    accelerator's fit staged both arms of each projection)."""
     monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
     positions = 0 if placement == "no positions" else 80
     lhs, rhs, cotangent = normal_draw(7350, (4, positions, 16), (16, 6), (4, positions, 6))
@@ -684,6 +688,14 @@ def test_a_kernel_gradient_sums_each_devices_positions_in_blocks(monkeypatch, pl
         return pulled(cotangent)[1]
 
     whole = jax.jit(kernel_gradient)
+    if placement == "an accelerator's trace":
+        def staged(target: str | None) -> set:
+            with contextlib.nullcontext() if target is None else generation.assumed(target):
+                traced = jax.make_jaxpr(kernel_gradient)(lhs, rhs, cotangent)
+            return {eqn.primitive for eqn in equations(traced.jaxpr)}
+        assert precision.positions_dot_p in staged(None)
+        assert precision.positions_dot_p not in staged("sm90")
+        return
     if placement == "no positions":
         np.testing.assert_array_equal(np.asarray(whole(lhs, rhs, cotangent)), np.zeros((16, 6), np.float32))
         return
