@@ -310,6 +310,55 @@ def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, libr
                for arrived, answered in received)
 
 
+def trained(held: str) -> tuple[Pretrained, dict]:
+    """The fixture and variables a trainer holds of it: its layers apart, stacked for their scan or banked by
+    run, or low-rank factors trained beside its base (`adapted`)."""
+    from dew.inference.banks import bank_sites, banked
+    from dew.lora import LoRA
+    from dew.nn.backbones.decoder_stages import decoding
+    from dew.nn.backbones.layer_names import scanned_store
+    from dew.nn.kernels import generation
+
+    source = Pretrained.load(FIXTURE, dtype="float32")
+    if held == "adapted":
+        rng = np.random.default_rng(0)
+        source = source.adapt(LoRA(rank=2, modules=("q_proj", "v_proj")), key=0)
+        return source, jax.tree_util.tree_map_with_path(
+            lambda path, leaf: leaf + jnp.asarray(rng.normal(scale=0.02, size=leaf.shape), leaf.dtype)
+            if "lora_" in jax.tree_util.keystr(path) else leaf, source.variables)
+    if held == "apart":
+        return source, source.variables
+    with generation.chosen(layer_scan="scanned"), decoding(source.model):
+        stacked = scanned_store(source.model, source.variables)
+        banks = banked(source.variables["params"], bank_sites(source.model, source.variables),
+                       lambda rows, path: jnp.stack(rows))
+    assert "layers_1_2" in stacked["params"]["stages"] and "layers_1_2" in banks
+    return source, stacked if held == "stacked" else {**source.variables, "params": banks}
+
+
+@pytest.mark.parametrize("held", ["apart", "stacked", "banked", "adapted"])
+def test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices(held):
+    """A push in the dtype served sends its release's tensors, each rounded once from the float32 the trainer
+    holds, however it holds them (`trained`), and leaves none of them in that dtype on the trainer's devices
+    before a tensor is read. It cast every weight there first: half a float32 model more for the length of
+    each push, and an adapted model's base and factors each rounded before their merge, itself rounded."""
+    from dew.inference.rollouts import _published
+
+    source, variables = trained(held)
+    released = source.export(variables)
+    before = jax.live_arrays()
+    pushed = _published(source, variables, jnp.dtype("bfloat16")).export()
+    others = set(map(id, before))
+    made = [each for each in jax.live_arrays() if id(each) not in others]
+    assert not [each.shape for each in made if each.dtype == jnp.bfloat16]
+    assert set(pushed) == set(released)
+    for name, tensor in released.items():
+        sent = np.asarray(pushed[name])
+        assert sent.dtype == jnp.bfloat16, name
+        np.testing.assert_array_equal(sent.view(np.uint16), np.asarray(tensor).astype(jnp.bfloat16).view(
+            np.uint16), err_msg=name)
+
+
 def test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends():
     """A push's publication is a table read as it is sent (row 4370): its listing and its chunks come
     from the tensors' specs before any tensor is read, the first chunk read before the broadcast and

@@ -82,13 +82,13 @@ class ReleaseTask:
 
 
 def release_record(settings: TaskSettings, numerics: Numerics | None, model: nn.Module, variables: Variables,
-                   kernels: tuple[tuple[str, str], ...] = ()) -> Release:
+                   kernels: tuple[tuple[str, str], ...] = (), *, written: str | None = None) -> Release:
     """The release of a run's export: its task settings, its numerics, the dtype its model computes in
     (`computed_in`), how it rounds (`rounding`), the cache it holds (`capacity`) and the kernels its run
-    pinned (`kernels`); the parameters' own dtypes are the export's."""
+    pinned (`kernels`); the parameters' own dtypes are the export's (`written`, where it casts them)."""
     from dew.interop.release_record import Release
 
-    dtypes = ReleaseDtypes(computed_in(numerics, model, variables))
+    dtypes = ReleaseDtypes(computed_in(numerics, model, variables, written=written))
     return Release(task=ReleaseTask(settings, numerics, dtypes, rounding(model), capacity(model),
                                     dict(kernels) or None).record())
 
@@ -126,17 +126,19 @@ def with_rounding[M: nn.Module](model: M, rounds: Mapping[str, bool]) -> M:
     return dataclasses.replace(model, **rounds) if rounds else model
 
 
-def computed_in(numerics: Numerics | None, model: nn.Module, variables: Variables) -> DtypeName:
+def computed_in(numerics: Numerics | None, model: nn.Module, variables: Variables, *,
+                written: str | None = None) -> DtypeName:
     """The dtype a released model computes in, by name: the one the model states (`ComputesIn`), else its
     numerics' compute where its task traces under them (a run's precision, which a model stating no dtype
-    of its own computes under), else its parameters' (`variables`), which a module stating none computes
-    in. Every export's release states it, so its load computes as its run did (`load_settings`)."""
+    of its own computes under), else its parameters' (`variables`, or the dtype `written` a release casts them
+    to), which a module stating none computes in. Every export's release states it, so its load computes as
+    its run did (`load_settings`)."""
     stated = model.dtype if isinstance(model, ComputesIn) else None
     if stated is not None:
         return dtype_name(stated)
     if numerics is not None:
         return dtype_name(numerics.dtypes.compute)
-    return dtype_name(computes_in(None, unboxed(variables).get("params", {})))
+    return dtype_name(computes_in(written, unboxed(variables).get("params", {})))
 
 
 def released(directory: Path) -> ReleaseTask:

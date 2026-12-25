@@ -917,15 +917,11 @@ class PackedDecode:
         """The parameter's last axis in runs of `widths` (a packed projection's members,
         `dew.nn.projections.unpacked`), each decoded as it is read, the leaf's one decode shared between
         them while it is the last one made (`memo`)."""
-        from dew.nn.backbones.layer_names import Deferred
-
         if not widths or min(widths) < 1 or sum(widths) != self.shape[-1]:
             raise ValueError(f"members {list(widths)} do not partition an axis of {self.shape[-1]}")
         starts = np.cumsum([0, *widths[:-1]])
-        return [Deferred((*self.shape[:-1], width), self.dtype,
-                         functools.partial(lambda start, width: np.asarray(self)[..., start:start + width],
-                                           int(start), int(width)))
-                for start, width in zip(starts, widths, strict=True)]
+        return [self[..., int(start):int(start) + int(width)] for start, width in zip(
+            starts, widths, strict=True)]
 
     def _rows(self) -> tuple[tuple[int, ...], tuple]:
         """Its index split in two: the leading integers that pick a row of the leaf's leading (stacked)

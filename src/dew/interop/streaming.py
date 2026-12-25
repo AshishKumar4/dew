@@ -23,12 +23,15 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.typing import DTypeLike
 
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
+from dew.batch import Variables
 from dew.collective import read_home
 from dew.distributed.pages import evict
 from dew.interop.unread import Stored, valued
 from dew.interop.weights import swapped
+from dew.nn import host_memory
 from dew.nn.backbones.layer_names import StoredRow
 
 
@@ -139,6 +142,25 @@ def materialize(tree: LazyTree) -> LazyTree:
     return {name: (materialize(value) if isinstance(value, dict)
                    else value.read() if isinstance(value, SourceLeaf) else value)
             for name, value in tree.items()}
+
+
+def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
+    """An export's tree with each floating leaf in `dtype` (as it is where None), cast where it lies only as
+    it is read, so no device holds a second copy of the model (`StoredRow`, of a leaf its whole; `Deferred`).
+    A packed leaf decodes as it does, exactly, which its source's format encodes back
+    (`dew.quantization.deferred_packed`)."""
+    from dew.quantization import PackedDecode
+
+    if dtype is None:
+        return values
+    asked = jax.dtypes.canonicalize_dtype(dtype)
+
+    def cast(leaf):
+        packed = isinstance(leaf.bank if isinstance(leaf, StoredRow) else leaf, PackedDecode)
+        if packed or leaf.dtype == asked or not jnp.issubdtype(leaf.dtype, jnp.floating):
+            return leaf
+        return StoredRow(leaf, (), asked) if isinstance(leaf, jax.Array | np.ndarray) else leaf.astype(asked)
+    return jax.tree.map(cast, values)
 
 
 @runtime_checkable
@@ -272,9 +294,11 @@ class WeightLayout:
         # A single transposed bfloat16 kernel copies at 0.15 GiB/s on the RTX 3090 box's CPU;
         # transposing on its device before the contiguous host copy reaches several GiB/s. Only a leaf
         # already on a device: a host leaf (an export gathered home) transposes where it is, never copied
-        # to the accelerator and back, which would need it to fit there.
+        # to the accelerator and back, which would need it to fit there. So does a row of a host's bank.
+        held = leaves[0].bank if isinstance(leaves[0], StoredRow) else leaves[0]
         device_transpose = (len(leaves) == 1 and self.transpose is not None
-                            and isinstance(leaves[0], jax.Array)
+                            and isinstance(held, jax.Array)
+                            and (held is leaves[0] or not host_memory.on_host(held))
                             and jax.dtypes.canonicalize_dtype(leaves[0].dtype) == leaves[0].dtype)
         value = np.ascontiguousarray(read_home(self._source(leaves, on_host=not device_transpose)))
         value = value.reshape(self.shape)
