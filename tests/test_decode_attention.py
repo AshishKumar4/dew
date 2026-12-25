@@ -167,7 +167,7 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
     """A decode step the decode kernel takes no launch of falls back whole: one of reference-only softmax or
     precision options, and one on fp32 heads, whose launch reads neither key starts nor values within the
     keys (each raised as it was traced, on a GPU whose fp32 decodes are Rime's)."""
-    from dew.nn.attention import KeyColumns
+    from dew.nn.attention import KeyColumns, resolve_implementation
     from dew.nn.kernels.generation import assumed
 
     lengths, starts = jnp.asarray([2, 40, 64], jnp.int32), jnp.asarray([1, 8, 0], jnp.int32)
@@ -194,6 +194,11 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
 
         assert_as_exact(by_lengths, by_mask, draw, f"a decode of whole fallback ({label})", seeds=8,
                         truth_fn=functools.partial(by_mask, opts={}, implementation="reference"))
+    # The same fp32 heads by their lengths alone, each value an operand of its own, are that kernel's.
+    query, key, value = draw(0)
+    with assumed("sm100"):
+        route = resolve_implementation("auto", query, key, value=value, key_value_seq_lengths=lengths)
+    assert route.kernel == "rime", route
 
 
 @pytest.mark.mesh(devices=2)
