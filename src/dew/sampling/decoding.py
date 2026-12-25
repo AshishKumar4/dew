@@ -1449,13 +1449,15 @@ def reads_history(transforms: Sequence[LogitsTransform], stopping: Finishing, *,
     def drawn(state: StepState, logits: jax.Array, token: jax.Array) -> tuple[jax.Array, Finish]:
         return chain(transforms)(state, logits), finish(stopping)(state, token)
 
-    def held(dtype: type, *shape: int) -> jax.ShapeDtypeStruct:
-        return jax.ShapeDtypeStruct((1, *shape), dtype)
+    def held() -> tuple[StepState, jax.Array, jax.Array]:
+        """What a step hands a policy of one row: its state, its scores and its draw."""
+        count = jnp.zeros(1, jnp.int32)
+        state = StepState(jnp.zeros((1, width), jnp.int32), jnp.zeros((1, width), bool), count,
+                          jnp.zeros(1, bool), jax.random.split(jax.random.key(0), 1),
+                          prompt_width=width // 2, budget=count)
+        return state, jnp.zeros((1, vocab), jnp.float32), count
 
-    count, keys = held(jnp.int32), jax.eval_shape(lambda: jax.random.split(jax.random.key(0), 1))
-    state = StepState(held(jnp.int32, width), held(jnp.bool_, width), count, held(jnp.bool_), keys,
-                      prompt_width=width // 2, budget=count)
-    program = jax.make_jaxpr(drawn)(state, held(jnp.float32, vocab), count).jaxpr
+    program = jax.make_jaxpr(drawn)(*jax.eval_shape(held)).jaxpr
     read = {operand for equation in program.eqns for operand in equation.invars
             if not isinstance(operand, core.Literal)}
     # The state's first two leaves are its tokens and which of them are real.
