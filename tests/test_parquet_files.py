@@ -415,3 +415,26 @@ def test_a_parquet_read_ending_inside_its_processes_table_read_waits_on_nothing(
     reading.start()
     reading.join(60)
     assert read == [5, -1]
+
+
+def test_an_ended_parquet_read_by_index_drops_its_tables_at_once(tmp_path):
+    """A read by index of a Parquet store that ends where no read holds its process's tables' lock drops its
+    tables as it ends (`files._HeldTables.retired`), not at the process's next table read (its train's
+    review: an in-process validation's tables stayed until training read again)."""
+    import gc
+
+    from dew.data.sources import files
+
+    pq.write_table(pa.table({"id": list(range(8))}), tmp_path / "part.parquet", row_group_size=4)
+    records = Files(str(tmp_path), format="parquet").records("indexed")
+    assert isinstance(records, files._ArrowRecords)
+    number = records.number
+
+    def held() -> bool:
+        return any(read == number for read, _ in files._TABLES._held)
+
+    assert int(records[5]["id"]) == 5
+    assert held()
+    del records
+    gc.collect()
+    assert not held()

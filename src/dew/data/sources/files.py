@@ -1557,9 +1557,15 @@ class _HeldTables:
             return self._held.get(key, opened)
 
     def retired(self, number: int) -> None:
-        """The read numbered `number` has ended (`_ArrowRecords`): its tables leave at the next read. Taking
-        no lock, as a collection's finalizer may run it where the lock is held."""
+        """The read numbered `number` has ended (`_ArrowRecords`): its tables leave now where the lock is
+        free, else at the next read. It never waits on the lock, as a collection's finalizer may run it where
+        the lock is held, by its own thread among others."""
         self._retired.append(number)
+        if self._lock.acquire(blocking=False):
+            try:
+                self._dropped()
+            finally:
+                self._lock.release()
 
     def _dropped(self) -> None:
         """The tables of the reads that ended (`retired`) dropped, its lock held."""
