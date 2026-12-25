@@ -1216,12 +1216,13 @@ def plain_ssd(x, dt, a, b, c, skip, state):
     return y + skip[:, None] * x, final
 
 
-@pytest.mark.parametrize("taken", ORDER_SETS)
+@pytest.mark.parametrize("taken", [name for name, held in ORDER_SETS.items() if set(held) - {*INTERPRETED_REMAT}])
 @pytest.mark.parametrize("tokens", [1, 3])
 def test_the_decode_step_holds_every_order(tokens, taken):
     """A 128-channel decode step with a skip, and a staged call's three in one launch (`recurrence.steps`),
-    against as many tokens of the recurrence, an order set a case (`ORDER_SETS`): every order in one case took
-    up to 296 s for a step and 270 to 280 s for a staged call's three (row 20282)."""
+    against as many tokens of the recurrence, an order set a case (`ORDER_SETS`, each the lane's interpreted
+    kernels take): every order in one case took up to 296 s for a step and 270 to 280 s for a staged call's
+    three (row 20282)."""
     hooks = recurrence.Hooks(decay="scalar", skip=True)
 
     def draw(seed, scale):
@@ -1248,7 +1249,7 @@ def test_the_decode_step_holds_every_order(tokens, taken):
     oracle = flattened(plain)
     label = "the decode step normal" if tokens == 1 else "a staged call's decode steps normal"
     assert_drawn_contract(flattened(stepped), draw, SCALES["normal"], label, truth_fn=oracle, plain_fn=oracle,
-                          taking=order_set(taken, INTERPRETED_REMAT), seeds=SIZED_SEEDS)
+                          taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @pytest.mark.mesh(devices=2)
