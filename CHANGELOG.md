@@ -7,6 +7,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- A profile captured under Rime's PJRT plugin says where it lacks its GPUs' kernels, and keeps as many of them
+  as one under XLA's client. It was reported whole with none at all, which reads as an idle GPU.
 - A run or release saved pinning the grouped matmul's `cutlass` kernel, or the retired `syrk` choice, loads
   as unpinned, its products taking Rime's GEMMs. Such records failed to load.
 - Dew's grouped and dense products run on Rime's GEMMs; the Mosaic GPU and routed-vector launches are gone. A

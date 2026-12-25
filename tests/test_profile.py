@@ -176,6 +176,9 @@ def test_a_capture_that_holds_less_than_its_run_says_why():
     assert missing_tracks({"/device:GPU:0": 1979}, 1, 2000) == []
     assert missing_tracks({"/device:GPU:0": 19160}, 1, -1) == []
     assert held_back(Path("absent"), {"backend": "cpu", "device_kinds": ["cpu"]}) == []
+    # A GPU under Rime's PJRT plugin expects its kernels' tracks as one under XLA's client does.
+    for backend in ("gpu", "rime_cuda"):
+        assert len(held_back(Path("absent"), {"backend": backend, "device_kinds": ["H100"]})) == 1, backend
 
 
 def a_gpu_window_past_cuptis_cap_reports_no_device_figure_its_kernels_cannot_establish(tmp_path):
