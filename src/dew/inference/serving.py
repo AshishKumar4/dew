@@ -22,7 +22,11 @@ Otherwise (`Server.mixed_refusal` says why) the prompts run as one forward at
 their own width and the decode trip as another, in one program. The prompts
 are the fewest power-of-two rows that hold them (`admission_share`) at a
 `SHAPE_BUCKETS` width capped at the capacity, so a server compiles one
-program per prompt bucket plus the decode-only one.
+program per prompt bucket plus the decode-only one. Where every layer reads
+the tokens before it from the cache alone (`Server._lane_refusal`), the
+prompts lie end to end instead, in lanes of `LEAST_PIECE` tokens, a power of
+two of them a step, one that does not fit going on in the next step: only a
+prompt's last lane is padded, however unlike the prompts are in length.
 
 `Server.from_task(task, slots=, capacity=)` builds it, so `dew.pipeline`
 stays the one way to load weights and a processor, and every request runs
@@ -105,6 +109,7 @@ from jax.typing import ArrayLike
 from dew._coordination import first_ready
 from dew._hashing import array_fingerprint
 from dew._records import JSON
+from dew._rime.rows_dispatch import target_sm
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Settled, Variables
 from dew.collective import pinned
 from dew.distributed.held_rows import HeldRows
@@ -161,8 +166,8 @@ from dew.inference.serving_rows import (
     group_spans,
     piece_end,
 )
-from dew.inference.serving_sizes import Step, StepSizes, reads_to_reach, soonest
-from dew.inference.tasks import Processor, TextGeneration, generation_budget, prepared_inputs
+from dew.inference.serving_sizes import LEAST_PIECE, Step, StepSizes, reads_to_reach, soonest
+from dew.inference.tasks import Processor, TextGeneration, generation_budget, prepared_inputs, shape_bucket
 from dew.interop.drawn import held_tables
 from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
@@ -170,8 +175,10 @@ from dew.nn.backbones.layer_names import Stacked, restaged, stacked_by_stage, st
 from dew.nn.cross_attention import CrossBlocks
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, ModelInputs, host_token_rows, mesh_of
 from dew.nn.kernels import restarts
+from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.options import shapes_of
-from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, leaf_name, row_axis
+from dew.nn.kernels.selection import forced
+from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, row_axis
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import Members, pack_projections, packed_layout
@@ -334,7 +341,7 @@ class Server:
             prompts in one pass, so the projections read their weights once.
             """
             if self.mixed_refusal is None:
-                rows.placement = dataclasses.replace(rows.placement, mixed=True)
+                self._mix(shapes.decoder.cache)
             elif isinstance(rows, DenseRows) and rows.chunk is not None and prefill_mesh is None:
                 raise ValueError(f"chunked prefill over a dense cache runs in the mixed admitting step, "
                                  f"which this model cannot take: {self.mixed_refusal}")
@@ -376,6 +383,8 @@ class Server:
         def admitted(fitted: bool) -> dict[AdmittedSize, set[Held]]:
             """The steps of each prompt's pieces, where `fitted` as serving would cut them in the room the
             devices have now, beside rows that draw and beside none, whose step runs them alone."""
+            if self.sizes.lane is not None:
+                return self._lanes_taken([len(row.prompt) for row in rows], self.admission, counted=False)
             sizes: dict[AdmittedSize, set[Held]] = {}
             for alone in {False, self.sizes.iterates}:
                 for size, held in self.sizes.admitted(
@@ -408,9 +417,71 @@ class Server:
             fitting += fits
         self.programs.prepare({size: sizes[size] for size in fitting})
 
+    def _mix(self, cache: Mapping) -> None:
+        """Run each admitting step as one mixed forward over the rows' `cache`, its prompts in lanes where
+        they may lie so (`_lane_refusal`)."""
+        self.rows.placement = dataclasses.replace(self.rows.placement, mixed=True)
+        if (refused := self._lane_refusal(cache)) is not None:
+            _log.info("an admitting step pads its prompts to one width: %s", refused)
+            return
+        self.sizes.lane = LEAST_PIECE
+        self.rows.placement = dataclasses.replace(self.rows.placement, continuing=True)
+
+    def _lane_refusal(self, cache: Mapping) -> str | None:
+        """Why an admitting step does not lay its prompts in lanes (`StepSizes.lane`), or None: pieces of one
+        prompt share a forward only where each layer reads the tokens before a piece from the keys the forward
+        writes first, its `cache` holding nothing else of a row's, and each query reads them where they lie (a
+        work list of Rime's decode, `KVStore.attends_rows`): another kernel reads a copy of the row's cache a
+        piece."""
+        held = {str(leaf_name(path)): leaf.dtype
+                for path, leaf in jax.tree_util.tree_leaves_with_path(cache)}
+        more = held.keys() - {"cached_key", "cached_value", *SCALES, TABLE, *ROW_CURSORS}
+        reads = target_sm() is not None and forced(Choice.ATTENTION) in (None, "rime") and (
+            "cached_key" in held and held["cached_key"].itemsize <= 2)
+        refusals = {
+            "its caller names the prompts a step takes": not self.sizes.spreads,
+            "its rows draft, each from a state its prompt leaves": self.rows.placement.plan is not None,
+            "it computes a prompt whole": not self._splits,
+            f"its layers keep a row's {', '.join(sorted(more))}": bool(more),
+            "its attention reads a copy of a piece's row": not reads}
+        return next((why for why, refused in refusals.items() if refused), None)
+
+    def _lanes_taken(self, prompts: Sequence[int], most: int, *, counted: bool
+                     ) -> dict[AdmittedSize, set[Held]]:
+        """The admitting steps `prompts`, each of so many tokens, take where they lie in lanes, and what each
+        reads and runs: each prompt's come alone, beside rows drawing in every other slot, and `most` of them
+        come together, in turn, to a server that draws nothing."""
+        steps = [([tokens], self.slots - 1) for tokens in {*prompts}]
+        if prompts:
+            steps.append((list(itertools.islice(itertools.cycle(prompts), most)), 0))
+        found = {}
+        for alike, drawing in steps:
+            ends = [list(itertools.accumulate(map(self.sizes.lanes, alike[group::self.groups])))
+                    for group in range(min(self.groups, len(alike)))]
+            counts, _ = self._fewest_lost(ends, max(alike), drawing=drawing)
+            found[self.sizes.laned(counts[0], counted=counted)] = {self.sizes.whole}
+        return found
+
+    def _fewest_lost(self, ends: Sequence[Sequence[int]], longest: int, *, drawing: int
+                     ) -> tuple[list[int], Callable[[int, int], float]]:
+        """The counts of lanes a group's share of a step takes of those that wait, the most first, up to the
+        one that loses the prompts and the `drawing` rows beside them least between them; and what each
+        loses (`serving_sizes.Padding.lost`). `ends` counts each group's lanes up to each of its prompts'
+        last. Until steps have been timed an iteration is taken to last as long as the `longest` prompt's
+        tokens."""
+        assert self.sizes.lane is not None, "prompts laid in lanes"
+        lost = self.programs.padding.lost(ends, drawing, shape_bucket(longest, self.sizes.lane),
+                                          self.sizes.iterations(None))
+        counts = self.sizes.lane_counts(max(group[-1] for group in ends))
+        most = soonest(counts, self.sizes.lane, lost)
+        return [count for count in counts if count <= most], lost
+
     def _in_a_burst(self, sizes: list[AdmittedSize], *, whole: bool) -> list[AdmittedSize]:
         """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
-        first, those up to the count a step of theirs takes (`_spread`)."""
+        first, those up to the count a step of theirs takes (`_spread`); each, where they lie in lanes, as
+        `_lanes_taken` chose them."""
+        if self.sizes.lane is not None:
+            return sizes
         width = sizes[0].piece.width
         counts, _ = self._spread([size.rows for size in reversed(sizes)], sizes[-1].rows, width, width,
                                  whole=whole, counted=sizes[0].counted)
@@ -656,6 +727,8 @@ class Server:
         from each page's end there, and to each where it may part from them (`Pages.parting`); and whether one
         of that size ends no prompt, which a step may then run alone (`Dense.alone`). Each is cut, where
         `fitted`, to what the devices have room for now of the step that runs it, `alone` where it may."""
+        if self.sizes.lane is not None:
+            return {self.sizes.piece([(start, len(row.prompt), 0)]): False}
         length, rows, spans = len(row.prompt), self.rows, group_spans(row.groups)
         stateful = isinstance(rows, PagedRows) and rows.stateful
         begins = {start}
@@ -1591,6 +1664,8 @@ class Server:
         counted, draws = (any(held[name] for held in said) for name in ("counted", "draws"))
 
         def sized(rows: int, groups: tuple[int, ...]) -> AdmittedSize:
+            if self.sizes.lane is not None:
+                return self.sizes.laned(rows * bool(groups), counted=counted)
             pieces = [piece for group in groups for piece in waiting[group][:rows]]
             return AdmittedSize(
                 rows, self.sizes.piece([(piece.start, piece.end, piece.most) for piece in pieces]),
@@ -1602,11 +1677,18 @@ class Server:
         if not groups:
             return sized(0, groups), groups, None
         self.programs.asked_again(said)
-        every, most = [piece for rows in waiting.values() for piece in rows], max(map(len, waiting.values()))
-        counts, stands = admission_counts(most, self.admission // self.groups), not self.sizes.repeatable
-        counts, waits = self._spread(
-            counts, most, max(piece.end - piece.start for piece in every),
-            sized(counts[0], groups).piece.width, whole=all(piece.final for piece in every), counted=counted)
+        every, stands = [piece for rows in waiting.values() for piece in rows], not self.sizes.repeatable
+        longest = max(piece.end - piece.start for piece in every)
+        if self.sizes.lane is not None:
+            counts, waits = self._fewest_lost(
+                [list(itertools.accumulate(self.sizes.lanes(piece.end - piece.start) for piece in rows))
+                 for rows in waiting.values()], longest,
+                drawing=sum(held["running"] for held in said) - len(every))
+        else:
+            most = max(map(len, waiting.values()))
+            counts = admission_counts(most, self.admission // self.groups)
+            counts, waits = self._spread(counts, most, longest, sized(counts[0], groups).piece.width,
+                                         whole=all(piece.final for piece in every), counted=counted)
 
         def fitted(rows: Sequence[int], groups: tuple[int, ...]
                    ) -> tuple[AdmittedSize | None, Mapping[AdmittedSize, Sequence[Fit]], Lacking | None]:
@@ -1628,8 +1710,11 @@ class Server:
             return sized(0, ()), (), lacking
         if size is None:
             piece = waiting[first][0]
-            self._cut(first, piece, shorter(sized(1, groups), piece.least - piece.start, known))
+            self._cut(first, piece, None if self.sizes.lane is not None else shorter(
+                sized(1, groups), piece.least - piece.start, known))
             return None, (), None
+        if self.sizes.lane is not None:
+            return size, groups, lacking
         longer = [(group, piece) for group in groups for piece in waiting[group][:size.rows]
                   if piece.end - piece.start > size.piece.width]
         for group, piece in longer:
@@ -1669,6 +1754,15 @@ class Server:
                 lost |= self.rows.unwritten(row)
         for slot, row in reversed(misled):
             self._preempted(slot, row, retired)
+
+    def _pieces_of(self, pending: Sequence[tuple[int, Row]]) -> Iterator[tuple[int, Row, int]]:
+        """A group's `pending` rows' next pieces in the order its step takes them, each its row's, and the
+        token it ends before: one a row, or where a step lays them in lanes each lane of the row's
+        (`StepSizes.lane`), before the next row's."""
+        for slot, row in pending:
+            start, end = row.prefilled, self._next_piece(row).end
+            stops = range(start, end, self.sizes.lane or end - start)[1:]
+            yield from ((slot, row, stop) for stop in (*stops, end))
 
     @functools.cached_property
     def _splits(self) -> bool:
@@ -1785,28 +1879,41 @@ class Server:
                 return 0 if row.fetch.ready else row.fetch.pages
             return max((part.whole(len(row.prompt) - 1) for part in stored), default=0)
 
-        def pieces(row: Row) -> Iterator[dict[Piece, bool]]:
+        def starts(row: Row) -> dict[tuple[int, tuple[int, ...]], int]:
+            """Where a waiting `row`'s prompt may go on from, each with the boundaries it keeps a state past
+            (`PagedRows.boundaries`), and how far a stored page may still take it from there."""
             read = unread(row)
-            starts: dict[tuple[int, tuple[int, ...]], int] = {} if parts else {(0, ()): 0}
+            found: dict[tuple[int, tuple[int, ...]], int] = {} if parts else {(0, ()): 0}
             for part in parts:
                 now = len(part.shared(row.prompt, row.salt)) * part.size
                 kept = () if paged is None else paged.boundaries(row, part)
                 partly = read * part.size if part.states is None or row.fetch is None else 0
-                starts[now, kept] = max(starts.get((now, kept), 0), partly)
+                found[now, kept] = max(found.get((now, kept), 0), partly)
                 if (later := max(part.promised(row.prompt, row.salt), read) * part.size) > now:
-                    starts.setdefault((later, kept), 0)
-            for (start, kept), reaches in starts.items():
-                yield self._pieces(row, start=start, reaches=reaches, kept=kept)
+                    found.setdefault((later, kept), 0)
+            return found
 
         # What a seated row shares its seat settled: its prompt goes on from where it is prefilled.
-        prefilling = [(row, self._pieces(row, start=row.prefilled, kept=row.snapshots))
-                      for row in self._rows.values() if row.prefilled < len(row.prompt)]
+        prefilling = [row for row in self._rows.values() if row.prefilled < len(row.prompt)]
         waiting = list(self._waiting.queue)[:self.slots]
-        rows = [*prefilling, *((row, each) for row in waiting for each in pieces(row))]
+        if self.sizes.lane is not None:
+            sizes = self._lanes_taken(
+                [len(row.prompt) - row.prefilled for row in prefilling]
+                + [len(row.prompt) - start for row in waiting for start, _ in starts(row)],
+                len(prefilling) + len(waiting),
+                counted=any(row.passes is not None for row in (*prefilling, *waiting)))
+            return {"sizes": self._sizes_told(sizes), "whole": True}
+        rows = [(row, self._pieces(row, start=row.prefilled, kept=row.snapshots)) for row in prefilling]
+        rows += [(row, self._pieces(row, start=start, reaches=reaches, kept=kept))
+                 for row in waiting for (start, kept), reaches in starts(row).items()]
         sizes = self.sizes.admitted(rows, len(prefilling) + len(waiting))
-        return {"sizes": [[size.rows, [*size.piece], [*size.fields], size.counted, size.alone]
-                          for size in sizes],
+        return {"sizes": self._sizes_told(sizes),
                 "whole": not any(unended for _, each in rows for unended in each.values())}
+
+    @staticmethod
+    def _sizes_told(sizes: Iterable[AdmittedSize]) -> JSON:
+        """`sizes` as every process hears them (`_sizes_said`)."""
+        return [[size.rows, [*size.piece], [*size.fields], size.counted, size.alone] for size in sizes]
 
     def _larger_sizes(self, said: Sequence[Mapping]) -> list[AdmittedSize]:
         """The admitting steps a larger pool is compiled for (`_sizes_said`), as any process `said` this step
@@ -1890,11 +1997,12 @@ class Server:
             return None
         size, width, capacity = self.slots // self.groups, admitted.piece.width, self.capacity
         # This process's rows of the admission, its groups' in order (`local_groups`).
-        chosen = [(position * share + index, slot, row) for position, group in enumerate(self._local)
-                  for index, (slot, row) in enumerate(pending[group][:share])]
-        ends = {slot: self._next_piece(row).end for _, slot, row in chosen}
-        for _, slot, row in chosen:
-            row.due, row.cut = self._due(row, ends[slot]), None
+        chosen = [(position * share + index, *piece) for position, group in enumerate(self._local)
+                  for index, piece in enumerate(itertools.islice(self._pieces_of(pending[group]), share))]
+        for _, _, row, end in chosen:
+            row.due = self._due(row, end)
+        for _, _, row, _ in chosen:
+            row.cut = None
         count = share * len(self._local)
         held = {name: np.full((count, *field.shape), field.fill, field.dtype)
                 for name, field in self.programs.carries(width, admitted.fields).items()}
@@ -1903,8 +2011,8 @@ class Server:
         seeded = np.zeros((count,), bool)
         folds = np.zeros((count,), np.int32)
         continuations = np.zeros((count,), np.int32)
-        for index, slot, row in chosen:
-            piece = row.prompt[row.prefilled:ends[slot]]
+        for index, slot, row, end in chosen:
+            piece = row.prompt[row.prefilled:end]
             at = slice(width - len(piece), None)
             held["tokens"][index, at], held[VALIDITY_FIELD][index, at] = piece, True
             for name, groups in row.groups.items():

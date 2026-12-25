@@ -9,7 +9,7 @@ import itertools
 import threading
 import time
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import jax
@@ -699,6 +699,49 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
     assert ran(server)[0] < whole.slots
     slots, traced = ran(again())
     assert slots < whole.slots and not traced
+
+
+def test_a_step_takes_the_lanes_that_lose_its_prompts_and_the_rows_that_draw_least():
+    """What prompts laid end to end in lanes lose (`Padding.lost`) is what playing their steps out comes to,
+    for any prompts, over one group of rows or two: each prompt's wait for the step that holds its last lane,
+    and what every row drawing beside them loses to the steps' starts and their empty lanes. A prompt of five
+    lanes goes in one step of eight where nothing draws, and beside 63 rows in one of four and the next."""
+    drawing, start, token, lane = 300.0, 40.0, 1.0, serving_sizes.LEAST_PIECE
+    whole = Held(4096, 1, 64)
+    ledger = Padding(took={(None, whole): drawing, **{
+        (AdmittedSize(lanes, Piece(lane)), whole): drawing + start + lanes * lane * token
+        for lanes in (1, 8)}})
+
+    def played(groups: list[list[int]], lanes: int, rows: int) -> float:
+        """What steps of `lanes` lanes a group lose reading `groups`' prompts, each of so many lanes."""
+        clock, lost, left, size = 0.0, 0.0, [list(prompts) for prompts in groups], lanes
+        while any(left):
+            most = max(map(sum, left))
+            clock += drawing + start + size * lane * token
+            lost += rows * (start + max(size - most, 0) * lane * token)
+            for prompts in left:
+                room = size
+                while prompts and room:
+                    taken = min(room, prompts[0])
+                    room, prompts[0] = room - taken, prompts[0] - taken
+                    if not prompts[0]:
+                        prompts.pop(0)
+                        lost += clock
+            # What is left goes in as many lanes, or in the fewest that hold it.
+            size = min(lanes, *(1 << power for power in range(9) if 1 << power >= max(map(sum, left))))
+        return lost
+
+    def told(groups: list[list[int]], rows: int) -> Callable[[int, int], float]:
+        return ledger.lost([list(itertools.accumulate(prompts)) for prompts in groups], rows, 256, 1)
+
+    rng = np.random.default_rng(0)
+    for groups, rows in ((1, 0), (1, 63), (2, 5), (2, 200)):
+        laid = [rng.integers(1, 9, rng.integers(1, 7)).tolist() for _ in range(groups)]
+        for lanes in (1, 2, 4, 8, 16, 64):
+            lost = told(laid, rows)(lanes, lane)
+            assert round(lost) == round(played(laid, lanes, rows)), (laid, lanes, rows)
+    for rows, best in ((0, 8), (63, 4)):
+        assert serving_sizes.soonest((8, 4, 2, 1), lane, told([[5]], rows)) == best
 
 
 def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():

@@ -848,7 +848,9 @@ class Admitted:
     rows admitted this step, `W` tokens each, its row `slots[a]` continuing from
     slot `cursors[a]`; the pieces come group by group, as the rows do, and `slots` counts within the group. A
     slot past the group's rows is padding. Attention writes every valid token's
-    keys into its row and reads that row's cache (`CausalSelfAttention`);
+    keys into its row and reads that row's cache (`CausalSelfAttention`), so
+    pieces that follow one another in a row may share the call where every layer
+    that reads other tokens is attention;
     every other layer works token by token, so the step's projections read
     their weights once for the decoding rows and the prompts together.
     Unless `continuing`, every piece starts its row (the cursors are 0), and

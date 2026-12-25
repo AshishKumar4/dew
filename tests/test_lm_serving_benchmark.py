@@ -17,13 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_a_multimodal_model_serves_the_layout_asked_for(tmp_path, fixture, kv):
     """A multimodal model's wrapper hands the layout asked for to its text decoder, which holds the
     cache: `--kv dense` and `--kv paged` serve a Qwen3.5 wrapper, whose delta-net layers keep each
-    row's state beside the attention layers' pages, and a Gemma 3 one, every requested token."""
+    row's state beside the attention layers' pages, and a Gemma 3 one, every requested token, of prompts of
+    one length or of unlike ones (`--prompt-spread`)."""
     env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT / "src"),
            "XLA_FLAGS": device_flags(1)}
     done = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_lm_serving.py"),
                            "--backend", "dew", "--model", str(ROOT / "tests" / "fixtures" / "hf" / fixture),
-                           "--slots", "2", "--requests", "4", "--prompt", "8", "--output", "8",
+                           "--slots", "2", "--requests", "4", "--prompt", "6", "--output", "8",
                            "--vocab-limit", "200", "--repeats", "1", "--kv", kv,
+                           "--prompt-spread", "0.5" if kv == "paged" else "0",
                            "--out", str(tmp_path / "out.json")],
                           env=env, cwd=ROOT, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-3000:]
