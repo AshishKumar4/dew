@@ -432,7 +432,7 @@ def active_rows(weights: RowWeights | None, count: int, knot_rows: int = 0) -> R
     run = count + knot_rows
     if weights is None or isinstance(weights, ActiveRows) or (rows := weights.shape[-1]) <= run:
         return weights
-    first = jnp.zeros(weights.shape[:-1], jnp.int32)
+    first = jnp.zeros((), jnp.int32)
     for row in reversed(range(rows)):
         first = jnp.where(weights[..., row] > 0, jnp.int32(row), first)
     start = jnp.maximum(first // knot_rows - 1, 0) * knot_rows if knot_rows else first
