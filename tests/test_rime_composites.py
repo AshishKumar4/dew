@@ -1928,36 +1928,48 @@ def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
 
 
-PACKED_SPANS = ((0, 40, False), (40, 64, True), (104, 26, False), (130, 20, True))
-"""A packed row of 150 tokens as a chunk table lays it (`composites.chunked`): documents starting at tokens 40
-and 130, each starting a chunk of its own, a chunk and a tail between them, the row's first continuing the
-state it enters with; each chunk's first token, its tokens and whether it starts a document."""
+PACKED_SPANS = ((0, 40, ()), (40, 64, (0,)), (104, 26, ()), (130, 20, (0,)))
+"""A packed row of 150 tokens as a forked call's chunk table lays it (`composites.chunked`): documents
+starting at tokens 40 and 130, each starting a chunk of its own, a chunk and a tail between them, the row's
+first continuing the state it enters with; each chunk's first token, its tokens and the rows starting a
+document (its first's alone here)."""
+
+ALIGNED_SPANS = ((0, 64, (40,)), (64, 64, ()), (128, 22, (2,)))
+"""`PACKED_SPANS`' documents on the row's own chunks (`rime_delta.chunk_table`): the first chunk's second
+document starting at its row 40, the second chunk that document's throughout, the tail its rows 0 and 1 and
+the last document from its row 2."""
 
 
-def _packed_table(length: int) -> jax.Array:
-    """`PACKED_SPANS`' table, `int32 [1, NC, 3]`, with an entry past the row's last chunk of no tokens."""
-    return jnp.asarray([[*((first, n, int(reset)) for first, n, reset in PACKED_SPANS), (length, 0, 0)]],
-                       jnp.int32)
+def _packed_table(spans, length: int) -> jax.Array:
+    """`spans`' table, `int32 [1, NC, 4]`, each chunk's mask of the rows starting a document over its last two
+    words, with an entry past the row's last chunk of no tokens."""
+    def entry(first, n, starts):
+        mask = sum(1 << row for row in starts)
+        return first, n, *(np.uint32(word).view(np.int32) for word in (mask & 0xFFFFFFFF, mask >> 32))
+
+    return jnp.asarray([[*(entry(*span) for span in spans), (length, 0, 0, 0)]], jnp.int32)
 
 
-def _chunked_wy_forward(q, k, u, w, g, h0, *, decay: str, delta_rule: bool):
-    """The chunked recurrence the chunked composites compute, a token at a time within each of
-    `PACKED_SPANS`' chunks from the state entering it (zero where it starts a document): each token's
-    corrected value `V_new = U - W H_c` under the delta rule (else `U`), the state `S_t = 2^(g_t - g_{t-1})
-    S_{t-1} + k_t V_new_t^T` (`g` the chunk's cumulative base-2 log decay, a head's `[B, T, H]` or a key
-    dimension's `[B, T, H, Dk]`, zero before its first token) and the output `S_t^T q_t`, over `[B, T, H, D]`
-    operands (`q`, `k` a value head's). Returns the outputs, the corrected values, each chunk's entering
-    state `[B, H, NC, Dk, Dv]` (the entry past the row's zero) and the final state."""
+def _chunked_wy_forward(q, k, u, w, g, h0, *, spans, decay: str, delta_rule: bool):
+    """The chunked recurrence the chunked composites compute, a token at a time within each of `spans`'
+    chunks from the state entering it (zero where it starts a document): each token's corrected value
+    `V_new = U - W H_c` under the delta rule (else `U`), the state `S_t = 2^(g_t - g_{t-1}) S_{t-1} + k_t
+    V_new_t^T` (zero before a document starting within the chunk; `g` the chunk's cumulative base-2 log decay,
+    a head's `[B, T, H]` or a key dimension's `[B, T, H, Dk]`, zero before its first token) and the output
+    `S_t^T q_t`, over `[B, T, H, D]` operands (`q`, `k` a value head's). Returns the outputs, the corrected
+    values, each chunk's entering state `[B, H, NC, Dk, Dv]` (the entry past the row's zero) and the final
+    state."""
     g = (jnp.zeros((*q.shape[:3], 1), q.dtype) if decay == "none"
          else g[..., None] if decay == "per_head" else g)
     state, entering = h0, []
     outs, corrected = jnp.zeros(u.shape, u.dtype), jnp.zeros(u.shape, u.dtype)
-    for first, tokens, reset in PACKED_SPANS:
-        state = jnp.zeros_like(state) if reset else state
+    for first, tokens, starts in spans:
+        state = jnp.zeros_like(state) if 0 in starts else state
         entry, before = state, jnp.zeros_like(g[:, 0])
         entering.append(entry)
         for t in range(first, first + tokens):
             v_new = u[:, t] - jnp.einsum("bhk,bhkv->bhv", w[:, t], entry) if delta_rule else u[:, t]
+            state = jnp.zeros_like(state) if t - first in starts else state
             state = (jnp.exp2(g[:, t] - before)[..., None] * state
                      + jnp.einsum("bhk,bhv->bhkv", k[:, t], v_new))
             before = g[:, t]
@@ -1967,12 +1979,15 @@ def _chunked_wy_forward(q, k, u, w, g, h0, *, decay: str, delta_rule: bool):
     return outs, corrected, jnp.stack(entering, 2), state
 
 
+@pytest.mark.parametrize("spans", [PACKED_SPANS, ALIGNED_SPANS], ids=["chunked-documents", "aligned"])
 @pytest.mark.parametrize("delta_rule", [False, True], ids=["linear", "delta"])
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
-def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gradients(decay, delta_rule):
+def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gradients(decay, delta_rule,
+                                                                                         spans):
     """`rime.recurrence_chunk_bwd_dq_dh` then `rime.recurrence_chunk_bwd_wy_key` (their decompositions, in
-    float64) over a packed row's chunk table (`PACKED_SPANS`, its entering state and its final state's
-    gradient given, two value heads reading one key head) give the chunked recurrence's gradients
+    float64) over a packed row's chunk table (`PACKED_SPANS`, each document a chunk of its own, and
+    `ALIGNED_SPANS`, its documents starting within the row's own chunks; its entering state and its final
+    state's gradient given, two value heads reading one key head) give the chunked recurrence's gradients
     (`_chunked_wy_forward`, differentiated by JAX a token at a time): the corrected values' `dV_new`, the
     entering state's, each value head's queries' and keys', the WY rows' `dW` under the delta rule and the
     cumulative log decay's `dG`, each within float64's rounding of the oracle's over a chunk's sums and the
@@ -1988,9 +2003,9 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
         h0, dfinal = normal(1, heads, dk, dv), normal(1, heads, dk, dv)
         steps = -rng.uniform(0.05, 0.5, (1, length, heads, *((dk,) if decay == "per_key_dim" else ())))
         g = jnp.asarray(np.concatenate(
-            [np.cumsum(steps[:, first:first + n], axis=1) for first, n, _ in PACKED_SPANS], axis=1))
+            [np.cumsum(steps[:, first:first + n], axis=1) for first, n, _ in spans], axis=1))
         qv, kv = (jnp.repeat(x, heads // key_heads, axis=2) for x in (q, k))
-        forward = functools.partial(_chunked_wy_forward, decay=decay, delta_rule=delta_rule)
+        forward = functools.partial(_chunked_wy_forward, spans=spans, decay=decay, delta_rule=delta_rule)
         _, v_new, entering, _ = forward(qv, kv, u, w, g, h0)
 
         def loss(*operands):
@@ -1998,7 +2013,7 @@ def test_the_chunked_backward_composites_decompose_to_the_chunked_recurrences_gr
             return jnp.sum(dout * out) + jnp.sum(dfinal * final)
 
         wanted = jax.jit(jax.grad(loss, argnums=tuple(range(6))))(qv, kv, u, w, g, h0)
-        table, decayed = _packed_table(length), None if decay == "none" else g
+        table, decayed = _packed_table(spans, length), None if decay == "none" else g
         exits, dh0, dv_new = composites.recurrence_chunk_bwd_dq_dh(
             q, k, dout, w if delta_rule else None, decayed, dfinal, table, decay=decay, delta_rule=delta_rule)
         found = composites.recurrence_chunk_bwd_wy_key(
@@ -2058,7 +2073,7 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
                                     jnp.float32)])
     state = jax.ShapeDtypeStruct((1, heads, width, width), jnp.float32)
 
-    begins = [first for first, _, reset in PACKED_SPANS if reset]
+    begins = [first for first, _, starts in PACKED_SPANS if 0 in starts]
     starts = jnp.zeros((1, length), bool).at[0, begins].set(True)
 
     def trained(q, k, v, beta, h0, *decayed):

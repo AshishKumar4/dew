@@ -1140,13 +1140,13 @@ ALIGNED_LENGTH = 4 * CHUNK
 """Rows of whole chunks, which a packed call lays on its own chunks (`chunk_forward.resets`)."""
 
 
-def documents_alone(hooks, kernel: str, documents):
-    """`chunk_on(kernel, hooks, ...)` of packed rows with each of `documents`' documents (and a row's tokens
-    before its first, which continue its given memory) a row of its own, unpacked, padded with tokens that
-    leave a memory as it is (`stacked_documents`, `_neutral`): each document from a chunk's first token, the
-    layout a packed call took before its rows kept their own chunks. Returns the rows' outputs in bf16, each
-    row's final memory its last document's."""
-    def run(operands):
+def documents_alone(hooks, run, documents):
+    """`run(operands)` (`(out, final)` of a call's operands) of packed rows with each of `documents`'
+    documents (and a row's tokens before its first, which continue its given memory) a row of its own,
+    unpacked, padded with tokens that leave a memory as it is (`stacked_documents`, `_neutral`): each document
+    from a chunk's first token, the layout a packed call took before its rows kept their own chunks. Returns
+    the rows' outputs, each row's final memory its last document's."""
+    def laid_alone(operands):
         rows, length = operands.query.shape[:2]
         pieces = document_spans(documents, length)
         longest = max(end - begin for _, begin, end in pieces)
@@ -1155,10 +1155,10 @@ def documents_alone(hooks, kernel: str, documents):
         entering = jnp.stack([operands.state[row] if begin == 0 and 0 not in documents[row]
                               else jnp.zeros_like(operands.state[row]) for row, begin, _ in pieces])
         alone = dataclasses.replace(operands, **laid, state=entering, starts=None)
-        out, final = chunk_on(kernel, hooks, alone, chunk_size=CHUNK, dtype=jnp.bfloat16)
+        out, final = run(alone)
         return joined_documents(out, final, pieces, rows)
 
-    return run
+    return laid_alone
 
 
 @pytest.mark.parametrize(('hooks', 'seeds'), [
@@ -1190,7 +1190,8 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
     with chunk_forward.observed() as calls:
         aligned.trace(*drawn(0))
     assert calls and all(call.runs and call.rows == 2 * ALIGNED_LENGTH for call in calls), calls
-    assert_as_exact(aligned, restarted(documents_alone(hooks, 'mosaic_gpu', ALIGNED_DOCUMENTS)), drawn,
+    on_template = functools.partial(chunk_on, 'mosaic_gpu', hooks, chunk_size=CHUNK, dtype=jnp.bfloat16)
+    assert_as_exact(aligned, restarted(documents_alone(hooks, on_template, ALIGNED_DOCUMENTS)), drawn,
                     f'{hooks} over whole-chunk packed rows, against each document alone', seeds=seeds,
                     truth_fn=truth)
 
@@ -1207,22 +1208,22 @@ RIME_LENGTH = 160
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('hooks', [HOOKS[4], HOOKS[8]], ids=["a head's decay", "a key dimension's decay"])
 def test_a_packed_call_on_rimes_launches_lays_its_rows_on_their_own_chunks(hooks):
-    """A 16-bit packed call on Rime's chunked delta rule (its launches' meanings off a GPU) laid on its rows'
-    own chunks however many documents they hold (`rime_delta.chunk_table`: `ceil(T / C)` chunks a row, each
-    marking the documents starting at its rows, so its per-chunk states never grow with its documents): its
-    output, final memory and every operand's gradient on par from float64 (check 1) with each document a call
-    of its own on the same launches (`documents_alone`), the truth the recurrence a token at a time, over
-    `RIME_DOCUMENTS`."""
-    from generation_support import interprets
+    """A 16-bit packed call on Rime's chunked delta rule (`rime_delta.local_rule`, its launches' meanings off
+    a GPU) laid on its rows' own chunks however many documents they hold (`rime_delta.chunk_table`: `ceil(T /
+    C)` chunks a row, each marking the documents starting at its rows, so its per-chunk states never grow
+    with its documents): its output, final memory and every operand's gradient on par from float64 (check 1)
+    with each document a call of its own on the same rule (`documents_alone`), the truth the recurrence a
+    token at a time, over `RIME_DOCUMENTS`."""
+    from dew.nn.kernels import rime_delta
+
+    def on_rime(operands):
+        return rime_delta.local_rule(operands.query, operands.key, operands.value, operands.log_decay,
+                                     operands.beta, operands.state, operands.starts, scale=hooks.scale)
 
     drawn, restarted, truth = _gradient_arms(hooks, marked(RIME_DOCUMENTS, RIME_LENGTH), length=RIME_LENGTH,
                                              value_width=16)
-    # Rime's launches lower to their composites' meaning off a GPU, not an interpreter's.
-    with generation.assumed("sm90" if interprets() else None):
-        packed = restarted(functools.partial(chunk_on, 'rime', hooks, chunk_size=CHUNK, dtype=jnp.bfloat16))
-        alone = restarted(documents_alone(hooks, 'rime', RIME_DOCUMENTS))
-        assert_as_exact(packed, alone, drawn, f'rime {hooks} over packed rows, against each document alone',
-                        seeds=8, truth_fn=truth)
+    assert_as_exact(restarted(on_rime), restarted(documents_alone(hooks, on_rime, RIME_DOCUMENTS)), drawn,
+                    f'rime {hooks} over packed rows, against each document alone', seeds=8, truth_fn=truth)
 
 
 def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does():
