@@ -51,11 +51,12 @@ LOOPED: contextvars.ContextVar[bool] = _cache.outside_pricing(
 block or its coda, whose like layers it scans where the run names no layer scan (`scanned`), outside a
 trainer's programs too. The outer trace's state, no kernel's price."""
 
-TRAINED: contextvars.ContextVar[bool] = _cache.outside_pricing(
-    contextvars.ContextVar("trained", default=False))
-"""Whether a trainer whose state stores its runs stacked traces the program (`trained`): how a one-stage
-state stores them (`stored_scanned`), which every stack follows (`scanned`). The outer trace's state, no
-kernel's price."""
+TRAINED: contextvars.ContextVar[bool] = _cache.untraced(contextvars.ContextVar("trained", default=False))
+"""Whether a trainer whose state stores its runs stacked works here (`trained`): how a one-stage state stores
+them (`stored_scanned`), which every stack follows by the store it is bound to (`scanned`), so no trace
+reads it to make its program, whose arguments' tree states the store; untraced, a step its trainer compiled
+and its caller calls outside the trainer's scope keys its traces alike (the scope's own first review: a
+host step's startup pass traced its read again where it was held to its loaded programs)."""
 
 DECODED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("decoded", default=False))

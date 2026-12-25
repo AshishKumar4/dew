@@ -226,28 +226,35 @@ def test_a_warm_host_run_traces_nothing():
     assert int(state.updates) == 3
 
 
-def test_a_host_run_streams_its_banks_scanned_where_nothing_names_a_layer_scan():
-    """A CPU-owned run (`Layout(host=("variables",))`) streams its stack as banks its step scans where
-    nothing names a layer scan, each scan fetching one row an iteration (`decoder_stages.banks_scanned`, a
-    stack bound to its banks following them), and steps."""
-    trainer = Trainer(LMObjective(decoder(num_layers=4), 8, head_chunks=1), optax.adam(.01),
-                      key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST))
+def _frozen_base_run() -> Trainer:
+    """A CPU-owned run (`Layout(host=("variables",))`) of a four-layer decoder whose every layer's gate kernel
+    is frozen, so its frozen collection holds a run of them its placement banks (`execution.resident`)."""
+    model = decoder(num_layers=4)
+    start = freeze(nn.unbox(LMObjective(model, 8).init(jax.random.key(0))),
+                   lambda path: path[-2:] != ("gate_proj", "kernel"))
+    objective = LMObjective(model, 8, head_chunks=1, variables=jax.tree.map(np.asarray, start))
+    return Trainer(objective, optax.adam(.01), key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST))
+
+
+def test_a_host_run_banks_its_frozen_run_scanned_where_nothing_names_a_layer_scan():
+    """A CPU-owned run whose layers' frozen leaves are a run of like rows banks them as one, which its step
+    scans a row an iteration, where nothing names a layer scan (`decoder_stages.banks_scanned`, a stack
+    bound to its banks following them), and steps."""
+    trainer = _frozen_base_run()
     state, _, _ = trainer.place()
+    assert "layers_0_3" in state.variables[FROZEN], sorted(state.variables[FROZEN])
     state, *_ = trainer.compile(state, tokens())(state, tokens())
     assert int(state.updates) == 1
 
 
 def test_a_host_run_refuses_a_plain_loop_a_caller_names():
     """A CPU-owned run under a caller naming the plain loop (a check's reference arm), whose layer fetches
-    the compiler hoists together so the whole stack lands on the device, is refused by name
+    the compiler hoists together so its frozen bank lands on the device whole, is refused
     (`execution.unscanned`; the scanned default's head review: dropping the refusal streamed it so)."""
     from dew.nn.kernels import generation
 
-    trainer = Trainer(LMObjective(decoder(num_layers=4), 8, head_chunks=1), optax.adam(.01),
-                      key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST))
     with generation.chosen(layer_scan="plain"), pytest.raises(ValueError):
-        state, _, _ = trainer.place()
-        trainer.compile(state, tokens())
+        _frozen_base_run().place()
 
 
 @pytest.mark.usefixtures("scanned_stacks")
