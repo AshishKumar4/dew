@@ -256,16 +256,20 @@ def clears(case: Case, raw, initial, stepped) -> bool:
             and selection_margin(case, stepped(raw), raw["text"]) > selection_margins.MARGIN)
 
 
+def _placed(trainer: Trainer, axes, state, order):
+    """`state` in `order` (`reordered`) held as `trainer`'s step holds it (`Trainer._as_step`: a pipelined run
+    stacked by stage), one program of a draw's (`drawn_steps`)."""
+    return trainer._as_step(reordered(state, order, axes))
+
+
 def reordered(state, order, axes):
     """`state` with its residual stream's units in `order` (`tests/residual_orders.permuted`), its
     variables and EMA alike, their axes the run's `axes` (`Objective.parameter_axes`): the same function
     in other coordinates, every contraction inside the model summed in another order. Its momentum
-    starts at zero, which no order moves. An empty `order` is a model with no residual stream to permute,
-    and leaves `state` as it is."""
+    starts at zero (its caller's `drawn_steps` holds it so), which no order moves. An empty `order` is a
+    model with no residual stream to permute, and leaves `state` as it is."""
     if not len(order):
         return state
-    assert all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(state.opt_state)
-               if jnp.issubdtype(leaf.dtype, jnp.floating))
     ema = None if state.ema is None else permuted(state.ema, order, axes)
     return state.replace(variables=permuted(state.variables, order, axes), ema=ema)
 
@@ -327,7 +331,10 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
     the stepped state's variables, optimizer state and EMA taken back to the identity order
     (`in_identity_order`). `exact` runs one device in float64 from the state widened, the batch's
     samples widened (`wide`), built at its first call, so under the caller's float64. One device's
-    trainer and step are the case's (`_ONE_DEVICE`), from its cached initial state (`case_setup`)."""
+    trainer and step are the case's (`_ONE_DEVICE`), from its cached initial state (`case_setup`). Each
+    draw after an arm's first reorders a copy of `initial` and places it (`reordered`, `_as_step`) in one
+    program, where the first draw's lies: a draw doing so a leaf at a time spent a third of a Qwen3.5
+    cell's 964 steps' time on it."""
     one_device = mesh == MeshSpec() and devices == 1
     bound: list = []
 
@@ -345,19 +352,24 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
         if not built:
             directory = tmp_path / f"drawn-{devices}-{mesh.fsdp}-{mesh.stage}-{steps}-{exact}"
             trainer, _ = make_trainer(case, directory, mesh, RecordingTracker(), devices)
+            # The momentum every order starts from is zero, which no order moves (`reordered`).
+            assert not len(order) or all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(
+                initial.opt_state) if jnp.issubdtype(leaf.dtype, jnp.floating))
             built.append(trainer)
         trainer = built[0]
         axes = trainer.objective.parameter_axes
-        start = reordered(widened_state(initial) if exact else jax.tree.map(jnp.copy, initial), order, axes)
-        # A copy each draw, as each step donates the state it is handed, held as the trainer holds it:
-        # a pipelined run stacked by stage (`Trainer.staged`).
-        state = trainer._as_step(start)
+        placing = functools.partial(_placed, trainer, axes)
+        # A copy each draw, as each step donates the state it is handed: the first placed as `fit` places
+        # it, every later one by one program putting it where the first lies.
+        start = widened_state(initial) if exact else jax.tree.map(jnp.copy, initial)
+        state = placing(start, order) if len(built) == 1 else built[1](start, jnp.asarray(order))
         batch = shard_batch(trainer.device_mesh, prepare_counts(
             trainer.objective, wide(case, raw) if exact else raw, count_model=False))
         if len(built) == 1:
-            built.append(trainer.compile(state, batch))
+            built.extend([jax.jit(placing, out_shardings=jax.tree.map(lambda leaf: leaf.sharding, state)),
+                          trainer.compile(state, batch)])
         for _ in range(steps):
-            state, *_ = built[1](state, batch)
+            state, *_ = built[2](state, batch)
         saved = trainer.stored(state)
         return in_identity_order(
             jax.device_get({name: getattr(saved, name) for name in ("variables", "opt_state", "ema")}), order,
