@@ -332,6 +332,35 @@ class Pids:
         return row
 
 
+def _kept(row) -> bool:
+    return True
+
+
+class TablesHeld:
+    """A step that writes, in each row, the bytes of decoded tables its reading process keeps
+    (`dew.data.concurrent.TABLES`)."""
+
+    def __call__(self, row):
+        from dew.data import concurrent
+
+        return {**row, "tables": np.int64(concurrent.TABLES)}
+
+
+def test_a_pooled_mixtures_workers_keep_one_share_of_its_tables_budget():
+    """Each loading worker of a mixture whose corpora read in shares of one pool keeps its share of the
+    read's memory budget for decoded tables (`Loading.tables_share`) over every worker of the read: each
+    corpus's share of the pool sized its own over its workers alone, so K corpora held about K budgets (row
+    20173)."""
+    # A filter's possible drops cut the read per share, each corpus read in its share of the pool.
+    corpora = [Memory(rows(name, 16), shard_rows=4).named(name).filter(_kept, reason="none")
+               .map(TablesHeld(), identity="tables-held@1") for name in ("left", "right")]
+    data = compile(mix(corpora).batch(4), read="indexed",
+                   loading=dataclasses.replace(READ, workers=2, ram_budget_mb=64))
+    with positioned(data.train) as stream:
+        held = {int(value) for batch in itertools.islice(stream, 4) for value in np.asarray(batch["tables"])}
+    assert held == {64 * 2**20 // 2}
+
+
 def test_stats_reads_with_the_loading_its_chain_states(tmp_path):
     """`stats` over a chain that states its loading reads as it states (worker processes here), and over one
     that states none reads serially, in this process (row 9058: a stated loading was read serially too)."""
