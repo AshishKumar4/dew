@@ -177,6 +177,7 @@ def _candidates(least: np.ndarray) -> list[float]:
 
 @attending("xla")
 @pytest.mark.parametrize("arm", ["labels", "joint", "driven"])
+@pytest.mark.check1_shards(seeds=8, per_task=4)
 def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its_last_where_not(arm):
     """Scoring under a confidence exit answers each row as the loop's first pass does where every answer of
     that pass is at least the threshold sure, and as its last pass does where not: its logits on par with
@@ -200,8 +201,14 @@ def test_a_confidence_exit_answers_each_row_at_its_first_pass_where_sure_and_its
         return _answered(requests, rows, looped._pass(plan, variables,
                                                       confidence_exit=ConfidenceExit(float(threshold))))
 
+    built = {jnp.dtype(jnp.float32): (looped, once)}
+
     def gated(variables, threshold, dtype):
-        looped, once = _held_tasks(arm, dtype)
+        # Each dtype's two tasks built once (`_held_tasks`), each draw's weights read by their passes: one
+        # program a shape however many draws, where a pair built for each draw compiled its passes again.
+        if jnp.dtype(dtype) not in built:
+            built[jnp.dtype(dtype)] = _held_tasks(arm, dtype)
+        looped, once = built[jnp.dtype(dtype)]
         first = once._pass(plan, variables)
         last = looped._pass(plan, variables)
         sure = _least_sure(requests, rows, first) >= threshold
