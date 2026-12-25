@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax._src import util as jax_util
 from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import stablehlo
+from jax.extend.mlir.dialects import sdy, stablehlo
 
 from dew import _cache, _records, communicators
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
@@ -531,6 +531,13 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     # written only where the log is read.
     _log.debug("a compile's options: %s", Said(lowered, compiled_with))
 
+    if (devices := devices_of(lowered)) and next(iter(devices)).platform in RIME_PLATFORMS:
+        from dew.nn.sharding import link_rates
+
+        module = lowered.compiler_ir("stablehlo")
+        assert module is not None, "a lowered program states its StableHLO module"
+        stated_links(module, link_rates())
+
     def compile() -> jax.stages.Compiled:
         waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
         slot = contextlib.nullcontext() if waits else _COMPILE_SLOTS.held()
@@ -545,6 +552,31 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
 
     held = _COMPILED_ONCE.get()
     return compile() if held is None else held.compiled(held.key(lowered, compiled_with), compile)
+
+
+RIME_LINKS = "rime.links"
+"""The module attribute Rime's PJRT plugin reads each mesh axis's link by (its partitioner's `Speeds`): a
+dictionary of the module's mesh axes, each the one-way bytes a second one device receives over it."""
+
+
+def stated_links(module: ir.Module, rates: Mapping[str, float]) -> None:
+    """`module`, which Rime's PJRT plugin compiles, stating the link `rates` holds of each of its mesh's axes
+    (`RIME_LINKS`: the run's measured figures, `sharding.link_rates`), by which the plugin prices an exchange
+    along them; an axis unmeasured, or one its mesh holds not, is left to the plugin's own figure, which
+    refuses an attribute naming no axis of its mesh. XLA reads it not, and it keys the compile: a module
+    another platform compiles states none (`xla_compiled`). The module is the one its lowering keeps
+    (`jax.stages.Lowered.compiler_ir`), compiled again under the figures in context then: each statement
+    replaces the last, and one of no figure its mesh holds removes it (row 20244)."""
+    axes = {sdy.MeshAxisAttr(axis).name for op in module.body.operations if op.operation.name == "sdy.mesh"
+            for axis in sdy.MeshAttr(op.operation.attributes["mesh"]).axes}
+    held = {axis: rate for axis, rate in sorted(rates.items()) if axis in axes}
+    attributes = module.operation.attributes
+    if held:
+        with module.context, ir.Location.unknown():
+            attributes[RIME_LINKS] = ir.DictAttr.get(
+                {axis: ir.FloatAttr.get(ir.F64Type.get(), rate) for axis, rate in held.items()})
+    elif RIME_LINKS in attributes:
+        del attributes[RIME_LINKS]
 
 
 class CompiledOnce:

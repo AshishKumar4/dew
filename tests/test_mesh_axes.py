@@ -218,3 +218,37 @@ def test_a_combined_expert_dispatch_on_a_mixed_mesh_takes_its_initial_terms_cota
     assert all(entry is None for entry in jax.typeof(got[3]).sharding.spec), jax.typeof(got[3])
     for name, one, other in zip(("x", "scale", "weights", "initial"), got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
+
+
+def test_a_module_rimes_plugin_compiles_states_the_links_the_run_measured_along_its_mesh_axes():
+    """A program over a mesh of fsdp and tensor axes, its tensor axis's link measured (`measured_links`),
+    states that figure for Rime's PJRT plugin (`compiling.stated_links`, `rime.links`), which prices an
+    exchange along the axis by it: no axis whose link went unmeasured, which the plugin keeps its own figure
+    of, and none its mesh holds not (another mesh's), which the plugin refuses; a program of no mesh states
+    none. Its lowering keeps the module, compiled again under the figures then in context: other figures
+    replace the stated ones, and none measured leaves it stating none (row 20244)."""
+    from jax.extend.mlir import ir
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.compiling import RIME_LINKS, stated_links
+    from dew.nn.sharding import link_rates, measured_links
+
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("fsdp", TENSOR_AXIS))
+    rows = jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("fsdp")))
+    links = {TENSOR_AXIS: Link(9e11, 1e12), "fsdp": Link(None, 1e12), "expert": Link(4e11, 1e12)}
+    with measured_links(links):
+        meshed = jax.jit(lambda each: each * 2).lower(rows).compiler_ir("stablehlo")
+        alone = jax.jit(lambda each: each * 2).lower(jnp.ones(8)).compiler_ir("stablehlo")
+        for module in (meshed, alone):
+            stated_links(module, link_rates())
+    def stated():
+        return {named.name: ir.FloatAttr(named.attr).value
+                for named in ir.DictAttr(meshed.operation.attributes[RIME_LINKS])}
+
+    assert stated() == {TENSOR_AXIS: 9e11}, stated()
+    assert RIME_LINKS not in alone.operation.attributes
+    with measured_links({"fsdp": Link(2e11, 1e12)}):
+        stated_links(meshed, link_rates())
+    assert stated() == {"fsdp": 2e11}, stated()
+    stated_links(meshed, link_rates())
+    assert RIME_LINKS not in meshed.operation.attributes
