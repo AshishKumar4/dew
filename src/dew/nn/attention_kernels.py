@@ -588,19 +588,16 @@ def _rime_decode_planned(case: AttentionCase) -> bool:
     return attention_rime.decode_planned(
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
-        accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key)
+        query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key)
 
 
 RIME_DECODE_SUPPORTS = (
     *_RIME_OPERANDS,
-    _Need('query_sinks', lambda case: not case.query_sinks,
-          "Rime's decode folds a head's sinks, not each query's own",
-          row="roadmap: Rime's decode over a query's own sinks"),
     _Need('plan', _rime_decode_planned, _unplanned, row=INHERENT),
     _ARITHMETIC,
 )
 """What Rime's decode needs of a decode step (`attention_rime.decode`, `DECODE`): its operands'
-(`_RIME_OPERANDS`), a head's sinks and its plan's admission."""
+(`_RIME_OPERANDS`) and its plan's admission, a head's sinks or each query's own alike."""
 
 def _rime_launches() -> bool:
     """Whether Rime's attention launches its kernels here: for a CUDA GPU of sm80 or later (`target_sm`). Off

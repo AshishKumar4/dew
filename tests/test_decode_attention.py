@@ -201,6 +201,34 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
     assert route.kernel == "rime", route
 
 
+def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
+    """A decode step whose sinks are each query's own (`[B, T, H]`, a projected sink's), on an H100: Rime's
+    decode takes it, its launch folding them a query at a time (`composites.attention_decode_direct`'s
+    `sinks`), and it computes as the reference path does (check 1)."""
+    from dew.nn.attention import resolve_implementation
+    from dew.nn.kernels.generation import assumed
+    from dew.nn.kernels.lowered import kernel_calls
+
+    lengths = jnp.asarray([3, 40, 64], jnp.int32)
+    draw = normal_drawn(19, (3, 1, 4, 64), (3, 64, 2, 64), (3, 64, 2, 64), (3, 1, 4), dtype=jnp.bfloat16)
+
+    def decoded(query, key, value, sinks, **named):
+        with assumed("sm90"):
+            return scaled_dot_product_attention(query, key, value, sinks=sinks, key_value_seq_lengths=lengths,
+                                                **named)
+
+    query, key, value, sinks = draw(0)
+    with assumed("sm90"):
+        route = resolve_implementation("auto", query, key, value=value, sinks=sinks,
+                                       key_value_seq_lengths=lengths)
+        lowered = jax.jit(decoded).trace(query, key, value, sinks).lower(lowering_platforms=("cuda",))
+    assert route.kernel == "rime", route
+    launched = {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert any("decode" in name for name in launched), launched
+    assert_as_exact(decoded, functools.partial(decoded, implementation="reference"), draw,
+                    "a decode of each query's own sinks", seeds=8)
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
     """Grouped decode splits FLOPs across a 2-device tensor axis (`kv_heads=2,1`) and lowers for GPU."""
