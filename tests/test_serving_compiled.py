@@ -118,13 +118,21 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
     one query padded to the piece's length. On a mesh that splits two groups of rows and the heads each
     device's launch reads its own group's, two rows and a piece (row 20132: any mesh sent the step to a copy
     of every row's pages), and so does the step that only draws, its two rows'; under heads 96 wide, which
-    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh)."""
-    model = wide_decoder(vocab_size=1024, emb_features=1024, head_dim=width, max_seq_len=1024)
+    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh). It scores a token
+    a slot over the vocabulary, the piece's end in its slot's place: scored beside them, it was a second tile
+    of rows through the output head."""
+    model = wide_decoder(vocab_size=640, emb_features=1024, head_dim=width, max_seq_len=1024)
     server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
                          cache=PagedKV(page_size=16, prefix_cache=True))
     # The launch reading the pool through its table takes each item's row's pages, 1024 slots of 16 a row.
     step = step_compiled(server, target, admitting=admitting)
     assert _reads_its_table(step, (items, 1024 // 16)), target
+    if mesh is None:
+        (module,) = hlo.compiled_modules(step)
+        shapes = [tuple(part.dimensions) for each in hlo.instructions(module)
+                  for part in each.proto.shape.tuple_shapes or [each.proto.shape]]
+        scored = {math.prod(shape[:-1]) for shape in shapes if shape and shape[-1] == model.vocab_size}
+        assert max(scored - {model.emb_features}) == 4, scored
 
 
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
