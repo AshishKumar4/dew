@@ -364,22 +364,29 @@ def flag(value, annotation) -> object:
 
 
 class TaskRun(typing.NamedTuple):
-    """A run whose saved task witnesses options (`TASK_RUNS`): its builder, its objective's name, and the
-    options it witnesses, all it holds where None."""
+    """A run whose saved task witnesses options (`TASK_RUNS`): its builder, its objective's name, the
+    options it witnesses, all it holds where None, and its cell's name, its builder's where None (another
+    cell of the builder's names its own)."""
 
     builder: typing.Callable
     objective: str
     options: tuple[str, ...] | None = None
+    name: str | None = None
+
+    @property
+    def cell(self) -> str:
+        """The name of the run's cell (`test_run_options.CELLS`)."""
+        return self.name or self.builder.__name__
 
 
 TASK_RUNS = {"TextSettings": (TaskRun(prefixed, "lm"),),
              "MaskedSettings": (TaskRun(masked, "masked_diffusion"), TaskRun(dreamed, "masked_diffusion")),
              "BlockSettings": (TaskRun(blockwise, "block_diffusion"),),
              "DecideSettings": (
-                 TaskRun(decision, "decision", ("context_encoder", "layout", "layout.framing",
-                                                "layout.head_max_len", "layout.option_text",
+                 TaskRun(decision, "decision", ("layout", "layout.head_max_len", "layout.option_text",
                                                 "layout.option_tokens", "layout.order", "layout.parallel",
                                                 "layout.reads", "options")),
+                 TaskRun(decision, "decision", ("context_encoder", "layout.framing"), "beside"),
                  TaskRun(blocked, "decision", ("layout.blocks", "layout.segments", "layout.split",
                                                "specials")),
                  TaskRun(lettered, "decision", ("layout.form", "layout.labels")),
@@ -387,10 +394,12 @@ TASK_RUNS = {"TextSettings": (TaskRun(prefixed, "lm"),),
                  TaskRun(shared, "decision", ("layout.shared_state", "layout.siblings"))),
              "ModelSettings": (TaskRun(jepa, "jepa"),)}
 """The runs here of an objective that records each saved task's settings: a decision release's, which exports,
-a fresh head's over a backbone that reads blocks, a fresh letter readout's, whose labels its layout takes, a
-fresh head's over a tokenizer that merges, whose unit a row shows, and a letter readout's whose rows ask a
-request's questions over one state, each continuing it; a masked run over a release, whose walk it takes; a
-JEPA encoder's, whose native release records no settings of its own (`dew.inference.models.ModelSettings`)."""
+the same release's for the options a reader takes only beside others (`BESIDE`), each a run of its own, in a
+cell apart so each cell fits its group (row 20227), a fresh head's over a backbone that reads blocks, a fresh
+letter readout's, whose labels its layout takes, a fresh head's over a tokenizer that merges, whose unit a row
+shows, and a letter readout's whose rows ask a request's questions over one state, each continuing it; a
+masked run over a release, whose walk it takes; a JEPA encoder's, whose native release records no settings of
+its own (`dew.inference.models.ModelSettings`)."""
 
 
 def witnessed(settings: type, base=None) -> dict[str, list[object]]:
