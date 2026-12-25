@@ -46,9 +46,9 @@ def _scales(x):
 def a_block_scaled_chain_is_its_projections_apart(recipe: str, gated: bool, *, interpret: bool) -> None:
     """`projections.chain`'s up epilogue in a block-scaled recipe: MXFP8's activation quantized to E4M3 codes
     and E8M0 scales, NVFP4's sums scaled by both delayed tensor scales and the activation quantized to E2M1
-    two a byte (row 12743); the scales transposed as the down product reads them, in XLA on the up launch's fp32
-    sums, which no element program says (`rime_sums`, its route naming why). Apart: the recipe's projections,
-    the activation between them in XLA (row 12721)."""
+    two a byte (row 12743); the scales transposed as the down product reads them, in XLA on the up launch's
+    fp32 sums, which no element program says (`rime_sums`, its route naming why). Apart: the recipe's
+    projections, the activation between them in XLA (row 12721)."""
     x, matrices, down, cotangent = _operands(12731 + gated, 256, gated)
     matrices, down = [matrix[None] for matrix in matrices], down[None]
     scales = _scales(x) if recipe == "nvfp4" else (None, None)
