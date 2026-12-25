@@ -743,6 +743,8 @@ class FileStore:
                     page = json.dumps({"keys": self.listed(query["list"]), "cursor": None}).encode()
                 answer = Reply(200, {}, FileBody(page, limit, "a listing"))
             elif method=='HEAD':
+                # Of a body kept compressed, its file's length, less than a GET states: what asks this asks
+                # whether one is held.
                 version,_,size=self.current(key)
                 answer = (
                     Reply(200, {"ETag": f'"{version}"', "Content-Length": str(size)}, None)
