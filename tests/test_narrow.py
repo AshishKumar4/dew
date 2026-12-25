@@ -694,29 +694,47 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
 
 
 @pytest.mark.parametrize("optimizer", ["muon", "adamw"])
-def test_a_copys_gradient_handed_widened_updates_as_an_optimizer_widening_it_in_its_reads_bit_for_bit(
-        optimizer):
+def test_a_step_taking_its_gradients_at_its_copies_trains_bit_for_bit_as_one_taking_them_at_its_masters(
+        optimizer, monkeypatch):
     """A step taking each weight one narrowing read reads once at its copy (`at_copies`: the decoder's layer
-    matrices, its tied table read twice aside) holds that gradient in bfloat16 from the backward to the
-    update and hands it over two ways (`transaction._handed`): as it arrived to a clipped optimizer, which
-    widens each gradient in its own reads (`dew.optim.widens`), and widened to its parameter's float32 to
-    the same optimizer wrapped in a chain, which reads its gradients as the step hands them over. The two
-    train a decoder's parameters and copies bit for bit alike over three steps over its copies, each step
-    moved by its moments, the clip's norm and its update reading the same values either way."""
-    from flax import linen as nn
-
+    matrices, its tied table read twice aside, the step's own choice non-empty) holds that gradient in
+    bfloat16 from the backward to the update, and trains a decoder's parameters, copies and optimizer state
+    over three steps bit for bit as the same run taking every gradient at its master (`at_copies` choosing
+    none), its float32 widening of the same values. It hands the gradient over two ways
+    (`transaction._handed`): as it arrived to a clipped optimizer, which widens each gradient in its own
+    reads (`dew.optim.widens`), and widened to its parameter's float32 to the same optimizer wrapped in a
+    chain, which reads its gradients as the step hands them over; the two train alike."""
     from dew.optim import AdamW, Muon
-    from dew.training.narrow import at_copies, program_reads
+    from dew.training import _candidates
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    widening, _, trainer = _trained(config, copies=True)
+    chosen, choosing = [], _candidates.at_copies
+
+    def recorded(*args, **kwargs):
+        chosen.append(choosing(*args, **kwargs))
+        return chosen[-1]
+
+    monkeypatch.setattr(_candidates, "at_copies", recorded)
+    taken, _, _ = _trained(config, copies=True)
     chained, _, _ = _trained(optax.chain(config.build(3)), copies=True)
-    model, tokens = trainer.objective.model, jnp.ones((1, 8), jnp.int32)
-    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), tokens))
-    reads = program_reads(jax.make_jaxpr(model.apply)(variables, tokens), variables, ("params",))
-    assert at_copies(reads.once, reads.casts, window=1, scaled=False, apart=False), reads
-    jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
-                 (widening.variables, widening.compute), (chained.variables, chained.compute))
+    assert any(chosen), chosen
+    refused = []
+
+    def none(*args, **kwargs):
+        refused.append(choosing(*args, **kwargs))
+        return frozenset()
+
+    monkeypatch.setattr(_candidates, "at_copies", none)
+    masters, _, _ = _trained(config, copies=True)
+    # The run taking every gradient at its master traced its own step, never one kept from the runs before.
+    assert any(refused), refused
+
+    def same(ours, theirs):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+
+    jax.tree.map(same, (taken.variables, taken.compute, taken.opt_state),
+                 (masters.variables, masters.compute, masters.opt_state))
+    jax.tree.map(same, (taken.variables, taken.compute), (chained.variables, chained.compute))
 
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():
