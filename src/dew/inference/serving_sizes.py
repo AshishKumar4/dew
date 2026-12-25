@@ -163,8 +163,8 @@ class StepSizes:
     the steps: else a step waits on no compile where a compiled one holds its rows, and its prompts run padded
     or cut to that one (`stand_in`), so the same requests run other widths once more has compiled."""
     spreads: bool = False
-    """Whether a step takes no more of the prompts that wait than have them all wait least (`Padding.waits`),
-    as where the caller names no admission; else as many as wait, `share` at most."""
+    """Whether a step takes no more of the prompts that wait than have them all wait least
+    (`Server._spread`), as where the caller names no admission; else as many as wait, `share` at most."""
 
     @property
     def whole(self) -> Held:
@@ -362,8 +362,8 @@ class StepSizes:
         the prompts prefill beside the rows."""
         return 0 if not self.apart else min(shape_bucket(end, LEAST_PIECE), self.capacity)
 
-    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int
-                 ) -> dict[AdmittedSize, set[Held]]:
+    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int, *,
+                 counted: bool = False) -> dict[AdmittedSize, set[Held]]:
         """The admitting steps the prompts of `rows`, each with its pieces, run in where at most `most` of
         them are seated together, by what each reads and feeds a row: the one plan `Server.prepare` and a pool
         compiled behind the steps (`Programs.compile_ahead`) read. A repeatable server's is every one they
@@ -372,10 +372,11 @@ class StepSizes:
         number over the `whole` rows, of which it compiles one prompt's and the most its devices have room
         for: those take every number between padded until its own step pays for its compile (`Padding`). With
         the group fields each carries and those all do together, at rows' own counts of a loop's passes where
-        one gives one, and those that end no prompt alone where they may run so (`Dense.alone`)."""
+        one gives one or a row drawing beside them did (`counted`), and those that end no prompt alone where
+        they may run so (`Dense.alone`)."""
         share = self.share
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
-        any_counted = any(row.passes is not None for row, _ in rows)
+        any_counted = counted or any(row.passes is not None for row, _ in rows)
         counts = admission_counts(most, share)
         placement = self.rows.placement
         writes = admitted_writes(placement.plan, mixed=placement.mixed)
@@ -384,13 +385,13 @@ class StepSizes:
         for row, held in rows:
             reach = self.reached(len(row.prompt) + writes) or self.capacity
             reaches = [slots for slots in self.buckets() if slots >= reach]
-            fields, counted = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
+            fields, owns = {tuple(sorted(row.groups)), every}, {row.passes is not None, any_counted}
             # A piece beside a row's that goes on goes on with it, on a mesh of their own over as many slots.
             beside = {
                 piece._replace(slots=self.apart_slots(max(piece.slots, other.slots)), continues=True): unended
                 for piece, unended in held.items() for other in pieces if other.continues}
             for (piece, unended), count, carried, own in itertools.product(
-                    (*beside.items(), *held.items()), counts, fields, counted):
+                    (*beside.items(), *held.items()), counts, fields, owns):
                 for lone in {False, self.iterates and unended}:
                     sizes.setdefault(AdmittedSize(count, piece, carried, own, lone), set()).update([
                         Held(slots, fed, self.group) for slots in reaches

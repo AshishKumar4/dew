@@ -407,14 +407,27 @@ class Server:
 
     def _in_a_burst(self, sizes: list[AdmittedSize], *, whole: bool) -> list[AdmittedSize]:
         """Of `sizes`, an admission at each count of rows up to as many prompts as come together, the fewest
-        first, those up to the count a step of theirs takes (`StepSizes.spreads`): every one where they do not
-        all go `whole`, in one piece each, or run at counts of their own (`_sized`)."""
-        if not (whole and self.sizes.spreads) or sizes[0].counted:
-            return sizes
-        counts, width = [size.rows for size in sizes], sizes[0].piece.width
-        most = soonest(counts, width, self.programs.padding.waits(
-            counts[-1], width, width, self.sizes.iterations(None)))
-        return [size for size in sizes if size.rows <= most]
+        first, those up to the count a step of theirs takes (`_spread`)."""
+        width = sizes[0].piece.width
+        counts, _ = self._spread([size.rows for size in reversed(sizes)], sizes[-1].rows, width, width,
+                                 whole=whole, counted=sizes[0].counted)
+        return [size for size in sizes if size.rows <= counts[0]]
+
+    def _spread(self, counts: Sequence[int], waiting: int, tokens: int, width: int, *, whole: bool,
+                counted: bool) -> tuple[Sequence[int], Callable[[int, int], float] | None]:
+        """Of `counts`, the numbers of prompts a step could read of the `waiting`, the most first, those up to
+        the one that has them wait least, and what they wait at each (`serving_sizes.Padding.waits`): at most
+        `tokens` left to read of a prompt, padded to `width`.
+
+        Every one, and None, where a step takes as many as it may: a server told how many or whose steps hang
+        on no clock (`StepSizes.spreads`); prompts not all read `whole`, as a piece that ends none comes back
+        for the next step ahead of what waits; and rows at their own counts of a loop's passes (`counted`),
+        whose steps compile before them, one a count."""
+        if counted or not (whole and self.sizes.spreads):
+            return counts, None
+        waits = self.programs.padding.waits(waiting, tokens, width, self.sizes.iterations(None))
+        most = soonest(counts, width, waits)
+        return [count for count in counts if count <= most], waits
 
     def draft_price(self) -> float:
         """What each token of a speculative block past its first adds to a step, as a share of a step of one
@@ -1584,15 +1597,9 @@ class Server:
         self.programs.asked_again(said)
         every, most = [piece for rows in waiting.values() for piece in rows], max(map(len, waiting.values()))
         counts, stands = admission_counts(most, self.admission // self.groups), not self.sizes.repeatable
-        waits = None
-        # A piece that ends no prompt comes back for the next step ahead of what waits, so none is held to it;
-        # and rows at their own counts of a loop's passes wait for each step's compile, one a count.
-        if self.sizes.spreads and not counted and all(piece.final for piece in every):
-            width = sized(counts[0], groups).piece.width
-            waits = self.programs.padding.waits(
-                most, max(piece.end - piece.start for piece in every), width, self.sizes.iterations(None))
-            best = soonest(counts, width, waits)
-            counts = [count for count in counts if count <= best]
+        counts, waits = self._spread(
+            counts, most, max(piece.end - piece.start for piece in every),
+            sized(counts[0], groups).piece.width, whole=all(piece.final for piece in every), counted=counted)
 
         def fitted(rows: Sequence[int], groups: tuple[int, ...]
                    ) -> tuple[AdmittedSize | None, Mapping[AdmittedSize, Sequence[Fit]], Lacking | None]:
@@ -1786,7 +1793,9 @@ class Server:
         waiting = list(self._waiting.queue)[:self.slots]
         rows = [*prefilling, *((row, each) for row in waiting for each in pieces(row))]
         whole = not any(unended for _, each in rows for unended in each.values())
-        sizes = sorted(self.sizes.admitted(rows, len(prefilling) + len(waiting)),
+        sizes = sorted(self.sizes.admitted(
+            rows, len(prefilling) + len(waiting),
+            counted=any(row.passes is not None for row in self._rows.values())),
                        key=lambda size: (size[1:], size.rows))
         # One prompt and as many of those that wait as a step takes, as `prepare` compiles them.
         bursts = [self._in_a_burst(list(alike), whole=whole)
