@@ -10,7 +10,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 19611]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12889, 2987, 14189, 14190, 14493, 19611]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
