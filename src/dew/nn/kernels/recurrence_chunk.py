@@ -1129,7 +1129,7 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
     def launches(query, key, value, g, beta, state, starts, reads, loads, stores):
         def ruled(query, key, value, g, beta, state, reads):
             return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, loads, stores,
-                                         segments=segments, scale=key_width ** -0.5, held=held)
+                                         scale=key_width ** -0.5, held=held)
         operands = (query, key, value, g, beta, state, reads)
         if not training:
             return ruled(*operands)
@@ -1526,21 +1526,21 @@ def _ported_rule(kernel: str, query, key, value, g, beta, state, starts, firsts,
         return fla_rule(query, key, value, g, beta, state, starts=starts, max_segments=max_segments,
                         scale=scale, wide=wide, firsts=firsts, decay_bound=decay_bound)
     reads = None if correction is None or erase_left is not None else -correction
-    return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts,
-                     max_segments=max_segments, scale=scale, reads=reads, forked=forked)
+    return rime_rule(query, key, value, g if decayed else None, beta, state, starts=starts, scale=scale,
+                     reads=reads, forked=forked)
 
 
-def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segments: int | None = None,
-              scale: float | None = None, reads=None, forked: Forked | None = None):
+def rime_rule(query, key, value, g, beta, state=None, *, starts=None, scale: float | None = None, reads=None,
+              forked: Forked | None = None):
     """Rime's chunked delta rule (`rime_delta.local_rule`) for a call the port's rule takes (`fla_rule`'s
     operands; `g` None where the rule decays nothing; `reads` `[B, T, Hk, Dk]` the reads its keys' writes
-    correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`):
-    rows where the rules split them, value heads with the key heads they read, the time axis whole
-    (`_shard_specs`). Each packed document runs as a sequence of its own, its chunks a table's of its own, the
-    row's first taking `state` unless its first token begins a document of its own; a forked call's
-    (`forked`, its documents' slots a row's) each from its slot of `state`'s given memories `[B, S', Hv, Dk,
-    Dv]` or of those its documents leave, its rows packed by its documents' firsts where it gives no starts
-    (`Forked.starts`, as `port_case` plans it)."""
+    correct along, an erase along a read's, None where they read the keys), on each shard (`manual_map`): rows
+    where the rules split them, value heads with the key heads they read, the time axis whole
+    (`_shard_specs`). Each packed document runs as a sequence of its own on its row's own chunks
+    (`rime_delta.chunk_table`), however many a row holds, the row's first taking `state` unless its first
+    token begins a document of its own; a forked call's (`forked`, its documents' slots a row's) each from its
+    slot of `state`'s given memories `[B, S', Hv, Dk, Dv]` or of those its documents leave, its rows packed by
+    its documents' firsts where it gives no starts (`Forked.starts`, as `port_case` plans it)."""
     dtype = jnp.result_type(query, key, value)
     query, key, value = (x.astype(dtype) for x in (query, key, value))
     if forked is not None and starts is None:
@@ -1556,7 +1556,7 @@ def rime_rule(query, key, value, g, beta, state=None, *, starts=None, max_segmen
     specs = (four, four, four, decays, three, table, resets, four, documents, documents)
     absent = tuple(at for at, x in enumerate(operands) if x is None)
     local = functools.partial(_without, functools.partial(
-        rime_delta.local_rule, segments=max_segments, scale=scale, held=0 if forked is None else forked.held),
+        rime_delta.local_rule, scale=scale, held=0 if forked is None else forked.held),
         absent)
     present = [at for at, x in enumerate(operands) if x is not None]
     return manual_map(local, tuple(specs[at] for at in present), (four, memory))(

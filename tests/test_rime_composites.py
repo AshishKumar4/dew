@@ -2064,7 +2064,7 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
     def trained(q, k, v, beta, h0, *decayed):
         def rule(q, k, v, beta, h0, *decayed):
             g = decayed[0] if decayed else None
-            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, segments=3, scale=width ** -0.5)
+            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, scale=width ** -0.5)
         outputs, pulled = jax.vjp(rule, q, k, v, beta, h0, *decayed)
         return pulled(outputs)
 
