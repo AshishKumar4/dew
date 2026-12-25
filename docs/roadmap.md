@@ -23,7 +23,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
-- P1 findings. [19588, 19665, 19759, 19773, 19868, 20044, 20181, 20191, 20250]
+- P1 findings. [19588, 19665, 19759, 19773, 19868, 20044, 20181, 20191, 20250, 20273]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
@@ -77,9 +77,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [20183]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
-- P2 findings. [20216]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
