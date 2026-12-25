@@ -1696,6 +1696,10 @@ def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorde
         {"test": test, "file": "tests/test_site.py", "seconds": 600.0, "target": 240.0,
          "map_task": "3.12:tests/test_site.py#test_site.draws-0-512",
          "fix": "fewer units a task (per_task, conditioning_per_task)"}]
+    # On a machine of half the pace it is within two targets, and past what a task may take all the same.
+    slower = [{**rows[0], "host": "slow", "tests": {test: 700.0}}, {**rows[1], "host": "slow"}]
+    found = ci.slow({"rows": slower}, 240.0, base, {"slow": 2.0})
+    assert [(each["seconds"], each["target"]) for each in found] == [(700.0, ci.planning.wall_budget())]
 
 
 def _live(stat: Path) -> bool:

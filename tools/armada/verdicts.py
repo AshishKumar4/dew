@@ -198,7 +198,7 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
         for test, ran in (row_.get("tests") or {}).items():
             seconds = ran / (paced or {}).get(host, 1.0)
             most = target * ci.costs.SITE_TARGETS if mapped else target
-            if seconds <= most and ran > budget and not mapped:
+            if seconds <= most and ran > budget:
                 seconds, most = ran, budget
             if seconds <= most or (base is not None and test in base and not mapped):
                 continue
