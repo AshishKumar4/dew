@@ -74,6 +74,12 @@ permissions:
 cache-mode: read
 
 env:
+  # A git transfer slower than 1,000 bytes a second for 30 s ends: actions/checkout sets no such floor, and
+  # in 35 hours 14 of 6,068 checkouts stood silent for 3 to 14 minutes, five of them lint's or the package
+  # check's, which a train waits for (2026-12-25). The action tries a fetch again itself; where the checkout
+  # after it ends so, the job fails and its gates or tests run on the fleet.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "30"
   # Always use uv-managed CPython builds so tools/armada/install.sh compiles writable stdlib
   # bytecode instead of picking root-owned system /usr/lib/python3.14 on ubuntu-latest.
   UV_PYTHON_PREFERENCE: only-managed
