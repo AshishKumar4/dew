@@ -21,6 +21,7 @@ import contextvars
 import dataclasses
 import functools
 import math
+import operator
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -31,6 +32,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from jax.typing import DTypeLike
 
 from .. import _cache
 from .._records import ADDED
@@ -253,8 +255,7 @@ class AnchorShift(nn.Module):
     def __call__(self, weights) -> jax.Array:
         # Held whole before the tokens' weights contract it, as a read's queries are (`DepthAttention`).
         shift = self.param('bias', nn.initializers.zeros, (self.knots, self.features), jnp.float32)
-        weights, shift = weighed_rows(weights, constrained(shift, jax.sharding.PartitionSpec()))
-        return jnp.einsum('...r,rd->...d', jnp.asarray(weights, jnp.float32), shift)
+        return mixed_table(weights, constrained(shift, jax.sharding.PartitionSpec()), jnp.float32)
 
 
 class LoopBridge(nn.Module):
@@ -302,8 +303,7 @@ class LoopBridge(nn.Module):
 
         aligned = product(end.astype(wide) - source, matrix) * scale + target
         refined = aligned + product(product(aligned, down), up)
-        weights, gate = weighed_rows(weights, gate)
-        opened = logistic(jnp.einsum('...r,r->...', jnp.asarray(weights, wide), gate.astype(wide)))
+        opened = logistic(mixed_table(weights, gate.astype(wide), wide))
         return opened[..., None], refined
 
 
@@ -391,16 +391,18 @@ def _pairs_summed(weights: jax.Array) -> jax.Array:
 
 
 class ActiveRows(NamedTuple):
-    """A pass's or a scalar time's weights over its reads' rows, beside the run of adjacent rows it weighs
-    (`active_rows`): each reader cuts its tables to those rows before it contracts them (`weighed_rows`), and
-    every row outside them weighs zero."""
+    """An evaluation's weights over its reads' rows, beside the run of adjacent rows they weigh
+    (`active_rows`): a pass's or a scalar time's one run, which every token reads, or a token's or a batch
+    row's own, each from its own row. A reader mixes each token's rows of its tables at its run alone
+    (`mixed_table`), or cuts its tables to the one run every token reads before a product contracts them
+    (`weighed_rows`); every row outside a run weighs zero."""
 
     whole: jax.Array
-    """Its weight at every row, `[rows]`."""
+    """Its weight at every row, `[..., rows]`."""
     weights: jax.Array
-    """The run's own weights, `[count]`."""
+    """The run's own weights, `[..., count]`."""
     start: jax.Array
-    """The run's first row."""
+    """The run's first row: one, or a token's own `[...]`."""
 
     @property
     def ndim(self) -> int:
@@ -416,22 +418,31 @@ def active_rows(weights: RowWeights, count: int, knot_rows: int = 0) -> RowWeigh
 @overload
 def active_rows(weights: None, count: int, knot_rows: int = 0) -> None: ...
 def active_rows(weights: RowWeights | None, count: int, knot_rows: int = 0) -> RowWeights | None:
-    """`weights` over the reads' rows with the run of adjacent rows a pass or a scalar time weighs: its tables
-    then hold those rows alone, exactly the contraction of them all and its derivative. A pass's one-hot
+    """`weights` `[..., rows]` over the reads' rows with the run of adjacent rows each weighs: its tables then
+    hold those rows alone, exactly the contraction of them all and its derivative. A pass's one-hot
     (`PassReads.active_rows`, no `knot_rows`) runs its `count` rows from the first of any weight; a time's
     linear weights over knots of `knot_rows` rows each run a knot further, from the knot before the first
     weighted one's, so the run covers both knots beside a weighted knot, which the time's derivative reaches
-    there (JAX's hat derivative at a knot weighs both neighbours). The first weighted row is found by a select
-    over the few rows, which fuses into the cuts reading it. Weights a token's or a batch row's own, whose
-    runs differ, and weights of no more rows than the run stay as they are."""
+    there (JAX's hat derivative at a knot weighs both neighbours); a run past the last row starts earlier, so
+    it ends at it. A scalar time's or a pass's weights `[rows]` run once for every token; a token's or a
+    batch row's own (a packed document's time, `[B, S, rows]`; a row's, `[B, 1, rows]`) run from each one's
+    own row, its token-local `start` laid as its weights are, row-sharded as they are. The first weighted row
+    is found by a select over the few rows, which fuses into the cuts reading it. Weights of no more rows than
+    the run stay as they are."""
     run = count + knot_rows
-    if weights is None or isinstance(weights, ActiveRows) or weights.ndim != 1 or weights.shape[0] <= run:
+    if weights is None or isinstance(weights, ActiveRows) or (rows := weights.shape[-1]) <= run:
         return weights
-    first = jnp.zeros((), jnp.int32)
-    for row in reversed(range(weights.shape[0])):
-        first = jnp.where(weights[row] > 0, jnp.int32(row), first)
+    first = jnp.zeros(weights.shape[:-1], jnp.int32)
+    for row in reversed(range(rows)):
+        first = jnp.where(weights[..., row] > 0, jnp.int32(row), first)
     start = jnp.maximum(first // knot_rows - 1, 0) * knot_rows if knot_rows else first
-    return ActiveRows(weights, jax.lax.dynamic_slice_in_dim(weights, start, run), start)
+    start = jnp.minimum(start, rows - run)
+    return ActiveRows(weights, jnp.take_along_axis(weights, _run_of(start, run), axis=-1, mode="clip"), start)
+
+
+def _run_of(start: jax.Array, count: int) -> jax.Array:
+    """The rows of runs of `count` rows from `start` (one, or a token's own `[...]`), `[..., count]`."""
+    return start[..., None] + jnp.arange(count, dtype=jnp.int32)
 
 
 def one_row(weights: jax.Array, row) -> ActiveRows:
@@ -441,13 +452,39 @@ def one_row(weights: jax.Array, row) -> ActiveRows:
 
 
 def weighed_rows[Tables](weights: RowWeights, tables: Tables) -> tuple[jax.Array, Tables]:
-    """`weights` as an array and each of `tables` `[rows, ...]` at the rows it weighs: the run's of
-    `ActiveRows`, else both as they are."""
+    """`weights` as an array and each of `tables` `[rows, ...]` at the rows it weighs, for a reader whose
+    tables meet every token in one product (a router's rows of change, `moe.pass_change`; a read's queries
+    and adapters, `DepthAttention.weighed_parameters`): the one run every token reads (`ActiveRows` of a pass
+    or a scalar time), each table cut to it; else every row, a token's own runs' whole weights among them. A
+    product reads each of its rows once for every token, where tokens' own runs, which differ, would read
+    each token's rows again for it, one product a token; a reader mixing its rows a token apart reads each
+    token's run alone (`mixed_table`)."""
     if not isinstance(weights, ActiveRows):
         return weights, tables
+    if weights.start.ndim:
+        return weights.whole, tables
     count = weights.weights.shape[0]
     return weights.weights, jax.tree.map(
         lambda table: jax.lax.dynamic_slice_in_dim(table, weights.start, count), tables)
+
+
+def mixed_table(weights: RowWeights, table: jax.Array, dtype: DTypeLike | None = None) -> jax.Array:
+    """`Σ_r weights[..., r] table[r]`, `[..., *table.shape[1:]]`: the rows of `table` `[rows, ...]` an
+    evaluation's weights mix, a pass's or a scalar time's alike over its tokens or a token's own (`weights`
+    in `dtype` where it is given). Weights `[..., rows]` contract every row in one product, and the one run
+    every token reads (`ActiveRows`) its rows alone, cut from the table; a token's own run (a packed
+    document's time) mixes its own rows alone, read from the table at its run's rows (`ActiveRows.start`)
+    and summed a row at a time: a token's few rows, in the fusion of the reader's arithmetic on the mixture,
+    where a product of every row would form the mixture of every token apart first."""
+    if not isinstance(weights, ActiveRows):
+        return jnp.tensordot(jnp.asarray(weights, dtype), table, axes=1)
+    run = weights.weights if dtype is None else weights.weights.astype(dtype)
+    if not weights.start.ndim:
+        return jnp.tensordot(run, jax.lax.dynamic_slice_in_dim(table, weights.start, run.shape[0]), axes=1)
+    lanes = (1,) * (table.ndim - 1)
+    terms = (run[..., index].reshape(*weights.start.shape, *lanes)
+             * jnp.take(table, weights.start + index, axis=0, mode="clip") for index in range(run.shape[-1]))
+    return functools.reduce(operator.add, terms)
 
 
 @overload
@@ -458,9 +495,15 @@ def over_streams(weights, ndim):
     """Read weights `[..., rows]` laid over a stream of `ndim` axes `[B, *tokens, *streams, D]`: a row's or a
     token's (`[B, 1, rows]`, `[B, S, rows]`) given a unit axis for each stream axis past its tokens
     (hyper-connections' `[B, S, M, D]`), so what they weigh broadcasts over the streams; a scalar time's
-    `[rows]` (`ActiveRows`' too) broadcasts as it is."""
+    `[rows]` (and the one run of `ActiveRows` every token reads) broadcasts as it is; a token's own run is
+    laid so, its `start` with its weights."""
     if isinstance(weights, ActiveRows):
-        return weights
+        extra = ndim - weights.weights.ndim
+        if not weights.start.ndim or extra <= 0:
+            return weights
+        lead, unit = weights.start.shape, (1,) * extra
+        return ActiveRows(weights.whole.reshape(*lead, *unit, -1), weights.weights.reshape(*lead, *unit, -1),
+                          weights.start.reshape(*lead, *unit))
     weights = jnp.asarray(weights)
     extra = ndim - weights.ndim
     if weights.ndim == 1 or extra <= 0:
@@ -500,8 +543,8 @@ class StepGate(nn.Module):
         wi = _whole(_vectors(self, "gate_in", self.rows, self.features))
         ws = _whole(_vectors(self, "gate_step", self.rows, self.features))
         b = self.param("gate_bias", nn.initializers.constant(2.0), (self.rows,), jnp.float32)
-        weights, tables = weighed_rows(weights, (wi, ws, constrained(b, jax.sharding.PartitionSpec())))
-        return _gate(entered, delta, weights, *tables, self.norm_eps)
+        bias = constrained(b, jax.sharding.PartitionSpec())
+        return _gate(entered, delta, weights, wi, ws, bias, self.norm_eps)
 
 
 @functools.partial(jax.checkpoint, static_argnums=(6,))
@@ -511,10 +554,10 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
     def score(x, query):
         # The normalized rows' dot with the query, the inverse RMS factored out of its sum.
         rows, inverse = _rows_and_inverse(x, eps)
-        return jnp.sum(rows * jnp.einsum('...r,rd->...d', weights, query), axis=-1) * inverse[..., 0]
+        return jnp.sum(rows * mixed_table(weights, query), axis=-1) * inverse[..., 0]
 
     logits = (score(entered, wi) + score(delta, ws)) * (entered.shape[-1] ** -0.5)
-    return logistic(logits + jnp.einsum('...r,r->...', weights, bias))[..., None].astype(delta.dtype)
+    return logistic(logits + mixed_table(weights, bias))[..., None].astype(delta.dtype)
 
 
 class CrossPassMemory(nn.Module):
@@ -577,8 +620,7 @@ class CrossPassMemory(nn.Module):
     def read(self, lanes, weights):
         if self.lanes == 1:
             return lanes[0]
-        weights, bias = weighed_rows(weights, _whole(self.pre_bias))
-        return _memory_read(lanes, weights, _whole(self.pre), bias, self.norm_eps)
+        return _memory_read(lanes, weights, _whole(self.pre), _whole(self.pre_bias), self.norm_eps)
 
     def update(self, lanes, total, weights):
         """`lanes` moved toward the `total` `[..., D]` the pass before wrote, at the update row `weights`
@@ -593,9 +635,8 @@ class CrossPassMemory(nn.Module):
             mix = _whole(tuple(map(_whole, self.mix)))
             mix_bias = _whole(tuple(held.get(row, zero) for row in range(self.update_rows)))
         query = _whole(self.beta) if mixed else jnp.zeros((self.lanes, self.features), jnp.float32)
-        weights, (rate_bias, mix_bias) = weighed_rows(weights, (_whole(self.rate_bias), mix_bias))
-        return _memory_update(lanes, total, weights, query, rate_bias, mix, mix_bias, self.norm_eps,
-                              self.sinkhorn_iters)
+        return _memory_update(lanes, total, weights, query, _whole(self.rate_bias), mix, mix_bias,
+                              self.norm_eps, self.sinkhorn_iters)
 
 
 _TABLE = re.compile(r"update_(rate|mix)_(\d+)(_\d+)?")
@@ -668,7 +709,7 @@ def _memory_logits(rows, inverse, weights, query, bias):
     and `inverse` their inverse RMS `[h, ..., 1]` (`_rows_and_inverse`), which scales the product's sums."""
     weights = over_streams(weights, rows.ndim - 1)
     return (jnp.einsum('h...d,hd->...h', rows, query) * _lane_last(inverse) * rows.shape[-1] ** -0.5
-            + jnp.einsum('...r,rh->...h', weights, bias))
+            + mixed_table(weights, bias))
 
 
 def _lane_last(inverse):
@@ -692,7 +733,7 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     if qm is None:  # one lane, which no mixer has (`CrossPassMemory`)
         return mixed_lanes(lanes, None, rate, total)
     scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
-    logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + jnp.einsum('...r,rhj->...hj', weights, bm)
+    logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + mixed_table(weights, bm)
     axes = residual_axes(total)
     mixing = softmax_sinkhorn(logits, iterations, 1e-6, axes=(*axes[:-1], None, None))
     return _blended_lanes(lanes, mixing, rate, total, axes)
