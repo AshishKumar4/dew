@@ -332,6 +332,10 @@ class Pids:
         return row
 
 
+def _kept(row) -> bool:
+    return True
+
+
 class TablesHeld:
     """A step that writes, in each row, the bytes of decoded tables its reading process keeps
     (`dew.data.concurrent.TABLES`)."""
@@ -347,8 +351,9 @@ def test_a_pooled_mixtures_workers_keep_one_share_of_its_tables_budget():
     read's memory budget for decoded tables (`Loading.tables_share`) over every worker of the read: each
     corpus's share of the pool sized its own over its workers alone, so K corpora held about K budgets (row
     20173)."""
-    corpora = [Memory(rows(name, 16), shard_rows=4).named(name).map(TablesHeld(), identity="tables-held@1")
-               for name in ("left", "right")]
+    # A filter's possible drops cut the read per share, each corpus read in its share of the pool.
+    corpora = [Memory(rows(name, 16), shard_rows=4).named(name).filter(_kept, reason="none")
+               .map(TablesHeld(), identity="tables-held@1") for name in ("left", "right")]
     data = compile(mix(corpora).batch(4), read="indexed",
                    loading=dataclasses.replace(READ, workers=2, ram_budget_mb=64))
     with positioned(data.train) as stream:
