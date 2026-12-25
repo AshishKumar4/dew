@@ -315,23 +315,33 @@ def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
 
 
 def _rime_admitted(case: GroupedCase) -> RimeLaunch | str:
-    """`case`'s one Rime launch, or why none of Rime's GEMMs takes it: the decode GEMV (`_rime_gemv`), or the
-    GEMM `_rime_launch` makes of it where it carries nothing Rime's launch does not take (`_rime_unfit`) and
-    Rime's own planner takes that launch at its operands (`composites.planned`, as XLA's pass plans it), its
-    verdicts the refusal. Asked once a call (`GroupedCase.rime`): the Rime selector's needs, its refusal and
-    the launch read the one answer (row 19505)."""
-    if (sm := rows_dispatch.target_sm()) is None:
-        return "no target names Rime's GPU"
+    """`case`'s one Rime launch, or why none of Rime's GEMMs takes it: the decode GEMV (`_rime_gemv`,
+    `_rime_gemv_launch`, which reads no target), or the GEMM `_rime_launch` makes of it at the target where
+    it carries nothing Rime's launch does not take (`_rime_unfit`) and Rime's own planner takes that launch
+    at its operands (`composites.planned`, as XLA's pass plans it), its verdicts the refusal. Asked once a
+    call (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer
+    (row 19505)."""
     if _rime_gemv(case):
-        return RimeLaunch(_rime_composites.splitk_gemv, *_rime_launch(case, _rime_composites.splitk_gemv, sm))
+        return RimeLaunch(_rime_composites.splitk_gemv, *_rime_gemv_launch(case))
     if (unfit := _rime_unfit(case)) is not None:
         return f"Rime's GEMMs do not take {unfit}"
+    if (sm := rows_dispatch.target_sm()) is None:
+        return "no target names Rime's GPU"
     plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
     launch, operands = _rime_launch(case, plan, sm)
     if (reason := _rime_composites.declined(sm, launch, *operands)) is None:
         return RimeLaunch(plan, launch, operands)
     return f"Rime's own planner declines the launch the call makes: {reason}"
+
+
+def _rime_gemv_launch(case: GroupedCase) -> tuple[Callable, tuple]:
+    """The decode GEMV's launch at `case`'s operands (`splitk_gemv`), `(launch, operands)`: its tokens times
+    its one matrix, a function of the call's array operands as `_rime_launch`'s is."""
+    args, options = case.stated
+    out_dtype = jnp.dtype(options['out_dtype'])
+    return ((lambda tokens, other: _rime_composites.splitk_gemv(tokens, other[0], output_dtype=out_dtype)),
+            tuple(args[:2]))
 
 
 def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, tuple]:
@@ -347,8 +357,6 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     args, options = case.stated
     tokens, other = args[:2]
     out_dtype = jnp.dtype(options['out_dtype'])
-    if plan is _rime_composites.splitk_gemv:
-        return (lambda tokens, other: plan(tokens, other[0], output_dtype=out_dtype)), (tokens, other)
     # Its hooks as programs, their sides the call's epilogue then prologue operands after the product's own.
     if isinstance(case.programs, str):
         raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {case.programs}")
