@@ -1,7 +1,6 @@
 """Attention input-conditioned terms (`dew.nn.attention_terms`), native band biases (`BandBias`, `Kind.BAND`),
 and per-query projected sinks streaming."""
 
-import contextlib
 import dataclasses
 
 import jax
@@ -35,26 +34,6 @@ def _layer(dtype=jnp.float32, max_seq_len: int = 16) -> CausalSelfAttention:
     return CausalSelfAttention(MixerContext(
         emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH,
         max_seq_len=max_seq_len, qk_norm=False, dtype=dtype), nope=True, **TERMS)
-
-
-def _on_rime(fn):
-    """`fn` with its attention on Rime's (`attending`), its fp32 products declared as Rime multiplies them,
-    TF32 (`attention_kernels.TF32_PRODUCTS`, the suite's run declaring IEEE fp32's): a CPU's decomposition
-    multiplies fp32 as the references do."""
-    ran = attending("rime")(fn)
-
-    def run(*args):
-        with jax.default_matmul_precision("tensorfloat32"):
-            return ran(*args)
-
-    return run
-
-
-@contextlib.contextmanager
-def _tracing_on_rime():
-    """Within the block, attention traced on Rime's, its fp32 products declared TF32's (`_on_rime`)."""
-    with generation.chosen(attention="rime"), jax.default_matmul_precision("tensorfloat32"):
-        yield
 
 
 def _clip(x, threshold, scale=None):
@@ -103,7 +82,8 @@ def test_an_attention_layers_own_terms_are_their_formulas():
         return params, x
 
     kernels = ("reference", "rime")
-    runs = {"reference": attending("reference")(jax.jit(layer.apply)), "rime": _on_rime(jax.jit(layer.apply))}
+    runs = {implementation: attending(implementation)(jax.jit(layer.apply))
+            for implementation in ("reference", "rime")}
     ref_fp32, ref_fp64 = _by_hand(jnp.float32), _by_hand(jnp.float64)
     assert_as_exact(lambda params, x: {kernel: fn(params, x) for kernel, fn in runs.items()},
                     lambda params, x: dict.fromkeys(kernels, ref_fp32(params, x)), draw,
@@ -245,18 +225,18 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
 
     quadratic = (1, HEADS, BANDED, BANDED)
     banded = (1, HEADS, BANDED, band.band_width(spec.extent))
-    with _tracing_on_rime():
+    with generation.chosen(attention="rime"):
         assert quadratic not in staged(MixerCall()) and quadratic in staged(stated)
         assert not staged(None) & {(1, HEADS, queries, BANDED) for queries in (cut, BANDED - cut)}
     with generation.chosen(attention="reference"):
         assert banded not in staged(MixerCall()) and quadratic in staged(MixerCall())
 
     wide = stepped(layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64)), stated)
-    assert_as_exact(_on_rime(stepped(layer, MixerCall())),
-                    _on_rime(stepped(layer, stated)), draw, "a relative bias as a band",
+    assert_as_exact(attending("rime")(stepped(layer, MixerCall())),
+                    attending("rime")(stepped(layer, stated)), draw, "a relative bias as a band",
                     seeds=SEEDS, truth_fn=attending("reference")(wide))
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
-    assert_as_exact(_on_rime(jax.jit(cached(layer))),
+    assert_as_exact(attending("rime")(jax.jit(cached(layer))),
                     attending("reference")(jax.jit(cached(layer))), draw, "a cached relative bias as a band",
                     seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 
@@ -286,7 +266,7 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
     whole, wide = jax.jit(layer.apply), jax.jit(layer.clone(ctx=dataclasses.replace(
         layer.ctx, dtype=jnp.float64)).apply)
     step = MixerCall(decode=True)
-    with _tracing_on_rime():
+    with generation.chosen(attention="rime"):
         _, opened = layer.apply(params, jnp.zeros((ROWS, 1, FEATURES)), step, mutable=["cache"])
         _, wrote = layer.apply({**params, **opened}, jnp.zeros((ROWS, prefill, FEATURES)), step,
                                mutable=["cache"])
@@ -296,7 +276,7 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
               if isinstance(var.aval, ShapedArray)}
     assert (ROWS, HEADS, 1, band.band_width(spec.extent)) in staged
     assert not {(ROWS, HEADS, 1, capacity), (ROWS, 1, 1, capacity)} & staged, staged
-    assert_as_exact(_on_rime(jax.jit(decoded)),
+    assert_as_exact(attending("rime")(jax.jit(decoded)),
                     attending("reference")(lambda v, x: as_stepped(lambda held: whole(v, held), x, prefill)),
                     draw, "a relative bias decoded through its band", seeds=SEEDS,
                     truth_fn=attending("reference")(

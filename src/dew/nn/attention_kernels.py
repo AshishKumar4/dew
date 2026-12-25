@@ -524,8 +524,9 @@ def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int
 def _rime_planned(case: AttentionCase) -> bool:
     """Whether Rime's plan admits `case`'s forward and backward on the GPU it targets
     (`codegen_plan_attention_launch`'s `prefill_fwd` and `prefill_bwd`): its heads, its keys' width and its
-    values' (a latent call's narrower values), dtype and hooks; a host targeting none runs the launch's
-    meaning (`composites.attention_surface`'s decomposition), which takes any."""
+    values' (a latent call's narrower values), dtype and hooks, an fp32 call's at either precision where it
+    plans fp32 products (mma.sync's families); a host targeting none runs the launch's meaning
+    (`composites.attention_surface`'s decomposition), which takes any."""
     if (sm := target_sm()) is None:
         return True
     return all(accepts(_rime.codegen_plan_attention_launch, sm, case.rows, case.queries, case.keys,
@@ -600,17 +601,10 @@ RIME_DECODE_SUPPORTS = (
 (`_RIME_OPERANDS`) and its plan's admission, a head's sinks or each query's own alike."""
 
 def _rime_launches() -> bool:
-    """Whether Rime's attention launches its kernels here: for a CUDA GPU of sm80 or later (`target_sm`). Off
-    one it runs its launch's meaning (`composites.attention_surface`'s decomposition), whose products state
+    """Whether Rime's decode launches its kernels here: for a CUDA GPU of sm80 or later (`target_sm`). Off one
+    it runs its launch's meaning (`composites.attention_decode_direct`'s decomposition), whose products state
     no precision and take the run's, so they compute whatever it declares."""
     return target_sm() is not None
-
-
-TF32_PRODUCTS = _Need('products', lambda case: not case.fp32_products or not _rime_launches(),
-                      "the call's fp32 operands multiply in IEEE fp32 (`highest`, stated or the run's), and "
-                      "Rime's attention multiplies them in TF32", row=INHERENT)
-"""Rime's attention's fp32 products, TF32's where it launches (`_rime_launches`): a call declaring them in
-IEEE fp32 takes XLA's, which computes them (its decode's own products `RIME_DECODE_PRODUCTS` states)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -669,7 +663,7 @@ XLA = Kernel[AttentionCase]('xla', (_FAST_HANDOFF, *XLA_SUPPORTS), generic=True,
 _RIME_RUNTIME = _Need('rime_runtime', lambda case: rime_ready(),
                       "the active JAX build carries no `rime.*` composite across its transformations (vmap, "
                       "checkify), as every Rime launch requires (`rows_dispatch.rime_ready`)", row=INHERENT)
-RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, TF32_PRODUCTS, _RIME_RUNTIME), rime=True)
+RIME = Kernel[AttentionCase]('rime', (*RIME_SUPPORTS, _RIME_RUNTIME), rime=True)
 FLASH_INFERENCE = Kernel[AttentionCase]('flash_inference', (*FLASH_SUPPORTS, *RIME_SUPPORTS))
 CUDNN_INFERENCE = Kernel[AttentionCase]('cudnn_inference', (*CUDNN_NEEDS, *RIME_SUPPORTS))
 

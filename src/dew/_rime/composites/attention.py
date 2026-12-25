@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -375,8 +376,18 @@ def _surface_forward_f32(walk: _Walk, *, sinks: jax.Array | None,
         acc = acc * before[..., None] + jnp.einsum("bhqk,bkhd->bhqd", weights * walk.kept(at), values)
         return (peak, total * before + jnp.sum(weights, axis=-1), acc), None
 
-    (m, total, acc), _ = jax.lax.scan(walked, (m, total, acc), walk.blocks())
+    (m, total, acc), _ = jax.lax.scan(walked, _seeded((m, total, acc), walk), walk.blocks())
     return _finished(m, total, acc)
+
+
+def _seeded(carry, walk: _Walk, *read):
+    """A walk's scan `carry` varying over every manual axis the walk's operands and the arrays it `read`s
+    vary over (`sharding.varying_like`): its steps compute from them, so a carry seeded invariant took
+    another type than theirs under a checked map (a step's Manual experts beside its Explicit FSDP axis)."""
+    from dew.nn.sharding import varying_like
+
+    operands = [leaf for leaf in jax.tree.leaves((walk, read)) if isinstance(leaf, jax.Array)]
+    return jax.tree.map(lambda each: varying_like(each, *operands), carry)
 
 
 def _finished(m: jax.Array, total: jax.Array, acc: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -414,7 +425,7 @@ def _rounded_forward_f32(walk: _Walk, start: jax.Array) -> tuple[jax.Array, jax.
         at, keys, _, keyed, scales = block
         return jnp.maximum(m, jnp.max(walk.scored(at, keys, keyed, walk.others, scales)[0], axis=-1)), None
 
-    m, _ = jax.lax.scan(peaked, start, walk.blocks())
+    m, _ = jax.lax.scan(peaked, _seeded(start, walk), walk.blocks())
     shift = jnp.where(jnp.isfinite(m), m, jnp.float32(0.0))
     rounds = jnp.float32(walk.rounds)
 
@@ -427,7 +438,7 @@ def _rounded_forward_f32(walk: _Walk, start: jax.Array) -> tuple[jax.Array, jax.
                 acc + jnp.einsum("bhqk,bkhd->bhqd", coded * walk.kept(at), values)), None
 
     zero = jnp.zeros((*m.shape, walk.values.shape[-1]), jnp.float32)
-    (total, acc), _ = jax.lax.scan(walked, (jnp.zeros_like(m), zero), walk.blocks())
+    (total, acc), _ = jax.lax.scan(walked, _seeded((jnp.zeros_like(m), zero), walk), walk.blocks())
     return _finished(shift, total, acc)
 
 
@@ -482,7 +493,7 @@ def _surface_delta_f32(walk: _Walk, dout: jax.Array, out: jax.Array | None, lse:
     # Without an output (a dropping call's) no keyed share is summed: its carry one zero.
     start = (jnp.zeros(reverse.held.shape[:-1], jnp.float32),
              jnp.zeros(reverse.cotangent.shape if out is not None else (), jnp.float32))
-    (rows, keyed), _ = jax.lax.scan(weighed, start, walk.blocks())
+    (rows, keyed), _ = jax.lax.scan(weighed, _seeded(start, walk, reverse), walk.blocks())
     if out is not None:
         rows = rows + jnp.sum(reverse.cotangent * (jnp.moveaxis(out.astype(jnp.float32), 1, 2) - keyed),
                               axis=-1)
@@ -521,7 +532,7 @@ def _surface_backward_f32(walk: _Walk, dout: jax.Array, lse: jax.Array, tail: ja
         return (dq, tuple(each + more for each, more in zip(dothers, dblock, strict=True))), (found, dkeyed)
 
     start = (jnp.zeros_like(walk.queries), tuple(jnp.zeros_like(each) for each in walk.others))
-    (dq, dothers), (found, dkeyed) = jax.lax.scan(walked, start, walk.blocks())
+    (dq, dothers), (found, dkeyed) = jax.lax.scan(walked, _seeded(start, walk, reverse, rows), walk.blocks())
     dk, dv = (None, None) if not keys_too else (_unblocked(each, 1, walk.length) for each in found)
     dkeyed = tuple(_unblocked(each, each.ndim - 2, walk.length) for each in dkeyed)
     return dq, dk, dv, (walk.terms(dkeyed, dothers) if walk.bias is not None else ())
@@ -713,6 +724,19 @@ def _stripped(found: tuple[jax.Array, ...], lead: int, taken: int) -> tuple[jax.
     return (*found[:lead], *found[lead + taken:])
 
 
+def _at_its_precision[**P, R](meaning: Callable[P, R]) -> Callable[P, R]:
+    """`meaning`, a decomposition, with its products at its launch's `precision` attribute: the run's at the
+    default, IEEE fp32's at the highest, whatever the run declares."""
+    @functools.wraps(meaning)
+    def computed(*args: P.args, **kwargs: P.kwargs) -> R:
+        highest = kwargs.get("precision") == "highest"
+        with jax.default_matmul_precision("highest") if highest else contextlib.nullcontext():
+            return meaning(*args, **kwargs)
+
+    return computed
+
+
+@_at_its_precision
 def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: float, layout: str = "bhsd",
                     heads: int = 1, spans: bool = False, runs: int = 1, ids: bool = False, bits: bool = False,
                     sinks: str | None = None, initial: str | None = None, values: str = "value",
@@ -723,7 +747,8 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
                     query_scales: bool = False, key_scales: bool = False, rounds: float | None = None,
                     gate: str | None = None, output_scale: float | None = None, keeps_ungated: bool = False,
                     keeps_prologued: bool = False, deterministic: bool = False, uses_pdl: bool = False,
-                    delta_form: str | None = None, **prologue: AttrInput) -> tuple[jax.Array, ...]:
+                    delta_form: str | None = None, precision: str = "default",
+                    **prologue: AttrInput) -> tuple[jax.Array, ...]:
     """`rime.attention`'s own arithmetic over its operands as its attributes order them, in XLA: what a host
     lowering no Rime composite runs, and the meaning a Rime launch holds to. A forward returns its output, its
     base-2 log-sum-exp and that's tail; a delta and a backward take the tail after the log-sum-exp. A
@@ -733,8 +758,8 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
     and the gate after V; a deterministic backward's two counters follow the queries' gradient. A forward's
     query prologue's operands follow every other input, as a backward's rotary angles do (the bias
     gradients' storage after them); a backward and a delta take the prologued queries and keys in their
-    places."""
-    del accurate, uses_pdl, runs
+    places. Its products at the launch's `precision` (`_at_its_precision`)."""
+    del accurate, uses_pdl, runs, precision
     forward = direction in ("forward", "fwd")
     in_key = values == "key"
     q, k = operands[0], operands[1]
@@ -803,6 +828,8 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
                 *(() if not pulled else (_laid(pulled[0].astype(dout.dtype), layout), pulled[1])), *counters)
     return _surface_backward_decomp(operands, reverse, walk, rotary, layout, heads, hkv, counters,
                                     in_key=in_key, keys_too=grads != "dq", bias_grads=bias_grads)
+
+
 
 
 def _walked_parts(operands: tuple[jax.Array, ...], at: int, layout: str, heads: int, *, spans: bool,
@@ -911,9 +938,11 @@ class _SurfaceWork:
 
 def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
                         softcap: float | None, spans: Spans | None, bias: Bias | None, fill: float | None,
-                        dropout: Dropping | None, value_dim: int | None, accurate: bool,
+                        dropout: Dropping | None, value_dim: int | None, accurate: bool, precision: str,
                         uses_pdl: bool) -> dict:
-    """The attributes a forward and its backward state alike (`rime.attention`'s, none where unset)."""
+    """The attributes a forward and its backward state alike (`rime.attention`'s, none where unset): its
+    products' `precision` ("highest": an fp32 call's in IEEE fp32's accuracy, `Precision`; "default" TF32's)
+    among them."""
     sc_on, sc_val = _softcap_pair(softcap)
     return {
         "mask": mask, "scale": float(scale),
@@ -927,7 +956,8 @@ def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, sca
         "dropout": None if dropout is None else float(dropout.rate),
         "drop_queries": True if dropout is not None and dropout.queries is not None else None,
         "drop_keys": True if dropout is not None and dropout.keys is not None else None,
-        "values": "key" if value_dim is not None else None, "value_dim": value_dim, "accurate": accurate}
+        "values": "key" if value_dim is not None else None, "value_dim": value_dim, "accurate": accurate,
+        "precision": None if precision == "default" else precision}
 
 
 def _taken(*parts: Spans | Bias | Dropping | None) -> tuple[jax.Array, ...]:
@@ -944,7 +974,7 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                       query_scales: jax.Array | None = None, key_scales: jax.Array | None = None,
                       rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
                       prologue: Prologue | None = None, keeps_prologued: bool = False,
-                      uses_pdl: bool = False, reads: int | None = None,
+                      precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
                       reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s forward over `layout`'s Q, K and V (`bshd` `[B, S, H, D]`, `bhsd`
     `[B * H, S, D]`, `heads` of Q's rows a batch row), V the leading `value_dim` columns of K where `v` is
@@ -961,10 +991,12 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     from no sinks or carried state. Its `prologue` norms and rotates the queries before their scores (bshd;
     its keys arrive prologued), and its `gate` multiplies the output (`Gate`); a call keeping its residuals
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
-    (`keeps_prologued`) after the rest. `reads` the most keys each query's spans let it see where given (a
-    selection's budget, QSA's), and `reached` the keys left and right of its own each reaches beside `mask`
-    (its call's static causality and window over spans), which the work its launch states holds to
-    (`_SurfaceWork`)."""
+    (`keeps_prologued`) after the rest. Its products at `precision`: TF32's at the default, an fp32 call's,
+    IEEE fp32's accuracy at the highest (its fp32 operands split into TF32 parts). `reads` the most keys each
+    query's spans let it see where given (a selection's budget, QSA's), which the work its launch states holds
+    to (`_SurfaceWork`). `reads` the most keys each query's spans let it see where given (a selection's
+    budget, QSA's), and `reached` the keys left and right of its own each reaches beside `mask` (its call's
+    static causality and window over spans), which the work its launch states holds to (`_SurfaceWork`)."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -988,7 +1020,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
         key_scales=True if key_scales is not None else None, rounds=None if rounds is None else float(rounds),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
-                              value_dim=value_dim, accurate=accurate, uses_pdl=uses_pdl))
+                              value_dim=value_dim, accurate=accurate, precision=precision,
+                              uses_pdl=uses_pdl))
 
 
 def _gate_attributes(gate: Gate | None) -> dict:
@@ -1007,7 +1040,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
                             dlse: jax.Array | None = None, carried: Carried | None = None,
                             value_dim: int | None = None, heads: int = 1, accurate: bool = False,
                             gate: Gate | None = None, deterministic: bool = False,
-                            uses_pdl: bool = False, reads: int | None = None,
+                            precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
                             reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s delta of `attention_surface`'s call: its backward's `D` (f32, the statistics'
     layout) from its output's cotangent `dout`, its base-2 `lse` and that's `lse_tail`, plus its terms: the
@@ -1026,7 +1059,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     given = {"scale": scale, "layout": layout, "mask": mask, "window_size": window_size, "softcap": softcap,
              "spans": spans, "bias": bias, "fill": fill, "dlse": dlse, "carried": carried,
              "value_dim": value_dim, "heads": heads, "accurate": accurate, "deterministic": deterministic,
-             "uses_pdl": uses_pdl, "reads": reads, "reached": reached}
+             "precision": precision, "uses_pdl": uses_pdl, "reads": reads, "reached": reached}
     if gate is not None and products:
         _, effective, dgate = attention_surface_delta(q, k, v, dout, out, lse, lse_tail, gate=gate, **given)
         (delta,) = attention_surface_delta(q, k, v, effective, out, lse, lse_tail, dropout=dropout,
@@ -1050,7 +1083,8 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
         deterministic=True if deterministic else None, delta_form="products" if products else None,
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
-                              value_dim=value_dim, accurate=accurate, uses_pdl=uses_pdl))),
+                              value_dim=value_dim, accurate=accurate, precision=precision,
+                              uses_pdl=uses_pdl))),
         1 if gate is None else 3, len(counters))
 
 
@@ -1062,7 +1096,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
                                dropout: Dropping | None = None, value_dim: int | None = None,
                                heads: int = 1, dq_only: bool = False, accurate: bool = False,
                                rotary: Rotary | None = None, deterministic: bool = False,
-                               uses_pdl: bool = False, reads: int | None = None,
+                               precision: str = "default", uses_pdl: bool = False, reads: int | None = None,
                                reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s backward of `attention_surface`'s call (without sinks or a carried state, whose
     gradients `initial_gradients` states) from its base-2 `lse` and that's `lse_tail`, its output's
@@ -1088,7 +1122,8 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
         **({} if rotary is None else rotary.attributes()),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
-                              value_dim=value_dim, accurate=accurate, uses_pdl=uses_pdl)),
+                              value_dim=value_dim, accurate=accurate, precision=precision,
+                              uses_pdl=uses_pdl)),
         lead, len(counters))
 
 
@@ -1291,6 +1326,7 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     partials = jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width)
     return (_first_split(partials, splits, 2),
             _first_split(lse.reshape(batch * heads, queries), splits, 2, -math.inf))
+
 
 
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,

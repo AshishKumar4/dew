@@ -111,14 +111,15 @@ LAYERS = {
 }
 
 
-@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("tpu", None)])
+@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("rime", "sm80"), ("tpu", None)])
 def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implementation, target):
     """An fp32 call stating precision='highest' in a run at the default precision multiplies every fp32
     product of its gradient, forward and backward, at HIGHEST on each fused route that takes it
     (`precision.at_precision`, which holds the call's precision over the backward a custom derivative traces
     after the call): jax.nn's xla attention, fp32's declared cell on an H100 and an A100, traced as an H100
-    runs it, and splash's route, its Pallas kernels interpreted off a TPU. Never at the run's default; Rime's
-    attention, whose fp32 products are TF32's, takes no such call (`attention_kernels.TF32_PRODUCTS`)."""
+    runs it; Rime's launch on an A100 at its highest precision, its meaning's products IEEE fp32's
+    (`attention.fp32_products`); and splash's route, its Pallas kernels interpreted off a TPU. Never at the
+    run's default."""
     def loss(q, k, v):
         return jnp.sum(scaled_dot_product_attention(q, k, v, implementation=implementation,
                                                     precision="highest", causal=True) ** 2)
@@ -1212,7 +1213,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     update by a zero norm) and in the compute dtype otherwise, float32 under 32-true and float64 under a
     float64 run."""
     from dew.newton_schulz import ns_operands
-    from dew.nn import attention_kernels, precision, precision_values
+    from dew.nn import precision, precision_values
     from dew.nn.attention import attention_case, reference_only
     from dew.nn.kernels import recurrence_chunk, recurrence_selective
     from dew.nn.numerics import Dtypes, Numerics
@@ -1226,18 +1227,16 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     # The suite's lanes configure 'highest' (lane_environment); the run here declares the default.
     with generation.run_precision(Numerics("32-true")), jax.default_matmul_precision("default"):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
-        assert attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
+        assert not attention_case(query, query).fp32_products
         assert precision.rounds_products() and recurrence_chunk.fast_rounding(jnp.float32)
         assert all(admits(supports, np.float32) for supports in (*ports, recurrence_chunk.TEMPLATE_SUPPORTS))
     with generation.run_precision(Numerics("32-true", matmul="highest")):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)
         assert not reference_only(query.astype(jnp.bfloat16), None, None, force_fp32_for_softmax=True)
-        # Rime's attention multiplies fp32 operands in TF32 where it launches (an H100): the run's IEEE fp32
-        # products take XLA's there; off a GPU its launch's meaning computes them as declared.
-        with generation.assumed("sm90"):
-            assert not attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
-        assert attention_kernels.TF32_PRODUCTS.holds(attention_case(query, query))
-        assert attention_kernels.TF32_PRODUCTS.holds(attention_case(*(query.astype(jnp.bfloat16),) * 2))
+        # An fp32 call's products are IEEE fp32's, which Rime's attention computes at its highest precision; a
+        # 16-bit call's are its own.
+        assert attention_case(query, query).fp32_products
+        assert not attention_case(*(query.astype(jnp.bfloat16),) * 2).fp32_products
         assert precision_values.effective_precision(None) == "highest"
         assert not precision.rounds_products() and not recurrence_chunk.fast_rounding(jnp.float32)
         # A 16-bit call's rounded numbers are its intermediates', mamba_ssm's and fla's, its products whole

@@ -460,12 +460,19 @@ def triton_attention(query, key, value, causal: bool):
         implementation='triton'), query, key, value)
 
 
+def fp32_products(query, precision) -> bool:
+    """Whether a call multiplies fp32 operands in IEEE fp32 (`highest`, stated or the run's,
+    `precision_values.effective_precision`): Rime's attention then computes at its highest precision, its fp32
+    operands split into TF32 parts, where at the default it takes TF32's."""
+    return jnp.dtype(query.dtype) == jnp.float32 and declares_fp32_products(effective_precision(precision))
+
+
 def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, softcap, segment_ids,
                    lengths, starts, block_groups=None, image_groups=None, key_valid=None, key_runs=None,
                    places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                    dropout_places=None, bias=None, fill: float | None = None, in_key: bool = False,
                    prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
-                   decoding: bool = False):
+                   decoding: bool = False, precision=None):
     """The call on Rime's launch (`attention_rime.attend`) over its visibility as spans (`key_spans`): its
     causality, window, documents (`segment_ids`, or `CrossDocuments` aligned to their last keys), key lengths
     and starts, block and image groups, and key validity and counted places, with probability dropout at
@@ -483,7 +490,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     them. On a mesh it runs per shard (`on_attention_shards`): the key heads repeat until the
     tensor axes split them, the sinks split with their heads, and the ids, lengths, starts, groups,
     validity and places with their rows. Its requirements (`attention_kernels.RIME_SUPPORTS`) keep it off a
-    sharded sequence axis.
+    sharded sequence axis. An fp32 call declaring IEEE fp32 products (`precision`, stated or the run's)
+    computes at the launch's highest precision (`fp32_products`).
     """
     from dew._rime import composites
 
@@ -549,6 +557,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
         out, _ = attention_rime.attend(query, key, None if keyed else value, spans, bias=form, fill=fill,
                                        dropout=dropping, sinks=sinks, softcap=softcap,
                                        value_dim=value.shape[-1] if keyed else None, gate=launched_gate,
+                                       precision="highest" if fp32_products(query, precision) else "default",
                                        **fused)
         if gate is not None and launched_gate is None:
             out = output_hooked_rows(out, gate.fn, gate.sides)
@@ -1422,7 +1431,7 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                      key_runs=None, places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
                      dropout_places=None, mask_fill=None, in_key: bool = False, tpu_descriptor=None,
                      prologues: tuple[Hook, Hook] | None = None, output: Hook | None = None,
-                     decoding: bool = False):
+                     decoding: bool = False, precision=None):
     """Run the kernel `implementation` names, at the query's head width: the executor of what the
     attention selector chose (`resolve_implementation`, `_attention_kernel`), which held the call to
     the kernel's requirements (`attention_kernels.ATTENTION`) before it reaches here.
@@ -1431,8 +1440,9 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
     launch takes its own value width. `key_value_seq_lengths` reaches cudnn, xla and Rime's attention as
     lengths and 'tpu' as the mask it means; `key_value_seq_starts` reaches Rime's attention and the decode
     kernel alone, and the groups, key validity and places Rime's alone (`_attention_kernel` folds them
-    into the mask elsewhere), as `mask_fill`, every hidden key's logit (`rime_attention`'s `fill`), and
-    an `output` hook Rime's attention alone (`attention_kernel` gives it no other).
+    into the mask elsewhere), as `mask_fill`, every hidden key's logit (`rime_attention`'s `fill`), an
+    `output` hook Rime's attention alone (`attention_kernel` gives it no other), and the call's `precision`
+    its products (`fp32_products`).
     """
     v_head_dim = value.shape[-1]
     if v_head_dim != query.shape[-1] and implementation != 'rime':
@@ -1479,7 +1489,7 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                                  places=places, query_slots=query_slots, dropout_rate=dropout_rate,
                                  dropout_seed=dropout_seed, dropout_places=dropout_places, bias=bias,
                                  fill=mask_fill, in_key=in_key, prologues=prologues, output=output,
-                                 decoding=decoding)
+                                 decoding=decoding, precision=precision)
     else:  # 'tpu'
         if key_value_seq_lengths is not None:
             mask = with_key_lengths(mask, key_value_seq_lengths, key.shape[-3])
@@ -1959,7 +1969,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                 dropout_rate=dropout_rate, dropout_seed=dropout_seed,
                                 dropout_places=dropout_places, mask_fill=mask_fill, in_key=in_key,
                                 tpu_descriptor=tpu_descriptor, prologues=prologues, output=output,
-                                decoding=decoding)
+                                decoding=decoding, precision=precision)
     # A kernel whose products take no precision of their own (jax.nn's xla attention, Pallas dots: splash and
     # its flash fallback) multiplies at the call's stated precision: a reverse-only kernel's backward, traced
     # after the call, held at it too (`at_precision`), and JAX's own products by the forward's scope alone,
@@ -2051,8 +2061,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         separable_bias=isinstance(bias, SeparableBias | BandBias | RouteBias),
         sinks=sinks is not None, query_sinks=sinks is not None and np.ndim(sinks) > 1, softcap=softcap,
         arithmetic=reference_only(query, dtype, precision, force_fp32_for_softmax, wide_logits),
-        fp32_products=(jnp.dtype(query.dtype) == jnp.float32
-                       and declares_fp32_products(effective_precision(precision))),
+        fp32_products=fp32_products(query, precision),
         # jax.nn's xla attention rounds float64 softmax to fp32 and names BF16_BF16_F32 on pre-sm80 GPUs.
         narrows=(query.dtype == jnp.float64 or (
             query.dtype == jnp.bfloat16 and generation.backend() == 'gpu' and not bf16_dot_runs())),
