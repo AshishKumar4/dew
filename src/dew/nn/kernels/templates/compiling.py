@@ -534,7 +534,9 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
     if (devices := devices_of(lowered)) and next(iter(devices)).platform in RIME_PLATFORMS:
         from dew.nn.sharding import link_rates
 
-        stated_links(lowered.compiler_ir("stablehlo"), link_rates())
+        module = lowered.compiler_ir("stablehlo")
+        assert module is not None, "a lowered program states its StableHLO module"
+        stated_links(module, link_rates())
 
     def compile() -> jax.stages.Compiled:
         waits = len({device.process_index for device in devices_of(lowered) or ()}) > 1
@@ -567,7 +569,7 @@ def stated_links(module: ir.Module, rates: Mapping[str, float]) -> None:
             for axis in sdy.MeshAttr(op.operation.attributes["mesh"]).axes}
     held = {axis: rate for axis, rate in sorted(rates.items()) if axis in axes}
     if held:
-        with module.context:
+        with module.context, ir.Location.unknown():
             module.operation.attributes[RIME_LINKS] = ir.DictAttr.get(
                 {axis: ir.FloatAttr.get(ir.F64Type.get(), rate) for axis, rate in held.items()})
 
