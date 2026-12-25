@@ -17,7 +17,7 @@ import json
 import jax
 import jax.numpy as jnp
 from dew._devices import gpu_free_bytes
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import DISABLED_PASSES, RIME_REWRITER_PASS, program
 from dew.training.runtime import ready_process
 
 jax.eval_shape(lambda: (ready_process(), jnp.zeros(()))[1])
@@ -31,9 +31,11 @@ from dew.communicators import Needs, Sizing
 gpu = communicators.ordinal(device)
 roomy = Needs(collective={}, exchanged={}, permuted={}, connections={}, runtime={gpu: 0}, seconds=1.0)
 communicators.hold(Sizing(roomy, 0.95, 0.9, {gpu: 0}, {gpu: 1 << 40}))
+from dew.nn.kernels.options import DISABLED_PASSES, RIME_REWRITER_PASS
 def build(fn, *args, lt=True):
     return jax.jit(fn).lower(*args).compile(
-        {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": lt})
+        {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": lt,
+         DISABLED_PASSES: RIME_REWRITER_PASS})
 
 compiled = [build(lambda rows: rows @ rows.T, rows),
             build(lambda rows: rows.T @ rows, rows, lt=False),
@@ -70,7 +72,7 @@ import jax.numpy as jnp
 from dew import communicators
 from dew.runtime_calls import runtime_started
 from dew.communicators import Needs, RuntimeUnmade, Sizing, admit
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import DISABLED_PASSES, RIME_REWRITER_PASS, program
 
 device = jax.local_devices()[0]
 
@@ -81,7 +83,8 @@ def missing(call, device, element):
 unmade = runtime_started([device], lambda: {"__cublas$lt$matmul": ("bf16",)}, missing)
 rows = jax.device_put(jnp.ones((256, 512), jnp.bfloat16), device)
 called = jax.jit(lambda rows: rows @ rows.T).lower(rows).compile(
-    {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": True})
+    {"xla_gpu_enable_triton_gemm": False, "xla_gpu_enable_cublaslt": True,
+     DISABLED_PASSES: RIME_REWRITER_PASS})
 
 
 def admitted():
@@ -239,7 +242,7 @@ import jax.numpy as jnp
 from dew import communicators
 from dew.runtime_calls import program_calls
 from dew.communicators import Needs, RuntimeUnmade, Sizing
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import DISABLED_PASSES, RIME_REWRITER_PASS, program
 
 device = jax.local_devices()[0]
 gpu = communicators.ordinal(device)

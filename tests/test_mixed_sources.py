@@ -1384,9 +1384,7 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
         assert not refusals.misses()
         bins = assembled.binaries(exe)
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
-    # Rime's s4 attention forward spills 8 bytes on sm103 here until the v0.2.11 pin (row 20043).
-    allowed = [8 if b.kernel.startswith("rime_s4_attn_fwd") else 0 for b in bins]
-    assert bins and all(b.spills <= at and b.frame <= at for b, at in zip(bins, allowed, strict=True)), bins
+    assert bins and not any(b.spills or b.frame for b in bins), bins
 
 
 @pytest.mark.parametrize("adapters", [0, 4], ids=["its reads", "its adapted reads"])

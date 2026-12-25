@@ -22,7 +22,7 @@ import tier_wire
 from flax.linen.dtypes import canonicalize_dtype
 
 from dew._rime import composites
-from dew.nn.kernels import gemm, generation, targets
+from dew.nn.kernels import gemm, generation, options, targets
 
 
 def interprets() -> bool:
@@ -170,8 +170,9 @@ def interpreted_projection(x, kernel, group_sizes, dtype, precision=None):
                          precision=precision, interpret_on_cpu=True)
 
 
-CUBLAS = {"xla_gpu_enable_triton_gemm": False}
-"""XLA's options that make its GEMMs cuBLAS's at any lane flag: its Triton GEMMs off."""
+CUBLAS = {"xla_gpu_enable_triton_gemm": False,
+          options.DISABLED_PASSES: options.RIME_REWRITER_PASS}
+"""XLA's options that make its GEMMs cuBLAS's at any lane flag: its Triton GEMMs and Rime rewriter off."""
 
 
 def cublas_compiled(fn, call: str):
