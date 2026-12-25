@@ -1711,7 +1711,7 @@ def _rime_planned(case: PagedCase, sm: str, *, listed: bool = False) -> bool:
         sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
         accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
-        sources=listed and case.page_size is None)
+        sources=listed and case.page_size is None, quantized=case.quantized)
 
 
 RIME_READS: tuple[Requirement[PagedCase], ...] = (

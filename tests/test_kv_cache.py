@@ -22,7 +22,8 @@ from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.documents import cross_document_mask
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache, KVSpec, KVStore, _gathered_attention, rime_paged
+from dew.nn.kernels.selection import decided
+from dew.nn.kv_cache import PAGED, KVCache, KVSpec, KVStore, PagedCase, _gathered_attention, rime_paged
 from dew.nn.mixers.attention import cached_documents
 from dew.nn.paged_entries import GroupedRows, gather_pages
 
@@ -286,6 +287,22 @@ def test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered(target
                     f"{groups}, {own}, {devices}", seeds=8)
     gathers = [line for line in texts[0].splitlines() if "all-gather" in line]
     assert not gathers, gathers
+
+
+@pytest.mark.parametrize("quantized", [None, "int8", "float8_e4m3fn"])
+def test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds(quantized):
+    """Rime's decode for heads 8 wide reads 16-bit keys and no codes, where the one for heads 32 wide reads
+    either: a quantized pool of narrow heads takes another kernel, whose route says so (it was given Rime's
+    by its shape as if it held 16-bit keys, and XLA ran the launch's arithmetic in its place)."""
+    def route(width: int) -> str:
+        case = PagedCase(heads=8, kv_heads=2, head_dim=width, value_dim=width, dtype=jnp.dtype(jnp.bfloat16),
+                         pool=KVCache(page_size=16, quantized=quantized).storage(jnp.dtype(jnp.bfloat16)),
+                         page_size=16, quantized=quantized, groups=1, head_shards=1, softcap=None,
+                         arithmetic=False, named="auto", rows=4, queries=1, keys=64)
+        with generation.assumed("sm90"):
+            return decided(PAGED, case).kernel
+
+    assert route(32) == "rime" and (route(8) == "rime") == (quantized is None), (quantized, route(8))
 
 
 @pytest.mark.usefixtures("scanned_stacks")
