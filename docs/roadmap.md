@@ -15,7 +15,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19788, 19914, 19956, 19967, 19980, 20007, 20026]
-- P0 findings. [16706, 19991, 20045, 20046, 20063]
+- P0 findings. [16706, 19991, 20045, 20046, 20063, 20200]
 - The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733, 19734]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -78,6 +78,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
+- P0 findings. [20199]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - P1 findings. [20183]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
