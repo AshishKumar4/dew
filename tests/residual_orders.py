@@ -115,18 +115,17 @@ def residual_width(variables, axes=None) -> int:
 
 
 def permuted(variables, order: np.ndarray, axes=None):
-    """`variables` with the residual stream's units in `order`, each leaf where it is: a device
-    array reordered on its device, a host array on the host. A plain tree's axes are the run's `axes`
-    (`Objective.parameter_axes`) or the table a caller holds."""
+    """`variables` with the residual stream's units in `order` (a host array, or one a program is
+    handed), each leaf where it is: a device array reordered on its device, a host array on the host. A
+    plain tree's axes are the run's `axes` (`Objective.parameter_axes`) or the table a caller holds."""
     width = len(order)
 
     def reorder(path, leaf):
+        # A device array's indices made beside it, so an order a program is handed reorders it too.
+        xp = jnp if isinstance(leaf, jax.Array) else np
         for axis in _residual_axes(path, leaf, width):
-            grouped = (np.arange(leaf.shape[axis] // width)[:, None] * width + order).reshape(-1)
-            if isinstance(leaf, jax.Array):
-                leaf = jnp.take(leaf, jnp.asarray(grouped), axis=axis)
-            else:
-                leaf = np.take(np.asarray(leaf), grouped, axis=axis)
+            grouped = (xp.arange(leaf.shape[axis] // width)[:, None] * width + xp.asarray(order)).reshape(-1)
+            leaf = xp.take(xp.asarray(leaf), grouped, axis=axis)
         return leaf
 
     with _axes_of(variables, axes):
