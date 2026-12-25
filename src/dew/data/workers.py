@@ -106,7 +106,9 @@ def first_worker_bytes(records: pygrain.IterDataset) -> tuple[int, dict[str, flo
     # Grain's workers read Abseil's flags as they start, as a read's do (`dew.data.lowering`'s Workers).
     absl_flags_parsed()
     one = pygrain.MultiprocessingOptions(num_workers=1, per_worker_buffer_size=1)
-    reading = iter(_FirstHeld(records).mp_prefetch(one, worker_init_fn=started_worker))
+    # Holding no table past the one it reads, as a worker's own bytes, which its share of tables comes after.
+    reading = iter(_FirstHeld(records).mp_prefetch(one, worker_init_fn=functools.partial(started_worker,
+                                                                                       tables=0)))
     try:
         held = next(reading)
     finally:
