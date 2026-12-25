@@ -9,6 +9,7 @@ and the modules built on them in `dew.nn.attention_blocks`.
 
 import contextlib
 import dataclasses
+import enum
 import functools
 import importlib
 import math
@@ -528,13 +529,57 @@ def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dro
         out, pull = jax.vjp(attended, query, key, value)
         return out, pull(out)
 
-    @functools.cache
+    asked = (query, key, value, seed, causal, sliding_window, bias, fill, in_key, prologues, output,
+             tuple(sorted(operands.items())))
+
     def declined(sm: str) -> str | None:
-        # A probe of the launches, whose own decisions (a prologue's norm) no caller runs: kept private.
-        with generation.routes(alone=True):
-            return composites.declined(sm, step, query, key, value, seed)
+        place, held = _verdict_key(sm, asked)
+        found = _VERDICTS.get(place)
+        if found is None:
+            # A probe of the launches, whose own decisions (a prologue's norm) no caller runs: kept private.
+            with generation.routes(alone=True):
+                found = _VERDICTS[place] = (composites.declined(sm, step, query, key, value, seed), held)
+        return found[0]
 
     return declined
+
+
+_VERDICTS: dict[tuple, tuple[str | None, tuple]] = {}
+"""Rime's planner's verdict on a call's launches (`_rime_declined`) by its key (`_verdict_key`), each beside
+the objects its key names by identity, which the entry holds so that no other takes their ids: one trace of
+a call's launches for every call alike in a process (a model's layers of one shape, its forward and its
+dispatch's own route), where each call traced its own (row 20216: eight layers' 0.66 s of a step's 1.66 s
+of tracing)."""
+
+
+def _verdict_key(sm: str, asked) -> tuple[tuple, tuple]:
+    """The key of Rime's planner's verdict on a call (`_VERDICTS`): its target `sm`, the context a trace
+    reads (`options.trace_context`, a launch's: the GPU assumed, the mesh, the run's numerics among it), and
+    what the planner traces of the call (`asked`) as a hook's trace is keyed (`tuning.held_key`: a field
+    hook by its fields, any other callable by its identity), each array in it by its type (a tracer's, its
+    placement among it), each scalar and abstract value as it is, and any other leaf by its identity; the
+    objects keyed by identity returned apart."""
+    from .kernels import options, tuning
+
+    held: list = []
+
+    def abstract(leaf):
+        if isinstance(leaf, _ARRAYS):
+            return jax.typeof(leaf)
+        if isinstance(leaf, _PLAIN) or callable(leaf):
+            return leaf
+        held.append(leaf)
+        return "held", id(leaf)
+
+    keyed = tuning.held_key(jax.tree.map(abstract, asked), held)
+    return (sm, options.trace_context(launch=True), keyed), tuple(held)
+
+
+_ARRAYS = (jax.Array, np.ndarray)
+"""The leaves a verdict's key holds by their type (`_verdict_key`): arrays, a tracer among them."""
+
+_PLAIN = (jax.ShapeDtypeStruct, np.generic, bool, int, float, complex, str, bytes, enum.Enum)
+"""The leaves a verdict's key holds as they are (`_verdict_key`): an abstract value, a scalar, a name."""
 
 
 def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, softcap, segment_ids,

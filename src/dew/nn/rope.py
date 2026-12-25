@@ -27,6 +27,7 @@ from jax.typing import DTypeLike
 
 from dew.registry import from_record
 
+from .derivative_kinds import FieldHook
 from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
@@ -449,7 +450,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
 
 
 @dataclasses.dataclass(frozen=True)
-class _RotatedRows:
+class _RotatedRows(FieldHook):
     """`rotation_prologue`'s function, equal where its arithmetic is one, so a call's hooks compare equal: a
     row tile `[rows, D]` normed (its weight the first side where `weighted`), then rotated at the `count`
     angles its last two sides lead with, then times `after`; `whole` the same over the whole operand

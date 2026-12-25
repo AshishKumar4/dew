@@ -25,6 +25,7 @@ from dew.mesh import mesh_axes
 
 from .activations import GATE_ACTIVATIONS, logistic, silu
 from .dense import Dense
+from .derivative_kinds import FieldHook
 from .derivatives import Realization, Statement, bind
 from .precision import (
     activation_and_slope,
@@ -443,7 +444,7 @@ def _centered_spread(x: jax.Array) -> jax.Array:
 
 
 @dataclasses.dataclass(frozen=True)
-class RowNorm:
+class RowNorm(FieldHook):
     """An RMS norm's arithmetic on rows as plain jnp: its call's portable arithmetic itself
     (`_rms_body` with fp32 statistics, one group, no activation, the weight after the rows), with
     no module, kernel or custom derivative of its own: what runs inside a kernel that takes the norm where

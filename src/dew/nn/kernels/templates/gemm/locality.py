@@ -23,9 +23,9 @@ from jax.experimental.pallas import fuser
 from jax.extend import core
 
 from dew.nn import programs
+from dew.nn.derivative_kinds import FieldHook
 from dew.nn.kernels import tuning
 from dew.nn.kernels.templates.axes import blocks_of
-from dew.nn.kernels.templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
 

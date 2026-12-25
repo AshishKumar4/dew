@@ -162,7 +162,7 @@ whose derivative JAX's autodiff makes no number where `e^-x` overflows."""
 
 
 @dataclasses.dataclass(frozen=True)
-class Gated:
+class Gated(derivative_kinds.FieldHook):
     """An attention output gate's hook function: the output times its gate's activation
     (`GATE_ACTIVATIONS[activation]`) in the output's dtype, entrywise at every extent, so a kernel applies it
     in its epilogue, Rime's launch as its `gate` attribute (`dew.nn.attention_rime`)."""
