@@ -742,7 +742,8 @@ def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():
     # A larger pool, compiled behind the steps for what waits, holds the steps those prompts take.
     growing = Server.from_task(lone, slots=8, capacity=128)
     tickets = submitted(growing, requests)
-    assert {rows for rows, *_ in growing._waiting_sizes()} == {1, 4}
+    waiting = {**growing._waiting_sizes(), "counted": False}
+    assert {size.rows for size in growing._sizes_said([waiting])} == {1, 4}
     growing.run()
     assert_drawn_alone(tickets, lone, requests)
 
