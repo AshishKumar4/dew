@@ -756,28 +756,24 @@ def _step_layout(state: DecoderState, width: int,
 
 
 def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | None,
-               progress: Progress = END) -> DecodeOps:
+               progress: Progress = END, *, prompts: int | None = None) -> DecodeOps:
     """The model operations a strategy may run, bound to these weights, a looped model's each at its rows'
     counts of its passes (`DecoderState.passes`).
 
-    `depths` is the prediction depths a drafting strategy runs, beside the
-    model's block drafter where it has one; None, for a strategy that does
-    not draft (any but `Speculative`), runs neither, so the prefill
-    allocates and seeds no drafting cache.
+    `depths` is the prediction depths a drafting strategy runs, beside the model's block drafter where it
+    has one; None, for a strategy that does not draft (any but `Speculative`), runs neither, so the prefill
+    allocates and seeds no drafting cache. `prompts` is how many a strategy that regroups its rows
+    (`Regrouping`) searches, each within its own (`_reindexed`); None for any other.
 
-    Parameters stay unmapped: every operation reads the same tree, and only
-    the cache moves with the rows. A model with a block drafter hands its
-    drafter's context back as the states `verify` returns.
-    A LongRoPE crossing costs one full-prefix forward over the whole batch
-    to keep static shapes; it happens once per request. It rebuilds every
-    cache the decode keeps: the trunk's over the history, and the prediction
-    depths' and a block drafter's reseeded from it as `prefill_state` seeds
-    them, the crossing rows marked (`DecoderState.rebuilt`). A call whose
-    tokens cross answers each as the walk a token at a time does: those up
-    to the change at the short table, over the cache as it stands, and those
-    past it from the rebuilt history. A call no row crosses passes
-    `rebuilds=False` and compiles no rebuild: a speculative block's candidates
-    (`strategies.block_step`).
+    Parameters stay unmapped: every operation reads the same tree, and only the cache moves with the rows.
+    A model with a block drafter hands its drafter's context back as the states `verify` returns.
+    A LongRoPE crossing costs one full-prefix forward over the whole batch to keep static shapes; it happens
+    once per request. It rebuilds every cache the decode keeps: the trunk's over the history, and the
+    prediction depths' and a block drafter's reseeded from it as `prefill_state` seeds them, the crossing rows
+    marked (`DecoderState.rebuilt`). A call whose tokens cross answers each as the walk a token at a time
+    does: those up to the change at the short table, over the cache as it stands, and those past it from the
+    rebuilt history. A call no row crosses passes `rebuilds=False` and compiles no rebuild: a speculative
+    block's candidates (`strategies.block_step`).
     """
     exposed = isinstance(model, Exposing)
     # The target's forwards read the run's progress where it reads one; a drafter's proposals, which the
@@ -858,12 +854,14 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         return run(state, token[:, None], active[:, None])[0]
 
     loop = model.loop if isinstance(model, Looped) else None
-    regrouped = functools.partial(_regrouped, advance, rebuilding=original is not None,
+    reindexed = functools.partial(
+        _reindexed, groups=model.kv_cache.groups if isinstance(model, Layered) else 1, prompts=prompts)
+    regrouped = functools.partial(_regrouped, advance, reindexed, rebuilding=original is not None,
                                   looped=loop is not None)
 
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
-    ops = functools.partial(DecodeOps, advance, _reindexed, run, crosses=crossed, capacity=capacity,
+    ops = functools.partial(DecodeOps, advance, reindexed, run, crosses=crossed, capacity=capacity,
                             regrouped=regrouped, commit=_commit,
                             shallow=None if loop is None else functools.partial(_shallow, run, loop.steps))
     if blocks is not None:
@@ -901,18 +899,27 @@ def _commit(before: DecoderState, after: DecoderState, kept: jax.Array) -> Decod
     return dataclasses.replace(after, cache=cache, positions=moved, lengths=lengths, staged=None)
 
 
-def _reindexed(state: DecoderState, rows: jax.Array,
-               deferred: frozenset[tuple[str, ...]] = frozenset()) -> DecoderState:
+def _reindexed(state: DecoderState, rows: jax.Array, deferred: frozenset[tuple[str, ...]] = frozenset(), *,
+               groups: int = 1, prompts: int | None = None) -> DecoderState:
     """`state`'s rows gathered by `rows` (`DecodeOps.reindex`): the whole carry moves, the prediction states
     with it, since a leaf left behind would hand a reparented row another row's history; the banks of the
-    scanned runs `deferred` names left for the call after it to gather (`regrouping`)."""
+    scanned runs `deferred` names left for the call after it to gather (`regrouping`), a pool split among
+    `groups` of rows by each. Over the rows a search holds of `prompts`, as many each, a row whose parent is
+    another prompt's is refused: it would answer its prompt with another's text."""
+    if prompts is not None:
+        held = state.logits.shape[0]
+        parents = jnp.where(rows < 0, rows + held, rows)
+        own = jnp.arange(rows.shape[0]) // (rows.shape[0] // prompts)
+        checkify.check(jnp.all(parents // (held // prompts) == own),
+                       "a regrouped row's parent is a row of another prompt")
     return dataclasses.replace(
         jax.tree.map(lambda leaf: jnp.take(leaf, rows, axis=0), dataclasses.replace(state, cache={})),
-        cache=gather_cache_rows(state.cache, rows, deferred=deferred))
+        cache=gather_cache_rows(state.cache, rows, groups=groups, deferred=deferred))
 
 
-def _regrouped(advance: strategies.Advance, state: DecoderState, rows: jax.Array, token: jax.Array,
-               active: jax.Array, *, rebuilding: bool, looped: bool) -> DecoderState:
+def _regrouped(advance: strategies.Advance, reindexed: Callable[..., DecoderState], state: DecoderState,
+               rows: jax.Array, token: jax.Array, active: jax.Array, *, rebuilding: bool, looped: bool
+               ) -> DecoderState:
     """`DecodeOps.regrouped`: `advance(reindex(state, rows), token, active)`, a scanned run's bank gathered by
     its layers as they step (`RegroupedCall`), every other leaf before, where the call's one trace shows each
     such bank gathered so, once, by its run: that trace's staged program is the call, its primitives bound
@@ -926,14 +933,14 @@ def _regrouped(advance: strategies.Advance, state: DecoderState, rows: jax.Array
     deferred = deferred_runs(state.cache)
     if (looped or not deferred or rows.shape[0] != state.logits.shape[0]
             or (rebuilding and state.tokens is not None)):
-        return advance(_reindexed(state, rows), token, active)
-    gathered = _reindexed(state, rows, deferred)
+        return advance(reindexed(state, rows), token, active)
+    gathered = reindexed(state, rows, deferred)
     with RegroupedCall(rows) as regroup:
         staged, shapes = jax.make_jaxpr(lambda gathered: advance(gathered, token, active),
                                         return_shape=True)(gathered)
     # Every deferred bank gathered once by its run, or a row would read another's state.
     if sorted(regroup.taken) != sorted(deferred):
-        return advance(_reindexed(state, rows), token, active)
+        return advance(reindexed(state, rows), token, active)
     stepped = jcore.jaxpr_as_fun(staged)(*jax.tree.leaves(gathered))
     return jax.tree.unflatten(jax.tree.structure(shapes), stepped)
 
@@ -1065,7 +1072,8 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
         return Generation(prompt, jnp.zeros(batch * n, jnp.int32), jnp.zeros(batch * n, bool), empty, empty,
                           head_ids=jnp.zeros((batch * n, 0, head), jnp.int32) if head else None,
                           head_log_probs=jnp.zeros((batch * n, 0, head), jnp.float32) if head else None)
-    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress)
+    ops = decode_ops(model, params, pad_id, drafting_depths(model, strategy), progress,
+                     prompts=batch if isinstance(strategy, Regrouping) else None)
     state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress,
                                 passes=loop_passes)
     start = StepState(
@@ -1344,11 +1352,11 @@ def generate(model: nn.Module, params: Variables,
     ``sampling`` is the request's one decoding policy: its chain, its
     criteria beside its EOS one and its strategy (``Sampling.components``).
     A strategy that reparents its rows (``Regrouping``: ``Beam``)
-    decodes over the model's cache as ``regrouped_layout`` lays it: an
-    undivided paged pool keeps its pages, sized for the search, each
-    regrouped row sharing its parent's written pages, so a prompt is held
-    once across its beams; a pool split among groups decodes unpaged, each
-    row's cache whole. A pool named smaller than the search needs is
+    decodes over the model's cache as ``regrouped_layout`` lays it: a
+    paged pool keeps its pages, sized for the search, each regrouped row
+    sharing its parent's written pages, so a prompt is held once across
+    its beams, within the group that holds it where the pool is split
+    among groups. A pool named smaller than the search needs is
     refused, with the least it can be. A policy with ``stop`` strings
     raises ``ValueError``, because ``generate`` has no tokenizer to compile
     them against.
@@ -1392,13 +1400,13 @@ def generate(model: nn.Module, params: Variables,
     capacity = model.max_seq_len if isinstance(model, Bounded) else None
     strategy = sampling.strategy
     if isinstance(strategy, Regrouping) and isinstance(model, Layered) and capacity is not None:
-        # A search reparenting its rows, its pool sized for them, or unpaged where groups split it.
+        # A search reparenting its rows, its pool sized for them.
         prompt = request.inputs.tokens.shape[1]
-        model = model.with_kv_cache(regrouped_layout(model.kv_cache, plan.count, strategy.width, prompt,
-                                                     scanned, capacity,
+        model = model.with_kv_cache(regrouped_layout(model.kv_cache, plan.global_rows, strategy.width,
+                                                     prompt, scanned, capacity,
                                                      rebuilds=rebuild_position(model) is not None))
     if isinstance(model, Layered) and capacity is not None:
-        refuse_unassigned(model.kv_cache, plan.count, capacity)
+        refuse_unassigned(model.kv_cache, plan.global_rows, capacity)
     from dew.nn.projections import pending
 
     compiled = program(_checked, static_argnames=("model", "trips", "pad_id", "n", "packing", "head"),
