@@ -607,27 +607,20 @@ def _whole_rows(*rows: jax.Array) -> tuple[list[jax.Array], jax.sharding.NamedSh
 
 def document_firsts(starts, documents: int, *, xp=jnp):
     """Each row's first `documents` documents' first slots in order `[B, min(documents, S)]`, the row's
-    first slot and each of `starts` `[B, S]`, `S` past its last: on the host its begun slots as they lie
-    (`np.nonzero`'s row-major order, no sort), on a device a sort of each row's slots, which a mesh splitting
-    the rows sorts on each device (`Coordinates.firsts`), a row whole on its own (`_whole_rows`)."""
+    first slot and each of `starts` `[B, S]`, `S` past its last: a sort of each row's slots, which a mesh
+    splitting the rows sorts on each device (`Coordinates.firsts`), a row whole on its own (`_whole_rows`)."""
     rows, length = starts.shape
-    kept = min(documents, length)
     if xp is np:
         begun = np.asarray(starts, bool).copy()
         begun[:, 0] = True
-        row, slot = np.nonzero(begun)
-        counts = begun.sum(axis=1)
-        # Each begun slot's rank among its row's.
-        rank = np.arange(row.size) - np.repeat(np.cumsum(counts) - counts, counts)
-        within = rank < kept
-        firsts = np.full((rows, kept), length, np.int32)
-        firsts[row[within], rank[within]] = slot[within]
-        return firsts
-    # Placed as the starts are (an Explicit mesh's rows split), each row sorted on its own device.
-    (whole,), _ = _whole_rows(jnp.asarray(starts, bool))
-    begun = whole.at[:, 0].set(True)
-    slots = jax.lax.broadcasted_iota(jnp.int32, (rows, length), 1, out_sharding=jax.typeof(begun).sharding)
-    return jnp.sort(jnp.where(begun, slots, length), axis=1)[:, :kept].astype(np.int32)
+        slots = np.broadcast_to(np.arange(length, dtype=np.int32), (rows, length))
+    else:
+        # Placed as the starts are (an Explicit mesh's rows split), each row sorted on its own device.
+        (whole,), _ = _whole_rows(jnp.asarray(starts, bool))
+        begun = whole.at[:, 0].set(True)
+        placed = jax.typeof(begun).sharding
+        slots = jax.lax.broadcasted_iota(jnp.int32, (rows, length), 1, out_sharding=placed)
+    return xp.sort(xp.where(begun, slots, length), axis=1)[:, :min(documents, length)].astype(np.int32)
 
 
 def document_ranks(real, starts, *, xp=jnp):
@@ -661,9 +654,12 @@ def document_starts(segments, valid, *, xp=jnp):
     laid = None
     if xp is not np:
         (segments, valid), laid = _whole_rows(jnp.asarray(segments), jnp.asarray(valid, bool))
+        placed = jax.typeof(valid).sharding
+        places = jax.lax.broadcasted_iota(jnp.int32, segments.shape, 1, out_sharding=placed)
+    else:
+        places = np.broadcast_to(np.arange(segments.shape[1], dtype=np.int32), segments.shape)
     # Each slot's last real token before it (`prefix_max` of the real tokens' places), -1 before any: a
     # running maximum, no sort of the row.
-    places = xp.broadcast_to(xp.arange(segments.shape[1], dtype=np.int32), segments.shape)
     last = prefix_max(xp.where(valid, places, -1), xp=xp)
     previous = xp.concatenate([xp.full_like(last[:, :1], -1), last[:, :-1]], axis=1)
     before = xp.take_along_axis(segments, xp.maximum(previous, 0), axis=1)
