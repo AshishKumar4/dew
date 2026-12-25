@@ -703,8 +703,8 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_
     (`transaction._handed`): as it arrived to a clipped optimizer, which widens each gradient in its own
     reads (`dew.optim.widens`), and widened to its parameter's float32 to the same optimizer wrapped in a
     chain, which reads its gradients as the step hands them over; the two train a decoder's parameters,
-    copies and optimizer state bit for bit alike over three steps. Its parameters, optimizer state and
-    losses are on par from float64 with a run under a unit loss scale, which takes every gradient at its
+    copies and optimizer state bit for bit alike over three steps. Its parameters and losses are on par
+    from float64 with a run under a unit loss scale, which takes every gradient at its
     master (`at_copies` takes none under a scale) and holds no copies, its products casting the masters
     themselves (check 1)."""
     from flax import linen as nn
@@ -728,7 +728,9 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_
     def run(copies, seed):
         state, losses, _ = _trained(config, copies=True, seed=int(seed),
                                     dynamic_scale=False if copies else DynamicScale(scale=1.0))
-        return {"state": (state.variables, state.opt_state), "losses": losses}
+        # Its moments held in float32 whatever its parameters' dtype (`OptimConfig`'s), so no float64 truth
+        # of them: the hand-off arms above hold them bit for bit.
+        return {"state": state.variables, "losses": losses}
 
     layouts_agree(run, lambda seed: (np.int32(seed),), f"{optimizer}'s gradients taken at the copies",
                   layout=True, reference=False)
