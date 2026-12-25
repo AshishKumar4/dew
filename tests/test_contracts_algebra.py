@@ -13,7 +13,8 @@ import pytest
 from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
-from dew.algebra import means, scan, windows
+from dew.algebra import scan
+from dew.nn import means
 from dew.nn.derivatives import linear_tangent
 from dew.nn.derived import _generated
 from tools.algebra import format_cases
@@ -85,7 +86,7 @@ def _plain(outputs, totals, anchors):
 
 def _merged(outputs, totals, anchors):
     """The merge of finished states, one function at every edge so a cell's programs serve the others."""
-    return means.merged_state(outputs, totals, anchors, windows.Units(), 0)[0]
+    return means.merged_state(outputs, totals, anchors, means.Units(), 0)[0]
 
 
 @pytest.mark.parametrize("taken", ["first orders", "jvp of grad", "second jvp", "grad of grad"])

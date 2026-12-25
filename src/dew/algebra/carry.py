@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import rime as _rime
 
 from dew._cache import ALGEBRA
+from dew._rime import facts
 from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import cost, engine, extract, forms, records, rules, setting, terms, walks
 from dew.algebra.extract import Level
@@ -36,7 +37,7 @@ CARRIED = rules.Rules(
 @dataclasses.dataclass(frozen=True, order=True)
 class Priced:
     """A carried form's price, compared in order: its work that reads the state (once a chunk, in sequence),
-    then the rest (every chunk's at once), each in seconds under XLA's schedule (`cost.fused`)."""
+    then the rest (every chunk's at once), each in seconds under XLA's schedule (`dew._rime.facts.Fused`)."""
 
     sequential: cost.Seconds
     parallel: cost.Seconds
@@ -82,7 +83,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     roots = [term for term in outputs if term is not None]
     emitted_indices = [index for index in range(len(roots)) if index not in carried]
     target = setting.target()
-    schedule = cost.fused(target)
+    schedule = facts.Fused(target)
     checked = ALGEBRA.value.checked
 
     began = time.perf_counter()

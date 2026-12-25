@@ -24,6 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from dew import _keys
 from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
@@ -317,7 +318,7 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 INTERPRETED_GENERATION = "sm90"
 """The generation whose bundles and facts an interpreted launch takes where no GPU is assumed
 (`interpreted_target`): wgmma's, whose producer role, TMA rings and barriers Mosaic GPU's interpreter
-models; the algebra prices a CPU process's forms by its facts too (`dew.algebra.setting.target`)."""
+models; a price a CPU process reads is for its facts too (`priced_target`)."""
 
 
 def interpreted_target() -> GpuTarget:
@@ -327,6 +328,15 @@ def interpreted_target() -> GpuTarget:
     found = assumption()
     return gpu_target() if found is not None and found.generation.startswith('sm') else gpu_target(
         INTERPRETED_GENERATION)
+
+
+def priced_target(named: str | None = None) -> GpuTarget:
+    """The device a price is for: the one `named` names, else the process's own or the one it assumes
+    (`gpu_target`: a GPU no row names its family's and its runtime's facts); a process of no accelerator
+    prices as the interpreted launches' target (`interpreted_target`), as the gate lowers for."""
+    if named is None and backend() not in ("gpu", "tpu"):
+        return interpreted_target()
+    return gpu_target(named)
 
 
 def target_key() -> str:
@@ -1101,15 +1111,14 @@ def _lanes_tangent(stated: Callable, residual_axes, moving_axes, mapped: dict) -
 def _stated_function(function: Callable, at: str) -> str:
     """`function`, one of a linear map's (`params`), by every binding of it (`dew._stated.stated`: its code,
     the globals it reads and its closure by value, its defaults and keyword defaults), as a key of the map
-    reads it (`dew.algebra.terms.StatedFunctions`); `terms.Unstated` where no statement holds it (a value of
+    reads it (`dew._keys.StatedFunctions`); `_keys.Unstated` where no statement holds it (a value of
     a trace it closes over)."""
     from dew._stated import Unestablished, stated
-    from dew.algebra import terms
 
     try:
         return str(stated(function, at))
     except Unestablished as unstated:
-        raise terms.Unstated(at) from unstated
+        raise _keys.Unstated(at) from unstated
 
 
 @functools.cache
@@ -1120,10 +1129,9 @@ def _linear_primitive() -> type:
     from jax._src.core import unmapped_aval
     from jax.experimental import hijax
 
-    from dew.algebra import terms
     from dew.nn.kernels import lanes
 
-    class Linear(hijax.HiPrim, terms.StatedFunctions):
+    class Linear(hijax.HiPrim, _keys.StatedFunctions):
         apply: Callable
         pullback: Callable
         zero_cotangents: bool

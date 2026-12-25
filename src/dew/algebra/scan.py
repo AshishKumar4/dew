@@ -53,10 +53,12 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew.algebra import carry, contraction, cost, derive, engine, linear_scan, setting, terms
+from dew._rime import facts
+from dew.algebra import carry, contraction, derive, engine, linear_scan, setting, terms
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels import targets
 from dew.nn.nested import nested
 from dew.nn.precision import (
     EXACT_FLOAT32,
@@ -829,12 +831,12 @@ def _form(extents: linear_scan.Extents, corrected: bool,
     """The chunk's form at its extents, derived by the identities of affine scans within `saturation`'s limits
     and extracted by the
     work-span model under XLA's schedule (`linear_scan.derive`) on the target the trace compiles for, which
-    prices the forms (`cost.pricing_key`, `cost.product_work`): different prices require a new derivation. Its
-    products are priced at the precision they run at, the portable math's (`_portable`'s, read at the call:
-    `recurrence_algebra.state_precision`), a fact of the form."""
+    prices the forms (`targets.pricing_key`, `op_work.product_work`): different prices require a new
+    derivation. Its products are priced at the precision they run at, the portable math's (`_portable`'s, read
+    at the call: `recurrence_algebra.state_precision`), a fact of the form."""
     from dew.nn.kernels import recurrence_algebra
 
-    return _derived_form(extents, corrected, cost.pricing_key(setting.target()), ALGEBRA.value.checked,
+    return _derived_form(extents, corrected, targets.pricing_key(setting.target()), ALGEBRA.value.checked,
                          saturation, recurrence_algebra.state_precision())
 
 
@@ -843,7 +845,7 @@ def _derived_form(extents: linear_scan.Extents, corrected: bool, target, checked
                   saturation: engine.Saturation, precision: jax.lax.PrecisionLike) -> linear_scan.Form:
     """`_form`'s, once for each of its facts, `checked` whether the extractor oracle holds its extraction
     (`Passes.checked`), its products at the portable math's `precision`."""
-    return linear_scan.derive(extents, corrects=corrected, schedule=cost.fused(target), precision=precision,
+    return linear_scan.derive(extents, corrects=corrected, schedule=facts.Fused(target), precision=precision,
                               saturation=saturation, checked=checked)
 
 

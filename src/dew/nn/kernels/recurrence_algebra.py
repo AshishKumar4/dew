@@ -66,7 +66,7 @@ def state_precision() -> jax.lax.PrecisionLike:
     round it to bf16's 8 before every product that reads it; under the accurate forms IEEE float32; under a
     configured precision above the default the configured one (the test lane's 'highest', where the template's
     forms are held to it), so a form derived at one (`dew.algebra.scan._derived_form`) is never another's. A
-    `Precision`, not a dot algorithm derived for it (`dew.algebra.dot_precisions.product_precision`): XLA
+    `Precision`, not a dot algorithm derived for it (`dew.nn.kernels.dot_precisions.product_precision`): XLA
     routes a dot to an emitter by its shape, and its CPU's elemental emitter takes no named algorithm (row
     5473)."""
     return effective_precision(exact_float32(None))

@@ -24,7 +24,7 @@ from typing import NamedTuple
 import jax
 from jax.core import ShapedArray
 
-from dew import _builds, _cache, _files, _records
+from dew import _builds, _cache, _files, _keys, _records
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -178,25 +178,24 @@ def _operand(value) -> Hashable:
     from jax._src.pallas.mosaic_gpu import core as gpu
     from jax._src.state import types as state
 
-    from dew.algebra import terms
     from dew.nn import derivative_kinds as marks
     from dew.nn.kernels import options
 
     def structural(fields):
-        return terms.opaque(terms.parameter_key(fields), resolve=_operand)
+        return _keys.opaque(_keys.parameter_key(fields), resolve=_operand)
 
     if value is UNSPECIFIED or options.unconfigured(value):
         # An equation traced under tokamax's unset configuration (its `user_context`) as under none.
         return ()
     if value is jax_config.config_ext.unset:
-        # A config an equation's context holds unset (`terms.context_key`), as a price states it.
+        # A config an equation's context holds unset (`_keys.context_key`), as a price states it.
         return ("jax unset",)
     if isinstance(value, flattree.FlatTree):
         # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
         # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
         return structural((type(value).__name__, _flat_fields(value)))
     # A mark's class (a subclass's own: `after_walk.Stepwise`'s, a `Rare`) and an effect's are the key's
-    # already (`terms.parameter_key`'s "object" part names its class): its instance adds nothing a lowering
+    # already (`_keys.parameter_key`'s "object" part names its class): its instance adds nothing a lowering
     # reads. An exact type's test refused a subclass, its kernel's lowering kept by none (row 17564).
     if isinstance(value, (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, gpu.MemoryEffect,
                           gpu.PdlEffect, gpu._WGMMAPipelineEffect)):
@@ -254,15 +253,14 @@ def hooked_program(body) -> tuple[str, bool]:
     """The actual program beside the launch's fixed-tile key. An identity-only parameter or
     callback can still have a display name, but authorizes no lowering or emission reuse. Held by its body
     either way: a local one's identities are its body's, alive while it is (each naming of its kernel
-    rekeyed it). Its values by their types but their placements (`terms.unplaced`): a body runs on each
+    rekeyed it). Its values by their types but their placements (`_keys.unplaced`): a body runs on each
     device whatever mesh its values' types name, and a lowering worker typing a carried literal under no mesh
     named a fused epilogue's kernel apart from its parent's, which typed it under its manual one."""
-    from dew.algebra import terms
 
     with _PROGRAMS_LOCK:
         found = _PROGRAMS.get(body)
     if found is None:
-        with terms.unplaced():
+        with _keys.unplaced():
             key, portable = _hook_key(body)
         found = hashlib.sha256(repr(key).encode()).hexdigest(), portable
         with _PROGRAMS_LOCK:
@@ -286,7 +284,6 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     from jax._src.pallas.mosaic_gpu import primitives
     from jax._src.state import types as state
 
-    from dew.algebra import terms
     from dew.nn import programs
 
     # Each high-level operation (`hijax.HiPrim`: `generation.linear_map`'s, an MX decode's) expanded at its
@@ -294,7 +291,7 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     # the walk below checks and keys whole; its derivative and transpose rules, which no lowered body reads,
     # stated by none (row 17655).
     body = partial_eval.lower_jaxpr2(body) if body.is_high else body
-    key = terms.parameter_key(body)
+    key = _keys.parameter_key(body)
     # One walk of each program within the body, however many equations call it (the key states the calls):
     # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).
     accesses, axes, inlined = [], {}, []
@@ -320,12 +317,12 @@ def _hook_key(body) -> tuple[Hashable, bool]:
                     unkept = _named(eqn.params["mgpu_fn"])
                     return _local(key, f"an inline Mosaic GPU function no key states, {unkept}", eqn)
                 bodies.append(found)
-            return (terms.opaque(key, resolve=_operand), tuple(accesses), tuple(bodies)), True
+            return (_keys.opaque(key, resolve=_operand), tuple(accesses), tuple(bodies)), True
     except TypeError as unknown:
         if _log.isEnabledFor(logging.DEBUG):
             _log.debug("A hook's kernel is local: %s, held at %s", unknown.args[0],
                        _held_at(body, unknown.args[-1]))
-        return terms.opaque(key), False
+        return _keys.opaque(key), False
 
 
 def _named(fn) -> str:
@@ -340,10 +337,9 @@ def _named(fn) -> str:
 
 def _local(key, why: str, eqn) -> tuple[Hashable, bool]:
     """`_hook_key`'s key of a body no process keys, logged with why and the equation that makes it so."""
-    from dew.algebra import terms
 
     _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
-    return terms.opaque(key), False
+    return _keys.opaque(key), False
 
 
 _AXES: contextvars.ContextVar[dict[int, int] | None] = _cache.outside_pricing(
@@ -366,21 +362,20 @@ def _bind_axes(eqn, axes: dict[int, int]) -> None:
 def _held_at(body, value) -> str:
     """Where in `body` a value no key states is held, for the log of its refusal: the first equation's
     primitive and parameter whose leaves hold it, or whose context's configs do."""
-    from dew.algebra import terms
     from dew.nn import programs
 
     for eqn in programs.equations(body, distinct=True):
         for name, param in eqn.params.items():
             if any(leaf is value for leaf in jax.tree.leaves(param)):
                 return f"{eqn.primitive.name}.{name}"
-        if any(config is value for config in terms.equation_configs(eqn.ctx).values()):
+        if any(config is value for config in _keys.equation_configs(eqn.ctx).values()):
             return f"{eqn.primitive.name} (its context)"
     return "no equation's parameter leaves or context"
 
 
 def _inline_key(fn) -> Hashable | None:
     """What an inline body (`plgpu.inline_mgpu`'s function, run as its kernel lowers) runs, which its
-    equation's key states by its name alone (`terms.parameter_key`, a function's by its qualified name): the
+    equation's key states by its name alone (`_keys.parameter_key`, a function's by its qualified name): the
     digest of the code of Dew's it can reach (`_code.reached`) and the values it holds (`_held_key`: a
     frozen form's fields, a function's closure cells and defaults); None where it reaches code no module of
     Dew's states nor reaches any of Dew's; a function or form of a user's own module it holds raises
@@ -414,7 +409,6 @@ def _held_key(value, seen: set[int]) -> Hashable:
     `TypeError`, what it cannot identify: a mutable value among them). A function, a form or any value of a
     module whose code no key states (`_stated_code`: a user's own) raises `TypeError` wherever it is held."""
     from dew._rime import facts as _rime_facts
-    from dew.algebra import terms
 
     # Every value's class first, a wrapper's or a container's among them: a user's subclass of one (a
     # partial whose own `__call__` runs) is the user's code, which the walk below would key by its parts.
@@ -454,7 +448,7 @@ def _held_key(value, seen: set[int]) -> Hashable:
             raise TypeError(f"a mutable {type(value)} no key states", value)
         return (type(value).__module__, type(value).__qualname__,
                 tuple(_held_key(getattr(value, field.name), seen) for field in dataclasses.fields(value)))
-    return terms.opaque(terms.parameter_key(value), resolve=_operand)
+    return _keys.opaque(_keys.parameter_key(value), resolve=_operand)
 
 
 _WALKED = (types.FunctionType, types.MethodType, functools.partial, tuple, list, set, frozenset, Mapping)
@@ -744,7 +738,6 @@ def _typed(value) -> JSON | Hashable:
     """Key a lowering's types as its traced hook does, with sizes and target devices.
     Local identities cannot name a lowering for a different process."""
     from dew._rime import facts as _rime_facts
-    from dew.algebra import terms
     from dew.nn.kernels import tuning
 
     if (handle := _rime_facts.target_handle_of(value)) is not None:
@@ -752,18 +745,18 @@ def _typed(value) -> JSON | Hashable:
     if isinstance(value, tuple | list):
         return tuple(_typed(part) for part in value)
     if isinstance(value, ShapedArray):
-        # An operand's type as its kernel's module reads it (`terms.unplaced`, as a held hook body's): its
+        # An operand's type as its kernel's module reads it (`_keys.unplaced`, as a held hook body's): its
         # shape, dtype, weak type, memory space and layout, never the mesh around its launch (a worker's own
         # `('launch',)` and its program's `('fsdp', 'tensor')`: every grouped GEMM and split decode attention
         # keyed apart, lowered again on the tracing thread, row 17284), nor the device it names (`_given`). A
         # launch reading its mesh states it apart (its request's own meshes).
-        with terms.unplaced():
-            typed = terms.plain_key(value, sized=True)
+        with _keys.unplaced():
+            typed = _keys.plain_key(value, sized=True)
         if typed is None:
             raise TypeError("ShapedArray has process-local placement")
         return typed
     if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
-        if (key := terms.plain_key(value, sized=True)) is None:
+        if (key := _keys.plain_key(value, sized=True)) is None:
             raise TypeError(f"{type(value).__name__} has process-local placement")
         return key
     return tuning.encoded(value)

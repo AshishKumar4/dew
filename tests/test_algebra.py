@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from reference_error import assert_as_exact
 
-from dew import algebra
+from dew import _keys, algebra
 
 
 def test_each_rule_holds_its_right_side_to_its_left_side():
@@ -163,17 +163,15 @@ def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past
 
 def test_a_programs_portable_description_resolves_each_shared_body_once():
     """A program calling one jitted program twice at each of six levels, its innermost a host callback (an
-    identity-only parameter, which `terms.opaque` asks its resolver to name, as a hooked kernel's key does):
+    identity-only parameter, which `_keys.opaque` asks its resolver to name, as a hooked kernel's key does):
     its portable description asks for the callback once, every level sharing the body that holds it, where
     stating a body at each call of it asked 2^6 times; another callback gives another description."""
-    from dew.algebra import terms
-
     def described(callback):
         level = jax.jit(lambda x: jax.pure_callback(callback, jax.ShapeDtypeStruct((), jnp.float32), x))
         for _ in range(6):
             level = jax.jit(lambda x, inner=level: inner(inner(x)))
         asked = []
-        description = terms.opaque(terms.parameter_key(jax.make_jaxpr(level)(jnp.float32(1.0))),
+        description = _keys.opaque(_keys.parameter_key(jax.make_jaxpr(level)(jnp.float32(1.0))),
                                    resolve=lambda value: asked.append(value) or str(value))
         return description, sum(value is callback for value in asked)
 

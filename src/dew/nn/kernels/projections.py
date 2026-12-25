@@ -22,11 +22,10 @@ from jax.typing import DTypeLike
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import bits
 from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
-from dew.nn.kernels import generation, selection
+from dew.nn.kernels import bits, generation, selection
 from dew.nn.kernels.formats import Laid, MxFp8, NvFp4Block, _row_scales, laid
 from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
@@ -1035,7 +1034,7 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
     if group_blocks is None:
         group_blocks = jnp.full((1,), _row_count(x) // SCALE_DEPTH, jnp.int32)
     w_ins = (w_up,) if gate is None else (gate, w_up)
-    from dew.algebra import bits
+    from dew.nn.kernels import bits
 
     # Each scale one scalar, refused before it reaches a product (`bits.nvfp4_given_scale`).
     scales = tuple(bits.nvfp4_given_scale(scale) for scale in tensor_scales or ())
@@ -1602,7 +1601,7 @@ def delayed_tensor_scale(history: jax.Array) -> jax.Array:
     largest finite one (`bits.nvfp4_tensor_scale`, 1 for none), as Transformer Engine's delayed scaling
     takes it (row 12721): an empty history, or a step's NaN or infinite record, leaves the scale the other
     steps' rather than infinite or reset to 1."""
-    from dew.algebra import bits
+    from dew.nn.kernels import bits
 
     return bits.nvfp4_tensor_scale(_finite_largest(jnp.asarray(history, jnp.float32)))
 

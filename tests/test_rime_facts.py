@@ -16,9 +16,9 @@ import pytest
 import rime
 from process_support import fresh
 
-from dew import _stated
+from dew import _keys, _stated
 from dew._rime import facts, op_work
-from dew.algebra import cost as algebra_cost, terms
+from dew.algebra import cost as algebra_cost
 from dew.nn.kernels import generation, targets, tuning
 
 _ZERO_JAX_LOAD = """
@@ -293,7 +293,7 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     """Native Rust `Work`/`Chain`/`Rates`/`UnitSeconds`/`Serial`/`Multiprocessor` values preserve
     pricing semantics, handle modified `GpuTarget` copies cleanly, and round-trip through pickle,
-    `tuning.encoded`/`decoded`, `terms.plain_key`, and `_stated.stated`."""
+    `tuning.encoded`/`decoded`, `_keys.plain_key`, and `_stated.stated`."""
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     b200 = generation.gpu_target("NVIDIA B200")
     v5e = targets.TARGETS["v5e"]
@@ -322,7 +322,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     b200_walk = facts.walked(total, b200)
     assert h100_walk > 0.0 and b200_walk > 0.0
     assert algebra_cost.Walk(h100)(total) == h100_walk
-    assert algebra_cost.Fused(h100)(total) > 0.0
+    assert facts.Fused(h100)(total) > 0.0
     assert max(algebra_cost.Walk(v5e).pieces(w2)) == facts.walked(w2, v5e)
 
     # Modifying GpuTarget via its native replace method preserves unaffected provenance and updates facts.
@@ -384,7 +384,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     for sample in samples:
         assert pickle.loads(pickle.dumps(sample)) == sample
         assert tuning.decoded(tuning.encoded(sample)) == sample
-        assert terms.plain_key(sample) is not None
+        assert _keys.plain_key(sample) is not None
         assert _stated.stated(sample, "rime_facts") == _stated.stated(
             pickle.loads(pickle.dumps(sample)), "rime_facts"
         )
@@ -660,7 +660,7 @@ def test_a_target_is_a_view_of_its_rime_handle() -> None:
     )
     assert _stated.stated(b300_restored, "target") == _stated.stated(b300_built, "target")
     assert tuning.decoded(tuning.encoded(fresh_view)) == h100
-    priced_h100 = algebra_cost.pricing_key(h100)
+    priced_h100 = targets.pricing_key(h100)
     assert priced_h100.memory is None
     assert "clockMHz" in {row[0] for row in priced_h100._rime_handle.provenance}
     assert "memory" not in {row[0] for row in priced_h100._rime_handle.provenance}

@@ -44,7 +44,7 @@ import numpy as np
 import rime as _rime
 from jax.extend import core as jcore
 
-from dew import _cache
+from dew import _cache, _keys
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
 from dew._rime.algebra import TypedJobBuilder, func_id, iter_subterms, rel_id
@@ -291,7 +291,7 @@ def class_key(declaration: Reduction, names: tuple[str, ...], walked_axes: Mappi
     shaped = _shape_of(tile, (tile.context, tuple(sets.name for sets in admitted)))
     if shaped is None or _canonical(shaped) is None:
         return None
-    return shaped.key, tuple(tuple(None if value is None else terms.parameter_key(value)
+    return shaped.key, tuple(tuple(None if value is None else _keys.parameter_key(value)
                                    for value in opaque.literals) for opaque in tile.region.opaque)
 
 
@@ -679,7 +679,7 @@ def _shape_of(tile: _Tile, parts: Hashable) -> _Shape | None:
     held = list(sizes)
     summed = _summed(region)
     outside = [(each.equation.primitive.name, each.equation.params) for each in region.opaque]
-    stated = terms.plain_key((
+    stated = _keys.plain_key((
         stored.written_digest(table, outputs, opaque), outside, shaped, params, coarse,
         [max(size - 1, 0).bit_length() if size in summed else None for size in held],
         sorted(range(len(held)), key=held.__getitem__), region.leaves, region.depth, region.equations,
@@ -999,7 +999,7 @@ def _register(
         literal = Term.literal(index)
         builder.emit_relation("local", literal)
         builder.emit_relation("unwalked", literal)
-        if not terms.typed_key(value):
+        if not _keys.typed_key(value):
             literal_array = np.asarray(value)
             if literal_array.dtype != jax.dtypes.float0 and np.all(literal_array == 0):
                 builder.emit_relation("zero", literal)
@@ -1074,7 +1074,7 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
     sums = [ids[terms.key(term)] for term in raw_sums]
     literals: list[tuple[bool, float | None]] = []
     for raw in region.literals:
-        if terms.typed_key(raw):
+        if _keys.typed_key(raw):
             literals.append((False, None))
             continue
         literal_values = np.asarray(raw)
@@ -1201,7 +1201,7 @@ def _floors(
         if (args := terms.args_of(term, Term.literal)) is None:
             return None
         raw = region.literals[terms.integer(args[0])]
-        if terms.typed_key(raw):
+        if _keys.typed_key(raw):
             return None
         value = np.asarray(raw)
         if value.dtype == jax.dtypes.float0 or jnp.issubdtype(value.dtype, jnp.complexfloating):
@@ -1224,7 +1224,7 @@ def _floors(
     held = {index: floor for index, floor in floors.items() if index not in barred}
     classes = {floor: number for number, floor in enumerate(dict.fromkeys(held.values()))}
     for literal, raw in enumerate(region.literals):
-        if terms.typed_key(raw):
+        if _keys.typed_key(raw):
             continue
         value = np.asarray(raw)
         if value.dtype == jax.dtypes.float0 or jnp.issubdtype(value.dtype, jnp.complexfloating):

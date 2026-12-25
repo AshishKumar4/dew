@@ -12,8 +12,7 @@ launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`)
 import jax
 import jax.numpy as jnp
 
-from dew.algebra import bits
-from dew.nn.kernels import generation
+from dew.nn.kernels import bits, generation
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, interpreted, launched, supports, takes_launch
 from dew.nn.kernels.selection import Kernel, Op

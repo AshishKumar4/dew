@@ -20,6 +20,8 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
+from dew._keys import typed_key
+
 type Magnitude = int
 type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended
 type JaxAtom = jcore.Var | jcore.Literal
@@ -69,13 +71,6 @@ def is_opaque_dtype(dtype: ProofDType) -> bool:
         or isinstance(dtype, jax.dtypes.extended)
         or jnp.issubdtype(dtype, jax.dtypes.extended)
     )
-
-
-def typed_key(value) -> bool:
-    """Whether `value` holds typed PRNG keys (`jax.random.key`), whose bits NumPy cannot read."""
-    if not isinstance(value, (jax.Array, jax_core.Tracer, np.ndarray)):
-        return False
-    return jnp.issubdtype(value.dtype, jax.dtypes.prng_key)
 
 
 def _shape_of(atom: JaxAtom) -> tuple[int, ...]:

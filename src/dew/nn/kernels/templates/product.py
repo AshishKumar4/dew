@@ -192,7 +192,7 @@ _BF16_PARTS: dict[tuple[str, bool], int] = {}
 
 
 def bf16_part_count(dtype=jnp.float32, *, accurate: bool = True) -> int:
-    """bf16 parts for `dtype` operands via `dew.algebra.dot_precisions.product_precision` (rows 5473, 11943).
+    """bf16 parts for `dtype` operands via `dot_precisions.product_precision` (rows 5473, 11943).
 
     Non-fp32 operands return `parts(dtype)`. For fp32, resolves the cheapest bf16-split dot algorithm on
     the active target (`stated=programs.dot_algorithms(operand)` so GPU and TPU targets both resolve
@@ -200,7 +200,7 @@ def bf16_part_count(dtype=jnp.float32, *, accurate: bool = True) -> int:
     operand = jnp.dtype(dtype)
     if operand != jnp.float32:
         return parts(operand)
-    from dew.algebra.dot_precisions import product_precision
+    from dew.nn.kernels.dot_precisions import product_precision
 
     target = generation.gpu_target()
     key = (target.generation or generation.placed_platform(), accurate)

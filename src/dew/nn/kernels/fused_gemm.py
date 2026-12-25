@@ -54,12 +54,12 @@ from jax.extend import core as jax_core
 from jax.extend.core import primitives
 
 from dew import _cache
-from dew._rime import facts as cost
-from dew.algebra import bits, cost as algebra_cost, engine as algebra_engine
+from dew._rime import facts as cost, op_work
+from dew.algebra import cost as algebra_cost, engine as algebra_engine
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
+from dew.nn.kernels import bits, gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
@@ -326,7 +326,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     element stage and its consumers' work in it, beside XLA's program of the producer's row or
     depth values where it has a prologue (a norm's statistics); and unfused, XLA's program forming the
     operand whole and writing it, the plain launch writing the product at its result dtype, then XLA's
-    fusion of the consumers reading it (`algebra.cost.fused`), each XLA program as the algebra prices it
+    fusion of the consumers reading it (`dew._rime.facts.Fused`), each XLA program as the algebra prices it
     (`algebra.engine.priced`). Beside them, whether fused is the cheaper: fewer seconds, and no more work no
     rule prices (`cost.Work.unpriced_operations`: a special function a launch compiles in a form no count
     prices, an accurate sine, is no free work). Work at a rate the target leaves unread is the arms' alike
@@ -334,11 +334,11 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     B200's), which bars no fusion. None where the target states no tensor rate."""
     if cost.rates(target, device=True).tensor is None:
         return None, None, False
-    product = algebra_cost.product_work(region.rows, region.depth, region.width, dtype=region.operands,
-                                        precision=region.precision, on=target)
+    product = op_work.product_work(region.rows, region.depth, region.width, dtype=region.operands,
+                                   precision=region.precision, on=target)
     operands = region.operand_bytes
     written = region.rows * region.width * jnp.dtype(region.result).itemsize
-    xla = algebra_cost.fused(target)
+    xla = cost.Fused(target)
 
     def materialized(work: cost.Work) -> float:
         # A pass reading a materialized array depends on at least one device
@@ -445,7 +445,7 @@ def _rms_passes(source, target, norm):
             jax.make_jaxpr(projected)(source, total, scale).jaxpr)
 
 
-def _written(program: algebra_cost.Seconds, written: float, xla: algebra_cost.Fused) -> float:
+def _written(program: algebra_cost.Seconds, written: float, xla: cost.Fused) -> float:
     """An XLA program's seconds as the algebra prices it (`algebra.engine.priced`) with the `written` bytes
     of the arrays it stores beside its reads, its unreadable terms' seconds (`Seconds.extra`) kept."""
     return xla(program.work + cost.Work(device_bytes=written)) + program.extra

@@ -52,11 +52,10 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import bits
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
-from dew.nn.kernels import combined, formats, generation, selection, targets, xla_products
+from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
     WORD_PACKED_FORMATS,

@@ -17,9 +17,8 @@ import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
-from dew.algebra import bits
 from dew.nn.float_bits import largest_magnitude, magnitude_words
-from dew.nn.kernels import launches
+from dew.nn.kernels import bits, launches
 from dew.nn.kernels.templates import inline_forms, product as product_formats
 
 if TYPE_CHECKING:

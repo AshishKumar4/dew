@@ -40,7 +40,7 @@ def test_a_packed_flows_exact_banks_are_its_banks_values():
     from flax.traverse_util import flatten_dict
     from reference_error import _of_float64
 
-    from dew.algebra.bits import NVFP4_OWED
+    from dew.nn.kernels.bits import NVFP4_OWED
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION
 

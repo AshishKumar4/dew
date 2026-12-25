@@ -9,10 +9,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import jax
 import jax.numpy as jnp
 
-from dew._rime import op_work as product_modes
-from dew.algebra import cost, setting
+from dew._rime import facts, op_work as product_modes
 from dew.nn import programs
-from dew.nn.kernels import targets
+from dew.nn.kernels import generation, targets
 
 
 def at_least(asked: jax.lax.DotAlgorithmPreset, dtype) -> Callable[[jax.lax.DotAlgorithmPreset], bool]:
@@ -52,7 +51,7 @@ def product_precision(rows: int, depth: int, columns: int, dtype, *,
     runs as named (`_lowered`: `stated`, its own table, Pallas's Triton lowering's, or a mapping of each to
     the precision it runs it as, Mosaic TPU's; XLA's where not given: every one, on a TPU target XLA:TPU's
     alone, `product_modes.TPU_ALGORITHMS`), an algorithm it refuses never taken (row 11738); then the
-    cheapest of those on the process's target (`cost.product_work` under XLA's schedule, each at the
+    cheapest of those on the process's target (`op_work.product_work` under XLA's schedule, each at the
     precision its lowering runs it as, one whose work no rate prices after every priced one, row 10845) that
     `admits` holds: the
     site's gate run on its own family at that algorithm (as exact as the accuracy asked, from the float64
@@ -61,15 +60,16 @@ def product_precision(rows: int, depth: int, columns: int, dtype, *,
     one where it is (row 5473; docs/design/algebra.md §1.5). None admitted is refused: the site asked more
     than any stated algorithm gives, and no cheaper one is taken in its place."""
     operand = jax.numpy.dtype(dtype)
-    target = setting.target()
+    target = generation.priced_target()
     runs_as = _lowered(programs.dot_algorithms(operand), stated, target)
-    schedule = cost.fused(target)
+    schedule = facts.Fused(target)
 
-    def seconds(preset: jax.lax.DotAlgorithmPreset) -> tuple[float, ...]:
-        # Work no rate prices last, as `cost.cheaper` weighs it: no seconds price it, so none makes its
-        # algorithm cheaper.
-        work = cost.product_work(rows, depth, columns, dtype=operand, precision=runs_as[preset], on=target)
-        return sum(schedule.unpriced(work)), *cost.Seconds(work, schedule).key
+    def seconds(preset: jax.lax.DotAlgorithmPreset) -> tuple[float, float]:
+        # Work no rate prices last, as `facts.cheaper_values` weighs it: no seconds price it, so none
+        # makes its algorithm cheaper.
+        work = product_modes.product_work(rows, depth, columns, dtype=operand, precision=runs_as[preset],
+                                          on=target)
+        return sum(schedule.unpriced(work)), schedule(work)
 
     for preset in sorted(runs_as, key=seconds):
         if admits(preset):

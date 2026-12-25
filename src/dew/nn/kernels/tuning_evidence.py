@@ -14,7 +14,7 @@ import numpy as np
 from jax.extend import core as jax_core
 
 from dew import _cache, _facts
-from dew.algebra.terms import equation_configs, opaque, parameter_key
+from dew._keys import equation_configs, opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
@@ -29,7 +29,7 @@ def fingerprint(closed) -> str:
 
     def read(parameter) -> Hashable:
         # A parameter as the algebra keys it, an object no structural key reads by its type alone: the
-        # same in every process (`terms.opaque`).
+        # same in every process (`_keys.opaque`).
         return opaque(parameter_key(parameter))
 
     def constants(values) -> None:

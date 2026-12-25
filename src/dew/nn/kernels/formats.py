@@ -16,9 +16,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
 
-from dew.algebra import bits
 from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fields
-from dew.nn.kernels import generation
+from dew.nn.kernels import bits, generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.precision import at_least_fp32, rounded_operand
 from dew.nn.sharding import whole_first

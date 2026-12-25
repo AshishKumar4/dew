@@ -110,7 +110,7 @@ def _scales_in_rows(scales: jax.Array, rows: int, k_blocks: int) -> jax.Array:
 def _dequantize_gemm_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -> jax.Array:
     """Dequantize a block-scaled or step-scaled GEMM operand (`[M, K]` or `[G, N, K]`) to FP32: E8M0 scales as
     `bits.e8m0_decoded` reads them, E2M1 codes as `bits.decoded` forms them."""
-    from dew.algebra import bits
+    from dew.nn.kernels import bits
 
     if scale_mode in ("step_scales", "step_scales_1x128", "step128"):
         # A scale each row's 128-deep step, laid `[..., K / 128, rows]` as the kernels read them.

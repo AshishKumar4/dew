@@ -18,7 +18,7 @@ from jax import lax
 from jax._src import ad_util, core as jax_core
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
-from dew._rime.algebra_proofs import equation_terms
+from dew._rime.algebra_proofs import dtype_name_and_bytes, equation_terms
 from dew._rime.facts import IEEE_DIVISION, Work
 from dew.nn import programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
@@ -298,3 +298,33 @@ __all__ = [
     "product_mode",
     "reduced_precision",
 ]
+
+
+def product_work(
+    rows: int,
+    depth: int,
+    columns: int,
+    *,
+    count: int = 1,
+    dtype=jnp.float32,
+    precision: jax.lax.PrecisionLike = None,
+    on: targets.GpuTarget,
+) -> Work:
+    """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision`
+    (the default where unstated), computed natively in Rust (`rime_algebra::pricing::product_work`)."""
+    dot_arith, dot_tpu_preset, prec_names, asks_default = _dot_mode_inputs(
+        precision, dtype, dtype
+    )
+    dtype_name = dtype_name_and_bytes(dtype)[0]
+    return _rime.algebra_product_work(
+        int(rows),
+        int(depth),
+        int(columns),
+        int(count),
+        dtype_name,
+        prec_names,
+        asks_default,
+        dot_arith,
+        on,
+        dot_tpu_preset=dot_tpu_preset,
+    )

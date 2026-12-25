@@ -118,7 +118,7 @@ largest_peak = contracted("test_a_largest_peak_holds_the_float_maximums_derivati
 where XLA:CPU's YNNPACK float maximum drops one (row 14083), with the float maximum's derivative, the
 engine's (`tools.algebra.tangent_cases`' `largest_peak`, row 14202): its tangent the moved maximum's, shared
 among tied maxima as `jnp.max`'s. A block scale read
-from it (`fp8_block_cast`'s, `algebra.bits.nvfp4_coded`'s tensor scale) keeps that scale's derivative,
+from it (`fp8_block_cast`'s, `kernels.bits.nvfp4_coded`'s tensor scale) keeps that scale's derivative,
 where a word maximum's alone is zero."""
 
 
@@ -186,9 +186,9 @@ def _held_codes(codes):
     written as codes ran four a thread in 128-thread blocks, eight times the blocks of a bank's K-major
     codes' transposing fusion, the same arithmetic at 32 a thread, and slower (row 14171). A
     `bitcast_convert_type` to words XLA folds into a bitcast of the codes, the emitter's unchanged; the
-    shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the words its
+    shifts and ors (`kernels.bits.packed`'s, the one packing of codes into words) keep the words its
     output."""
-    from dew.algebra.bits import E4M3, packed  # it imports this module's constants
+    from dew.nn.kernels.bits import E4M3, packed  # it imports this module's constants
     from dew.nn.sharding import explicit_spec, spec_partitions, sums_taken
 
     def pack(local_codes):

@@ -1,6 +1,6 @@
 """The price of a form (docs/design/algebra.md §6.5): each term's work in the one cost vocabulary
 (`dew._rime.facts.Work`), turned into seconds by a schedule over a GPU target's facts (`GpuTarget`,
-their one owner): XLA's fusion for the compile-time pass over a program (`fused`), or a template's
+their one owner): XLA's fusion for a program (`dew._rime.facts.Fused`), or a template's
 tile walk for a form a template's algebra takes (`walk`). E-graph node pricing and product work
 execute natively in Rust (`rime_algebra::pricing`) over `rime-facts` with zero Python callbacks."""
 
@@ -11,34 +11,16 @@ import functools
 from collections.abc import Sequence
 from typing import Protocol
 
-import jax
 import jax.numpy as jnp
-import rime as _rime
 
-from dew._rime import (
-    algebra as _rime_algebra,
-    algebra_proofs as _rime_proofs,
-    facts as kernel_cost,
-    op_work as operation_work,
-)
+from dew._rime import algebra as _rime_algebra, facts as kernel_cost, op_work as operation_work
 from dew._rime.algebra import LeafPricePayload, ParamPricePayload
-from dew._rime.facts import Work
+from dew._rime.facts import Fused, Work
 from dew.algebra import terms
 from dew.algebra.extract import Level
 from dew.algebra.terms import Region
 from dew.nn import programs
 from dew.nn.kernels.targets import GpuTarget
-
-
-@functools.lru_cache
-def pricing_key(facts: GpuTarget) -> GpuTarget:
-    """A target's Algebra prices, not the allocation capacity used to fit a launch.
-
-    Keep the rates, architecture and every other target field; only the memory budget is
-    irrelevant to work, scheduling, and extraction. Do not change the assumed launch target.
-    """
-    return facts if facts.memory is None else facts.replace(memory=None)
-
 
 VALUE = jnp.dtype(jnp.float32)
 """The dtype a term's value is priced at where the e-graph holds none (a leaf's and a product's are their
@@ -53,36 +35,6 @@ def kept(elements: float, itemsize: float = LANE_BYTES) -> float:
     """The bytes a kernel's result of `elements` of `itemsize` moves on chip (`Work.kept_bytes`): written
     once by the kernel and read once by its reader."""
     return 2.0 * elements * itemsize
-
-
-def product_work(
-    rows: int,
-    depth: int,
-    columns: int,
-    *,
-    count: int = 1,
-    dtype=jnp.float32,
-    precision: jax.lax.PrecisionLike = None,
-    on: GpuTarget,
-) -> Work:
-    """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision`
-    (the default where unstated), computed natively in Rust (`rime_algebra::pricing::product_work`)."""
-    dot_arith, dot_tpu_preset, prec_names, asks_default = operation_work._dot_mode_inputs(
-        precision, dtype, dtype
-    )
-    dtype_name = _rime_proofs._dtype_name(dtype)
-    return _rime.algebra_product_work(
-        int(rows),
-        int(depth),
-        int(columns),
-        int(count),
-        dtype_name,
-        prec_names,
-        asks_default,
-        dot_arith,
-        on,
-        dot_tpu_preset=dot_tpu_preset,
-    )
 
 
 def region_payload(
@@ -173,7 +125,7 @@ class Schedule(Protocol):
     each piece linear in the work; what tells two works of one time apart; and the work it gives no time."""
 
     @property
-    def facts(self) -> GpuTarget: ...
+    def facts(self) -> kernel_cost.TargetLike: ...
 
     def pieces(self, done: Work) -> tuple[float, ...]: ...
 
@@ -191,34 +143,6 @@ def cheaper(form: Seconds, than: Seconds) -> bool:
     return kernel_cost.cheaper_values(
         form.value, form.schedule.unpriced(form.work), than.value, than.schedule.unpriced(than.work)
     )
-
-
-@dataclasses.dataclass(frozen=True)
-class Fused:
-    """XLA's fusion schedule backed directly by Rust `rime-facts` (`FusedSchedule`)."""
-
-    facts: GpuTarget
-
-    def pieces(self, done: Work) -> tuple[float, ...]:
-        return kernel_cost.fused_pieces(done, self.facts)
-
-    def spanned(self, done: Work) -> float:
-        return kernel_cost.spanned(done, kernel_cost.step_latency(self.facts, device=True))[0]
-
-    def __call__(self, done: Work) -> float:
-        return max(*self.pieces(done), self.spanned(done))
-
-    def tiebreak(self, done: Work) -> float:
-        del done
-        return 0.0
-
-    def unpriced(self, done: Work) -> tuple[float, ...]:
-        return kernel_cost.fused_unpriced(done, self.facts)
-
-
-def fused(facts: GpuTarget) -> Fused:
-    """XLA's schedule over `facts` (`Fused`)."""
-    return Fused(facts)
 
 
 @dataclasses.dataclass(frozen=True)

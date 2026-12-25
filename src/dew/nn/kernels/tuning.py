@@ -50,9 +50,9 @@ from jax.extend.backend import get_default_device
 from dew import _cache, _coordination, _facts, _records
 from dew._facts import Held
 from dew._files import Publisher, is_uri, publisher
+from dew._keys import opaque, parameter_key
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
-from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import options
 from dew.nn.kernels.options import owned_program

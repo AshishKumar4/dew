@@ -481,6 +481,13 @@ SKU_TARGETS: dict[tuple[str, str], GpuTarget] = {
 _SKU_BY_ID: dict[str, GpuTarget] = {sku_id: target for (sku_id, _isa), target in SKU_TARGETS.items()}
 
 
+@functools.lru_cache
+def pricing_key(target: GpuTarget) -> GpuTarget:
+    """`target` as a price reads it: every fact but the memory a launch is fitted to, which prices no work,
+    schedule or extraction (a GPU of one family and rates at any memory prices alike)."""
+    return target if target.memory is None else target.replace(memory=None)
+
+
 def sku_target(identifier: str) -> GpuTarget | None:
     """Resolves a target-qualified SKU directly from the unified Rust `SKU_TARGETS` catalog by
     exact device kind, case-insensitive SKU id, or longest SKU `device_kind` prefix."""

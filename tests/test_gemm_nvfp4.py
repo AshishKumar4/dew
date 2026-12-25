@@ -18,10 +18,9 @@ from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
 
-from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
-from dew.nn.kernels import formats, gemm, generation, mx_quantize, projections
+from dew.nn.kernels import bits, formats, gemm, generation, mx_quantize, projections
 from dew.nn.kernels.templates import axes
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role

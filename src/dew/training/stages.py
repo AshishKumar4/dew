@@ -55,7 +55,7 @@ import numpy as np
 import optax
 from jax.sharding import Mesh, NamedSharding
 
-from dew.algebra.terms import parameter_key, parameters_key
+from dew._keys import parameter_key, parameters_key
 from dew.distributed.held_rows import HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused
 from dew.nn import programs
@@ -781,7 +781,7 @@ def _rows_of(number, output, lead: int | None, uniform: set[int]) -> tuple | Non
 class _Numbering:
     """Numbers for expressions, one an expression however often it is formed: an input, a constant, or an
     equation's result over numbered operands (`_expressions`), keyed by the primitive and its parameters
-    as the algebra keys them (`dew.algebra.terms.parameters_key`); a stack's value numbered row by
+    as programs are keyed (`dew._keys.parameters_key`); a stack's value numbered row by
     row, a tuple of its rows' numbers."""
 
     def __init__(self):

@@ -16,7 +16,7 @@ from low_precision_support import spread
 from map_judge import sharded
 from reference_error import ahead_arm, ran_here
 
-from dew.algebra import bits
+from dew.nn.kernels import bits
 
 
 def _nibbles(units=frozenset(bits.Unit)) -> bits.BitTransform:

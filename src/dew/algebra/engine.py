@@ -17,7 +17,8 @@ import numpy as np
 import rime as _rime
 from jax._src import ad_util
 
-from dew._rime import algebra_proofs as _rime_proofs
+from dew import _keys
+from dew._rime import algebra_proofs as _rime_proofs, facts
 from dew._rime.algebra import ArenaValue, TypedJobBuilder, TypedNodeEntry, TypedSeedEntry
 from dew.algebra import cost, rules, terms
 from dew.nn import programs
@@ -203,7 +204,7 @@ def emit_region(
             if held.dyadic_scale:
                 builder.emit_relation("dyadic_scale", term)
         if dtype is not None:
-            if terms._extended_dtype(dtype) is None and dtype != jax.dtypes.float0:
+            if _keys.extended_dtype(dtype) is None and dtype != jax.dtypes.float0:
                 builder.emit_set("dtype", (term,), np.dtype(dtype).name)
             if (back := widened.get(dtype)) is not None:
                 builder.emit_set("narrowed", (term,), region.stock[back])
@@ -323,13 +324,13 @@ def price_traced_fused_native(
         literals=literals,
         expected_roots=expected_roots,
     )
-    return cost.Seconds(traced["work"], cost.fused(target), float(traced["cost"][0]["added"]))
+    return cost.Seconds(traced["work"], facts.Fused(target), float(traced["cost"][0]["added"]))
 
 
 def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     """`closed` as XLA's fusion runs it on `target`: the equations its outputs read (`programs.pruned`: none
     it leaves dead) as terms (`terms.region`) in their e-graph, extracted greedily at XLA's schedule
-    (`cost.fused`), each shared value priced once: its leaves' bytes read, its reductions and products each a
+    (`facts.Fused`), each shared value priced once: its leaves' bytes read, its reductions and products each a
     kernel, its elementwise and special-function work per element (`cost.work`), and one kernel at least, its
     outputs' fusion, which an elementwise program's launch is (a producer formed whole before a GEMM). The
     price of an XLA program a launch is weighed against (a fused GEMM's prologue sides, `fused_gemm.priced`);
@@ -518,7 +519,7 @@ def _emit_products(builder: TypedJobBuilder, region: terms.Region) -> None:
                 "shape": extent, "broadcast_dimensions": (axis,), "sharding": None}))
             builder.emit_set("lifted", (extent, axis), len(region.params) - 1)
     for index, value in enumerate(region.literals):
-        if terms.typed_key(value):
+        if _keys.typed_key(value):
             continue
         literal = terms.Term.literal(index)
         if (np.ndim(value) == 0 and jnp.issubdtype(np.asarray(value).dtype, jnp.inexact) and value > 0

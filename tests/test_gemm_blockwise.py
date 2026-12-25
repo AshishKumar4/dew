@@ -233,8 +233,8 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
 def fp8_codes_convert_as_the_rounding_does():
     """`fake_quant.fp8_codes`' convert (XLA's float32 to E4M3FN and back) on a GPU (row 14171).
     Run by tests/test_gpu_gemm.py's cells: a CPU's codes take the rounding alone."""
-    from dew.algebra import bits
     from dew.nn import fake_quant
+    from dew.nn.kernels import bits
 
     grid = np.unique(np.abs(np.arange(256, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)))
     grid = grid[np.isfinite(grid)]

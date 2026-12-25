@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import rime as _rime
 
+from dew import _keys
 from dew._rime.algebra import NodeArg, TypedJobBuilder, func_id
 from dew.algebra import terms
 from dew.algebra.terms import Term
@@ -63,7 +64,7 @@ def emit_moment_facts(builder: TypedJobBuilder, region: terms.Region) -> None:
         if named in region.nonnegative:
             builder.emit_relation("nonnegative", term)
     for index, value in enumerate(region.literals):
-        if terms.typed_key(value):
+        if _keys.typed_key(value):
             continue
         literal_array = np.asarray(value)
         if np.all(literal_array == 0):
