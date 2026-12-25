@@ -419,6 +419,14 @@ def placed_layout() -> ParameterLayout | None:
     return _cache.PLACING.value
 
 
+def link_rates() -> dict[str, float]:
+    """The one-way bytes a second one device receives over each mesh axis whose link the run measured, as
+    traced under (`measured_links`, `dew.training.distributed.link_bandwidth`): what Rime's PJRT plugin
+    prices an exchange along that axis by (`compiling.stated_links`)."""
+    return {axis: link.bytes_per_second for axis, link in _LINKS.get().items()
+            if link.bytes_per_second is not None}
+
+
 def spread_axes() -> tuple[str, ...]:
     """The axes of the links traced under (`measured_links`) that a projection spread over so far."""
     return tuple(sorted(axis for axis, link in _LINKS.get().items() if link.spread))
