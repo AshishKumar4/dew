@@ -130,12 +130,12 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
     bf16 copies of float32 weights too, where the masters' update is the backward's, holds no more
     temporaries than its reference: the same scanned step under global-norm clipping, whose compile holds
     the layers' gradient whole, less that gradient (each of the layers' weights at the dtype the step
-    differentiates it in, its compute copy's where the step reads one), plus one layer's rows of the state
-    the walk moves (the layers' weights as the state holds them and the optimizer's moments of them, over
-    the run's layers): the rows a layer's update reads, which XLA keeps beside the stacks or fuses into
-    their writes as it fuses (row 7953: one barrier in the loss flipped which). A regression bound, read
-    off the clipped step's own input state: at width 512 on an A100 it catches a walk that kept slices of
-    the stacks past a layer's writes (row 8389)."""
+    differentiates it in, its compute copy's where the step reads one), plus one layer's: its rows of the
+    state the walk moves (the layers' weights as the state holds them and the optimizer's moments of them,
+    over the run's layers) and its gradient, both of which its update reads, the rows XLA keeps beside the
+    stacks or fuses into their writes as it fuses (row 7953: one barrier in the loss flipped which). A
+    regression bound, read off the clipped step's own input state: at width 512 on an A100 it catches a
+    walk that kept slices of the stacks past a layer's writes (row 8389)."""
     wider = {} if width is None else {"emb_features": width, "mlp_features": 4 * width,
                                       "num_heads": max(2, width // 64)}
 
@@ -162,9 +162,9 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
         return sum(int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in leaves)
 
     updating = compile_ahead(built(ADAMW), token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
-    # Its clipping read through a chain, which reads its gradients as given (`dew.optim.widens`): the step
-    # differentiates the masters, as the step updating in its backward does, and takes no gradient at a
-    # compute copy (`dew.training.narrow.at_copies`), which would hold it narrower than the bound reads.
+    # Its clipping read through a chain, which takes no update in the backward (`leaf_local`): its scan holds
+    # every layer's gradient to the update, at its compute copy where one read reads it once
+    # (`dew.training.narrow.at_copies`).
     run = built(optax.chain(dataclasses.replace(ADAMW, clip=1.0).build(8)))
     clipped = compile_ahead(run, token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
     executable = run.executable
@@ -173,7 +173,7 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
     # Each layer's gradient as its backward forms it: in its compute copy's dtype where the step reads one.
     gradient = held(layer_leaves(merge(state.variables["params"], (state.compute or {}).get("params", {}))))
     rows = (held(layer_leaves(state.variables["params"])) + held(layer_leaves(state.opt_state))) // LAYERS
-    assert updating <= clipped - gradient + rows, (updating, clipped, gradient, rows)
+    assert updating <= clipped - gradient + rows + gradient // LAYERS, (updating, clipped, gradient, rows)
 
 
 LAYERS = 8

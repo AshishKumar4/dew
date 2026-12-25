@@ -144,12 +144,14 @@ def cases() -> list[tuple[str, str]]:
             + [("attention", feature) for feature in FEATURES])
 
 
-def holds(kind: str, feature: str, copies: bool, *, start: int = 1) -> None:
+def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
     """Two more blocks add what their forward saves and their parameters' gradients, and nothing else. One
     layer's unreduced gradients allowed beside them (row 15471's pipelined backward), the bound was as wide as
     both added layers' unreduced gradients held whole, so a kernel's reverse without its tie
     (`derivatives.with_gradients_formed`) passed it at every mixer; without the allowance DeepSeek V4's and
-    Mamba's fail."""
+    Mamba's fail. Both depths scan their layers (two or more, the trainer's default): a single layer runs
+    alone, and a scan's loop XLA unrolls twice at the plan's first effort (`memory.COLLECTIVES`) holds a
+    second trip's temporaries at any depth, which a one-layer step beside a deeper one counted as growth."""
     shallow, deep = (step_bytes(kind, layers, feature, copies) for layers in (start, start + 2))
     # The update reads each copied matrix's gradient as its read formed it, widening it as it reads it.
     assert not shallow.pop("widened") and not deep.pop("widened"), (shallow, deep)

@@ -596,11 +596,9 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     caller reads once. A table read twice (a tied lookup and head), a looped block's matrix each pass of its
     loop reads (a scan's, or a while loop's as often as it iterates, which no program states), and one read
     also outside a narrowing read sum two cotangents, which stay fp32, read through
-    the master; and none at all in a window of more than one microbatch, under a loss scale, in a window
-    committed apart, or for an optimizer that reads its gradients as given (a config's without a clip, a
-    caller's own optax transformation)."""
+    the master; and none at all in a window of more than one microbatch, under a loss scale, or in a window
+    committed apart."""
     from dew.nn.protocols import NARROW_READ
-    from dew.optim import AdamW
     from dew.training.narrow import at_copies, program_reads
 
     def read(weight):
@@ -639,14 +637,9 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     assert set(reads.casts) == {(name,) for name in variables["params"]}, reads.casts
     assert reads.once == {("once",), ("stack",), ("branch",), ("passed",)}, reads.once
     copies = dict.fromkeys(reads.casts, jnp.dtype(jnp.bfloat16))
-    clipped = OptimConfig(optimizer=AdamW(), lr=1e-3, clip=1.0).build(4)
-    assert at_copies(reads.once, copies, window=1, scaled=False, apart=False, optimizer=clipped) == reads.once
-    unclipped = OptimConfig(optimizer=AdamW(), lr=1e-3).build(4)
-    for window, scaled, apart, optimizer in [(2, False, False, clipped), (1, True, False, clipped),
-                                             (1, False, True, clipped), (1, False, False, unclipped),
-                                             (1, False, False, optax.chain(clipped))]:
-        assert not at_copies(reads.once, copies, window=window, scaled=scaled, apart=apart,
-                             optimizer=optimizer)
+    assert at_copies(reads.once, copies, window=1, scaled=False, apart=False) == reads.once
+    for window, scaled, apart in [(2, False, False), (1, True, False), (1, False, True)]:
+        assert not at_copies(reads.once, copies, window=window, scaled=scaled, apart=apart)
 
 
 def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_iteration_mixes_them():
@@ -701,20 +694,29 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
 
 
 @pytest.mark.parametrize("optimizer", ["muon", "adamw"])
-def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did_bit_for_bit(optimizer):
-    """A clipped optimizer's run, whose step takes each weight one narrowing read reads once at its copy
-    (`at_copies`), its gradient held in bfloat16 from the backward to the update, trains bit for bit as the
-    same optimizer handed every gradient widened to fp32 at its read (wrapped in a chain, which reads its
-    gradients as given): three steps of a decoder over its copies, its parameters, moments and copies."""
+def test_a_copys_gradient_handed_widened_updates_as_an_optimizer_widening_it_in_its_reads_bit_for_bit(
+        optimizer):
+    """A step taking each weight one narrowing read reads once at its copy (`at_copies`: the decoder's layer
+    matrices, its tied table read twice aside) holds that gradient in bfloat16 from the backward to the
+    update and hands it over two ways (`transaction._handed`): as it arrived to a clipped optimizer, which
+    widens each gradient in its own reads (`dew.optim.widens`), and widened to its parameter's float32 to
+    the same optimizer wrapped in a chain, which reads its gradients as the step hands them over. The two
+    train a decoder's parameters and copies bit for bit alike over three steps over its copies, each step
+    moved by its moments, the clip's norm and its update reading the same values either way."""
+    from flax import linen as nn
+
     from dew.optim import AdamW, Muon
+    from dew.training.narrow import at_copies, program_reads
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    taken, _, _ = _trained(config, copies=True)
-    widened, _, _ = _trained(optax.chain(config.build(3)), copies=True)
-    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.compute, taken.opt_state)),
-                            jax.tree.leaves((widened.variables, widened.compute, widened.opt_state)),
-                            strict=True):
-        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+    widening, _, trainer = _trained(config, copies=True)
+    chained, _, _ = _trained(optax.chain(config.build(3)), copies=True)
+    model, tokens = trainer.objective.model, jnp.ones((1, 8), jnp.int32)
+    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), tokens))
+    reads = program_reads(jax.make_jaxpr(model.apply)(variables, tokens), variables, ("params",))
+    assert at_copies(reads.once, reads.casts, window=1, scaled=False, apart=False), reads
+    jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
+                 (widening.variables, widening.compute), (chained.variables, chained.compute))
 
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():

@@ -984,6 +984,12 @@ class FitRun:
         (`DevicePrefetchIterator.held`), none to hold once the stream is closed."""
         return contextlib.nullcontext() if self.train is None else self.train.held()
 
+    def placed_ahead(self) -> None:
+        """The training stream's batches placed ahead of its reads from here on
+        (`DevicePrefetchIterator.ahead`), once its step is compiled; none to place once it is closed."""
+        if self.train is not None:
+            self.train.ahead()
+
     def further(self, interval: Interval) -> Callable[[], Batch | None]:
         """A read of the training stream's next batch for a rollout that draws past its step's
         (`Rollout.draws_further`): from inside the step's hold on placements (`read_held`), agreed as a

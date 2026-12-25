@@ -44,7 +44,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import compiling
-from dew.nn.protocols import GATHERED_COPY, Looped
+from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective
 from dew.state import (
@@ -127,6 +127,7 @@ from dew.training.planning import (
 from dew.training.policy import Remat
 from dew.training.profiling import pgle_runs
 from dew.training.rungs import keep_rung, plan_flops, recorded_rung, search_policy, step_digest
+from dew.training.stages import gathering_planned
 from dew.training.transaction import outcome_of
 from dew.training.whole_step import whole_step_program
 
@@ -1000,12 +1001,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         states its own reading (`Loop.gathered`, gathered or "sharded"), which its passes read as stated
         whatever a checkpoint's or a saved plan's rung recorded; the plan chooses only for a loop that
         leaves it the choice (`FitSearch.gathered_copy`)."""
-        if not self.loop_gathered or stepping.staging.sites:
-            return False
-        looped = self.objective.looped(variables)
-        decoder = None if looped is None else looped[0]
-        return (isinstance(decoder, Looped) and decoder.loop is not None
-                and decoder.loop.gathered is False)
+        return (self.loop_gathered and not stepping.staging.sites
+                and gathering_planned(self.objective, variables))
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Start each new layout at its own saved rung or the run's original settings.

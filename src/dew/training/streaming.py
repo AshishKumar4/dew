@@ -197,7 +197,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     """Admit the streamed step, its split-prepare companion when active, and any sampled variant before
     placement (row 19022). Include input staging and prefetched batches in the memory estimate, and price
     one microbatch per link transfer plus prepare work once per logical step."""
-    from dew.inference.banks import holds_banks
+    from dew.nn.backbones.layer_names import holds_banks
 
     mesh, abstract = trainer.device_mesh, start.abstract
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
@@ -360,8 +360,8 @@ def said(choice: Choice) -> None:
                      "fetching and writing them back: its devices hold no plan of it with them on the "
                      "devices: %s", " and ".join(choice.spilled[-1]), choice.spilled[-1], choice.record())
     elif choice.refused is not None:
-        # A plain loop's refusal said as loudly as the streaming it costs (the API02 review: a default
-        # plain decoder lost the host layout its scanned default chose, unsaid): its remedy names the scan.
+        # A plain loop's refusal said as loudly as the streaming it costs (the API02 review: a plain decoder
+        # lost the host layout its scanned default chose, unsaid): its remedy names no layer scan.
         (_log.warning if choice.refused.startswith(PLAIN_LOOP) else _log.info)(
             "the step does not stream its parameters from the host: %s", choice.refused)
     elif choice.streams:
