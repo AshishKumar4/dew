@@ -60,12 +60,13 @@ class ExpertOrder(NamedTuple):
 
     def runs(self, experts: int) -> tuple[jax.Array, jax.Array]:
         """Where each of the first `experts` experts' slots start in the order and how many it has,
-        `[experts]` int32, found in the sorted ids: a count of them (`jnp.bincount`) adds one atomically for
-        each slot, into zeros a GPU writes or copies for each count."""
-        find = functools.partial(jnp.searchsorted, self.ids, jnp.arange(experts, dtype=self.ids.dtype),
-                                 method="scan_unrolled")
-        starts = find(side="left").astype(jnp.int32)
-        return starts, find(side="right").astype(jnp.int32) - starts
+        `[experts]` int32, found in the sorted ids by one search of the edges `0..experts`, an expert's end
+        its successor's start, in int32, which holds the last edge whatever the ids' dtype: a count of
+        them (`jnp.bincount`) adds one atomically for each slot, into zeros a GPU writes or copies for each
+        count."""
+        edges = jnp.searchsorted(self.ids.astype(jnp.int32), jnp.arange(experts + 1, dtype=jnp.int32),
+                                 method="scan_unrolled").astype(jnp.int32)
+        return edges[:-1], edges[1:] - edges[:-1]
 
 
 def expert_order(ids: jax.Array, bound: int) -> ExpertOrder:
