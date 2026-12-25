@@ -101,7 +101,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Final post18 native wheels and Python correction. [19945]
 - The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
 - P1 findings. [19770, 19771, 20142, 20144, 20167, 20178, 20184]
 - Dew's CI, test cache and compile-ahead tests. [11756, 5670, 14356]
 - Other findings. [19664]
