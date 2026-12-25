@@ -2390,8 +2390,8 @@ def test_a_diagonal_walk_plans_its_spans_on_the_devices_own_multiprocessors():
     from dew.nn.kernels import diagonal, generation
 
     rows, length, channels = 1, 65536, 256
-    case = diagonal.DiagonalCase(False, (rows, length, channels), jnp.dtype(jnp.bfloat16),
-                                 jnp.dtype(jnp.float32), 1, False)
+    case = diagonal.DiagonalCase(varying=False, shape=(rows, length, channels), dtype=jnp.dtype(jnp.bfloat16),
+                                 gate_dtype=jnp.dtype(jnp.float32), group=1, starts=False)
     operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),
                 jax.ShapeDtypeStruct((rows, length, channels), jnp.float32),
                 jax.ShapeDtypeStruct((rows, channels), jnp.float32))
