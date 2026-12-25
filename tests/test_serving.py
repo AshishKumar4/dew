@@ -59,16 +59,17 @@ PAGES = PagedKV(page_size=4, pages=40, prefix_cache=True)
 """Pages of four prompt tokens, shared."""
 SHARED = (1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3)
 """Three pages of prompt."""
-PREFIXED = ((((*SHARED, 4, 5, 6), 12),), (((*SHARED, 4, 5, 7, 8), 7), ((*SHARED, 9), 12), (SHARED, 7)))
+PREFIXED = ((((*SHARED, 4, 5, 6), 12),), (((*SHARED, 4, 5, 7, 8), 9), ((*SHARED, 9), 12), (SHARED, 9)))
 """A prompt, then three that begin with its first three pages, one of them agreeing past them, one ending
 there."""
-APART = (((*SHARED, 4), 12), ((5, 6), 7), ((7, 8, 9, 1, 2), 12), ((*SHARED, 5, 6, 7), 7), ((3,), 12))
-"""Five requests of unlike lengths and budgets, more than the slots."""
+APART = (((*SHARED, 4), 12), ((5, 6), 9), ((7, 8, 9, 1, 2), 12), ((*SHARED, 5, 6, 7), 9), ((3,), 12))
+"""Five requests of unlike lengths and budgets, more than the slots. Every budget here is one that a lone call
+rounds up to sixteen, so what each request draws alone compiles one program (`padded`)."""
 ASKED = tuple(((*SHARED, *question), 5) for question in (
     (4, 5, 6, 7, 8), (5, 6, 7, 8, 9, 1), (6, 7, 8, 9, 1, 2), (7, 8, 9, 1, 2)))
 """Four questions past one system prompt's three pages, a page and more each, no two of which begin alike."""
 SHORT = tuple((tuple(map(int, prompt)), budget)
-              for prompt, budget in zip(PROMPTS, (7, 12, 7, 12, 7), strict=True))
+              for prompt, budget in zip(PROMPTS, (9, 12, 9, 12, 9), strict=True))
 OUTGROWING = tuple((prompt, 12) for prompt, _ in SHORT)
 """Five requests whose rows seat in a pool of eight pages of four and draw past it."""
 LAUNCHED = ((tuple(1 + at * 5 % 11 for at in range(40)), 2),
@@ -133,7 +134,7 @@ FLOWS = {
     # Prompts prefilled on a mesh of their own, a piece that begins with a page writing behind it.
     "apart": Flow("depths", PREFIXED, {"cache": PAGES, "chunk": 4}, apart=True, hits=28, chosen=SCANNED),
     "apart, recurrent": Flow("hybrid depths", PREFIXED, {"cache": PAGES, "chunk": 5}, apart=True, hits=20),
-    "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, apart=True, hits=32),
+    "apart, drafter": Flow("drafter", PREFIXED, {"cache": PAGES}, admission=1, apart=True, hits=32),
     "apart, sampled": Flow("sampled", PREFIXED, {"chunk": 5}, apart=True),
     "apart, launched": Flow("wide", (LAUNCHED[:4],), apart=True, target="sm90"),
     # A block's verify over pages, whose queries read them where they lie (`CausalSelfAttention._lists`).

@@ -159,10 +159,10 @@ def flow_task(kind: str) -> TextGeneration:
     return (task.quantized(Quantization(dtype=kind, weight_only=True)) if kind in ("int8", "fp8") else task)
 
 
-def padded(prompt: Sequence[int]) -> ModelInputs:
-    """`prompt` padded before its first token to a multiple of eight, so lone calls of many lengths compile
+def padded(prompt: Sequence[int], width: int = 8) -> ModelInputs:
+    """`prompt` padded before its first token to a multiple of `width`, so lone calls of many lengths compile
     a program a width."""
-    lead = -len(prompt) % 8
+    lead = -len(prompt) % width
     return ModelInputs(jnp.asarray([[0] * lead + list(prompt)], jnp.int32),
                        {"attention_mask": jnp.asarray([[False] * lead + [True] * len(prompt)])})
 
@@ -176,8 +176,11 @@ def drawn_alone(kind: str, prompt: tuple[int, ...], budget: int, key: int, impl:
     from dew.nn.kernels import generation
 
     apart = contextlib.nullcontext() if target else generation.chosen(layer_scan="plain")
+    # Every short prompt at one width, which holds its draws past it, but where each launch's meaning runs.
+    task = flow_task(kind)
+    width = 8 if target else min(24, task.model.max_seq_len - 16)
     with contextlib.nullcontext() if impl is None else jax.default_prng_impl(impl), kernels_of(target), apart:
-        return drew(flow_task(kind)(padded(prompt), budget, key=key), budget)
+        return drew(task(padded(prompt, width), budget, key=key), budget)
 
 
 def drew(generation, budget: int) -> tuple[list[int], int, bool]:

@@ -241,6 +241,29 @@ def test_each_group_of_a_mesh_moves_its_pages_and_states_on_its_own_devices():
         assert not collectives(made[name].executable(*arguments)), name
 
 
+@pytest.mark.mesh(devices=3)
+def test_a_server_prepares_a_prompt_alike_whatever_prompts_its_pages_hold(monkeypatch):
+    """The steps a hybrid's server prepares for a prompt, in the order it compiles them, once its pages hold
+    half of it, read with another prompt: those it prepares with none read. Each process of a pool has read
+    prompts of its own, and all compile the same steps together; one that cut the prompt where it parts from
+    the other, too, compiled a step the rest never asked for (row 20222). Its prompts prefill on a mesh of
+    their own, whose steps are of the slots their pieces end by as well."""
+    server = Server.from_task(hybrid_task(), slots=2, capacity=128, prefill_mesh=MeshSpec(fsdp=2).build(
+        jax.devices()[1:3]), cache=PagedKV(page_size=4, pages=64, prefix_cache=True))
+    (pool,), asked = paged_rows(server).pages, []
+    monkeypatch.setattr(server.programs, "judged", lambda sizes: asked.append([*sizes]))
+    monkeypatch.setattr(server.programs, "prepare", lambda sizes: asked[-1].append([*sizes]))
+    prompt = np.arange(120, dtype=np.int32) % 11 + 1
+    server.prepare([prompt])
+    other = np.where(np.arange(120) < 60, prompt, 12)
+    reserved = pool.reserve(other, 120)
+    assert reserved is not None
+    pool.publish(other, reserved[0])
+    assert pool.parting(prompt) == 15
+    server.prepare([prompt])
+    assert asked[0] == asked[1]
+
+
 # --- a pool that grows, and what compiles behind the steps --------------------------------------------------
 
 @pytest.fixture

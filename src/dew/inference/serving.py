@@ -376,7 +376,8 @@ class Server:
                  for prompt in prompts]
         rows = [self._prepared(prompt, 0, 0, 0) for prompt in named]
         paged = self.rows if isinstance(self.rows, PagedRows) else None
-        kept = [() if paged is None else paged.boundaries(row, paged.pages[0]) for row in rows]
+        # Each process has read prompts of its own: where these may part from them is `_pieces`' (`reaches`).
+        kept = [() if paged is None else paged.boundaries(row) for row in rows]
         whole = not any(unended for row, ends in zip(rows, kept, strict=True)
                         for unended in self._pieces(row, kept=ends).values())
 
