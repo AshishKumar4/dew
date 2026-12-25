@@ -150,8 +150,10 @@ def flow_task(kind: str) -> TextGeneration:
             "wide depths": {}, "sunk depths": {},
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
+    # A draw that hangs on every pair of tokens its row holds, in order, and goes back to those it drew.
+    told = {"no_repeat_ngram_size": 2, "frequency_penalty": -4.0} if kind == "wide" else {}
     policy = alternating() if kind == "guided" else Sampling(
-        eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0,
+        eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0, **told,
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))
     # Over more tokens than the model has prediction depths.
     variables = moved(initialized(model, jnp.ones((1, 4), jnp.int32)), jax.random.key(1), 0.3)

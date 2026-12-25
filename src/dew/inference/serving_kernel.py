@@ -76,7 +76,7 @@ from dew.nn.kv_cache import (
     with_rounding_keys,
 )
 from dew.nn.moe import inference_exchanges
-from dew.nn.paged_entries import grouped
+from dew.nn.paged_entries import GroupedRows, grouped
 from dew.nn.progress import END, Progress, progressed
 from dew.nn.protocols import Layered, Serving
 from dew.nn.scatter import DROPPED
@@ -160,7 +160,10 @@ class Admission:
     and how many of its prompt tokens the cache already holds. `final`
     marks the rows whose piece ends their prompt: those start drawing this
     step, and `history` with `history_valid` is their whole prompt
-    right-aligned in `capacity` slots, for the transforms to read. A row a
+    right-aligned in `capacity` slots, for the transforms to read; None
+    where several rows are pieces of one prompt (`StepSizes.lane`), whose
+    tokens each write their own `places` on in their slot's history,
+    emptied first where one `opens` it (`remembered`). A row a
     server preempted and runs again (`dew.inference.serving.Server`) prefills
     its prompt and every token it drew before, its last `steps` of
     `history`: it draws on from that step, as it would have, with its grammar
@@ -181,8 +184,6 @@ class Admission:
     tables: jax.Array
     cursors: jax.Array
     final: jax.Array
-    history: jax.Array
-    history_valid: jax.Array
     adapters: jax.Array
     passes: jax.Array
     steps: jax.Array
@@ -196,6 +197,10 @@ class Admission:
     """Each row's last draw its next speculative block feeds first (`DecoderState.pending`), -1 for none: a
     preempted row's, whose prefill holds every draw before it, the draw itself the last of `steps`."""
     prefilled: tuple[DecoderState, jax.Array] | None = None
+    history: jax.Array | None = None
+    history_valid: jax.Array | None = None
+    places: jax.Array | None = None
+    opens: jax.Array | None = None
     acceptance: jax.Array | None = None
     """Each row's `DecoderState.acceptance` as it is seated: a fresh row's (`opening_acceptance`), or what a
     preempted one's blocks left; None where the server's plan prices no draft."""
@@ -444,6 +449,30 @@ def _taken(resident: jax.Array, rows: jax.Array, groups: int, axis: int = 0) -> 
     return taken.reshape(*resident.shape[:axis], rows.shape[0], *resident.shape[axis + 1:])
 
 
+def remembered(state: Slots, slots: jax.Array, places: jax.Array, opens: jax.Array, tokens: jax.Array,
+               real: jax.Array, *, groups: int) -> Slots:
+    """`state` with the `real` ones of each piece's `tokens`, `[pieces, width]` both, in the history of its
+    row at `slots`, from its place on (`places`), which is emptied before any is written where a piece
+    `opens` it. The pieces come group by group, as the rows do; one whose slot is the group's size writes
+    nothing."""
+    rows = GroupedRows(slots, groups)
+    at = jnp.where(real, places[:, None] + jnp.cumsum(real, axis=1, dtype=jnp.int32) - 1, DROPPED)
+
+    def within(part: jax.Array, rows: jax.Array, taken: jax.Array | None = None) -> jax.Array:
+        held = rows < part.shape[0] if taken is None else taken & (rows < part.shape[0])
+        return jnp.where(held, rows, DROPPED)
+
+    def told(part: jax.Array, rows: jax.Array, at: jax.Array, tokens: jax.Array) -> jax.Array:
+        return part.at[within(part, rows)[:, None], at].set(tokens, mode="drop")
+
+    def known(part: jax.Array, rows: jax.Array, at: jax.Array, opens: jax.Array) -> jax.Array:
+        emptied = part.at[within(part, rows, opens)].set(False, mode="drop")
+        return emptied.at[within(part, rows)[:, None], at].set(True, mode="drop")
+
+    return dataclasses.replace(state, tokens=rows.apart(told, state.tokens, at, tokens),
+                               valid=rows.apart(known, state.valid, at, opens))
+
+
 def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Admission, groups: int
             ) -> tuple[Slots, jax.Array]:
     """`state` with the prefilled cache, and the rows whose prompt ended seated to draw, each from its
@@ -452,15 +481,24 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
     logits their prompt left and which feed nothing this iteration."""
     capacity = state.tokens.shape[1] // 2
     finished = jnp.where(admission.final, admission.slots, state.step.shape[0] // groups)
-    # A row's prompt right-aligned in the first half and its draws from `capacity` on (`Slots`): its last
-    # `steps` tokens rolled into the second half, its prompt rolled to end at `capacity`.
-    rolled = (jnp.arange(2 * capacity, dtype=jnp.int32)[None, :] - admission.steps[:, None]) % (2 * capacity)
-
-    def history(held: jax.Array) -> jax.Array:
-        return jnp.take_along_axis(jnp.pad(held, ((0, 0), (0, capacity))), rolled, axis=1)
 
     def place(resident: jax.Array, incoming: jax.Array) -> jax.Array:
         return _placed(resident, incoming, finished, groups)
+
+    if admission.places is not None:
+        assert admission.opens is not None, "a piece that writes its own history says whether it opens it"
+        tokens = admission.prompts.tokens
+        state = remembered(state, admission.slots, admission.places, admission.opens, tokens,
+                           real_slots(admission.prompts.token_fields, tokens.shape), groups=groups)
+    else:
+        assert admission.history is not None and admission.history_valid is not None
+        # A row's prompt right-aligned in the first half and its draws from `capacity` on (`Slots`): its last
+        # `steps` tokens rolled into the second half, its prompt rolled to end at `capacity`.
+        rolled = (jnp.arange(2 * capacity, dtype=jnp.int32)[None, :]
+                  - admission.steps[:, None]) % (2 * capacity)
+        told, known = (jnp.take_along_axis(jnp.pad(held, ((0, 0), (0, capacity))), rolled, axis=1)
+                       for held in (admission.history, admission.history_valid))
+        state = dataclasses.replace(state, tokens=place(state.tokens, told), valid=place(state.valid, known))
 
     drawing = real & admission.final
     if decoder.pending is not None:
@@ -470,8 +508,7 @@ def _seated(state: Slots, decoder: DecoderState, real: jax.Array, admission: Adm
         assert admission.acceptance is not None, "a priced plan's rows are seated with what they draft by"
         decoder = dataclasses.replace(decoder, acceptance=place(decoder.acceptance, admission.acceptance))
     return (Slots(decoder,
-                  place(state.tokens, history(admission.history)),
-                  place(state.valid, history(admission.history_valid)),
+                  state.tokens, state.valid,
                   place(state.step, admission.steps), place(state.budget, admission.budgets),
                   place(state.active, drawing), place(state.keys, admission.keys),
                   place(state.automaton, admission.automatons), place(state.passes, admission.passes)),
@@ -965,8 +1002,8 @@ def _speculated(model: nn.Module, params: Variables, pad_id: int, placement: Pla
 
 class _Mixed(NamedTuple):
     """A mixed forward's answer (`_mixed_forward`): the scores after each token the rows fed `[rows, fed, V]`
-    and after each prompt piece's last `[A, V]`, the states of the rows' tokens `[rows, fed, D]` and of the
-    pieces' `[A, W, D]`, the call's layout, and the collections it wrote."""
+    and after each scored prompt piece's last `[scored, V]`, the states of the rows' tokens `[rows, fed, D]`
+    and of the pieces' `[A, W, D]`, the call's layout, and the collections it wrote."""
 
     logits: jax.Array
     prompted: jax.Array
@@ -977,13 +1014,15 @@ class _Mixed(NamedTuple):
 
 def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: Placement,
                    decoder: DecoderState, tokens: jax.Array, live: jax.Array, admission: Admission,
-                   progress: Progress = END, collections: tuple[str, ...] = ()) -> _Mixed:
+                   progress: Progress = END, collections: tuple[str, ...] = (),
+                   ending: jax.Array | None = None) -> _Mixed:
     """One forward over every token an admitting step runs: the `tokens` `[rows, fed]` each slot feeds where
     `live`, then the admitted prompt pieces, left-padded, in one row a group of the slots
     (`dew.nn.inputs.Admitted`), which lies where its group's slots do, writing the cache and the
     `collections` named. The projections read their weights once for both, where a prefill of
     its own read them a second time. A piece continuing its row (a paged cache's shared prefix, a chunked
-    prompt) reads the row's earlier keys."""
+    prompt) reads the row's earlier keys. Of each group's pieces those `ending` names alone are scored,
+    `[groups, scored]`, one past them any; None, every piece."""
     prompts, fields = admission.prompts.tokens, admission.prompts.token_fields
     valid = real_slots(fields, prompts.shape)
     (rows, fed), (pieces, width) = tokens.shape, prompts.shape
@@ -995,8 +1034,10 @@ def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: 
     flat = layout.joined(jnp.where(live, tokens, pad_id), jnp.where(valid, prompts, pad_id))
     # Of each group's row: every decoding token's score, and each piece's last token's.
     drawn, each = layout.group * fed, pieces // layout.groups
-    scored = jnp.concatenate([jnp.arange(drawn), drawn + jnp.arange(each) * width + width - 1])
-    scored = jnp.broadcast_to(scored, (layout.groups, scored.size))
+    ends = (jnp.broadcast_to(jnp.arange(each), (layout.groups, each)) if ending is None
+            else jnp.minimum(ending, each - 1))
+    scored = jnp.concatenate([jnp.broadcast_to(jnp.arange(drawn), (layout.groups, drawn)),
+                              drawn + ends * width + width - 1], axis=1)
     # Each row's count of a looped model's passes where the step runs them (`Dense.counted`), an admitted
     # row's its request's: each token at its row's (`loop_window.counted_passes`).
     counts = (None if decoder.passes is None else jax.tree.map(
@@ -1017,7 +1058,7 @@ def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: 
         image_groups=grouped("image_groups"), block_groups=grouped("block_groups"), admitted=admitted,
         mutable=["cache", *collections],
         method="states_and_logits_at", **progressed(model, progress), **counted(counts))
-    return _Mixed(logits[:, :drawn].reshape(rows, fed, -1), logits[:, drawn:].reshape(pieces, -1),
+    return _Mixed(logits[:, :drawn].reshape(rows, fed, -1), logits[:, drawn:].reshape(ends.size, -1),
                   layout.apart(states), layout, updated)
 
 
@@ -1026,11 +1067,18 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                 ) -> DecoderState:
     """The admitting step's one forward (`_mixed_forward`) where each row draws a token a step: each slot's
     last draw where it feeds, beside the admitted prompt pieces. A fed row's logits are its token's; a row
-    whose prompt ends this step takes its last piece's."""
+    whose prompt ends this step takes its last piece's, which alone are scored where the pieces outnumber the
+    rows, as many of one prompt's may (`StepSizes.lane`)."""
+    group, pieces = fed.shape[0] // placement.groups, admission.slots.shape[0] // placement.groups
+    seated, ending = jnp.where(admission.final, admission.slots, group), None
+    if pieces > group:
+        ending = jax.vmap(lambda final: jnp.nonzero(final, size=group, fill_value=pieces)[0])(
+            grouped(admission.final, 0, placement.groups))
+        seated = jax.vmap(functools.partial(jnp.take, mode="fill", fill_value=group))(
+            grouped(seated, 0, placement.groups), ending).reshape(-1)
     ran = _mixed_forward(model, params, pad_id, placement, decoder, last[:, None], fed[:, None], admission,
-                         progress)
+                         progress, ending=ending)
     held = jnp.where(fed[:, None], ran.logits[:, 0], decoder.logits)
-    seated = jnp.where(admission.final, admission.slots, ran.layout.group)
     return dataclasses.replace(decoder, cache=ran.updated["cache"],
                                logits=_placed(held, ran.prompted, seated, placement.groups))
 
@@ -1822,6 +1870,19 @@ def table_program(formats: Formats, rows: NamedSharding | None, groups: int) -> 
     resident, carried = split_donated(formats)
     return outer_program(functools.partial(_written_tables, groups=groups), donate_argnums=(0,),
                          in_shardings=(resident, carried, rows, rows, rows),
+                         out_shardings=(resident, carried))
+
+
+def history_program(formats: Formats, rows: NamedSharding | None, groups: int) -> OuterProgram:
+    """The program that writes the tokens of prompts' shared prefixes, which no piece of theirs holds, into
+    their rows' histories (`remembered`) of a server of `groups` row groups, what it is handed placed as the
+    admitted rows are (`rows`), the resident matrices donated."""
+    resident, carried = split_donated(formats)
+
+    def recalled(resident: Slots, carried: Slots, *pieces: jax.Array) -> tuple[Slots, Slots]:
+        return split_donated(remembered(joined(resident, carried), *pieces, groups=groups))
+
+    return outer_program(recalled, donate_argnums=(0,), in_shardings=(resident, carried, *(rows,) * 5),
                          out_shardings=(resident, carried))
 
 

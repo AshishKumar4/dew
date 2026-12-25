@@ -77,9 +77,19 @@ LAUNCHED = ((tuple(1 + at * 5 % 11 for at in range(40)), 2),
 """Requests of a few tokens each, for a flow that runs each launch's meaning, and one whose prompt fills more
 than a tile of the launch's queries (`kv_cache.WorkList`)."""
 
-LANES = tuple((tuple(1 + at * 5 % 11 for at in range(length)), budget)
-              for length, budget in ((100, 3), (70, 4), (3, 5), (66, 2), (120, 3)))
-"""Prompts of a lane or two (`StepSizes.lane`), each the first tokens of the longest."""
+
+
+def laned(*asked: tuple[int, int]) -> tuple:
+    """Prompts of so many tokens and their budgets, each the first tokens of the longest, whose every lane
+    (`StepSizes.lane`) holds pairs of tokens no other does."""
+    return tuple((tuple(1 + (at ** 3 // 5 + at) % 11 for at in range(length)), budget)
+                 for length, budget in asked)
+
+
+LANES = laned((100, 3), (70, 4), (3, 5), (66, 2), (120, 3))
+"""Prompts of a lane or two."""
+CROSSING = laned((110, 5), (78, 5), (14, 6), (66, 5))
+"""Prompts of a lane or two, three of which draw past the page they end in."""
 IN_LANES = {"admission": None, "capacity": 128}
 """A server that chooses what a step takes, so its prompts lie in lanes."""
 
@@ -150,13 +160,15 @@ FLOWS = {
     # Each device's launch over its group's rows and pieces, its heads and the pages they lie in (row 20132).
     "tensor, launched": Flow("wide", (LAUNCHED,), {"cache": unshared(32)}, mesh="tensor", slots=4,
                              admission=4, target="sm90"),
-    # Prompts of unlike lengths laid end to end, two lanes of one in a step, over whole rows and over pages,
-    # whose prompts name the pages one before them writes in that step; and in each of two groups (row 20219).
+    # Prompts of unlike lengths laid end to end, two lanes of one in a step, over whole rows; over pages,
+    # whose prompts name the pages one before them writes in that step, and which their draws outgrow; and in
+    # each of two groups (row 20219). Each draw reads its row's whole history, which its lanes write (row
+    # 20221).
     "lanes, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, target="sm90"),
-    "lanes over pages, launched": Flow("wide", (LANES,), {"cache": PagedKV(
-        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, hits=224, target="sm90"),
-    "lanes in groups, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, mesh="groups",
-                                      target="sm90"),
+    "lanes over pages, launched": Flow("wide", (CROSSING,), {"cache": PagedKV(
+        page_size=16, pages=10, prefix_cache=True), **IN_LANES}, hits=192, preempts=True, target="sm90"),
+    "lanes in groups, launched": Flow("wide", (LANES,), {"cache": PagedKV(
+        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
     # Rows whose recurrent state a prompt's later piece reads as its earlier one leaves it: none in lanes.
     "recurrent, unlike, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
                                         target="sm90"),
@@ -250,6 +262,10 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
     assert (server.sizes.lane is not None) == name.startswith("lanes")
+    if server.sizes.lane is not None:
+        # A lane brings its own tokens, not its prompt's or its row's history.
+        lanes = jax.tree.leaves(server.programs.blank(4, server.sizes.lane, ()))
+        assert max(leaf.size // leaf.shape[0] for leaf in lanes) == server.sizes.lane < server.capacity
     if name.startswith("offloaded"):
         pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
                   if leaf_name(path) in POOLED]

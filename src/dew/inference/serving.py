@@ -159,12 +159,14 @@ from dew.inference.serving_rows import (
     PagedRows,
     Row,
     Rows,
+    Shared,
     Ticket,
     admission_counts,
     admission_of,
     admitted_writes,
     group_spans,
     piece_end,
+    shared_fields,
 )
 from dew.inference.serving_sizes import LEAST_PIECE, Step, StepSizes, reads_to_reach, soonest
 from dew.inference.tasks import Processor, TextGeneration, generation_budget, prepared_inputs, shape_bucket
@@ -1315,7 +1317,8 @@ class Server:
                     self._kept_states([(slot, entry) for held in finished for slot, entry in held])
         restores = [tuple(pair) for held in said for pair in held["restores"]]
 
-        def admitted() -> tuple[tuple[Admission | None, list[np.ndarray]], dict]:
+        def admitted() -> tuple[tuple[Admission | None, list[np.ndarray], list[list[Shared]]], dict]:
+            recalled = self._recalled()
             admission = self._admit([waiting if group in admitting else []
                                      for group, waiting in enumerate(pending)], size)
             if isinstance(self.rows, PagedRows):
@@ -1324,14 +1327,15 @@ class Server:
                 self._finished = [(slot, entry) for slot, entry in self._finished if entry not in withdrawn]
             # The drawing rows' pages their tables lack, which the call reads (`_grown`).
             tables, grew = self._tables()
-            return (admission, tables), {"captures": [list(pair) for pair in self._captures],
-                                         "finished": [list(pair) for pair in self._finished],
-                                         "tables": grew, **self._owed()}
+            return (admission, tables, recalled), {
+                "captures": [list(pair) for pair in self._captures],
+                "finished": [list(pair) for pair in self._finished],
+                "tables": grew, "recalled": max(map(len, recalled)), **self._owed()}
 
         # The admission is built on every process, and a failure building it stops every one, as the
         # seating's does; each process's captures and page copies come back with it.
-        ((admission, tables), _), booked = self.programs.agreed("serving admission", admitted,
-                                                                lambda held: held[1])
+        ((admission, tables, recalled), _), booked = self.programs.agreed(
+            "serving admission", admitted, lambda held: held[1])
         captures = [tuple(pair) for held in booked for pair in held["captures"]]
         finished = [tuple(pair) for held in booked for pair in held["finished"]]
         with self.programs.context():
@@ -1345,9 +1349,7 @@ class Server:
                 self._resident, self._carried = self.programs.movers["restored"](
                     self._resident, self._carried, self._states, slots, entries)
             self._restores = []
-            if any(held["tables"] for held in booked):
-                self._resident, self._carried = self.programs.movers["written_tables"](
-                    self._resident, self._carried, *self.programs.placed(tables))
+            self._told(booked, tables, recalled)
             call = self.programs.next_call(said, size, admission, self._resident, self._carried)
             for row in self._rows.values():
                 row.held = row.due
@@ -1393,6 +1395,29 @@ class Server:
         for slots, entries in self._by_group(pairs, self.admission // self.groups, 1):
             self._states = self.programs.movers["captured"](
                 self._states, self._resident, self._carried, slots, entries)
+
+    def _told(self, booked: Sequence[Mapping], tables: Sequence[np.ndarray],
+              recalled: Sequence[Sequence[Shared]]) -> None:
+        """Write what the next call reads of its rows beside its admission, each where some process has any
+        (`booked`): the pages its drawing rows took (`_tables`), and the tokens its rows share (`_recalled`),
+        as many lanes of them a call as there are slots."""
+        def written(mover: str, local: Sequence[np.ndarray]) -> None:
+            self._resident, self._carried = self.programs.movers[mover](
+                self._resident, self._carried, *self.programs.placed(local))
+
+        if any(held["tables"] for held in booked):
+            written("written_tables", tables)
+        size = self.slots // self.groups
+        for first in range(0, max(held["recalled"] for held in booked), size):
+            assert self.sizes.lane is not None, "a row's pieces write its history where they lie in lanes"
+            held = {name: np.full((size * len(self._local), *field.shape), field.fill, field.dtype)
+                    for name, field in shared_fields(self.sizes.lane, slots=size).items()}
+            for position, lanes in enumerate(recalled):
+                for index, lane in enumerate(lanes[first:first + size], position * size):
+                    held["slots"][index], held["places"][index], held["opens"][index] = lane[:3]
+                    at = index, slice(len(lane.tokens))
+                    held["tokens"][at], held["real"][at] = lane.tokens, True
+            written("remembered", list(held.values()))
 
     def _by_group(self, pairs: Sequence[tuple[int, int]], count: int, dropped: int
                   ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
@@ -1848,6 +1873,28 @@ class Server:
             row.synced = len(row.pages)
         return list(updates.reshape(3, -1)), any(filled)
 
+    def _recalled(self) -> list[list[Shared]]:
+        """The tokens this process's rows share with prompts before theirs, by its groups in order, in lanes.
+        No piece of a row's holds them, and where a step lays its prompts in lanes each piece writes its own
+        alone in the row's history (`Admission.places`), so another program writes these (`history_program`),
+        once a seating, before the row's first piece."""
+        found: list[list[Shared]] = [[] for _ in self._local]
+        if (lane := self.sizes.lane) is None:
+            return found
+        size = self.slots // self.groups
+        for slot, row in [pair for pair in self._rows.items() if not pair[1].told]:
+            for start in range(0, row.prefilled, lane):
+                found[self._local.index(slot // size)].append(
+                    Shared(slot % size, self._place(row, start), not row.told,
+                           row.prompt[start:min(start + lane, row.prefilled)]))
+                row.told = True
+        return found
+
+    def _place(self, row: Row, token: int) -> int:
+        """Where `token` of `row`'s prompt lies in its history (`Slots`): the request's own end at `capacity`,
+        and a preempted row's draws, the last `resumed`, go on from there."""
+        return self.capacity - (len(row.prompt) - row.resumed) + token
+
     def _deepest(self) -> int:
         """The tokens the deepest of this process's rows may feed in the next call's blocks: a row deepens by
         one a block at most (`dew.sampling.strategies.draft_depth`), past what it fed as the last read call
@@ -1958,6 +2005,7 @@ class Server:
         row.resumed = len(drawn)
         row.pages, row.prefilled, row.held, row.due, row.synced = [], 0, 0, 0, 0
         row.restore, row.ran, row.snapshots, row.cut, row.prefetched = None, 0, (), None, False
+        row.told = False
         self._retiring.add(slot)
         retired.append(slot)
         self._waiting.returned(row)
@@ -2035,10 +2083,14 @@ class Server:
             row.prefilled = row.ran = row.prefilled + len(piece)
             self._book_capture(slot, row)
             final = held["final"][index] = row.prefilled == len(row.prompt)
-            # Its history its prompt and every draw, a waiting one's last (`Row.unfed`) among them.
-            history = row.prompt if row.unfed < 0 else np.append(row.prompt, row.unfed)
-            held["history"][index, capacity - len(history):] = history
-            held["history_valid"][index, capacity - len(history):] = True
+            if self.sizes.lane is not None:
+                held["places"][index] = self._place(row, end - len(piece))
+                held["opens"][index], row.told = not row.told, True
+            else:
+                # Its history its prompt and every draw, a waiting one's last (`Row.unfed`) among them.
+                history = row.prompt if row.unfed < 0 else np.append(row.prompt, row.unfed)
+                held["history"][index, capacity - len(history):] = history
+                held["history_valid"][index, capacity - len(history):] = True
             # A preempted row draws on from its draws (`_preempted`), its grammar where they left it.
             held["steps"][index], held["pending"][index] = row.resumed + (row.unfed >= 0), row.unfed
             if final and row.resumed and self.grammar is not None:

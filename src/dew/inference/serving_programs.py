@@ -56,6 +56,7 @@ from dew.inference.serving_kernel import (
     filling_program,
     grown_program,
     halt_program,
+    history_program,
     lending_program,
     move_program,
     opened,
@@ -90,7 +91,7 @@ from dew.inference.serving_room import (
     placed_after,
     stand_in,
 )
-from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields
+from dew.inference.serving_rows import PagedRows, RowField, admission_of, row_fields, shared_fields
 from dew.inference.serving_sizes import Padding, Step, StepSizes
 from dew.mesh import batch_axes
 from dew.nn.kernels import generation, restarts
@@ -144,12 +145,12 @@ class Programs:
         self.apart = apart
         """Where the prompts prefill, where that is a mesh of their own (`Server.from_task`)."""
         # Nothing of the server's own: dropping a server frees its cache and weights at once.
-        self.carries: Callable[[int, Sequence[str]], dict[str, RowField]] = functools.partial(
+        self._fields: Callable[..., dict[str, RowField]] = functools.partial(
             row_fields, key=key_data(self.prng), slots=slots // self.groups, pages=self.rows.width,
             capacity=sizes.capacity, opening=sizes.opening, context=context,
             passes=model.loop.steps if isinstance(model, Looped) and model.loop is not None else 0)
-        """What each row of an admission of pieces of a width that carry the fields named holds, by name
-        (`row_fields`), `context` a cross-attention decoder's length, width and dtype."""
+        """`row_fields` of the server's rows, `context` a cross-attention decoder's length, width and dtype
+        (`carries`)."""
         from dew.nn.kernels import tuning_run
 
         self._tuned_picks = generation.triton_runs() or tuning_run._on_its_tpu()
@@ -261,6 +262,11 @@ class Programs:
                   for device, index in self._admitted.addressable_devices_indices_map(whole).items()}
         return jax.make_array_from_single_device_arrays(whole, self._admitted, [
             jax.device_put(made[self.local.index(group)], device) for device, group in groups.items()])
+
+    def carries(self, width: int, grouped: Sequence[str]) -> dict[str, RowField]:
+        """What each row of an admission of pieces of `width` tokens that carry the `grouped` fields holds, by
+        name (`row_fields`)."""
+        return self._fields(width, grouped, laned=self.sizes.lane is not None)
 
     def blank(self, rows: int, width: int, grouped: Sequence[str]) -> Admission:
         """The shapes of an admission of `rows` rows a group whose pieces, padded to `width` tokens, carry
@@ -567,7 +573,8 @@ class Programs:
     def _mover_programs(self, formats: Formats) -> dict[str, OuterProgram]:
         """The programs that move row states between the cache in `formats` and their store
         (`state_programs`), the store's entries and the pool's pages to and from the host (`entry_programs`,
-        `page_programs`) and a drawing row's grown pages into its table (`table_program`), by name: made by
+        `page_programs`), a drawing row's grown pages into its table (`table_program`) and the tokens a row
+        shares into its history, where its pieces write their own alone (`history_program`), by name: made by
         the placements alone, which every opening of the cache (`Server._open`) keeps."""
         movers: dict[str, OuterProgram] = {}
         if not isinstance(self.rows, PagedRows):
@@ -581,6 +588,8 @@ class Programs:
         if part.offloads:
             movers["read_pages"], movers["written_pages"] = page_programs(formats, self._admitted)
         movers["written_tables"] = table_program(formats, self._admitted, self.groups)
+        if self.sizes.lane is not None and part.prefix_cache:
+            movers["remembered"] = history_program(formats, self._admitted, self.groups)
         return movers
 
     def _mover_calls(self, resident: Slots, carried: Slots) -> dict[str, tuple]:
@@ -611,6 +620,10 @@ class Programs:
             copied("entries", (states,), entry_shapes(states, 1), self.rows.states)
         grown = places(self.slots * self.rows.needed(self.sizes.written), placed=self._admitted)
         calls["written_tables"] = (resident, carried, grown, grown, grown)
+        if self.sizes.lane is not None and part.prefix_cache:
+            calls["remembered"] = (resident, carried, *(
+                jax.ShapeDtypeStruct((self.slots, *field.shape), field.dtype, sharding=self._admitted)
+                for field in shared_fields(self.sizes.lane, slots=self.slots // self.groups).values()))
         return calls
 
     def _moving(self, over: PoolPrograms) -> dict[str, tuple[OuterProgram, tuple]]:
