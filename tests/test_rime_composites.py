@@ -880,12 +880,14 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
     from dew.nn.kernels import gemm, generation
     from dew.telemetry.instrumentation import step_flops
 
-    def compiled(step, *specs):
+    def counted(step, specs, launches, expected):
+        # `step` compiled for a B300, its Rime launches as `launches` reads them, its count `expected`.
         with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
             lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in specs))
             flops = step_flops(lowered.compile())
         launched = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
-        return launched, flops
+        assert launches(launched) and flops is not None, (launched, flops)
+        assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == expected, (launched, flops)
 
     rows, depth, width = 256, 128, 384
 
@@ -897,27 +899,25 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
         out, pull = jax.vjp(project, x, w)
         return out, *pull(cotangent)
 
-    launched, flops = compiled(projected, ((rows, depth), jnp.bfloat16), ((width, depth), jnp.bfloat16),
-                               ((rows, width), jnp.float32))
     product = 2.0 * rows * depth * width
-    assert launched and flops is not None, (launched, flops)
-    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (3 * product, 3 * product, 0, 0), (
-        launched, flops)
+    counted(projected, (((rows, depth), jnp.bfloat16), ((width, depth), jnp.bfloat16),
+                        ((rows, width), jnp.float32)), bool, (3 * product, 3 * product, 0, 0))
 
     batch, length, head = 4, 128, 64
     given = {"layout": "bhsd", "mask": "causal", "scale": 0.125}
+    operands = [((batch, length, head), jnp.bfloat16)] * 4
+
+    def three(launched):
+        return launched.count("attention") == 3
 
     def attended(q, k, v, cotangent):
         out, lse, tail = composites.attention_surface(q, k, v, **given)
         (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, **given)
         return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
 
-    launched, flops = compiled(attended, *([((batch, length, head), jnp.bfloat16)] * 4))
     pairs = 2.0 * batch * (length * (length + 1) // 2)
     forward = pairs * (head + head)
-    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
-    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
-        3 * forward, 3 * forward + pairs * head, 0, 0), (launched, flops)
+    counted(attended, operands, three, (3 * forward, 3 * forward + pairs * head, 0, 0))
 
     def sunk(q, k, v, cotangent, sinks):
         out, lse, tail = composites.attention_surface(q, k, v, sinks=sinks, **given)
@@ -925,10 +925,7 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
                                                       **given)
         return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
 
-    launched, flops = compiled(sunk, *([((batch, length, head), jnp.bfloat16)] * 4), ((1,), jnp.float32))
-    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
-    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
-        3 * forward, 4 * forward + pairs * head, 0, 0), (launched, flops)
+    counted(sunk, [*operands, ((1,), jnp.float32)], three, (3 * forward, 4 * forward + pairs * head, 0, 0))
 
     reads = 32
 
@@ -940,25 +937,16 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
         return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, spans=spans,
                                                            reads=reads, **given)
 
-    launched, flops = compiled(selected, *([((batch, length, head), jnp.bfloat16)] * 4),
-                               *([((batch, length), jnp.int32)] * 2))
     chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
-    forward = chosen * (head + head)
-    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
-    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
-        3 * forward, 3 * forward + chosen * head, 0, 3 * forward + chosen * head), (launched, flops)
+    hardware = 3 * chosen * (head + head) + chosen * head
+    counted(selected, [*operands, *[((batch, length), jnp.int32)] * 2], three,
+            (3 * chosen * (head + head), hardware, 0, hardware))
 
     tokens, columns, groups = 512, 128, 4
-
-    def gradient(a, b, offsets):
-        return composites.grouped_tgmm(a, b, offsets)
-
-    launched, flops = compiled(gradient, ((tokens, depth), jnp.bfloat16), ((tokens, columns), jnp.bfloat16),
-                               ((groups + 1,), jnp.int32))
     product = 2.0 * tokens * depth * columns
-    assert launched == ["grouped_tgmm"] and flops is not None, (launched, flops)
-    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (product, product, 0, product), (
-        launched, flops)
+    counted(lambda a, b, offsets: composites.grouped_tgmm(a, b, offsets),
+            (((tokens, depth), jnp.bfloat16), ((tokens, columns), jnp.bfloat16), ((groups + 1,), jnp.int32)),
+            lambda launched: launched == ["grouped_tgmm"], (product, product, 0, product))
 
 
 @COMPILES_ON_CPU
