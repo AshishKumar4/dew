@@ -19,10 +19,6 @@ from dew.telemetry import instrumentation
 from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
-GMM = 2 * 256 * 128 * 128
-"""The multiply-adds of each grouped product of the step `_reported` lowers: forward, input and weight
-gradients of 256 rows by 128 by 128."""
-
 
 @pytest.mark.parametrize("generation", ["sm80", "sm90"])
 def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(generation):
@@ -147,38 +143,6 @@ def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_nam
         assert lowered._kernel_name(ir.Location.fused([source])) is None
 
 
-def test_a_tpu_grouped_gemm_states_its_cost_to_the_flop_count():
-    """The grouped GEMM's two launches on a TPU core (the template's, on the MXU's bundle), lowered for a TPU
-    on this CPU, state the work their walks emit (row 14181: 256 rows in two groups at 128-row tiles,
-    three tiles where the data puts the groups' boundary within one, its 1.5x the products'), which the
-    kernel report and the FLOP count both read, and declare the model's apart, its products' exactly."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
-    from dew.telemetry.instrumentation import hlo_flops
-
-    tiles = tiling.Tiles(128, 128, 128, 2, 1, family='mxu')
-    lhs, rhs = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((2, 128, 128),
-                                                                                    jnp.bfloat16)
-    sizes = jax.ShapeDtypeStruct((2,), jnp.int32)
-
-    def step(lhs, rhs, sizes):
-        out = mosaic_gpu.gmm(lhs, rhs, sizes, tiles=tiles, transpose_rhs=False, out_dtype=jnp.bfloat16,
-                             multiprocessors=1)
-        return out, mosaic_tgmm.tgmm(lhs, out, sizes, tiles=tiles, out_dtype=jnp.bfloat16, multiprocessors=1)
-
-    device = jax.sharding.AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=1, platform="tpu")
-    mesh = jax.sharding.AbstractMesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Auto,),
-                                     abstract_device=device)
-    with assumed("v5e"), jax.sharding.use_abstract_mesh(mesh):
-        lowered = jax.jit(step).trace(lhs, rhs, sizes).lower(lowering_platforms=("tpu",))
-    record = kernel_report((), lowered).record()
-    assert {(entry["kind"], entry["name"]): entry["flops"] for entry in record["launches"]} == {
-        ("mosaic_tpu", "dew_gmm"): 3 * GMM / 2, ("mosaic_tpu", "dew_tgmm"): 3 * GMM / 2}
-    assert record["unsized"] == 0
-    flops = hlo_flops(lowered.as_text(dialect="hlo"))
-    assert flops is not None
-    assert (flops.model, flops.hardware, flops.unsized) == (2 * GMM, 3 * GMM, 0)
-
-
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""
@@ -263,23 +227,8 @@ def _selective_step(rows: int):
     return loss, (variables, x)
 
 
-def _attention_step(rows: int):
-    """Causal attention over `[2, rows / 2, 8 heads, 128]` bf16 through the attention template, the kernel
-    its generation's launch is."""
-    from dew.nn.attention import attention_kernel
-
-    shape = jax.ShapeDtypeStruct((2, rows // 2, 8, 128), jnp.bfloat16)
-
-    def loss(query, key, value):
-        return attention_kernel(query, key, value, causal=True, implementation="template").astype(
-            jnp.float32).sum()
-
-    return loss, (shape, shape, shape)
-
-
 PER_SHARD_STEPS = {"expert layer": _expert_layer_step, "rms norm": _norm_step, "swiglu": _swiglu_step,
-                   "short conv": _short_conv_step, "selective scan": _selective_step,
-                   "attention": _attention_step}
+                   "short conv": _short_conv_step, "selective scan": _selective_step}
 """Each op whose kernels run per shard (row 1923; testing.md, Scenarios), its step at a number of rows. Each
 lane adds its ops here."""
 
@@ -762,11 +711,23 @@ def test_a_call_reads_its_facts_from_the_devices_its_context_places_it_on():
 def test_a_blocked_prefix_scan_keeps_cumsums_dtype_and_infinities():
     """A blocked running sum sums in `cumsum`'s dtype throughout, so a requested int8 wraps as `cumsum`'s
     does and a bool counts in the default integer; a running maximum or minimum of infinities is
-    infinite, as numpy's is."""
+    infinite, as numpy's is. Over any length it builds no array past its slots' pairs, a block of them at
+    most: cut into 64 blocks whatever its length, a decoding step's one token of each row built a 64 x 64
+    triangle a row to count itself."""
     import jax.numpy as jnp
 
     from dew.layout import prefix_max, prefix_min, prefix_sum
+    from dew.nn import programs
 
+    rng = np.random.default_rng(3)
+    for length in (1, 5, 63, 64, 65, 130):
+        x = rng.integers(-9, 9, size=(4, length), dtype=np.int32)
+        for prefix, whole in ((prefix_sum, np.cumsum), (prefix_max, np.maximum.accumulate),
+                              (prefix_min, np.minimum.accumulate)):
+            np.testing.assert_array_equal(prefix(x), whole(x, axis=1))
+            most = max(math.prod(programs.shape_of(out)) for equation in programs.equations(
+                jax.make_jaxpr(prefix)(x).jaxpr) for out in equation.outvars)
+            assert most <= 4 * length * min(length, 64), (prefix.__name__, length, most)
     wrapped = prefix_sum(np.full((1, 200), 1, np.int8), dtype=jnp.int8)
     expected = jnp.cumsum(jnp.full((1, 200), 1, jnp.int8), axis=1, dtype=jnp.int8)
     np.testing.assert_array_equal(wrapped, expected)

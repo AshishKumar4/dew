@@ -373,12 +373,6 @@ def tensor_memory_allocated(columns: int) -> int:
     return tcgen05.tmem_alloc_exact_ncols(columns, exact=False) if columns else 0
 
 
-def halved_blocks(width: int, unit: int) -> list[int]:
-    """The blocks of `width` columns a launch may walk apart, narrowest last: `width` halved while a block
-    divides it and stays whole `unit`s (a forward's value columns, `Tiles.columns`)."""
-    return _rime.schedule_halved_blocks(width, unit)
-
-
 def shared_programs(most: int, shared: int, block: int) -> int:
     """The most programs, of `most`, a multiprocessor holds at once whose each stages `shared` bytes on a GPU
     whose block holds `block` (`program_shared`'s reservations): 0 where none fits."""

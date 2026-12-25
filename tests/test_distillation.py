@@ -884,11 +884,20 @@ def test_a_tiled_distillation_on_two_b300s_multiplies_and_gathers_no_head_whole(
     given = jax.tree.map(shaped, (params, token_batch(rows, vocab)))
     with jax.default_matmul_precision("default"), generation.assumed("sm103"), jax.set_mesh(mesh):
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(*given).compile()
-    heads = [each for each in hlo_instructions(compiled).values()
-             if any("distill_tiled" in traced for traced in each.traced)]
-    kernels = [each for each in heads if each.op == "custom-call" and each.flops]
+    every = hlo_instructions(compiled)
+    heads = [each for each in every.values() if any("distill_tiled" in traced for traced in each.traced)]
+    # The fused kernels: Rime's launches (`__rime$kernel`, whose work the count does not size), sized calls.
+    kernels = [each for each in heads
+               if each.op == "custom-call" and (each.flops or each.target == "__rime$kernel")]
     products = kernels + [each for each in heads if each.op == "dot" or "dot" in each.fused]
-    assert kernels and not [(each.op, each.dims) for each in products if vocab in each.dims], products
+
+    def whole(each) -> list:
+        """Each array `each` stores or reads that spans the whole vocabulary: every result of a launch's
+        tuple (its stored logits after its terms) and every operand."""
+        read = [every[name].shapes or (every[name].dims,) for name in each.operands]
+        return [dims for dims in (*(each.shapes or (each.dims,)), *itertools.chain(*read)) if vocab in dims]
+
+    assert kernels and not [(each.op, whole(each)) for each in products if whole(each)], products
     # A gather bundled with the embedding's, which reads its fp32 table whole, holds that one's array too.
     gathered = [(element, shape) for each in heads if each.op in ("all-gather", "all-gather-done")
                 for element, shape in zip(each.arrays, each.shapes, strict=True)]
@@ -1034,7 +1043,7 @@ def bf16_heads():
     ids=["a NaN teacher row, gated", "an inf teacher row, tempered", "tempered, its full entropy"])
 def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temperature, gate, spoiled):
     """A bf16 head distilled from a bf16 teacher (`chunked.head_distillation`) where its fused loss is chosen
-    (`linear_ce='mosaic'`, an sm90's launches interpreted: the KL's cotangent formed beside the cross
+    (`linear_ce='rime'`, an sm90's launches: the KL's cotangent formed beside the cross
     entropy's, `_ForwardKL`) on par with XLA's head: its loss, KL, gate, predictions and teacher's finiteness,
     and its gradients, at unit temperature or tempered, a teacher row non-finite or none (row 19818)."""
     states, reference, table, theirs, targets, weights = bf16_heads()
@@ -1054,7 +1063,7 @@ def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temp
 
         return jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(states, table)
 
-    ((value, (top, divergence, finite, weight)), pulled), ((held, terms), xla) = read("mosaic"), read("xla")
+    ((value, (top, divergence, finite, weight)), pulled), ((held, terms), xla) = read("rime"), read("xla")
     np.testing.assert_array_equal(top, terms[0])
     np.testing.assert_array_equal(finite, terms[2])
     trees_near((divergence, weight), (terms[1], terms[3]), "the fused head's KL and gate", scaled=5e-5)
@@ -1064,7 +1073,7 @@ def test_a_bf16_distillation_on_the_fused_head_reads_and_pulls_back_as_xlas(temp
 
 def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_whatever_head_it_chooses():
     """A bf16 head distilled at a float64 temperature of 1e-50 (`chunked.head_distillation`) pulls back as
-    XLA's head does where the fused loss is chosen (`linear_ce='mosaic'`, an sm90's launches interpreted):
+    XLA's head does where the fused loss is chosen (`linear_ce='rime'`, an sm90's launches):
     its KL's arithmetic float64's, which the template's f32 epilogue (`_ForwardKL`) does not hold, so its
     backward stays off the template (row 19818: the fused backward took it, its products refusing the call
     under x64)."""
@@ -1084,7 +1093,7 @@ def test_a_bf16_distillation_of_a_float64_temperature_pulls_back_at_its_width_wh
 
             return jax.grad(loss, argnums=(0, 1))(states, table)
 
-        trees_near(pulled("mosaic"), pulled("xla"), "a float64 temperature's gradients", scaled=1e-5)
+        trees_near(pulled("rime"), pulled("xla"), "a float64 temperature's gradients", scaled=1e-5)
 
 
 def test_a_distilling_heads_cross_entropy_pulls_no_teacher_product_back():

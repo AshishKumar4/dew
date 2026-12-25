@@ -1169,42 +1169,59 @@ def _reads_names(node: ast.AST, names: set[str]) -> bool:
 
 
 @functools.cache
-def _package_loads(root: Path, path: str, seen: frozenset[str] = frozenset()) -> frozenset[str]:
-    """The attributes the top-level function `path` (`dew.nn.linear.held_scan`) loads in its body, read
-    from its module's source under `root`'s `src`, and those the package's functions it hands what it was
-    handed load in turn (`dew.nn.mixers.attention.call_visibility` handing its metadata to
-    `dew.nn.inputs.fork_runs`), each once along a chain (`seen`); none where `path` names no such
-    function."""
+def _top_level(module: str, source: Path) -> tuple[dict[str, ast.FunctionDef], dict[int, Mapping[str, str]]]:
+    """The top-level functions of the package's `module`, read from `source`, and what each name imported
+    there stands for at each of their nodes (`scopes.scoped`)."""
+    tree = ast.parse(source.read_text())
+    return ({node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)},
+            {id(node): table for node, table in scopes.scoped(
+                tree.body, {}, scopes.package_of(module, source.name == "__init__.py"))})
+
+
+@functools.cache
+def _loads_and_calls(root: Path, path: str) -> tuple[frozenset[str], frozenset[str]]:
+    """The attributes the top-level function `path` (`dew.nn.linear.held_scan`) loads in its body, read from
+    its module's source under `root`'s `src`, and the package's functions it hands what it was handed; none
+    where `path` names no such function."""
     module, _, name = path.rpartition(".")
     source = root / "src" / Path(*module.split("."))
-    for candidate in (source.with_suffix(".py"), source / "__init__.py"):
-        if not candidate.is_file():
+    source = next(filter(Path.is_file, (source.with_suffix(".py"), source / "__init__.py")), None)
+    functions, tables = _top_level(module, source) if source else ({}, {})
+    if name not in functions:
+        return frozenset(), frozenset()
+    function = functions[name]
+    loads = {inner.attr for inner in ast.walk(function)
+             if isinstance(inner, ast.Attribute) and isinstance(inner.ctx, ast.Load)}
+    arguments = function.args
+    nodes = scopes.nodes_of(function.body)
+    derived = _derived(nodes, (argument.arg for argument in (
+        *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)))
+    calls = set()
+    for node in nodes:
+        if not isinstance(node, ast.Call) or not any(
+                _reads_names(argument, derived)
+                for argument in (*node.args, *(keyword.value for keyword in node.keywords))):
             continue
-        tree = ast.parse(candidate.read_text())
-        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-        if name not in functions:
-            return frozenset()
-        function = functions[name]
-        loads = {inner.attr for inner in ast.walk(function)
-                 if isinstance(inner, ast.Attribute) and isinstance(inner.ctx, ast.Load)}
-        tables = {id(node): table for node, table in scopes.scoped(
-            tree.body, {}, scopes.package_of(module, candidate.name == "__init__.py"))}
-        arguments = function.args
-        nodes = scopes.nodes_of(function.body)
-        derived = _derived(nodes, (argument.arg for argument in (
-            *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)))
-        for node in nodes:
-            if not isinstance(node, ast.Call) or not any(
-                    _reads_names(argument, derived)
-                    for argument in (*node.args, *(keyword.value for keyword in node.keywords))):
-                continue
-            local = isinstance(node.func, ast.Name) and node.func.id in functions
-            called = (f"{module}.{node.func.id}" if local and isinstance(node.func, ast.Name)
-                      else scopes.resolved(node.func, tables.get(id(node.func), {})))
-            if called.split(".")[0] == path.split(".")[0] and called != path and called not in seen:
-                loads |= _package_loads(root, called, seen | {path})
-        return frozenset(loads)
-    return frozenset()
+        local = isinstance(node.func, ast.Name) and node.func.id in functions
+        called = (f"{module}.{node.func.id}" if local and isinstance(node.func, ast.Name)
+                  else scopes.resolved(node.func, tables.get(id(node.func), {})))
+        if called.split(".")[0] == path.split(".")[0]:
+            calls.add(called)
+    return frozenset(loads), frozenset(calls)
+
+
+def _package_loads(root: Path, path: str) -> frozenset[str]:
+    """The attributes the top-level function `path` loads, and those the package's functions it hands what it
+    was handed load in turn (`dew.nn.mixers.attention.call_visibility` handing its metadata to
+    `dew.nn.inputs.fork_runs`), each read once (`_loads_and_calls`)."""
+    loads: set[str] = set()
+    reached, left = {path}, [path]
+    while left:
+        own, calls = _loads_and_calls(root, left.pop())
+        loads |= own
+        left += calls - reached
+        reached |= calls
+    return frozenset(loads)
 
 
 def calls(module: Module) -> Iterator[Finding]:

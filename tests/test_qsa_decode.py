@@ -291,17 +291,19 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
 @pytest.mark.parametrize("budget", [4, 64])
 @pytest.mark.parametrize("named", ["reference", None])
 def test_a_qsa_decode_step_takes_the_attention_its_caller_names(named, budget):
-    """A bf16 QSA decoder over 32 slots, windows of two, past its budget of four (its decode step reading its
-    kept keys alone, `_kept_read`) or within a budget of 64 (its ordinary cached step, its route planned ahead
-    of its launch, `step_route`), the step carrying its row's coordinates as a generation's step does,
-    traced for an H100: under `dew.kernels.use(attention="reference")` the step's attention the named
-    reference; unnamed, the decode route's template, where the kept keys' call took the decode route whatever
-    its caller named, or the mask's own route (XLA's) once the mask was gone."""
+    """A bf16 QSA decoder of 16-wide heads over 32 slots, windows of two, past its budget of four (its decode
+    step reading its kept keys alone, `_kept_read`) or within a budget of 64 (its ordinary cached step, its
+    route planned ahead of its launch, `step_route`), the step carrying its row's coordinates as a
+    generation's step does, traced for an H100: under `dew.kernels.use(attention="reference")` the step's
+    attention the named reference; unnamed, the decode route's kernel (Rime's decode), where the kept keys'
+    call took the decode route whatever its caller named, or the mask's own route (XLA's) once the mask was
+    gone."""
     from dew import kernels
     from dew.nn.kernels import generation
 
     fields = {**QSA_FIELDS, "indexer_budget": budget}
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, dtype=jnp.bfloat16)
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, dtype=jnp.bfloat16,
+                    num_heads=2)
     ids = jnp.zeros((1, 10), jnp.int32)
     params = model.init(jax.random.key(0), ids[:, :1])
     laid = coordinates(segments=jnp.ones((1, 1), jnp.int32), valid=jnp.ones((1, 1), bool), max_segments=1)
@@ -977,8 +979,8 @@ def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close()
 def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(target):
     """A bf16 QSA decoder's cached step over 4096 slots, heads 128 wide, its query keeping 64 of 1024 windows
     of four and its prefix (259 keys), lowered for an H100 and a B200: its indexer scores the cache's 1024
-    windows, its top-k mask chooses among them, and its attention is the template's split decode
-    (`attention_forward_split`, then its merge) over the keys it gathered, so no launch reads the cache's
+    windows, its top-k mask chooses among them, and its attention is Rime's split decode
+    (`attention_decode_split_kv`, then its merge) over the keys it gathered, so no launch reads the cache's
     4096 slots (row 17287: its selection scored every slot and its attention read them all). Its indexer
     reads the windows where the cache keeps them: a dense cache's rows of them, or a paged one's pool through
     its rows' tables, none gathered (row 19335). Over pages its attention reads its kept keys from the pool
@@ -1002,15 +1004,16 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
 
         calls = kernel_calls(lowered_for(jax.jit(step), (params, cache, ids), target))
         names = [call.name for call in calls]
-        split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
+        split = [call.signature[0][1][0] for call in calls if call.name == "attention_decode_split_kv"]
         read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
         assert "top_k_mask" in names and not read, (names, read)
         if layout.page_size is None:
             assert split and all(259 <= keys[1] < capacity for keys in split), (names, split)
         else:
             operands = [[shape for shape, _ in call.signature[0]] for call in calls
-                        if call.name.startswith("attention_forward")]
-            assert operands and all(shapes.count((4, 8192, 128)) == 2 for shapes in operands), operands
+                        if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
+            pools = [[shape for shape in shapes if 8192 in shape and shape[-1] == 128] for shapes in operands]
+            assert operands and all(len(pool) == 2 for pool in pools), operands
             tables = [[shape for shape in shapes if len(shape) == 2] for shapes in operands]
             assert all(any(rows == 2 and 259 <= keys < capacity for rows, keys in held)
                        for held in tables), tables

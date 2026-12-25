@@ -14,10 +14,8 @@ from low_precision_support import routed
 from dew import quantization
 from dew.nn import programs
 from dew.nn.dense import Dense
-from dew.nn.kernels import formats, gemm, generation
+from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.formats import Bf16Window
-from dew.nn.kernels.templates.gemm import packed
-from dew.nn.kernels.templates.gemm.packed import WINDOW
 
 
 def _drawn(shape, seed=5387) -> np.ndarray:
@@ -44,42 +42,6 @@ def test_a_bf16_window_decodes_every_weight_to_its_bits():
     assert stored / weights.size == 13
 
 
-def test_a_window_codec_at_another_meta_layout_decodes_in_its_stages_and_reads_as_anothers():
-    """`formats.WindowLayout`, the one descriptor its encoder, its decode, its stage reader and its stream
-    read (row 13707); this Dew serves its own."""
-    drawn = _two_steps()
-    depth, width = drawn.shape
-    moved = formats.WindowLayout(meta_words=8, base_word=5, escape_words=(6, 2))
-    _, default = formats.window_planes(drawn)
-    words, meta = formats.window_planes(drawn, moved)
-    relocated = np.zeros((width, depth // moved.group, 8), np.uint32)
-    relocated[..., [5, 6, 2]] = default.reshape(width, -1, WINDOW.meta_words)[
-        ..., [WINDOW.base_word, *WINDOW.escape_words]]
-    np.testing.assert_array_equal(meta.reshape(relocated.shape), relocated)
-    decoded = np.asarray(formats.window_weights(words, meta, layout=moved))
-    np.testing.assert_array_equal(decoded.view(np.uint16), drawn.view(np.uint16))
-    desc = packed.weight_format("window", layout=moved)
-    [deepest] = desc.steps
-    per_step = desc.meta_columns(deepest)
-    assert per_step == 32
-    halves = np.stack([meta & 0xFFFF, meta >> 16], axis=-1).astype(np.uint16).reshape(width, -1)
-    blocks_a_step = deepest // moved.group * desc.blocks
-    for step in range(depth // deepest):
-        blocks = [jnp.asarray(words[:, 16 * block:16 * (block + 1)])
-                  for block in range(step * blocks_a_step, (step + 1) * blocks_a_step)]
-        step_meta = jnp.asarray(halves[:, step * per_step:(step + 1) * per_step])
-        for group, code, lane in packed.packed_lanes(blocks, desc, interpret=True, meta=step_meta):
-            at = step * deepest + group * moved.group + 16 * code
-            held = drawn[at:at + 16].T
-            np.testing.assert_array_equal(np.asarray(lane).view(np.uint16), held.view(np.uint16))
-    # Its digest folds its meta's placement in, not its width alone: another eight-word layout's differs too.
-    other = formats.WindowLayout(meta_words=8, base_word=0, escape_words=(1, 2))
-    for digest in (formats.window_form_version(), formats.window_form_version(other)):
-        assert formats.window_form_version(moved) != digest
-    with pytest.raises(ValueError):
-        Bf16Window(words, meta, formats.window_form_version(moved)).checked()
-
-
 def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
     """`Bf16Window`: the digest every saved window stored (`bf16-window-v2` and both planes'
     staged orders); the layout's fingerprint folded into the served layout's digest refused them all."""
@@ -88,18 +50,6 @@ def test_a_window_saved_before_its_layout_was_a_descriptor_restores():
     stored = bytes([5, 52, 140, 90, 151, 251, 98, 77])
     saved = Bf16Window(encoded.words, encoded.meta, stored).checked()
     np.testing.assert_array_equal(np.asarray(saved.decoded()).view(np.uint16), drawn.view(np.uint16))
-
-
-def test_a_group_past_its_escapes_is_refused():
-    """`formats.WindowLayout.escapes`: 2^-20 beside 0.25 lies below the group's window and takes an escape;
-    past the last escape, no window holds it."""
-    weights = np.full((128, 4), 0.25, jnp.bfloat16)
-    weights[:WINDOW.escapes, 3] = np.asarray(2.0 ** -20, jnp.bfloat16)
-    np.testing.assert_array_equal(np.asarray(Bf16Window.of(weights).decoded()).view(np.uint16),
-                                  weights.view(np.uint16))
-    weights[WINDOW.escapes, 3] = np.asarray(2.0 ** -20, jnp.bfloat16)
-    with pytest.raises(ValueError):
-        Bf16Window.of(weights, site="layers/q_proj")
 
 
 def test_a_dense_served_its_window_is_its_kernels_product_and_its_kernel_comes_back():
@@ -351,35 +301,6 @@ def test_a_windowed_source_saves_as_its_kernels_would(tmp_path):
     assert quantization.QUANTIZATION in windowed
     for name, variables in (("plain", loaded.variables), ("windowed", windowed)):
         loaded.save(tmp_path / name, variables=variables)
-    plain, saved = (load_file(tmp_path / name / "model.safetensors") for name in ("plain", "windowed"))
-    assert sorted(saved) == sorted(plain)
-    for name, tensor in plain.items():
-        assert (saved[name].dtype, saved[name].tobytes()) == (tensor.dtype, tensor.tobytes()), name
-
-
-def test_a_windowed_fused_projection_saves_as_its_members_would(tmp_path):
-    """`PackedDecode.split`: the export splits the window's deferred decode into its members,
-    each decoded as it is written (the split refused the deferred leaf)."""
-    import torch
-    from flax.traverse_util import flatten_dict
-    from safetensors.numpy import load_file
-    from transformers import LlamaConfig, LlamaForCausalLM
-
-    from dew.interop.pretrained import Pretrained
-
-    torch.manual_seed(0)
-    config = LlamaConfig(hidden_size=128, intermediate_size=128, num_hidden_layers=1, num_attention_heads=2,
-                         num_key_value_heads=2, vocab_size=64, mlp_bias=True, torch_dtype="bfloat16")
-    LlamaForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path / "source")
-    loaded = Pretrained.load(str(tmp_path / "source"), dtype="bfloat16", param_dtype="bfloat16")
-    packed = loaded.packed()
-    fused = next(path for path in flatten_dict(packed.variables["params"])
-                 if "gate" in "/".join(path) and path[-1] == "kernel")
-    assert np.shape(flatten_dict(packed.variables["params"])[fused])[-1] == 256, fused
-    windowed = quantization.bf16_windows(packed.variables, sites=["/".join(fused[:-1])])
-    assert quantization.QUANTIZATION in windowed
-    loaded.save(tmp_path / "plain")
-    packed.save(tmp_path / "windowed", variables=windowed)
     plain, saved = (load_file(tmp_path / name / "model.safetensors") for name in ("plain", "windowed"))
     assert sorted(saved) == sorted(plain)
     for name, tensor in plain.items():

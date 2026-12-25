@@ -477,3 +477,70 @@ def test_programs_come_from_the_landed_commits_own_run_and_replace_only_earlier_
     del left[2], left[4]
     told(kept)
     assert said("find") == ["left=[]"]
+
+
+def test_a_lint_shards_gates_run_beside_each_other_and_each_answers(tmp_path: Path) -> None:
+    """The lint shard's step runs its gates at once (each of two here waits until the other has begun) and
+    keeps each one's exit and output, in the shard's order, the job red where one is. A dispatch that names no
+    jobs runs every gate."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())
+    steps = workflow["jobs"]["lint-shard"]["steps"]
+    [script] = [step["run"] for step in steps if step.get("name") == "Run shard gates"]
+    laid(tmp_path, {".python-version": "3.12\n", "tools/check.sh": (
+        '[ "$1" = --list ] && printf "one\\ntwo\\ncollect-3.14\\n" && exit\n'
+        'touch "$2.began"\n'
+        'for _ in $(seq 100); do [ -e one.began ] && [ -e two.began ] && break; sleep 0.1; done\n'
+        '[ -e one.began ] && [ -e two.began ] || exit 9\n'
+        'echo "$2 read $BASE"; [ "$2" = one ] || exit 3\n')})
+    every, collection = json.loads(workflow[True]["workflow_dispatch"]["inputs"]["lint_shards"]["default"])
+    assert collection["gates"] == ["collect-3.14"]
+    for name, gates in (("pair", ["one", "two"]), (every["name"], every["gates"])):
+        env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "INPUT_BASE": "abc", "INPUT_LINT_SCOPE": "",
+               "SHARD_NAME": name, "SHARD_GATES_JSON": json.dumps(gates), "SHARD_PYTHON": ""}
+        assert subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env).returncode == 1
+        kept = json.loads((tmp_path / f"shard-out/{name}.json").read_text())
+        assert [(each["gate"], each["exit"], each["tail"]) for each in kept] == [
+            ("one", 0, "one read abc"), ("two", 3, "two read abc")]
+    green = {**env, "SHARD_GATES_JSON": '["one"]'}  # The other has begun already.
+    assert subprocess.run(["bash", "-c", script], cwd=tmp_path, env=green).returncode == 0
+
+
+def test_a_lint_shard_holds_what_each_commit_changed_before_its_gates_begin(tmp_path: Path) -> None:
+    """The checkout comes with its own tree's blobs alone, and a gate reads the commits since the base one by
+    one: all they changed is there before the gates run, so none asks GitHub, which is gone here by then."""
+    def git(where: Path, *arguments: str) -> str:
+        named = "git", "-c", "user.name=t", "-c", "user.email=t@example.com"
+        return subprocess.run([*named, *arguments], cwd=where, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def committed(name: str, text: str) -> str:
+        laid(source, {name: text})
+        git(source, "add", "-A")
+        git(source, "commit", "-qm", text)
+        return git(source, "rev-parse", "HEAD")
+
+    source, checkout = tmp_path / "source", tmp_path / "checkout"
+    source.mkdir()
+    git(source, "init", "-q", "-b", "main")
+    for allowed in ("allowFilter", "allowAnySHA1InWant"):
+        git(source, "config", f"uploadpack.{allowed}", "true")
+    committed("a.txt", "a, before the base")
+    laid(source, {"b.txt": "b"})
+    base = committed("a.txt", "a")
+    git(source, "checkout", "-qb", "head")
+    for text in ("a, once", "a, twice"):
+        committed("a.txt", text)
+    git(source, "checkout", "-q", "main")
+    committed("b.txt", "b, once")
+    committed("b.txt", "b, twice")
+    git(source, "merge", "-q", "--no-edit", "head")
+    head = committed("a.txt", "a, thrice")
+    git(tmp_path, "clone", "-q", "--filter=blob:none", f"file://{source}", str(checkout))
+    jobs = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]
+    steps = jobs["lint-shard"]["steps"]
+    [script] = [step["run"] for step in steps if step.get("name") == "Verify exact commit"]
+    subprocess.run(["bash", "-c", script], cwd=checkout, check=True,
+                   env={**os.environ, "INPUT_SHA": head, "INPUT_BASE": base})
+    source.rename(tmp_path / "gone")
+    commits = git(checkout, "rev-list", f"{base}..HEAD").split()
+    assert len(commits) == 6 and all(git(checkout, "diff", f"{commit}~1..{commit}") for commit in commits)

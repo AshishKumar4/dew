@@ -441,7 +441,8 @@ def test_each_files_record_is_its_own_where_files_share_a_process(ci, tmp_path, 
 def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_path, monkeypatch,
                                                                        cache_worker):
     """A child a test file starts that forks, as the suite's fork server does each worker, keeps the file its
-    key, which holds what ran before the fork and in the forked child alike, though that child is killed."""
+    key, which holds what ran before the fork and in the forked child alike, though that child is killed. So
+    does one the test process spawns through multiprocessing, whose key holds what the child ran."""
     forks = ("import os, signal, site, sys, sysconfig\n"
              "site.addsitedir(sysconfig.get_paths()['purelib'])\n"
              "sys.path.insert(0, 'src')\nimport m\nm.before()\npid = os.fork()\n"
@@ -451,11 +452,14 @@ def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_pa
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_forks.py": "import subprocess, sys\ndef test_forks():\n"
                          "    subprocess.run([sys.executable, 'tests/forks.py'], check=True)\n",
+        "test_spawns.py": ON_SRC + "import multiprocessing, m\ndef test_spawns():\n"
+                          "    child = multiprocessing.get_context('spawn').Process(target=m.after)\n"
+                          "    child.start()\n    child.join()\n    assert child.exitcode == 0\n",
         "forks.py": forks}, {"m.py": module})
-    assert reused() == [True]
-    for ran, held in (("return 3", True), ("return 2", False), ("return 1", False)):
+    assert reused() == [True, True]
+    for ran, held in (("return 3", [True, True]), ("return 2", [False, False]), ("return 1", [False, True])):
         (tmp_path / "src/m.py").write_text(module.replace(ran, "return 4"))
-        assert reused() == [held], ran
+        assert reused() == held, ran
 
 
 def test_a_green_run_of_a_host_without_the_caches_token_is_kept_by_one_with_it(ci, tmp_path, monkeypatch,

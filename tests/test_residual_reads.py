@@ -1633,7 +1633,8 @@ def test_a_local_save_lists_span_forward_fuses_no_more_than_the_list_alone():
 
     def fusions(rung) -> int:
         loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True)
-        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop)
+        # Heads 64 wide, as Rime's attention takes them on the GPU.
+        model = tiny(num_layers=6, dtype="bfloat16", remat=rung, loop=loop, emb_features=256)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
         def loss(params):

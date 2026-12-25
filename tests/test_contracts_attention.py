@@ -1,33 +1,33 @@
 """Float-range and nested-derivative contracts of attention seams (harness: `tests/contract_support.py`)."""
 
-import functools
+
+import dataclasses
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from arm_arithmetic import ahead_on_the_host
-from attention_oracle import plain_merged
 from contract_support import (
     INTERPRETED_REMAT,
     ORDER_SETS,
     REVERSE_ONLY,
     SCALES,
-    assert_contract,
     assert_drawn_contract,
     normal_draw,
 )
-from reference_error import FEWEST_SEEDS
+from flax import linen as nn
+from reference_error import FEWEST_SEEDS, assert_as_exact, assert_within_roundings, dew_path, with_gradients
 
-from dew.nn import attention, kv_cache
+from dew.mesh import DEFAULT_RULES
+from dew.nn import attention, attention_kernels, attention_masks, attention_quantized, kv_cache
+from dew.nn.inspection import QK
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import (
-    attention as template,
-    attention_algebra as algebra,
-    attention_parallax,
-    attention_quantized,
-    merged,
-)
-from dew.nn.kernels.templates.narrowing import narrowing_settled
+from dew.nn.mixer_base import MixerContext
+from dew.nn.mixers.attention import CausalSelfAttention
+from dew.nn.mla import MultiHeadLatentAttention
+from dew.nn.qsa import QSA
+from dew.nn.rope import YarnScaling
 from dew.nn.sharding import manual_map
 
 
@@ -52,10 +52,10 @@ _SPARSE_ORDERS = tuple(
 
 
 @pytest.mark.parametrize(("implementation", "taken_group"),
-                         [("tpu", None), *(("template", group) for group in _ORDER_QUADS)],
-                         ids=["tpu", *(f"template-{'+'.join(group)}" for group in _ORDER_QUADS)])
+                         [("tpu", None), *(("rime", group) for group in _ORDER_QUADS)],
+                         ids=["tpu", *(f"rime-{'+'.join(group)}" for group in _ORDER_QUADS)])
 def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group):
-    """Template route and splash attention hold every derivative order."""
+    """Rime's attention and splash attention hold every derivative order."""
     def fused(query, key, value):
         return attention.scaled_dot_product_attention(query, key, value, implementation=implementation)
 
@@ -67,9 +67,10 @@ def test_a_fused_attention_kernel_holds_every_order(implementation, taken_group)
                           plain_fn=plain_attention, seeds=seeds, taking=taking)
 
 
-def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kernel: str = "gpu_paged"):
-    """`kv_cache.gpu_paged` (CPU) and `kv_cache.template_paged` (GPU cell) hold every derivative order."""
-    page = 16 if kernel == "gpu_paged" else 64
+def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, bf16: bool = False):
+    """`kv_cache.rime_paged` holds every derivative order, over 16-key pages in fp32 (CPU) and 64-key pages
+    in bf16 (a GPU's cell)."""
+    page = 64 if bf16 else 16
     with ahead_on_the_host(wherever=True):
         table = jnp.asarray([[2, 0], [0, 3]], jnp.int32)
         lengths = jnp.asarray([page + 5, 2 * page], jnp.int32)
@@ -79,7 +80,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
         primals = normal_draw([2660, seed], *shapes, scale=scale)
         direction = normal_draw([2661, seed], *shapes, scale=scale)
         (cotangent,) = normal_draw([2662, seed], shapes[0])
-        if kernel == "template_paged":
+        if bf16:
             with ahead_on_the_host(wherever=True):
                 primals, direction = ((*(x.astype(jnp.bfloat16) for x in drawn[:3]), drawn[3])
                                       for drawn in (primals, direction))
@@ -88,7 +89,7 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
 
     def paged(query, key, value, sinks):
         def local(q_in, k_in, v_in, lens_in, tab_in, sinks_in):
-            return getattr(kv_cache, kernel)(None)(q_in, k_in, v_in, tab_in, lens_in, None, sinks_in)
+            return kv_cache.rime_paged(None)(q_in, k_in, v_in, tab_in, lens_in, None, sinks_in)
 
         specs, out = kv_cache.decode_specs(query.shape, paged=True, sinks=True)
         return manual_map(local, specs, out)(query, key, value, lengths, table, sinks)
@@ -104,33 +105,12 @@ def test_the_paged_decode_kernel_holds_every_order(edge: str | None = None, kern
 
     for edge_name in (("normal",) if edge is None else (edge,)):
         assert_drawn_contract(paged, inputs, SCALES[edge_name],
-                              f"the paged decode kernel {edge_name} {kernel}",
+                              f"the paged decode kernel {edge_name} {'bf16' if bf16 else 'fp32'}",
                               truth_fn=plain, plain_fn=plain, seeds=8)
 
 
-@pytest.mark.parametrize("taken_group", _ORDER_QUADS, ids=["+".join(group) for group in _ORDER_QUADS])
-def test_a_padded_merges_derivatives_are_the_laws(taken_group):
-    """`merged.merged_padded` custom JVP holds every derivative order against `plain_merged`."""
-    spec = algebra.finished_form(algebra.Forward("full", 3, ids=False, scale=1.0, natural=True))
-
-    def inputs(seed: int, scale: float) -> tuple:
-        padded, maxima, totals = normal_draw([7124, seed], (1, 2, 3, 1, 12), (1, 1, 2, 3), (1, 1, 2, 3),
-                                             scale=scale)
-        direction = normal_draw([7125, seed], (1, 2, 3, 1, 12), (1, 2, 1, 2, 3), scale=scale)
-        (cotangent,) = normal_draw([7126, seed], (1, 2, 1, 8))
-        return (padded, jnp.stack([maxima, jnp.abs(totals)], axis=1)), direction, cotangent
-
-    def merge(padded, stacked):
-        return merged.merged_padded(spec, padded, stacked, queries=2, width=8).acc
-
-    plain = functools.partial(plain_merged, rate=1.0, queries=2, width=8)
-    taking = tuple(order for taken in taken_group for order in ORDER_SETS[taken])
-    assert_drawn_contract(merge, inputs, 1.0, f"a padded merge ({'+'.join(taken_group)})",
-                          truth_fn=plain, plain_fn=plain, seeds=FEWEST_SEEDS, taking=taking)
-
-
 def test_the_sparse_latent_kernel_holds_every_order():
-    """`sparse_selection.templated_context` holds every non-interpreted-remat derivative order."""
+    """`sparse_selection.rime_context` holds every non-interpreted-remat derivative order."""
     from dew.nn import sparse_selection
 
     shapes = ((1, 3, 2, 32), (1, 3, 2, 32), (1, 3, 32), (1, 3, 32))
@@ -145,7 +125,7 @@ def test_the_sparse_latent_kernel_holds_every_order():
         return primals, direction, cotangent.astype(jnp.bfloat16)
 
     def sparse(absorbed, query_rot, latent, rot):
-        return sparse_selection.templated_context(scale, None, 4)(absorbed, query_rot, latent, rot, selected)
+        return sparse_selection.rime_context(scale, None, 4)(absorbed, query_rot, latent, rot, selected)
 
     def plain(absorbed, query_rot, latent, rot):
         at = jnp.maximum(selected, 0)
@@ -160,40 +140,13 @@ def test_the_sparse_latent_kernel_holds_every_order():
                               truth_fn=plain, plain_fn=plain, seeds=8, taking=_SPARSE_ORDERS)
 
 
-def test_parallax_holds_every_order():
-    """Parallax attention holds every derivative order, its keys over two walked tiles
-    (`attention_parallax.KEY_TILE`), the second partial."""
-    queries, keys = 16, attention_parallax.KEY_TILE + 32
-    shape, keyed = (1, queries, 2, 16), (1, keys, 2, 16)
-    shapes = (shape, shape, keyed, keyed, keyed)
-    spans = template.spans(queries, keys, 1)
-
-    def plain_parallax(query, second, key, second_key, value):
-        logits = jnp.einsum("bqhd,bkhd->bhqk", query, key) * query.shape[-1] ** -0.5
-        weights = jax.nn.softmax(logits, axis=-1)
-        seconds = jnp.einsum("bqhd,bkhd->bhqk", second, second_key)
-        mean = jnp.sum(weights * seconds, axis=-1, keepdims=True)
-        return jnp.einsum("bhqk,bkhd->bqhd", weights * (1 + mean - seconds), value)
-
-    def p_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([13690, seed], *shapes, scale=scale),
-                normal_draw([13691, seed], *shapes, scale=scale),
-                normal_draw([13692, seed], shape)[0])
-
-    def parallax(query, second, key, second_key, value):
-        return attention_parallax.attend(query, second, key, second_key, value, spans)
-
-    assert_drawn_contract(parallax, p_inputs, 1.0, "parallax",
-                          truth_fn=plain_parallax, plain_fn=plain_parallax, seeds=FEWEST_SEEDS)
-
-
 def test_a_fused_attention_call_in_forward_mode_holds_every_order():
     """`attention.forward_differentiable` holds every derivative order."""
     shape = (1, 16, 2, 16)
 
     def fwd_diff(query, key, value):
         return attention.forward_differentiable(
-            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="template"),
+            lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="rime"),
             lambda q, k, v: attention.scaled_dot_product_attention(q, k, v, implementation="reference"),
             query, key, value)
 
@@ -203,9 +156,10 @@ def test_a_fused_attention_call_in_forward_mode_holds_every_order():
 
 
 def test_a_quantized_attention_holds_its_reverse_orders():
-    """Reverse-only `attention_quantized.attend` holds contract reverse orders."""
+    """Reverse-only `attention_quantized.attend` (Rime's quantized forward, Qwix's straight-through
+    backward) holds contract reverse orders."""
     shape = (1, 16, 2, 16)
-    causal_spans = template.spans(16, 16, 1, causal=True)
+    causal_spans = attention_masks.spans(16, 16, 1, causal=True)
 
     def plain_causal(query, key, value):
         causal = jnp.tril(jnp.ones((16, 16), bool))
@@ -214,46 +168,523 @@ def test_a_quantized_attention_holds_its_reverse_orders():
                           value)
 
     def quantized(query, key, value):
-        return attention_quantized.attend(query, key, value, causal_spans, template.Hooks())
+        return attention_quantized.attend(query, key, value, causal_spans)
 
     assert_drawn_contract(quantized, attention_inputs(4858, shape), 1.0, "quantized attention",
                           truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
 
 
-def test_the_narrowing_settle_holds_every_order():
-    """`narrowing_settled`, `template.sinks`, and `attention_terms.clipped` hold every derivative order."""
-    from dew.nn.attention_terms import clipped
-
-    def sink_inputs(seed: int, scale: float) -> tuple:
-        return (normal_draw([4524, seed], (3,), scale=scale),
-                normal_draw([4525, seed], (3,), scale=scale),
-                normal_draw([4526, seed], (2, 3, 5))[0])
-
-    def sinks(values):
-        return template.sinks(values, 2, 5, 4).m
-
-    def plain_sinks(values):
-        return jnp.broadcast_to(values[None, :, None], (2, 3, 5))
-
-    divisor = jnp.full((9,), 1.5, jnp.float32)
-
-    def settled(out):
-        return narrowing_settled(out, out * divisor, divisor, jnp.float16)
-
-    def settle_inputs(seed, scale):
-        out, along, cotangent = normal_draw(seed, (9,), (9,), (9,), scale=scale)
-        return (out,), (along,), cotangent
-
-    def clip(x):
-        return clipped(x, 8.0, 1e-6)
-
-    def plain_clip(x):
-        return x * jnp.minimum(8.0 / (jnp.sqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True)) + 1e-6), 1)
-
-    cx, cdir, ccot = normal_draw(13137, (4, 8), (4, 8), (4, 8))
-    assert_drawn_contract(sinks, sink_inputs, 1.0, "sinks", plain_fn=plain_sinks)
-    assert_drawn_contract(settled, settle_inputs, 1.0, "narrowing settle",
-                          truth_fn=lambda out: out, plain_fn=lambda out: out)
-    assert_contract(clip, (cx,), (cdir,), ccot, "head clip", plain_fn=plain_clip)
 
 
+@pytest.mark.parametrize("dropping", [False, True], ids=["plain", "dropping"])
+def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_launch(dropping):
+    """A model's gated attention, its queries and keys RMS-normed then rotated (`rotation_prologue`, the
+    mixer's `_gated_hook`), on Rime's launch: one `rime.attention` forward stating its gate and its queries'
+    norm and rotation, a delta stating the gate (a dropping call's taken apart from its dropping `D`'s, which
+    states no gate), and a backward rotating the queries' and keys' gradients back; its output and the
+    gradients of the queries, keys, values, gate and both norms' weights on par with XLA's path (check 1), a
+    dropping call's with the reference path's, which draws its keys as Rime's launch does."""
+    from dew.nn.kernels.templates.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+    from dew.nn.norms import RowNorm
+    from dew.nn.programs import equations
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    tokens, heads, width = 64, 4, 64
+    cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
+    dropped = ({"dropout_rate": 0.25, "dropout_rng": jax.random.key(3), "deterministic": False} if dropping
+               else {})
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
+
+    def gated(implementation):
+        def call(query, key, value, gate, query_weight, key_weight):
+            prologues = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=query_weight),
+                         rotation_prologue(cos, sin, width, tokens, norm=norm, weight=key_weight))
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, causal=True, query_prologue=prologues[0],
+                key_prologue=prologues[1], output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)),
+                **dropped)
+        return with_gradients(call)
+
+    def draw(seed):
+        shape = (1, tokens, heads, width)
+        keys = jax.random.split(jax.random.key(seed), 7)
+        operands = [jax.random.normal(each, shape).astype(jnp.bfloat16) for each in keys[:4]]
+        weights = [1.0 + 0.1 * jax.random.normal(each, (width,)) for each in keys[4:6]]
+        return (*operands, *weights, jax.random.normal(keys[6], shape).astype(jnp.bfloat16))
+
+    program = jax.make_jaxpr(gated("rime"))(*draw(0))
+    stated = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
+              for each in equations(program.jaxpr) if each.primitive.name == "composite"
+              and each.params["name"] == "rime.attention"]
+    by_direction = {each["direction"]: each for each in stated}
+    assert {"forward", "delta", "backward"} <= set(by_direction), stated
+    forward, backward = by_direction["forward"], by_direction["backward"]
+    deltas = sorted((each.get("gate") or "", each.get("dropout") is not None) for each in stated
+                    if each["direction"] == "delta")
+    assert (forward["gate"], forward["query_norm"], forward["query_rope"]) == ("sigmoid", True, True), forward
+    assert deltas == ([("", True), ("sigmoid", False)] if dropping else [("sigmoid", False)]), deltas
+    assert (backward["query_rope"], backward["key_rope"]) == (True, True), backward
+    assert_as_exact(jax.jit(gated("rime")), jax.jit(gated("reference" if dropping else "xla")), draw,
+                    f"gated, normed and rotated rime, {'dropping' if dropping else 'plain'}",
+                    seeds=FEWEST_SEEDS)
+
+
+def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
+    """A call a CPU process places on a compile-only GPU (`jax.default_device`: a step compiled ahead on a CPU
+    host) chooses its attention's kernels for that GPU, the one it lowers for (`attention_kernels.chosen_for`,
+    `generation.lowering_generation`): its declared cell (`AttentionCase.cell`) and cuDNN's widest head."""
+    from dew.nn.attention import attention_case
+
+    query = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
+    with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]):
+        assert attention_kernels.chosen_for() == generation.lowering_generation() == "sm90"
+        assert attention_case(query, query).cell[0] == "sm90"
+        assert attention_kernels.cudnn_max_head_dim() == 256
+
+
+def _scaled_output(out, scale):
+    """An output hook declared entrywise that is no gate: the output scaled by its side."""
+    return out * scale
+
+
+def test_a_call_on_rimes_launch_takes_an_entrywise_output_hook_that_is_no_gate_past_its_launch():
+    """An output hook declared entrywise (`hooks.epilogue_hook`) that is no gate (`activations.Gated`), the
+    output scaled by a side, on Rime's launch: the launch states no gate, and its output takes the hook past
+    it, once; the output and the gradients of the queries, keys, values and scale on par with XLA's path
+    (check 1)."""
+    from dew.nn.kernels.templates.hooks import Hook, Kind, Side, epilogue_hook
+    from dew.nn.programs import equations
+
+    hook = epilogue_hook(_scaled_output)
+
+    def hooked(implementation):
+        def call(query, key, value, scale):
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, causal=True,
+                output_hook=Hook(hook, (Side(scale, Kind.OUTPUT),)))
+        return with_gradients(call)
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        operands = [jax.random.normal(each, (1, 64, 4, 64)).astype(jnp.bfloat16) for each in keys[:4]]
+        return (*operands, jax.random.normal(keys[4], (1, 64, 4, 64)).astype(jnp.bfloat16))
+
+    program = jax.make_jaxpr(hooked("rime"))(*draw(0))
+    stated = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
+              for each in equations(program.jaxpr) if each.primitive.name == "composite"
+              and each.params["name"] == "rime.attention"]
+    assert stated and not any(each.get("gate") for each in stated), stated
+    assert_as_exact(jax.jit(hooked("rime")), jax.jit(hooked("xla")), draw, "rime under a scaling output hook",
+                    seeds=FEWEST_SEEDS)
+
+
+def _composites(program, prefix: str = "rime.attention") -> list[dict]:
+    """The attributes each composite of `program` whose name starts with `prefix` states, its name among
+    them."""
+    from dew.nn.programs import equations
+
+    return [{"name": each.params["name"], **{key: leaves[0] for key, leaves, _ in each.params["attributes"]}}
+            for each in equations(program.jaxpr) if each.primitive.name == "composite"
+            and each.params["name"].startswith(prefix)]
+
+
+def test_a_call_on_rimes_launch_in_a_run_of_accurate_forms_states_them_forward_and_back():
+    """A bf16 call on Rime's launch in a run of accurate forms (`Numerics(forms="accurate")`, the forms
+    Rime's plan admitted it in): its forward, its delta and its backward each state the accurate form."""
+    from dew.nn.numerics import Numerics
+
+    def loss(query, key, value):
+        out = attention.scaled_dot_product_attention(query, key, value, implementation="rime", causal=True)
+        return jnp.sum(out.astype(jnp.float32) ** 2)
+
+    draw = jax.random.normal(jax.random.key(0), (3, 1, 16, 2, 16)).astype(jnp.bfloat16)
+    with generation.run_precision(Numerics(forms="accurate")):
+        stated = _composites(jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*draw))
+    assert {each["direction"] for each in stated} >= {"forward", "delta", "backward"}, stated
+    assert all(each["accurate"] for each in stated), stated
+
+
+def _doubled(tile, positions):
+    del positions
+    return tile * 2
+
+
+@pytest.mark.parametrize("sites", ["query", "key", "another"])
+def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
+    """Rime's route of a call whose queries alone, or keys alone, carry a normed rotation
+    (`rotation_prologue`), the other site none (`NO_HOOK`), or whose queries carry a hook of another
+    function, which runs before the launch (`rope.rime_prologues`): its output and gradients on par with
+    XLA's route, which takes every prologue before its call (check 1)."""
+    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rotary_freqs, rotation_prologue
+
+    tokens, heads, width = 32, 2, 32
+    cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
+
+    def routed(implementation):
+        def call(query, key, value, weight):
+            rotated = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+            hooks = {"query": (rotated, None), "key": (None, rotated),
+                     "another": (Hook(_doubled), None)}[sites]
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, causal=True, query_prologue=hooks[0],
+                key_prologue=hooks[1])
+        return with_gradients(call)
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        shape = (1, tokens, heads, width)
+        operands = [jax.random.normal(each, shape).astype(jnp.bfloat16) for each in keys[:3]]
+        cotangent = jax.random.normal(keys[4], shape).astype(jnp.bfloat16)
+        return (*operands, 1.0 + 0.1 * jax.random.normal(keys[3], (width,)), cotangent)
+
+    assert _composites(jax.make_jaxpr(routed("rime"))(*draw(0)))
+    assert_as_exact(jax.jit(routed("rime")), jax.jit(routed("xla")), draw,
+                    f"rime's route, prologues: {sites}", seeds=FEWEST_SEEDS)
+
+
+def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them():
+    """Qwen3's query norm in bf16 (`RowNorm.scale_after_cast`), which weighs the rows its cast rounded, a
+    cast Rime's prologue does not take: the queries Rime's launch reads, its prologue applied
+    (`rope.rime_prologues`, `composites.Prologue.applied`), are bitwise the model's own (the norm's module
+    call, `_RotatedRows.whole`), at angles of no turn, which rotate them exactly."""
+    from dew.nn.kernels.templates.hooks import NO_HOOK
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rime_prologues, rotary_freqs, rotation_prologue
+
+    tokens, width = 16, 32
+    cos, sin = rotary_freqs(jnp.zeros(tokens), width, 10000.0, dtype=jnp.float32)
+    norm = RowNorm(1e-6, "bfloat16", scale_offset=False, scale_after_cast=True)
+    keys = jax.random.split(jax.random.key(0), 3)
+    query, key = (jax.random.normal(each, (2, tokens, 2, width)).astype(jnp.bfloat16) for each in keys[:2])
+    weight = (1.0 + 0.1 * jax.random.normal(keys[2], (width,))).astype(jnp.bfloat16)
+    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+    launched = rime_prologues(hook, NO_HOOK, query, key)
+    taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
+    eager = hook.fn.whole(query, *(side.value for side in hook.sides))
+    assert taken.dtype == eager.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
+
+
+@pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8), (48, 1)],
+                         ids=["heads", "grouped heads", "one key head"])
+def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads, kv_heads):
+    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), its query
+    heads its key heads' or grouped over them past what XLA's folded attention takes (`FOLDED_PAIRS`), or over
+    one key head as StarCoder's (routed as the call holds its heads, not as query positions), the decode
+    selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys
+    as a dense cache (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's
+    decode (check 1)."""
+    with ahead_on_the_host(wherever=True):
+        lengths = jnp.asarray([9, 32], jnp.int32)
+
+    def stepped(implementation):
+        def call(query, key, value):
+            with generation.assumed("sm90"), generation.chosen(decode=implementation):
+                return attention.scaled_dot_product_attention(query, key, value,
+                                                              key_value_seq_lengths=lengths)
+        return call
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 3)
+        return tuple(jax.random.normal(each, (2, tokens, width, 64)).astype(jnp.bfloat16)
+                     for each, tokens, width in zip(keys, (1, 32, 32), (heads, kv_heads, kv_heads),
+                                                    strict=True))
+
+    with generation.routes() as taken:
+        names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+    assert {route.choice for route in taken if route.kernel == "rime"} == {generation.Choice.DECODE}, taken
+    assert names and all(name.startswith("rime.attention_decode") for name in names), names
+    assert_as_exact(jax.jit(stepped("rime")), jax.jit(stepped("xla")), draw, "rime's decode of a dense step",
+                    seeds=FEWEST_SEEDS)
+
+    # A fill weighs each hidden key, which no decode kernel weighs: the step is the attention selector's, and
+    # the route it reports is the launch it runs, Rime's attention weighing the fill.
+    def filled(query, key, value):
+        with generation.assumed("sm90"), generation.chosen(decode="rime", attention="rime"):
+            return attention.scaled_dot_product_attention(query, key, value, key_value_seq_lengths=lengths,
+                                                          mask_fill=-1e4)
+
+    with generation.routes() as routes:
+        program = jax.make_jaxpr(filled)(*draw(0))
+    choices = {route.choice for route in routes if route.kernel == "rime"}
+    assert choices == {generation.Choice.ATTENTION}, routes
+    assert {each["name"] for each in _composites(program)} == {"rime.attention"}, _composites(program)
+
+
+MIXER_TOKENS = 64
+
+
+def _mixer_ctx(**fields) -> MixerContext:
+    return MixerContext(emb_features=128, num_heads=4, num_kv_heads=2, head_dim=32, max_seq_len=MIXER_TOKENS,
+                        dtype=jnp.bfloat16, **fields)
+
+
+MIXER_LAYERS = {
+    "qwen3": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_after_cast=True)),
+    "gemma": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True,
+                                                    attention_scale=24.0 ** -0.5, rope_theta=1e6)),
+    "qwen3.5": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True, output_gate=True,
+                                                      partial_rotary_factor=0.25,
+                                                      partial_rotary_type="default")),
+    # Two of 64 tokens' eight 8-key windows a query, its indexer's heads narrower than the layer's.
+    "qsa": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, partial_rotary_factor=0.25,
+                                                  partial_rotary_type="default"), qsa=QSA(2, 16, 16, 8)),
+    "latent": lambda: MultiHeadLatentAttention(
+        emb_features=128, num_heads=4, max_seq_len=MIXER_TOKENS, q_lora_rank=48, kv_lora_rank=32,
+        qk_nope_head_dim=32, qk_rope_head_dim=16, v_head_dim=32, rope_theta=10000.0, rope_interleave=False,
+        rope_scaling=YarnScaling(factor=40.0, original_max_position_embeddings=16, mscale=1.0,
+                                 mscale_all_dim=1.0),
+        norm_eps=1e-6, attention_bias=False, dtype=jnp.bfloat16),
+}
+"""Mixers handing their heads' norm and rotation, and Qwen3.5's gate, to their attention's prologues and
+output hook: Qwen3's, Gemma's, Qwen3.5's (a quarter of each head rotated), QSA's and MLA's."""
+
+
+@pytest.mark.parametrize("family", MIXER_LAYERS)
+def test_a_prologued_mixer_on_rimes_route_is_on_par_with_its_heads_taken_before_it(family):
+    """A mixer of `MIXER_LAYERS` on Rime's route and on XLA's (`generation.chosen(attention=...)`): its output
+    and every gradient on par with the same layer probed for its QK logits (`QK`), which takes its heads'
+    norm and rotation before the call (check 1, against the layer in float64)."""
+    layer = MIXER_LAYERS[family]()
+    x = jnp.zeros((2, MIXER_TOKENS, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+    leaves, tree = jax.tree.flatten(params)
+    params = tree.unflatten([leaf + 0.1 * jax.random.normal(k, leaf.shape, leaf.dtype)
+                             for leaf, k in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)),
+                                                strict=True)])
+    routes = ("rime", "xla")
+
+    def probed(params, x):
+        return layer.apply(params, x, mutable=[QK])[0]
+
+    def on_routes(fn):
+        taken = with_gradients(fn)
+
+        def call(*args):
+            out = {}
+            for route in routes:
+                with generation.chosen(attention=route):
+                    out[route] = taken(*args)
+            return out
+        return call
+
+    wide = layer.clone(dtype=jnp.float64) if family == "latent" else layer.clone(
+        ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    truth = with_gradients(lambda params, x: wide.apply(params, x, mutable=[QK])[0])
+    assert_as_exact(
+        on_routes(layer.apply), dew_path(on_routes(probed)),
+        lambda seed: (params, *(jax.random.normal(k, (2, MIXER_TOKENS, 128)).astype(jnp.bfloat16)
+                                for k in jax.random.split(jax.random.key(seed)))),
+        f"a prologued {family} mixer, rime and xla", seeds=8,
+        truth_fn=lambda *args: dict.fromkeys(routes, truth(*args)))
+
+
+def test_a_meanflow_step_differentiates_through_rimes_attention_as_through_the_references():
+    """A MeanFlow step (`jax.jvp` inside `value_and_grad`) through Rime's attention, whose tangent its
+    composite's decomposition declares, on par with the same step through the reference's attention (check 1,
+    against the step replayed in float64 on XLA's)."""
+    from float64_replay import float64_replay
+    from model_support import attending, under_kernels
+
+    from dew.diffusion import presets
+    from dew.inputs import CharTable, Condition, Field, InputSpec
+    from dew.nn.backbones import SimpleDiT
+    from dew.objectives.base import Step
+    from dew.objectives.diffusion.few_step import SMOOTH_TIME_SCALE, MeanFlowObjective
+
+    # Heads 64 wide, as Rime's attention takes them.
+    model = SimpleDiT(patch_size=2, emb_features=128, num_layers=1, num_heads=2, mlp_ratio=1,
+                      interval=True, dtype="bfloat16", time_scale=SMOOTH_TIME_SCALE)
+    inputs = InputSpec(Field("image", (4, 4, 3)),
+                       {"textcontext": Condition(CharTable.from_pretrained("char_table"))})
+    task = MeanFlowObjective(model, presets.MeanFlow()(), inputs, instantaneous=0.5, ema_decay=None)
+    tokens = task.inputs.tokenize(["a", "b", "c", "d"])
+
+    @attending("xla")
+    @jax.jit
+    def draw(seed):
+        k_img, k_step, k_init, k_fill = jax.random.split(jax.random.PRNGKey(seed), 4)
+        variables = task.init(k_init)
+        tree = jax.tree.structure(variables["params"])
+        fill_keys = jax.tree.unflatten(tree, list(jax.random.split(k_fill, tree.num_leaves)))
+        params = jax.tree.map(
+            lambda leaf, k: leaf if leaf.ndim < 2 else jnp.where(
+                jnp.any(leaf != 0), leaf,
+                (jax.random.normal(k, leaf.shape, leaf.dtype)
+                 * (max(1, leaf.size // leaf.shape[-1]) ** -0.5)).astype(leaf.dtype)),
+            variables["params"], fill_keys)
+        return {**variables, "params": params}, jax.random.randint(
+            k_img, (4, 4, 4, 3), 0, 256).astype(jnp.uint8), k_step
+
+    def stepped(variables, pixels, key):
+        batch = {"image": pixels, **tokens}
+        step = Step(step=jnp.asarray(0), key=jnp.asarray(key), ema=None)
+        return jax.value_and_grad(lambda p: task.scalar_loss({**variables, "params": p}, batch, step)[0])(
+            variables["params"])
+
+    with generation.routes() as found:
+        attending("rime")(jax.eval_shape)(stepped, *draw(0))
+    assert ("attention", "rime") in {(route.choice, route.kernel) for route in found}, found
+    assert_as_exact(
+        attending("rime")(jax.jit(stepped)), attending("reference")(jax.jit(stepped)), draw,
+        "a MeanFlow step through rime's attention", seeds=64,
+        truth_fn=under_kernels(attention="xla", grouped_matmul="xla")(float64_replay(stepped, compiled=True)))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axes", [{}, {"sequence": 2}])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_a_decoder_trains_one_step_alike_on_a_mesh_of_auto_or_explicit_axes(axes, clipped):
+    """A causal decoder's first training step (`Trainer.fit`) on two devices under a mesh whose every axis is
+    Explicit (`MeshSpec(explicit=MESH_AXES)`), its rows on the data axis or its tokens split over a sequence
+    axis of two, under SGD or SGD clipped by QK-Clip (`scale_by_qk_clip`, which asks the step for its
+    attention logits' maxima, `max_attention_logits`): its maxima's probe reads every query's keys whole along
+    the sequence, so the step trains the variables the same devices' mesh of Auto axes trains (bit for bit on
+    the data axis; within a few fp32 roundings over the sequence axis, whose exchange sums in its own order),
+    where the probe's product of queries and keys each typed on the sequence axis placed its scores there
+    twice and the step refused to trace."""
+    import optax
+    from test_causal_transformer import VOCAB, tiny
+
+    from dew.data.dataset import Loader
+    from dew.mesh import MESH_AXES
+    from dew.objectives.lm import LMObjective
+    from dew.optim import scale_by_qk_clip
+    from dew.training import MeshSpec, Trainer
+
+    rows = 2 * jax.device_count()
+    text = jnp.asarray(np.random.default_rng(0).integers(0, VOCAB, (rows, 9)), jnp.int32)
+    optimizer = optax.chain(optax.sgd(0.1), scale_by_qk_clip(1.0)) if clipped else optax.sgd(0.1)
+
+    def trained(mesh: MeshSpec) -> list[np.ndarray]:
+        # A clip bounds the logits of queries and keys no norm divides its scale back out of.
+        model = tiny(qk_norm=False) if clipped else tiny()
+        trainer = Trainer(LMObjective(model, 8), optimizer, key=jax.random.key(0), mesh=mesh)
+        state = trainer.fit(Loader(train=lambda partition: iter([{"text": text}] * 2), val=None, records=rows,
+                                   batch=rows), steps=1)
+        return [np.asarray(leaf) for leaf in jax.tree.leaves(state.variables["params"])]
+
+    explicit, auto = trained(MeshSpec(**axes, explicit=MESH_AXES)), trained(MeshSpec(**axes))
+    for each, other in zip(explicit, auto, strict=True):
+        if axes:
+            assert_within_roundings(each, other, roundings=16, dtype=jnp.float32)
+        else:
+            np.testing.assert_array_equal(each, other)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_qk_maxima_probe_under_a_key_split_mask_reads_alike_on_an_explicit_sequence_mesh():
+    """The QK-Clip probe (`max_attention_logits`) of queries split over an Explicit sequence axis of two,
+    their keys split alike and a pairwise mask `[B, 1, Q, K]` split on its keys (as a call's visibility keeps
+    its mask's placement), the mask hiding each row's largest logit: its maxima those of the same operands
+    on one device, the hidden logit excluded, where its logits on the queries' shards met the mask on the
+    keys' and the probe refused to trace (`whole_beside`)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import MESH_AXES
+    from dew.nn.attention_masks import max_attention_logits
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(17460)
+    query, key = (jnp.asarray(rng.standard_normal((2, 8, 2, 4)), jnp.float32) for _ in range(2))
+    logits = jnp.einsum("bqhd,bkhd->bhqk", query, key)
+    # Each row's largest logit hidden, so its maxima tell a mask read in place from one dropped.
+    largest = logits.max(axis=(1, 2, 3), keepdims=True)
+    mask = ~(logits == largest).any(axis=1, keepdims=True)
+    alone = jax.jit(lambda q, k, m: max_attention_logits(q, k, mask=m))(query, key, mask)
+    assert not np.array_equal(np.asarray(alone), np.asarray(jax.jit(max_attention_logits)(query, key)))
+    mesh = MeshSpec(sequence=2, explicit=MESH_AXES).build(jax.devices()[:2])
+    with jax.set_mesh(mesh):
+        rows = NamedSharding(mesh, PartitionSpec(None, "sequence", None, None))
+        keyed = NamedSharding(mesh, PartitionSpec(None, None, None, "sequence"))
+        placed = jax.jit(lambda q, k, m: max_attention_logits(q, k, mask=m))(
+            jax.device_put(query, rows), jax.device_put(key, rows), jax.device_put(mask, keyed))
+    np.testing.assert_array_equal(np.asarray(placed), np.asarray(alone))
+
+
+DOCUMENTS = ((1,) * 30 + (2,) * 40 + (3,) * 20 + (0,) * 10, (4,) * 55 + (5,) * 45)
+"""Two rows of 100 tokens packing their documents, the first's last ten padding."""
+
+HEADS_EIGHT_WAYS = (("activation_heads", ("tensor", "expert")),)
+KEY_HEAD_SPLITS = {
+    "six key heads, split over tensor": (6, "tensor", (
+        *HEADS_EIGHT_WAYS, ("activation_kv", ("tensor", "expert")), ("activation_kv", "tensor"),
+        *DEFAULT_RULES), (), (), 64),
+    "eight key heads, split over tensor": (8, "tensor", (
+        *HEADS_EIGHT_WAYS, ("activation_kv", "tensor"), *DEFAULT_RULES), (), (), 8),
+    "eight key heads, split the other way": (8, ("expert", "tensor"), (
+        *HEADS_EIGHT_WAYS, ("activation_kv", ("expert", "tensor")), *DEFAULT_RULES),
+        ("all-gather",), (("all-reduce", ("expert", "tensor")),), 8),
+}
+"""24 query heads split over `(tensor, expert)` beside key heads: six or eight split over `tensor` alone, or
+eight split over `(expert, tensor)`, which the query heads do not lead, gathered once before the call's map
+and their gradients all-reduced back; each with its logical rules, the moves and reductions it takes, and
+check 1's declared seeds."""
+
+
+def _shares_on_one_device(attend, heads: int, kv_heads: int, shards: int):
+    """`attend`'s output and gradients as `shards` devices splitting its query heads compute them, on one
+    device: each share of the query heads beside the key heads it reads, the keys' gradients summed."""
+    share, group = heads // shards, heads // kv_heads
+
+    def run(query, key, value, sinks, cotangent):
+        parts = []
+        for shard in range(shards):
+            first = shard * share
+            read = np.arange(first, first + share) // group
+            out, d_query, d_key, d_value, d_sinks = with_gradients(attend)(
+                query[:, :, first:first + share], key[:, :, read], value[:, :, read],
+                sinks[first:first + share], cotangent[:, :, first:first + share])
+            parts.append((read, out, d_query, d_key, d_value, d_sinks))
+        d_key, d_value = jnp.zeros(key.shape, key.dtype), jnp.zeros(value.shape, value.dtype)
+        for read, _, _, part_key, part_value, _ in parts:
+            d_key, d_value = d_key.at[:, :, read].add(part_key), d_value.at[:, :, read].add(part_value)
+        return (jnp.concatenate([part[1] for part in parts], axis=2),
+                jnp.concatenate([part[2] for part in parts], axis=2), d_key, d_value,
+                jnp.concatenate([part[5] for part in parts], axis=0))
+
+    return run
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("split", KEY_HEAD_SPLITS)
+def test_rimes_attention_runs_per_shard_where_tensor_and_expert_split_its_heads(split):
+    """A causal call over packed documents, softcapped and with sinks, on Rime's route over a mesh of
+    `(tensor, expert)` splitting its heads (`KEY_HEAD_SPLITS`): each device's share its query heads' own, as
+    one device computes it, and the call's output and every gradient on par with the reference path's
+    (check 1), its moves and reductions those it states."""
+    from jax.sharding import Mesh, PartitionSpec
+    from sharded import assert_runs_per_shard
+
+    kv_heads, keys_split, rules, moves, reductions, seeds = KEY_HEAD_SPLITS[split]
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("tensor", "expert"))
+    heads, keys = PartitionSpec(None, None, ("tensor", "expert")), PartitionSpec(None, None, keys_split)
+    documents = jnp.asarray(DOCUMENTS, jnp.int32)
+
+    def called(implementation):
+        def attend(query, key, value, sinks):
+            return attention.scaled_dot_product_attention(
+                query, key, value, implementation=implementation, sinks=sinks, causal=True,
+                segment_ids=documents, softcap=0.5)
+        return attend
+
+    def draw(seed: int):
+        streams = jax.random.split(jax.random.key(seed), 5)
+        # bf16 operands: Rime's attention multiplies fp32 ones in TF32, which a run of IEEE fp32 refuses.
+        query, cotangent = (jax.random.normal(each, (2, 100, 24, 32)).astype(jnp.bfloat16)
+                            for each in streams[::4])
+        key, value = (jax.random.normal(each, (2, 100, kv_heads, 32)).astype(jnp.bfloat16)
+                      for each in streams[1:3])
+        return query, key, value, jax.random.normal(streams[3], (24,)), cotangent
+
+    attend, truth = called("rime"), with_gradients(called("reference"))
+    with nn.logical_axis_rules(rules):
+        specs = [heads, keys, keys, PartitionSpec(("tensor", "expert")), heads]
+        assert_runs_per_shard(with_gradients(attend), draw, specs, mesh, f"rime's attention, {split}",
+                              seeds=seeds, truth_fn=truth, moves=moves, reductions=reductions,
+                              arm=_shares_on_one_device(attend, 24, kv_heads, 8),
+                              also=("the reference path", truth))

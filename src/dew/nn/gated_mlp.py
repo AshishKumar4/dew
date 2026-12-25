@@ -38,13 +38,13 @@ from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides, wide
+from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared
 from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
-from dew.nn.sharding import on_shards
+from dew.nn.sharding import launched_whole, on_shards
 
 RECIPE_DOWN_ROW = 'ledger 17087'
 """The row tracking a prologue on a recipe-quantized down product (the activation and its block quantize in
@@ -95,8 +95,6 @@ class GatedCase:
     adapted: bool = False
     """Whether an adapter's update adds to each grouped projection's output (`moe.gated_experts`' `adapted`),
     which no fused product holds."""
-    packed_mx: bool = False
-    """Whether gate and up are prepacked `formats.MxFp8Bank` pairs fused by `mxfp8_grouped`."""
     prologue: Hook | None = None
     """The prologue the pair's launch reads its rows through (a mixture's scaling of the rows it gathers,
     `moe._streamed`'s), its side operands abstract; None for rows read as they lie."""
@@ -121,12 +119,6 @@ class GatedCase:
         native launch; a mesh axis splitting them, a CPU, a declared XLA cell, or hooks the gated product's
         operations do not lower on, an exact GELU's erf behind an optimization barrier): the GEMM
         selector's own refusal under its row (`_untaken`), None where they run."""
-        if self.packed_mx:
-            from dew.nn.kernels import mxfp8_grouped
-
-            return mxfp8_grouped.gated_refusal(
-                self.rows.dtype, self.precision, self.whole,
-                None if self.gated is None else self.gated[0])
         if self.kernels is None or self.hook is None:
             return Refusal('launched', "the call holds no kernels a launch reads, or no hook")
         return _paired_refusal(
@@ -542,8 +534,8 @@ FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 capability, which a named fused MLP is refused for), each a handoff, so a call outside them runs its
 projections apart even where the fused MLP is named."""
 
-FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
-"""The three products on the template's hooks (`fused_products`)."""
+FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS, rime=True)
+"""The three products on Rime's GEMMs' hooks (`fused_products`), which run nowhere else (`_untaken`)."""
 
 WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
     _ACTIVATION,
@@ -565,7 +557,7 @@ WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
 )
 """What the wide split-epilogue MLP needs to stand in for the projections' own calls."""
 
-WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
+WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS, rime=True)
 """One wide interleaved gate+up product with a narrowed split-epilogue and plain down (`wide_products`)."""
 
 def priced(case: GatedCase) -> str:
@@ -580,11 +572,10 @@ def priced(case: GatedCase) -> str:
     (`projections.bias_hook`). A grouped call is priced as its launch runs it: the rows it gathers, every
     expert's matrices read. The price is shared by every layer of one activation, epilogue form, shape, dtype
     and precision on one target (`_paired_price`). Either way it prefers the fused MLP only where a launch
-    takes the pair (`GatedCase.launch_refusal`): a packed MXFP8 bank's today, Rime's GEMMs taking no pair."""
-    if not case.packed_mx:
-        operands = _price_operands(case)
-        if operands is None or not _paired_price(*operands):
-            return 'apart'
+    takes the pair (`GatedCase.launch_refusal`)."""
+    operands = _price_operands(case)
+    if operands is None or not _paired_price(*operands):
+        return 'apart'
     return 'fused' if case.launch_refusal() is None else 'apart'
 
 
@@ -781,8 +772,7 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                  scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                 prologue: Hook | None = None, adapted: bool = False,
-                 packed_mx: bool = False) -> GatedCase:
+                 prologue: Hook | None = None, adapted: bool = False) -> GatedCase:
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
     or stacked `[layers, experts, ...]` with `layer`, None where unavailable; the down's None where it is a
@@ -814,7 +804,7 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         gather=_shape_struct(gather, jnp.int32),
         scatter=_shape_struct(scatter, jnp.int32),
         layer=None if layer is None else jax.ShapeDtypeStruct((), jnp.int32),
-        unclamped_swiglu=gated == ("swiglu", None), adapted=adapted, packed_mx=packed_mx,
+        unclamped_swiglu=gated == ("swiglu", None), adapted=adapted,
         prologue=None if prologue is None else Hook(prologue.fn, tuple(
             Side(_shape_struct(side.value), side.axes) for side in prologue.sides)))
 
@@ -829,14 +819,13 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
                   gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                   scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
                   layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                  prologue: Hook | None = None, adapted: bool = False,
-                  packed_mx: bool = False) -> bool:
+                  prologue: Hook | None = None, adapted: bool = False) -> bool:
     """Whether a grouped gated expert MLP (`moe.gated_experts`) runs fused on the GEMM template's hooks, as
     `GATED_MLP` selects it (`grouped_case`'s arguments)."""
     return select(GATED_MLP, grouped_case(
         rows, kernels, precision, gated, paired=paired, down_prologue=down_prologue, whole=whole,
         group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer,
-        prologue=prologue, adapted=adapted, packed_mx=packed_mx)).kernel == 'fused'
+        prologue=prologue, adapted=adapted)).kernel == 'fused'
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,

@@ -17,8 +17,8 @@ from dew.nn import precision
 from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
 from dew.nn.kernels import gemm, gemm_words
 from dew.nn.kernels.formats import TERNARY_GROUP, TernaryWeights, scale_factor, ternary_code_value
-from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored
+from dew.nn.sharding import launched_whole
 
 TERNARY_WEIGHT_ROW = "ledger 1464"
 

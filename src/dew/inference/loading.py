@@ -23,7 +23,7 @@ from dew._cache import persist_compilations
 from dew.batch import Variables
 from dew.checkpoints import PYTHON_RUN, RUN_FILE
 from dew.inference.images import TextToImage
-from dew.inference.tasks import BlockGeneration, MaskedGeneration, TextGeneration
+from dew.inference.tasks import BlockGeneration, MaskedGeneration, TextGeneration, pinned_kernels
 from dew.interop.source_options import SourceOptions
 from dew.nn.numerics import Numerics
 from dew.objectives.base import SavedTask
@@ -170,9 +170,9 @@ def _from_saved(run: SavedRun, *, mesh: MeshSpec | Mesh | None, layout: Layout |
     if task is None:
         raise TypeError(f"a run of {run.objective.__name__} loads as no task: its class declares no "
                         "`saved_task`")
-    loaded = task.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype)
-    # A Dew task traces in the attention form its run trained in (`SavedRun.formed`).
-    return run.formed(loaded)
+    # A Dew task loads and traces in the form its run trained in (`SavedRun.formed`).
+    return run.formed(lambda: task.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
+                                              param_dtype=param_dtype))
 
 
 def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | None,
@@ -199,8 +199,9 @@ def _from_source(source: str, *, mesh: MeshSpec | Mesh | None, layout: Layout | 
         # their runs stack as its decode's scan reads them (`staged_owned`).
         # (Public bundle.pipeline borrows weights; packing here may relinquish the unpacked device
         # buffers without invalidating a caller's tree.)
-        loaded = replace(loaded, variables=staged_owned(loaded.model, packed_owned(loaded.model,
-                                                                                    loaded.variables)))
+        with pinned_kernels(loaded.kernels):
+            loaded = replace(loaded, variables=staged_owned(
+                loaded.model, packed_owned(loaded.model, loaded.variables)))
     return loaded.pipeline()
 
 

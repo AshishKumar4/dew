@@ -390,9 +390,10 @@ class Coordinates:
 
 
 SCAN_BLOCKS = 64
-"""How many blocks a running sum or maximum along a token axis cuts the axis into (`prefix_sum`): its scans
-run inside each block, so a mesh that splits the axis into up to this many shards keeps every scan on one
-shard, and the blocks' carries are one reduction over the blocks before each."""
+"""How many blocks a running sum or maximum along a token axis cuts the axis into (`prefix_sum`), one a slot
+where it has fewer: its scans run inside each block, so a mesh that splits the axis into up to this many
+shards keeps every scan on one shard, and the blocks' carries are one reduction over the blocks before
+each."""
 
 
 def prefix_sum(x, axis: int = 1, *, dtype=None, xp=jnp):
@@ -465,7 +466,8 @@ def _local_blocked_scan(moved, blocks: int, scan, reduce, combine, identity):
 
 
 def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
-    """`scan` along `axis` of `x` cut into `SCAN_BLOCKS` blocks, each block's scan combined with the
+    """`scan` along `axis` of `x` cut into `SCAN_BLOCKS` blocks (one a slot of a shorter axis, so a decoding
+    step's one token scans itself), each block's scan combined with the
     `reduce` of the blocks' totals before it, the axis padded with `identity` to whole blocks. Where an
     Explicit mesh axis splits the scanned axis, each shard scans its own slice in local blocks and
     carries the preceding shards' totals across the split axes (`shard_map`), so any shard count and
@@ -482,7 +484,7 @@ def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
         if entry is not jax.sharding.PartitionSpec.UNCONSTRAINED:
             seq_axes = tuple(name for name in mesh_axes(entry) if name in explicit)
     if not seq_axes:
-        joined = _local_blocked_scan(moved, SCAN_BLOCKS, scan, reduce, combine, identity)
+        joined = _local_blocked_scan(moved, min(SCAN_BLOCKS, length), scan, reduce, combine, identity)
         return jnp.moveaxis(joined, -1, axis)
     assert placed is not None
     shards = math.prod(placed.mesh.shape[name] for name in seq_axes)

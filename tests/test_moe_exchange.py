@@ -1180,8 +1180,10 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
 
 def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:
     """Verify compiled 4x B300 (`sm103`) HLO for the FP32-residual MoVA model switches its `ragged-all-to-all`
-    from `f32` to `u8` without inflating temp bytes, and that explicit `wire='mxfp8'` with `wire_dtype=None`
-    preserves FP32 row quantization even when `output_dtype=bfloat16`."""
+    from `f32` to `u8`, moving fewer bytes (its results' `HloInstruction.buffers`), and that explicit
+    `wire='mxfp8'` with `wire_dtype=None` preserves FP32 row quantization even when `output_dtype=bfloat16`.
+    The step's temp allocation is no measure of the wire at this fixture's size: its peak is a heap of
+    index tuples each aligned to 256 bytes, which the wire's scales add three of."""
     import contextlib
 
     from flax import linen as nn
@@ -1199,17 +1201,17 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
         with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
             exe = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
                 param_specs, prompt_spec).lower().compile()
-        ragged = [inst.element for inst in hlo_instructions(exe).values()
-                  if inst.op == "ragged-all-to-all" and inst.element]
-        return ragged.count("f32"), ragged.count("u8"), exe.memory_analysis().temp_size_in_bytes
+        ragged = [inst for inst in hlo_instructions(exe).values() if inst.op == "ragged-all-to-all"]
+        elements = [inst.element for inst in ragged if inst.element]
+        return elements.count("f32"), elements.count("u8"), sum(sum(inst.buffers) for inst in ragged)
 
-    plain_f32, plain_u8, plain_temp = compile_ragged(wired=False)
-    wired_f32, wired_u8, wired_temp = compile_ragged(wired=True)
+    plain_f32, plain_u8, plain_sent = compile_ragged(wired=False)
+    wired_f32, wired_u8, wired_sent = compile_ragged(wired=True)
     # The fixture keeps the width-48 ExpertMLP unwired (sending FP32), so wiring RoutedValues replaces
     # its FP32 activation ragged-all-to-all with a u8 send while leaving ExpertMLP's f32 sends intact.
     assert plain_u8 == 0 and wired_u8 >= 1, (plain_f32, plain_u8, wired_f32, wired_u8)
     assert wired_f32 < plain_f32, (plain_f32, plain_u8, wired_f32, wired_u8)
-    assert wired_temp <= plain_temp, (wired_temp, plain_temp)
+    assert wired_sent < plain_sent, (wired_sent, plain_sent)
 
     # Explicit `wire='mxfp8'` with `output_dtype=bfloat16` and `wire_dtype=None` keeps FP32 row quantization:
     # at block max 448.0 (unit MXFP8 scale), 1.0625 + 2**-10 rounds to 1.125 in FP32 vs 1.0 via BF16 tie.

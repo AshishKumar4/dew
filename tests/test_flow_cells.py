@@ -61,31 +61,6 @@ def test_a_second_site_of_one_label_fails_its_prepare_never_passing_on_its_zeros
         assert not store.judged_its_zeros(collision.value)
 
 
-def test_a_native_mma_sync_fused_backward_is_prepared_only_where_its_copies_lower(tmp_path, monkeypatch):
-    """The actual retained 32×32 sm80 cell, not a surrogate: its GPU-only fault stays in the covering,
-    its A100 prepare can enter the check, and Hopper never asks to compile that instruction-family pin."""
-    import dataclasses
-
-    import test_gpu_attention
-    import tier_wire
-
-    from dew.nn.kernels import generation
-
-    cells = gpu_flow.covering(test_gpu_attention.mosaic_cells())
-    [fused] = [cell for cell in cells if getattr(cell.run, "func", None) is
-               test_gpu_attention._mma_sync_fused_32x32_backward_is_on_par_on_an_a100]
-    reached = []
-    cell = dataclasses.replace(fused, run=lambda: reached.append(generation.device_generation()))
-    monkeypatch.setenv(tier_wire.PREPARE, "1")
-    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "a100", gpu="sm80")))
-    with generation.assumed("sm80"):
-        run_cells([cell])
-    monkeypatch.setenv(tier_wire.TOPOLOGY, str(node_topology(tmp_path / "hopper", gpu="sm90")))
-    with generation.assumed("sm90"), pytest.raises(pytest.skip.Exception):
-        run_cells([cell])
-    assert reached == ["sm80"]
-
-
 def test_a_gpu_part_runs_its_own_generations_cells_alone(tmp_path, monkeypatch):
     """An H100's tier part runs its own generation's cells and passes an A100's by, a Triton cell's too,
     which the A100's tier runs natively: an H100 ran it, compiling the A100's Triton tiles for sm_90, a

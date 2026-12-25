@@ -73,6 +73,8 @@ from dew.distributed.host import frozen_as_stored
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
 from dew.nn.backbones.layer_names import (
+    DEPTHS,
+    LAYERS,
     Deferred,
     RunCut,
     cut_runs,
@@ -112,7 +114,6 @@ from dew.nn.kept_slices import ExpertBank, Kept, StackedLeaf, with_slices
 from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
-from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
 from dew.nn.protocols import (
@@ -137,7 +138,7 @@ from dew.nn.protocols import (
     ProjectionGroup,
     StagedStacks,
 )
-from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, stored_paths
+from dew.nn.sharding import LOW_RANK_FACTORS, declared, factor_axes, launched_whole, stored_paths
 from dew.quantization import (
     QUANTIZATION,
     InputQuantization,
@@ -903,6 +904,11 @@ def _updated(kernel: jax.Array, a: jax.Array, b: jax.Array, scale: float) -> jax
     return (kernel.astype(dtype) + scale * delta).astype(kernel.dtype)
 
 
+_RUN_ALIKE = {"scanned_like": LAYERS, "depth_like": DEPTHS}
+"""The methods by which a decoder asks what a layer or a prediction depth runs as, each by the prefix of the
+modules it asks of (`CausalTransformer`)."""
+
+
 def _targets_under(targets: Mapping[Path, Target], path: Path) -> bool:
     """Whether a target lies at or under the module `path`, a scanned run standing for each layer it
     runs (`_target_at`)."""
@@ -1077,11 +1083,12 @@ class _Branch:
     def __call__(self, next_fun, args, kwargs, context):
         module = context.module
         root = self.root
-        if context.method_name == "scanned_like":
+        if (prefix := _RUN_ALIKE.get(context.method_name)) is not None:
             # A layer runs as its stack says, and apart from layers whose factors or scales differ from its
-            # own (`CausalTransformer.scanned_like`): a scanned run stacks one factor pair over its layers.
+            # own (`CausalTransformer.scanned_like`): a scanned run stacks one factor pair over its layers. So
+            # does a prediction depth (`CausalTransformer.depth_like`).
             index = args[0] if args else kwargs["index"]
-            layer = (*root, *module.path, f"layers_{index}")
+            layer = (*root, *module.path, f"{prefix}{index}")
             own = tuple(sorted((path[len(layer):], target, self.bound.scales.get(path))
                                for path, target in self.targets.items() if path[:len(layer)] == layer))
             sliced = tuple(sorted((path[len(layer):], experts) for path, experts in self._sliced.items()
@@ -1517,14 +1524,15 @@ class _View:
             return ()
         stages = stage_count(dict(shapes).get("params", {}))
         bases = self.model.stage_sites(_bare(shapes), stages)
-        # The adapted model's runs, its own `apply` running it under its interceptor (`_view_of`).
-        runs = {(site.root, site.namespace): site.view for site in adapted.stage_sites(shapes, stages)}
+        # The adapted model's runs, its own `apply` running it under its interceptor (`read_over`).
+        runs = {(site.root, site.namespace, site.view.prefixes): site.view
+                for site in adapted.stage_sites(shapes, stages)}
         cuts = []
         for site in bases:
             node = shapes
             for key in (*site.root, "params", *site.namespace):
                 node = node.get(key, {})
-            ours = runs.get((site.root, site.namespace))
+            ours = runs.get((site.root, site.namespace, site.view.prefixes))
             for keys in _stage_keys(site.view, node.get("stages", {})):
                 staged = site.view.staged_layers(keys)
                 theirs = None if ours is None else ours.staged_layers(keys)

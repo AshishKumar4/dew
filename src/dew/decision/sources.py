@@ -166,8 +166,9 @@ class PretrainedDecision(Pretrained):
             found = saved_source(run, Pretrained, run.directory, "from_run").kind
             raise another_kind(found, cls, run.directory, "from_run")
         sized = {} if max_seq_len is None else {"max_seq_len": max_seq_len}
-        return cls.of(run.formed(task.from_saved(run, ema=ema, mesh=mesh, layout=layout, dtype=dtype,
-                                                 param_dtype=param_dtype, on_host=on_host, **sized)))
+        return cls.of(run.formed(lambda: task.from_saved(
+            run, ema=ema, mesh=mesh, layout=layout, dtype=dtype, param_dtype=param_dtype, on_host=on_host,
+            **sized)))
 
     @classmethod
     def of(cls, task: Decide) -> Self:

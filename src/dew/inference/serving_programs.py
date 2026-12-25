@@ -46,6 +46,7 @@ from dew.inference.serving_kernel import (
     Placement,
     PoolPrograms,
     Settling,
+    Shortage,
     Slots,
     admitted_types,
     compiled_for,
@@ -55,7 +56,6 @@ from dew.inference.serving_kernel import (
     filling_program,
     grown_program,
     halt_program,
-    joined,
     lending_program,
     move_program,
     opened,
@@ -169,9 +169,6 @@ class Programs:
         """The step compiling behind the others and what it settles, the seconds it took (`call_ahead`)."""
         self._uncompiled: set[Step] = set()
         """The steps that did not compile behind the others."""
-        self._refused_in: dict[AdmittedSize, int] = {}
-        """The most bytes this process's devices had to give as a compile refused each admitting step for
-        their memory, over any of its pools."""
         self.agreed_ready = False
         """Whether every process held a larger pool's programs ready as the last step agreed
         (`larger_ready`)."""
@@ -330,7 +327,7 @@ class Programs:
         # formats would repeat the server's largest compile (`resident_formats`).
         state = state_shapes(shapes, formats)
         return PoolPrograms(model, shapes_of(weights), formats, state, chosen, step, admitting, {}, {}, set(),
-                            {}, {}, {}, None if self.apart is None else lending_program(formats),
+                            {}, {}, {}, {}, None if self.apart is None else lending_program(formats),
                             compiled_for(halt_program(formats), state[1], state[1].active))
 
     def open(self, model: nn.Module, shapes: Slots, variables: Variables) -> None:
@@ -425,18 +422,17 @@ class Programs:
         of those that admit; whether each kind then states its weights settled (`Settling`). A pool's
         processes compile in turn; so does a server where one of several is refused for the devices'
         memory."""
-        from dew.nn.kernels.templates.compiling import out_of_device_memory
+        from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
         try:
             with compiled_together():
                 several = len(calls) > 1 or self.apart is not None
                 for call in calls if several and not self.pooled else ():
                     step = over.taken(call.placement, call.admission)
-                    if isinstance(step, Dispatched) and call.size not in over.refused:
+                    if (isinstance(step, Dispatched) and call.size not in over.refused
+                            and repr(call.size) not in over.asked):
                         step.lowered(*self._arguments(over, call))
-        except jax.errors.JaxRuntimeError as refused:
-            if not out_of_device_memory(refused.error_code_string, refused.payloads):
-                raise
+        except OutOfDeviceMemory as refused:
             _log.info("a server's steps compile one at a time: %s", str(refused))
         return tuple(kind.stated for kind in self._settling)
 
@@ -451,45 +447,61 @@ class Programs:
             over.movers[name] = compiled_for(program, *arguments)
         return len(moving)
 
-    def _refused(self, over: PoolPrograms, size: AdmittedSize | None, compiling: Callable) -> bool:
-        """Whether `compiling`, a program of `over`'s admitting step of `size`, is refused for the devices'
-        memory: they have no room for that step then (`PoolPrograms.refused`), as for one compiled that does
-        not fit, so a step takes fewer rows. Any other failure raises, as a decoding step's (`size` None)
-        does, or one of a step whose `StepSizes.whole` program compiled."""
-        from dew.nn.kernels.templates.compiling import out_of_device_memory
+    def _refused(self, over: PoolPrograms, size: AdmittedSize | None, compiling: Callable, *, apart: bool
+                 ) -> Shortage:
+        """What this process's devices had to give as `compiling`, a program of `over`'s admitting step of
+        `size`, `apart` on the mesh its prompts prefill on, began, where they refuse it for their memory: they
+        have no room for that step then (`PoolPrograms.refused`), as for one compiled that does not fit, so a
+        step takes fewer rows. No room stated where it compiles (`Shortage.room`). Any other failure raises,
+        as a decoding step's (`size` None) does, or one of a step whose `StepSizes.whole` program compiled."""
+        from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
 
+        if size is None:
+            compiling()
+            return Shortage(apart)
+        room = self._spare(apart=apart)
         try:
             compiling()
-        except jax.errors.JaxRuntimeError as refused:
-            if (size is None or self.sizes.whole in over.admits.get(size, ())
-                    or not out_of_device_memory(refused.error_code_string, refused.payloads)):
+        except OutOfDeviceMemory as refused:
+            if self.sizes.whole in over.admits.get(size, ()):
                 raise
             _log.info("a server admits no %s: %s", size, str(refused))
-            over.refused[size] = self._refused_in[size] = max(self._spare(), self._refused_in.get(size, 0))
-            return True
-        return False
+            return Shortage(apart, room)
+        return Shortage(apart)
 
     def _compiled_in_turn(self, over: PoolPrograms, call: Call) -> None:
         """Compile what `call` runs over `over` (`_programs`), the processes of a pool agreeing after each
         program how it went, before any compiles the next: where one's devices refused a program of an
         admitting step, every process has the step refused and holds that program no more (row 19898: the
         others kept it, and compiled on alone), and where one's compile failed otherwise every process raises.
-        A refusal by a process's peer alone waits for no room of its own (`refuses`)."""
+        Of a step asked for again (`PoolPrograms.asked`) they agree first that the room it was asked for in
+        is there on each still, where it is not leaving it refused with no compile: a compile takes votes of
+        its own, which one that skipped it cast none of while the rest waited there (row 20020)."""
         size = call.size
-        for compiling, dropped in self._programs(over, call):
-            refused, said = self.agreed(
-                "a program of a step", functools.partial(self._refused, over, size, compiling), bool)
+        then = None if size is None else over.asked.pop(repr(size), None)
+        if size is not None and then is not None:
+            _, gone = self.agreed("a refused step's room", functools.partial(self._spare, apart=then.apart),
+                                  then.lasts)
+            if any(gone):
+                over.refused[size] = then
+                return
+        for compiling, dropped, apart in self._programs(over, call):
+            here, said = self.agreed("a program of a step", functools.partial(
+                self._refused, over, size, compiling, apart=apart), lambda here: here.room is not None)
             if size is not None and any(said):
-                over.refused.setdefault(size, 0)
-                over.placed.pop(size, None)
-                if not refused:
+                if here.room is None:
                     dropped()
+                elif then is not None and then.apart == apart and then.room is not None:
+                    here = here._replace(room=max(then.room, here.room))
+                over.refused[size] = here
+                over.placed.pop(size, None)
                 return
 
-    def _programs(self, over: PoolPrograms, call: Call) -> Iterator[tuple[Callable, Callable]]:
+    def _programs(self, over: PoolPrograms, call: Call) -> Iterator[tuple[Callable, Callable, bool]]:
         """What `call` runs over `over` in the order it runs them, each as what compiles it where it is not
-        yet and what lets go of it compiled: of an admission whose pieces prefill on a mesh of their own, what
-        lends that mesh the rows they go on from and the prefill; then the step."""
+        yet, what lets go of it compiled, and whether it runs on a prefill mesh: of an admission whose pieces
+        prefill on one of their own, what lends that mesh the rows they go on from and the prefill; then the
+        step."""
         size, admission = call.size, call.admission
         if size is not None and admission is not None and (apart := self.apart) is not None:
             if size.piece.continues:
@@ -497,10 +509,11 @@ class Programs:
                 assert lent is not None
                 lending = functools.partial(lent.executable, *self._lending(size, admission), *over.state,
                                             admission.slots, admission.tables)
-                yield lending, lambda: lent.forgotten(lending())
+                yield lending, lambda: lent.forgotten(lending()), False
             prefill = self._prefill(size, admission)
-            yield functools.partial(apart.prepared, *prefill), functools.partial(apart.dropped, *prefill)
-        yield functools.partial(self.compiled, over, call), functools.partial(self._let_go, over, call)
+            yield (functools.partial(apart.prepared, *prefill),
+                   functools.partial(apart.dropped, *prefill), True)
+        yield functools.partial(self.compiled, over, call), functools.partial(self._let_go, over, call), False
 
     def compiled(self, over: PoolPrograms, call: Call) -> jax.stages.Compiled | None:
         """The executable `over`'s step of `call` runs, compiled where it is not yet; None for the step whose
@@ -632,7 +645,7 @@ class Programs:
             held.shape, carried.active.sharding, lambda part: held[part]))
 
     def _compiled_over(self, part: int, calls: Iterable[Call], smaller: Mapping[int, PoolPrograms],
-                       refused: Mapping[AdmittedSize, int]) -> PoolPrograms:
+                       refused: Mapping[AdmittedSize, Shortage]) -> PoolPrograms:
         """What the server runs over a pool of `part` pages a group, compiled for `calls`, its movers and the
         move onto it from each of the `smaller` sizes, by a group's pages, so a pool that grows to it compiles
         nothing; none of the steps `refused` over a smaller pool, which no device has room for over this one,
@@ -656,7 +669,7 @@ class Programs:
         move, _ = self.agreed("a pool's move", functools.partial(
             compiled_for, grown_program(over.formats), over.model, over.weights, self.pad_id, self.slots,
             self.sizes.capacity, self.rows.placement.plan, self.prng, self.types, self.groups,
-            joined(*held.state)), lambda _: None)
+            *held.state), lambda _: None)
         return move
 
     def prepare(self, sizes: Mapping[AdmittedSize, Iterable[Held]]) -> None:
@@ -729,8 +742,10 @@ class Programs:
         with self.context():
             call = self._call(size, self.sizes.whole)
             assert call.admission is not None
-            if any(self._refused(over, size, compiling) for compiling, _ in self._programs(over, call)):
-                return None
+            for compiling, _, apart in self._programs(over, call):
+                if (here := self._refused(over, size, compiling, apart=apart)).room is not None:
+                    over.refused[size] = here
+                    return None
             if self.apart is not None:
                 terms.append(placed_after(*self.apart.prepared(*self._prefill(size, call.admission))))
             step, admission = self.compiled(over, call), self._seating(call)
@@ -782,32 +797,44 @@ class Programs:
             with self.context():
                 self._compiled_in_turn(self.over, self._call(size, whole))
 
-    def _spare(self) -> int:
-        """The bytes this process's devices have to give now, the least of any (`least_spare`)."""
-        lie = (*(() if self.apart is None else (self.apart.whole,)), self.landing)
-        return least_spare([device for lies in lie for device in lies.addressable_devices])
+    def _spare(self, *, apart: bool) -> int:
+        """The bytes this process's devices have to give now, the least of any (`least_spare`), those of the
+        mesh the prompts prefill on where `apart`."""
+        lies = self.apart.whole if apart and self.apart is not None else self.landing
+        return least_spare(list(lies.addressable_devices))
 
     def refuses(self) -> dict[str, bool]:
         """The admitting steps a compile refused for these devices' memory (`PoolPrograms.refused`), by name:
-        each whether they have no more to give now than the most they had as one was refused it, so what comes
-        and goes with a step's own arrays asks for none again (`_asked_again`)."""
+        each whether those of the mesh that refused it have no more to give now than the most they had then,
+        so what comes and goes with a step's own arrays asks for none again (`_asked_again`). The other
+        mesh's say nothing of it: with less to give, they kept a prefill refused on a mesh whose room had
+        come (row 20035)."""
         refused = list(self.over.refused.items())
-        spare = self._spare() if refused else 0
-        return {repr(size): spare <= then for size, then in refused}
+        spare = {apart: self._spare(apart=apart) for apart in {held.apart for _, held in refused}}
+        return {repr(size): held.lasts(spare[held.apart]) for size, held in refused}
 
     def _asked_again(self, said: Sequence[Mapping]) -> None:
         """Forget each admitting step some process `said` it was refused, once every one that was has more to
         give than then, every process alike: a server that began beside a trainer's arrays admits as many
         rows as any once they are gone. What the others compiled of it goes too, so they compile a pool's
-        program together (row 19433)."""
+        program together (row 19433). None while a step compiles behind the others on some process: each
+        holds what that one is refused as its own thread ends, so one that forgot it sooner than a peer held
+        it would then ask alone. Its compile waits for prompts that take it, by when that room may be gone:
+        it then compiles none, and is asked for again as the room comes back (`_compiled_in_turn`)."""
+        if any(held["calls_behind"] for held in said):
+            return
         named = {name for held in said for name in held["refuses"]}
-        still = {name for held in said for name, kept in held["refuses"].items() if kept}
-        for size in {*self.over.refused, *self.over.admits} if named - still else ():
-            if repr(size) in named - still:
-                self.over.refused.pop(size, None)
-                self.over.placed.pop(size, None)
-                for held in list(self.over.admits.get(size, ())):
-                    self._dropped(self.over, size, held)
+        again = named - {name for held in said for name, kept in held["refuses"].items() if kept}
+        over = self.over
+        held = {repr(size): size for size in (*over.refused, *over.admits)} if again else {}
+        for name in again:
+            size = held.get(name)
+            over.asked[name] = Shortage(apart=False) if size is None else over.refused.pop(
+                size, Shortage(apart=False))
+            if size is not None:
+                over.placed.pop(size, None)
+                for compiled in list(over.admits.get(size, ())):
+                    self._dropped(over, size, compiled)
 
     def _known(self, candidates: Iterable[AdmittedSize]) -> dict[AdmittedSize, list[Fit]] | None:
         """What room the devices have now for the admissions compiled, or refused as they compiled, of the
@@ -887,7 +914,7 @@ class Programs:
         runs in or of one that paid for its compile, and the decoding step that holds any."""
         return [*self.calls.values(), self.decoding_call(self.sizes.whole)]
 
-    def _judged_alike(self) -> tuple[list[AdmittedSize], dict[AdmittedSize, int]]:
+    def _judged_alike(self) -> tuple[list[AdmittedSize], dict[AdmittedSize, Shortage]]:
         """The admissions every process has judged over the pool it has (`terms`), in one order on each, and
         those each has refused there, with the room its own devices had: what a larger pool compiles, and does
         not. What compiles behind the steps comes to a process as it will, so no two hold the same of either

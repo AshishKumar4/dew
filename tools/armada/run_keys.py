@@ -1,6 +1,6 @@
 """The inputs, keys and records of a test run (ci.py's): what a row's key is made of (`Reading`,
 `cache_key`, `inputs`, the host's class), the record a green run writes and main's name for it (`record`,
-`baselined`, `result_pointer`), and a check-1 site's marks and artifacts (`sites`, `site_inputs`). Loaded
+`result_pointer`), and a check-1 site's marks and artifacts (`sites`, `site_inputs`). Loaded
 by ci.py by its path, as its neighbours are; it loads the neighbours these read (session.py, records.py and
 the rest), which ci.py takes from it: one module of each serves both files, so a test that patches one
 patches every caller's."""
@@ -45,15 +45,12 @@ session, records, followed, digests, grading, costs, cuts, rows = (
     loaded(HERE / f"{name}.py")
     for name in ("session", "records", "followed", "digests", "grading", "costs", "cuts", "rows"))
 invocation = session.invocation
-(store, record_key, green_key, main_key, baseline_key, Unread, UNREAD, epoch, begun, recorded, written,
+(store, record_key, green_key, main_key, Unread, UNREAD, epoch, begun, recorded, written,
  red_key, revoked) = (
-    records.store, records.record_key, records.green_key, records.main_key, records.baseline_key,
+    records.store, records.record_key, records.green_key, records.main_key,
     records.Unread, records.UNREAD, records.epoch, records.begun, records.recorded, records.written,
     records.red_key, records.revoked)
 parsed_row, cut_of, units = rows.parsed_row, rows.cut_of, digests.units
-prepares = loaded(HERE / "prepares.py")
-VARIED = rows.VARIED
-
 
 
 COLLECT = "collect"
@@ -71,25 +68,22 @@ class Reading:
     parts: dict[str, bytes] = dataclasses.field(default_factory=dict)
     modules: dict[str, dict[str, bytes] | bytes] = dataclasses.field(default_factory=dict)
     durations: dict[str, dict[str, float]] | None = None
-    cuts: dict[tuple[str, int, bool], list[list[str]]] = dataclasses.field(default_factory=dict)
+    cuts: dict[tuple[str, int], list[list[str]]] = dataclasses.field(default_factory=dict)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     making: dict[tuple[str, str], threading.Lock] = dataclasses.field(default_factory=dict)
     """Each part's and module's own lock (`once`), made under `lock`."""
 
-    def cut(self, name: str, count: int, *, evenly: bool = False) -> list[list[str]]:
-        """File `name`'s tests cut into `count` groups (`members`), a dry prepare's by their count where
-        `evenly` (prepares.py's `prepared_cut`), the record parted by file once a reading and each cut once
-        (train 662's plan: 3,620 group keys each parsed the record, a minute of two)."""
+    def cut(self, name: str, count: int) -> list[list[str]]:
+        """File `name`'s tests cut into `count` groups (`members`), the record parted by file once a reading
+        and each cut once (a plan's 3,620 group keys each parsed the record, a minute of two)."""
         # Under the lock: the plan's threads share a reading (train 679: a half-parted record cut empty).
         with self.lock:
             if self.durations is None:
                 self.durations = parted_record(session.cut_record())
-            if (name, count, evenly) not in self.cuts:
+            if (name, count) not in self.cuts:
                 own = own_tests(name, self.durations.get(name, {}))
-                self.cuts[(name, count, evenly)] = (
-                    prepares.prepared_cut(list(own), count) if evenly
-                    else session.planned(name, list(own), list(own.values()), count))
-            return self.cuts[(name, count, evenly)]
+                self.cuts[(name, count)] = session.planned(name, list(own), list(own.values()), count)
+            return self.cuts[(name, count)]
 
     def named(self, name: str) -> list[str]:
         """Every test of file `name` the cut's record names (`cut`), whatever group holds it."""
@@ -180,11 +174,8 @@ def key_parts(name: str, split: str, depends: list[str], reading: Reading | None
         # And every test its record names for the file: one it drops joins a group by the collection alone
         # (`session.kept`), a group whose own tests, and key, stood (review: its row reused, the test unrun).
         cut = cut_of(split)
-        evenly = prepares.prepared_group(split, VARIED)
-        # Measured dry-prepare cuts encode the complete collected variant digest and its slice.
-        held = ([members(name, cut, reading, evenly=evenly), reading.named(name)]
-                if cut and not (evenly and cut.startswith("p")) else [])
-        parts.append(("group", split.encode() + (json.dumps(held).encode() if cut else b"")))
+        held = json.dumps([members(name, cut, reading), reading.named(name)]).encode() if cut else b""
+        parts.append(("group", split.encode() + held))
     return parts
 
 
@@ -336,7 +327,7 @@ def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[st
 
 
 SHARED_PARTS: dict[str, dict[str, str]] = {}
-"""What every row's run shares (ci.py's `shared`, `lane_inputs`, `prepare_shared`), by its hash: its parts'
+"""What every row's run shares (ci.py's `shared`, `lane_inputs`), by its hash: its parts'
 digests (`part_digests`), which a record keeps beside its own (`record`) for a lookup that finds no run on
 these shared inputs to name the part that changed."""
 
@@ -380,67 +371,6 @@ def head_commit() -> str | None:
     return (found.stdout.strip() or None) if found.returncode == 0 else None
 
 
-BASELINES = "DEW_BASELINES"
-"""The commit a task's run with its records off (`ci.RECORDS`) writes its green dry prepares' baselines
-of (`baselines`), named only by the land queue's stale-row pass (ops queue/land.sh, suspect.sh
---baselines), which runs on the very commit CI graded the rows CI left unrun, so a train that publishes
-has its baseline whole: its stale rows wrote none (row 13049). A suspect's comparisons name none, and read
-baselines alone: one written between two of their lookups would grade the same omission two ways.
-Written only where it is this checkout's commit, keyed by it; the rows are graded against the mainline as
-ever (`records.MAINLINE`)."""
-
-
-def baselines_asked() -> bool:
-    """Whether this run is told to write its commit's baselines with its records off (`BASELINES`)."""
-    return (given := os.environ.get(BASELINES)) is not None and given == head_commit()
-
-
-def baselines(python: str, rows: list[dict], held: str) -> set[str]:
-    """Rows whose required baseline could not be sealed into the task's durable result outbox."""
-    return {r["name"] for r in rows if not baselined(python, r["name"], held, r)}
-
-
-def due(ran: Mapping) -> bool:
-    """Whether this green dry prepare owes its commit a baseline."""
-    return ran.get("exitCode") == 0 and "unprepared" in ran
-
-
-def baseline_target(python: str, place: str, held: str = "__worker__") -> str:
-    """An assignment's expected shared name, with its worker CPU class supplied at verified completion."""
-    commit = head_commit()
-    if commit is None:
-        raise ValueError("a required prepare needs its submitted commit")
-    return baseline_key(commit, python, place, held)
-
-
-def has_prepare_baseline(python: str, place: str, held: str, row: dict, token: str, *,
-                         until: float | None = None) -> bool:
-    """A reused prepare can consume this commit's own baseline; it cannot establish one."""
-    commit = head_commit()
-    if commit is None:  # no commit baseline is required outside a checkout
-        return True
-    if not isinstance(row.get("unprepared"), list):
-        return False
-    try:
-        baseline = recorded(baseline_key(commit, python, place, held), token, until=until)
-    except ValueError:  # a malformed baseline establishes no cells
-        return False
-    return (isinstance(baseline, dict) and baseline.get("unprepared") == row["unprepared"]
-            and baseline.get("unprepared_cells") == row.get("unprepared_cells"))
-
-
-def baselined(python: str, place: str, held: str, ran: dict, *, green: str | None = None) -> bool:
-    """Attach the publication request to the actual result row; its cells already travel in the durable outbox."""
-    if not due(ran) or head_commit() is None or "cached" in ran:
-        return True
-    owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
-    if not owned or owned != os.environ.get("DEW_XLA_CACHE_URL"):
-        return False
-    ran["prepare_publication"] = {"key": baseline_target(python, place, held),
-                                  **({"green": green} if green is not None else {})}
-    return True
-
-
 def result_pointer(row_: dict, held: str, key: str, *, retry: bytes | None = None) -> None:
     """The existing result outbox, rather than a best-effort worker PUT, owns pointer publication."""
     if os.environ.get("DEW_PUBLISH_RESULT_POINTERS") == "1":
@@ -480,13 +410,12 @@ def own_tests(name: str, tests: dict[str, float]) -> dict[str, float]:
     return session.own(session.standing(name, tests), sites(name))
 
 
-def members(name: str, split: str, reading: Reading | None = None, *, evenly: bool = False) -> list[str]:
+def members(name: str, split: str, reading: Reading | None = None) -> list[str]:
     """The node ids split.py cuts into group `split` ("G/N") of test file `name`'s recorded tests but its
     sites' (`own_tests`), once a reading (`Reading.cut`): as the task's groups are cut, by their record's
-    seconds (`session.cut_record`: a GPU tier's, its GPUs'), a dry prepare's by their count where `evenly`
-    (`invocation.SPLIT_EVENLY`), so a row stands for no other cut's group."""
+    seconds (`session.cut_record`: a GPU tier's, its GPUs'), so a row stands for no other cut's group."""
     index, count = (int(part) for part in split.split("/"))
-    return (Reading() if reading is None else reading).cut(name, count, evenly=evenly)[index - 1]
+    return (Reading() if reading is None else reading).cut(name, count)[index - 1]
 
 
 SITE_MARK = re.compile(r"\bmark\.(?:" + "|".join(invocation.SHARDS) + r")\b")
@@ -698,13 +627,7 @@ def _site_judge(python: str, row_name: str) -> str:
     return rows.row(python, name, test.partition("[")[0] if drawn_cell(test, [name]) else test)
 
 
-def revocation_targets(
-    python: str,
-    entry: Mapping[str, object],
-    common: str,
-    *,
-    prepare_common: str | None = None,
-) -> dict[str, list[str]]:
+def revocation_targets(python: str, entry: Mapping[str, object], common: str) -> dict[str, list[str]]:
     """Controller-authorized epoch key templates (with `__worker__` placeholder) keyed by verdict row name.
 
     Shared by the trainci planner and recorder so every red row can only request outbox revocation of its own
@@ -725,10 +648,6 @@ def revocation_targets(
                 row_name = item.get("name")
                 if isinstance(row_name, str):
                     row_names.append(row_name)
-    if any(t.startswith(prepares.TOKEN) for t in tokens):
-        if not prepare_common or not row_names:
-            return {}
-        return {r: [records.epoch_key(python, r, "__worker__", prepare_common)] for r in row_names}
     split = str(entry.get("split") or "")
     if ".draws-" in split:
         if len(tokens) != 1:
@@ -888,21 +807,20 @@ def _installed(venv: Path) -> dict[str, list[str]]:
 
 
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
-           opened: set[str] | None = None, unkeyed: Container[str] = (),
-           changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-           until: float | None = None, *, reds: Reds,
-           held_class: str | None = None) -> set[str]:
+           opened: set[str] | None = None, changed: Collection[str] = (),
+           began_in: Mapping[str, str | None] | None = None, until: float | None = None, *, reds: Reds,
+           held_class: str | None = None) -> None:
     """`_record`, its rows' keys made on this commit's table of module units where one is kept, the table
     kept again where they digested more (`digest_table`)."""
     token = os.environ.get("DEW_XLA_CACHE_TOKEN")
     if not token or "DEW_XLA_CACHE_URL" not in os.environ:
         if os.environ.get(RAN):
-            left_ran(python, rows, log, common, opened, unkeyed, changed)
-        return {r["name"] for r in rows if due(r) and head_commit() is not None}
+            left_ran(python, rows, log, common, opened, changed)
+        return
     kept = digest_table(token, until)
     try:
-        return _record(python, rows, log, common, network, opened, unkeyed, changed, began_in, until,
-                       reds=reds, held_class=held_class)
+        _record(python, rows, log, common, network, opened, changed, began_in, until, token=token, reds=reds,
+                held_class=held_class)
     finally:
         kept()
 
@@ -913,7 +831,7 @@ leaves what each green row of it ran on (`left_ran`)."""
 
 
 def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[str] | None,
-             unkeyed: Container[str], changed: Collection[str]) -> None:
+             changed: Collection[str]) -> None:
     """Leave in `RAN`, a file a row, what each green row's run read, by which a task of this commit that holds
     the cache's token records it (`keep`): each input its key would name, what this host finds of those no
     other can (`HOSTS`), and of the rest a digest a kind (`beside_code`), as a run on other packages or files
@@ -927,7 +845,7 @@ def left_ran(python: str, rows: list[dict], log: Path, common: str, opened: set[
     for row_ in (each for each in rows if each["exitCode"] == 0):
         file = grading.owning(parsed_row(row_["name"])[1])
         run = run_of(python, row_, row_["name"], executed, opened, changed)
-        if file in unkeyed or run.ran["depends"] is None:
+        if run.ran["depends"] is None:
             continue
         stated = {path: reading.part(path).hex() for path in run.ran["depends"] if path.startswith(HOSTS)}
         into.mkdir(parents=True, exist_ok=True)
@@ -1017,8 +935,8 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
     whether the store took it."""
     ran, parts, green = run.ran, run.parts, row_["exitCode"] == 0
     stated = (run.why or None) if key is None and green else None
-    # A pending publication or outbox revocation belongs to this execution, not to a reusable stored row.
-    kept_row = {k: v for k, v in row_.items() if k not in ("prepare_publication", "pending_revocations")}
+    # A pending outbox revocation belongs to this execution, not to a reusable stored row.
+    kept_row = {k: v for k, v in row_.items() if k != "pending_revocations"}
     body = json.dumps({"key": key, "why": stated,
                        "depends": ran["depends"], "row": kept_row, "reads": ran["reads"],
                        "parts": run.digests,
@@ -1039,7 +957,6 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
 
 
 MIRRORED = (
-    "tools/armada/prepares.py",
     "tools/armada/eligibility.py::pytest_collection_finish",
     "tools/armada/eligibility.py::pytest_sessionfinish",
     "tools/armada/eligibility.py::_write",
@@ -1054,11 +971,9 @@ MIRRORED = (
 outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result-cache rebuild."""
 
 
-def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
-            opened: set[str] | None = None, unkeyed: Container[str] = (),
-            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
-            until: float | None = None, *, reds: Reds,
-            held_class: str | None = None) -> set[str]:
+def _record(python: str, rows: list[dict], log: Path, common: str, network: bool, opened: set[str] | None,
+            changed: Collection[str], began_in: Mapping[str, str | None] | None, until: float | None, *,
+            token: str, reds: Reds, held_class: str | None) -> None:
     """Keep each row a task ran with the files its tests executed and read, every data file the task's
     processes opened (`opened`, the task's watch: None where it was blind, and no row keeps a key), where
     they read the backend and its peak memory on a GPU and its children's pools: `gpu_tier` reads the
@@ -1069,19 +984,11 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     (`site_inputs`). A row whose key keeps no inputs keeps what its run read (`read`, reach.py's). A green
     row is written only within the epoch it began in (`began_in`, `epochs_of`): one a red run rotated while
     it ran is an older verdict, and is kept nowhere (row 12180). Every green row's read and write within
-    `until` where one is given (a dry prepare's task's shared budget, row 13014), a write past it not made;
+    `until` where one is given, a write past it not made;
     each red row's epoch ended first, whatever the time, on each class it revokes (`reds`, `revokers`), and
     `Unread` raised where the Worker took a red's revocation nowhere; then what each red ran on sealed
-    (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made.
-    Returns the green rows whose baseline the store did not take (`baselined`), which stand stale
-    (`unbaselined`)."""
-    token = os.environ.get("DEW_XLA_CACHE_TOKEN")
-    if not token or "DEW_XLA_CACHE_URL" not in os.environ:
-        return set()
-    # Each green dry prepare's baseline first, whatever of its admission to reuse below (record, key,
-    # epoch): a prepare's main pointer cannot precede its required baseline.
+    (`sealed`) and kept by its epochs (`kept_evidence`), before any other record is made."""
     held = device_class(network) if held_class is None else held_class
-    unnamed = baselines(python, rows, held)
     # Before any input is read: one a red cannot read never leaves an earlier green standing.
     ended = [revokers(python, row_, *reds[row_["name"]], common, token) if row_["exitCode"] != 0 else {}
              for row_ in rows]
@@ -1104,22 +1011,18 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         run = runs.get(row_["name"]) or run_of(python, row_, row_["name"], executed, opened, changed)
         # A test node's row (`file::test`) keeps its file's record, the one its process's log holds.
         file = grading.owning(parsed_row(row_["name"])[1])
-        ran, why = run.ran, run.why
+        ran = run.ran
         # A check-1 site's map task is never reused (ci.py's `unrun`): its inputs are its judge's, kept among
         # its artifacts, and a record of it is read by none (2026-11-25: ~196,000 a day).
         site = invocation.SITE.fullmatch(parsed_row(row_["name"])[2])
         if site is not None and site["start"] is not None:
             drawn_inputs(python, row_["name"], ran["depends"])
             continue
-        if ran["depends"] is not None and file in unkeyed:
-            why.append("its dry prepare collected otherwise than the durations record (unkeyed)")
         if row_["exitCode"] == 0 and file not in executed:
             continue
         green = row_["exitCode"] == 0 and ran["depends"] is not None
         parts = run.parts
-        # A dry prepare's group of a file whose collection is not its record's (`unkeyed`, split.py) keeps no key:
-        # the plan, which cuts by the record alone, cuts the file otherwise (`prepares.prepared_cut`).
-        key = hashed(common, parts) if green and file not in unkeyed and parts is not None else None
+        key = hashed(common, parts) if green and parts is not None else None
         if began:
             if began[held] == UNREAD:
                 continue
@@ -1127,16 +1030,11 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
         elif (current := epoch_ran_in(python, row_["name"], held, common, token, began_in, until)) is None:
             continue
         body, kept_green = recorded_run(python, row_, run, key, held, common, current, token, until)
-        if key is not None and row_["name"] not in unnamed:
-            if due(row_):
-                if kept_green and not baselined(python, row_["name"], held, row_, green=key):
-                    unnamed.add(row_["name"])
-            elif current not in (None, UNREAD):
-                result_pointer(row_, held, key, retry=None if kept_green else body)
+        if key is not None and current not in (None, UNREAD):
+            result_pointer(row_, held, key, retry=None if kept_green else body)
     if unrevoked:
         # The task fails for it, so its run is tried again, never taken for one whose revocation stands.
         raise Unread(f"no epoch revoked for {', '.join(unrevoked)}: an earlier green of each may stand")
-    return unnamed
 
 
 @dataclasses.dataclass

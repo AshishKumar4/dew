@@ -363,7 +363,8 @@ def checked(environment: Path, paths: list[Path]) -> dict[Path, list[str]]:
     (ROOT / ENVIRONMENTS).mkdir(exist_ok=True)
     diagnostics = pyright_report(ROOT, {"venvPath": str(environment.parent), "venv": environment.name},
                                  [str(path) for path in paths],
-                                 ROOT / ENVIRONMENTS / f"pyright-{environment.name}.json")
+                                 # A file of this process's: shards beside each other check Dew's own alike.
+                                 ROOT / ENVIRONMENTS / f"pyright-{environment.name}-{os.getpid()}.json")
     found: dict[Path, list[str]] = {path: [] for path in paths}
     for diagnostic in diagnostics:
         if diagnostic["severity"] == "error":

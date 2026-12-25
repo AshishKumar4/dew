@@ -18,7 +18,7 @@ transformers' float32 `pow`.
 import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -30,6 +30,8 @@ from dew.registry import from_record
 from .precision import at_least_fp32, rounding_alone
 
 if TYPE_CHECKING:
+    from dew._rime import composites
+
     from .kernels.templates.hooks import Hook
     from .norms import RowNorm
 
@@ -405,8 +407,8 @@ def rotate(x, cos, sin, *, pairs: Literal['half', 'adjacent'] = 'half',
 
 def _turned(first, second, cos, sin, *, kernel: bool) -> tuple[jax.Array, jax.Array]:
     """A pair's halves turned: `first cos - second sin` and `second cos + first sin` (`rotate`), the cosine's
-    products formed before the sine is read, so a kernel's prologue holds fewer tiles at once
-    (`attention_mosaic_registers.prologue_registers`). Outside a kernel's body (`kernel`) each product and
+    products formed before the sine is read, so a kernel's prologue holds fewer tiles at once.
+    Outside a kernel's body (`kernel`) each product and
     sum rounds on its own where a CPU traces it (`precision.rounding_alone`): no fusion contracts a product
     into its sum, so every program rotating the same channels rounds them alike."""
     def written():
@@ -424,7 +426,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
                       span: Literal['leading', 'trailing'] = 'leading', scale: float | None = None,
                       after: float | None = None):
     """An attention call's query or key prologue (`dew.nn.attention.scaled_dot_product_attention`'s
-    `query_prologue`, `key_prologue`: `templates.attention.Hooks.query`'s, `key`'s) of heads `width` wide:
+    `query_prologue`, `key_prologue`: a call's query and key prologues) of heads `width` wide:
     each row normed by `norm` (`dew.nn.norms.RowNorm`, `weight` its stored weight `[width]` beside it, a
     `Kind.WIDTH` side) where given, then rotated as `rotate` rotates it (its halves, its `span`, `scale`
     inside the rotation), then times `after` in the operand's dtype where given (a latent attention's
@@ -433,8 +435,7 @@ def rotation_prologue(cos: jax.Array, sin: jax.Array, width: int, tokens: int, *
     the angles at their own `P` columns, which a kernel holds beside its row tile, not padded to the head's
     width; a row's every head reading its own row's). Plain jnp, so a kernel taking it where it loads its
     operand runs it as written and JAX differentiates it."""
-    from .kernels.templates.attention import Kind
-    from .kernels.templates.hooks import Hook, Side
+    from .kernels.templates.hooks import Hook, Kind, Side
 
     count = cos.shape[-1]
 
@@ -505,24 +506,78 @@ def rotary_pullback(hook: "Hook", *, angles_live: bool = False) -> RotaryPullbac
     return RotaryPullback(fn.count, fn.span, scale, cos, sin)
 
 
-def pullback_without_rotation(operand: jax.Array, hook: "Hook", cotangent: jax.Array
-                              ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """Pull back only the optional pre-rotation `RowNorm` of a `_RotatedRows` `hook` after an attention
-    backward store has already applied the inverse rotation and scale to `cotangent`."""
-    fn = hook.fn
-    assert isinstance(fn, _RotatedRows)
-    dy = cotangent.astype(operand.dtype)
-    if fn.norm is None:
-        return dy, ()
-    weight_vals = tuple(side.value for side in hook.sides[:-2])
-    norm = fn.norm
+class RimePrologued(NamedTuple):
+    """A call's operands and prologues as Rime's launch takes them (`rime_prologues`): its queries and keys,
+    each prologue step the launch computes none of applied before it; the queries' `composites.Prologue`
+    (None where the launch computes no step of theirs), the keys' angles and their pairing and span (the
+    launch rotates the keys at them), the factor the prologues' scales multiply the logits by, and whether
+    the keys reach the launch as given, rotated alone (`keys_as_given`)."""
 
-    def normed(x, *weights):
-        return norm.whole(x, *(w[0] for w in weights)).astype(operand.dtype)
+    query: jax.Array
+    key: jax.Array
+    prologue: "composites.Prologue | None"
+    key_angles: tuple[jax.Array, jax.Array] | None
+    key_rope: tuple[str, str]
+    factor: float
+    keys_as_given: bool
 
-    _, pull = jax.vjp(normed, operand, *weight_vals)
-    dx, *d_weights = pull(dy)
-    return dx, tuple(d_weights)
+
+def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: jax.Array) -> RimePrologued:
+    """A call's query and key prologues as Rime's launch takes them (`attention_rime.attend`). A hook of
+    `rotation_prologue`'s runs in the launch: the queries' norm (its weight, ones for a norm of none, Gemma's
+    offset added to it, its epsilon) and angles as their `composites.Prologue`, the keys normed as their
+    model norms them before it and rotated at their angles as it is launched, the prologues' scales the
+    logits'. A queries' norm the launch's arithmetic does not compute, one weighing rows its cast rounded
+    (`RowNorm.scale_after_cast` in a narrower dtype than fp32), runs before it as the model's eager program
+    runs it (`RowNorm.whole`), its rotation still the launch's; a site of no hook (`NO_HOOK`) is its operand
+    as given, and a hook of another function runs before the launch (`hooks.prologued`)."""
+    from dew._rime import composites
+
+    from .kernels.templates.hooks import prologued
+
+    def weight(fn: _RotatedRows, hook: "Hook") -> jax.Array | None:
+        return hook.sides[0].value[0] if fn.norm is not None and fn.weighted else None
+
+    def angles(fn: _RotatedRows, hook: "Hook") -> tuple[jax.Array, jax.Array] | None:
+        if fn.count <= 0:
+            return None
+        return tuple(side.value[:, :, 0, :fn.count].astype(jnp.float32) for side in hook.sides[-2:])
+
+    def rotated(hook: "Hook") -> _RotatedRows | None:
+        return hook.fn if isinstance(hook.fn, _RotatedRows) else None
+
+    query_fn, key_fn = rotated(query_hook), rotated(key_hook)
+    if query_fn is None:
+        query = prologued(query, query_hook.fn, query_hook.sides)
+    if key_fn is None:
+        key = prologued(key, key_hook.fn, key_hook.sides)
+    prologue = None
+    if query_fn is not None:
+        stated, norm, row_norm = weight(query_fn, query_hook), None, query_fn.norm
+        if row_norm is not None and _rounds_before_weight(row_norm, query_fn.weighted, query.dtype):
+            query = row_norm.whole(query, stated)
+        elif row_norm is not None:
+            norm = jnp.ones((query.shape[-1],), jnp.float32) if stated is None else stated.astype(jnp.float32)
+            norm = norm + 1.0 if row_norm.scale_offset else norm
+        if norm is not None or query_fn.count > 0:
+            prologue = composites.Prologue(norm, 1e-6 if row_norm is None else row_norm.epsilon,
+                                           angles(query_fn, query_hook), "half", query_fn.span)
+    key_angles, key_rope = None, ("half", "leading")
+    if key_fn is not None:
+        if key_fn.norm is not None:
+            key = key_fn.norm.whole(key, weight(key_fn, key_hook))
+        key_angles, key_rope = angles(key_fn, key_hook), ("half", key_fn.span)
+    factor = math.prod(each for fn in (query_fn, key_fn) if fn is not None
+                       for each in (fn.scale, fn.after) if each is not None)
+    as_given = key_hook.fn is None or (key_fn is not None and key_fn.norm is None)
+    return RimePrologued(query, key, prologue, key_angles, key_rope, factor, as_given)
+
+
+def _rounds_before_weight(norm: "RowNorm", weighted: bool, dtype) -> bool:
+    """Whether `norm`, `weighted`, rounds rows of `dtype` it normed to a dtype narrower than fp32 before
+    weighing them (`RowNorm.scale_after_cast`), a cast Rime's prologue, which weighs them in fp32 and rounds
+    once after its rotation (`composites.Prologue.applied`), does not take."""
+    return weighted and norm.scale_after_cast and jnp.dtype(norm.dtype or dtype).itemsize < 4
 
 
 def yarn_inv_freq(head_dim: int, theta: float, yarn: YarnScaling, *,

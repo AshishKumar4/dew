@@ -65,9 +65,20 @@ def record_key(python: str, row_name: str, held: str, inputs: str | None = None)
     """Where the record of `row_name` on class `held` (`device_class`) lives: the last run's, or with
     `inputs`, the last of the runs on those shared inputs (`shared`), apart from the last runs' list
     (`listed`). Any run of another commit replaces the last record, so a commit's retry reads its own
-    under its inputs first (`reused`). The Worker's key alphabet has no colon or hash."""
-    at = f"{CACHE_PREFIX}/{python}" if inputs is None else f"{CACHE_PREFIX}-inputs/{inputs[:16]}/{python}"
-    return f"{at}/{row_place(row_name, held)}"
+    under its inputs first (`reused`), its class last, so one listing names each the row ran on (`ran_on`).
+    The Worker's key alphabet has no colon or hash."""
+    at = row_place(row_name, held)
+    return (f"{CACHE_PREFIX}/{python}/{at}" if inputs is None else
+            f"{CACHE_PREFIX}-inputs/{inputs[:16]}/{python}/{at.removeprefix(f'{held}/')}/{held}")
+
+
+def ran_on(python: str, row_name: str, inputs: str, token: str, *, until: float | None = None) -> set[str]:
+    """The classes with a run of `row_name` on shared inputs `inputs` (`record_key`); `Unread` where the
+    Worker did not list them."""
+    try:
+        return set(store(token).keys(record_key(python, row_name, "", inputs), until=until))
+    except (r2.R2Error, ValueError) as error:
+        raise Unread(f"the runs of {row_name} were not listed: {error}") from error
 
 
 def last_green_key(python: str, row_name: str, held: str, inputs: str) -> str:
@@ -105,9 +116,8 @@ holds no origin/main, so its own merge-base names none."""
 def mainline() -> str | None:
     """The commit of main this checkout descends from (its merge-base with origin/main: a train's base, a
     lane's branch point), whose own runs' records a lookup finds behind a later run of another tree
-    (`green_record`), and whose baselines a dry prepare is held to (prepares.py's `before`): a task's, its
-    plan's (`MAINLINE`), a full commit id or none (never a name a baseline is listed under); else the
-    checkout's merge-base, None where it has no origin/main."""
+    (`green_record`): a task's, its plan's (`MAINLINE`), a full commit id or none; else the checkout's
+    merge-base, None where it has no origin/main."""
     if given := os.environ.get(MAINLINE):
         return given if re.fullmatch(r"[0-9a-f]{40}", given) else None
     return merge_base()
@@ -139,13 +149,6 @@ def given_mainline(commit: str | None) -> Iterator[None]:
             os.environ[MAINLINE] = before
 
 
-def baseline_key(commit: str, python: str, row_name: str, held: str) -> str:
-    """Where commit `commit`'s own green run of dry prepare row `row_name` on class `held` keeps the cells it
-    left unprepared (`named_at_commit`): a head's prepare is held to them (prepares.py's `before`). Written
-    only by a green run, never over by a red one, as the green record a red run of the same inputs is."""
-    return f"{CACHE_PREFIX}-baseline/{commit}/{python}/{row_place(row_name, held)}"
-
-
 def need_key(python: str, row_name: str, held: str) -> str:
     """Where a GPU lane files what its unit `row_name` on class `held` needs by its prepared programs while no
     lane of its part could hold it (ci.py's `filed_needs`), which a GPU tier sizes the unit's next part by
@@ -166,7 +169,8 @@ def epoch_key(python: str, row_name: str, held: str, common: str) -> str:
 
 
 class Unread(Exception):
-    """The Worker gave no answer for a row's epoch: no green run of it stands, none is recorded as one."""
+    """The Worker gave no answer for a row's runs or epoch: no green run of it stands, none is recorded as
+    one."""
 
 
 UNREAD = "unread"
