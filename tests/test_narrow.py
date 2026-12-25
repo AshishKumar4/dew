@@ -33,7 +33,7 @@ def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16, precision=None):
 
 
 def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8,
-             remat=None, longer=None, seed=0):
+             remat=None, longer=None, seed=0, dynamic_scale=False):
     """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons."""
     from dew.batch import TEXT_KEY
     from dew.training import Layout, MeshSpec, Trainer
@@ -46,7 +46,8 @@ def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8
     with chosen(narrow_copies='on' if copies else 'off', layer_scan='plain'):
         trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=MeshSpec(),
                           advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                                   param_dtype="float64" if wide else None),
+                                                   param_dtype="float64" if wide else None,
+                                                   dynamic_scale=dynamic_scale),
                           accumulation=accumulation,
                           split=split)
         # A configured optimizer built over the run's updates, as a fit builds it.
@@ -693,30 +694,46 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
     assert reads.mixed == {("rotated",), ("replaced",), ("overwritten",)}, reads.mixed
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 @pytest.mark.parametrize("optimizer", ["muon", "adamw"])
-def test_a_copys_gradient_handed_widened_updates_as_an_optimizer_widening_it_in_its_reads_bit_for_bit(
-        optimizer):
-    """A step taking each weight one narrowing read reads once at its copy (`at_copies`: the decoder's layer
-    matrices, its tied table read twice aside) holds that gradient in bfloat16 from the backward to the
-    update and hands it over two ways (`transaction._handed`): as it arrived to a clipped optimizer, which
-    widens each gradient in its own reads (`dew.optim.widens`), and widened to its parameter's float32 to
-    the same optimizer wrapped in a chain, which reads its gradients as the step hands them over. The two
-    train a decoder's parameters and copies bit for bit alike over three steps over its copies, each step
-    moved by its moments, the clip's norm and its update reading the same values either way."""
+def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_its_masters(optimizer):
+    """A step taking each weight one narrowing read reads once at its copy (`at_copies` of the copies the
+    trainer holds and its model's reads: the decoder's layer matrices, its tied table read twice aside)
+    holds that gradient in bfloat16 from the backward to the update and hands it over two ways
+    (`transaction._handed`): as it arrived to a clipped optimizer, which widens each gradient in its own
+    reads (`dew.optim.widens`), and widened to its parameter's float32 to the same optimizer wrapped in a
+    chain, which reads its gradients as the step hands them over; the two train a decoder's parameters,
+    copies and optimizer state bit for bit alike over three steps. Its parameters and losses are on par
+    from float64 with a run under a unit loss scale, which takes every gradient at its
+    master (`at_copies` takes none under a scale) and holds no copies, its products casting the masters
+    themselves (check 1)."""
     from flax import linen as nn
+    from flax.training.dynamic_scale import DynamicScale
 
     from dew.optim import AdamW, Muon
-    from dew.training.narrow import at_copies, program_reads
+    from dew.training.narrow import at_copies, held_copies, program_reads
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    widening, _, trainer = _trained(config, copies=True)
-    chained, _, _ = _trained(optax.chain(config.build(3)), copies=True)
-    model, tokens = trainer.objective.model, jnp.ones((1, 8), jnp.int32)
-    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), tokens))
-    reads = program_reads(jax.make_jaxpr(model.apply)(variables, tokens), variables, ("params",))
-    assert at_copies(reads.once, reads.casts, window=1, scaled=False, apart=False), reads
-    jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
-                 (widening.variables, widening.compute), (chained.variables, chained.compute))
+    if not drawing():
+        taken, _, trainer = _trained(config, copies=True)
+        chained, _, _ = _trained(optax.chain(config.build(3)), copies=True)
+        tokens, variables = jnp.ones((1, 8), jnp.int32), nn.unbox(taken.variables)
+        reads = program_reads(jax.make_jaxpr(trainer.objective.model.apply)(variables, tokens), variables,
+                              ("params",))
+        assert at_copies(reads.once, held_copies(taken.compute), window=1, scaled=False, apart=False), reads
+        jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
+                     (taken.variables, taken.compute, jax.tree.leaves(taken.opt_state)),
+                     (chained.variables, chained.compute, jax.tree.leaves(chained.opt_state)))
+
+    def run(copies, seed):
+        state, losses, _ = _trained(config, copies=True, seed=int(seed),
+                                    dynamic_scale=False if copies else DynamicScale(scale=1.0))
+        # Its moments held in float32 whatever its parameters' dtype (`OptimConfig`'s), so no float64 truth
+        # of them: the hand-off arms above hold them bit for bit.
+        return {"state": state.variables, "losses": losses}
+
+    layouts_agree(run, lambda seed: (np.int32(seed),), f"{optimizer}'s gradients taken at the copies",
+                  layout=True, reference=False)
 
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():
