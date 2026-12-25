@@ -1766,13 +1766,7 @@ class CausalSelfAttention(nn.Module):
         assert self.qsa is not None
         if queries == 1:
             return masking.mask is masking.cursor and masking.valid is None
-        return self._ordinary(masking) and queries * self._kept_keys <= masking.key.shape[-3]
-
-    @property
-    def _kept_keys(self) -> int:
-        """The keys a QSA query keeps at most: its budget's windows and an unfinished prefix."""
-        assert self.qsa is not None
-        return self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
+        return self._ordinary(masking) and queries * self.qsa.kept_keys <= masking.key.shape[-3]
 
     def _lists(self, masking: _Masking, store: KVStore, metadata: AttentionMetadata | None) -> bool:
         """Whether a cached call's queries, each over its row's one document up to its own slot, run as a
@@ -1850,9 +1844,9 @@ class CausalSelfAttention(nn.Module):
         query_docs = jnp.where(places >= 0, own + 1, 0)
         windows, chosen, tail = seen_windows(self.qsa, query, keys, key_docs, places, query_docs, turn,
                                              self.indexer, traced=traced)
-        if gathers and (S == 1 or S * self._kept_keys <= capacity):
+        if gathers and (S == 1 or S * self.qsa.kept_keys <= capacity):
             return Kept(*seen_slots(self.qsa, windows, chosen, tail, places, own, key_docs))
-        return Kept(runs=seen_bits(windows, chosen, tail, places, key_docs, query_docs))
+        return Kept(runs=seen_bits(self.qsa, windows, chosen, tail, places, key_docs, query_docs))
 
     def _bits_kept(self, query, store: KVStore, append, windows) -> Kept:
         """An ordinary cached call whose queries' kept keys outnumber a row's slots (`_gathers_each`): each
@@ -2197,7 +2191,7 @@ class CausalSelfAttention(nn.Module):
             filled = filled_slots(held if owners is None else owners.of(held), starts.shape[1])
             return Kept(runs=piece_bits(spec, indexer, blocks, firsts, places, starts, filled, self.indexer))
 
-        alone = layout.fed == 1 or layout.fed * self._kept_keys <= capacity
+        alone = layout.fed == 1 or layout.fed * spec.kept_keys <= capacity
         decoded = (self._kept(indexer, started, live, self._windows_read(store, turn, traced)) if alone
                    else packed(indexer, live, turn, None))
         return decoded, packed(piece_indexer, prompt, owned, owners)

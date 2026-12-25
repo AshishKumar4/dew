@@ -110,6 +110,11 @@ class QSA:
         return self.indexer_budget // self.indexer_compress_ratio
 
     @property
+    def kept_keys(self) -> int:
+        """The most keys a query keeps: its complete blocks' and its unfinished prefix's, a block less one."""
+        return self.indexer_budget + self.indexer_compress_ratio - 1
+
+    @property
     def projection_width(self) -> int:
         return (self.indexer_n_heads + 1) * self.indexer_head_dim
 
@@ -281,7 +286,7 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     # width 2048 in bf16, 128 MiB each) keeps them, its backward ranking none again.
     held = words.size * words.dtype.itemsize
     return KeyBits(checkpoint_name(words, SELECTION) if held <= kept else words, documented=True,
-                   bounded=True)
+                   bounded=True, reads=spec.kept_keys)
 
 
 def _windows_seen(spec: QSA, query, windows, block_keys, places, docs, indexer: QSAIndexer
@@ -770,7 +775,7 @@ def seen_windows(spec: QSA, query, keys, key_docs, places, query_docs, turn, ind
     return windows, chosen, tail
 
 
-def seen_bits(windows, chosen, tail, places, key_docs, query_docs) -> KeyBits:
+def seen_bits(spec: QSA, windows, chosen, tail, places, key_docs, query_docs) -> KeyBits:
     """A cached call's queries' selections over the keys they see (`seen_windows`') as bits over its row's
     keys (`piece_bits`' words): each chosen window's keys, read off each key's window, and its unfinished
     prefix to its own slot, each key its query's document's and visible alone (`documents`): its words
@@ -778,7 +783,7 @@ def seen_bits(windows, chosen, tail, places, key_docs, query_docs) -> KeyBits:
     read them as written."""
     runs = jnp.where((places >= 0)[..., None], _prefix_runs(tail, places), 0)
     return KeyBits(_windows_packed(windows, chosen, runs, (query_docs, key_docs)), documented=True,
-                   bounded=True)
+                   bounded=True, reads=spec.kept_keys)
 
 
 def _windows_packed(windows, chosen, runs, documents) -> jax.Array:
