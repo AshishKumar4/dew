@@ -77,6 +77,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612]
+- P0 findings. [20211]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - P1 findings. [20183]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
