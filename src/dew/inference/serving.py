@@ -180,11 +180,11 @@ from dew.nn.kernels import restarts
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.options import shapes_of
 from dew.nn.kernels.selection import forced
-from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, row_axis
+from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, pooled_in, row_axis
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import Members, pack_projections, packed_layout
-from dew.nn.protocols import CrossAttending, ProjectionGroup, StagedStacks
+from dew.nn.protocols import BlockDrafting, CrossAttending, ProjectionGroup, StagedStacks
 from dew.nn.visibility import with_served_blocks
 from dew.sampling.decoding import Finishing, LogitsTransform, StopStrings
 from dew.sampling.guided import Grammar
@@ -435,15 +435,20 @@ class Server:
         prompt share a forward only where each layer reads the tokens before a piece from the keys the forward
         writes first, its `cache` holding nothing else of a row's, and each query reads them where they lie (a
         work list of Rime's decode, `KVStore.attends_rows`): another kernel reads a copy of the row's cache a
-        piece."""
-        held = {str(leaf_name(path)): leaf.dtype
-                for path, leaf in jax.tree_util.tree_leaves_with_path(cache)}
-        more = held.keys() - {"cached_key", "cached_value", *SCALES, TABLE, *ROW_CURSORS}
+        piece. Prediction depths seed their own layers after them, in a call of a row a piece
+        (`_drafting_admitted`), so they read the pieces before from the pool alone, whose pages they name
+        alike; a block drafter keeps states of a prompt's last tokens besides, which no piece hands on."""
+        leaves, pooled = jax.tree_util.tree_leaves_with_path(cache), pooled_in(cache)
+        held = {str(leaf_name(path)): leaf.dtype for path, leaf in leaves}
+        keys = {"cached_key", "cached_value", *SCALES}
+        more = held.keys() - {*keys, TABLE, *ROW_CURSORS}
+        own = any(leaf_name(path) in keys and not pooled(path) for path, _ in leaves)
         reads = target_sm() is not None and forced(Choice.ATTENTION) in (None, "rime") and (
             "cached_key" in held and held["cached_key"].itemsize <= 2)
         refusals = {
             "its caller names the prompts a step takes": not self.sizes.spreads,
-            "its rows draft, each from a state its prompt leaves": self.rows.placement.plan is not None,
+            "its rows draft, over keys that lie in no pool": own and self.rows.placement.plan is not None,
+            "its drafter drafts a block": isinstance(self.model, BlockDrafting) and self.model.drafts_blocks,
             "it computes a prompt whole": not self._splits,
             f"its layers keep a row's {', '.join(sorted(more))}": bool(more),
             "its attention reads a copy of a piece's row": not reads}
@@ -1877,16 +1882,20 @@ class Server:
         """The tokens this process's rows share with prompts before theirs, by its groups in order, in lanes.
         No piece of a row's holds them, and where a step lays its prompts in lanes each piece writes its own
         alone in the row's history (`Admission.places`), so another program writes these (`history_program`),
-        once a seating, before the row's first piece."""
+        once a seating, before the row's first piece; and with them a preempted row's last draw where its next
+        block feeds that (`Row.unfed`), which no piece prefills."""
         found: list[list[Shared]] = [[] for _ in self._local]
         if (lane := self.sizes.lane) is None:
             return found
         size = self.slots // self.groups
         for slot, row in [pair for pair in self._rows.items() if not pair[1].told]:
-            for start in range(0, row.prefilled, lane):
+            owed = [(start, row.prompt[start:min(start + lane, row.prefilled)])
+                    for start in range(0, row.prefilled, lane)]
+            if row.unfed >= 0:
+                owed.append((len(row.prompt), np.asarray([row.unfed], row.prompt.dtype)))
+            for start, tokens in owed:
                 found[self._local.index(slot // size)].append(
-                    Shared(slot % size, self._place(row, start), not row.told,
-                           row.prompt[start:min(start + lane, row.prefilled)]))
+                    Shared(slot % size, self._place(row, start), not row.told, tokens))
                 row.told = True
         return found
 

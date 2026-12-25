@@ -37,7 +37,7 @@ from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
-from dew.nn.backbones.layer_names import layer_index
+from dew.nn.backbones.layer_names import DEPTHS, group_layers, layer_index
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.host_memory import on_host
@@ -1083,6 +1083,47 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
                                logits=_placed(held, ran.prompted, seated, placement.groups))
 
 
+class _Lanes(NamedTuple):
+    """How the pieces of an admission laid in lanes follow each other (`StepSizes.lane`), group by group."""
+
+    follows: jax.Array
+    """Whether each piece goes on from the one before it in the call, its prompt's next lane."""
+    last: jax.Array
+    """Each piece's slot where it is its slot's last in the call, the group's size elsewhere: a slot keeps
+    what that one leaves."""
+    groups: int
+
+    @classmethod
+    def of(cls, slots: jax.Array, group: int, groups: int) -> _Lanes:
+        """Those of an admission of pieces at `slots`, over `groups` groups of `group` rows each."""
+        each, none = grouped(slots, 0, groups), jnp.zeros((groups, 1), bool)
+        follows = (each[:, 1:] == each[:, :-1]) & (each[:, 1:] < group)
+        last = jnp.where(jnp.concatenate([follows, none], axis=1), group, each)
+        return cls(jnp.concatenate([none, follows], axis=1).reshape(-1), last.reshape(-1), groups)
+
+    def chained(self, left: jax.Array, held: jax.Array) -> jax.Array:
+        """What stands before each piece: what the one before it `left` where it follows that, else what its
+        slot `held`."""
+        before = jnp.roll(grouped(left, 0, self.groups), 1, axis=1).reshape(left.shape)
+        return jnp.where(self.follows.reshape(-1, *(1,) * (left.ndim - 1)), before, held)
+
+    def cursors(self, cache: Variables, cursors: jax.Array) -> Variables:
+        """A drafter's `cache` over the pieces, each that follows another at the cursors that one leaves: its
+        prompt's tokens before it (`cursors`), but as many as a depth's keys lie behind its row, one for each
+        depth to its own (`chained_depths`)."""
+        def behind(path: tuple[jax.tree_util.KeyEntry, ...]) -> jax.Array:
+            named = (group_layers(key.key, DEPTHS) for key in path
+                     if isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str))
+            depths = next(filter(None, named), None)
+            if depths is None:
+                return jnp.int32(0)
+            return jnp.asarray(depths, jnp.int32).reshape(-1, *(1,) * row_axis(path)) + 1
+
+        return jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jnp.where(self.follows, cursors - behind(path), leaf)
+            if leaf_name(path) in ROW_CURSORS else leaf, cache)
+
+
 def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: Placement, ops: DecodeOps,
                   admission: Admission, progress: Progress = END) -> Verify:
     """`ops`' verify of the rows' speculative blocks with `admission`'s prompts prefilled in the same forward
@@ -1100,11 +1141,13 @@ def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: P
         states = ran.states
         if ops.record is not None:
             states = ran.layout.apart(drafter_context(model, params, ran.updated))
+        lanes = None if admission.places is None else _Lanes.of(
+            admission.slots, tokens.shape[0] // placement.groups, placement.groups)
         cache, seated = _drafting_admitted(model, params, pad_id, placement, admission, state, ran, states[1],
-                                           progress)
+                                           progress, lanes)
 
         def place(rows: jax.Array, prompted: jax.Array) -> jax.Array:
-            return _placed(rows, prompted, admission.slots, placement.groups)
+            return _placed(rows, prompted, admission.slots if lanes is None else lanes.last, placement.groups)
 
         assert seated.hidden is not None, "a model that returns its states holds its last one"
         left = dataclasses.replace(
@@ -1119,12 +1162,13 @@ def _mixed_verify(model: nn.Module, params: Variables, pad_id: int, placement: P
 
 def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placement: Placement,
                        admission: Admission, before: DecoderState, ran: _Mixed, states: jax.Array,
-                       progress: Progress) -> tuple[Variables, DecoderState]:
+                       progress: Progress, lanes: _Lanes | None) -> tuple[Variables, DecoderState]:
     """The cache a mixed forward from `before` left (`ran`) with the admitted rows' drafting state in their
     slots, and the admitted rows' own decoder state: their drafter's caches seeded over the prompts from the
     pieces' `states` as a prefill of their own seeds them (`drafting_seeded`), over fresh rows at the prompts'
     width; or, where a piece may go on from others, over a paged cache's pages their tables name, or a dense
-    row's own slots."""
+    row's own slots. In `lanes` a piece goes on from what the one before it leaves in this call, whose keys
+    the pages they share hold as it reads them, and its slot keeps what its last piece leaves."""
     cache, paged = ran.updated["cache"], isinstance(placement, Paged)
     continuing = paged or placement.continuing
     pieces, width = admission.prompts.tokens.shape
@@ -1139,6 +1183,10 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
     opened = with_rounding_keys(offloaded_like(own, unflatten_dict(fresh)), keys)
     opened, continued = (opened, None) if not continuing else _continuing(
         before, held, opened, admission, placement.groups, ops, tables=admission.tables if paged else None)
+    if lanes is not None:
+        assert paged, "a piece reads the one before it from the pages both name"
+        opened = lanes.cursors(opened, admission.cursors)
+        continued = None if continued is None else continued._replace(chained=lanes.chained)
     embeddings = sown_embeddings(ran.updated)
     seated = drafting_seeded(
         ops, DecoderState(opened, ran.prompted, hidden=states[:, -1]), states,
@@ -1147,7 +1195,8 @@ def _drafting_admitted(model: nn.Module, params: Variables, pad_id: int, placeme
     pooled = pooled_in(held)
     drafted = jax.tree_util.tree_map_with_path(
         lambda path, rows, prompted: prompted if paged and pooled(path) else _placed(
-            rows, prompted, admission.slots, placement.groups, row_axis(path)), held, seated.cache)
+            rows, prompted, admission.slots if lanes is None else lanes.last, placement.groups,
+            row_axis(path)), held, seated.cache)
     return unflatten_dict({**resident, **flatten_dict(drafted)}), seated
 
 

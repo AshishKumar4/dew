@@ -287,7 +287,8 @@ class Strategy(Protocol):
 
 def reseed(ops: DecodeOps, state: DecoderState, carry: Sequence[jax.Array | None],
            states: jax.Array, embeds: jax.Array, valid: jax.Array, positions: jax.Array,
-           last: jax.Array, *, prior_tokens: jax.Array
+           last: jax.Array, *, prior_tokens: jax.Array,
+           chained: Callable[[jax.Array, jax.Array], jax.Array] | None = None
            ) -> tuple[DecoderState, tuple[jax.Array, ...]]:
     """Write the prediction cache a stretch of history leaves behind, and
     return each depth's predecessor at `last`, the target's first.
@@ -303,7 +304,9 @@ def reseed(ops: DecodeOps, state: DecoderState, carry: Sequence[jax.Array | None
     rotary coordinates cannot count, and a newly available predecessor is
     kept even before its next depth can write. `embeds` are the prepared
     embeddings, media included. `last` is each row's final written slot; a
-    row that wrote nothing keeps its carry.
+    row that wrote nothing keeps its carry. Where some rows go on from others
+    of this stretch, `chained(left, held)` is each row's predecessor at a
+    depth, of what every row `left` the depth at `last` and of its own carry.
     """
     propose = ops.propose
     if propose is None:
@@ -316,11 +319,13 @@ def reseed(ops: DecodeOps, state: DecoderState, carry: Sequence[jax.Array | None
         """`depth`'s entries written, from the states `upstream` the depth before it left and its predecessor
         `head`: the state, the states it leaves the next, and its predecessor at `last`."""
         count = depth.carried if isinstance(depth, LoopDepth) else depth
+        tail = upstream[rows, last]
+        if chained is not None:
+            head = chained(tail, head)
         before = jnp.concatenate([head[:, None], upstream[:, :-1]], axis=1)
         state, _, out = propose(state, before, None, embeds, valid & (ordinal > count), positions, depth,
                                 "extend")
         ready = jnp.any(valid & (ordinal >= count), axis=1)
-        tail = upstream[rows, last]
         return state, out, jnp.where(ready.reshape(-1, *(1,) * (tail.ndim - 1)), tail, head)
 
     def deeper(held: tuple[DecoderState, jax.Array, jax.Array], at: tuple[jax.Array, jax.Array]

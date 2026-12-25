@@ -19,7 +19,7 @@ from arm_arithmetic import float64_held
 from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import attending, decoder, initialized, moved, serving_task as task
-from reference_error import as_given, assert_as_exact, dew_path
+from reference_error import as_given, assert_as_exact, assert_rows_near, dew_path
 from serving_support import (
     BUDGETS,
     PROMPTS,
@@ -35,6 +35,7 @@ from serving_support import (
     flow_task,
     hybrid_model,
     hybrid_task,
+    kernels_of,
     narrowing,
     paged_rows,
     parallel_hybrid_model,
@@ -169,6 +170,12 @@ FLOWS = {
         page_size=16, pages=10, prefix_cache=True), **IN_LANES}, hits=192, preempts=True, target="sm90"),
     "lanes in groups, launched": Flow("wide", (LANES,), {"cache": PagedKV(
         page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
+    # Rows that draft: a prompt's lanes hand its depths' states on in one step, and its slot keeps the last's.
+    "lanes drafted, launched": Flow("wide depths", (laned((104, 12), (72, 10), (8, 10), (66, 10)),), {
+        "cache": PagedKV(page_size=16, pages=10, prefix_cache=True), **IN_LANES}, preempts=True,
+        target="sm90"),
+    "lanes drafted in groups, launched": Flow("wide depths", (LANES,), {"cache": PagedKV(
+        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
     # Rows whose recurrent state a prompt's later piece reads as its earlier one leaves it: none in lanes.
     "recurrent, unlike, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
                                         target="sm90"),
@@ -272,6 +279,29 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         assert pooled and all(leaf.sharding.memory_kind == "pinned_host" for leaf in pooled)
     if name == "states past the host's pages":
         assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
+
+
+def test_a_prompts_lanes_in_one_step_leave_its_drafter_what_a_piece_a_step_does():
+    """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths as a
+    piece of a lane a step leaves them, to a few units of the dtype they round in. A draw hardly hangs on the
+    one entry a depth makes of the state before a lane, so no flow sees that taken from anywhere else."""
+    flow, prompt = Flow("wide depths", (), target="sm90"), laned((120, 1))[0][0]
+    left = []
+    with kernels_of(flow.target):
+        for steps, options in ((1, IN_LANES), (2, {"admission": 1, "capacity": 128, "chunk": 64})):
+            server = dataclasses.replace(flow, slots=2, options={"cache": unshared(16, page_size=16),
+                                                                 **options}).opened()
+            assert (server.sizes.lane is None) == (steps == 2)
+            server.submit(prompt, 8, key=0)
+            for _ in range(steps):
+                server.step()
+            left.append({jax.tree_util.keystr(path): np.asarray(leaf.astype(jnp.float32))
+                         for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)})
+    lanes, pieces = left
+    assert lanes.keys() == pieces.keys() and any("mtp" in name for name in lanes)
+    for name, held in pieces.items():
+        width = held.shape[-1] if held.ndim > 1 else 1
+        assert_rows_near(lanes[name].reshape(-1, width), held.reshape(-1, width), name, scaled=2 ** -5)
 
 
 def test_a_step_is_handed_its_rows_counts_and_pages_once_whatever_its_layers():

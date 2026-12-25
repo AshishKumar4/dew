@@ -544,6 +544,9 @@ class Continued(NamedTuple):
     states: tuple[jax.Array, ...]
     """Each prediction depth's predecessor at the token before the piece, the target's own first
     (`DecoderState.hidden`, `drafts`), read where `ran` counts any."""
+    chained: Callable[[jax.Array, jax.Array], jax.Array] | None = None
+    """Each row's predecessor where some go on from others of the call (`strategies.reseed`); None where none
+    does."""
 
     @classmethod
     def of(cls, state: DecoderState, cursors: jax.Array, ran: jax.Array,
@@ -647,7 +650,8 @@ def _seeded_depths(ops: DecodeOps, state: DecoderState, states: jax.Array,
     state, carried = strategies.reseed(
         ops, state, carry, gather_positions(states, order), gather_positions(embeddings, order),
         jnp.arange(width)[None, :] < lengths[:, None], coordinates, jnp.maximum(lengths - 1, 0),
-        prior_tokens=before if continued is None else continued.ran)
+        prior_tokens=before if continued is None else continued.ran,
+        chained=None if continued is None else continued.chained)
     return dataclasses.replace(state, drafts=carried[1:])
 
 

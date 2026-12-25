@@ -140,7 +140,7 @@ def flow_task(kind: str) -> TextGeneration:
                                            head_dim=16, num_nextn_predict_layers=1,
                                            mixer=AttentionMixer(projected_sinks=True)),
         "wide depths": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
-                                           num_nextn_predict_layers=1),
+                                           num_nextn_predict_layers=2),
         "biased": lambda: plain.clone(dtype="bfloat16", emb_features=64, num_kv_heads=1, head_dim=64,
                                       mixer=AttentionMixer(projected_sinks=True, relative_bias=RelativeBias(
                                           rank=3, extent=5, clip=2.0)))}
@@ -151,7 +151,8 @@ def flow_task(kind: str) -> TextGeneration:
             "loop": {"draft_passes": 2}, "looped hybrid": {"draft_passes": 2},
             "priced": {"block": 6, "price": 0.4}}.get(kind)
     # A draw that hangs on every pair of tokens its row holds, in order, and goes back to those it drew.
-    told = {"no_repeat_ngram_size": 2, "frequency_penalty": -4.0} if kind == "wide" else {}
+    told = {"no_repeat_ngram_size": 2, "frequency_penalty": -4.0} if kind in (
+        "wide", "wide depths") else {}
     policy = alternating() if kind == "guided" else Sampling(
         eos_token_ids=5 if kind == "looped hybrid" else None, pad_token_id=0, **told,
         strategy=None if plan is None else Speculative(**{"block": 3, **plan}))

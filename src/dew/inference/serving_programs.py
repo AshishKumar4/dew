@@ -570,6 +570,14 @@ class Programs:
         return Held(*(own or every for own, every in zip(
             (placement.reach, placement.width, placement.rows), self.sizes.whole, strict=True)))
 
+    @property
+    def _recalls(self) -> bool:
+        """Whether a program writes tokens into a paged row's history that no piece of its own holds
+        (`Server._recalled`): where pieces write their own alone, those its prompt shares, and the last draw
+        of a preempted row that drafts."""
+        return self.sizes.lane is not None and isinstance(self.rows, PagedRows) and (
+            self.rows.pages[0].prefix_cache or self.rows.placement.plan is not None)
+
     def _mover_programs(self, formats: Formats) -> dict[str, OuterProgram]:
         """The programs that move row states between the cache in `formats` and their store
         (`state_programs`), the store's entries and the pool's pages to and from the host (`entry_programs`,
@@ -588,7 +596,7 @@ class Programs:
         if part.offloads:
             movers["read_pages"], movers["written_pages"] = page_programs(formats, self._admitted)
         movers["written_tables"] = table_program(formats, self._admitted, self.groups)
-        if self.sizes.lane is not None and part.prefix_cache:
+        if self._recalls:
             movers["remembered"] = history_program(formats, self._admitted, self.groups)
         return movers
 
@@ -620,7 +628,8 @@ class Programs:
             copied("entries", (states,), entry_shapes(states, 1), self.rows.states)
         grown = places(self.slots * self.rows.needed(self.sizes.written), placed=self._admitted)
         calls["written_tables"] = (resident, carried, grown, grown, grown)
-        if self.sizes.lane is not None and part.prefix_cache:
+        if self._recalls:
+            assert self.sizes.lane is not None
             calls["remembered"] = (resident, carried, *(
                 jax.ShapeDtypeStruct((self.slots, *field.shape), field.dtype, sharding=self._admitted)
                 for field in shared_fields(self.sizes.lane, slots=self.slots // self.groups).values()))
