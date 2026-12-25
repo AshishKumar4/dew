@@ -830,17 +830,19 @@ class Pretrained(decoders.ReleaseRecord):
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
         values, own = loops.loop_split(self.model, values, self.config)
-        values = cast_as_read(values, self.export_dtype)
-        quantization = self._quantization()
-        if self.export_adapter is not None:
-            tensors = self.export_adapter(model, values, config)
-        elif self.weight_layouts:
-            tensors = decoder_parts.bound_tensors(self.weight_layouts, values, self.retained_tensors)
-        else:
+        if self.export_adapter is None and not self.weight_layouts:
             raise ValueError("this source has no reversible weight layout")
-        if quantization is not None:
-            # Each weight encoded when its stored tensors are read, a group at a time.
-            tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs)
+
+        def written(values: Variables) -> Mapping[str, np.ndarray]:
+            if self.export_adapter is not None:
+                return self.export_adapter(model, values, config)
+            return decoder_parts.bound_tensors(self.weight_layouts, values, self.retained_tensors)
+
+        tensors = written(cast_as_read(values, self.export_dtype))
+        if (quantization := self._quantization()) is not None:
+            # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
+            tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs,
+                                              None if self.export_dtype is None else written(values))
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
     def _quantization(self) -> SourceQuantization | None:
@@ -1216,8 +1218,6 @@ class PretrainedPipeline(Pretrained):
 
         self._quantization()
         self._text_encoder("a saved pipeline writes it back")
-        # A stage-local fit's store, and a banked one, is read by its layers' names (`stored_layers`), a
-        # bank's rows read home as they are written.
         values = stored_layers(self.model, self.variables if variables is None else variables, banks=True)
         if self.adapter is not None:
             values = self.adapter.merge(values)

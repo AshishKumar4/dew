@@ -410,10 +410,12 @@ class SourceQuantization:
         return out
 
     def requantize(self, tensors: Mapping[str, np.ndarray], names: Iterable[str],
-                   stored: Mapping[str, jax.ShapeDtypeStruct]) -> LazyTensors[np.ndarray]:
+                   stored: Mapping[str, jax.ShapeDtypeStruct],
+                   weights: Mapping[str, np.ndarray] | None = None) -> LazyTensors[np.ndarray]:
         """Write each of `names` back in the format, for the names a source
         shipped quantized (`names`), as the tensors `stored` states it stored
-        them (their headers' shapes and dtypes, `Pretrained.quantized_specs`).
+        them (their headers' shapes and dtypes, `Pretrained.quantized_specs`),
+        encoded from its values in `weights` where `tensors` holds them cast.
         Every other tensor passes through as itself. A part already among the
         tensors is refused, since the encoding would overwrite it.
 
@@ -444,7 +446,7 @@ class SourceQuantization:
         lock = threading.Lock()
 
         def encoded(name: str) -> dict[str, np.ndarray]:
-            written = self.encode(name, np.asarray(tensors[name]))
+            written = self.encode(name, np.asarray((tensors if weights is None else weights)[name]))
             if set(written) != set(parts[name]) or any(
                     (np.shape(written[part]), np.dtype(written[part].dtype))
                     != (tuple(specs[part].shape), np.dtype(specs[part].dtype)) for part in parts[name]):
