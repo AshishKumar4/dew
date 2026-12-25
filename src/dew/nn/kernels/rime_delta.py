@@ -84,10 +84,17 @@ def fork_table(table, starts, loads, stores):
 
 
 def _segment_begins(table, length: int):
-    """Whether each token begins one of its row's chunks, `[B, T]`, from a chunk table."""
+    """Whether each token begins one of its row's chunks or a document within one, `[B, T]`, from a chunk
+    table (its mask's rows): the spans its decays cumulate within (`_cumulated`). A chunk's products read one
+    document's exponents' differences alone, and its first document's from the chunk's first token, so each
+    document's decays cumulate from its own first token, as it alone would, its gradient none of another's
+    (whose sums cancel only in exact arithmetic)."""
     batch = table.shape[0]
-    first = jnp.where(table[..., 1] > 0, table[..., 0], length)
-    return jnp.zeros((batch, length + 1), bool).at[jnp.arange(batch)[:, None], first].set(True)[:, :length]
+    rows = jax.lax.broadcasted_iota(jnp.int32, (chunked.CHUNK,), 0)
+    word = jnp.where(rows < 32, table[..., 2:3], table[..., 3:4])
+    begun = ((jnp.right_shift(word, rows % 32) & 1) != 0) | (rows == 0)
+    token = jnp.where(begun & (rows < table[..., 1:2]), table[..., 0:1] + rows, length).reshape(batch, -1)
+    return jnp.zeros((batch, length + 1), bool).at[jnp.arange(batch)[:, None], token].set(True)[:, :length]
 
 
 def _cumulated(g, begins):

@@ -4,7 +4,8 @@ whose decomposition is its launch's meaning in at least fp32 (rime-ptx `chunk_fw
 
 Every operand lies as a layer holds it, `[B, T, H, D]`: the queries and keys a key head's (`Hk`), the rest a
 value head's (`Hv`, each key head read by `Hv / Hk` of them); the decays each chunk's cumulative base-2 log
-decays, `F32 [B, T, Hv]` a head's or `[B, T, Hv, Dk]` a key dimension's; a correction's reads of its own (`[B,
+decays (a document's within it from its own first token, its products reading one document's differences
+alone), `F32 [B, T, Hv]` a head's or `[B, T, Hv, Dk]` a key dimension's; a correction's reads of its own (`[B,
 T, Hk, Dk]`, an erase along a read: the WY launch's Gram rows and `W`'s keys, else the keys); the write gates
 `F32 [B, T, Hv]`; the states `F32 [B, Hv, Dk, Dv]` and each chunk's `F32 [B, Hv, NC, Dk, Dv]`. A row's chunks
 are a table, `int32 [B, NC, 4]` (`table`): each chunk's first token, its tokens and the documents starting at
