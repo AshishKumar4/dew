@@ -558,11 +558,11 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
     at an H100's facts: the delta rule's selector takes Rime's chunked launches, which lay its tokens, for
     its forward and its gradient, not the portable math (a handoff of every transition of its own ahead of
     Rime's needs sent both there)."""
-    # 16-bit tokens, as a layer hands them over, its values 16 wide, the narrowest Rime's launches lay.
+    # Its values 16 wide, the narrowest Rime's launches lay; fp32 tokens, as an untied erase lays its keys in
+    # its decay's dtype (`_erases_laid`).
     (given,) = draw(hooks, packed=False, seed=20254, value_width=16)
-    query, key, value = (jnp.asarray(x, jnp.bfloat16) for x in (given.query, given.key, given.value))
-    erased = dataclasses.replace(given, query=query, key=key, value=value, erase_read=key,
-                                 erase_key=key if hooks.erase == 'untied' else None)
+    erased = dataclasses.replace(given, erase_read=given.key,
+                                 erase_key=given.key if hooks.erase == 'untied' else None)
 
     def loss(query, key, value):
         out, final = chunk(hooks, dataclasses.replace(erased, query=query, key=key, value=value),
@@ -570,7 +570,7 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
         return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
 
     # The gradient's trace selects the forward's kernel and the training product's, under the default
-    # products a run declaring none takes (an untied erase's laid keys are its decay's fp32, in TF32).
+    # products a run declaring none takes (an fp32 call's in TF32).
     with generation.assumed("sm90"), jax.default_matmul_precision('default'), generation.routes() as found:
         jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), erased.query, erased.key, erased.value)
     kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
