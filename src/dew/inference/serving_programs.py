@@ -795,7 +795,7 @@ class Programs:
             if known is None:
                 return size, {}, None
             with self.context():
-                self._compiled_in_turn(self.over, self._call(size, whole))
+                self.compile(self.over, [self._call(size, whole)])
 
     def _spare(self, *, apart: bool) -> int:
         """The bytes this process's devices have to give now, the least of any (`least_spare`), those of the
