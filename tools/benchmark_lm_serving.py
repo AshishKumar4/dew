@@ -54,12 +54,18 @@ import peak_memory
 
 
 LONGEST = 8
-"""The longest prompt of a `--prompt-spread` run, in `--prompt`s: what a server's rows hold."""
+"""The longest prompt of a `--prompt-spread` run, in `--prompt`s, and the longest answer of an
+`--output-spread` one, in `--output`s: what a server's rows hold."""
 
 
 def longest_prompt(args: argparse.Namespace) -> int:
     """The tokens of the longest prompt a run may serve."""
     return args.prompt * (LONGEST if args.prompt_spread else 1)
+
+
+def longest_request(args: argparse.Namespace) -> int:
+    """The tokens of the longest prompt and answer a run may serve."""
+    return longest_prompt(args) + args.output * (LONGEST if args.output_spread else 1)
 
 
 def prompts_for(slots: int, count: int, args: argparse.Namespace, *, warm: bool = False) -> list[np.ndarray]:
@@ -71,6 +77,16 @@ def prompts_for(slots: int, count: int, args: argparse.Namespace, *, warm: bool 
     lengths = args.prompt * np.exp(random.normal(0, args.prompt_spread, count))
     return [random.integers(100, args.vocab_limit, length, dtype=np.int32)
             for length in lengths.clip(1, longest_prompt(args)).astype(int)]
+
+
+def budgets_for(slots: int, count: int, args: argparse.Namespace, *, warm: bool = False) -> list[int]:
+    """The tokens each of `count` requests draws: `args.output`, or unlike counts about that median
+    (`args.output_spread`), alike for every backend, so requests finish and the next ones' prompts come at
+    times of their own."""
+    if not args.output_spread:
+        return [args.output] * count
+    drawn = np.random.default_rng((5000 if warm else 4000) + slots).normal(0, args.output_spread, count)
+    return (args.output * np.exp(drawn)).clip(1, args.output * LONGEST).astype(int).tolist()
 
 
 def fingerprint(prompts: list[np.ndarray]) -> str:
@@ -104,7 +120,7 @@ def open_metrics(rate: float, ttft, gaps, wall: float, tokens: int) -> dict[str,
             "token_gap_seconds": percentiles(gaps)}
 
 
-def dew_open(server, prompts: list[np.ndarray], output: int, rate: float):
+def dew_open(server, prompts: list[np.ndarray], budgets: list[int], rate: float):
     """Open-loop Dew: requests submitted as they arrive, a step whenever any is live. Each token
     is stamped when the host reads it (`Ticket.add_tokens_callback`), as the engine side stamps
     each token it streams, so the tokens one step publishes together share a time."""
@@ -119,7 +135,7 @@ def dew_open(server, prompts: list[np.ndarray], output: int, rate: float):
             due.append(began + arrivals[len(tickets)])
             live.append(len(tickets))
             read: list[float] = []
-            ticket = server.submit(prompts[len(tickets)], output, key=len(tickets))
+            ticket = server.submit(prompts[len(tickets)], budgets[len(tickets)], key=len(tickets))
             ticket.add_tokens_callback(lambda ticket, read=read: read.extend(
                 [time.perf_counter()] * (len(ticket.tokens) - len(read))))
             tickets.append(ticket)
@@ -131,13 +147,13 @@ def dew_open(server, prompts: list[np.ndarray], output: int, rate: float):
         live = [number for number in live if not tickets[number].done()]
     wall = time.perf_counter() - began
     server.run()
-    assert all(len(read) == output for read in stamps), [len(read) for read in stamps]
+    assert [len(read) for read in stamps] == budgets, [len(read) for read in stamps]
     ttft = [ticket.first - arrival for ticket, arrival in zip(tickets, due, strict=True)]
     gaps = np.concatenate([np.diff(read) for read in stamps])
-    return open_metrics(rate, ttft, gaps, wall, len(prompts) * output)
+    return open_metrics(rate, ttft, gaps, wall, sum(budgets))
 
 
-def dew_run(server, prompts: list[np.ndarray], output: int):
+def dew_run(server, prompts: list[np.ndarray], budgets: list[int]):
     began = time.perf_counter()
     tickets, sent, active = [], [], []
     index, steps = 0, server.steps
@@ -145,7 +161,7 @@ def dew_run(server, prompts: list[np.ndarray], output: int):
         while index < len(prompts) and len(active) < server.slots:
             sent.append(time.perf_counter())
             # An integer seed, as a client sends one: the server makes the key.
-            ticket = server.submit(prompts[index], output, key=index)
+            ticket = server.submit(prompts[index], budgets[index], key=index)
             tickets.append(ticket)
             active.append(ticket)
             index += 1
@@ -155,9 +171,9 @@ def dew_run(server, prompts: list[np.ndarray], output: int):
     server.run()
     results = [ticket.result().host() for ticket in tickets]
     rows = []
-    for ticket, start, result in zip(tickets, sent, results, strict=True):
+    for ticket, start, result, budget in zip(tickets, sent, results, budgets, strict=True):
         count = int(result.lengths[0])
-        assert count == output, (count, output)
+        assert count == budget, (count, budget)
         rows.append({"tokens": count, "ttft": ticket.first - start,
                      "itl": (ticket.finished - ticket.first) / max(count - 1, 1),
                      "latency": ticket.finished - start, "client_queue": start - began})
@@ -244,7 +260,7 @@ def dew_points(args):
     task = dataclasses.replace(task, sampling=Sampling(temperature=0, eos_token_ids=None))
     if args.vocab_limit > task.model.vocab_size:
         raise ValueError("--vocab-limit exceeds the model vocabulary")
-    capacity = longest_prompt(args) + args.output
+    capacity = longest_request(args)
     load_seconds = time.perf_counter() - began
     print(f"loaded in {load_seconds:.2f}s", flush=True)
     # Where the weights sit: the devices they span, and the mesh axes that split some weight.
@@ -262,6 +278,7 @@ def dew_points(args):
     for slots in args.slots:
         count = args.requests or max(64, 2 * slots)
         prompts = prompts_for(slots, count, args)
+        budgets = budgets_for(slots, count, args)
         warm = prompts_for(slots, slots, args, warm=True)
         began = time.perf_counter()
         server = Server.from_task(task, slots=slots, capacity=capacity, admission=args.admission or None,
@@ -269,13 +286,13 @@ def dew_points(args):
         print(f"slots {slots}: built in {time.perf_counter() - began:.2f}s", flush=True)
         # Every admission its devices have room for, and every decoding step, compiled before it is timed.
         server.prepare(sorted({len(prompt) for prompt in prompts}))
-        dew_run(server, warm, args.output)
+        dew_run(server, warm, budgets_for(slots, slots, args, warm=True))
         print(f"slots {slots}: warm in {time.perf_counter() - began:.2f}s", flush=True)
         # The server's step programs, whichever it runs (`dew.inference.serving_kernel._stepped`).
         compiles = Compiles("_stepped").__enter__()
         repeats = []
         for repeat in range(args.repeats):
-            measured, generations = dew_run(server, prompts, args.output)
+            measured, generations = dew_run(server, prompts, budgets)
             repeats.append(measured)
             if args.generations and repeat == 0:
                 destination = args.out.with_name(f"{args.out.stem}-slots{slots}.npz")
@@ -292,7 +309,8 @@ def dew_points(args):
             point["process_peak_device_bytes"] = peak_memory.max_peak(peak_memory.local_peaks())
         if args.rate:
             opened = prompts_for(slots, args.requests or 6 * slots, args)
-            point["open_loop"] = [dew_open(server, opened, args.output, rate) for rate in args.rate]
+            given = budgets_for(slots, len(opened), args)
+            point["open_loop"] = [dew_open(server, opened, given, rate) for rate in args.rate]
         if args.profile:
             point["profile"] = profile_decode(server, prompts[:slots], args.output, args.profile_steps,
                                               args.out.with_name(f"{args.out.stem}-slots{slots}-profile"))
@@ -306,40 +324,44 @@ async def async_sweep(args, request, streamed=None):
     for slots in args.slots:
         count = args.requests or max(64, 2 * slots)
         prompts = prompts_for(slots, count, args)
+        budgets = budgets_for(slots, count, args)
         warm = prompts_for(slots, slots, args, warm=True)
         gate = asyncio.Semaphore(slots)
-        await asyncio.gather(*(request(row, args.output, gate, time.perf_counter()) for row in warm))
+        await asyncio.gather(*(request(row, budget, gate, time.perf_counter()) for row, budget in zip(
+            warm, budgets_for(slots, slots, args, warm=True), strict=True)))
         repeats = []
         for _ in range(args.repeats):
             began = time.perf_counter()
-            rows = await asyncio.gather(*(request(row, args.output, gate, began) for row in prompts))
+            rows = await asyncio.gather(*(request(row, budget, gate, began)
+                                          for row, budget in zip(prompts, budgets, strict=True)))
             repeats.append(metrics(rows, time.perf_counter() - began, prompts))
         point = {"slots": slots, "repeats": repeats,
                  "prompt_sha256": fingerprint(prompts)}
         if args.rate:
             opened = prompts_for(slots, args.requests or 6 * slots, args)
-            point["open_loop"] = [await async_open(slots, opened, args.output, rate, streamed)
+            given = budgets_for(slots, len(opened), args)
+            point["open_loop"] = [await async_open(slots, opened, given, rate, streamed)
                                   for rate in args.rate]
         points.append(point)
         print(json.dumps(point), flush=True)
     return points
 
 
-async def async_open(slots, prompts, output, rate, streamed):
+async def async_open(slots, prompts, budgets, rate, streamed):
     """Open-loop requests to an engine whose own scheduler queues them."""
     arrivals = arrivals_for(slots, len(prompts), rate)
     began = time.perf_counter()
 
     async def arrive(index):
         await asyncio.sleep(max(0.0, began + float(arrivals[index]) - time.perf_counter()))
-        stamps = await streamed(prompts[index], output)
-        assert len(stamps) == output, (len(stamps), output)
+        stamps = await streamed(prompts[index], budgets[index])
+        assert len(stamps) == budgets[index], (len(stamps), budgets[index])
         return stamps[0] - (began + arrivals[index]), np.diff(stamps)
 
     results = await asyncio.gather(*(arrive(index) for index in range(len(prompts))))
     wall = time.perf_counter() - began
     return open_metrics(rate, [ttft for ttft, _ in results], np.concatenate([gaps for _, gaps in results]),
-                        wall, len(prompts) * output)
+                        wall, sum(budgets))
 
 
 async def vllm_points(args):
@@ -449,6 +471,9 @@ def main():
                         help="serve prompts of unlike lengths, log-normal about --prompt with this standard "
                              "deviation (chat traffic's is about 1.2)")
     parser.add_argument("--output", type=int, default=128)
+    parser.add_argument("--output-spread", type=float, default=0.0,
+                        help="draw unlike counts of tokens, log-normal about --output with this standard "
+                             "deviation, so requests finish one by one")
     parser.add_argument("--vocab-limit", type=int, default=150_000)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--admission", type=int, default=0)
@@ -500,8 +525,10 @@ def main():
         except ValueError as error:
             parser.error(str(error))
     if (min(args.slots) < 1 or min(args.prompt, args.output, args.repeats, args.profile_steps) < 1
-            or min(args.requests, args.prompt_spread) < 0 or args.vocab_limit <= 100):
+            or min(args.requests, args.prompt_spread, args.output_spread) < 0 or args.vocab_limit <= 100):
         parser.error("counts must be positive; --requests=0 chooses the default")
+    if args.output_spread and (args.generations or args.profile):
+        parser.error("--generations and --profile take requests of one --output")
     if args.peak_run is not None:
         # The timed repeats' work alone: no generations written, no open-loop rates, no profile.
         dew_points(argparse.Namespace(**{**vars(args), "slots": [args.slots[args.peak_run]],
@@ -531,7 +558,7 @@ def main():
     served |= {"mesh": args.mesh} if args.backend in ("dew", "vllm-engine") else {}
     record = {"backend": args.backend, "model": args.model, "hardware": hardware,
               "prompt": args.prompt, "prompt_spread": args.prompt_spread, "output": args.output,
-              "vocab_limit": args.vocab_limit,
+              "output_spread": args.output_spread, "vocab_limit": args.vocab_limit,
               "sampling": {"temperature": 0, "ignore_eos": True}, "warm_output": args.output,
               "transport": "HTTP streaming" if args.backend == "vllm" else "in-process",
               **served, "host": platform.processor(), "sweep": points}
