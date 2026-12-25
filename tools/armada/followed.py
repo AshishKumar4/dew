@@ -820,9 +820,11 @@ class Log:
             self.file.write(line + "\n")
 
     def born(self) -> None:
-        """When this process began, and what started it."""
+        """When this process began, and what started it: where uv ran it, the process that launched uv."""
         self.write("began", time.time())
-        self.write("parent", os.getppid())
+        parent = os.getppid()
+        name, _, rest = Path(f"/proc/{parent}/stat").read_text().partition("(")[2].rpartition(")")
+        self.write(*(("launcher", rest.split()[1]) if name == "uv" else ("parent", parent)))
 
     def start(self, kind: str) -> None:
         """A child started that records itself, by how it counts (`start`)."""
@@ -840,7 +842,8 @@ class Log:
         child goes on from there and nothing that ran here is seen again. A fork of a start's own (a
         `preexec_fn`'s), which no `FORK` named, is no child of this process's to follow."""
         if self.forking:
-            before = [line for line in self.lines if not line.startswith(("began\t", "parent\t"))]
+            before = [line for line in self.lines
+                      if not line.startswith(("began\t", "parent\t", "launcher\t"))]
             self.lines.clear()
             self.open()
             self.born()
@@ -973,15 +976,15 @@ def gpu_memory(backend: str = "gpu") -> tuple[int, int] | str:
 
 
 def logged(path: Path) -> dict:
-    """A child's log read back: whose it is, what process started it, whether it is a helper's (`HELPERS`),
-    the files it executed and read and the modules it imported, its reads of the backend, how many children
-    it followed in turn, whether it started one no event sees or was not followed itself, its life, its GPU
-    pool, whether it closed, and whether it ended (`over`), asked before the log is read, so nothing the
-    child logged after is missed."""
-    record = {"over": over(int(path.stem)), "pid": int(path.stem), "parent": None, "helper": False,
-              "file": "", "files": set(), "reads": set(), "expected": 0, "launched": 0, "unfollowed": False,
-              "why": [], "began": 0.0,
-              "ended": None, "pool": None, "peak": None, "inherited": False, "closed": False}
+    """A child's log read back: whose it is, what process started it or launched uv for it, whether it is a
+    helper's (`HELPERS`), the files it executed and read and the modules it imported, its reads of the
+    backend, how many children it followed in turn, whether it started one no event sees or was not followed
+    itself, its life, its GPU pool, whether it closed, and whether it ended (`over`), asked before the log is
+    read, so nothing the child logged after is missed."""
+    record = {"over": over(int(path.stem)), "pid": int(path.stem), "parent": None, "launcher": None,
+              "helper": False, "file": "", "files": set(), "reads": set(), "expected": 0, "launched": 0,
+              "unfollowed": False, "why": [], "began": 0.0, "ended": None, "pool": None,
+              "peak": None, "inherited": False, "closed": False}
     for line in path.read_text().splitlines():
         kind, _, value = line.partition("\t")
         if kind == "owner":
@@ -998,7 +1001,7 @@ def logged(path: Path) -> dict:
             record["why"].append(value)
         elif kind in ("began", "ended"):
             record[kind] = float(value)
-        elif kind in ("pool", "peak", "parent"):
+        elif kind in ("pool", "peak", "parent", "launcher"):
             record[kind] = int(value)
         elif kind in ("inherited", "helper", "closed"):
             record[kind] = value == "1"
@@ -1053,17 +1056,18 @@ def gathered(directory: Path, expected: dict[str, int], launched: dict[str, int]
 def unmatched(own: list[dict], roots: Collection[int], expected: int, launched: int) -> list[str]:
     """Where the children's logs `own` are not one for each start, by the process that made it: `expected` of
     `roots`' together and each child's own, each start's child a log that names its starter; and one for each
-    launch (uv's run of this interpreter, whose child names uv), `launched` of theirs and each child's. A
-    helper's (`HELPERS`) is no start's: counted with the rest, the resource tracker's stood for a child that
-    ran with no recorder."""
-    starts = {None: expected, **{record["pid"]: record["expected"] for record in own}}
-    children = Counter(None if record["parent"] in roots else record["parent"]
-                       for record in own if not record["helper"])
-    launches = launched + sum(record["launched"] for record in own)
-    apart = sum(count for parent, count in children.items() if parent not in starts)
-    return [f"{children[pid]} child logs for {count} starts of one process" for pid, count in starts.items()
-            if children[pid] != count] + (
-        [f"{apart} child logs for {launches} launches"] if apart != launches else [])
+    launch (uv's run of this interpreter, whose child names who launched uv), `launched` of theirs and each
+    child's. A log whose starter is none of these is a child of one that ran with no recorder. A helper's
+    (`HELPERS`) is no start's: counted with the rest, the resource tracker's stood for such a child."""
+    found = []
+    for made, count, by, said in (("expected", expected, "parent", "starts"),
+                                  ("launched", launched, "launcher", "launches")):
+        owed = {None: count, **{record["pid"]: record[made] for record in own}}
+        logs = Counter(None if record[by] in roots else record[by] for record in own
+                       if not record["helper"] and (record["launcher"] is None) == (by == "parent"))
+        found += [f"{logs[pid]} child logs for {owed.get(pid, 0)} {said} of one process"
+                  for pid in {**owed, **logs} if logs[pid] != owed.get(pid, 0)]
+    return found
 
 
 def _most_at_once(records: list[dict], weight) -> int:

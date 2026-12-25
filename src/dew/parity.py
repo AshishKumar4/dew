@@ -14,7 +14,7 @@ import functools
 import hashlib
 import itertools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -262,8 +262,24 @@ def _interval(mine: np.ndarray, theirs: np.ndarray,
     return _quantiles(_ratio_of_logs(logsumexp(mine[picks], axis=1), logsumexp(theirs[picks], axis=1)), tails)
 
 
-LOOK_CHUNK = 2000
-"""Resamples a look's intervals draw at once (`_look_intervals`), bounding their counts' memory."""
+RESAMPLED = 1 << 15
+"""Entries of a chunk's counts (`_resampled_counts`), its resamples times its draws: 256 KiB, which a core's
+cache holds while they are drawn, counted and multiplied (40,000 resamples of 2,560 draws in 0.77 s, and in
+1.40 s by chunks of 2,000 resamples)."""
+
+
+def _resampled_counts(count: int, resamples: int) -> Iterator[tuple[slice, np.ndarray]]:
+    """`resamples` resamples of `count` draws from the fixed key, in chunks of RESAMPLED entries: a chunk's
+    rows, and how many times each holds every draw. A resample's sum is its row's product with the draws."""
+    rng = np.random.default_rng(0)
+    chunk = max(RESAMPLED // count, 1)
+    for start in range(0, resamples, chunk):
+        rows = min(chunk, resamples - start)
+        picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
+        yield (slice(start, start + rows),
+               np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count).astype(np.float64))
+
+
 SCALED_SPAN = 700.0
 """The span of a leaf's log squared errors past which a resample's sum is taken by its logs
 (`_Resampled`): scaled by its largest, an error 708 below it is a subnormal float64, its digits lost,
@@ -297,17 +313,11 @@ def _shared_intervals(parts: Sequence["_Draws"], tails: tuple[float, float]
         held.append(np.empty((LOOK_RESAMPLES, mine.shape[1])))
         groups.setdefault(len(mine), []).append(index)
     for count, members in groups.items():
-        rng = np.random.default_rng(0)
-        for start in range(0, LOOK_RESAMPLES, LOOK_CHUNK):
-            rows = min(LOOK_CHUNK, LOOK_RESAMPLES - start)
-            picks = rng.integers(0, count, (rows, count)) + count * np.arange(rows)[:, None]
-            counts = np.bincount(picks.ravel(), minlength=rows * count).reshape(rows, count)
-            counts = counts.astype(np.float64)
+        for rows, counts in _resampled_counts(count, LOOK_RESAMPLES):
             logged = functools.cache(lambda counts=counts: _logs_of(counts))
             for index in members:
                 arms = prepared[index][3]
-                held[index][start:start + rows] = _ratio_of_logs(*(arm.summed(counts, logged)
-                                                                   for arm in arms))
+                held[index][rows] = _ratio_of_logs(*(arm.summed(counts, logged) for arm in arms))
     found = []
     for (mine, theirs, unread, _), resampled in zip(prepared, held, strict=True):
         found.append([nothing if unread[leaf] else (_pooled(mine[:, leaf], theirs[:, leaf]),
@@ -521,28 +531,27 @@ def _geometric(ratios: np.ndarray, tails: tuple[float, float],
                resamples: int = BOOTSTRAP) -> tuple[float, float, float]:
     """The geometric mean of log ratios `ratios` (one a draw) and its bootstrap interval over the draws, its
     lower and upper `tails` left out, by `resamples` resamples (LOOK_RESAMPLES for a look's share of the
-    budget), drawn LOOK_CHUNK at a time."""
+    budget)."""
     return _geometrics([(ratios, resamples)], tails)[0]
 
 
 def _geometrics(asked: Sequence[tuple[np.ndarray, int]], tails: tuple[float, float]
                 ) -> list[tuple[float, float, float]]:
-    """`_geometric` of each of `asked` (its log ratios and its resamples), each the one it finds alone: every
-    one of a draw count and resamples resampled by that count's one stream from the fixed key, each chunk of
-    it drawn once and read by every one of them in turn, none held past its chunk."""
+    """`_geometric` of each of `asked` (its log ratios and its resamples): every one of a draw count and
+    resamples resampled by that count's one stream from the fixed key (`_resampled_counts`), all of them in
+    one product a chunk."""
     found: list[tuple[float, float, float]] = [(float("nan"), float("nan"), float("nan"))] * len(asked)
     groups: dict[tuple[int, int], list[int]] = {}
     for index, (ratios, resamples) in enumerate(asked):
         if len(ratios):
             groups.setdefault((len(ratios), resamples), []).append(index)
     for (count, resamples), members in groups.items():
-        rng, means = np.random.default_rng(0), {member: np.empty(resamples) for member in members}
-        for start in range(0, resamples, LOOK_CHUNK):
-            picks = rng.integers(0, count, (min(LOOK_CHUNK, resamples - start), count))
-            for member in members:
-                means[member][start:start + len(picks)] = asked[member][0][picks].mean(axis=1)
-        for member in members:
-            ratios, held = asked[member][0], means[member]
+        drawn = np.stack([asked[member][0] for member in members], axis=1)
+        means = np.empty((resamples, len(members)))
+        for rows, counts in _resampled_counts(count, resamples):
+            means[rows] = counts @ drawn / count
+        for member, held in zip(members, means.T, strict=True):
+            ratios = asked[member][0]
             found[member] = (float(np.exp(ratios.mean())), float(np.exp(np.quantile(held, tails[0]))),
                              float(np.exp(np.quantile(held, 1 - tails[1]))))
     return found
