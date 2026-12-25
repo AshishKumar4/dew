@@ -1098,21 +1098,20 @@ def test_a_batch_that_does_not_fit_whole_is_split_before_anything_is_recomputed(
             assert verdict.headroom < 0 and verdict.temp is not None and verdict.admitted is not None
 
 
+def first_probe(monkeypatch, split) -> dict:
+    """The first probe of a tiny LM's step read in `split` microbatches, compiled with all of LIMIT free
+    (`needs`)."""
+    trainer = lm(split=split)
+    needs(monkeypatch, trainer)
+    return trainer.plan["probes"][0]
+
+
 def test_argument_shortfalls_rule_out_only_splits_that_exceed_capacity(monkeypatch):
-    """A window adds unavoidable bytes. A temporary lack of free space rules out no split."""
-    from affine_run import Replaying
-
-    from dew.data.dataset import Loader
-
-    def measured(split):
-        trainer = lm(split=split)
-        needs(monkeypatch, trainer)
-        return trainer.plan["probes"][0]
-
-    whole, split = measured(1), measured(2)
+    """A window adds unavoidable bytes: where only the unsplit argument tree fits, each split is ruled out
+    once across every rung its search probes."""
+    whole, split = first_probe(monkeypatch, 1), first_probe(monkeypatch, 2)
     argument = whole["argument"]
     assert argument < split["argument"]
-    # Only the unsplit argument tree fits. Pay for each ruled-out split once across all rungs.
     capacity = argument + (split["argument"] - argument) // 8
     free_until_placed(monkeypatch, capacity, capacity)
     with pytest.raises(PlanRefused) as refused:
@@ -1123,7 +1122,10 @@ def test_argument_shortfalls_rule_out_only_splits_that_exceed_capacity(monkeypat
     assert all(splits.count(split) == 1 for split in alone), splits
     assert len({json.dumps(probe.rung, sort_keys=True) for probe in refused.value.probes}) > 1, splits
 
-    # If even the whole batch's state exceeds capacity, no additional compile can help.
+
+def test_a_state_past_capacity_rules_out_the_whole_batch_alone(monkeypatch):
+    """Where even the whole batch's state exceeds capacity, no further compile can help: the search probes
+    the unsplit step alone, and rules it out."""
     free(monkeypatch, LIMIT)
     trainer = lm()
     state, _, _ = trainer.place()
@@ -1135,7 +1137,16 @@ def test_argument_shortfalls_rule_out_only_splits_that_exceed_capacity(monkeypat
     assert 1 in refused.value.alone, refused.value.alone
     assert [probe.split for probe in refused.value.probes] == [1], refused.value.probes
 
-    # The allocator can hold the arguments but has only half that space free during planning.
+
+def test_a_temporary_lack_of_free_space_rules_out_no_split(monkeypatch):
+    """The allocator can hold the arguments but has only half that space free during planning: no split is
+    ruled out alone, and the search probes more than one recomputation."""
+    from affine_run import Replaying
+
+    from dew.data.dataset import Loader
+
+    whole = first_probe(monkeypatch, 1)
+    argument = whole["argument"]
     capacity = argument + 3 * whole["temp"] // 4
     monkeypatch.setattr(jax.Device, "memory_stats", lambda device: {
         "bytes_limit": capacity, "bytes_in_use": capacity - argument // 2})
