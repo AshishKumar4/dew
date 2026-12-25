@@ -34,7 +34,7 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from dew._rime.rows_dispatch import rime_kernel
-from dew.algebra import scan, setting
+from dew.algebra import setting
 from dew.nn import norms
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
