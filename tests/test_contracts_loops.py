@@ -67,6 +67,11 @@ def _drawn(model, shape: tuple[int, int] = (2, 12)):
     return lambda seed: jax.tree.map(lambda leaf: leaf[0], draws([seed]))
 
 
+def _first_window(draws) -> tuple:
+    """Place 0's draw of `draws` (`_draws`), of the program a check-1 draw of `_windows` compiled."""
+    return jax.tree.map(lambda leaf: leaf[0], draws(range(WINDOWS)))
+
+
 def _windows(draws, last):
     """A check-1 draw of `WINDOWS` windows `draws` draws apart (`_draws`), `last(place)` each one's last
     operand: the first axis of every leaf is the windows', as `_each` takes them and `assert_as_exact`'s
@@ -231,11 +236,12 @@ def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
     one `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start,
     where two adjacent banks a pass kept them twice."""
     recomputed, kept = _window(remat=True), _window(remat=False)
+    draws = _draws(kept)
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
-                    _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
+                    _windows(draws, lambda place: (2, 4, 6)[place % 3]),
                     "a window's one history of endpoints",
                     seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
-    variables, tokens, *rest = _drawn(kept)(0)
+    variables, tokens, *rest = _first_window(draws)
     program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
     assert _histories(program, (4, 2, *tokens.shape, recomputed.emb_features)) == 1
 
@@ -520,14 +526,15 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from dew.telemetry.instrumentation import hlo_instructions
 
     window, saving, offloading = _offloading_window()
+    draws = _draws(window, (4, 8))
     assert_as_exact(_each(_step(window.clone(remat=offloading), scan="scanned")),
                     dew_path(_each(_step(window.clone(remat=saving), scan="scanned"))),
-                    _windows(_draws(window, (4, 8)), lambda place: (2, 4)[place % 2]),
-                    "an unrolled offloading window", seeds=8,
+                    _windows(draws, lambda place: (2, 4)[place % 2]), "an unrolled offloading window",
+                    seeds=8,
                     truth_fn=_each(_step(window.clone(dtype=jnp.float64), scan="scanned")), terms=False,
                     examples=True)
     offloaded = window.clone(remat=offloading)
-    assert np.isfinite(np.asarray(_manual_step(offloaded, _drawn(window, (4, 8))(0), passes=4))).all()
+    assert np.isfinite(np.asarray(_manual_step(offloaded, _first_window(draws), passes=4))).all()
     compiled = _on_a_b300(offloaded, (4, 8))
     instructions = hlo_instructions(compiled).values()
     whiles = [each for each in instructions if each.op == "while"]
