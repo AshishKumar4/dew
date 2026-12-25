@@ -1847,8 +1847,8 @@ def test_a_training_steps_gradient_lowers_after_one_certification_whatever_its_v
     operands = Chunk(qk, qk, v, beta=shape((2, 256, 4), jnp.bfloat16), gate=shape((2, 256, 4), jnp.bfloat16),
                      log_a=shape((4,), jnp.float32), bias=shape((4,), jnp.float32))
     before = {id(certified) for certified in report.certifications()}
-    # Lowered on the A100's compile-only devices, the template named (the delta rule's default route takes Rime's
-    # launches first): the next kernel the route takes is no Mosaic one.
+    # Lowered on the A100's compile-only devices, the template named (the delta rule's default route takes
+    # Rime's launches first): the next kernel the route takes is no Mosaic one.
     with (refusals.scope(), refusals.certifying(compile_only_gpus('sm80')[0]),
           generation.chosen(gated_delta_rule='mosaic_gpu')):
         lowered_for(jax.grad(lambda given: jnp.sum(chunk(FORMED[0], given)[0].astype(jnp.float32))),
