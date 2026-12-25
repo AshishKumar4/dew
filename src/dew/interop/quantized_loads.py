@@ -118,7 +118,8 @@ def refuse_unrounded(tensors: Mapping[str, unread.Stored], quantization: SourceQ
     product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products alike), which a
     load computing in float32 would not, an input its layer quantizes (W4A4's) rounding twice besides; a
     load packing none computes as it asks. Read off `tensors`' headers at a load's admission, before any of
-    its weights is fetched (`Pretrained.load`, row 19905), or off the tensors a source stating none read."""
+    its weights is fetched (`Pretrained.load`, row 19905), or at its translation off the tensors a source
+    stating no headers (PyTorch pickles alone) read."""
     if np.dtype(dtype) == np.dtype(jnp.bfloat16):
         return
     if any(not isinstance(quantization.as_nvfp4(tensors, name), str) for name in quantization.names(tensors)):

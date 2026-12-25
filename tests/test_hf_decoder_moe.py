@@ -154,7 +154,7 @@ def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_
     with pytest.raises(ValueError):
         Pretrained.load(source, dtype="float32", packed_weights=True, weights=False)
 
-    def banks(weights: bool) -> dict:
+    def banks(*, weights: bool) -> dict:
         loaded = Pretrained.load(source, dtype="bfloat16", packed_weights=True, weights=weights)
         flat = flatten_dict(dict(loaded.variables.get(QUANTIZATION, {})),
                             is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
@@ -163,8 +163,8 @@ def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_
                                                   for part in jax.tree.leaves(bank)])
                 for path, bank in flat.items() if isinstance(bank, NvFp4)}
 
-    held = banks(True)
-    assert held and banks(False) == held
+    held = banks(weights=True)
+    assert held and banks(weights=False) == held
 
 
 @attending("xla")

@@ -1306,9 +1306,8 @@ class _Options:
         """Refuse what a source routed as `routed` states it cannot serve, before any of its weights is read:
         `refuse_unread`'s options where transformers' forward runs it, DEX on DiffusionGemma or over a layer
         or a head the decoder its config builds lacks or does not extend (`refuse_dex`), and packed weights
-        where it states no quantization or where a load computing in another dtype than bfloat16 would pack
-        any of its weights (`quantized_loads.refuse_unrounded`). Its tensors' `headers` (None where it has
-        none to read) tell that, and the parts a verified decoder is assembled from."""
+        where it states no quantization or a load off bfloat16 packs any (`quantized_loads.refuse_unrounded`).
+        Its tensors' `headers` (None where it has none to read) tell that, and a verified decoder's parts."""
         match routed.route:
             case TorchRoute():
                 self.refuse_unread("the transformers forward (tier 3)")
@@ -2255,8 +2254,6 @@ def _translated(config: Mapping[str, object],
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         from dew.interop.quantized_weights import source_aliases
 
-        # Refused at admission off the headers (`_Options.refuse_unserved`); a source of none (PyTorch pickles
-        # alone) here, off the tensors it read.
         quantized_loads.refuse_unrounded(tensors, codec, options.dtype)
         packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
