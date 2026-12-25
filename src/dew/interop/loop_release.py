@@ -20,7 +20,6 @@ lane, or any other field of the loop its later passes compute by.
 from __future__ import annotations
 
 import dataclasses
-import functools
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -95,22 +94,18 @@ def section(model) -> Mapping[str, object]:
 @dataclasses.dataclass(frozen=True)
 class _Field:
     """One field a section states (`SECTION`): its `name`, the model's value of it the writer states
-    (`of`), and its reading of a section's value (`read`, `_records`' reader of its type, the field named
-    in its refusal)."""
+    (`of`), its reading of a section's value (`read`, `_records`' reader of its type, the field named
+    in its refusal), and the names a field naming one takes (`options`, none where it names none)."""
 
     name: str
     of: Callable[[nn.Module], int | float | bool | str]
     read: Callable[[object, str], int | float | bool | str]
+    options: tuple[str, ...] = ()
 
-
-def _chosen(value: object, name: str, *, options: tuple[str, ...]) -> str:
-    """A section's `value` of the field `name`, one of `options` (`_one_of`)."""
-    return _one_of(_records.text(value, name), options, name)
-
-
-def _choice(options: tuple[str, ...]) -> functools.partial[str]:
-    """The reading of a field naming one of `options` (`_chosen`)."""
-    return functools.partial(_chosen, options=options)
+    def value(self, section: Mapping[str, object]) -> int | float | bool | str:
+        """The `section`'s value of this field as its type, one of its `options` where it names one."""
+        value = self.read(section[self.name], self.name)
+        return _one_of(value, self.options, self.name) if isinstance(value, str) and self.options else value
 
 
 _SECTION_FIELDS = (
@@ -119,11 +114,11 @@ _SECTION_FIELDS = (
     _Field("block_size", lambda model: model.loop.rule.block_size, _records.integer),
     _Field("num_passes", lambda model: model.loop.steps, _records.integer),
     _Field("knots", lambda model: model.loop.rule.read_at.knots, _records.integer),
-    _Field("sampler", lambda model: model.loop.sampler, _choice(_SAMPLERS)),
+    _Field("sampler", lambda model: model.loop.sampler, _records.text, _SAMPLERS),
     _Field("previous_weight", lambda model: model.loop.rule.previous_weight, _records.number),
     _Field("adapter_rank", lambda model: model.loop.rule.adapter_rank, _records.integer),
     _Field("memory_lanes", lambda model: model.loop.rule.memory_lanes, _records.integer),
-    _Field("memory_timing", lambda model: model.loop.rule.memory_timing, _choice(_TIMINGS)),
+    _Field("memory_timing", lambda model: model.loop.rule.memory_timing, _records.text, _TIMINGS),
     _Field("identity_keys", lambda model: model.loop.rule.identity_keys, _records.boolean),
     _Field("core_read", lambda model: model.loop.rule.core_read, _records.boolean),
     _Field("anchor_shift", lambda model: model.loop.rule.read_at.anchor_shift, _records.boolean),
@@ -157,7 +152,7 @@ def looped(stated: Mapping[str, object], decoder) -> Loop:
         raise ValueError(f"{SECTION} lacks {missing}, which the residual-read loop checkpoint extension "
                          "reads")
     # Each value as its field's reader read it, its type that reader's.
-    read: dict[str, Any] = {field.name: field.read(held[field.name], field.name) for field in _SECTION_FIELDS}
+    read: dict[str, Any] = {field.name: field.value(held) for field in _SECTION_FIELDS}
     if read["norm_eps"] != norm_eps:
         raise ValueError(f"{SECTION} states norm_eps={held['norm_eps']}, and its decoder's norms take "
                          f"{norm_eps}")
