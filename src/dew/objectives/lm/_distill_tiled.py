@@ -207,35 +207,29 @@ class _DistillLayout:
 
     def slice_student(self, table, columns, local_start, local_w: int, s_gather):
         """Stream one student table + columns tile without gathering the full vocabulary."""
-        from .chunked import _gather_axes, _gather_columns
-
-        s_group, s_widths = self.table_axes
-        if self.stream_mode == "teacher_sharded":
-            shard = _slice_strided_table(table, self.stream_group_size, self.local_vocab,
-                                         local_start, local_w)
-            s_tile = _gather_axes(shard.astype(s_gather), ((), s_widths))
-            s_cols = _slice_strided_columns(columns, self.stream_group_size, self.local_vocab,
-                                            local_start, local_w)
-            return s_tile, s_cols
-        shard = jax.lax.dynamic_slice_in_dim(table, local_start, local_w, axis=0).astype(s_gather)
-        return _gather_axes(shard, self.table_axes), _gather_columns(
-            columns.sliced(local_start, local_w), s_group)
+        return self._sliced(table, columns, local_start, local_w, s_gather, self.table_axes,
+                            "teacher_sharded")
 
     def slice_teacher(self, ref_table, ref_columns, local_start, local_w: int, t_gather, t_op):
         """Stream one teacher table + columns tile aligned with `slice_student`."""
+        tile, columns = self._sliced(ref_table, ref_columns, local_start, local_w, t_gather, self.ref_axes,
+                                     "student_sharded")
+        return tile.astype(t_op), columns
+
+    def _sliced(self, table, columns, local_start, local_w: int, gather, axes, strided: str):
+        """One table + columns tile of width `local_w` at `local_start`, the table cast to `gather` and
+        gathered over `axes` (its `(group, widths)`): where the other side shards the stream (`strided`, a
+        `stream_mode`), the group's strided slices of it, gathered over its widths alone."""
         from .chunked import _gather_axes, _gather_columns
 
-        r_group, r_widths = self.ref_axes
-        if self.stream_mode == "student_sharded":
-            shard = _slice_strided_table(ref_table, self.stream_group_size, self.local_vocab,
-                                         local_start, local_w)
-            t_tile = _gather_axes(shard.astype(t_gather), ((), r_widths)).astype(t_op)
-            t_cols = _slice_strided_columns(ref_columns, self.stream_group_size, self.local_vocab,
-                                            local_start, local_w)
-            return t_tile, t_cols
-        shard = jax.lax.dynamic_slice_in_dim(ref_table, local_start, local_w, axis=0).astype(t_gather)
-        return (_gather_axes(shard, self.ref_axes).astype(t_op),
-                _gather_columns(ref_columns.sliced(local_start, local_w), r_group))
+        group, widths = axes
+        if self.stream_mode == strided:
+            shard = _slice_strided_table(table, self.stream_group_size, self.local_vocab, local_start,
+                                         local_w)
+            return _gather_axes(shard.astype(gather), ((), widths)), _slice_strided_columns(
+                columns, self.stream_group_size, self.local_vocab, local_start, local_w)
+        shard = jax.lax.dynamic_slice_in_dim(table, local_start, local_w, axis=0).astype(gather)
+        return _gather_axes(shard, axes), _gather_columns(columns.sliced(local_start, local_w), group)
 
     def tile_coords(self, local_start, local_w: int, excluded):
         """Coordinate mapping `(first_col, map_labels, tile_excluded, to_global_col)` for a vocab tile."""

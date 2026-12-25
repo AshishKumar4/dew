@@ -1925,26 +1925,24 @@ class StepCompiler[L, E](Ladder[L, E]):
     ) -> tuple[Candidate, TrainState]:
         """Reconstruct `Candidate` and `prepared` shapes from a deserialized AOT executable's input avals
         and shardings without re-tracing the step (row 18761)."""
+        def laid_out(tree, shard_tree, fallback_tree) -> list:
+            # Each leaf's sharding as the executable states it, else the fallback's where it states none.
+            laid = jax.tree.structure(tree).flatten_up_to(shard_tree)
+            fallbacks = jax.tree.leaves(fallback_tree) if fallback_tree is not None else [None] * len(laid)
+            return [fb if sh is None else sh for sh, fb in zip(laid, fallbacks, strict=True)]
+
         def placed_from(tree, shard_tree, fallback_tree):
             if tree is None:
                 return None
-            leaves = jax.tree.leaves(tree)
-            laid = jax.tree.structure(tree).flatten_up_to(shard_tree)
-            fallbacks = jax.tree.leaves(fallback_tree) if fallback_tree is not None else [None] * len(leaves)
-            return jax.tree.unflatten(
-                jax.tree.structure(tree),
-                [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=fb if sh is None else sh)
-                 for aval, sh, fb in zip(leaves, laid, fallbacks, strict=True)])
+            return jax.tree.unflatten(jax.tree.structure(tree), [
+                jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=sharding)
+                for aval, sharding in zip(jax.tree.leaves(tree), laid_out(tree, shard_tree, fallback_tree),
+                                          strict=True)])
 
         def merge_shardings(tree, shard_tree, fallback_tree):
             if tree is None:
                 return fallback_tree
-            leaves = jax.tree.leaves(tree)
-            laid = jax.tree.structure(tree).flatten_up_to(shard_tree)
-            fallbacks = jax.tree.leaves(fallback_tree) if fallback_tree is not None else [None] * len(leaves)
-            return jax.tree.unflatten(
-                jax.tree.structure(tree),
-                [fb if sh is None else sh for sh, fb in zip(laid, fallbacks, strict=True)])
+            return jax.tree.unflatten(jax.tree.structure(tree), laid_out(tree, shard_tree, fallback_tree))
 
         base_state = as_placed(stepping, state)
         # Its window, the run's own or its DiLoCo groups' (`TrainState.window`).

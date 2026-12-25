@@ -325,23 +325,24 @@ class DPOObjective(TokenScorer):
         """Forward FLOPs of policy plus frozen reference over preference windows (rows 17758, 19121):
         trunk counts real input documents with fork visibility, while the full head counts all valid
         gathered target-to-predecessor edges before `_halves` masking."""
-        model = self._counted_trunk(model)
-        lengths, ancestors = self._document_geometry(batch)
-        head_lengths = self._head_lengths(batch)
-        single = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
-            model, head_lengths)
-        return 2.0 * single
+        return self._pair_flops(model, batch, training=False)
 
     def training_flops(self, model, batch: Batch) -> float:
         """Training FLOPs of policy plus 1x forward of frozen reference over windows (rows 17758, 19121)."""
+        return self._pair_flops(model, batch, training=True)
+
+    def _pair_flops(self, model, batch: Batch, *, training: bool) -> float:
+        """The policy's pass over the windows, a training step's or a forward's (`training`), and the frozen
+        reference's forward."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
         head_lengths = self._head_lengths(batch)
-        policy = forked_flops(model, lengths, ancestors, training=True) + self._head_training_flops(
-            model, head_lengths)
-        reference = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
-            model, head_lengths)
-        return policy + reference
+
+        def passed(*, training: bool) -> float:
+            head = self._head_training_flops if training else self._head_forward_flops
+            return forked_flops(model, lengths, ancestors, training=training) + head(model, head_lengths)
+
+        return passed(training=training) + passed(training=False)
 
     def loss(self, variables, batch, step):
         """Compute the preference term over each pair's completion tokens.

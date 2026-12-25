@@ -413,23 +413,21 @@ class GRPOObjective(TokenScorer):
     def model_flops(self, model, batch: Batch) -> float:
         """Forward FLOPs of policy trunk/heads plus optional frozen `beta > 0` reference (rows 17758,
         19212)."""
-        model = self._counted_trunk(model)
-        lengths, ancestors = self._document_geometry(batch)
-        head_rows = self._head_lengths(batch)
-        policy = forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
-            model, batch, head_rows, training=False, include_terms=True)
-        reference = (forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
-            model, batch, head_rows, training=False, include_terms=False) if self.beta > 0 else 0.0)
-        return policy + reference
+        return self._policy_flops(model, batch, training=False)
 
     def training_flops(self, model, batch: Batch) -> float:
         """Training FLOPs of policy trunk/heads plus 1x forward of frozen `beta > 0` reference (rows 17758,
         19212)."""
+        return self._policy_flops(model, batch, training=True)
+
+    def _policy_flops(self, model, batch: Batch, *, training: bool) -> float:
+        """The policy's trunk and heads, a training step's or a forward's (`training`), and the frozen
+        reference's forward where `beta > 0` scores against it."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
         head_rows = self._head_lengths(batch)
-        policy = forked_flops(model, lengths, ancestors, training=True) + self._policy_head_flops(
-            model, batch, head_rows, training=True, include_terms=True)
+        policy = forked_flops(model, lengths, ancestors, training=training) + self._policy_head_flops(
+            model, batch, head_rows, training=training, include_terms=True)
         reference = (forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
             model, batch, head_rows, training=False, include_terms=False) if self.beta > 0 else 0.0)
         return policy + reference
