@@ -161,7 +161,9 @@ def test_each_documents_time_reads_its_own_rows_on_rows_split_over_devices():
 
     rule = ResidualReads(1, TimeReads(5, anchor_shift=True), adapter_rank=2, memory_lanes=2, step_gate=True)
     model = decoder(Loop(3, step_norm=False, rule=rule))
-    times = np.asarray([[0.0, 0.5, 0.75], [0.0, 0.25, 0.6]], np.float64)
+    # Each row's documents' times, an input of the draw's, so the float64 truth reads them widened.
+    times = np.asarray([[0.0, 0.5, 0.75], [0.0, 0.25, 0.6]], np.float32)
+    drawn = moved_draw(model)
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
 
     def query(model):
@@ -173,16 +175,15 @@ def test_each_documents_time_reads_its_own_rows_on_rows_split_over_devices():
         return jax.jit(at)
 
     @as_given
-    def split(variables, tokens):
+    def split(variables, tokens, times):
         rows = NamedSharding(mesh, PartitionSpec("data"))
         with jax.set_mesh(mesh):
             held = jax.device_put(variables, NamedSharding(mesh, PartitionSpec()))
-            # The float32 arm's times its own, placed whatever precision the check runs it under.
-            placed = jax.device_put((tokens, times.astype(np.float32), DOCUMENTS), rows)
+            placed = jax.device_put((tokens, times, DOCUMENTS), rows)
             return jax.tree.map(np.asarray, query(model)(held, *placed))
 
     def alone(model):
-        return lambda variables, tokens: query(model)(variables, tokens, times, DOCUMENTS)
+        return lambda variables, tokens, times: query(model)(variables, tokens, times, DOCUMENTS)
 
-    assert_as_exact(split, dew_path(alone(model)), moved_draw(model), "a refined query's rows split", seeds=8,
-                    truth_fn=alone(model.clone(dtype=jnp.float64)))
+    assert_as_exact(split, dew_path(alone(model)), lambda seed: (*drawn(seed), times),
+                    "a refined query's rows split", seeds=8, truth_fn=alone(model.clone(dtype=jnp.float64)))
