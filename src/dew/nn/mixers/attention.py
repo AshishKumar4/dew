@@ -1794,8 +1794,10 @@ class CausalSelfAttention(nn.Module):
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
-                and self._one_work_list(store, masking.query, query_sinks=self.projected_sinks,
-                                        biased=self.relative_bias is not None))
+                and self._one_work_list(
+                    store, masking.query, self.sinks if not self.projected_sinks else
+                    jax.ShapeDtypeStruct(masking.query.shape[:3], jnp.float32),
+                    biased=self.relative_bias is not None))
 
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
@@ -1978,7 +1980,7 @@ class CausalSelfAttention(nn.Module):
             if starts is not None and (self.ctx.sliding_window is None
                                        or self.ctx.sliding_window >= key.shape[-3]):
                 def step_route(given):
-                    paged = self._paged_route(append.store, query[:, 0], given is not None, sinks is not None)
+                    paged = self._paged_route(append.store, query[:, 0], given is not None, sinks)
                     if paged is not None and append.store.paged_of(paged) is not None:
                         return paged, None
                     return paged, dispatched_route(
@@ -2022,7 +2024,7 @@ class CausalSelfAttention(nn.Module):
             # A query's own sinks, which no paged kernel takes.
             paged = None
         else:
-            paged = self._paged_route(store, query_step, starts is not None, sinks is not None, at)
+            paged = self._paged_route(store, query_step, starts is not None, sinks, at)
         kernel = None if paged is None else store.paged_of(generation.published(paged))
         if kernel is not None:
             out = store.decode(query_step, paged_reads, kernel, self.ctx.attn_logit_softcap, starts,
@@ -2087,9 +2089,9 @@ class CausalSelfAttention(nn.Module):
         # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
         # the work list's spans, each its query's slot, do not state: its keys by the mask below.
         listed = jax.ShapeDtypeStruct((rows, max(layout.fed, layout.width), *query.shape[2:]), query.dtype)
-        work = WorkList(layout, store.tile(listed))
+        work = WorkList(layout, store.tile(listed, self.ctx.attn_logit_softcap, self.sinks))
         listed = jax.ShapeDtypeStruct((work.items, work.tile, *query.shape[2:]), query.dtype)
-        if not groups and self._one_work_list(store, listed, groups=layout.groups):
+        if not groups and self._one_work_list(store, listed, self.sinks, groups=layout.groups):
             queries, slots = work.packed(layout.apart(query), 0), work.packed((live, prompt), -1)
             out = self._spanned(store, queries, slots, work.readers, window, self.sinks)
             return layout.joined(*work.apart(out))
@@ -2220,19 +2222,18 @@ class CausalSelfAttention(nn.Module):
         return layout.joined(read(rows, chosen[0], live, None),
                              read(prompted, chosen[1], prompt, layout.owners))
 
-    def _one_work_list(self, store: KVStore, query, *, groups: int | None = None, query_sinks: bool = False,
+    def _one_work_list(self, store: KVStore, query, sinks, *, groups: int | None = None,
                        biased: bool = False) -> bool:
-        """Whether `query` can run as one work list via `store.attend_rows`, its rows by `groups` where they
-        are a mixed call's (`WorkList`), each query its own sinks (`query_sinks`) or a relative
-        bias scoring its logits (`biased`) where it has them."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap, groups=groups, query_sinks=query_sinks,
-                                  biased=biased):
+        """Whether `query` can run as one work list via `store.attend_rows` from the `sinks` it launches with
+        (a head's, or each query's own by their shape; None without any), its rows by `groups` where they are
+        a mixed call's (`WorkList`), a relative bias scoring its logits where `biased`."""
+        if not store.attends_rows(query, self.ctx.attn_logit_softcap, sinks, groups=groups, biased=biased):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,
                               force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-                              softcap=self.ctx.attn_logit_softcap, named=chosen_attention())
+                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=chosen_attention())
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
@@ -2274,7 +2275,7 @@ class CausalSelfAttention(nn.Module):
 
         return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, Kind.OUTPUT),))
 
-    def _paged_route(self, store, query, windowed: bool, sunk: bool, at=None) -> Route | None:
+    def _paged_route(self, store, query, windowed: bool, sinks, at=None) -> Route | None:
         """Select the paged/quantized cache decode route without publishing it, or None if dense, or if each
         query reads its own slots `at` of a cache of no pages."""
         if store.layout.page_size is None and (store.layout.quantized is None or at is not None):
@@ -2282,7 +2283,7 @@ class CausalSelfAttention(nn.Module):
         return store.paged_route(query, softcap=self.ctx.attn_logit_softcap,
                                  arithmetic=reference_only(query, self.ctx.dtype, self.ctx.precision,
                                                            self.ctx.force_fp32_for_softmax),
-                                 named=chosen_attention(), windowed=windowed, sinks=sunk,
+                                 named=chosen_attention(), windowed=windowed, sinks=sinks,
                                  kept=None if at is None else at.shape[-1])
 
     def _decode_masks(self, positions, rows: int, key_length: int, valid, history: dict[str, jax.Array]
