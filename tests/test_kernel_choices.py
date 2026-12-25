@@ -297,3 +297,49 @@ def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
     branches = generation.lowered_by_each(options.price_context)
     prices = {platform: branch() for platform, branch in branches.items()}
     assert None not in prices.values() and prices["cuda"] != prices["rime_cuda"], prices
+
+
+def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xla_flags(monkeypatch):
+    """Under `kernels.use(attention="xla")`, a mixed program with a selector-chosen Rime grouped GEMM keeps
+    its `__rime$kernel` launch because the lowered module holds a `rime.*` composite; a plain XLA GEMM under
+    `kernels.use(grouped_matmul="xla")` compiles without `RIME_REWRITER_PASS` and unions it with any passes
+    already named in `XLA_FLAGS` (`options.without_pass`)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import algebra
+    from dew.nn.kernels import gemm, options
+    from dew.nn.kernels.templates import compiling
+    from dew.telemetry import hlo
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16, sharding=whole)
+    w = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
+    sizes = jax.ShapeDtypeStruct((4,), jnp.int32, sharding=whole)
+
+    with compiling_for("sm103", mesh), kernels.use(attention="xla"):
+        mixed = options.program(
+            lambda a, b, s: gemm.gemm(a, b, s, out_dtype=jnp.bfloat16)
+        ).compiled(x, w, sizes)
+    (mixed_mod,) = hlo.compiled_modules(mixed)
+    assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(mixed_mod))
+
+    monkeypatch.setenv("XLA_FLAGS", "--xla_disable_hlo_passes=horizontal-loop-fusion")
+    with compiling_for("sm103", mesh), kernels.use(grouped_matmul="xla"):
+        plain_lowered = jax.jit(lambda a, b: a @ b).lower(x, x)
+        targeted_opts = compiling.targeted(plain_lowered, options.compiler_options())
+        plain_compiled = options.program(lambda a, b: a @ b).compiled(x, x)
+    assert targeted_opts is not None
+    disabled = set(str(targeted_opts[options.DISABLED_PASSES]).split(","))
+    assert {"horizontal-loop-fusion", options.RIME_REWRITER_PASS} <= disabled, targeted_opts
+    (plain_mod,) = hlo.compiled_modules(plain_compiled)
+    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(plain_mod))
+
+    with algebra.passes(on=False):
+        alg_opts = options.compiler_options()
+    alg_disabled = set(str(alg_opts[options.DISABLED_PASSES]).split(","))
+    assert {"horizontal-loop-fusion", options.RIME_REWRITER_PASS} <= alg_disabled, alg_opts
