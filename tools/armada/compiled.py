@@ -9,13 +9,12 @@ in them. The keys are JAX's own: a program that changed, or another jaxlib, flag
 no lock names the caches (a third of its changes left JAX as it was), and what no shard reads any more is the
 first to leave when a target outgrows its size.
 
-JAX compresses each program alone; they are kept plain, as GitHub compresses a cache whole, where one
-program's code is much another's. JAX also writes each in place: one a killed test left cut short does not
-decompress, and is not packed."""
+They are kept as JAX writes them, each compressed alone: a quarter larger than GitHub makes of them plain, and
+an eighth of the disk a runner would hold them in. JAX writes each in place: one a killed test left cut short
+does not decompress, and is not packed."""
 
 import argparse
 import collections
-import concurrent.futures
 import importlib
 import io
 import json
@@ -60,21 +59,14 @@ def entries(root: Path) -> Iterator[Path]:
 
 
 def lay(kept: Path, root: Path, laid: Path) -> None:
-    """Write the files `kept` holds into `root`, Dew's cache directory, each program compressed as JAX reads
-    it, and list them in `laid`, each marked unread: an access time no later than its write's is what Linux
-    moves at the next read (`relatime`)."""
-    import zstandard
-
-    def written(path: Path) -> str:
-        name, content = path.relative_to(kept), path.read_bytes()
-        target = root / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(zstandard.compress(content, 1) if name.name.endswith(ENTRY) else content)
-        os.utime(target, ns=(0, target.stat().st_mtime_ns))
-        return name.as_posix()
-
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        laid.write_text(json.dumps(list(pool.map(written, entries(kept)))))
+    """Move the files `kept` holds into `root`, Dew's cache directory, and list them in `laid`, each marked
+    unread: an access time no later than its write's is what Linux moves at the next read (`relatime`)."""
+    names = [path.relative_to(kept) for path in entries(kept)]
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (kept / name).rename(root / name)
+        os.utime(root / name, ns=(0, (root / name).stat().st_mtime_ns))
+    laid.write_text(json.dumps([name.as_posix() for name in names]))
 
 
 def hold(root: Path, held: Path) -> None:
@@ -83,11 +75,11 @@ def hold(root: Path, held: Path) -> None:
 
 
 def pack(root: Path, laid: Path, held: Path, archive: Path, verdicts: Path) -> None:
-    """Write what one bundle added to `root` into `archive`, plain, and the names of what was read of the
-    files `laid` before every bundle: all of them where the disk keeps no access times to tell. `held` names
-    what `root` held as the bundle began, so what another left is never this one's, however that one ended:
-    its tests red, its own packing cut short (row 19754). A bundle with a task its `verdicts` do not state
-    green leaves no archive, as what it added may be why; one cut short as it packs leaves none either."""
+    """Write what one bundle added to `root` into `archive`, and the names of what was read of the files
+    `laid` before every bundle: all of them where the disk keeps no access times to tell. `held` names what
+    `root` held as the bundle began, so what another left is never this one's, however that one ended: its
+    tests red, its own packing cut short (row 19754). A bundle with a task its `verdicts` do not state green
+    leaves no archive, as what it added may be why; one cut short as it packs leaves none either."""
     import zstandard
 
     tasks = [task for each in verdicts.glob("*.json") for task in json.loads(each.read_text()).values()]
@@ -109,7 +101,7 @@ def pack(root: Path, laid: Path, held: Path, archive: Path, verdicts: Path) -> N
             content = path.read_bytes()
             if path.name.endswith(ENTRY):
                 try:
-                    content = zstandard.decompress(content)
+                    zstandard.decompress(content)
                 except zstandard.ZstdError:
                     continue
             add(name, content)

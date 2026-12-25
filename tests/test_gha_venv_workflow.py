@@ -327,8 +327,7 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
     for: alike each time, and apart where that is another instruction set."""
     compiled = load("compiled", "tools/armada")
     kept, day = tmp_path / ".cache/dew-programs", 86_400 * 10**9
-    program = bytes(range(256))
-    as_jax_writes = zstandard.compress(program)
+    as_jax_writes = zstandard.compress(bytes(range(256)))
     leaving = yaml.safe_load((ROOT / ".github/actions/bundle/action.yml").read_text())["runs"]["steps"]
     running = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())["jobs"]["shards-run"]
     keeping = yaml.safe_load((ROOT / ".github/workflows/gha-compiled.yml").read_text())["jobs"]["keep"]
@@ -352,7 +351,7 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         minor = kept / "python3.12"
         return {path.relative_to(minor).as_posix() for path in minor.rglob("*") if path.is_file()}
 
-    written(kept, read_cache=program, unread_cache=program)
+    written(kept, read_cache=as_jax_writes, unread_cache=as_jax_writes)
     for age, name in enumerate(("read", "unread"), 1):
         os.utime(kept / f"python3.12/{name}-cache", ns=(age * day, age * day))
     for number, added in enumerate((({"first_cache": as_jax_writes}, {"dew_links__host": b"host"}),
@@ -363,9 +362,9 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         laid(work, {".venv/bin/python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
                     "workflow-tools/compiled.py": (ROOT / "tools/armada/compiled.py").read_text()})
         (work / ".venv/bin/python").chmod(0o755)
-        compiled.lay(kept, shard, work / "laid.json")
+        compiled.lay(shutil.copytree(kept, work / "restored"), shard, work / "laid.json")
         read = shard / "python3.12/read-cache"
-        assert zstandard.decompress(read.read_bytes()) == program
+        assert read.read_bytes() == as_jax_writes
         os.utime(read, ns=(3 * day, read.stat().st_mtime_ns))  # As a disk that keeps access times has it.
         cut, red = ({f"{name}_cache": as_jax_writes} for name in ("cut", "red"))
         for bundle, (code, programs) in enumerate(((0, added[0]), (None, cut), (1, red), (0, added[1]))):
@@ -389,11 +388,11 @@ def test_the_programs_a_landed_trains_shards_read_or_added_are_kept_for_the_next
         ran(naming, work, GITHUB_OUTPUT=str(work / "named"), XLA_FLAGS=f"--xla_cpu_max_isa={isa}")
     first, again, narrower = (work / "named").read_text().split()
     assert first == again != narrower
-    whole = 4 * len(program) + len(b"form")
+    whole = 4 * len(as_jax_writes) + len(b"form")
     ran(joining, tmp_path, KEPT_BYTES=str(whole))
     assert held() == {"read-cache", "unread-cache", "first-cache", "second-cache", "dew-derived/form"}
-    assert (kept / "python3.12/first-cache").read_bytes() == program
-    assert compiled.join(kept, [], whole - 1) == whole - len(program)
+    assert (kept / "python3.12/first-cache").read_bytes() == as_jax_writes
+    assert compiled.join(kept, [], whole - 1) == whole - len(as_jax_writes)
     assert held() == {"read-cache", "first-cache", "second-cache", "dew-derived/form"}
 
 
