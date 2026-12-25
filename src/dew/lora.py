@@ -1114,7 +1114,8 @@ class _Branch:
                 declared_factors(module, leaf.kernel_axes or (),
                                  factor_shapes((held, leaf.in_features, leaf.features), 1, target.rank,
                                                batch=1),
-                                 whole=target.experts is None, variants=self._variants)
+                                 whole=target.experts is None, variants=self._variants,
+                                 dispatch=leaf.dispatch)
             if (slices := _stored_target(self._sliced, root, module.path)) is not None:
                 declared_slices(module, leaf, slices, self._variants if isinstance(leaf, ExpertBank) else 1)
             return None

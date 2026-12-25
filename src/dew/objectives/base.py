@@ -71,7 +71,7 @@ from dew.nn.numerics import Numerics
 from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress, ReadsProgress
 from dew.nn.protocols import HiddenStates, OutputTable, ProjectsParameters, StagedStacks
-from dew.nn.sharding import LogicalAxes, abstract, boxed_axes, rows_taken
+from dew.nn.sharding import LogicalAxes, abstract, boxed, boxed_axes, boxed_dispatches, rows_taken
 from dew.objectives.drawn import WHOLE, Held, bound_draw, drawn_once, held_read, held_traced
 
 if TYPE_CHECKING:
@@ -284,9 +284,8 @@ Effects = TypeVar("Effects", default=None)
 @dataclass(eq=False)
 class Recorder:
     """What a loss's `Step.sample` and `Step.boundary` calls produced, by name, each with the examples
-    (`Step.example_index`) its rows are: what one run records for others to replay (`Step.tape`). It
-    records concrete values, a loss run outside `jax.jit`; a jitted step records through the trainer's
-    `record`."""
+    (`Step.example_index`) its rows are: what one run records for others to replay (`Step.tape`). It records
+    concrete values, a loss run outside `jax.jit`; a jitted step records through the trainer's `record`."""
     values: dict[str, list[tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
     kinds: dict[str, str] = field(default_factory=dict)
 
@@ -818,8 +817,7 @@ def projected_draw(owner: nn.Module | ProjectsParameters, variables: Variables) 
 
 
 def joined(parts: Mapping[str, Variables]) -> Variables:
-    """Nest each module's tree under its name in every collection it holds;
-    the inverse of `part`."""
+    """Nest each module's tree under its name in every collection it holds; the inverse of `part`."""
     collections = {collection for tree in parts.values() for collection in tree}
     return {collection: {name: tree[collection] for name, tree in parts.items() if collection in tree}
             for collection in sorted(collections)}
@@ -1037,6 +1035,7 @@ class Objective(ABC, Generic[Loss, Effects]):
     untraced: ClassVar[Mapping[str, str]] = {
         "parameter_axes": "a function of the modules its programs run (`program_key`), which the key holds",
         "_drawn_axes": "its draw's boxes, a memo `init` writes: a function of the modules the key holds",
+        "_drawn_dispatches": "its draw's expert banks' dispatches, a memo beside `_drawn_axes`, as it is",
         "_drawn_shapes": "its draw's shapes, a memo `init` writes: a function of the modules and the held "
                          "tree the key holds",
         "_program_cache": "the programs `program` made by name, a memo its first call writes: each traces "
@@ -1193,12 +1192,11 @@ class Objective(ABC, Generic[Loss, Effects]):
 
     def scored_units(self, variables: Variables, batch: Batch, step: Step) -> tuple[Loss, jax.Array] | None:
         """The statistics `loss` returns for `batch`, without its `Aux`, by the loss's own path (its
-        configured terms, its mode and its model's draws under `step`), with each unit's share of their
-        first leaf (a `Ratio`'s total, a routed decoder's prediction total): `[B]` for an example's,
-        `[B, T]` for a token's, the shares summing to that leaf. A method that credits each unit by its
-        own loss reads them (`dew.objectives.perturbation`). None, the default, where the objective states
-        no units, whose whole statistics credit every unit; the model's other collections are left as they
-        are."""
+        configured terms, its mode and its model's draws under `step`), with each unit's share of their first
+        leaf (a `Ratio`'s total, a routed decoder's prediction total): `[B]` for an example's, `[B, T]` for a
+        token's, the shares summing to that leaf. A method that credits each unit by its own loss reads them
+        (`dew.objectives.perturbation`). None, the default, where the objective states no units, whose whole
+        statistics credit every unit; the model's other collections are left as they are."""
         return None
 
     def row_tokens(self, batch: Batch) -> int | None:
@@ -1382,12 +1380,11 @@ class Objective(ABC, Generic[Loss, Effects]):
         return ()
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
-        """Where the runs a pipeline over `stages` stages stacks lie in `store`, the variables a
-        stage-local state is made from: the trainer keeps each stacked by stage on the stage's own
-        devices, its optimizer state and EMA with it (`dew.training.stages`). The default is the
-        `model` the objective holds, whose tree is the objective's own, as its model declares
-        them (`StagedStacks`); an objective that holds its networks in parts of its tree says
-        where each lies."""
+        """Where the runs a pipeline over `stages` stages stacks lie in `store`, the variables a stage-local
+        state is made from: the trainer keeps each stacked by stage on the stage's own devices, its optimizer
+        state and EMA with it (`dew.training.stages`). The default is the `model` the objective holds, whose
+        tree is the objective's own, as its model declares them (`StagedStacks`); an objective that holds its
+        networks in parts of its tree says where each lies."""
         model = vars(self).get("model")
         return model.stage_sites(store, stages) if isinstance(model, StagedStacks) else ()
 
@@ -1468,8 +1465,9 @@ class Objective(ABC, Generic[Loss, Effects]):
                              "Pretrained.load and model.init return")
         tree = projected_draw(self, self.complete_variables(key, tree))
         if not held:
-            # The draw `parameter_axes` reads, the names its boxes carry static under any trace.
+            # The draw `parameter_axes` reads, its boxes' names and dispatches static under any trace.
             self.__dict__.setdefault("_drawn_axes", boxed_axes(tree))
+            self.__dict__.setdefault("_drawn_dispatches", boxed_dispatches(tree))
         # The draw's shapes, static under any trace (`drawn_shapes`).
         self.__dict__.setdefault("_drawn_shapes", _shapes_of(tree))
         return tree
@@ -1492,16 +1490,15 @@ class Objective(ABC, Generic[Loss, Effects]):
     @functools.cached_property
     def parameter_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
         """The logical axes the objective's modules declare on the parameters they make
-        (`nn.with_logical_partitioning`), by each parameter's path from its collection: one table, read
-        off a fresh draw of every module traced for its shapes alone (`init` given an empty tree under
-        `jax.eval_shape`), which placement, the optimizer and a checkpoint read for a drawn tree and a
-        held one alike. A held tree's leaves are held to the draw's shapes, a leaf of another shape
-        refused by its path: its axes would name another parameter's dimensions. An objective that draws
-        no fresh tree (`fresh_variables`' `NotImplementedError`, its documented answer) holds no draw to
-        read: its held tree is placed by its shapes (`dew.inference.place`), its towers by their tables.
-        An objective that holds no tree reads the draw its `init` made first, which the trainer traces for
-        its state's shapes (`_drawn_axes`), where another trace of it was seconds of a Qwen3.5-4B step's
-        compile (row 4260)."""
+        (`nn.with_logical_partitioning`), by each parameter's path from its collection: one table, read off a
+        fresh draw of every module traced for its shapes alone (`init` given an empty tree under
+        `jax.eval_shape`), which placement, the optimizer and a checkpoint read for a drawn tree and a held
+        one alike. A held tree's leaves are held to the draw's shapes, a leaf of another shape refused by its
+        path: its axes would name another parameter's dimensions. An objective that draws no fresh tree
+        (`fresh_variables`' `NotImplementedError`, its documented answer) holds no draw to read: its held tree
+        is placed by its shapes (`dew.inference.place`), its towers by their tables. An objective that holds
+        no tree reads the draw its `init` made first, which the trainer traces for its state's shapes
+        (`_drawn_axes`), where another trace of it was seconds of a Qwen3.5-4B step's compile (row 4260)."""
         held = self.held_variables()
         if held is None and (drawn_axes := self.__dict__.get("_drawn_axes")) is not None:
             return {**self.tower_axes(), **drawn_axes}
@@ -1518,7 +1515,16 @@ class Objective(ABC, Generic[Loss, Effects]):
                 if name in shapes and shapes[name] != np.shape(leaf):
                     raise ValueError(f"the held {name} is {np.shape(leaf)}, where the objective's modules "
                                      f"make it {shapes[name]}")
+        self.__dict__.setdefault("_drawn_dispatches", boxed_dispatches(drawn))
         return {**self.tower_axes(), **boxed_axes(drawn)}
+
+    def boxes(self) -> contextlib.AbstractContextManager[None]:
+        """Its modules' boxes bound while the block runs (`sharding.boxed`): their axes, and the dispatch each
+        expert bank's mixture states (`sharding.ExpertBox`) off the draw `parameter_axes` reads (row 4260),
+        which decides with its placement whether a step exchanges its rows (`expert_routes.exchange_axes`, row
+        19577)."""
+        axes = self.parameter_axes  # Its draw records the banks' dispatches (`_drawn_dispatches`) beside.
+        return boxed(axes, self.__dict__.get("_drawn_dispatches", {}))
 
     def tower_axes(self) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the frozen towers this objective holds beside its draw were drawn in, by their paths in
@@ -2024,9 +2030,9 @@ class Objective(ABC, Generic[Loss, Effects]):
         return not evaluate or (loss and self.joint_scores is not None)
 
     def evaluation_variables(self, variables: Variables, step: Step) -> Variables:
-        """Return the weights a validation pass and a preview score: the
-        step's average when the run keeps one, unless that average is the
-        objective's frozen reference (`ema_is_reference`), else `variables`."""
+        """Return the weights a validation pass and a preview score: the step's average when the run keeps
+        one, unless that average is the objective's frozen reference (`ema_is_reference`), else
+        `variables`."""
         return variables if step.ema is None or self.ema_is_reference else step.ema
 
     def _pipeline_weights(self, state: TrainState, ema: bool | None) -> Variables:
@@ -2216,12 +2222,10 @@ M = TypeVar("M", bound="nn.Module", covariant=True)
 
 @runtime_checkable
 class Source(Protocol[M]):
-    """A loaded model an objective can train in place of a bare model:
-    `LMObjective(qwen, seq_len=512)` reads its `model`, its `variables` as
-    the starting tree and its `text_processor`. `dew.interop.Pretrained` is
-    one; the protocol keeps `dew.objectives` from importing `dew.interop`.
-    `M` is the kind of model it carries, which an objective that trains one
-    kind checks when it reads it."""
+    """A loaded model an objective can train in place of a bare model: `LMObjective(qwen, seq_len=512)` reads
+    its `model`, its `variables` as the starting tree and its `text_processor`. `dew.interop.Pretrained` is
+    one; the protocol keeps `dew.objectives` from importing `dew.interop`. `M` is the kind of model it
+    carries, which an objective that trains one kind checks when it reads it."""
 
     @property
     def model(self) -> M: ...
