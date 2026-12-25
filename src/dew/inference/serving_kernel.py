@@ -37,6 +37,7 @@ from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
+from dew.nn.backbones.layer_names import layer_index
 from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.host_memory import on_host
@@ -54,6 +55,7 @@ from dew.nn.kernels.options import (
 from dew.nn.kernels.templates import bodies, compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
+    LAYERS_ALIKE,
     POOLED,
     ROW_CURSORS,
     SCALES,
@@ -1146,6 +1148,20 @@ def mixed_refusal(model: nn.Module, shapes: Slots, placement: Placement) -> str 
     return None
 
 
+def _layer_alike(path: tuple[jax.tree_util.KeyEntry, ...]) -> tuple[tuple[str, ...], tuple[int, ...]] | None:
+    """What the layers of a stack hold alike at `path` (`LAYERS_ALIKE`), its layer unnamed, and that layer:
+    one name for the same leaf of each layer that lies on its own. None for a leaf of a layer's own, and for
+    one of a run's bank, which holds its layers' beside each other. A loop's later passes lie as layers past
+    the stack's own (`looping.pass_entries`), and one past a row's count holds what the row last ran of it."""
+    if leaf_name(path) not in LAYERS_ALIKE:
+        return None
+    layers = [layer_index(key.key) if isinstance(key, jax.tree_util.DictKey) and isinstance(key.key, str)
+              else None for key in path]
+    numbered = tuple(layer for layer in layers if layer is not None)
+    return (tuple("*" if layer is not None else str(key) for key, layer in zip(path, layers, strict=True)),
+            numbered) if numbered else None
+
+
 def split_donated(state: Slots) -> tuple[Slots, Slots]:
     """Split the state into the matrices a step donates and the vectors it rewrites.
 
@@ -1153,6 +1169,10 @@ def split_donated(state: Slots) -> tuple[Slots, Slots]:
     is written, which is true of every cursor, step count and active flag. So
     only the matrices are donated; the vectors get fresh buffers. Each half
     holds None where the other holds the leaf, and `joined` recombines them.
+    What its layers hold alike (`_layer_alike`: the rows' counts of tokens and
+    their page tables) is kept once, so a call passes one whatever the layers,
+    and works out its tokens' places from it once: the lowest layer's, which
+    every row runs, where a loop's later pass may lie past a row's count.
     A `Formats` tree splits the same way, by the rank each layout describes.
     """
     def matrix(leaf: jax.Array | Format) -> bool:
@@ -1160,8 +1180,18 @@ def split_donated(state: Slots) -> tuple[Slots, Slots]:
             return isinstance(leaf.layout, Layout) and len(leaf.layout.major_to_minor) >= 2
         return leaf.ndim >= 2
 
-    return (jax.tree.map(lambda leaf: leaf if matrix(leaf) else None, state),
-            jax.tree.map(lambda leaf: None if matrix(leaf) else leaf, state))
+    lowest: dict[tuple[str, ...], tuple[int, ...]] = {}
+    for path, _ in jax.tree_util.tree_leaves_with_path(state):
+        if (alike := _layer_alike(path)) is not None:
+            lowest[alike[0]] = min(lowest.get(*alike), alike[1])
+
+    def once(path: tuple[jax.tree_util.KeyEntry, ...], leaf: jax.Array | Format) -> jax.Array | Format | None:
+        alike = _layer_alike(path)
+        return leaf if alike is None or lowest[alike[0]] == alike[1] else None
+
+    kept = jax.tree_util.tree_map_with_path(once, state)
+    return (jax.tree.map(lambda leaf: leaf if matrix(leaf) else None, kept),
+            jax.tree.map(lambda leaf: None if matrix(leaf) else leaf, kept))
 
 
 def _with_counts(state: Slots, counts: CheckedPasses | None) -> Slots:
@@ -1171,8 +1201,17 @@ def _with_counts(state: Slots, counts: CheckedPasses | None) -> Slots:
 
 
 def joined(resident: Slots, carried: Slots) -> Slots:
-    return jax.tree.map(lambda held, other: other if held is None else held, resident, carried,
-                        is_leaf=lambda leaf: leaf is None)
+    """The state whose halves `split_donated` made, each layer holding what it kept once for all of them."""
+    def absent(leaf) -> bool:
+        return leaf is None
+
+    state = jax.tree.map(lambda held, other: other if held is None else held, resident, carried,
+                         is_leaf=absent)
+    kept = {alike[0]: leaf for path, leaf in jax.tree_util.tree_leaves_with_path(state)
+            if (alike := _layer_alike(path)) is not None}
+    return jax.tree_util.tree_map_with_path(
+        lambda path, leaf: leaf if (alike := _layer_alike(path)) is None else kept[alike[0]], state,
+        is_leaf=absent)
 
 
 def _row_leaves(state: Slots, run: Callable[..., jax.Array], *others: Slots) -> Slots:
@@ -1264,11 +1303,13 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
         else:
             assert admission is None, "a step that admits prompts runs one iteration"
 
-            def following(state: Slots, _: None) -> tuple[Slots, tuple[checkify.Error, Draws]]:
-                error, (state, draws) = advanced(state, None)
-                return state, (error, draws)
+            def following(halves: tuple[Slots, Slots], _: None
+                          ) -> tuple[tuple[Slots, Slots], tuple[checkify.Error, Draws]]:
+                error, (state, draws) = advanced(joined(*halves), None)
+                return split_donated(state), (error, draws)
 
-            state, (errors, draws) = jax.lax.scan(following, state, length=steps)
+            halves, (errors, draws) = jax.lax.scan(following, split_donated(state), length=steps)
+            state = joined(*halves)
             error, _ = checkify.checkify(checkify.check_error, errors=checkify.user_checks)(
                 jax.tree.map(lambda leaf: leaf[::-1], errors))
         state = _put_back(whole, state, placement.rows, placement.groups)
@@ -1782,11 +1823,13 @@ def table_program(formats: Formats, rows: NamedSharding | None, groups: int) -> 
 
 
 def _regrown(model: nn.Module, params: Variables, pad_id: int, slots: int, capacity: int,
-             plan: Speculative | None, impl: str, types: StateTypes, groups: int, held: Slots) -> Slots:
-    """`held`, a server's state over a pool of fewer pages, over the pool `model`'s layout states: each
-    group's part of every pooled leaf (`pooled_in`) its own pages first, as the tables name them (a table
-    names a page within its group's part), the rest of its part as a fresh pool holds it (`opened`); every
-    other leaf as it is."""
+             plan: Speculative | None, impl: str, types: StateTypes, groups: int, resident: Slots,
+             carried: Slots) -> tuple[Slots, Slots]:
+    """A server's state over a pool of fewer pages, over the pool `model`'s layout states: each group's part
+    of every pooled leaf (`pooled_in`) its own pages first, as the tables name them (a table names a page
+    within its group's part), the rest of its part as a fresh pool holds it (`opened`); every other leaf as
+    it is."""
+    held = joined(resident, carried)
     fresh = opened(model, params, pad_id, slots, capacity, plan, impl, types)
     pooled = pooled_in(held.decoder.cache)
 
@@ -1798,14 +1841,14 @@ def _regrown(model: nn.Module, params: Variables, pad_id: int, slots: int, capac
         return grouped(new, axis, groups).at[part].set(grouped(old, axis, groups)).reshape(new.shape)
 
     cache = jax.tree_util.tree_map_with_path(kept, fresh.decoder.cache, held.decoder.cache)
-    return dataclasses.replace(held, decoder=dataclasses.replace(held.decoder, cache=cache))
+    return split_donated(dataclasses.replace(held, decoder=dataclasses.replace(held.decoder, cache=cache)))
 
 
 def grown_program(formats: Formats) -> OuterProgram:
     """The program that moves a server's state onto a larger pool (`_regrown`), allocated in `formats`, the
     old state donated."""
-    return outer_program(_regrown, static_argnums=(0, 2, 3, 4, 5, 6, 7, 8), donate_argnums=(9,),
-                         out_shardings=formats)
+    return outer_program(_regrown, static_argnums=(0, 2, 3, 4, 5, 6, 7, 8), donate_argnums=(9, 10),
+                         out_shardings=split_donated(formats))
 
 
 def _host_moves(read: Callable, write: Callable, placed: tuple[Placements, ...], out: Placements,

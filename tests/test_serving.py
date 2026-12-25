@@ -216,6 +216,34 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
 
 
+def test_a_step_is_handed_its_rows_counts_and_pages_once_whatever_its_layers():
+    """Layers that lie apart hold one count of each row's tokens and one page table between them: a step of
+    five layers takes as many integer arrays as one of three. Each layer brought its own two, so a call
+    passed two more a layer, and the step worked out the same places, positions and rotary angles in each
+    (row 20125)."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.options import keeping
+
+    def handed(layers: int) -> set[int]:
+        """How many integer arrays each of a server's compiled steps takes."""
+        counts = set()
+
+        def heard(program, lowered, executable):
+            if program.called.endswith("._stepped"):
+                counts.add(sum(jnp.issubdtype(given.dtype, jnp.signedinteger)
+                               for given in jax.tree.leaves(executable.in_avals)))
+
+        model = decoder().clone(max_seq_len=64, num_layers=layers, mlp_features=24)
+        lone = TextGeneration(model, initialized(model, jnp.ones((1, 4), jnp.int32)),
+                              sampling=Sampling(temperature=0, eos_token_ids=None))
+        with generation.chosen(layer_scan="plain"), keeping(heard):
+            served(Server.from_task(lone, slots=2, capacity=64, cache=PAGES), SHORT[:2])
+        return counts
+
+    three, five = handed(3), handed(5)
+    assert three and three == five
+
+
 def test_rows_draft_as_deep_as_it_pays_and_draw_the_same_at_any_width():
     """Rows whose untrained depths draft what the target seldom keeps, each drafting as deep as its own kept
     candidates pay for (`Speculative.price`), over a pool too small for them: the steps narrow as the deepest

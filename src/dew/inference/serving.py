@@ -1661,8 +1661,7 @@ class Server:
                 pages.extend(part)
             _log.info("a server's pool grew to %d pages a group of rows, as its rows' draws reached them",
                       part)
-            self._resident, self._carried = split_donated(
-                moved(self.variables, joined(self._resident, self._carried)))
+            self._resident, self._carried = moved(self.variables, self._resident, self._carried)
         self.model = self.programs.over.model
 
     def _tables(self) -> tuple[list[np.ndarray], bool]:
