@@ -1191,7 +1191,7 @@ class Server:
             self._moved_down([tuple(pair) for held in said for pair in held["moves"]])
             if part := max(held["part"] for held in said):
                 # A pool its rows' pages outgrow grows on every process, which then seat again (`_seated`).
-                self._grow_pool(part, self._sizes_said(said))
+                self._grow_pool(part, self._larger_sizes(said))
                 continue
             self.programs.agreed_ready = all(held["ready"] for held in said)
             steps = held_by_all(held["decodes"] for held in said)
@@ -1284,7 +1284,7 @@ class Server:
         if timed is not None:
             self.programs.padding.timed(timed[0], max(held["took"] for held in said))
         if ahead := max(held["ahead"] for held in said):
-            self.programs.compile_ahead(ahead, self._sizes_said(said))
+            self.programs.compile_ahead(ahead, self._larger_sizes(said))
         self.programs.call_ahead(said, call, waiting_step)
         self.steps += self.sizes.iterations(call.size)
         self._settle(landing=False)
@@ -1493,8 +1493,7 @@ class Server:
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
                          "retired": retired, "running": len(self._rows), "retiring": bool(self._retiring),
                          "holding": bool(self._holding), "part": part, "ready": self.programs.larger_ready(),
-                         "ahead": (ahead := self.programs.foreseen()), "deepest": self._deepest(),
-                         **(self._waiting_sizes() if ahead or part else {"sizes": [], "whole": True}),
+                         "ahead": self.programs.foreseen(), "deepest": self._deepest(),
                          "draws": len(prefilling) < len(self._rows),
                          "decodes": [list(held) for held in sorted(self.programs.over.decodes)],
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
@@ -1757,7 +1756,7 @@ class Server:
         depths = [opening if row.acceptance is None else row.acceptance for row in self._rows.values()]
         return min(block, max((int(depth[2]) for depth in depths), default=1) + unread)
 
-    def _waiting_sizes(self) -> dict[str, list[tuple] | bool]:
+    def _waiting_sizes(self) -> dict[str, JSON]:
         """The admitting steps this process's rows still prefilling come to (`StepSizes.admitted`), and its
         waiting requests, as many as its slots, each by what is left of its prompt in each group of rows that
         may seat it, whichever's slot comes free: past the group's pages it shares now, past those it will
@@ -1793,19 +1792,28 @@ class Server:
                       if row.prefilled < len(row.prompt)]
         waiting = list(self._waiting.queue)[:self.slots]
         rows = [*prefilling, *((row, each) for row in waiting for each in pieces(row))]
-        return {"sizes": [tuple(size) for size in self.sizes.admitted(rows, len(prefilling) + len(waiting))],
+        sizes = self.sizes.admitted(rows, len(prefilling) + len(waiting))
+        return {"sizes": [[size.rows, [*size.piece], [*size.fields], size.counted, size.alone]
+                          for size in sizes],
                 "whole": not any(unended for _, each in rows for unended in each.values())}
 
-    def _sizes_said(self, said: Sequence[Mapping]) -> list[AdmittedSize]:
-        """The admitting steps the waiting requests of any process come to (`_waiting_sizes`), at rows' own
-        counts of a loop's passes too where a row drawing on any gives one: of each piece, one prompt's step
-        and that of as many of those that wait as one takes (`_in_a_burst`), as `prepare` compiles them, alike
-        on every process."""
-        sizes = {AdmittedSize(rows, Piece(*piece), tuple(fields), counted, alone) for held in said
-                 for rows, piece, fields, counted, alone in held["sizes"]}
-        if any(held["counted"] for held in said):
+    def _larger_sizes(self, said: Sequence[Mapping]) -> list[AdmittedSize]:
+        """The admitting steps a larger pool is compiled for (`_sizes_said`), as any process `said` this step
+        it grows or will: every process then says what its own prompts come to, in a round of their own,
+        whether or not its own rows are short."""
+        _, waiting = self.programs.agreed("a larger pool's steps", self._waiting_sizes, lambda held: held)
+        return self._sizes_said(waiting, counted=any(held["counted"] for held in said))
+
+    def _sizes_said(self, waiting: Sequence[Mapping], *, counted: bool) -> list[AdmittedSize]:
+        """The admitting steps the `waiting` requests of every process come to (`_waiting_sizes`), at rows'
+        own counts of a loop's passes too where a row drawing on any gives one (`counted`): of each piece,
+        one prompt's step and that of as many of those that wait as one takes (`_in_a_burst`), as `prepare`
+        compiles them, alike on every process."""
+        sizes = {AdmittedSize(rows, Piece(*piece), tuple(fields), own, alone) for held in waiting
+                 for rows, piece, fields, own, alone in held["sizes"]}
+        if counted:
             sizes |= {size._replace(counted=True) for size in sizes}
-        whole = all(held["whole"] for held in said)
+        whole = all(held["whole"] for held in waiting)
         bursts = [self._in_a_burst(list(alike), whole=whole) for _, alike in itertools.groupby(
             sorted(sizes, key=lambda size: (size[1:], size.rows)), key=lambda size: size[1:])]
         return sorted({size for burst in bursts for size in (burst[0], burst[-1])})

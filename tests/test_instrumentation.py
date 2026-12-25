@@ -24,7 +24,7 @@ from recording import RecordingTracker
 
 from dew._cache import autotune_dir
 from dew.data.dataset import Loader
-from dew.telemetry import hlo
+from dew.telemetry import compiles, hlo
 from dew.telemetry.instrumentation import StepFlops, hlo_flops, step_flops
 from dew.training import Layout, Observe, Trainer, TrainerAdvanced
 from dew.training.interval import Interval, logged_scalars
@@ -212,6 +212,34 @@ class TickGatedTracker(RecordingTracker):
         super().log(scalars, step)
         if "train/step_time_ms" in scalars:
             self.ticked[step].set()
+
+
+def test_making_programs_counts_each_moment_once_and_the_compiles_of_a_batch_side_by_side():
+    """What making a program takes (`compiles.made`): JAX's work on it, a trace within another a part of it,
+    and where its compile is read from JAX's persistent cache, what that saved; or, where an earlier process
+    traced it, that one's word. A block's programs take that one after another, past the time the block ran
+    for, and those compiled together the lowerings in turn and the compiles as many at once as threads do."""
+    def heard(event: str, seconds: float) -> None:
+        jax.monitoring.record_event_duration_secs(event, seconds)
+
+    trace, _, compiled = compiles.EVENTS
+    with compiles.spanning("read from JAX's cache") as span:
+        heard(trace, 0.25)
+        heard(trace, 1.0)
+        heard(compiled, 1.0)
+        heard(compiles.SAVED, 6.0)
+        heard(compiles.SAVED, -0.5)
+    programs = [(span, None), (compiles.Span("kept"), compiles.Took(2.0, 3.0)),
+                (compiles.Span("kept"), compiles.Took(1.0, 6.0))]
+    # The clock's own share is far under the half second a rounding takes in.
+    with compiles.making() as block:
+        took = [compiles.made([program])[0] for program in programs]
+    assert [tuple(map(round, each)) for each in took] == [(1, 7), (2, 3), (1, 6)]
+    assert round(block.seconds) == 6 + 5 + 7
+    for threads, compiling in (1, 16), (2, 8), (8, 7):
+        with compiles.making() as block:
+            assert compiles.made(programs, threads) == took
+        assert round(block.seconds) == 4 + compiling - 2
 
 
 def test_fit_reports_the_wait_on_input_and_a_later_compile():
