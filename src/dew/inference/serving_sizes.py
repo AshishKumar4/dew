@@ -363,8 +363,8 @@ class StepSizes:
         the prompts prefill beside the rows."""
         return 0 if not self.apart else min(shape_bucket(end, LEAST_PIECE), self.capacity)
 
-    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int, *,
-                 counted: bool = False) -> dict[AdmittedSize, set[Held]]:
+    def admitted(self, rows: Collection[tuple[Row, Mapping[Piece, bool]]], most: int
+                 ) -> dict[AdmittedSize, set[Held]]:
         """The admitting steps the prompts of `rows`, each with its pieces, run in where at most `most` of
         them are seated together, by what each reads and feeds a row: the one plan `Server.prepare` and a pool
         compiled behind the steps (`Programs.compile_ahead`) read. A repeatable server's is every one they
@@ -373,11 +373,10 @@ class StepSizes:
         number over the `whole` rows, of which it compiles one prompt's and the most its devices have room
         for: those take every number between padded until its own step pays for its compile (`Padding`). With
         the group fields each carries and those all do together, at rows' own counts of a loop's passes where
-        one gives one or a row drawing beside them did (`counted`), and those that end no prompt alone where
-        they may run so (`Dense.alone`)."""
+        one gives one, and those that end no prompt alone where they may run so (`Dense.alone`)."""
         share = self.share
         every = tuple(sorted({name for row, _ in rows for name in row.groups}))
-        any_counted = counted or any(row.passes is not None for row, _ in rows)
+        any_counted = any(row.passes is not None for row, _ in rows)
         counts = admission_counts(most, share)
         placement = self.rows.placement
         writes = admitted_writes(placement.plan, mixed=placement.mixed)

@@ -1494,7 +1494,7 @@ class Server:
                          "retired": retired, "running": len(self._rows), "retiring": bool(self._retiring),
                          "holding": bool(self._holding), "part": part, "ready": self.programs.larger_ready(),
                          "ahead": (ahead := self.programs.foreseen()), "deepest": self._deepest(),
-                         "sizes": self._waiting_sizes() if ahead or part else [],
+                         **(self._waiting_sizes() if ahead or part else {"sizes": [], "whole": True}),
                          "draws": len(prefilling) < len(self._rows),
                          "decodes": [list(held) for held in sorted(self.programs.over.decodes)],
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
@@ -1757,7 +1757,7 @@ class Server:
         depths = [opening if row.acceptance is None else row.acceptance for row in self._rows.values()]
         return min(block, max((int(depth[2]) for depth in depths), default=1) + unread)
 
-    def _waiting_sizes(self) -> list[tuple]:
+    def _waiting_sizes(self) -> dict[str, list[tuple] | bool]:
         """The admitting steps this process's rows still prefilling come to (`StepSizes.admitted`), and its
         waiting requests, as many as its slots, each by what is left of its prompt in each group of rows that
         may seat it, whichever's slot comes free: past the group's pages it shares now, past those it will
@@ -1765,7 +1765,8 @@ class Server:
         every full page of the prompt until the store has looked for them, begun or not: a request behind the
         one just seated was planned as if none were stored), and past any fewer of the store's, where a file
         proves gone or damaged (row 19582) or the deepest row state it holds lies at fewer, which its look
-        says: what a pool compiled behind the steps is compiled for beside the calls made."""
+        says: what a pool compiled behind the steps is compiled for beside the calls made (`_sizes_said`), and
+        whether each piece ends its prompt."""
         parts = self.rows.pages if isinstance(self.rows, PagedRows) else ()
         stored = [part for part in parts if part.store is not None]
 
@@ -1792,21 +1793,22 @@ class Server:
                       if row.prefilled < len(row.prompt)]
         waiting = list(self._waiting.queue)[:self.slots]
         rows = [*prefilling, *((row, each) for row in waiting for each in pieces(row))]
-        whole = not any(unended for _, each in rows for unended in each.values())
-        sizes = sorted(self.sizes.admitted(
-            rows, len(prefilling) + len(waiting),
-            counted=any(row.passes is not None for row in self._rows.values())),
-                       key=lambda size: (size[1:], size.rows))
-        # One prompt and as many of those that wait as a step takes, as `prepare` compiles them.
-        bursts = [self._in_a_burst(list(alike), whole=whole)
-                  for _, alike in itertools.groupby(sizes, key=lambda size: size[1:])]
-        return [tuple(size) for burst in bursts for size in dict.fromkeys((burst[0], burst[-1]))]
+        return {"sizes": [tuple(size) for size in self.sizes.admitted(rows, len(prefilling) + len(waiting))],
+                "whole": not any(unended for _, each in rows for unended in each.values())}
 
-    @staticmethod
-    def _sizes_said(said: Sequence[Mapping]) -> list[AdmittedSize]:
-        """The admitting steps any process's waiting requests come to (`_waiting_sizes`), alike on each."""
-        return sorted({AdmittedSize(rows, Piece(*piece), tuple(fields), counted, alone) for held in said
-                       for rows, piece, fields, counted, alone in held["sizes"]})
+    def _sizes_said(self, said: Sequence[Mapping]) -> list[AdmittedSize]:
+        """The admitting steps the waiting requests of any process come to (`_waiting_sizes`), at rows' own
+        counts of a loop's passes too where a row drawing on any gives one: of each piece, one prompt's step
+        and that of as many of those that wait as one takes (`_in_a_burst`), as `prepare` compiles them, alike
+        on every process."""
+        sizes = {AdmittedSize(rows, Piece(*piece), tuple(fields), counted, alone) for held in said
+                 for rows, piece, fields, counted, alone in held["sizes"]}
+        if any(held["counted"] for held in said):
+            sizes |= {size._replace(counted=True) for size in sizes}
+        whole = all(held["whole"] for held in said)
+        bursts = [self._in_a_burst(list(alike), whole=whole) for _, alike in itertools.groupby(
+            sorted(sizes, key=lambda size: (size[1:], size.rows)), key=lambda size: size[1:])]
+        return sorted({size for burst in bursts for size in (burst[0], burst[-1])})
 
     def _preempted(self, slot: int, row: Row, retired: list[int]) -> None:
         """Preempt `row` from `slot`, so a row seated before it in a pool at its most takes its pages, or it

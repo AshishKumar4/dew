@@ -644,14 +644,16 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     with steady_state(allow=("host_to_device", "device_to_host")):
         later = served((2, 1, 3))
     np.testing.assert_array_equal(later, own_walks(kind, (2, 1, 3)))
-    # Prompts that ask no count wait behind rows drawing at theirs, whose steps read them at counts too: what
-    # a larger pool is compiled for, one prompt and all that wait.
+    # Prompts that ask no count wait behind rows drawing at theirs, on this process or another of its pool,
+    # whose steps read them at counts too: what a larger pool is compiled for, one prompt and all that wait.
     for asked in (2, 1, 3):
         server.submit(PROMPTS[0], 4, key=0, loop_passes=asked)
     server.step()
     for prompt in PROMPTS[:2]:
         server.submit(prompt, 4, key=0)
-    assert {rows for rows, _, _, counted, _ in server._waiting_sizes() if counted} == {1, 2}
+    here, elsewhere = server._waiting_sizes(), {"sizes": [], "whole": True, "counted": True}
+    for said in ([{**here, "counted": True}], [{**here, "counted": False}, elsewhere]):
+        assert {size.rows for size in server._sizes_said(said) if size.counted} == {1, 2}
     server.run()
     for asked in (0, 4):
         with pytest.raises(ValueError):
