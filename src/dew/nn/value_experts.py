@@ -119,7 +119,7 @@ class RoutedValues(nn.Module):
                              init_std=self.init_std, precision=self.precision, name='v_router')
         self.projection = ExpertLinear(num_experts=spec.experts, in_features=self.in_features,
                                        features=self.features, init_std=self.init_std, name='v_proj',
-                                       kernel_axes=VALUE_EXPERT_AXES)
+                                       kernel_axes=VALUE_EXPERT_AXES, dispatch=self.mixture.dispatch)
 
     def __call__(self, x: jax.Array) -> jax.Array:
         weights, indices = self.router(x)

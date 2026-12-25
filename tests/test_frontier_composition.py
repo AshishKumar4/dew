@@ -297,10 +297,11 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
     scatter onto as many rows as it scatters (row 16616); the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each expert bank's gradient
-    sums across its shards in bf16, the dtype its dispatch reads the bank in, as a dense kernel's does,
-    never widened to fp32 for its derivative, twice the bytes over the wire (row 16705); and every expert
-    MLP's route is decided, never refused unpriced (row 16713): apart, as no launch takes its pair."""
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each device holds its experts
+    whole, the four split over the expert and weight axes together, so no expert bank's gradient is summed
+    onto shards across the wire, where a bank split within its experts reduce-scattered it (rows 16442,
+    16509; in bf16 there, never widened to fp32, row 16705); and every expert MLP's route is decided, never
+    refused unpriced (row 16713): apart, as no launch takes its pair."""
     from moe_support import exchange_read
 
     from dew.nn.kernels import generation
@@ -340,7 +341,7 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     keys = {entry[1] for entry in found if entry[0] == "sort"}
     assert "ui16" in keys and "i16" not in keys, keys
     banks = [(entry[1], entry[2]) for entry in found if entry[0] == "bank gradient"]
-    assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
+    assert not banks, banks
 
 
 def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[tuple[int, float]]:
@@ -432,11 +433,15 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     """A bf16 decoder of one QSA attention layer that keeps 71 windows a query, 72 runs with the query's own,
     more than a GPU walk holds in registers: its training step lowered for an H100 packs its selection's
     keys as bits with no runs (`selected_bits`; no bitwise-or scatter of runs into words, row 16707) and
-    hands its attention kernels those bits as it writes them (`bits_words`, `KeyBits.bounded`: no pad or
+    hands its attention kernels those bits as it writes them (`key_words`, `KeyBits.bounded`: no pad or
     clip of them between), a word to 32 keys of each query, never runs' bounds, which a walk would stream
-    from memory every step, forward and back (row 16618)."""
-    from dew.nn.attention_masks import bits_words
+    from memory every step, forward and back (row 16618). Compiled, the step runs Rime's attention kernels
+    forward, delta and back, each its ABI's operands: a word past the keys, and an f32 cotangent of a bf16
+    call's output, each failed it, and XLA inlined each launch's composite (a 32K-key B300 step's attention
+    looped over its key blocks in XLA's fusions)."""
+    from dew.nn.attention_masks import key_words
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
+    from dew.nn.kernels.templates import assembled
     from dew.training import MeshSpec
 
     keys = 256
@@ -444,7 +449,9 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     attention = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": selecting}}}
     model = CausalTransformer(**{**SHAPE, "max_seq_len": keys, "dtype": "bfloat16"}, num_layers=1,
                               layer_types=("full_attention",), kinds=attention)
-    lowered = lowered_step(model, "sm90", 1, MeshSpec(), keys)
+    with _stepping(model, "sm90", 1, MeshSpec(), keys) as (step, operands):
+        lowered = jax.jit(step).trace(*operands).lower()
+        compiled = lowered.compile()
 
     def ored(operation):
         # A scatter of unsigned words whose update ors each into its place.
@@ -455,13 +462,13 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
 
     assert ("ui32", True) not in read_operations(lowered, ored), read_operations(lowered, ored)
     # Rime's attention launches, forward and back (`rime.attention`'s directions), each reading the keys'
-    # bits, `[B, W, Q]` words of 32 keys over every key and one past (`attention_masks.bits_words`), and none
-    # the runs' bounds.
+    # bits, `[B, W, Q]` words of 32 keys over every key (`attention_masks.key_words`), and none the runs'
+    # bounds.
     attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
     forward, backward = ([call for call in attending if f'direction = "{direction}"' in call.config]
                          for direction in ("forward", "backward"))
     launches = forward + backward
-    bits = ((4, bits_words(keys), keys), "i32")
+    bits = ((4, key_words(keys), keys), "i32")
 
     def rewritten(operation):
         # A pass over a value of the bits' shape: a pad growing it, or an and narrowing it (`clipped_bits`).
@@ -478,6 +485,73 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     assert forward and backward and not unread and not bounded, ([call.name for call in launches], unread,
                                                                  bounded)
     assert not passes, passes
+    kernels = [binary.kernel for binary in assembled.binaries(compiled)]
+    assert all(any(name.startswith(f"rime_s4_attn_{direction}") for name in kernels)
+               for direction in ("fwd", "delta", "bwd")), kernels
+
+
+def test_a_qsa_decoders_step_states_its_attentions_work_at_the_keys_its_selection_keeps():
+    """A bf16 decoder of one QSA attention layer, its training step lowered for a B300 (sm103): each of
+    Rime's attention launches states its work (`common.Work`, which MFU's FLOP count reads) bounded at the
+    keys its selection lets a query read, its kept windows' and its unfinished prefix's (`QSA.kept_keys`, its
+    bits' `KeyBits.reads`), of those its causality leaves it (`KeySpans.reached`); never every pair of the
+    square, which its static mask, full over spans, leaves it, eight times its work at a release's budget."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.qsa import QSA as Spec
+    from dew.training import MeshSpec
+
+    keys, batch = 256, 4
+    attention = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": QSA}}}
+    model = CausalTransformer(**{**SHAPE, "max_seq_len": keys, "dtype": "bfloat16"}, num_layers=1,
+                              layer_types=("full_attention",), kinds=attention)
+    lowered = lowered_step(model, "sm103", 1, MeshSpec(), keys)
+    attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
+    stated = {direction: {call.flops for call in attending if f'direction = "{direction}"' in call.config}
+              for direction in ("forward", "backward")}
+    kept = Spec(**QSA).kept_keys
+    # Two FLOPs a multiply-add over each row's (its batch's and heads') reached pairs; the forward one product
+    # at the queries' width and one at the values', the backward two of each and the scores it recomputes.
+    width = SHAPE["head_dim"]
+    pairs = 2.0 * batch * SHAPE["num_heads"] * sum(min(query + 1, kept) for query in range(keys))
+    assert stated == {"forward": {pairs * 2 * width}, "backward": {pairs * 5 * width}}, (stated, pairs, kept)
+
+
+@pytest.mark.parametrize(("window", "sinks"), [(None, False), (64, False), (64, True)],
+                         ids=["documents", "window", "window and sinks"])
+def test_a_causal_call_over_spans_states_its_launches_work_within_its_causality_and_window(window, sinks):
+    """A causal bf16 attention call whose spans narrow its keys (packed documents, a sliding window) on
+    Rime's launches for a B300 (sm103), forward and back: each launch states its work (`common.Work`, which
+    MFU's FLOP count reads) within the call's causality and window (`KeySpans.reached` and `reads`), which
+    its static mask, full over spans, does not state; never every pair of the square, twice a causal call's
+    work and `S / W` times a windowed one's. A call with sinks takes its delta's products form, which
+    recomputes the scores and `dP` over the same pairs."""
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    batch, length, heads, width = 2, 256, 4, 64
+    narrowed = {"sliding_window": window} if window is not None else {}
+
+    def attended(query, key, value, documents, logits):
+        given = narrowed or {"segment_ids": documents}
+        out = scaled_dot_product_attention(query, key, value, implementation="rime", causal=True,
+                                           sinks=logits if sinks else None, **given)
+        return jnp.sum(out.astype(jnp.float32))
+
+    operands = [jax.ShapeDtypeStruct((batch, length, heads, width), jnp.bfloat16)] * 3
+    documents = jax.ShapeDtypeStruct((batch, length), jnp.int32)
+    logits = jax.ShapeDtypeStruct((heads,), jnp.float32)
+    with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+        lowered = jax.jit(jax.grad(attended, argnums=(0, 1, 2))).lower(*operands, documents, logits)
+    attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
+    stated = {direction: {call.flops for call in attending if f'direction = "{direction}"' in call.config}
+              for direction in ("forward", "delta", "backward")}
+    # Two FLOPs a multiply-add over each row's (its batch's and heads') pairs within its causality and
+    # window; the forward one product at the queries' width and one at the values', the backward two of each
+    # and the scores it recomputes; the delta's output form none, its products form the forward's again.
+    pairs = 2.0 * batch * heads * sum(min(query + 1, window or length) for query in range(length))
+    assert stated == {"forward": {pairs * 2 * width}, "delta": {pairs * 2 * width if sinks else 0.0},
+                      "backward": {pairs * 5 * width}}, (stated, pairs)
 
 
 def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():

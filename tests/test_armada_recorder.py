@@ -541,9 +541,10 @@ def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_
     """`dew._code.whole_digest` names the records Dew's caches look for (the rung cache's, a verified
     mapping's, a saved source's export) by every source file of the package, so a file that calls it runs
     again for any edit to Dew, which a cache hit may have hidden from it, but not for a release's version
-    (`dew._version`), which no code computes from: train 396 reused 1 of 2,279 rows for its version bump. A
-    run that names its records itself (`DEW_CODE_ID`), as the suite's do, finds none another's code made, and
-    runs again for the code it ran alone."""
+    (`dew._version`), which no code computes from: train 396 reused 1 of 2,279 rows for its version bump.
+    Under the suite's environment, which names them for each pytest process (`DEW_CODE_ID`), a file runs again
+    for the code it ran alone: a task gives each file a process, so none finds what another's child kept,
+    whose code no record but that other's holds (row 20238)."""
     package = tmp_path / "src" / "dew"
     shutil.copytree(REPO_ROOT / "src" / "dew", package, ignore=shutil.ignore_patterns("__pycache__"))
     (package / "_version.py").write_text('__version__ = "0.2.0"\n')
@@ -557,10 +558,27 @@ def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_
     assert reused() == [True]
     (package / "spare.py").write_text("def spare():\n    return 2\n")
     assert reused() == [False]
-    monkeypatch.setenv("DEW_CODE_ID", "a run's own")
-    ci.task("3.12", ["tests/test_digested.py"], "", tmp_path / "verdict.json", 600.0)
+    # Beside the checkout, a write into which costs a file its key.
+    (kept := tmp_path.with_name(f"{tmp_path.name}-kept")).mkdir()
+    (package / "alone.py").write_text("VALUE = '1'\n")
+    record = f"Path({str(kept)!r}, whole_digest())"
+    child = ("import site, sys, sysconfig; site.addsitedir(sysconfig.get_paths()['purelib']); "
+             "sys.path.insert(0, 'src'); from pathlib import Path; from dew import alone; "
+             f"from dew._code import whole_digest; {record}.write_text(alone.VALUE)")
+    named = ON_SRC + "import subprocess\nfrom pathlib import Path\nfrom dew._code import whole_digest\n"
+    written(tmp_path, {
+        "conftest.py": f"import os, sys\nsys.path.append({str(REPO_ROOT / 'tests')!r})\n"
+                       "import lane_environment\nlane_environment.configure_lane(os.environ)\n",
+        "test_keeps.py": named + "def test_keeps():\n"
+                         f"    subprocess.run([sys.executable, '-c', {child!r}], check=True)\n"
+                         f"    assert {record}.exists()\n",
+        "test_finds.py": named + f"def test_finds():\n    assert not {record}.exists()\n"})
+    tests = [f"tests/test_{name}.py" for name in ("digested", "keeps", "finds")]
+    assert ci.task("3.12", tests, "", tmp_path / "verdict.json", 600.0) == 0
+    assert reusable_now(ci, tests) == [True, True, True]
     (package / "spare.py").write_text("def spare():\n    return 3\n")
-    assert reused() == [True]
+    (package / "alone.py").write_text("VALUE = '2'\n")
+    assert reusable_now(ci, tests) == [True, False, True]
 
 
 def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp_path):

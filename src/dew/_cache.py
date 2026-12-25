@@ -703,6 +703,12 @@ sampler's generation), which no training step does: an expert layer's exchange t
 recipe's codes and scales (`moe.ExpertMLP`, `moe.rows_wire`), keyed on as `GATHERED` is, so a program
 traced moving them so is never run where a step trains, nor the other way."""
 
+EXCHANGED = _context(default_value=(), priced=False)
+"""The mesh axes the expert exchange tracing runs over (`dew.nn.moe`'s map of it, `expert_routes.exchanged`),
+none outside one: the axes its banks' experts split over, a device's linear index over them naming its own
+experts, which an adapter's groups read where they lie (`expert_routes.Groups.first`), keyed on as `GATHERED`
+is, so a program traced for one exchange's devices is never run for another's."""
+
 REPLICAS_APART = _context(default_value=(), priced=False)
 """The replica axes of the mesh a step traces on whose replicas sit on hosts apart
 (`dew.newton_schulz.spread_on`), keyed on as `GATHERED` is: Muon's spread reads it as it traces, iterating a

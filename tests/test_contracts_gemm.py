@@ -1542,7 +1542,7 @@ def test_an_expert_exchange_holds_every_order():
         starts = jnp.cumsum(table, axis=1) - table
         sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
         received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        return expert_exchange._exchanged(operand, output, sent, received, updates=2)
+        return expert_exchange._exchanged(operand, output, sent, received, updates=2, axes=("expert",))
 
     def exchanged(operand, output):
         return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand, output)
@@ -1576,7 +1576,8 @@ def test_a_wired_expert_exchange_holds_every_order(recipe):
         sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
         received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
         held = expert_exchange.wired_rows(recipe, operand) if wired else None
-        return expert_exchange._exchanged(operand, output, sent, received, updates=2, wired=held)
+        return expert_exchange._exchanged(operand, output, sent, received, updates=2, axes=("expert",),
+                                          wired=held)
 
     def exchanged(operand, output, *, wired: bool = True):
         return jax.shard_map(functools.partial(shard, wired=wired), mesh=mesh, in_specs=P("expert"),
@@ -1628,7 +1629,7 @@ def test_an_overflowing_expert_exchange_holds_every_order(exchange):
 
     def shard(x, indices, scales, weights):
         dispatch = _exchange_combined if combined else _exchange_shard
-        return dispatch(project, x, indices, scales, weights, num_experts=experts, shards=4,
+        return dispatch(project, x, indices, scales, weights, num_experts=experts, axes=("expert",),
                         output_dtype=x.dtype, capacity=None)[0]
 
     def exchanged(x, scales, weights):

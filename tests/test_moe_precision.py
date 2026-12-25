@@ -497,8 +497,10 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(devices, 
     from dew.nn.sharding import gathered_over
 
     tokens, experts, depth, hidden = 8192, 256, 2048, 512
+    # The global dispatch's map, whose shards read the bank gathered whole: an exchange over fsdp reads each
+    # device's experts where they lie and sums no gathered bank's gradient (tests/test_moe_exchange.py).
     layer = ExpertMLP(num_experts=experts, hidden_features=hidden, out_features=depth,
-                      dtype=jnp.bfloat16, activation="swiglu")
+                      dtype=jnp.bfloat16, activation="swiglu", dispatch="global")
     x = jax.ShapeDtypeStruct((tokens, depth), jnp.bfloat16)
     weights = jax.ShapeDtypeStruct((tokens, 8), jnp.float32)
     routes = jax.ShapeDtypeStruct((tokens, 8), jnp.int32)

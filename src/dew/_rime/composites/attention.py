@@ -864,6 +864,11 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
     return found
 
 
+def _narrower(side: int, bound: int) -> int:
+    """The fewer keys of a side of a query's own two bounds reach (-1 unbounded)."""
+    return side if bound < 0 else bound if side < 0 else min(side, bound)
+
+
 @dataclasses.dataclass(frozen=True)
 class _SurfaceWork:
     """`rime.attention`'s work (`WorkRule`) as a fused attention's is counted (`instrumentation.
@@ -874,9 +879,12 @@ class _SurfaceWork:
     hardware's alone; a delta's model none, its output form's rows' sums pointwise work, its products form
     (`delta_form`, a dropping call's always: a sink's or dropout's `D` from its keys' weights) recomputing the
     scores and `dP`, a forward's products, the hardware's alone; the most its data takes where its spans
-    hide keys beside the mask (`spans`)."""
+    hide keys beside the mask (`spans`), and within `reached` where given: the keys left and right of its own
+    a query reaches beside a static mask that states them not (a call over spans under its static causality
+    or window, `dew.nn.attention_masks.KeySpans.reached`)."""
 
     reads: int | None
+    reached: tuple[int, int] | None = None
 
     def __call__(self, decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *, direction: str,
                  mask: str, layout: str, heads: int, window_size: int = 0, value_dim: int | None = None,
@@ -892,6 +900,8 @@ class _SurfaceWork:
         batch, query_heads, queries = _stats_shape(q, layout, heads)
         # The keys left of its own a query reaches (-1 unbounded) and right of it (`_visible`).
         window = (window_size - 1 if mask == "sliding_window" else -1, -1 if mask == "full" else 0)
+        if self.reached is not None:
+            window = (_narrower(window[0], self.reached[0]), _narrower(window[1], self.reached[1]))
         model, hardware = attention_work(
             queries, k.shape[1], window, first=0, reads=self.reads, rows=batch * query_heads,
             width=q.shape[-1], value=operands[2].shape[-1] if value_dim is None else value_dim,
@@ -934,7 +944,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                       query_scales: jax.Array | None = None, key_scales: jax.Array | None = None,
                       rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
                       prologue: Prologue | None = None, keeps_prologued: bool = False,
-                      uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
+                      uses_pdl: bool = False, reads: int | None = None,
+                      reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s forward over `layout`'s Q, K and V (`bshd` `[B, S, H, D]`, `bhsd`
     `[B * H, S, D]`, `heads` of Q's rows a batch row), V the leading `value_dim` columns of K where `v` is
     None: the f32 output in V's width and the softmax's base-2 log-sum-exp in the statistics' layout
@@ -951,7 +962,9 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     its keys arrive prologued), and its `gate` multiplies the output (`Gate`); a call keeping its residuals
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
     (`keeps_prologued`) after the rest. `reads` the most keys each query's spans let it see where given (a
-    selection's budget, QSA's), which the work its launch states holds to (`_SurfaceWork`)."""
+    selection's budget, QSA's), and `reached` the keys left and right of its own each reaches beside `mask`
+    (its call's static causality and window over spans), which the work its launch states holds to
+    (`_SurfaceWork`)."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -965,7 +978,7 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
            *(() if carried is None else (each for each in carried if each is not None)),
            *(() if prologue is None else prologue.operands())]
     return _emit_working(
-        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="forward",
+        "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="forward",
         **_gate_attributes(gate),
         keeps_ungated=True if gate is not None and keeps_ungated else None,
         keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
@@ -994,7 +1007,8 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
                             dlse: jax.Array | None = None, carried: Carried | None = None,
                             value_dim: int | None = None, heads: int = 1, accurate: bool = False,
                             gate: Gate | None = None, deterministic: bool = False,
-                            uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
+                            uses_pdl: bool = False, reads: int | None = None,
+                            reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s delta of `attention_surface`'s call: its backward's `D` (f32, the statistics'
     layout) from its output's cotangent `dout`, its base-2 `lse` and that's `lse_tail`, plus its terms: the
     base-2 log-sum-exp's cotangent `dlse` times -log2(e). Its output form `rowsum(dO o O)` reads the output
@@ -1007,12 +1021,12 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     (the output form's), then its products `D` from the cotangent through the gate (the products form takes
     no gate, a pullback per row no key tile walks). A prologued call's `q` and `k` are its prologued queries
     and keys. A `deterministic` call sums a products `D`'s partials in a fixed order over two counters of
-    zeros (`_counters`). `reads` as `attention_surface`'s."""
+    zeros (`_counters`). `reads` and `reached` as `attention_surface`'s."""
     products = products or dropout is not None
     given = {"scale": scale, "layout": layout, "mask": mask, "window_size": window_size, "softcap": softcap,
              "spans": spans, "bias": bias, "fill": fill, "dlse": dlse, "carried": carried,
              "value_dim": value_dim, "heads": heads, "accurate": accurate, "deterministic": deterministic,
-             "uses_pdl": uses_pdl, "reads": reads}
+             "uses_pdl": uses_pdl, "reads": reads, "reached": reached}
     if gate is not None and products:
         _, effective, dgate = attention_surface_delta(q, k, v, dout, out, lse, lse_tail, gate=gate, **given)
         (delta,) = attention_surface_delta(q, k, v, effective, out, lse, lse_tail, dropout=dropout,
@@ -1031,7 +1045,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
            *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
     return _stripped(tuple(_emit_working(
-        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="delta",
+        "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="delta",
         **_gate_attributes(gate),
         deterministic=True if deterministic else None, delta_form="products" if products else None,
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
@@ -1048,7 +1062,8 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
                                dropout: Dropping | None = None, value_dim: int | None = None,
                                heads: int = 1, dq_only: bool = False, accurate: bool = False,
                                rotary: Rotary | None = None, deterministic: bool = False,
-                               uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
+                               uses_pdl: bool = False, reads: int | None = None,
+                               reached: tuple[int, int] | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s backward of `attention_surface`'s call (without sinks or a carried state, whose
     gradients `initial_gradients` states) from its base-2 `lse` and that's `lse_tail`, its output's
     cotangent `dout` and its `D` (`delta`, `attention_surface_delta`'s): `(dq, dk, dv, *dbias)`, each fp32,
@@ -1056,7 +1071,8 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
     gradient of each of `bias`'s terms after them, laid out as its term; a prologued call's `q` and `k` its
     prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
     call's `dout` the delta's `dO_eff`. A `deterministic` call sums the queries' gradient in a fixed order
-    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32). `reads` as `attention_surface`'s."""
+    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32). `reads` and `reached` as
+    `attention_surface`'s."""
     terms = () if bias is None else bias.terms
     turned = rotary is not None and rotary.query_angles is not None
     counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=turned)
@@ -1066,7 +1082,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
     lead = 1 if dq_only else 2 if v is None else 3
     return _stripped(_emit_working(
-        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="backward",
+        "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="backward",
         grads="dq" if dq_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
         **({} if rotary is None else rotary.attributes()),
