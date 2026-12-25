@@ -200,7 +200,8 @@ def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart(req
                     seeds=marked_seeds(request), truth_fn=jax.jit(with_gradients(read_erased)))
 
 
-def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule():
+@pytest.mark.check1_shards(seeds=16, per_task=8)
+def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule(request):
     """A 16-bit delta rule erasing along reads of its own on Rime's chunked launches
     (`recurrence_chunk.RIME_DELTA`, named: the reads its WY launch's Gram rows and `W`'s keys, each key head's
     over two value heads, `TEMPLATED`), its reads its keys, on par from float64 with fla's chunked rule
@@ -227,7 +228,8 @@ def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule():
         return q, reads, v, g, beta, state, cotangents
 
     assert_as_exact(jax.jit(with_gradients(tied)), jax.jit(with_gradients(ported)), draw,
-                    "a read erase on Rime's launches", seeds=SEEDS, truth_fn=jax.jit(with_gradients(truth)))
+                    "a read erase on Rime's launches", seeds=marked_seeds(request),
+                    truth_fn=jax.jit(with_gradients(truth)))
 
 
 @pytest.mark.parametrize("per_key", [False, True], ids=["pgdn", "pkda"])
