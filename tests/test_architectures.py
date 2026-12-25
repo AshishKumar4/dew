@@ -332,8 +332,9 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
     (`in_identity_order`). `exact` runs one device in float64 from the state widened, the batch's
     samples widened (`wide`), built at its first call, so under the caller's float64. One device's
     trainer and step are the case's (`_ONE_DEVICE`), from its cached initial state (`case_setup`). Each
-    draw reorders a copy of `initial` and places it (`reordered`, `_as_step`) in one program: a draw doing
-    so a leaf at a time spent a third of a Qwen3.5 cell's 964 steps' time on it."""
+    draw after an arm's first reorders a copy of `initial` and places it (`reordered`, `_as_step`) in one
+    program, where the first draw's lies: a draw doing so a leaf at a time spent a third of a Qwen3.5
+    cell's 964 steps' time on it."""
     one_device = mesh == MeshSpec() and devices == 1
     bound: list = []
 
@@ -354,17 +355,19 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
             # The momentum every order starts from is zero, which no order moves (`reordered`).
             assert not len(order) or all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(
                 initial.opt_state) if jnp.issubdtype(leaf.dtype, jnp.floating))
-            placing = functools.partial(_placed, trainer, trainer.objective.parameter_axes)
-            built.extend([trainer, jax.jit(placing, donate_argnums=0)])
-        trainer, placed = built[:2]
+            built.append(trainer)
+        trainer = built[0]
         axes = trainer.objective.parameter_axes
-        # A copy each draw, as each step donates the state it is handed.
-        state = placed(widened_state(initial) if exact else jax.tree.map(jnp.copy, initial),
-                       jnp.asarray(order))
+        placing = functools.partial(_placed, trainer, axes)
+        # A copy each draw, as each step donates the state it is handed: the first placed as `fit` places
+        # it, every later one by one program putting it where the first lies.
+        start = widened_state(initial) if exact else jax.tree.map(jnp.copy, initial)
+        state = placing(start, order) if len(built) == 1 else built[1](start, jnp.asarray(order))
         batch = shard_batch(trainer.device_mesh, prepare_counts(
             trainer.objective, wide(case, raw) if exact else raw, count_model=False))
-        if len(built) == 2:
-            built.append(trainer.compile(state, batch))
+        if len(built) == 1:
+            built.extend([jax.jit(placing, out_shardings=jax.tree.map(lambda leaf: leaf.sharding, state)),
+                          trainer.compile(state, batch)])
         for _ in range(steps):
             state, *_ = built[2](state, batch)
         saved = trainer.stored(state)
