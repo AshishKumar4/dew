@@ -602,8 +602,9 @@ def _on_port(hooks: recurrence.Hooks, kernel: str, tokens: tuple, turn, starts, 
         del skip  # Added after, as the ports' launches take none.
         return ported(q, k, v, decay, write, memory, starts, firsts, forked=table)
 
-    return _turned_or_plain(ported_launch, *tokens, None, turn, starts=starts, firsts=firsts, forked=carried,
-                            scale=scale, group=hooks.group)
+    query, key, value, g, beta, state = tokens
+    return _turned_or_plain(ported_launch, query, key, value, g, beta, state, None, turn, starts=starts,
+                            firsts=firsts, forked=carried, scale=scale, group=hooks.group)
 
 
 def _own_written(out, query, key, beta, own_weight, values, *, scale, work):
