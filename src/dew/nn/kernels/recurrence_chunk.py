@@ -1119,18 +1119,21 @@ def _rime_forms[C: Typed]() -> Requirement[C]:
         "portable math compute the accurate ones", row=INHERENT, kind='handoff')
 
 RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
-    TRANSITION,
+    # Asked before the varying map's need: a call of another transition (Oja's) is handed on, not refused.
+    Requirement('transition',
+                lambda case: not case.transition or (case.delta and case.erase in ('read', 'untied')),
+                "a transition of its own other than the delta rule's erase along reads or vectors of its "
+                "own (a read erase's reads, an untied one's laid tokens): RWKV7's additive erase, Oja's "
+                "along the values or a decay along the values (two-sided GLA's), whose chunk forms the "
+                "portable math derives from its token update (`scan.derive_scan`), which Rime's chunked "
+                "launches do not compute", row=INHERENT, kind='handoff'),
     _varying(),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     _rime_forms(),
-    Requirement('form', lambda case: ((not case.delta or case.erase in ('tied', 'read', 'untied'))
-                                      and (not case.forked or case.slots is not None)),
-                "a form other than the delta rule's erase along its keys or along reads of its own (a read "
-                "erase's, an untied one's laid tokens), or the linear rule's write at its gate, beside a "
-                "decay along the keys, read after the update, before it or apart from a group's writes, its "
-                "state turned or not, of documents each entering one slot of a table of memories (no entry "
-                "write, added slot or turn): Rime's chunked launches compute those", row=INHERENT,
-                kind='handoff'),
+    Requirement('form', lambda case: not case.forked or case.slots is not None,
+                "a forked call whose documents enter more than one slot of its table of memories (an added "
+                "slot, a turn): Rime's chunked launches walk documents each entering one slot, adding its "
+                "entry write where it gives one", row=INHERENT, kind='handoff'),
     Requirement('wide', lambda case: not case.wide,
                 "an output its caller reads wider than the operands, which Rime's output launch writes in "
                 "the tokens' dtype", row=INHERENT, kind='handoff'),

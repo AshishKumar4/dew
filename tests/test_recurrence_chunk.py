@@ -550,6 +550,30 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
 
+@pytest.mark.parametrize('hooks', [UNTIED, dataclasses.replace(UNTIED, erase='read')],
+                         ids=['untied erase', 'undeclared reads'])
+def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
+    """The delta rule's erase along vectors of its own (GDN-2's and Comba's untied erase) and along reads of
+    its own not declared unit (`Hooks.unit_reads`), each a transition of its own the template takes none of,
+    at an H100's facts: the delta rule's selector takes Rime's chunked launches, which lay its tokens, for
+    its forward and its gradient, not the portable math (a handoff of every transition of its own ahead of
+    Rime's needs sent both there)."""
+    (given,) = draw(hooks, packed=False, seed=20254, value_width=16)
+    erased = dataclasses.replace(given, erase_read=given.key,
+                                 erase_key=given.key if hooks.erase == 'untied' else None)
+
+    def loss(query, key, value):
+        out, final = chunk(hooks, dataclasses.replace(erased, query=query, key=key, value=value),
+                           chunk_size=CHUNK)
+        return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
+
+    # The gradient's trace selects the forward's kernel and the training product's.
+    with generation.assumed("sm90"), generation.routes() as found:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), erased.query, erased.key, erased.value)
+    kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
+    assert kernels == {"rime"}, found
+
+
 def test_a_turned_call_on_rimes_launches_reads_its_documents_frames():
     """A turned call (`TURNED`, Mamba-3's state turning its key pairs) of packed documents named onto Rime's
     chunked launches at an H100's facts: its output and final memory bit for bit those of the same launches,
