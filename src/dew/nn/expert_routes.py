@@ -16,7 +16,8 @@ import jax.numpy as jnp
 from flax.typing import Dtype
 from jax.custom_derivatives import zero_from_primal
 
-from dew.mesh import EXPERT_AXIS, mesh_axes, spec_axes
+from dew import _cache
+from dew.mesh import logical_spec, mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels import formats
@@ -370,6 +371,57 @@ def _rows_at(x: jax.Array | Gathered | formats.MxFp8, order: jax.Array, slots: j
                     None if x.by_token is None else placed[x.by_token])
 
 
+def expert_axes(experts: int, mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None
+                ) -> tuple[str, ...]:
+    """The mesh axes a bank of `experts` experts splits them over, as the rules place its `exp` dimension on
+    `mesh` (the one in context by default; `dew.mesh.DEFAULT_RULES`: the expert axis and fsdp together where
+    both divide them, else either), in their order: an exchange of its rows runs over them, each device
+    holding the contiguous run of experts its linear index over them names (`exchanged`, `Groups.first`), so
+    a bank split over fsdp is never gathered whole for a use (rows 16442, 16509)."""
+    return mesh_axes(spec_partitions(logical_spec(('exp',), (experts,), mesh=mesh), 1)[0])
+
+
+EXPERT_DISPATCHES = ('auto', 'global', 'exchange')
+"""The dispatches a mixture states (`dew.nn.moe.expert_dispatch`): 'auto' resolved by its placement
+(`resolved_dispatch`), the global dispatch, or the exchange."""
+
+
+def exchanges(num_experts: int, shards: int) -> bool:
+    """Whether `num_experts` experts over `shards` expert shards exchange their tokens: the devices of the
+    axes the rules split them over (`expert_axes`: the expert axis, fsdp, or both), more than one and
+    dividing them, each shard holding whole experts."""
+    return shards > 1 and not num_experts % shards
+
+
+def resolved_dispatch(dispatch: str, num_experts: int, shards: int) -> str:
+    """The dispatch `dispatch` names for `num_experts` experts over `shards` expert shards: 'auto' the
+    exchange where they exchange (`exchanges`), the global dispatch anywhere else, either other as named."""
+    if dispatch == 'auto':
+        return 'exchange' if exchanges(num_experts, shards) else 'global'
+    return dispatch
+
+
+def exchange_axes(dispatch: str, experts: int, placed: tuple[str, ...],
+                  mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh) -> tuple[str, ...]:
+    """The mesh axes a bank of `experts` experts whose mixture states `dispatch` (`sharding.ExpertBox`),
+    its experts placed over `placed`, has its rows exchanged over on `mesh`: the leading part of the axes the
+    rules split its experts over (`expert_axes`) it is placed over, where the dispatch resolves to the
+    exchange there (`resolved_dispatch`), each device reading its own experts where they lie; none where it
+    resolves to the global dispatch, which gathers the bank whole for each use (row 19577: a run's memory
+    counted a globally dispatched bank as exchanged). The one decision `dew.nn.moe.expert_dispatch` takes,
+    which a run's memory (`dew.training.memory`) and its placement read for a placed bank."""
+    axes = expert_axes(experts, mesh)
+    held = placed if placed == axes[:len(placed)] else ()
+    shards = math.prod(mesh.shape[axis] for axis in held)
+    return held if resolved_dispatch(dispatch, experts, shards) == 'exchange' else ()
+
+
+def exchanged() -> tuple[str, ...]:
+    """The mesh axes the expert exchange tracing runs over (`expert_axes`), none outside one: what
+    `dew.nn.moe`'s map of it binds (`_cache.EXCHANGED`)."""
+    return _cache.EXCHANGED.value
+
+
 class RowRun(NamedTuple):
     """Some groups' rows of a dispatch's, first and contiguous in `order` (a permutation of every row, so a
     product lands each at its place by it), `sizes` each group's count of them."""
@@ -386,8 +438,9 @@ class Groups:
     count: int
 
     def first(self, own: int) -> jax.Array | int:
-        """The first group of a caller holding `own` of them: an exchange's device its own experts'."""
-        return 0 if own == self.count else jax.lax.axis_index(EXPERT_AXIS) * own
+        """The first group of a caller holding `own` of them: an exchange's device its own experts', at its
+        linear index over the exchange's axes (`exchanged`)."""
+        return 0 if own == self.count else jax.lax.axis_index(exchanged()) * own
 
     def local(self, own: int) -> tuple[jax.Array, jax.Array]:
         """Each of `ids` among a caller's `own` groups, clipped into them, and whether it holds it."""
