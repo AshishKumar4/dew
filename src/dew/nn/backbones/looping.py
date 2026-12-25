@@ -336,6 +336,18 @@ def routed_physical(loop: Loop | None, layers: int) -> tuple[int, ...]:
     return tuple(entries)
 
 
+def per_entry[Record: (np.ndarray, jax.Array)](record: Record, physical: Sequence[int]) -> Record:
+    """A routing record `[..., entries, top_k]` with an entry each time a layer runs, `physical` the stack
+    layer each runs (`routed_physical`): a record of one entry a stack layer (an engine's that replays a
+    layer's choice on every pass, or one an earlier Dew recorded so) takes each entry's layer's; any other
+    as it is. The one reading of a record a model replays (`CausalTransformer`) and a rollout's calls are
+    packed by (`dew.objectives.rl.sessions.per_entry_routing`)."""
+    layers = max(physical) + 1
+    if record.ndim >= 2 and record.shape[-2] == layers != len(physical):
+        return record[..., np.asarray(physical), :]
+    return record
+
+
 def _coda_start(loop: Loop, layers: int) -> int:
     """The first layer of the coda after the loop's last block (`Loop.schedule`)."""
     return loop.schedule(layers)[-1][1]

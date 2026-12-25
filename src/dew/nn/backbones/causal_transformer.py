@@ -132,7 +132,7 @@ from .embeddings import prepared_embeddings
 from .layer_names import Depth, group_layers, layer_index, stacked_by_stage, stacks_run, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
-from .looping import refined, routed_physical, run_loop, walks_fixed
+from .looping import per_entry, refined, routed_physical, run_loop, walks_fixed
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -1906,11 +1906,10 @@ class CausalTransformer(LinearProducts):
                    (routed_experts.items() if keyed else (('routed_experts', routed_experts),))}
         # One entry each time a layer runs: a looped stack's later passes' blocks after its own layers. A
         # record of one entry a stack layer replays each layer's choice on every pass: each entry its layer's.
-        physical = routed_physical(self.loop, self.num_layers)
+        physical = self.routing_entries()
         entries = len(physical)
         for name, record in records.items():
-            if record.ndim == 4 and record.shape[:3] == (*tokens.shape, self.num_layers) != entries:
-                records[name] = record = jnp.take(record, np.asarray(physical), axis=2)
+            records[name] = record = per_entry(record, physical)
             if record.ndim != 4 or record.shape[:3] != (*tokens.shape, entries):
                 raise ValueError(
                     f"{f'routed_experts[{name!r}]' if keyed else name} is [batch, tokens, layers, top_k], "
@@ -1920,6 +1919,12 @@ class CausalTransformer(LinearProducts):
             jnp.asarray(routed, bool)[:, :, None], (*tokens.shape, self.num_layers))
         return LayerInputs(embeddings=embeddings, experts=records if keyed else records['routed_experts'],
                            routed=coverage, depth=depth)
+
+    @nn.nowrap
+    def routing_entries(self) -> tuple[int, ...]:
+        """The stack layer each entry of a routing record runs (`looping.routed_physical`): an entry each
+        time a layer runs, a looped stack's later passes' blocks after its own layers."""
+        return routed_physical(self.loop, self.num_layers)
 
     def per_layer_inputs(self, tokens, inputs_embeds):
         """Every layer's input signal `[B, S, L, P]` (Gemma 3n/4 PLE; `embeddings.per_layer_inputs`)."""
