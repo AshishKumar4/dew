@@ -75,7 +75,7 @@ def trained() -> Iterator[None]:
     runs them apart, stacking none in its steps. A run's config names no other form
     (`dew.config.Diagnostics`); the unrolled loop a caller names (`generation.chosen(layer_scan="plain")`)
     is a check's reference arm alone."""
-    with _records.scoped(TRAINED, True):
+    with _records.scoped(TRAINED, value=True):
         yield
 
 
@@ -193,7 +193,7 @@ def decoding(model: nn.Module, layout: Stacking | None = None) -> Iterator[None]
     # preview's): a trainer's default stacking (`TRAINED`) is how its state is stored, which no decode's
     # copy of it follows (the default's train review: a preview over a state on its layers stacked a copy).
     with (generation.chosen(layer_scan="scanned") if layout.layers else contextlib.nullcontext(),
-          _records.scoped(DECODED, layout.depths), _records.scoped(TRAINED, False)):
+          _records.scoped(DECODED, layout.depths), _records.scoped(TRAINED, value=False)):
         yield
 
 

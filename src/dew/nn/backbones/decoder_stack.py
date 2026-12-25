@@ -31,7 +31,7 @@ from typing_extensions import TypeIs
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
 from dew.batch import FROZEN, Variables, merge, part, sows_appended
-from dew.mesh import STAGE_AXIS, LayoutRefused, logical_spec, row_axes
+from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.protocols import StagedStacks, fixed_remat
@@ -67,8 +67,7 @@ from ..sharding import (
     microbatches,
     pipeline_stage,
     pipeline_stages,
-    placed_back,
-    residual_axes,
+    residual_carry,
     scanned_run,
     tied_at_layer,
     weights_apart,
@@ -560,9 +559,7 @@ class Loop:
 
     @property
     def planned_read(self) -> bool:
-        """Whether its block's read in a training step is its plan's to choose (`gathered` unstated, False):
-        gathered once where the copy fits (`dew.training.planning.FitSearch.gathered_copy`), else where it
-        lies, by its stored layers either way."""
+        """Whether a training step's plan chooses its block's read (`gathered` unstated, False)."""
         return self.gathered is False
 
     @property
@@ -1064,8 +1061,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
             # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
-            x = _updated_in_backward(run, _scan_carry(x), attention_metadata=attention_metadata, remat=remat,
-                                     first=first, period=len(run.specs) if periodic else 1)
+            x = _updated_in_backward(run, residual_carry(x), attention_metadata=attention_metadata,
+                                     remat=remat, first=first, period=len(run.specs) if periodic else 1)
         elif len(runs) == 1 and _spans_alone(prior_bank, run, x, periodic=periodic, train=train,
                                              decode=decode, fetching=fetching, store=store, inputs=inputs):
             kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
@@ -1077,7 +1074,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
-            x = _scan_carry(x)
+            x = residual_carry(x)
             with scanned_run(run.path, first, len(run.specs) if periodic else 1):
                 carry = SpanCarry(x, prior_bank.state) if isinstance(prior_bank, SpanReads) else x
                 x = _scanned_run(run, carry, stepped, store, inputs, count=count, periodic=periodic,
@@ -1284,16 +1281,6 @@ def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
     weights where the step's plan keeps them (`with_gathered`)."""
     recomputed = () if remat is None else remat.recompute
     return with_gathered(name for name in RESIDUALS if name not in recomputed)
-
-
-def _scan_carry(x: jax.Array) -> jax.Array:
-    """`x`, a scanned run's carry, as each of its layers returns it: placed as the residual stream is
-    (`residual_axes`) over the mesh's Explicit axes too (`placed_back`). A scan holds its carry's type
-    fixed, and on a mesh whose Explicit axes split the positions the stack's input arrives as its tokens
-    lay, unsplit, where its layers return it split: a run updated in its backward
-    (`_updated_in_backward`) scans its layers so as well (the scanned default's train: its carry crossed
-    a sequence axis unplaced)."""
-    return placed_back(logical_spec(residual_axes(x), x.shape), x)
 
 
 def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,

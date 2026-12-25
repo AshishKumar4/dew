@@ -743,6 +743,14 @@ def placed_back[T](spec: jax.sharding.PartitionSpec, x: T) -> T:
     return constrained(resharded_as(kept_axes(spec, lambda axis: axis not in auto), x), spec)
 
 
+def residual_carry(x: jax.Array) -> jax.Array:
+    """`x`, a scanned run's carry, as each of its layers returns it: placed as the residual stream is
+    (`residual_axes`) over the mesh's Explicit axes too (`placed_back`). A scan holds its carry's type
+    fixed, and on a mesh whose Explicit axes split the positions a stack's input arrives as its tokens lay,
+    unsplit, where its layers return it split: a run updated in its backward scans so as well."""
+    return placed_back(logical_spec(residual_axes(x), x.shape), x)
+
+
 def rows_over(spec: jax.sharding.PartitionSpec, axes: tuple[str, ...]) -> jax.sharding.PartitionSpec:
     """`spec` with its rows, its leading dimension, split over `axes` after its own."""
     if not axes:
