@@ -6,10 +6,12 @@ The pipelines are the committed tiny SD3, Flux and Qwen-Image sources, whose
 forwards the family tests match against diffusers.
 """
 
+import contextlib
 import dataclasses
 import functools
 import json
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import jax
@@ -37,7 +39,7 @@ from dew.objectives.diffusion.end_to_end import AUTOENCODER, LATENT_STATS, TUNED
 from dew.objectives.rl.flow import OLD_LOG_PROBS_KEY, REWARDS_KEY, FlowGRPOObjective
 from dew.registry import ModelConfig
 from dew.sampling import Euler
-from dew.training import Trainer, TrainerAdvanced
+from dew.training import MeshSpec, Trainer, TrainerAdvanced
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -54,18 +56,13 @@ def pipelines(tmp_path_factory):
     return root
 
 
-@attending("xla")
-def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
-    """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
-    builds from (rows 6148, 15383): no tensor of the pipeline's files is read (`safetensors_io.read_file`,
-    which every read of their bytes goes through), and it trains on from the step its checkpoint holds. A
-    REPA-E run, which trains the pipeline's KL autoencoder end to end (row 15527), and a denoiser's run
-    started from it, which trains over that tuned autoencoder, frozen, and resumes over it."""
+def repa_e(pipelines, tmp_path) -> tuple[DiffusionRunConfig, DiffusionRunConfig]:
+    """A REPA-E run fine-tuning the published SD3 pipeline, which trains its KL autoencoder end to end (row
+    15527), and a denoiser's run started from it (`runs/tuned`), which trains over that tuned autoencoder,
+    frozen."""
     from run_kinds import pictures, read
 
     from dew.data import images as image_steps, presets
-    from dew.interop import safetensors_io, sources
-    from dew.training import MeshSpec
 
     train, _ = pictures()
     extract_fixture(FIXTURES / "rae.tar.xz", tmp_path / "representation")
@@ -78,21 +75,27 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, t
             denoiser, alignment=Alignment("proj_out", source=str(tmp_path / "representation/dinov2_plain"),
                                           resolution=56, width=8),
             end_to_end=EndToEnd(perceptual_weight=0., discriminator_weight=0.))))
-    child = dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "tuned"),
-                                objective=ObjectiveConfig(denoiser))
+    return config, dataclasses.replace(config, pretrained=str(tmp_path / "runs" / "tuned"),
+                                       objective=ObjectiveConfig(denoiser))
 
-    def trained(steps: int, run: DiffusionRunConfig, name: str):
-        # Named in its config, as the command line names it, so its build knows the run it resumes.
-        trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"),
-                                steps=steps, log_every=1, eval_every=None,
-                                checkpoint_every=None, multi_host=False, mesh=MeshSpec())
-        prepared = dataclasses.replace(run, trainer=trainer).prepare()
-        state = prepared.train(name)
-        assert int(state.step) == steps
-        return state, prepared.objective
 
-    first, objective = trained(1, config, "tuned")
-    trained(1, child, "child")
+def trained_run(tmp_path, steps: int, run: DiffusionRunConfig, name: str):
+    """`run` trained to `steps` steps under `tmp_path/runs/name`, from the step its checkpoint there holds,
+    and its objective."""
+    # Named in its config, as the command line names it, so its build knows the run it resumes.
+    trainer = TrainerConfig(name=name, checkpoint_dir=str(tmp_path / "runs"), steps=steps, log_every=1,
+                            eval_every=None, checkpoint_every=None, multi_host=False, mesh=MeshSpec())
+    prepared = dataclasses.replace(run, trainer=trainer).prepare()
+    state = prepared.train(name)
+    assert int(state.step) == steps
+    return state, prepared.objective
+
+
+@contextlib.contextmanager
+def unread_weights(monkeypatch) -> Iterator[None]:
+    """A block in which a read of a published pipeline's tensors fails (`safetensors_io.read_file`, which
+    every read of their bytes goes through)."""
+    from dew.interop import safetensors_io, sources
 
     def refused(path, *args, **kwargs):
         raise AssertionError(f"a resumed run read {path}'s tensors")
@@ -100,9 +103,33 @@ def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, t
     with monkeypatch.context() as patch:
         for module in (safetensors_io, sources):
             patch.setattr(module, "read_file", refused)
-        resumed, _ = trained(2, config, "tuned")
-        trained(2, child, "child")
+        yield
+
+
+@attending("xla")
+def test_a_resumed_pipeline_run_reads_none_of_the_pipelines_weights(pipelines, tmp_path, monkeypatch):
+    """A run that fine-tunes a published pipeline resumes from its own step, whose record and shapes it
+    builds from (rows 6148, 15383): no tensor of the pipeline's files is read (`unread_weights`), and it
+    trains on from the step its checkpoint holds. A REPA-E run (`repa_e`), whose resumed step trains the
+    posterior and its alignment, its held autoencoder published as trained (`assert_tuned_autoencoder`)."""
+    config, _ = repa_e(pipelines, tmp_path)
+    first, objective = trained_run(tmp_path, 1, config, "tuned")
+    with unread_weights(monkeypatch):
+        resumed, _ = trained_run(tmp_path, 2, config, "tuned")
     assert_tuned_autoencoder(config, objective, first, resumed, tmp_path)
+
+
+@attending("xla")
+def test_a_denoisers_run_over_a_tuned_autoencoder_resumes_reading_none_of_the_pipelines_weights(
+        pipelines, tmp_path, monkeypatch):
+    """A denoiser's run started from a REPA-E run (`repa_e`), which trains over its tuned autoencoder,
+    frozen, resumes over it as the REPA-E run does: no tensor of the pipeline's files read
+    (`unread_weights`), on from the step its checkpoint holds."""
+    config, child = repa_e(pipelines, tmp_path)
+    trained_run(tmp_path, 1, config, "tuned")
+    trained_run(tmp_path, 1, child, "child")
+    with unread_weights(monkeypatch):
+        trained_run(tmp_path, 2, child, "child")
 
 
 @attending("xla")
