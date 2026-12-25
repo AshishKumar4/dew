@@ -142,6 +142,31 @@ def test_an_mxfp4_gpt_oss_served_packed_is_on_par_with_it_decoded(tmp_path):
             np.asarray(dequantize_mxfp4(stored[stem + "_blocks"], stored[stem + "_scales"])))
 
 
+def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_load_holds(tmp_path):
+    """An MXFP4 GPT OSS's experts packed (`packed_weights`) by a load reading no values (`weights=False`): its
+    banks are a load of values', each its form, depth, shapes and dtypes, off its tensors' headers alone
+    (`codecs._mxfp4_as_nvfp4`); at float32 it is refused as a load of values is (row 19905), its products
+    reading their rows in bfloat16 (`quantized_loads.refuse_unrounded`)."""
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import QUANTIZATION
+
+    source = str(_mxfp4_gpt_oss(tmp_path))
+    with pytest.raises(ValueError):
+        Pretrained.load(source, dtype="float32", packed_weights=True, weights=False)
+
+    def banks(weights: bool) -> dict:
+        loaded = Pretrained.load(source, dtype="bfloat16", packed_weights=True, weights=weights)
+        flat = flatten_dict(dict(loaded.variables.get(QUANTIZATION, {})),
+                            is_leaf=lambda _, leaf: isinstance(leaf, NvFp4))
+        # Each bank's form and depth (its tree's static fields) and its parts' shapes and dtypes.
+        return {path: (jax.tree.structure(bank), [(part.shape, np.dtype(part.dtype))
+                                                  for part in jax.tree.leaves(bank)])
+                for path, bank in flat.items() if isinstance(bank, NvFp4)}
+
+    held = banks(True)
+    assert held and banks(False) == held
+
+
 @attending("xla")
 def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
     """Experts 288 deep, no whole NVFP4 stages (`UNSTAGED_CONFIG`; the released 2880 is none either), loaded

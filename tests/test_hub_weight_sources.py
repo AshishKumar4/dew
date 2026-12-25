@@ -36,19 +36,35 @@ def refused(hub: LocalHub, repo: str, root: Path, *options: dict) -> None:
     assert done.returncode == 0, done.stderr[-3000:]
 
 
-def test_packed_weights_whose_inputs_would_round_twice_are_refused_off_their_headers(tmp_path):
-    """Packed weights computing in float32, of a Hub source that quantizes its inputs, are refused by the
-    ranges of its weights' headers: the Hub never sends the file, which the refusal once waited for."""
+def _modelopt_w4a4() -> tuple[Path, dict, dict]:
+    """A ModelOpt NVFP4 Linear quantizing its input: its fixture, quantization and tensors."""
     stem = "model.layers.0.mlp.down_proj."
-    save_file({stem + "weight": np.zeros((64, 64), np.uint8),
-               stem + "weight_scale": np.ones((64, 8), ml_dtypes.float8_e4m3fn),
-               stem + "weight_scale_2": np.asarray(0.01, np.float32),
-               stem + "input_scale": np.asarray(0.002, np.float32)},
-              tmp_path / "model.safetensors", metadata={"format": "pt"})
+    return FIXTURE, {"quant_method": "modelopt", "quant_algo": "NVFP4",
+                     "producer": {"name": "modelopt", "version": "0.47.0"}}, {
+        stem + "weight": np.zeros((64, 64), np.uint8),
+        stem + "weight_scale": np.ones((64, 8), ml_dtypes.float8_e4m3fn),
+        stem + "weight_scale_2": np.asarray(0.01, np.float32),
+        stem + "input_scale": np.asarray(0.002, np.float32)}
+
+
+def _mxfp4_experts() -> tuple[Path, dict, dict]:
+    """GPT OSS's MXFP4 experts, weight-only (no input scale): its fixture, quantization and an expert bank's
+    blocks `[experts, out, groups, 16]` and scales."""
+    stem = "model.layers.0.mlp.experts.down_proj"
+    return FIXTURE.parent / "gpt-oss-tiny", {"quant_method": "mxfp4"}, {
+        stem + "_blocks": np.full((4, 32, 2, 16), 0x22, np.uint8),
+        stem + "_scales": np.full((4, 32, 2), 127, np.uint8)}
+
+
+@pytest.mark.parametrize("source", [_modelopt_w4a4, _mxfp4_experts], ids=["modelopt w4a4", "mxfp4 experts"])
+def test_packed_weights_computing_in_float32_are_refused_off_their_headers(tmp_path, source):
+    """Packed weights computing in float32 (their products read their rows in bfloat16), of a Hub source's
+    Linears quantizing their inputs or its MXFP4 experts, are refused by the ranges of its weights' headers
+    (row 19905): the Hub never sends the file, which the refusal once waited for."""
+    fixture, quantization, tensors = source()
+    save_file(tensors, tmp_path / "model.safetensors", metadata={"format": "pt"})
     (tmp_path / "config.json").write_text(json.dumps({
-        **json.loads((FIXTURE / "config.json").read_text()), "quantization_config": {
-            "quant_method": "modelopt", "quant_algo": "NVFP4",
-            "producer": {"name": "modelopt", "version": "0.47.0"}}}))
+        **json.loads((fixture / "config.json").read_text()), "quantization_config": quantization}))
     files = {name: tmp_path / name for name in ("config.json", "model.safetensors")}
     with LocalHub({"local/packed": files}) as hub:
         refused(hub, "local/packed", tmp_path, {"packed_weights": True})
