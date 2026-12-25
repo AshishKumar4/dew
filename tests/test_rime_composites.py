@@ -877,7 +877,8 @@ def test_a_steps_flop_count_sizes_rimes_launches_by_their_meanings_products():
     rows, depth, width = 256, 128, 384
 
     def project(x, w):
-        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32)
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.DEFAULT)
 
     def step(x, w, cotangent):
         out, pull = jax.vjp(project, x, w)
