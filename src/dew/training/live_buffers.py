@@ -21,9 +21,10 @@ the part of a heap simulation's schedule it lives in (`live_intervals`), each wi
 XLA's buffer assignment names them (`BufferAssignmentProto`, its `peak_buffers` and `heap_simulator_traces`);
 the compile states its assignment in its memory analysis (XLA:CPU's, and the CUDA plugin's, which serves its
 executables' metadata), read here through XLA's own schema (`dew.telemetry.hlo`) beside the compiled module
-its buffers are defined in, decoded once (`Assignment`). What a buffer is, its name and its provenance, is
-Dew's reading of that dataflow: a memory planner's policy (`dew.training.memory.LiveSet`), which JAX states
-none of.
+its buffers are defined in, decoded once (`Assignment`). Rime's PJRT plugin states its compile's memory plan
+instead (`rime.plan`), each tensor its memory over one order of steps, read as XLA's (`RimePlan`). What a
+buffer is, its name and its provenance, is Dew's reading of that dataflow: a memory planner's policy
+(`dew.training.memory.LiveSet`), which JAX states none of.
 """
 
 from __future__ import annotations
@@ -33,11 +34,12 @@ import functools
 import itertools
 import json
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, TypedDict
 
 import jax
 from jax._src import ad_checkpoint
 
+from dew._pool import RIME_PLATFORMS
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import array_bytes, call_scratch, kernel_launch, xla_gemm
 
@@ -167,18 +169,183 @@ def _stated(executable: jax.stages.Compiled) -> tuple[bytes | None, Callable[[in
         arguments[number] if number < len(arguments) else None)
 
 
-def assignment_of(executable: jax.stages.Compiled) -> Assignment | None:
-    """`executable`'s buffer assignment read beside its compiled module, each decoded once; None where the
-    backend states no assignment (a plugin serving no executable metadata) or the compile holds no module
-    (`hlo.compiled_modules`: no executable), or one of no buffer: a compile XLA stopped before optimizing, its
-    entry arguments alone over its memory limit (`memory.LIMIT_EXIT`), whose allocations are its arguments'
-    sizes and nothing it assigned."""
+def assignment_of(executable: jax.stages.Compiled) -> Assignment | RimePlan | None:
+    """`executable`'s buffer assignment read beside its compiled module, each decoded once, or its memory plan
+    where Rime's PJRT plugin compiled it (`RimePlan`); None where the backend states no assignment (a plugin
+    serving no executable metadata) or the compile holds no module (`hlo.compiled_modules`: no executable),
+    or one of no buffer: a compile XLA stopped before optimizing, its entry arguments alone over its memory
+    limit (`memory.LIMIT_EXIT`), whose allocations are its arguments' sizes and nothing it assigned."""
+    if _rime_compiled(executable):
+        return RimePlan.of(executable)
     assignment, argument = _stated(executable)
     if assignment is None or not (modules := hlo.compiled_modules(executable)):
         return None
     (module,) = modules
     read = Assignment(assignment, module, argument)
     return read if read.buffers else None
+
+
+def _rime_compiled(executable: jax.stages.Compiled) -> bool:
+    """Whether Rime's PJRT plugin compiled `executable` (`RIME_PLATFORMS`): by the devices its first
+    sharding places it on, one program's platform."""
+    shardings = jax.tree.leaves((executable.input_shardings, executable.output_shardings))
+    return bool(shardings) and next(iter(shardings[0].device_set)).platform in RIME_PLATFORMS
+
+
+class _PlannedTensor(TypedDict):
+    """A tensor of a Rime memory plan (`rime.plan`, format 1), as `RimePlan` reads it."""
+
+    bytes: int
+    shape: list[int]
+    dtype: str
+    kind: str
+    number: int | None
+    first: int | None
+    last: int | None
+    storage: int
+    name: str | None
+    names: list[str]
+    source: str | None
+
+
+class _PlannedStep(TypedDict):
+    """A step of a Rime memory plan: its kind (a kernel's, a library call's), the tensors it reads and those
+    it writes, its results then its scratch."""
+
+    kind: str
+    reads: list[int]
+    writes: list[int]
+
+
+class _PlannedLoop(TypedDict):
+    """A loop of a Rime memory plan: its first and last steps and the state tensors it writes a row a turn."""
+
+    start: int
+    end: int
+    stacked: list[int]
+
+
+class _Plan(TypedDict):
+    """A Rime memory plan (`rime.plan`, format 1): its temporaries' reservation, steps, tensors and loops."""
+
+    format: int
+    temporary_bytes: int
+    steps: list[_PlannedStep]
+    tensors: list[_PlannedTensor]
+    loops: list[_PlannedLoop]
+
+
+class _Described(TypedDict):
+    """`LiveBuffer`'s fields of a planned tensor (`RimePlan.described`)."""
+
+    bytes: int
+    shape: tuple[int, ...]
+    dtype: str
+    kind: str
+    instruction: str
+    op_name: str
+    source: str
+    names: tuple[str, ...]
+    parameter: int | None
+    role: str
+    dims: tuple[None, ...]
+    stack: tuple[int, int] | None
+
+
+class RimePlan:
+    """A compile of Rime's PJRT plugin read as `Assignment` reads XLA's (`assignment_of`): its memory plan
+    (`rime.plan`, read off the executable Rime serializes), each tensor one memory over one flat order of
+    steps, a loop's body inline: its bytes, shape, dtype, kind (`parameter` and `output` with the entry
+    parameter's and output's number, `temporary`, `workspace` for a library call's scratch), the first and
+    last step it lives in, the name stack of the op making it (none for a value Rime's fusion made anew), its
+    `checkpoint_name` names and its source;
+    each step's reads and writes (a kernel's results, then its scratch); each loop's stacks, a state tensor
+    it writes a row a turn; and the temporaries' whole reservation. A tensor's memory is its own, an update
+    in place sharing the tensor it updates, so a step holds each tensor live there once. Its dimensions'
+    provenance it states none of (`LiveBuffer.dims`: each None), so no buffer of it scales with a
+    microbatch's rows by what made it."""
+
+    def __init__(self, plan: _Plan):
+        self.tensors = plan["tensors"]
+        self.steps = plan["steps"]
+        self.reserved: int = plan["temporary_bytes"]
+        self.buffers = self.tensors
+        # Each stack's loop and its place among the loop's stacks (`LiveBuffer.stack`).
+        self.stacks = {tensor: (loop, element) for loop, held in enumerate(plan["loops"])
+                       for element, tensor in enumerate(held["stacked"])}
+        self.readers: dict[int, list[int]] = {}
+        for position, step in enumerate(self.steps):
+            for tensor in step["reads"]:
+                self.readers.setdefault(tensor, []).append(position)
+
+    @staticmethod
+    def of(executable: jax.stages.Compiled) -> RimePlan | None:
+        """The plan of `executable` (`rime.plan` of its serialization, as Rime's plugin writes it, a
+        compile-only executable's too); None for one of no tensor."""
+        import rime
+        from jax.experimental import serialize_executable
+
+        serialized, _, _ = serialize_executable.serialize(executable)
+        read = RimePlan(json.loads(rime.plan(serialized)))
+        return read if read.buffers else None
+
+    def described(self, index: int) -> _Described:
+        """`LiveBuffer`'s fields of tensor `index`: a library call's scratch a temporary of the role
+        `workspace`, which a recomputation frees none of."""
+        tensor = self.tensors[index]
+        kind, role = ("temporary", "workspace") if tensor["kind"] == "workspace" else (tensor["kind"], "")
+        return {"bytes": tensor["bytes"], "shape": tuple(tensor["shape"]), "dtype": tensor["dtype"],
+                "kind": kind, "instruction": f"tensor {index}", "op_name": tensor["name"] or "",
+                "source": tensor["source"] or "", "names": tuple(tensor["names"]),
+                "parameter": tensor["number"] if kind == "parameter" else None, "role": role,
+                "dims": (None,) * len(tensor["shape"]), "stack": self.stacks.get(index)}
+
+    def live(self) -> tuple[LiveBuffer, ...]:
+        """The tensors at the temporaries' peak (`peak`)."""
+        return self.peak()[0]
+
+    def peak(self) -> tuple[tuple[LiveBuffer, ...], dict[str, int]]:
+        """The temporaries live at the first step holding the most of them, with every output and parameter,
+        each in a memory of its own as XLA's are in allocations of their own; the reservation they lie in,
+        past their peak's arrays its unattributed rest (`Assignment.peak`'s fields)."""
+        spans = {index: span for index, tensor in enumerate(self.tensors)
+                 if tensor["kind"] in ("temporary", "workspace") and (span := self.span(index)) is not None}
+        rises = [0] * (len(self.steps) + 1)
+        for index, (first, last) in spans.items():
+            rises[first] += self.tensors[index]["bytes"]
+            rises[last + 1] -= self.tensors[index]["bytes"]
+        held, at, most = 0, None, 0
+        for position, rise in enumerate(rises[:-1]):
+            held += rise
+            if held > most:
+                at, most = position, held
+        peaked = [index for index, (first, last) in spans.items() if at is not None and first <= at <= last]
+        others = [index for index, tensor in enumerate(self.tensors)
+                  if tensor["kind"] in ("output", "parameter")]
+        return (tuple(LiveBuffer(**self.described(index)) for index in (*peaked, *others)),
+                {"allocated": self.reserved, "arrays": most, "tables": 0, "no_peak": 0,
+                 "unattributed": self.reserved - most})
+
+    def span(self, index: int) -> tuple[int, int] | None:
+        """The first and last steps tensor `index` lives in; None for one no step reads or writes (an input a
+        compile keeps unused, `keep_unused`), which lives at none."""
+        tensor = self.tensors[index]
+        first, last = tensor["first"], tensor["last"]
+        return None if first is None or last is None else (first, last)
+
+    def intervals(self) -> tuple[LiveInterval, ...]:
+        """Each tensor over its steps, one schedule the whole program's: its uses the steps reading it, each
+        with the name of what the step makes (the first tensor it writes); none for a tensor no step reads or
+        writes (`span`)."""
+        named = [(self.tensors[step["writes"][0]]["name"] if step["writes"] else None) or ""
+                 for step in self.steps]
+        lived = [(index, span) for index in range(len(self.tensors))
+                 if (span := self.span(index)) is not None]
+        return tuple(LiveInterval(
+            **self.described(index), allocation=0, trace=0, timeline=0, whole=True, complete=True,
+            start=first, end=last + 1, buffer=index, storage=self.tensors[index]["storage"],
+            charged=True, uses=tuple((position, named[position]) for position in self.readers.get(index, ())))
+            for index, (first, last) in lived)
 
 
 def peak_live(executable: jax.stages.Compiled) -> tuple[LiveBuffer, ...] | None:

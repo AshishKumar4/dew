@@ -45,6 +45,8 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
         "HloModule stopped\n\nENTRY main {\n  ROOT p0 = f32[256,256]{1,0} parameter(0)\n}\n")
 
     class Stopped:
+        input_shardings = output_shardings = ()
+
         def buffer_assignment(self):
             return assignment.SerializeToString()
 
@@ -590,3 +592,58 @@ def test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own():
     stats = compiled_memory(compiled)
     # A GPU allocator's granule, 256 bytes (`instrumentation.GRANULE`).
     assert stats is not None and placed_beside(stats, 0) >= count * 256, stats
+
+
+def test_a_rime_plan_reads_its_peak_and_what_dropping_a_residual_frees_as_xla_s_assignment_does():
+    """A plan Rime's plugin states of a step (`RimePlan`, `rime.plan`'s JSON): a forward's product `h`, named
+    and read past the backward's start, a scan's stack it writes a row a turn, the backward's gradient beside
+    a library call's scratch, the step's output, and a value Rime's fusion made anew, of no name. Its peak is
+    the step holding the most temporaries, with every output and parameter, the scratch a workspace, the
+    reservation's rest unattributed; its profile
+    (`LiveProfile.of`) reads `h` a residual its forward last reads at step 1 (each step named by what it
+    makes), the stack one, and what recomputing `h` frees of the peak, its bytes, as a buffer assignment of
+    XLA's reads them."""
+    import json
+
+    from dew.training.live_buffers import RimePlan
+    from dew.training.memory import LiveProfile
+
+    def tensor(kind, size, first, last, name="", names=(), number=None, shape=(4, 4)):
+        return {"bytes": size, "shape": list(shape), "dtype": "f32", "kind": kind, "number": number,
+                "first": first, "last": last, "name": name, "source": None, "names": list(names)}
+
+    forward, backward = "jit(step)/jvp(loss)", "jit(step)/transpose(jvp(loss))"
+    tensors = [tensor("parameter", 64, 0, 3, number=0), tensor("parameter", 32, 0, 3, number=1, shape=(8,)),
+               tensor("temporary", 256, 0, 3, f"{forward}/dot_general", ("h",), shape=(8, 8)),
+               tensor("temporary", 128, 1, 1, f"{forward}/tanh"),
+               tensor("temporary", 512, 2, 3, f"{backward}/dot_general"),
+               tensor("workspace", 1024, 2, 2, f"{backward}/dot_general", shape=(1024,)),
+               tensor("output", 64, 3, 3, f"{backward}/reduce_sum", number=0),
+               tensor("temporary", 96, 0, 3, f"{forward}/while/body/dynamic_update_slice"),
+               tensor("temporary", 8, 0, 0, None),
+               # An input the compile keeps that no step reads (`keep_unused`): Rime states no steps of it.
+               tensor("parameter", 16, None, None, number=2)]
+    for index, each in enumerate(tensors):
+        each["storage"] = index
+    steps = [{"kind": "kernel", "reads": [0, 1], "writes": [2, 7, 8]},
+             {"kind": "kernel", "reads": [2], "writes": [3]},
+             {"kind": "library", "reads": [2, 0], "writes": [4, 5]},
+             {"kind": "kernel", "reads": [4, 2, 7], "writes": [6]}]
+    plan = {"format": 1, "temporary_bytes": 2048, "tensors": tensors, "steps": steps,
+            "loops": [{"start": 0, "end": 0, "stacked": [7]}]}
+    read = RimePlan(json.loads(json.dumps(plan)))
+
+    live, allocation = read.peak()
+    assert sorted((buffer.instruction, buffer.kind, buffer.role) for buffer in live) == sorted([
+        ("tensor 2", "temporary", ""), ("tensor 4", "temporary", ""), ("tensor 5", "temporary", "workspace"),
+        ("tensor 7", "temporary", ""), ("tensor 6", "output", ""), ("tensor 0", "parameter", ""),
+        ("tensor 1", "parameter", ""), ("tensor 9", "parameter", "")])
+    assert 9 not in {interval.buffer for interval in read.intervals()}
+    assert allocation == {"allocated": 2048, "arrays": 1888, "tables": 0, "no_peak": 0, "unattributed": 160}
+
+    profile = LiveProfile.of(read.intervals(), frozenset({(1, 0)}))
+    held = {buffer.buffer: buffer for buffer in profile.held}
+    assert held[2].residual and held[2].until == 2 and not held[3].residual and held[7].stack == (0, 0)
+    assert held[2].scaled is None and held[8].op_name == ""
+    assert profile.most == 1888
+    assert profile.frees(lambda op_name, names: "h" in names) == 256
