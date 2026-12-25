@@ -712,13 +712,14 @@ def test_preparing_a_server_runs_no_program_and_leaves_its_steps_none_to_compile
 @dataclasses.dataclass(frozen=True)
 class Room:
     """Requests to a server on a device that states less memory than their steps take at once: the server's
-    cache and slots, and `between`, two admissions, each a count of rows by a width, whose mean bytes the
-    device holds."""
+    cache and slots, `between`, two admissions, each a count of rows by a width, whose mean bytes the device
+    holds, and whether it compiles every program it runs, those an earlier test's compiled let go first."""
 
     requests: tuple[tuple[str, int], ...]
     between: tuple[tuple[int, int], tuple[int, int]]
     slots: int = 8
     cache: DenseKV | PagedKV = dataclasses.field(default_factory=DenseKV)
+    unshared: bool = False
 
 
 LONG = (("1234567" * 80, 6), *((str(digit) * 40, 9) for digit in range(1, 5)))
@@ -729,7 +730,10 @@ ROOMS = {
     "below a tile": Room(BRIEF, ((0, 0), (1, 64)), slots=2),
     "below a tile, paged": Room(BRIEF, ((0, 0), (1, 64)), slots=2, cache=PagedKV(page_size=16, pages=64)),
     "two of six": Room(tuple((str(1 + at) * 40, 4) for at in range(6)), ((2, 40), (4, 40)), slots=6),
-    "16 of 24": Room(tuple((str(1 + at % 9) * 40, 4) for at in range(24)), ((16, 40), (24, 40)), slots=24),
+    # Its room is judged by a step of two rows, which then serves the last eight (row 20157: whose keys'
+    # program compiled as it first ran).
+    "16 of 24": Room(tuple((str(1 + at % 9) * 40, 4) for at in range(24)), ((16, 40), (24, 40)), slots=24,
+                     unshared=True),
 }
 
 
@@ -741,6 +745,8 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
     not: no admission passes its room, no step compiles to serve them or to find what does not fit, and every
     request draws what it draws alone."""
     room, lone = ROOMS[name], task(Sampling(), capacity=1024)
+    if room.unshared:
+        options.release()
     serving = functools.partial(Server.from_task, lone, slots=room.slots, capacity=1024, cache=room.cache)
     roomy = serving()
     limit = (admission_bytes(roomy, 1, 64) - 1 if "tile" in name
