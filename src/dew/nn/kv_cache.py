@@ -1399,12 +1399,12 @@ class KVStore:
 
     def attends_rows(self, query: jax.Array, softcap: float | None, *, query_sinks: bool = False,
                      biased: bool = False) -> bool:
-        """Whether Rime's decode reads this cache for `query` as one work list (`attend_rows`): its rows'
-        keys as it reads them (`RIME_ROWS`: a 16-bit query over keys of its dtype or codes it dequantizes),
-        each query head's sinks a head's (`query_sinks`: `[H]`, not each query's own) and no relative bias
-        scoring its logits (`biased`), on a GPU whose plan admits the step; no mesh axis left to XLA to split
-        the rows around its one launch (`sharding.per_shard`), and no other kernel named for the steps that
-        read it (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
+        """Whether Rime's decode reads this cache for `query` as one work list (`attend_rows`): its rows' keys
+        as it reads them (`RIME_ROWS`: a 16-bit query over keys of its dtype or codes it dequantizes), its
+        sinks a head's or each query's own (`query_sinks`, its plan's) and no relative bias scoring its logits
+        (`biased`), on a GPU whose plan admits the step; no mesh axis left to XLA to split the rows around its
+        one launch (`sharding.per_shard`), and no other kernel named for the steps that read it
+        (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
         if automatic_axes() or forced(
                 Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'rime'):
             return False
@@ -1711,7 +1711,7 @@ def _rime_planned(case: PagedCase, sm: str, *, listed: bool = False) -> bool:
         sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
         accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
-        sources=listed and case.page_size is None, quantized=case.quantized)
+        sources=listed and case.page_size is None, quantized=case.quantized, query_sinks=case.query_sinks)
 
 
 RIME_READS: tuple[Requirement[PagedCase], ...] = (
@@ -1732,9 +1732,6 @@ admission beside them (`_rime_planned`)."""
 
 RIME_ROWS = rows_dispatch.rime_kernel(
     (*RIME_READS,
-     Requirement('query_sinks', lambda case: not case.query_sinks,
-                 "Rime's decode folds a head's sinks, not each query's own",
-                 row="roadmap: Rime's decode over a query's own sinks"),
      Requirement('biased', lambda case: not case.biased, "Rime's decode adds no relative bias to its logits",
                  row="roadmap: Rime's decode over a relative bias's band")),
     functools.partial(_rime_planned, listed=True),

@@ -333,13 +333,13 @@ def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_he
 def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
                    spans: bool, sources: bool = False, in_key: bool = False,
-                   quantized: KVDtype | None = None) -> bool:
+                   quantized: KVDtype | None = None, query_sinks: bool = False) -> bool:
     """Whether Rime's planner takes on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
-    their scales in a cache's `quantized` format. The planner is asked of the launches themselves, traced
-    abstractly on no mesh, as a device runs them (`composites.declined`): a kernel for these heads may take
-    one of those forms and not another."""
+    their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
+    The planner is asked of the launches themselves, traced abstractly on no mesh, as a device runs them
+    (`composites.declined`): a kernel for these heads may take one of those forms and not another."""
     if page_size:
         pages = keys // page_size
         lead, owner = (kv_heads, rows * pages, page_size), (rows, pages)
@@ -352,8 +352,8 @@ def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_h
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     operands = (held((rows, queries, heads, head_dim), dtype),
                 *(held(pool, dtype if form is None else form.code_dtype) for pool in pools), whole(owner),
-                whole((rows, queries)), whole((rows, queries)), whole((rows,)), held((heads,), jnp.float32),
-                scales)
+                whole((rows, queries)), whole((rows, queries)), whole((rows,)),
+                held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales)
 
     def launch(query, key, value, owner, start, end, lengths, sink, scales):
         cache = composites.DecodeCache(key, None if in_key else value, table=owner if page_size else None,
@@ -376,12 +376,13 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
            sinks: jax.Array | None = None, softcap: float | None = None,
            scale: float | None = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
-    (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans`
-    (`KeySpans`, each query's interval as the step aligns it), from the layer's `sinks` `[H]`:
-    `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads those; any other its spans,
-    to their furthest key. Rime's plan sizes its split (`decode_splits`): one runs `attention_decode_direct`,
-    more `attention_decode_split_kv` at that count and `attention_decode_merge`, which folds the sinks; a host
-    targeting no GPU runs the direct launch's meaning, which walks the keys once whatever the count."""
+    (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
+    each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
+    own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads those; any
+    other its spans, to their furthest key. Rime's plan sizes its split (`decode_splits`): one runs
+    `attention_decode_direct`, more `attention_decode_split_kv` at that count and `attention_decode_merge`,
+    which folds the sinks; a host targeting no GPU runs the direct launch's meaning, which walks the keys once
+    whatever the count."""
     return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans, sinks=sinks,
                     softcap=softcap, scale=scale)
 
