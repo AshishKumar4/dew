@@ -94,7 +94,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - XLA:CPU edges. [14456, 14606]
-- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 19381, 19469]
+- dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 19469]
 - P0 findings. [16588, 20067]
 - Final post18 native wheels and Python correction. [19945]
 - The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
