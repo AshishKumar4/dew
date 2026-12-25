@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import lax
 
 from .common import _emit, _take_optional
@@ -31,13 +30,14 @@ CHUNK = 64
 """The tokens of a chunk, Rime's chunked launches' (`chunk_fwd.rs`'s `CHUNK`)."""
 
 
-def dense_table(batch: int, length: int) -> np.ndarray:
+def dense_table(batch: int, length: int) -> jax.Array:
     """The chunk table of rows whose `length` tokens run in turn, `int32 [B, ceil(T / C), 3]`: chunks of
-    `CHUNK` tokens, the last a tail, none starting a document."""
-    first = np.arange(0, length, CHUNK, dtype=np.int32)
-    tokens = np.minimum(CHUNK, length - first).astype(np.int32)
-    row = np.stack([first, tokens, np.zeros_like(first)], axis=-1)
-    return np.broadcast_to(row, (batch, *row.shape)).copy()
+    `CHUNK` tokens, the last a tail, none starting a document. Formed in the trace that reads it, of iotas,
+    no array constant: a composite's decomposition closes over none, which JAX hands the composite as an
+    operand of its own, one Rime's planner refuses (its contract names none)."""
+    first = jnp.arange(0, length, CHUNK, dtype=jnp.int32)
+    row = jnp.stack([first, jnp.minimum(CHUNK, length - first), jnp.zeros_like(first)], axis=-1)
+    return jnp.broadcast_to(row, (batch, *row.shape))
 
 
 def _laid(table, length: int):
