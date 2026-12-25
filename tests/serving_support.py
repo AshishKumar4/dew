@@ -19,6 +19,7 @@ from dew._hashing import array_fingerprint
 from dew.batch import Variables
 from dew.inference.loading import place
 from dew.inference.serving import Server
+from dew.inference.serving_kernel import AdmittedSize, Piece
 from dew.inference.serving_rows import PagedRows
 from dew.inference.serving_sizes import Padding
 from dew.inference.tasks import RunProcessor, TextGeneration
@@ -269,6 +270,23 @@ class _Free(Padding):
 def narrowing(server: Server) -> Server:
     """`server`, each smaller step compiling behind the others as its rows first come to it (`_Free`)."""
     server.programs.padding = _Free()
+    return server
+
+
+class _Clocked(Padding):
+    """A server's ledger that keeps the seconds it was given of its steps and no others."""
+
+    def timed(self, step, seconds):
+        pass
+
+
+def clocked(server: Server, drawing: float, prompt: float) -> Server:
+    """`server`, its steps judged by the seconds given of an iteration that only draws and of a prompt's token
+    beside it, whatever a machine's clock reads (`_Clocked`)."""
+    whole = server.sizes.whole
+    server.programs.padding = _Clocked(server.programs.padding.compile_s, {
+        (None, whole): drawing * server.sizes.iterations(None),
+        (AdmittedSize(1, Piece(1)), whole): drawing + prompt})
     return server
 
 

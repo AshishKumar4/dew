@@ -2078,7 +2078,7 @@ class PoolPrograms(NamedTuple):
     TPU's compiler says so of a program too large for one, a GPU's of a kernel no config of runs in what is
     left. Each with the room there was, which says when it is asked for again (`Programs.refuses`)."""
     asked: dict[str, Shortage]
-    """The admitting steps asked for again here (`Programs._asked_again`), none compiled since, by the names
+    """The admitting steps asked for again here (`Programs.asked_again`), none compiled since, by the names
     every process agreed: the room each was refused in, which its compile finds more than, or waits for. Each
     pool's own: one that compiles behind the steps takes no turn of the pool they run over."""
     lent: OuterProgram | None

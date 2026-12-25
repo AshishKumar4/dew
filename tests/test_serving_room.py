@@ -21,6 +21,7 @@ from serving_support import (
     PROMPTS,
     admission_bytes,
     assert_drawn_alone,
+    clocked,
     flow_task,
     hybrid_task,
     narrowing,
@@ -33,8 +34,17 @@ from serving_support import (
 
 from dew.inference import TextGeneration, serving_caches, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
-from dew.inference.serving_kernel import AdmittedSize, Piece
-from dew.inference.serving_room import Fit, cut_piece, expected_times, least_times, next_size, shorter
+from dew.inference.serving_kernel import AdmittedSize, Held, Piece
+from dew.inference.serving_room import (
+    Fit,
+    Waiting,
+    cut_piece,
+    expected_times,
+    least_times,
+    next_size,
+    shorter,
+    stand_in,
+)
 from dew.inference.serving_sizes import Padding
 from dew.nn.kernels import options
 from dew.nn.kv_cache import CURSOR, leaf_name
@@ -540,6 +550,20 @@ def test_a_larger_pool_holds_the_step_a_waiting_prompt_takes_in_whichever_group_
     assert_drawn_alone(tickets, lone, requests)
 
 
+def test_a_step_is_timed_no_shorter_than_it_ran():
+    """A step's seconds count from the read before it only where that read waited for its draws. One the host
+    came late to, busy with a launch, had left the next step running since: a step of 291 ms read as 10, which
+    as the least it ever ran for stayed its time, and prompts went where it said."""
+    ledger, whole, reads = Padding(), Held(384, 1, 64), []
+    draw, read = (None, whole), (AdmittedSize(16, Piece(256)), whole)
+    # Each launched as the one before it runs, which takes 10, 291 and 10; the host reads the first 280 late.
+    for step, launched, now, waited in ((draw, 0, 290, False), (read, 5, 301, True), (draw, 295, 311, True)):
+        ledger.ran(step, launched, now, waited=waited)
+        assert ledger.last is not None
+        reads.append(ledger.last)
+    assert reads == [(draw, 290), (read, 296), (draw, 10)]
+
+
 def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its_compile(crossover):
     """What a server compiles behind its steps pays for itself (`serving_sizes.Padding`): of the steps a
     larger one runs in place of, the one that would have saved a compile's time by now, the soonest first,
@@ -576,6 +600,105 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
     server.programs.drained()
     over = server.programs.over
     assert min({*over.decodes}.union(*over.admits.values())).slots < whole.slots
+
+
+def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():
+    """Of the prompts that wait, a step takes the number whose waits are least by the seconds the server's
+    steps have taken (`Padding.waits`): each prompt's for its first token, the draws it misses while those
+    before it are read, and what each step that reads any takes past a draw. Sixty-four prompts of 256
+    tokens in one step each waited 850 ms for the last one's; eight a step, their last tokens came later than
+    all at once; and sixteen went one a step, at 33 ms each. A server that has timed nothing takes an
+    iteration for as long as a prompt, whose count has them wait less than a third longer than the best.
+    `prepare` compiles the count a full burst takes, and a server runs the best it has compiled until a better
+    has paid for its compile. One whose caller names its `admission` takes as many as that. A short prompt
+    beside a long one prefilled in pieces draws before that ends, whatever the seconds say. Each draws what
+    it draws alone."""
+    def waited(count: int, waiting: int, drawing: float, prompt: float, start: float = 0) -> float:
+        """What each of `waiting` prompts waits for its first and last tokens, `count` a step, the rows seated
+        drawing at every one, past the draws it waits for in any case."""
+        step, steps = drawing + start + count * prompt, -(-waiting // count)
+        return sum(step * (at // count + 1) + step * steps - drawing * (steps - at // count)
+                   for at in range(waiting)) / waiting
+
+    def best(waiting: int, drawing: float, prompt: float, start: float = 0) -> int:
+        counts = [2 ** at for at in reversed(range(9)) if 2 ** at < 2 * waiting]
+        return min(counts, key=lambda count: waited(count, waiting, drawing, prompt, start))
+
+    def taken(ledger: Padding, waiting: int, iterations: int = 1) -> int:
+        waits = ledger.waits(waiting, 256, 256, iterations)
+        return min((2 ** at for at in reversed(range(9)) if 2 ** at < 2 * waiting),
+                   key=lambda rows: waits(rows, 256))
+
+    ledger, whole = Padding(), Held(384, 1, 64)
+    for waiting in (1, 2, 3, 4, 15, 24, 64, 256):
+        assert (count := taken(ledger, waiting)) == best(waiting, 1, 1)
+        for drawing in (0.5, 1, 2, 3):
+            least = waited(best(waiting, drawing, 1), waiting, drawing, 1)
+            assert waited(count, waiting, drawing, 1) < 4 / 3 * least, (waiting, drawing)
+    for step, seconds in (((None, whole), 0.03), ((None, whole._replace(rows=1)), 0.002),
+                          ((AdmittedSize(64, Piece(256)), whole), 0.03 + 64 * 0.0025),
+                          # A lone short prompt's step, over fewer slots than any drawing one timed.
+                          ((AdmittedSize(1, Piece(64)), whole._replace(slots=64, rows=1)), 0.004)):
+        ledger.timed(step, seconds)
+    # A call that draws eight tokens a row takes eight iterations' seconds, an admitting one's iteration one.
+    eight = Padding(took={**ledger.took, (None, whole): 8 * 0.03})
+    for waiting in (3, 24, 64):
+        assert taken(ledger, waiting) == taken(eight, waiting, 8) == best(waiting, 0.03, 0.0025)
+    assert taken(ledger, 64) > taken(Padding(), 64)
+    # What any step that reads a prompt takes at all, told by the least and the most prompts one was timed of.
+    ledger.took[AdmittedSize(1, Piece(256)), whole] = 0.03 + 0.05 + 0.0025
+    ledger.took[AdmittedSize(64, Piece(256)), whole] = 0.03 + 0.05 + 64 * 0.0025
+    assert taken(ledger, 64) == best(64, 0.03, 0.0025, 0.05) > best(64, 0.03, 0.0025)
+    # Three left over go one at a time, not padded to a step of eight, but where drawing is dear beside them;
+    # sixteen all in one step, where one a step takes twice as long for each.
+    for left, held, drawing, took, rows in ((3, (1, 8), 1, {1: 2}, 1), (3, (1, 8), 20, {1: 21}, 8),
+                                            (4, (1, 16), 10, {1: 25, 16: 100}, 1),
+                                            (16, (1, 16), 8, {1: 33, 16: 291}, 16)):
+        waits = Padding(took={(None, whole): drawing, **{
+            (AdmittedSize(count, Piece(256)), whole): seconds for count, seconds in took.items()}}
+                        ).waits(left, 256, 256, 1)
+        stands = stand_in(AdmittedSize(2, Piece(256)), Waiting(256, 1, Piece(256), ending=True, waits=waits),
+                          [AdmittedSize(count, Piece(256)) for count in held])
+        assert stands is not None and stands.rows == rows, (left, took)
+
+    lone, requests = task(GREEDY, capacity=128), [(str(at) * (1 + at % 3), 6) for at in range(8)]
+    server, named = (Server.from_task(lone, slots=8, capacity=128, admission=admission)
+                     for admission in (None, 8))
+    for each, compiled in ((server, {1, 4}), (named, {1, 8})):
+        each.prepare([3])
+        assert {size.rows for size in each.programs.over.admits} == compiled
+
+    def drew(drawing: float, prompt: float, server: Server = server) -> list[int]:
+        """How many of the eight requests, come together, have drawn, each time more have."""
+        tickets, drawn = submitted(clocked(server, drawing, prompt), requests), []
+        while server.busy:
+            server.step()
+            drawn.append(sum(bool(ticket.tokens) for ticket in tickets))
+        assert_drawn_alone(tickets, lone, requests)
+        return [count for count, _ in itertools.groupby(drawn) if count]
+
+    assert (drew(64, 1), drew(1, 64), drew(1, 64, named)) == ([4, 8], [*range(1, 9)], [8])
+    # All eight at once, which `prepare` compiled no step for: the best it did, while that compiles.
+    server.programs.padding.compile_s = 0.0
+    assert drew(10_000, 1) == [4, 8]
+    server.programs.drained()
+    assert drew(10_000, 1) == [8]
+    # A larger pool, compiled behind the steps for what waits, holds the steps those prompts take.
+    growing = Server.from_task(lone, slots=8, capacity=128)
+    tickets = submitted(growing, requests)
+    assert {rows for rows, *_ in growing._waiting_sizes()} == {1, 4}
+    growing.run()
+    assert_drawn_alone(tickets, lone, requests)
+
+    # The pieces of a long prompt come back for each next step, and hold no short one to wait for them all.
+    requests = [("1234567" * 12, 4), ("89", 4)]
+    pieces = clocked(Server.from_task(lone, slots=2, capacity=128, chunk=16), 1, 64)
+    tickets = long, short = submitted(pieces, requests)
+    while not short.tokens:
+        pieces.step()
+    assert not long.tokens
+    pieces.run()
+    assert_drawn_alone(tickets, lone, requests)
 
 
 def test_rows_draw_on_while_the_step_a_longer_one_needs_compiles_behind_them(crossover):
@@ -747,7 +870,8 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
     room, lone = ROOMS[name], task(Sampling(), capacity=1024)
     if room.unshared:
         options.release()
-    serving = functools.partial(Server.from_task, lone, slots=room.slots, capacity=1024, cache=room.cache)
+    serving = functools.partial(Server.from_task, lone, slots=room.slots, capacity=1024,
+                                admission=room.slots, cache=room.cache)
     roomy = serving()
     limit = (admission_bytes(roomy, 1, 64) - 1 if "tile" in name
              else sum(admission_bytes(roomy, *each) for each in room.between) // 2)
@@ -769,12 +893,12 @@ def test_a_server_admits_what_its_devices_have_room_for(name):
 
 
 def test_a_server_reads_its_devices_room_at_each_admission():
-    """Four prompts a server admitted together, which compiled the one step that takes them and none to judge
-    its room by; the memory its device had then taken by another since: the next four go in fewer at a time
-    (row 19435), and one too long for what is left in pieces, every request drawing what it draws alone; and
-    once it is given back, four together and the long one whole again."""
+    """Four prompts a server admitted together, which compiled the one step that takes them whole and none to
+    judge its room by; the memory its device had then taken by another since: the next four go in fewer at a
+    time (row 19435), and one too long for what is left in pieces, every request drawing what it draws alone;
+    and once it is given back, four together and the long one whole again."""
     lone = task(GREEDY, capacity=1024)
-    server = Server.from_task(lone, slots=4, capacity=1024)
+    server = Server.from_task(lone, slots=4, capacity=1024, admission=4)
     four, long = [(str(digit) * 40, 4) for digit in range(1, 5)], [("1234567" * 80, 4)]
 
     def admitted(requests) -> list[AdmittedSize]:
@@ -789,7 +913,7 @@ def test_a_server_reads_its_devices_room_at_each_admission():
         return max(size.piece.width for size in admitted(long))
 
     with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
-        assert {size.rows for size in admitted(four)} == {4}
+        assert {(size.rows, size.piece.continues) for size in admitted(four)} == {(4, False)}
         assert {size.rows for size in server.programs.over.placed} == {4}
     for measured, whole, sizes in ((together, 4, ((1, 40), (4, 40))), (widest, 560, ((1, 64), (1, 560)))):
         assert measured() >= whole
@@ -852,7 +976,7 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
     refused, stated = refused_for_memory(monkeypatch, refuses)
     on = functools.partial(stand_in_gpus, jax.devices()[:1], share=1.0)
     with on(1 << 40):
-        server = narrowing(Server.from_task(lone, slots=4, capacity=128))
+        server = narrowing(Server.from_task(lone, slots=4, capacity=128, admission=4))
         assert_drawn_alone(served(server, four), lone, four)
     # Room that comes and goes, as a step's own arrays do, asks for it again, once no other compiles behind
     # the steps: that one ends as the room is gone, so it compiles as the room comes back, once, and not in
@@ -869,7 +993,7 @@ def test_a_step_too_large_for_its_devices_to_compile_admits_fewer_rows(monkeypat
         server.prepare([40])
         assert {size.rows for size in server.programs.over.admits} == {1, 2}
         stated.clear()
-        failing = Server.from_task(lone, slots=4, capacity=128)
+        failing = Server.from_task(lone, slots=4, capacity=128, admission=4)
         submitted(failing, four)
         with pytest.raises(refused):
             failing.run()
@@ -897,7 +1021,8 @@ def test_a_larger_pools_compile_of_a_refused_step_leaves_the_pool_held_to_wait_f
     refused_for_memory(monkeypatch, refuses)
     on = functools.partial(stand_in_gpus, jax.devices()[:1], share=1.0)
     with on(1 << 40):
-        server = narrowing(Server.from_task(lone, slots=2, capacity=2 * crossover, decode_steps=4))
+        server = narrowing(Server.from_task(lone, slots=2, capacity=2 * crossover, admission=2,
+                                            decode_steps=4))
         (pool,) = paged_rows(server).pages
         assert_drawn_alone(served(server, two), lone, two)
         server.programs.drained()
@@ -952,10 +1077,11 @@ def test_a_step_refused_among_several_leaves_the_others_to_serve(monkeypatch, cr
 
 def test_a_server_that_has_served_prepares_a_step_of_one_row_and_of_every_one():
     """`Server.prepare` once a burst of four has compiled the step that takes them: it compiles the step of
-    one row and that of as many as it seats, neither passed over for the one that could take its rows."""
+    one row and that of as many as its `admission` names, neither passed over for the one that could take its
+    rows."""
     lone, four = task(GREEDY, capacity=128), [(str(digit) * 40, 4) for digit in range(1, 5)]
     with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0):
-        server = Server.from_task(lone, slots=8, capacity=128)
+        server = Server.from_task(lone, slots=8, capacity=128, admission=8)
         served(server, four)
         server.prepare([40])
         whole = {size.rows for size, held in server.programs.over.admits.items()
@@ -982,7 +1108,7 @@ def test_lone_prompts_after_a_burst_run_in_its_step_while_their_own_compiles(sta
     monkeypatch.setattr(jax.stages.Lowered, "compile", slow)
     burst, turns = [("12" * 20, 8), ("34" * 20, 8)], [("56" * 20, 8), ("78" * 20, 8)]
     with stand_in_gpus(jax.devices()[:1], 1 << 40, share=1.0) if stated else contextlib.nullcontext():
-        server = narrowing(Server.from_task(lone, slots=4, capacity=capacity))
+        server = narrowing(Server.from_task(lone, slots=4, capacity=capacity, admission=4))
         served(server, burst)
         if server.programs.behind is not None:
             server.programs.behind[1].result()
@@ -1142,7 +1268,7 @@ def test_a_prefill_refused_on_a_mesh_of_its_own_is_asked_for_again_as_that_mesh_
     own, beside = jax.devices()[:1], jax.devices()[1:2]
     with stand_in_gpus(own, 1 << 39, share=1.0):
         with stand_in_gpus(beside, 1 << 40, share=1.0):
-            server = narrowing(Server.from_task(lone, slots=2, capacity=128,
+            server = narrowing(Server.from_task(lone, slots=2, capacity=128, admission=2,
                                                 prefill_mesh=MeshSpec().build(beside)))
             assert_drawn_alone(served(server, two), lone, two)
             server.programs.drained()

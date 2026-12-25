@@ -79,6 +79,7 @@ from dew.inference.serving_moves import (
 )
 from dew.inference.serving_room import (
     Fit,
+    Lacking,
     Terms,
     Waiting,
     agreed_fits,
@@ -769,7 +770,6 @@ class Programs:
         else one that takes every piece of their prompts compiles here (`Waiting.lasting`), as does a size
         that did not compile behind the steps, or whose rows run at their own counts of a loop's passes."""
         whole = self.sizes.whole
-        self._asked_again(said)
         ready = {size for size in list(self.over.admits) if said and whole in held_by_all(
             held["admits"].get(repr(size), ()) for held in said)}
         while True:
@@ -806,14 +806,14 @@ class Programs:
     def refuses(self) -> dict[str, bool]:
         """The admitting steps a compile refused for these devices' memory (`PoolPrograms.refused`), by name:
         each whether those of the mesh that refused it have no more to give now than the most they had then,
-        so what comes and goes with a step's own arrays asks for none again (`_asked_again`). The other
+        so what comes and goes with a step's own arrays asks for none again (`asked_again`). The other
         mesh's say nothing of it: with less to give, they kept a prefill refused on a mesh whose room had
         come (row 20035)."""
         refused = list(self.over.refused.items())
         spare = {apart: self._spare(apart=apart) for apart in {held.apart for _, held in refused}}
         return {repr(size): held.lasts(spare[held.apart]) for size, held in refused}
 
-    def _asked_again(self, said: Sequence[Mapping]) -> None:
+    def asked_again(self, said: Sequence[Mapping]) -> None:
         """Forget each admitting step some process `said` it was refused, once every one that was has more to
         give than then, every process alike: a server that began beside a trainer's arrays admits as many
         rows as any once they are gone. What the others compiled of it goes too, so they compile a pool's
@@ -950,13 +950,14 @@ class Programs:
         """The step `call` runs."""
         return call.size, self._held(call.placement)
 
-    def call_ahead(self, said: Sequence[Mapping], call: Call, waiting: AdmittedSize | None = None) -> None:
+    def call_ahead(self, said: Sequence[Mapping], call: Call, waiting: Lacking | None = None) -> None:
         """Compile behind the steps, on a thread of its own (`compiled_behind`), a smaller step than the one
         just made, `call`, once running it in that one's place has cost what its compile does (`Padding`):
-        the admitting step of the prompts `waiting` for it in their slots (`fitting`, None for none), or
-        `call`'s own at what its rows take (`StepSizes.needed`). At once where prompts wait that no compiled
-        step takes, `call` admitting none. Every process starts it at one step, its agreements a stream of
-        their own; one that did not compile is not tried again, its rows read by the steps that hold more."""
+        the admitting step of the prompts `waiting` for it (`fitting`, None for none), by how much less it has
+        them wait, or `call`'s own at what its rows take (`StepSizes.needed`). At once where
+        prompts wait that no compiled step takes, `call` admitting none. Every process starts it at one step,
+        its agreements a stream of their own; one that did not compile is not tried again, its rows read by
+        the steps that hold more."""
         if self.sizes.repeatable or any(held["calls_behind"] or held["counted"] for held in said):
             return
         if self.behind is not None:
@@ -965,15 +966,18 @@ class Programs:
         said, size = [{**held, "rows": held["packed"]} for held in said], call.size
         needed = self.sizes.needed(said, size)
         runs = self.sizes.read_to(said, counted=False) if size is None else self.sizes.admits_to(said, size)
-        wanted: list[Step] = [] if waiting is None else [(waiting, self.sizes.whole)]
-        wanted += [(size, needed)] if runs != needed else []
-        wanted = [step for step in wanted
-                  if step not in self._uncompiled and step[0] not in self.over.refused]
-        ran = self.step_of(call)
-        if waiting is not None and size is None and (waiting, self.sizes.whole) in wanted:
-            chosen = waiting, self.sizes.whole
+        ran, shares = self.step_of(call), dict[Step, float]()
+        if waiting is not None:
+            step = waiting.size, self.sizes.whole
+            shares[step] = self.sizes.spared(ran, step) if waiting.share is None else waiting.share
+        if runs != needed:
+            shares[size, needed] = self.sizes.spared(ran, (size, needed))
+        shares = {step: share for step, share in shares.items()
+                  if step not in self._uncompiled and step[0] not in self.over.refused}
+        if waiting is not None and size is None and (waiting.size, self.sizes.whole) in shares:
+            chosen = waiting.size, self.sizes.whole
         else:
-            chosen = self.padding.paid(ran, {step: self.sizes.spared(ran, step) for step in wanted})
+            chosen = self.padding.paid(ran, shares)
         if chosen is None:
             return
         over = self.over

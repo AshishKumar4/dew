@@ -547,7 +547,7 @@ def mode_refused_server(args) -> dict:
             refused_for_memory(patch, lambda lowered: any(
                 admits(lowered, 2 * processes, width) for width in (64, 128)))
         server = narrowing(Server.from_task(
-            bound, slots=2 * processes, capacity=192,
+            bound, slots=2 * processes, capacity=192, admission=2 * processes,
             prefill_mesh=MeshSpec(fsdp=2).build(spare) if args.prefill else None))
         server.prepare([40, 100])
         held, refused = (sorted((size.rows, size.piece.width) for size in sizes) for sizes in (

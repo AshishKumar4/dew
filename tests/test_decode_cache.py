@@ -618,8 +618,10 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     over a dense cache, whose admitting step runs every slot's token and the prompts in one row, and over
     one cache its passes share in a pool of pages; a later round at other counts on the programs of the
     first (rows 17291, 17480). A hybrid's one attention layer counts a row's tokens for every pass, though
-    the passes past the row's count stand still (row 20125). A count that is none of its loop's is refused
-    at the request."""
+    the passes past the row's count stand still (row 20125). Steps of such rows compile before them, never
+    behind, so each takes as many as wait, whatever steps have taken: the later round compiles none. A count
+    that is none of its loop's is refused at the request."""
+    from serving_support import clocked
     from steady_state import steady_state
 
     from dew.inference import TextGeneration
@@ -637,6 +639,8 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
         return np.concatenate([ticket.result().host().tokens[:, 3:] for ticket in tickets])
 
     np.testing.assert_array_equal(served((1, None, 3)), own_walks(kind, (1, 3, 3)))
+    # Steps judged by seconds at which one prompt a step would have them all wait least.
+    clocked(server, drawing=1, prompt=64)
     with steady_state(allow=("host_to_device", "device_to_host")):
         later = served((2, 1, 3))
     np.testing.assert_array_equal(later, own_walks(kind, (2, 1, 3)))
