@@ -60,7 +60,7 @@ conditioning_per_task each, past its unweighted ones, every one a later task
 its judge asks for. Each row
 also carries its tests' own times, which `durations` folds into tests/test_durations.json from main's CI
 (`armada verdict <sha> --json`): a file whose record no longer cuts it as it
-runs takes what its tests took (`folded`). The land queue folds main's CI so
+runs takes what its tests took (`folded_entries`). The land queue folds main's CI so
 at each train, as a head of its own, and no hand edits the record.
 
 The test cache reuses a file's row when its inputs are unchanged since it ran green. A
@@ -466,8 +466,8 @@ lanes = _sibling("lanes")
     lanes.largest_records, lanes.borrowed_records, lanes.VARIANTS, lanes.booked_cpus, lanes.lane_units, lanes.gpu_prepared, lanes.lane_measures, lanes.gpu_lane,
     lanes.filed_needs, lanes.lane_asked)
 verdicts = _sibling("verdicts")
-(verdict_rows, folded_entries, folded, coverage_items, GANG, gangs, pythons, slow, flagged) = (
-    verdicts.verdict_rows, verdicts.folded_entries, verdicts.folded, verdicts.coverage_items,
+(verdict_rows, folded_entries, coverage_items, GANG, gangs, pythons, slow, flagged) = (
+    verdicts.verdict_rows, verdicts.folded_entries, verdicts.coverage_items,
     verdicts.GANG, verdicts.gangs, verdicts.pythons, verdicts.slow, verdicts.flagged)
 
 
@@ -530,6 +530,9 @@ def main() -> int:
         return 0
     if args.operation == "slow":
         return flagged(args.verdict, args.new)
+    if args.operation == "paces":
+        print(json.dumps(verdicts.paced(json.loads(args.verdict.read_text()))))
+        return 0
     if args.operation == "partition":
         nodes = partition.collected(line for listed in args.collected
                                     for line in listed.read_text().splitlines())
@@ -541,7 +544,8 @@ def main() -> int:
     if args.operation == "durations":
         target = json.loads(Path(".armada.json").read_text())["target"]
         before, verdict = session.entries(), json.loads(args.verdict.read_text())
-        recorded = folded_entries(before, verdict, target, verdict_rows(verdict))
+        recorded = folded_entries(
+            before, target, verdict_rows(verdicts.evened(verdict, verdicts.paced(verdict))))
         if recorded != before:
             invocation.DURATIONS.write_text(json.dumps(recorded, indent=0) + "\n")
         changed = sorted({grading.owning(node) for node in before.keys() ^ recorded.keys()}

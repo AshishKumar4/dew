@@ -672,7 +672,7 @@ def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
     (`rate`: its first wave runs every time, so a later task its judge has not asked for since weighs what
     its seeds take), else the target: armada keeps the measures of the tasks a run named, so a site the last
     run reused has none, and the durations record times its judge's pooling, no measure of its draws
-    (`folded`); a judge, its row's pooling as armada measured it, else the target. A judge
+    (`folded_entries`); a judge, its row's pooling as armada measured it, else the target. A judge
     names no row: armada reads one whose map tasks did not all pass red under its task's name, naming them,
     which a named row would leave not graded. A check-1 site's tasks past its first wave are later, each
     wave's (`costs.waves_of`, its `later` the wave) run only where its judge asks for it past the waves
