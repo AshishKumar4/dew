@@ -8,11 +8,13 @@ import functools
 import itertools
 import threading
 import types
+from collections.abc import Iterator
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 from model_support import allocated_cache, decoder, initialized, moved, serving_task
 from process_support import compiled_on_this_thread, compiled_while, run_pool, run_pools
@@ -32,9 +34,10 @@ from serving_support import (
     submitted,
 )
 
+from dew.algebra import records
 from dew.inference import TextGeneration, serving_caches, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
-from dew.inference.serving_kernel import AdmittedSize, Held, Piece
+from dew.inference.serving_kernel import AdmittedSize, Dispatched, Held, Piece
 from dew.inference.serving_room import (
     Fit,
     Waiting,
@@ -46,7 +49,7 @@ from dew.inference.serving_room import (
     stand_in,
 )
 from dew.inference.serving_sizes import Padding
-from dew.nn.kernels import options
+from dew.nn.kernels import options, restarts
 from dew.nn.kv_cache import CURSOR, leaf_name
 from dew.sampling import Sampling, Speculative
 from dew.training import MeshSpec
@@ -69,6 +72,20 @@ def unshared() -> None:
     compiles: every server of a model and shapes in a process runs one program
     (`serving_kernel.decode_programs`), so a test before it in the same process may have compiled them all."""
     options.release()
+
+
+@pytest.fixture
+def unkept(unshared, tmp_path) -> Iterator[None]:
+    """`unshared`, over a persistent cache of the test's own: a server reads the steps an earlier process kept
+    as soon as it wants them."""
+    from jax.experimental.compilation_cache import compilation_cache
+
+    before = jax.config.jax_compilation_cache_dir
+    jax.config.update("jax_compilation_cache_dir", str(tmp_path / "kept"))
+    compilation_cache.reset_cache()
+    yield
+    jax.config.update("jax_compilation_cache_dir", before)
+    compilation_cache.reset_cache()
 
 
 def sizes_run(server: Server) -> list[AdmittedSize]:
@@ -564,13 +581,36 @@ def test_a_step_is_timed_no_shorter_than_it_ran():
     assert reads == [(draw, 290), (read, 296), (draw, 10)]
 
 
+@pytest.mark.usefixtures("unkept")
+@pytest.mark.parametrize("read_picks", [False, True])
+def test_a_step_is_looked_for_as_its_compile_lowers_it(read_picks):
+    """A step is known as kept once a process has compiled it, and its read says what making it took, whether
+    or not it lowers under the picks stored for its launches, as a GPU's does: what is kept is named by that,
+    and one looked for outside it was never found."""
+    ones, seconds = jnp.ones(3), []
+    for kept in (False, True):
+        options.release()
+        # A library's function, as nothing is kept of a caller's own code.
+        step = Dispatched(options.answering(optax.huber_loss, static_argnums=(1,)), varying=(0,),
+                          read_picks=read_picks)
+        assert step.is_kept(ones) == kept
+        with restarts.making() as making:
+            step.prepared(ones)
+        seconds.append(list(making))
+    assert not seconds[0]
+    assert len(seconds[1]) == 1 and seconds[1][0] > 0
+
+
+@pytest.mark.usefixtures("unkept")
 def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its_compile(crossover):
     """What a server compiles behind its steps pays for itself (`serving_sizes.Padding`): of the steps a
     larger one runs in place of, the one that would have saved a compile's time by now, the soonest first,
     each from what it alone would have saved, and one its rows pass through never. What a smaller step saves
     is what it computes less, or where its pieces take several of the larger, all but one of those. A server
     times its own steps and compiles so: a few requests' steps, which cost less than a compile, leave none
-    behind them, and once a compile costs less than they did the next ones do."""
+    behind them, and once a compile costs less than they did the next ones do. A server started again over
+    what one kept knows what a compile takes by what it took that one: by its own read of it, a tenth of
+    that, it compiled steps the first had run without. A step the first compiled it reads at once."""
     lone = task(GREEDY, capacity=2 * crossover)
     server = Server.from_task(lone, slots=2, capacity=2 * crossover, admission=1,
                               cache=PagedKV(prefix_cache=False))
@@ -591,15 +631,31 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
     assert paid == [(86, quarter), (128, half)]
 
     requests = [("12" * 20, 12), ("34" * 20, 12)]
-    assert_drawn_alone(served(server, requests), lone, requests)
-    ledger, calls = server.programs.padding, server.programs.calls.values()
-    assert server.programs.behind is None and {call.placement.reach for call in calls} == {None}
-    assert 0 < min(ledger.took.values()) < ledger.compile_s
+
+    def ran(server: Server) -> tuple[int, int]:
+        """The fewest slots a step `server` compiled reads, once it has served the requests, and how many
+        programs it traced meanwhile."""
+        traced, over = len(records.passes()), server.programs.over
+        tickets = served(server, requests)
+        server.programs.drained()
+        traced = len(records.passes()) - traced
+        assert_drawn_alone(tickets, lone, requests)
+        return min({*over.decodes}.union(*over.admits.values())).slots, traced
+
+    def again() -> Server:
+        """The server as another process starts it, over what is kept."""
+        options.release()
+        return Server.from_task(lone, slots=2, capacity=2 * crossover, admission=1,
+                                cache=PagedKV(prefix_cache=False))
+
+    assert ran(server)[0] == whole.slots
+    ledger, restarted = server.programs.padding, again()
+    assert 0 < min(ledger.took.values()) < ledger.compile_s / 2 < restarted.programs.padding.compile_s
+    assert ran(restarted) == (whole.slots, 0)
     ledger.compile_s = min(ledger.took.values())
-    served(server, requests)
-    server.programs.drained()
-    over = server.programs.over
-    assert min({*over.decodes}.union(*over.admits.values())).slots < whole.slots
+    assert ran(server)[0] < whole.slots
+    slots, traced = ran(again())
+    assert slots < whole.slots and not traced
 
 
 def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():

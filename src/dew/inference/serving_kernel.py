@@ -16,6 +16,7 @@ import dataclasses
 import functools
 import logging
 import math
+import time
 from collections.abc import Callable, Hashable, Mapping
 from typing import ClassVar, NamedTuple
 
@@ -42,6 +43,7 @@ from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
+from dew.nn.kernels import restarts
 from dew.nn.kernels.options import (
     UNGRAPHED_OPTIONS,
     Option,
@@ -1446,9 +1448,10 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       transforms: tuple[LogitsTransform, ...], stopping: decoding.Finishing,
                       grammar: Grammar | None, progress: Progress, head: int = 0, *,
                       pooled: bool = False, bindings: Bindings | None = None,
-                      settling: Settling | None = None) -> tuple[Formats, Step | None]:
-    """Choose the memory layout the resident state keeps, by asking XLA for it, and the decode-only
-    step that chose it where it takes the state in that layout.
+                      settling: Settling | None = None) -> tuple[Formats, Step | None, float]:
+    """Choose the memory layout the resident state keeps, by asking XLA for it, the decode-only
+    step that chose it where it takes the state in that layout, and the seconds making it took: here, or in
+    the process that kept it for this one, which only reads it (`restarts.making`).
 
     The attention dot reads the cached keys and values with the slot axis
     minor. Across a jit boundary an array is row-major unless a layout is
@@ -1477,13 +1480,16 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                  transforms, stopping, grammar, progress, head)
     from dew.nn.kernels import tuning_run
 
+    began = time.perf_counter()
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
-    compiled, settled = settled_executable(
-        functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
-        settling=settling)
+    with restarts.making() as making:
+        compiled, settled = settled_executable(
+            functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
+            settling=settling)
+    took = max(time.perf_counter() - began, max(making, default=0.0))
     formats = joined(*compiled.output_formats[1][:2])
-    return formats, _reusable(program, compiled, settled, formats, bindings)
+    return formats, _reusable(program, compiled, settled, formats, bindings), took
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Told]]]
@@ -1971,6 +1977,15 @@ class Dispatched:
 
         return tuning.reading() if self.read_picks else contextlib.nullcontext()
 
+    def is_kept(self, *arguments) -> bool:
+        """Whether an earlier process kept the step a call with `arguments` runs, so its compile is a read
+        (`OuterProgram.is_kept`): asked in what `_compiled` lowers it in."""
+        from dew.nn.kernels import tuning_run
+
+        with (tuning_run.lowering(collective=True) if self.read_picks and self.pooled else self._reading(),
+              inference_exchanges()):
+            return self.program.is_kept(*arguments, self.settling.stated)
+
     def dropped(self, *arguments) -> None:
         """Keep no executable for a call with `arguments`, which its next compiles again: one a peer process
         failed to compile, so that every process holds the same (`Programs.drained`)."""
@@ -2057,6 +2072,8 @@ class PoolPrograms(NamedTuple):
     chosen: Step | None
     """The decoding step whose compile chose `formats`, where it takes the state as it leaves it
     (`resident_formats`): the step of no reach and no count of passes."""
+    compile_s: float
+    """The seconds making it took, here or in the process that kept it."""
     decoding: Step
     admitting: Step
     """The steps that compile one executable a placement and an admission's size (`Dispatched`)."""

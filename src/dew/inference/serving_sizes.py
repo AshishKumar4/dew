@@ -46,11 +46,12 @@ class Padding:
     """What a server's steps spend past what their rows take, by the smaller step that would not, which
     compiles once that comes to what a compile costs (`paid`). So whatever requests come, a server's compiles
     behind its steps take no longer than the padding they end had already taken, a size its rows pass through
-    compiles none, and one the persistent cache holds, whose compile is a read, comes at once. Every process
+    compiles none, and one an earlier process kept, whose compile is a read, comes at once. Every process
     holds the same but its own clock (`last`, `ended`): each other number is one they agreed on."""
 
     compile_s: float = 0.0
-    """The seconds the last step compiled took, on the slowest process."""
+    """The seconds making the last step compiled took, on the slowest process: here, or in the process that
+    kept it, where this one only read it (`restarts.making`)."""
     took: dict[Step, float] = dataclasses.field(default_factory=dict)
     """The least seconds each step has run for (`timed`)."""
     spent: dict[Step, float] = dataclasses.field(default_factory=lambda: collections.defaultdict(float))

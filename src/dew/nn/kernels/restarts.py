@@ -20,6 +20,7 @@ import io
 import json
 import logging
 import os
+import time
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
@@ -126,6 +127,20 @@ still to raise together (`_failed`)."""
 _WITHIN: contextvars.ContextVar[tuple[int, ...]] = _cache.untraced(
     contextvars.ContextVar("restarts_within", default=()))
 """The processes whose work a block is (`within`), none where no block says."""
+
+_MAKING: contextvars.ContextVar[list[float] | None] = _cache.untraced(
+    contextvars.ContextVar("restarts_making", default=None))
+"""What an open block hears of the programs read within it (`making`), None in none."""
+
+
+@contextlib.contextmanager
+def making() -> Iterator[list[float]]:
+    """The seconds each program read within the block took the process that kept it to make, its trace,
+    lowering and compile, in the order they are read (`Restart.found`): what a compile takes where none is
+    kept, of which a read's own seconds say nothing."""
+    seconds: list[float] = []
+    with _records.scoped(_MAKING, seconds):
+        yield seconds
 
 
 def spanned(mesh: Mesh | None) -> tuple[int, ...]:
@@ -543,6 +558,8 @@ class Restart:
         default_factory=list)
     """Each lowering made here through an exported call (`lowered`), the program it calls and its results'
     tree."""
+    began: float = dataclasses.field(default_factory=time.monotonic)
+    """When this process came to the call, whose making its record states the seconds of (`making`)."""
 
     @property
     def name(self) -> str:
@@ -608,10 +625,7 @@ class Restart:
         """The call's program as an earlier process traced it: lowered, the launches refused here, those its
         own were refused as it was traced among them, and the facts it read; None where none is kept, or
         where one of its processes holds another or none."""
-        held = self._held()
-        if _agreeing(self.processes) and not self._agreed(held):
-            return None
-        if held is None:
+        if (held := self.read()) is None:
             return None
         # Each config its own launches were refused as it was traced, of the same kernels on the same device.
         refusals.refuse([(launch, *entry) for launch, refused in held.record["refused"]
@@ -619,11 +633,19 @@ class Restart:
         exported = jax.export.deserialize(bytearray(held.written))
         lowered = self._called(exported, _rebuilt(held.record["tree"]))
         _log.info("%s runs as an earlier process traced it", self.program.called)
+        if (making := _MAKING.get()) is not None:
+            making.append(held.record["seconds"])
         asked = [*((name, question) for name, question, _ in held.record["facts"]),
                  *((_REFUSALS, tuning.encoded(((launch,), ()))) for launch, _ in held.record["refused"])]
         return lowered, refusals._snapshot(), {
             (name, tuning.decoded(question)): (_asks(name, question), _asks(name, question)())
             for name, question in asked}
+
+    def read(self) -> _Held | None:
+        """What is kept of the call, by every one of its processes alike; None where none is, or where one of
+        them holds another or none."""
+        held = self._held()
+        return held if not _agreeing(self.processes) or self._agreed(held) else None
 
     def shapes[Tree](self, evaluated: Callable[[], Tree]) -> Tree:
         """The shapes `evaluated` states of the call's results, as an earlier process kept them where one did:
@@ -693,7 +715,7 @@ class Restart:
             record = {"facts": facts_told(reads, self.processes), "refused": [
                 [launch, tuning.encoded(frozenset((config, kernels) for of, config, kernels in refused
                                                   if of == launch))] for launch in launches],
-                      "tree": tree(), "types": [*types]}
+                      "tree": tree(), "types": [*types], "seconds": time.monotonic() - self.began}
         except (TypeError, Unestablished) as unstated:
             _log.info("%s is traced again by each process: %s", self.program.called, str(unstated))
             return

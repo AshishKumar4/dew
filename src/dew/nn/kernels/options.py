@@ -1670,6 +1670,12 @@ class OuterProgram:
         restart = self._restart(args, kwargs) if jax_core.trace_state_clean() else None
         return evaluated() if restart is None else restart.shapes(evaluated)
 
+    def is_kept(self, *args, **kwargs) -> bool:
+        """Whether an earlier process kept the program a call's compile here lowers, which then reads it
+        (`restarts.Restart.read`): asked under what that compile lowers it under, as its key holds that."""
+        restart = self._restart(args, kwargs)
+        return restart is not None and restart.read() is not None
+
     def _restart(self, args: tuple, kwargs: dict) -> Restart | None:
         """Where a call of a `restarted` program is kept for the next process (`restarts.place`), whatever
         block it is lowered in: the program says it alone, so each process compiles one module of a call. A
