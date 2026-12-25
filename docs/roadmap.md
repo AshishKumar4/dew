@@ -54,7 +54,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]
-- P1 findings. [19525]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Serving and RL measured where users run them. [5568, 20108, 20246]
