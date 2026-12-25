@@ -538,26 +538,11 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
             g = jnp.broadcast_to(g, value.shape[:3])
         on_template = kernel == 'mosaic_gpu' and not hooks.delta
         if kernel in ('fla', 'rime'):
-            ported = functools.partial(_ported_rule, kernel, decayed=hooks.decay != 'none',
-                                       max_segments=max_segments, scale=scale, wide=wide_out,
-                                       decay_bound=decay_bound, erase=(erase_left, correction),
-                                       delta=hooks.delta, state_read=_read_state(hooks))
-
-            def ported_launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
-                del skip  # Added after, as the ports' launches take none.
-                return ported(q, k, v, decay, write, memory, starts, firsts, forked=table)
-
-            # A turned call's documents each in its own frame (`_turned_or_plain`), Rime's launches unturned.
-            out, final = _turned_or_plain(ported_launch, query, key, own, g, beta, state, None, turn,
-                                          starts=starts, firsts=firsts, forked=carried, scale=scale,
-                                          group=hooks.group)
+            out, final = _on_port(hooks, kernel, (query, key, own, g, beta, state), turn, starts, firsts,
+                                  carried, scale=scale, max_segments=max_segments, wide=wide_out,
+                                  decay_bound=decay_bound, erase=(erase_left, correction))
             if own_weight is not None:
-                # Rime's launches read the state before the update; its own write's weight is added after,
-                # `((q own beta k) . 1) v`, each value head's queries and keys its key head's.
-                heads = value.shape[2]
-                q, k = (jnp.repeat(x.astype(work), heads // x.shape[2], axis=2) for x in (query, key))
-                strength = jnp.sum(q * own_weight.astype(work) * beta.astype(work)[..., None] * k, axis=-1)
-                out = out.astype(work) + (scale * strength)[..., None] * wide
+                out = _own_written(out, query, key, beta, own_weight, wide, scale=scale, work=work)
         else:
             if kernel == 'mosaic_gpu':
                 launch = functools.partial(template_rule, apart=hooks.apart, delta=hooks.delta,
@@ -571,10 +556,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                 launch = functools.partial(_tpu_unrated_launch, scale=scale, chunk_size=chunk_size,
                                            work=work, apart=apart)
             else:
-                launch = functools.partial(_portable, hooks, chunk_size, scale=scale, dtype=work,
-                                           own=own_weight,
-                                           correction=correction, across=across,
-                                           erase_left=erase_left, readout_stride=stride if strided else 1)
+                launch = functools.partial(_portable, hooks, chunk_size, scale=scale, dtype=work, own=own_weight,
+                                           correction=correction, across=across, erase_left=erase_left,
+                                           readout_stride=stride if strided else 1)
             values = own if kernel == 'mosaic_gpu' else wide
             out, final = _turned_or_plain(launch, query[:, reading] if strided else query, key, values,
                                           g, beta, state, skip if on_template else None, turn,
@@ -603,6 +587,32 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
              and forced(Choice.RMS_NORM) is None)
     return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
                    given['weight'], work=work, dtype=dtype, fuses=fuses)
+
+
+def _on_port(hooks: recurrence.Hooks, kernel: str, tokens: tuple, turn, starts, firsts, carried, *, scale,
+             max_segments, wide: bool, decay_bound, erase: tuple):
+    """A call's `tokens` `(query, key, value, g, beta, state)` on the port's or Rime's launches (`kernel`'s
+    `_ported_rule`), a turned call's documents each in its own frame (`_turned_or_plain`), the launches
+    unturned: their output and final memory."""
+    ported = functools.partial(_ported_rule, kernel, decayed=hooks.decay != 'none',
+                               max_segments=max_segments, scale=scale, wide=wide, decay_bound=decay_bound,
+                               erase=erase, delta=hooks.delta, state_read=_read_state(hooks))
+
+    def ported_launch(q, k, v, decay, write, memory, starts, firsts, skip, table):
+        del skip  # Added after, as the ports' launches take none.
+        return ported(q, k, v, decay, write, memory, starts, firsts, forked=table)
+
+    return _turned_or_plain(ported_launch, *tokens, None, turn, starts=starts, firsts=firsts, forked=carried,
+                            scale=scale, group=hooks.group)
+
+
+def _own_written(out, query, key, beta, own_weight, values, *, scale, work):
+    """`out` of launches reading the state before the update (Rime's) with the token's own write's weight
+    added, `((q own beta k) . 1) v`, each value head's queries and keys its key head's, in `work`."""
+    heads = values.shape[2]
+    q, k = (jnp.repeat(x.astype(work), heads // x.shape[2], axis=2) for x in (query, key))
+    strength = jnp.sum(q * own_weight.astype(work) * beta.astype(work)[..., None] * k, axis=-1)
+    return out.astype(work) + (scale * strength)[..., None] * values
 
 
 def _shaped(*arrays) -> tuple:
