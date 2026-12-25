@@ -926,9 +926,9 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
 @pytest.mark.parametrize("split", ["gate", "up"])
 def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(split):
     """A B200's dense MX chain on an Explicit two-device mesh, one matrix split by its columns, the rest
-    whole: each product decided on the operands it reads, Rime's MX products take all three, a split gate's
+    whole: each product decided on the operands it reads, Rime's MX launches take all three, a split gate's
     and the down product reading the hidden activation a split up forms too (each device holding whole
-    tiles of their scales)."""
+    tiles of their scales), the up product's quantizing epilogue in XLA on its fp32 sums (`rime_sums`)."""
     from dew.distributed.placement import MeshSpec
 
     devices = generation.compile_only_gpus("sm100", 2)
@@ -946,7 +946,7 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
           projection_role("mlp"), generation.routes() as routes):
         jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
-    assert taken == ["rime"] * 3, taken
+    assert taken == ["rime", "rime_sums", "rime"], taken
 
 
 def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():
