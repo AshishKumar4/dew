@@ -130,13 +130,26 @@ def bounded_products_work(decomposition: Callable, operands: tuple[jax.ShapeDtyp
     return products_work(decomposition, operands, **attrs)._replace(bounded=True)
 
 
-def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, work: WorkRule = products_work,
-             **attrs: AttrInput) -> T:
+def _emit[T](name: str, decomposition: Callable[..., T], *args: jax.Array, **attrs: AttrInput) -> T:
     """Emit a version-1 `stablehlo.composite` op with normalized attributes, its value the composite's (Rime's
     launch where the lowering takes it) and its tangent its decomposition's (`declared_tangent`): every
     transformation differentiates the meaning the launch holds to, whatever stages the call (a jit's, a
-    remat's), and reverse mode transposes that tangent; its launch's work as `work` states it (`Work`).
-    Within `planned`, its decomposition and the planner's verdict on it instead."""
+    remat's), and reverse mode transposes that tangent; its launch's work its decomposition's products
+    (`products_work`). Within `planned`, its decomposition and the planner's verdict on it instead."""
+    return _emitted(name, decomposition, products_work, args, attrs)
+
+
+def _emit_working[T](name: str, decomposition: Callable[..., T], work: WorkRule, *args: jax.Array,
+                     **attrs: AttrInput) -> T:
+    """`_emit`, its launch's work as `work` states it (`Work`): a composite whose decomposition's products
+    are not its launch's work (an attention's walk of the square, a grouped weight gradient's once a group)
+    or are the most its data takes."""
+    return _emitted(name, decomposition, work, args, attrs)
+
+
+def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args: tuple[jax.Array, ...],
+                attrs: Mapping[str, AttrInput]) -> T:
+    """`_emit_working`'s composite."""
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent

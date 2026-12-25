@@ -17,6 +17,7 @@ from .common import (
     AttrInput,
     Work,
     _emit,
+    _emit_working,
     _first_split,
     _logistic_f32,
     _silu_f32,
@@ -959,8 +960,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
            *(() if sinks is None else (sinks,)),
            *(() if carried is None else (each for each in carried if each is not None)),
            *(() if prologue is None else prologue.operands())]
-    return _emit(
-        "rime.attention", _surface_decomp, *ops, work=_SurfaceWork(reads), direction="forward",
+    return _emit_working(
+        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="forward",
         **_gate_attributes(gate),
         keeps_ungated=True if gate is not None and keeps_ungated else None,
         keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
@@ -1025,8 +1026,8 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=False)
     ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
            *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
-    return _stripped(tuple(_emit(
-        "rime.attention", _surface_decomp, *ops, work=_SurfaceWork(None), direction="delta",
+    return _stripped(tuple(_emit_working(
+        "rime.attention", _surface_decomp, _SurfaceWork(None), *ops, direction="delta",
         **_gate_attributes(gate),
         deterministic=True if deterministic else None, delta_form="products" if products else None,
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
@@ -1060,8 +1061,8 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
            *(() if rotary is None else rotary.operands()),
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
     lead = 1 if dq_only else 2 if v is None else 3
-    return _stripped(_emit(
-        "rime.attention", _surface_decomp, *ops, work=_SurfaceWork(reads), direction="backward",
+    return _stripped(_emit_working(
+        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="backward",
         grads="dq" if dq_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
         **({} if rotary is None else rotary.attributes()),
@@ -1291,10 +1292,10 @@ def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array
     (`[H]` or `[B, T, H]`, each one more key) and a `carried` state (`[B, H, T]` natural statistics,
     `[B, T, H, Dv]` values): its output in `q`'s dtype and its base-2 log-sum-exp `[B, H, T]`."""
     # Its work its walk's over every key the cache holds, the most its rows' cached lengths take.
-    return _emit("rime.attention_decode_direct", _decode_decomp,
-                 *_decode_operands(q, kv_lens, cache, spans, sinks, carried), work=bounded_products_work,
-                 **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
-                                      softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+    return _emit_working("rime.attention_decode_direct", _decode_decomp, bounded_products_work,
+                         *_decode_operands(q, kv_lens, cache, spans, sinks, carried),
+                         **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
+                                              softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
 
 
 def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
@@ -1303,11 +1304,10 @@ def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Arr
     """Emit `rime.attention_decode_split_kv` at `splits` (Rime's plan's, `attention_decode_merge` folding the
     sinks and carried state): `attention_decode_direct`'s call's partials `[B * H, T, splits, Dv]` f32 and
     their base-2 log-sum-exps `[B * H, T, splits]`."""
-    return _emit("rime.attention_decode_split_kv", _decode_decomp,
-                 *_decode_operands(q, kv_lens, cache, spans, None, None), work=bounded_products_work,
-                 requested_splits=splits,
-                 **_decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
-                                      softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+    return _emit_working("rime.attention_decode_split_kv", _decode_decomp, bounded_products_work,
+                         *_decode_operands(q, kv_lens, cache, spans, None, None), requested_splits=splits,
+                         **_decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
+                                              softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,

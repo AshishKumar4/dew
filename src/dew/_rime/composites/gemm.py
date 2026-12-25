@@ -16,6 +16,7 @@ from .common import (
     _dtype_from_tag,
     _dtype_tag,
     _emit,
+    _emit_working,
     _first_split,
     _gelu_tanh_f32,
     _silu_f32,
@@ -422,10 +423,10 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
-    return _emit(
-        "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra,
+    return _emit_working(
+        "rime.grouped_gmm", _grouped_gmm_decomp, bounded_products_work, a, w, group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
-        *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)), work=bounded_products_work,
+        *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),
@@ -526,11 +527,12 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     every other). Its launch states its work a bound, its groups' sizes data, but `whole`: its groups hold
     every row (a dense kernel gradient's one group)."""
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
-    return _emit("rime.grouped_tgmm", _grouped_tgmm_decomp, a, b, group_offsets, *extra,
-                 work=_whole_tgmm_work if whole else _grouped_tgmm_work,
-                 scale_mode=None if scale_mode == "none" else scale_mode,
-                 gather_mode=gather_mode, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
-                 output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None, hook=hook)
+    return _emit_working("rime.grouped_tgmm", _grouped_tgmm_decomp,
+                         _whole_tgmm_work if whole else _grouped_tgmm_work, a, b, group_offsets, *extra,
+                         scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
+                         accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
+                         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
+                         hook=hook)
 
 
 def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,
@@ -577,9 +579,9 @@ def splitk_gemv(x: jax.Array, w: jax.Array, *extra: jax.Array, epilogue: str = "
                 output_dtype: jnp.dtype | None = None) -> jax.Array:
     """Emit `rime.splitk_gemv` for skinny-M dense `[N, K]` or routed `[E, N, K]` decode."""
     # A routed call's work its routes' products, the most its routes take (one past the bank runs none).
-    return _emit(
-        "rime.splitk_gemv", _splitk_gemv_decomp, x, w, *extra,
-        work=bounded_products_work if routed else products_work, epilogue=epilogue, routed=routed,
+    return _emit_working(
+        "rime.splitk_gemv", _splitk_gemv_decomp, bounded_products_work if routed else products_work, x, w,
+        *extra, epilogue=epilogue, routed=routed,
         accumulate=accumulate, round_pre_act=round_pre_act,
         requested_splits=requested_splits, uses_pdl=uses_pdl, accurate=accurate,
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None)
