@@ -161,7 +161,7 @@ which no trace reads."""
 
 def host_admitted() -> contextlib.AbstractContextManager[None]:
     """Mark batches entering a compiled step as already host-admitted by `Trainer.fit`."""
-    return scoped(_HOST_ADMITTED, True)
+    return scoped(_HOST_ADMITTED, value=True)
 
 
 def admit_batch[L, E](objective: Objective[L, E], batch: Batch, *, has_device_steps: bool,

@@ -1549,7 +1549,7 @@ def whole_steps() -> bool:
 
 def stepping_whole() -> contextlib.AbstractContextManager[None]:
     """Within the block, every step commits its window in its own program (`whole_steps`)."""
-    return scoped(_WHOLE, True)
+    return scoped(_WHOLE, value=True)
 
 
 def target_devices(target: AheadTarget) -> tuple:

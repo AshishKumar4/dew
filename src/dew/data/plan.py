@@ -235,7 +235,7 @@ def tokenizers_as_earlier() -> contextlib.AbstractContextManager[None]:
     form Dew writes. A finished phase's identity a position saved (`StepPhases`), its manifest's tokenizers'
     digest among its parts, is the plan's in either form (`published`; row 17465: a tokenizer's digest read
     in the first form alone refused a position saved in the second)."""
-    return scoped(_TOKENIZERS_EARLIER, True)
+    return scoped(_TOKENIZERS_EARLIER, value=True)
 
 
 def tokenizers_in_force() -> bool:
