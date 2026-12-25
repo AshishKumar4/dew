@@ -283,27 +283,12 @@ def test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_p
         ci, tmp_path, monkeypatch, cache_worker):
     """Where .armada.json pins no class, a row is looked up on every class CI's tasks land on (`CLASSES`), the
     GitHub runners' its stateless shards run on among them: rows green on such a runner's class are reused,
-    where a class missing there would have them run again every train; and so is one that listed the runner's
-    linker cache, which no other host holds."""
+    where a class missing there would have them run again every train."""
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker)
     monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "GenuineIntel-6-207")
-    # One of them lists the linker cache of its host, which is the runner's own.
-    libraries = tmp_path / "ld.so.cache"
-    libraries.write_text("the runner's")
-    monkeypatch.setattr(ci.run_keys.digests, "LINKER_CACHE", libraries)
-    listing = ("import subprocess\n"
-               "subprocess.run(['/sbin/ldconfig', '-p'], check=False, capture_output=True)\n")
-    (tmp_path / "tests/test_b.py").write_text(listing + (tmp_path / "tests/test_b.py").read_text())
     armada_task(ci, monkeypatch, verdict)
     # One task holding the three kept rows, none run again.
     assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
-    # As on a planner of another class, whose libraries are others; on its own, changed ones run it again.
-    libraries.write_text("another host's")
-    assert planned() == ["tests/test_a.py tests/test_c.py", "tests/test_b.py"]
-    monkeypatch.setattr(ci.run_keys, "cpu_class", lambda: "GenuineIntel-6-106")
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
-    rows = armada_task(ci, monkeypatch, verdict)
-    assert len(rows) == 3 and all(row.get("cached") for row in rows)
 
 
 def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run(

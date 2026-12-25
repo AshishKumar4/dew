@@ -345,8 +345,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         # these, kept by that key (`green_key`) whatever ran since; why it was not, the class's word.
         admitted = usable_record(found, placed=placed, inline=inline, why=why, epoch=epoch)
         recorded_set = found["depends"] if admitted else None
-        parts = None if recorded_set is None else ci.run_keys.key_parts(
-            name, split, recorded_set, reading, ci.run_keys.linked(found, each))
+        parts = None if recorded_set is None else ci.run_keys.key_parts(name, split, recorded_set, reading)
         key = None if parts is None else ci.run_keys.hashed(common, parts)
         why.append("task placement or inline provenance required" if found and not admitted
                    else ci.records.missed(found, key, epoch() if found and key == found["key"] else None))
@@ -360,8 +359,7 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         def stands(record: dict | None, at: str) -> TypeGuard[dict]:
             return (usable_record(record, placed=placed, inline=inline, why=why, epoch=epoch)
                     and (at == key and record["depends"] == recorded_set
-                         or ci.run_keys.cache_key(common, name, split, record["depends"], reading,
-                                                  ci.run_keys.linked(record, each)) == at)
+                         or ci.run_keys.cache_key(common, name, split, record["depends"], reading) == at)
                     and _valid_green(record, place, at, epoch(), placed=placed, inline=inline,
                                      lookup=(each, token, reading), until=until))
 
@@ -475,9 +473,8 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
     chain, still does, as does a red whose evidence names no input this lookup reads otherwise (its digests
     lost or none kept). Unplaced (the planner, a kept task), a limit read here is no destination's
     (`deferred_limits`): a red differing only there ran on these inputs as far as can be known, and
-    revokes; nor is another class's linker cache this host's to compare (`run_keys.linked`). A check-1 site's
-    draws and judge run on hosts of their own, so nothing read of a host (a limit, its linker cache) tells a
-    red of one from this lookup's tree, wherever it is made."""
+    revokes. A check-1 site's draws and judge run on hosts of their own, so nothing read of a host (a limit,
+    its linker cache) tells a red of one from this lookup's tree, wherever it is made."""
     since, reds = record.get("epoch"), getattr(epoch, "reds", ())
     if not isinstance(since, str) or not reds:
         return False
@@ -501,10 +498,8 @@ def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
         except (OSError, ValueError):
             return False
         # Proof it ran on other inputs: an input both name whose digests differ; one missing is no proof.
-        differ = {part for part, digest in now.items() if not part.startswith(hosts) and isinstance(
-            kept["parts"].get(part), str) and kept["parts"][part] != digest}
-        if all(part.startswith(followed.LINKER_CACHE) for part in differ) and (
-                not differ or held != ci.run_keys.device_class()):
+        if not {part for part, digest in now.items() if not part.startswith(hosts) and isinstance(
+                kept["parts"].get(part), str) and kept["parts"][part] != digest}:
             return False
     return True
 
@@ -515,8 +510,7 @@ def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str |
               until: float | None = None) -> TypeGuard[dict]:
     """The keyed green both the planner and the task are entitled to reuse, on the observed epoch."""
     return (_valid_green(record, place, key, epoch, placed=False, inline=inline, lookup=lookup, until=until)
-            and ci.fresh(record, name, common, reading,
-                         None if lookup is None else ci.run_keys.linked(record, lookup[0])))
+            and ci.fresh(record, name, common, reading))
 
 
 def hit_row(record: dict, held: str, named: dict[str, tuple[str, str]] | None) -> dict:
@@ -571,13 +565,11 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
     return hit_row(record, held, named)
 
 
-def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None,
-          stated: Mapping[str, str] | None = None) -> bool:
+def fresh(recorded: dict, name: str, common: str, reading: "Reading | None" = None) -> bool:
     """Whether test file `name`'s record was made by a green run on exactly these inputs, as `reading` finds
-    them or its host `stated` them (`cache_key`). A run that keeps no key (`record`: a red one among them) is
-    fresh on none."""
+    them (`cache_key`). A run that keeps no key (`record`: a red one among them) is fresh on none."""
     return recorded["key"] is not None and recorded["key"] == ci.run_keys.cache_key(
-        common, name, ci.parsed_row(recorded["row"]["name"])[2], recorded["depends"], reading, stated)
+        common, name, ci.parsed_row(recorded["row"]["name"])[2], recorded["depends"], reading)
 
 
 STOPPED = "check1_stop"
