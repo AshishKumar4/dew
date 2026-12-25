@@ -12,6 +12,7 @@ from .common import (
     _dtype_from_tag,
     _dtype_tag,
     _emit,
+    _first_split,
     _gelu_tanh_f32,
     _silu_f32,
     _take_optional,
@@ -531,13 +532,7 @@ def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accum
         acc = lax.dot_general(x, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
 
     if requested_splits > 1:
-        splits = requested_splits
-        if paired:
-            half = acc.shape[1] // 2
-            full = jnp.zeros((acc.shape[0], splits, 2, half), dtype=jnp.float32)
-            return full.at[:, 0, 0, :].set(acc[:, :half]).at[:, 0, 1, :].set(acc[:, half:])
-        full = jnp.zeros((acc.shape[0], splits, acc.shape[1]), dtype=jnp.float32)
-        return full.at[:, 0, :].set(acc)
+        return _first_split(acc.reshape(acc.shape[0], 2, -1) if paired else acc, requested_splits, 1)
 
     bias = None
     if raw_bias is not None:

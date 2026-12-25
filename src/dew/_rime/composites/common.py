@@ -203,6 +203,16 @@ def _f32_order_keys(values: jax.Array) -> jax.Array:
     return bits ^ (lax.shift_right_arithmetic(bits, jnp.int32(31)) & jnp.int32(0x7FFFFFFF))
 
 
+def _first_split(whole: jax.Array, splits: int, axis: int, empty: float = 0.0) -> jax.Array:
+    """`whole` in f32 as the first of `splits` along a new `axis`, `empty` in the others: a split launch's
+    partials, where its meaning computes them all in one. Chosen by the split's index, neither padded nor
+    scattered: on a mesh, XLA inlines a composite that holds a pad as arithmetic of its own, and launches
+    nothing (row 20153)."""
+    laid = jnp.expand_dims(whole.astype(jnp.float32), axis)
+    first = jnp.arange(splits).reshape([splits if at == axis else 1 for at in range(laid.ndim)]) == 0
+    return jnp.where(first, laid, jnp.float32(empty))
+
+
 @functools.lru_cache(maxsize=1)
 def rime_composites_supported() -> bool:
     """Whether this JAX build supports `lax.composite` across `vmap` and `checkify` (post34+ Linux x86_64)."""

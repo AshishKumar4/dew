@@ -12,7 +12,7 @@ import jax.numpy as jnp
 
 from dew._hashing import fmix32
 
-from .common import AttrInput, _emit, _logistic_f32, _silu_f32, _take_optional
+from .common import AttrInput, _emit, _first_split, _logistic_f32, _silu_f32, _take_optional
 
 
 def _visible(mask: str, window_size: int, q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
@@ -668,9 +668,13 @@ def _gate_pulled(dout: jax.Array, out_u: jax.Array, gate: Gate) -> tuple[jax.Arr
 
 
 def _key_block(width: int, keys: int) -> int:
-    """The keys the decomposition's walk takes a block (`_Walk`): as many as a row's values are wide, a
-    block's scores then no larger than the output they weigh, all of them where fewer."""
-    return min(keys, max(width, 1))
+    """The keys the decomposition's walk takes a block (`_Walk`): at most as many as a row's values are wide,
+    a block's scores then no larger than the output they weigh, and the most that divide the keys, so none is
+    padded: on a mesh XLA inlines a composite that holds a pad (row 20153). Where that takes more than twice
+    the blocks, as many as the values are wide, the last block padded."""
+    most = min(keys, max(width, 1))
+    filling = next(block for block in range(most, 0, -1) if keys % block == 0)
+    return filling if 2 * filling >= most else most
 
 
 _BIAS_TERMS = {"key": 1, "dense": 1, "separable": 2, "band": 1}
@@ -1218,10 +1222,9 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         return out.astype(q.dtype), lse
     batch, queries, heads, width = out.shape
     splits = max(1, requested_splits)
-    partials = jnp.zeros((batch * heads, queries, splits, width), jnp.float32)
-    partials = partials.at[:, :, 0].set(jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width))
-    sums = jnp.full((batch * heads, queries, splits), -jnp.inf, jnp.float32)
-    return partials, sums.at[:, :, 0].set(lse.reshape(batch * heads, queries))
+    partials = jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width)
+    return (_first_split(partials, splits, 2),
+            _first_split(lse.reshape(batch * heads, queries), splits, 2, -math.inf))
 
 
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
