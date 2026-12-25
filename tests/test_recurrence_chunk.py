@@ -558,9 +558,11 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
     at an H100's facts: the delta rule's selector takes Rime's chunked launches, which lay its tokens, for
     its forward and its gradient, not the portable math (a handoff of every transition of its own ahead of
     Rime's needs sent both there)."""
+    # 16-bit tokens, as a layer hands them over, its values 16 wide, the narrowest Rime's launches lay.
     (given,) = draw(hooks, packed=False, seed=20254, value_width=16)
-    erased = dataclasses.replace(given, erase_read=given.key,
-                                 erase_key=given.key if hooks.erase == 'untied' else None)
+    query, key, value = (jnp.asarray(x, jnp.bfloat16) for x in (given.query, given.key, given.value))
+    erased = dataclasses.replace(given, query=query, key=key, value=value, erase_read=key,
+                                 erase_key=key if hooks.erase == 'untied' else None)
 
     def loss(query, key, value):
         out, final = chunk(hooks, dataclasses.replace(erased, query=query, key=key, value=value),
