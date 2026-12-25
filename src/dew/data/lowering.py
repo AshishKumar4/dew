@@ -1177,7 +1177,7 @@ class _Build:
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
     tables: int = 0
-    """Each reading process's bytes of decoded tables (`concurrent.TABLES`), as its reader shares them out."""
+    """Each reading process's bytes of decoded tables (`concurrent.TABLES`), as `made` shares them out."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -2184,7 +2184,7 @@ class _Build:
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *,
              fill: bool = True) -> Lowered:
         """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
-        making = dataclasses.replace(self, noted={})
+        making = dataclasses.replace(self, noted={}, tables=self.loading.tables_share(pipeline))
         stream, after = making.batched(pipeline, partition, offset, fill=fill)
         return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 

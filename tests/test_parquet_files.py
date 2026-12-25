@@ -388,3 +388,30 @@ def test_a_whole_shuffle_of_a_parquet_store_read_by_index_reads_each_row_group_o
     assert sorted(seen) == list(range(FILES * GROUPS * ROWS))
     read = sum(Reading.read.values())
     assert (read < 2 * stored) == (budget * 2**20 > stored), (read, stored)
+
+
+def test_a_parquet_read_ending_inside_its_processes_table_read_waits_on_nothing(tmp_path):
+    """A read by index of a Parquet store that a collection ends while its process holds its decoded tables'
+    lock, as one inside a table's read does (`files._HeldTables.table`), retires its tables taking no lock,
+    and the thread goes on (its train's review: the finalizer took the lock its own thread held)."""
+    import gc
+    import threading
+
+    from dew.data.sources import files
+
+    pq.write_table(pa.table({"id": list(range(8))}), tmp_path / "part.parquet", row_group_size=4)
+
+    read: list[int] = []
+
+    def ended():
+        records = Files(str(tmp_path), format="parquet").records("indexed")
+        read.append(int(records[5]["id"]))
+        with files._TABLES._lock:
+            del records
+            gc.collect()
+        read.append(-1)
+
+    reading = threading.Thread(target=ended, daemon=True)
+    reading.start()
+    reading.join(60)
+    assert read == [5, -1]

@@ -1533,10 +1533,14 @@ class _HeldTables:
         self._held: collections.OrderedDict[tuple[int, int], _TableRows] = collections.OrderedDict()
         self._bytes = 0
         self._lock = threading.Lock()
+        # The reads that ended (`retired`), their tables dropped at the next read under the lock: a collection
+        # may end one inside `table`, its lock held by the very thread the collection runs in.
+        self._retired: collections.deque[int] = collections.deque()
 
     def table(self, key: tuple[int, int], read: Callable[[], _TableRows]) -> _TableRows:
         """The table of `key`'s piece, held, or `read` now and held in its place."""
         with self._lock:
+            self._dropped()
             held = self._held.get(key)
             if held is not None:
                 self._held.move_to_end(key)
@@ -1552,10 +1556,18 @@ class _HeldTables:
                 self._bytes -= dropped.bytes
             return self._held.get(key, opened)
 
-    def dropped(self, number: int) -> None:
-        """Its tables of the read numbered `number` dropped: the read has ended (`_ArrowRecords`)."""
-        with self._lock:
-            for key in [key for key in self._held if key[0] == number]:
+    def retired(self, number: int) -> None:
+        """The read numbered `number` has ended (`_ArrowRecords`): its tables leave at the next read. Taking
+        no lock, as a collection's finalizer may run it where the lock is held."""
+        self._retired.append(number)
+
+    def _dropped(self) -> None:
+        """The tables of the reads that ended (`retired`) dropped, its lock held."""
+        ended = set()
+        while self._retired:
+            ended.add(self._retired.popleft())
+        if ended:
+            for key in [key for key in self._held if key[0] in ended]:
                 self._bytes -= self._held.pop(key).bytes
 
 
@@ -1584,7 +1596,7 @@ class _ArrowRecords:
         # Its pieces' tables held by this number in each process reading it (`_HeldTables`): one no other
         # read takes, in the process that made it or in a worker it is handed to; dropped as it ends.
         self.number = int(uuid.uuid4())
-        weakref.finalize(self, _TABLES.dropped, self.number)
+        weakref.finalize(self, _TABLES.retired, self.number)
 
     def __len__(self) -> int:
         return len(self.ranges)

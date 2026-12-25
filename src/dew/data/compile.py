@@ -1748,13 +1748,6 @@ def _ordered(index: int, phase: _Staged) -> _Staged:
     return phase
 
 
-def _readers(pipeline: Pipeline, loading: Loading) -> int:
-    """The processes reading `pipeline`'s records beside one another: the workers each of its chains writes
-    (`.workers(n)`) and the loading's where its own chain writes none, else this process alone."""
-    written = sum(stage.count for stage in _steps(pipeline) if isinstance(stage, Workers))
-    return max(1, written + (0 if pipeline.writes_workers else loading.worker_count))
-
-
 def _own_streams(source: Phases, first: _Staged, shared: Sequence[Mapping[str, str]],
                  staged_at: Callable[[int, Mapping[str, _Trained], Mapping[str, str]], _Staged]
                  ) -> list[tuple[_Staged, int | None]]:
@@ -1820,8 +1813,6 @@ def _training_reader(
     if kept is not build.loading and not pipeline.writes_workers:
         pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
         build = dataclasses.replace(build, loading=kept, pool=pool)
-    # Its decoded tables' share, once for every process reading it, its corpora's pools among them.
-    build = dataclasses.replace(build, tables=build.loading.tables_share(_readers(pipeline, build.loading)))
     opened: Iterator[Batch]
     if build.global_order:
         opened = GlobalStream(

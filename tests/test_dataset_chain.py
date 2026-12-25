@@ -361,6 +361,20 @@ def test_a_pooled_mixtures_workers_keep_one_share_of_its_tables_budget():
     assert held == {64 * 2**20 // 2}
 
 
+def test_an_in_process_validation_pass_keeps_its_reads_tables_budget():
+    """A validation pass read in its process keeps the budget its loading gives the decoded tables of the
+    sources it reads by index (`Loading.tables_share`), as every read's stream is made (`_Build.made`): a
+    pass no training reader made held none, so after a run's first evaluation its process kept one table
+    (its train's review)."""
+    from dew.data import concurrent
+
+    data = compile(Memory(rows("a", 16), shard_rows=4).batch(4), validation=Memory(rows("b", 8)).batch(4),
+                   read="indexed", loading=dataclasses.replace(READ, ram_budget_mb=64))
+    with positioned(data.val) as passed:
+        assert len(list(passed)) == 2
+    assert concurrent.TABLES == 64 * 2**20
+
+
 def test_stats_reads_with_the_loading_its_chain_states(tmp_path):
     """`stats` over a chain that states its loading reads as it states (worker processes here), and over one
     that states none reads serially, in this process (row 9058: a stated loading was read serially too)."""
