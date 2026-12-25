@@ -907,7 +907,7 @@ def _dense_chain(rows, gate, up, down):
 def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     """A B200's dense MX chain (a gated MLP's), lowered: its rows' and its three matrices' scales written in
     the template's tiles by their quantizations, so the one scale laid out apart is the hidden activation's,
-    which the up product's epilogue stores in rows."""
+    which the up product's epilogue stores in rows, in XLA on the launch's fp32 sums (`rime_sums`)."""
     rng = np.random.default_rng(43)
     rows, gate, up, down = (jnp.asarray(rng.standard_normal(shape) * 0.1, jnp.bfloat16)
                             for shape in ((512, 256), (256, 512), (256, 512), (512, 256)))
@@ -916,7 +916,7 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
           generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
         lowered = jax.jit(_dense_chain).lower(*specs)
-    assert {r.kernel for r in routes if r.choice == generation.Choice.MXFP8} == {"rime"}, routes
+    assert {r.kernel for r in routes if r.choice == generation.Choice.MXFP8} == {"rime", "rime_sums"}, routes
     # Every scale a swizzle moves is one of the hidden activation's 512 x 16, none of the rows' or a matrix's
     # 4096 (512 x 8, 256 x 16).
     moved = [int(np.prod(operands[0][0])) for operands in _scale_swizzles(lowered)]
@@ -926,9 +926,9 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
 @pytest.mark.parametrize("split", ["gate", "up"])
 def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(split):
     """A B200's dense MX chain on an Explicit two-device mesh, one matrix split by its columns, the rest
-    whole: each product decided on the operands it reads, Rime's MX products take all three, a split gate's
+    whole: each product decided on the operands it reads, Rime's MX launches take all three, a split gate's
     and the down product reading the hidden activation a split up forms too (each device holding whole
-    tiles of their scales)."""
+    tiles of their scales), the up product's quantizing epilogue in XLA on its fp32 sums (`rime_sums`)."""
     from dew.distributed.placement import MeshSpec
 
     devices = generation.compile_only_gpus("sm100", 2)
@@ -946,7 +946,7 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
           projection_role("mlp"), generation.routes() as routes):
         jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
-    assert taken == ["rime"] * 3, taken
+    assert taken == ["rime", "rime_sums", "rime"], taken
 
 
 def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():

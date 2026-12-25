@@ -66,6 +66,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "columns": ("128", "1"),
         "groups": ("1", "4"),
         "out_dtype": ("float32", "bfloat16"),
+        "epilogue": ("none", "whole-sums"),
     },
     "mxfp8": {
         "generation": ("sm100", "sm103"),
@@ -73,6 +74,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "width": ("128", "256"),
         "groups": ("1", "4"),
         "out_dtype": ("float32", "bfloat16"),
+        "epilogue": ("none", "whole-sums"),
     },
     "linear_ce": {
         "generation": ("sm90", "sm80"),
@@ -205,9 +207,11 @@ its projections unclamped or clamped (`swiglu_limit`); the operands' dtype. The 
 `low_rank`): the GPU; the adapter's rank; a projection with no bias
 or one; the operands' dtype. The blockwise-scaled FP8 product's (the choice `blockwise_fp8`): the GPU (an
 H100's FP8 tensor cores); the columns a column scale covers (a weight block's 128, or one); the groups;
-the output's dtype. The block-scaled product's (the choices `mxfp8` and `nvfp4_block`): the GPU (a B200's or a
-B300's block-scaled tensor cores); the block format (MXFP8's E4M3 under E8M0 every 32, NVFP4's E2M1 under E4M3
-every 16); the matrix's width; the groups; the output's dtype. The fused linear cross-entropy's (the choice
+the output's dtype; its epilogue, none or one reading the whole sums that Rime's element programs do not say
+(the launch's fp32 sums through it in XLA, the kernel `rime_sums`). The block-scaled product's (the choices
+`mxfp8` and `nvfp4_block`): the GPU (a B200's or a B300's block-scaled tensor cores); the block format
+(MXFP8's E4M3 under E8M0 every 32, NVFP4's E2M1 under E4M3 every 16); the matrix's width; the groups; the
+output's dtype; its epilogue, as the blockwise product's. The fused linear cross-entropy's (the choice
 `linear_ce`): the GPU; an LM head with no bias or one. The NVFP4
 product's (the choice `nvfp4`): the GPU; the matrix's width and depth; the output's dtype. The
 recurrence's (the choices `gated_delta_rule` and `ssd`): the GPU; the form
@@ -251,7 +255,7 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (5419, ("sm90", "128", "256", "float32")),
     ),
     "blockwise_fp8": (
-        (5415, ("sm90", "128", "1", "float32")),
+        (5415, ("sm90", "128", "1", "float32", "none")),
     ),
     "recurrence": (
         (5330, ("sm90", "gated delta net", "mosaic_gpu", "bfloat16", "one")),
