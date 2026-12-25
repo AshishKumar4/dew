@@ -18,7 +18,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property, lru_cache
+from functools import cache, cached_property, lru_cache
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, BinaryIO, Literal, get_args
 from urllib.parse import urlsplit
@@ -1535,7 +1535,7 @@ class _HeldTables:
             return self._held.get(index, opened)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _tables_share(readers: int) -> int:
     """The bytes of decoded tables a process reading a source by index keeps (`_HeldTables`): half the
     memory this process may still take (`dew.data.dataset.Host.current`, as automatic loading sizes its
