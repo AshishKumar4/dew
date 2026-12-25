@@ -75,7 +75,7 @@ class Kernels:
     short_conv: Literal['rime', 'xla'] | None = None
     sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['rime', 'xla'] | None = None
-    ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
+    ssd: Literal['mosaic_gpu', 'pallas', 'rime', 'tpu', 'xla'] | None = None
     swiglu: Literal['rime', 'xla'] | None = None
     top_k: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['mosaic_gpu', 'xla'] | None = None
