@@ -35,9 +35,9 @@ file (the `platform` module's answers), ptxas and nvdisasm (a GPU kernel's PTX c
 its cubin read back, on the host alone), ffmpeg and ffplay (a media file encoded, decoded or played) and
 sleep, each reading only the files it is named and pinned by the lock or the image that installs it. Any
 other start, a shell's or a launcher's included, may run the checkout's code or hold the GPU, and a C
-compiler reads what a source includes, which nothing here sees. A row whose test started nvdisasm or imageio-ffmpeg's
-ffmpeg kept no key and was never reused: 913 of the plan's lookups at main bebce1c53, the Mosaic GPU compile
-files' groups and the audio and video files' rows (2026-11-14)."""
+compiler reads what a source includes, which nothing here sees. A row whose test started nvdisasm or
+imageio-ffmpeg's ffmpeg kept no key and was never reused: 913 of the plan's lookups at main bebce1c53, the
+Mosaic GPU compile files' groups and the audio and video files' rows (2026-11-14)."""
 SPAWNS = {"subprocess.Popen", "_posixsubprocess.fork_exec", "os.posix_spawn", "os.spawn", "os.exec",
           "os.fork", "os.forkpty"}
 """Audit events of a process start; a multiprocessing child's is executed.py's `CHILD_START`'s."""
