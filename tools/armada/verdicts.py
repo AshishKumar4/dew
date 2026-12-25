@@ -170,14 +170,18 @@ def paced(verdict: dict) -> dict[str, float]:
 
 
 def evened(verdict: dict, taking: Mapping[str, float]) -> dict:
-    """`verdict` with the seconds each row it ran took as the fastest class would have taken them (`paces`): a
-    record that took them as they came flipped with the class a test last ran on, 119 s to 72 and back, and
-    cut about a hundred files anew each fold."""
+    """`verdict` with the seconds each row it ran took as the fastest class would have taken them (`taking`,
+    the classes' `paces`), and a row on a class of no known pace `unpaced`, no evidence of its tests'
+    (fold.py's `evidence`): a record that took them as they came flipped with the class a test last ran on,
+    119 s to 72 and back, and cut about a hundred files anew each fold. As it is where no pace is known."""
     def even(row_: dict) -> dict:
-        pace = 1.0 if row_.get("cached") else taking.get(row_.get("host") or "", 1.0)
+        if row_.get("cached") or not row_.get("tests"):
+            return row_
+        if (pace := taking.get(row_.get("host") or "")) is None:
+            return {**row_, "unpaced": True}
         return {**row_, "seconds": row_.get("seconds", 0.0) / pace,
-                "tests": {test: seconds / pace for test, seconds in row_.get("tests", {}).items()}}
-    return {**verdict, "rows": [even(row_) if row_.get("tests") else row_ for row_ in verdict["rows"]]}
+                "tests": {test: seconds / pace for test, seconds in row_["tests"].items()}}
+    return {**verdict, "rows": [even(row_) for row_ in verdict["rows"]]} if taking else verdict
 
 
 def flagged(verdict: Path, new: Path | None) -> int:

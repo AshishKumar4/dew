@@ -45,8 +45,9 @@ def raised(session, own: Mapping[str, Times], held: list[dict], marked: dict) ->
 def evidence(row_: dict) -> bool:
     """Whether `row_` is planning evidence: a run this verdict made (no `cached` row, whose times an earlier
     fold took) of its tests packed as the plan packs them (no row armada ran alone after it failed beside
-    other tasks, `aloneAfter`, on a container of its own)."""
-    return not row_.get("cached") and row_.get("aloneAfter") is None
+    other tasks, `aloneAfter`, on a container of its own), on a machine whose pace is known (none `unpaced`,
+    verdicts.py's `evened`)."""
+    return not row_.get("cached") and row_.get("aloneAfter") is None and not row_.get("unpaced")
 
 
 def told(own: Mapping[str, Times], held: list[dict]) -> dict[str, Times]:
