@@ -1705,6 +1705,9 @@ def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorde
     slower = [{**rows[0], "host": "slow", "tests": {test: 700.0}}, {**rows[1], "host": "slow"}]
     found = ci.slow({"rows": slower}, 240.0, base, {"slow": 2.0})
     assert [(each["seconds"], each["target"]) for each in found] == [(700.0, ci.planning.wall_budget())]
+    # A site run whole in one task has the site's bound, and is slow past it as any test is past its own.
+    whole = [{**rows[2], "inline": True, "tests": {f"{test}[{took}]": took}} for took in (370.0, 500.0)]
+    assert [(each["seconds"], each["target"]) for each in ci.slow({"rows": whole}, 240.0)] == [(500.0, 480.0)]
 
 
 def _live(stat: Path) -> bool:

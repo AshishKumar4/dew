@@ -140,9 +140,11 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
     `paces`; a reused row's, its green run's), as a slow machine makes no test slow: one of 95 s took 250 on
     one. A test past what a task may take (`planning.wall_budget`) is reported as it ran, whatever ran it.
     With `base` (main's durations record), only the tests it lacks: a new slow test.
-    A check-1 site's map task past the plan's bound on one (`cut_draws`: four
-    targets) is reported whatever the record holds (its test is recorded whole): its mark gives a task too
-    many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729: 1,366 s)."""
+    A check-1 site's task has the site's bound, `costs.site_most`, one that runs it whole too: the plan runs
+    a site so where that fits a task (row 20019: one of 280 to 370 s was slow again in every train). Its
+    map task past it is reported whatever the record holds (its test is recorded whole): its mark gives a
+    task too many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729:
+    1,366 s)."""
     found, budget = [], ci.planning.wall_budget()
     for row_ in verdict["rows"]:
         drawn = ci.invocation.SITE.fullmatch(ci.parsed_row(row_["name"])[2]) if "name" in row_ else None
@@ -150,7 +152,7 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
         host = (row_.get("result_pointer") or {}).get("class") or row_.get("host")
         for test, ran in (row_.get("tests") or {}).items():
             seconds = ran / (paced or {}).get(host, 1.0)
-            most = target * ci.costs.SITE_TARGETS if mapped else target
+            most = ci.costs.site_most(target) if mapped or row_.get("inline") else target
             if seconds <= most and ran > budget:
                 seconds, most = ran, budget
             if seconds <= most or (base is not None and test in base and not mapped):
