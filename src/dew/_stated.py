@@ -1,12 +1,13 @@
 """One statement of a user's code and the values it reads, as a canonical versioned digest equal in every
-process that holds an equal value (`stated`): what a rung record's key holds of a model
+process that holds an equal value, iterated alike (`stated`): what a rung record's key holds of a model
 (`dew.training.rungs`), a program's trees as its digest states them (`dew.nn.kernels.options.program_digest`)
 and what holds a data step's own code (`dew.data.plan.StepIdentity`), which reads no training module.
 
-This module owns the Python reflection and policy boundary (modules, MROs, closures, bytecode reads,
-generated fields, `known`/`installed`/`_ENTRY` contexts, and `Unestablished` refusals) using an explicit
-iterative stack (no host recursion depth limit). Graph interning, SCC decomposition, acyclic Merkle DAG
-hashing, and local-ordinal cyclic topology encoding run in Rime (`rime.CanonSession`) in O(V + E + B).
+The walk is Rime's (`rime.StatedWalk`): its stack, its interning of each object in its context, Python's own
+scalars, containers and records, NumPy's arrays, and the graph's digest in O(V + E + B). This module owns the
+Python reflection and policy boundary it asks of every other value (`_ask`): which code is stated with what
+it reads (modules, MROs, closures, bytecode reads, generated fields, `known`/`installed`/`_Entry` contexts),
+JAX's and Flax's values, and the refusals of a value with no form (`Unestablished`).
 """
 
 from __future__ import annotations
@@ -44,27 +45,6 @@ _RIME_VALUE_TYPES, _NK = _rime_facts.VALUE_TYPES, _rime.NODE_KINDS
 class Unestablished(ValueError):
     """A value with no stated form (`stated`): a program whose trees hold one is one a save leaves out,
     naming it (`dew.training.ahead.Keeping.refused`), and a handing compiles as without its file."""
-
-
-class _Synthetic:
-    """Internal marker node pushed onto the iterative walk stack to construct compound Rust nodes."""
-
-    __slots__ = ("children", "kind", "payload")
-
-    def __init__(self, kind: int, payload: bytes, children: list):
-        self.kind = kind
-        self.payload = payload
-        self.children = children
-
-
-class _Sentinel:
-    """Internal leaf marker pushed directly into `CanonSession` without re-inspecting as user data."""
-
-    __slots__ = ("kind", "payload")
-
-    def __init__(self, kind: int, payload: bytes):
-        self.kind = kind
-        self.payload = payload
 
 
 def _coded(module: str | None, at: str) -> str:
@@ -139,7 +119,10 @@ _NONE_KNOWN: Mapping[int, JSON] = types.MappingProxyType({})
 _INSTALLED = contextvars.ContextVar("installed", default=False)
 _OWN = contextvars.ContextVar("own_code_stated", default=True)
 _HERE = contextvars.ContextVar("devices_stated_here", default=False)
-_EMPTY_ENTRY: tuple[type | None, frozenset[str]] = (None, frozenset())
+_Entry = tuple[type | None, frozenset[str]]
+"""The context a value is read in, `(receiver, names)`: a bound method's receiver's class and the names its
+call reaches (`_reached`), by which the walk interns each object apart."""
+_EMPTY_ENTRY: _Entry = (None, frozenset())
 
 
 def _walked(name: str | None) -> bool:
@@ -265,39 +248,10 @@ def _jit_options(value) -> Mapping:
 
 def _jit_option_wrap(value):
     if value is UNSPECIFIED:
-        return _Sentinel(_NK.UNSPECIFIED, b"")
+        return _rime.StatedLeaf(_NK.UNSPECIFIED, b"")
     if isinstance(value, tuple):
         return tuple(_jit_option_wrap(each) for each in value)
     return value
-
-
-def _array_leaf(value: np.generic | np.ndarray, at: str) -> tuple[int, bytes]:
-    raw_array = np.asarray(value)
-    if raw_array.dtype.hasobject:
-        raise Unestablished(
-            f"{at}: an array of {raw_array.dtype} holds pointers, whose bytes fingerprint nothing"
-        )
-    digest_hex = _rime.blake3_array_fingerprint(
-        str(raw_array.dtype),
-        [int(dim) for dim in raw_array.shape],
-        np.ascontiguousarray(raw_array).tobytes(),
-    )
-    kind = _NK.SCALAR_ARRAY if isinstance(value, np.generic) else _NK.ND_ARRAY
-    return kind, digest_hex.encode()
-
-
-def _data_leaf(value, at: str) -> tuple[int, bytes] | None:
-    if isinstance(value, np.generic | np.ndarray):
-        return _array_leaf(value, at)
-    if type(value) is float:
-        return _NK.FLOAT_BITS, value.hex().encode()
-    if type(value) is complex:
-        return _NK.COMPLEX_BITS, f"{value.real.hex()}|{value.imag.hex()}".encode()
-    if type(value) is bytes:
-        return _NK.BYTES, _rime.blake3_domain_bytes("dew.bytes.v1", value).encode()
-    if isinstance(value, np.dtype):
-        return _NK.DTYPE, str(value).encode()
-    return None
 
 
 def traceback_frames(traceback) -> list[str]:
@@ -372,7 +326,7 @@ def _dispatched(code: types.CodeType) -> tuple[set[str], set[str]]:
     return plain, above
 
 
-def _reached(kind: type, entry: tuple[type | None, frozenset[str]]) -> dict[type, frozenset[str]]:
+def _reached(kind: type, entry: _Entry) -> dict[type, frozenset[str]]:
     order = kind.__mro__
     defined: dict[str, list[tuple[int, object]]] = {}
     for position, owner in enumerate(order):
@@ -443,14 +397,15 @@ def _plain_check(key: Hashable, at: str) -> bytes:
     return "\0".join(parts).encode()
 
 
-def _named_field(tag: bytes, child, child_at: str, entry: tuple[type | None, frozenset[str]],
+def _named_field(tag: bytes, child, child_at: str, entry: _Entry,
                  outer_at: str) -> tuple:
-    return (_Synthetic(_NK.NAMED_FIELD, tag, [(child, child_at, entry)]), outer_at, entry)
+    """`child` under its name `tag`, as a node's child `(value, at, entry)`."""
+    return (_rime.StatedNode(_NK.NAMED_FIELD, tag, [(child, child_at, entry)]), outer_at, entry)
 
 
 def _reads_synthetic(
-    function: types.FunctionType, at: str, entry: tuple[type | None, frozenset[str]]
-) -> _Synthetic:
+    function: types.FunctionType, at: str, entry: _Entry
+) -> _rime.StatedNode:
     named = function.__qualname__
     library = library_function(function)
     # A library function's globals its module's digest states: its cells alone are read.
@@ -459,7 +414,7 @@ def _reads_synthetic(
     for name, cell_val in sorted(cells.items()):
         if library and type(cell_val) is object:
             sentinel_tag = f"{function.__module__}\0{named}\0{name}".encode()
-            node_val = _Sentinel(_NK.LIBRARY_SENTINEL, sentinel_tag)
+            node_val = _rime.StatedLeaf(_NK.LIBRARY_SENTINEL, sentinel_tag)
         else:
             node_val = cell_val
         children.append(
@@ -471,12 +426,12 @@ def _reads_synthetic(
                 _named_field(f"g:{name}".encode(), glob_val, f"{at} ({named}'s global {name})", entry, at)
             )
     children.append(((function.__defaults__, function.__kwdefaults__), f"{at} ({named}'s defaults)", entry))
-    return _Synthetic(_NK.FUNCTION_READS, b"", children)
+    return _rime.StatedNode(_NK.FUNCTION_READS, b"", children)
 
 
 def _class_def_synthetic(
-    held: type, at: str, entry: tuple[type | None, frozenset[str]], kept: frozenset[str] | None
-) -> _Synthetic:
+    held: type, at: str, entry: _Entry, kept: frozenset[str] | None
+) -> _rime.StatedNode:
     children: list = []
     for name, member in _sources.members(held, _walked):
         if kept is None or name in kept:
@@ -485,15 +440,15 @@ def _class_def_synthetic(
             )
     for field in _sources.generated_fields(held):
         fchildren: list = [
-            (_Sentinel(_NK.MISSING, b"") if field.default is _sources.MISSING else field.default,
+            (_rime.StatedLeaf(_NK.MISSING, b"") if field.default is _sources.MISSING else field.default,
              f"{at} ({held.__name__}.{field.name})", entry),
-            (_Sentinel(_NK.MISSING, b"") if field.factory is _sources.MISSING else field.factory,
+            (_rime.StatedLeaf(_NK.MISSING, b"") if field.factory is _sources.MISSING else field.factory,
              f"{at} ({held.__name__}.{field.name} factory)", entry),
         ]
         for part_name, part_val in field.parts:
             part_at = f"{at} ({held.__name__}.{field.name} {part_name})"
             fchildren.append(_named_field(f"p:{part_name}".encode(), part_val, part_at, entry, at))
-        children.append((_Synthetic(_NK.GENERATED_FIELD, field.name.encode(), fchildren), at, entry))
+        children.append((_rime.StatedNode(_NK.GENERATED_FIELD, field.name.encode(), fchildren), at, entry))
     maker = type(held)
     if _walked(maker.__module__):
         children.append(
@@ -502,29 +457,20 @@ def _class_def_synthetic(
     options = _sources.generation_options(held)
     opt_payload = "\0".join(f"{k}={v!r}" for k, v in options)
     payload = f"{_coded(held.__module__, at)}\0{held.__qualname__}\0{opt_payload}".encode()
-    return _Synthetic(_NK.CLASS_DEF, payload, children)
+    return _rime.StatedNode(_NK.CLASS_DEF, payload, children)
 
 
-def _pytreedef_synthetic(tree, at: str, entry: tuple[type | None, frozenset[str]]) -> _Synthetic:
+def _pytreedef_synthetic(tree, at: str, entry: _Entry) -> _rime.StatedNode:
     node = tree.node_data()
     if node is None:
-        return _Synthetic(_NK.TREE_LEAF if tree.num_leaves else _NK.TREE_NONE, b"", [])
+        return _rime.StatedNode(_NK.TREE_LEAF if tree.num_leaves else _NK.TREE_NONE, b"", [])
     kind, held = node
     children: list = [
         (kind, at, entry),
         (held, f"{at} (a {kind.__qualname__}'s node data)", entry),
         *((child, at, entry) for child in tree.children()),
     ]
-    return _Synthetic(_NK.TREE_NODE, b"", children)
-
-
-_TOLD = frozenset(map(id, (_Synthetic, _Sentinel, str, int, bool, float, type(None))))
-"""The exact types a walk's first check states (`_CanonWalker._visit_scalar_or_array`), most of its nodes', by
-identity: a class need not hash."""
-
-_CONTAINERS = frozenset(map(id, (tuple, list, dict, set, frozenset)))
-"""Python's own containers, by identity, whose instances hold no attribute of their own, so no check for a
-function, a module or a wrapper answers for one: stated by their members at once."""
+    return _rime.StatedNode(_NK.TREE_NODE, b"", children)
 
 
 def _record_fields(kind: type) -> list[str] | None:
@@ -550,471 +496,224 @@ def _record_fields(kind: type) -> list[str] | None:
     return names
 
 
-def _names_another(value) -> bool:
-    """Whether an instance of a plain record's class was itself given the name or the function of another
-    (`functools.update_wrapper`), which the walk reads before its fields."""
-    held = getattr(value, "__dict__", None)
-    return held is not None and ("__wrapped__" in held or "__qualname__" in held)
+_TREEDEF = type(jax.tree.structure(()))
 
 
-class _CanonWalker:
-    """Iterative reflection walker feeding Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
-
-    def __init__(self, known: Mapping[int, JSON], installed: bool, *, unordered: bool = False) -> None:
-        from dew.nn.kernels.options import OuterProgram
-
-        self.known = known
-        self.installed = installed
-        self.unordered = unordered
-        self.outer_program_type = OuterProgram
-        self.pytreedef_type = type(jax.tree.structure(()))
-        self.session = _rime.CanonSession()
-        self.pinned: list = []
-        self.ctx_ids: dict[tuple[bool, int, frozenset[str]], int] = {}
-        # Each class met, by its identity, with what `_record_fields` finds of it: asked once a walk and held
-        # no longer, since a class may be registered as a mapping's or given an attribute between two.
-        self.records: dict[int, tuple[type, list[str] | None]] = {}
-        self.stack: list[tuple] = []
-
-    def _ctx_id(self, entry: tuple[type | None, frozenset[str]], *, use_known: bool) -> int:
-        key = (use_known, 0 if entry[0] is None else id(entry[0]), entry[1])
-        cid = self.ctx_ids.get(key)
-        if cid is None:
-            cid = len(self.ctx_ids) + 1
-            self.ctx_ids[key] = cid
-        return cid
-
-    def _push_children(self, node_id: int, children: list, *, use_known: bool) -> None:
-        if not children:
-            return
-        slots = [0] * len(children)
-        self.stack.append(("finish", node_id, slots))
-        for pos in range(len(children) - 1, -1, -1):
-            c_val, c_at, c_entry = children[pos]
-            self.stack.append(("visit", c_val, c_at, c_entry, use_known, slots, pos))
-
-    def _intern(
-        self,
-        cur,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-        kind: int,
-        payload: bytes,
-    ) -> tuple[int, bool]:
-        cid = self._ctx_id(entry, use_known=use_known)
-        nid, inserted = self.session.intern_or_alloc(id(cur), cid, kind, payload)
-        if inserted:
-            self.pinned.append(cur)
-        return nid, inserted
-
-    def _visit_scalar_or_array(
-        self,
-        cur,
-        cur_at: str,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-    ) -> int | None:
-        if isinstance(cur, _Sentinel):
-            return self.session.alloc_node(cur.kind, cur.payload)
-        if isinstance(cur, _Synthetic):
-            nid = self.session.alloc_node(cur.kind, cur.payload)
-            self._push_children(nid, cur.children, use_known=use_known)
-            return nid
-        if use_known and id(cur) in self.known:
-            nid = self.session.alloc_node(_NK.KNOWN_OVERRIDE, b"")
-            self._push_children(nid, [(self.known[id(cur)], cur_at, entry)], use_known=False)
-            return nid
-        t_cur = type(cur)
-        if t_cur is str:
-            return self.session.alloc_node(_NK.STR, cur.encode())
-        if cur is None:
-            return self.session.alloc_node(_NK.NULL, b"")
-        if t_cur is bool:
-            return self.session.alloc_node(_NK.BOOL, b"\x01" if cur else b"\x00")
-        if t_cur is int:
-            return self.session.alloc_node(_NK.INT, str(cur).encode())
-        if (leaf := _data_leaf(cur, cur_at)) is not None:
-            return self.session.alloc_node(leaf[0], leaf[1])
-        if isinstance(cur, Tracer):
-            raise Unestablished(f"{cur_at}: a value of a trace in progress")
-        if isinstance(cur, jax.Array):
-            if not _OWN.get():
-                raise Unestablished(f"{cur_at}: an array on a device, which naming it would read whole")
-            if not cur.is_fully_addressable:
-                raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
-            from dew.algebra import terms
-
-            dtype, bits = terms.held_bits(cur)
-            bits_kind, bits_payload = _array_leaf(bits, cur_at)
-            nid = self.session.alloc_node(_NK.JAX_ARRAY, b"\x01" if jax.typeof(cur).weak_type else b"\x00")
-            self._push_children(nid, [
-                (dtype, f"{cur_at}.dtype", entry),
-                (_Sentinel(bits_kind, bits_payload), cur_at, entry),
-                (cur.sharding, f"{cur_at}.sharding", entry),
-            ], use_known=use_known)
-            return nid
+def _ask(cur, cur_at: str, entry: _Entry
+         ) -> _rime.StatedLeaf | _rime.StatedNode | None:
+    """What the walk (`rime.StatedWalk`) asks of a value it states no form of by itself: a leaf or a node and
+    the values under it, by what the value is, or None for a container of a subclass of Python's own, which
+    the walk states as the container it is; `Unestablished` for a value with no form. In this order: a
+    trace's value, an array of JAX's, a program or code, Python's containers, a callable, a library's
+    value."""
+    if isinstance(cur, Tracer):
+        raise Unestablished(f"{cur_at}: a value of a trace in progress")
+    if isinstance(cur, jax.Array):
+        return _jax_array(cur, cur_at, entry)
+    if (stated := _program_or_code(cur, cur_at, entry)) is not None:
+        return stated
+    if isinstance(cur, tuple | list | set | frozenset | Mapping | functools.partial):
         return None
-
-    def _visit_program_or_code(
-        self,
-        cur,
-        cur_at: str,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-    ) -> int | None:
-        if isinstance(cur, self.outer_program_type):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OUTER_PROGRAM, payload=b"")
-            if inserted:
-                self._push_children(nid, [
-                    (cur.function, f"{cur_at} (its function)", entry),
-                    (cur.arguments, f"{cur_at} (its arguments)", entry),
-                ], use_known=use_known)
-            return nid
-        if isinstance(cur, PjitFunction):
-            wrapped_fn = getattr(cur, "__wrapped__", None)
-            if wrapped_fn is None:
-                raise Unestablished(
-                    f"{cur_at}: a jitted {type(cur).__qualname__} recording no function it wraps"
-                )
-            if not _sources.hand_written(wrapped_fn, _walked) and (named := _named(cur, cur_at)) is not None:
-                return self.session.alloc_node(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.JIT, payload=b"")
-            if inserted:
-                opts = _jit_options(cur)
-                jchildren: list = [
-                    (wrapped_fn, cur_at, entry),
-                    *(_named_field(f"opt:{k}".encode(), _jit_option_wrap(v),
-                                   f"{cur_at} (jit option {k})", entry, cur_at)
-                      for k, v in sorted(opts.items())),
-                ]
-                self._push_children(nid, jchildren, use_known=use_known)
-            return nid
-        if isinstance(cur, types.ModuleType):
-            mod_name = _coded(cur.__name__, cur_at)
-            if not _walked(cur.__name__):
-                return self.session.alloc_node(_NK.MODULE, f"{mod_name}\0unwalked".encode())
-            nid, inserted = self._intern(
-                cur, entry, use_known=use_known, kind=_NK.MODULE, payload=f"{mod_name}\0walked".encode()
-            )
-            if inserted:
-                mchildren = [
-                    _named_field(f"m:{mname}".encode(), member,
-                                 f"{cur_at} ({cur.__name__}.{mname})", entry, cur_at)
-                    for mname, member in _sources.members(cur, _walked)
-                ]
-                self._push_children(nid, mchildren, use_known=use_known)
-            return nid
-        if isinstance(cur, logging.Logger):
-            return self.session.alloc_node(_NK.LOGGER, cur.name.encode())
-        if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
-            return self._visit_walked_code(cur, cur_at, entry, use_known=use_known)
-        if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
-            rule_kind, rule_parts = wrapped_rule
-            nid, inserted = self._intern(
-                cur, entry, use_known=use_known, kind=_NK.CUSTOM_RULE, payload=rule_kind.encode()
-            )
-            if inserted:
-                rchildren = [
-                    _named_field(pname.encode(), pval, f"{cur_at} (its {pname})", entry, cur_at)
-                    for pname, pval in rule_parts.items()
-                ]
-                self._push_children(nid, rchildren, use_known=use_known)
-            return nid
-        if isinstance(cur, type) and "_dew_made" in vars(cur):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MADE_CLASS, payload=b"")
-            if inserted:
-                made_child = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
-                self._push_children(nid, [made_child], use_known=use_known)
-            return nid
-        if (named := _named(cur, cur_at)) is not None:
-            return self.session.alloc_node(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
-        if isinstance(cur, type):
-            if "<locals>" in cur.__qualname__:
-                raise Unestablished(
-                    f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function"
-                )
-            cls_tag = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}".encode()
-            return self.session.alloc_node(_NK.CLASS, cls_tag)
-        return None
-
-    def _visit_walked_code(
-        self,
-        cur: types.FunctionType | type,
-        cur_at: str,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-    ) -> int:
-        mod_name = _coded(cur.__module__, cur_at)
-        if isinstance(cur, types.FunctionType):
-            payload = f"fn\0{mod_name}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OWN, payload=payload)
-            if inserted:
-                self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
-                                    use_known=use_known)
-            return nid
-        if "<locals>" in cur.__qualname__:
-            raise Unestablished(
-                f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function"
-            )
-        payload = f"cls\0{mod_name}\0{cur.__qualname__}".encode()
-        nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OWN, payload=payload)
-        if inserted:
-            classes = [held for held in cur.__mro__ if _walked(held.__module__)]
-            if _sources.own_source(cur.__module__):
-                cdefs = [(_class_def_synthetic(held, cur_at, entry, None), cur_at, entry)
-                         for held in classes]
-            else:
-                kept_map = _reached(cur, entry)
-                cdefs = [
-                    (_class_def_synthetic(held, cur_at, entry, kept_map.get(held, frozenset())),
-                     cur_at, entry)
-                    for held in classes
-                ]
-            self._push_children(nid, cdefs, use_known=use_known)
-        return nid
-
-    def _visit_container_or_callable(
-        self,
-        cur,
-        cur_at: str,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-    ) -> int | None:
-        t_cur = type(cur)
-        if isinstance(cur, tuple | list):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.SEQUENCE, payload=b"")
-            if inserted:
-                self._push_children(nid, [
-                    (t_cur, cur_at, entry),
-                    *((each, f"{cur_at}[{pos}]", entry) for pos, each in enumerate(cur)),
-                ], use_known=use_known)
-            return nid
-        if isinstance(cur, set | frozenset):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.SET, payload=b"")
-            if inserted:
-                members = [(each, cur_at, entry) for each in cur]
-                if self.unordered:
-                    schildren = [
-                        (t_cur, cur_at, entry),
-                        (_Synthetic(_NK.UNORDERED_SET, b"", members), cur_at, entry),
-                    ]
-                else:
-                    schildren = [(t_cur, cur_at, entry), *members]
-                self._push_children(nid, schildren, use_known=use_known)
-            return nid
-        if isinstance(cur, Mapping):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MAP, payload=b"")
-            if inserted:
-                entries = [
-                    (_Synthetic(_NK.MAP_ENTRY, b"",
-                                [(k, cur_at, entry), (v, f"{cur_at}[{k!r}]", entry)]),
-                     cur_at, entry)
-                    for k, v in cur.items()
-                ]
-                if self.unordered:
-                    mchildren = [
-                        (t_cur, cur_at, entry),
-                        (_Synthetic(_NK.UNORDERED_MAP, b"", entries), cur_at, entry),
-                    ]
-                else:
-                    mchildren = [(t_cur, cur_at, entry), *entries]
-                self._push_children(nid, mchildren, use_known=use_known)
-            return nid
-        if isinstance(cur, functools.partial):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.PARTIAL, payload=b"")
-            if inserted:
-                self._push_children(nid, [
-                    (t_cur, cur_at, entry),
-                    (cur.func, cur_at, entry),
-                    (cur.args, cur_at, entry),
-                    (cur.keywords, cur_at, entry),
-                ], use_known=use_known)
-            return nid
-        if isinstance(cur, types.MethodType):
-            nid, inserted = self._intern(
-                cur, entry, use_known=use_known, kind=_NK.METHOD, payload=cur.__name__.encode()
-            )
-            if inserted:
-                function = cur.__func__
-                receiver = cur.__self__ if isinstance(cur.__self__, type) else type(cur.__self__)
-                walks = (self.installed and not _sources.own_source(receiver.__module__)
-                         and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
-                body_names = _dispatched(function.__code__)[0] if walks else set()
-                child_entry = (receiver, frozenset({cur.__name__, *body_names}))
-                mchildren: list = [(cur.__self__, cur_at, child_entry)]
-                if (isinstance(function, types.FunctionType)
-                        and not _sources.own_source(function.__module__)
-                        and _walked(function.__module__)):
-                    mchildren.append((function, f"{cur_at}.{cur.__name__}", entry))
-                self._push_children(nid, mchildren, use_known=use_known)
-            return nid
-        if isinstance(cur, types.FunctionType):
-            payload = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.FUNCTION, payload=payload)
-            if inserted:
-                self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
-                                    use_known=use_known)
-            return nid
-        if (handle := _rime_facts.target_handle_of(cur)) is not None:
-            payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{handle.semantic_key()}".encode()
-            return self.session.alloc_node(_NK.NATIVE, payload)
-        if isinstance(cur, _RIME_VALUE_TYPES):
-            payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{cur!r}".encode()
-            return self.session.alloc_node(_NK.NATIVE, payload)
-        if _sources.generated_instance(cur):
-            return self._visit_record(cur, _sources.field_names(t_cur), cur_at, entry, use_known=use_known)
-        return None
-
-    def _visit_record(
-        self,
-        cur,
-        names: list[str],
-        cur_at: str,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-    ) -> int:
-        """An instance of a class a generator made, by its type and its fields `names`."""
-        nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.RECORD, payload=b"")
-        if inserted:
-            self._push_children(nid, [
-                (type(cur), cur_at, entry),
-                *(_named_field(name.encode(), getattr(cur, name, None), f"{cur_at}.{name}", entry, cur_at)
-                  for name in names),
-            ], use_known=use_known)
-        return nid
-
-    def _visit_library_value(
-        self,
-        cur,
-        cur_at: str,
-        entry: tuple[type | None, frozenset[str]],
-        *,
-        use_known: bool,
-    ) -> int:
-        from dew.algebra import terms
-
-        if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
-            # Down to its devices, each stated by its place (`stated`).
-            parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
-                     else (cur.axis_names, cur.axis_types, cur.devices.shape, *cur.devices.flat))
-            nid = self.session.alloc_node(_NK.OBJECT, b"")
-            self._push_children(nid, [(part, cur_at, entry) for part in (type(cur), *parts)],
-                                use_known=use_known)
-            return nid
-        key = terms.parameter_key(cur)
-        if isinstance(key, tuple) and key[0] != "object":
-            return self.session.alloc_node(_NK.NATIVE, _plain_check(key, cur_at))
-        if isinstance(cur, xla_client.Traceback):
-            return self.session.alloc_node(_NK.TRACEBACK, "\n".join(traceback_frames(cur)).encode())
-        if isinstance(cur, self.pytreedef_type):
-            syn = _pytreedef_synthetic(cur, cur_at, entry)
-            nid = self.session.alloc_node(syn.kind, syn.payload)
-            self._push_children(nid, syn.children, use_known=use_known)
-            return nid
-        if isinstance(cur, Format):
-            nid = self.session.alloc_node(_NK.FORMAT, b"")
-            self._push_children(nid, [(cur.layout, f"{cur_at}.layout", entry),
-                                      (cur.sharding, f"{cur_at}.sharding", entry)], use_known=use_known)
-            return nid
-        if cur is Layout.AUTO:
-            return self.session.alloc_node(_NK.LAYOUT_AUTO, b"")
-        if isinstance(cur, jax.Device):
-            here = cur.client.local_devices() if _HERE.get() else []
-            name = f"here {here.index(cur)}" if cur in here else cur.id
-            return self.session.alloc_node(
-                _NK.DEVICE, f"{cur.platform}\0{name}\0{cur.device_kind}".encode()
-            )
-        if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
-            [device] = cur.device_set
-            nid = self.session.alloc_node(_NK.DEVICE_SHARDING, str(cur.memory_kind).encode())
-            self._push_children(nid, [(device, cur_at, entry)], use_known=use_known)
-            return nid
-        t_cur = type(cur)
-        if t_cur.__module__.partition(".")[0] in ("jax", "jaxlib"):
-            slots = [slot for held in t_cur.__mro__ for slot in getattr(held, "__slots__", ())
-                     if slot not in ("__weakref__", "__dict__")]
-            names = [*slots, *vars(cur)] if hasattr(cur, "__dict__") else slots
-            if names:
-                unset = [name for name in names if not hasattr(cur, name)]
-                if unset:
-                    raise Unestablished(
-                        f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} leaves "
-                        f"{', '.join(sorted(unset))} unset, which has no form an identity can state"
-                    )
-                nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OBJECT, payload=b"")
-                if inserted:
-                    ochildren = [
-                        (t_cur, cur_at, entry),
-                        *(_named_field(oname.encode(), getattr(cur, oname),
-                                       f"{cur_at}.{oname}", entry, cur_at)
-                          for oname in sorted(names)),
-                    ]
-                    self._push_children(nid, ochildren, use_known=use_known)
-                return nid
-        if (conv := _converter(cur)) is not None:
-            conv_fn, takes_self, takes_field = conv
-            nid = self.session.alloc_node(_NK.CONVERTER, bytes([int(takes_self), int(takes_field)]))
-            self._push_children(nid, [(conv_fn, f"{cur_at}'s converter", entry)], use_known=use_known)
-            return nid
-        if _stateless(cur):
-            nid = self.session.alloc_node(_NK.STATELESS, b"")
-            self._push_children(nid, [(t_cur, f"{cur_at} (its type)", entry)], use_known=use_known)
-            return nid
-        raise Unestablished(
-            f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} has no form an identity can state"
-        )
-
-    def _build_root(self, value, at: str) -> int:
-        root_slot = [0]
-        self.stack = [("visit", value, at, _EMPTY_ENTRY, True, root_slot, 0)]
-        while self.stack:
-            frame = self.stack.pop()
-            if frame[0] == "finish":
-                _, node_id, slots = frame
-                self.session.set_children(node_id, slots)
-                continue
-            _, cur, cur_at, entry, use_known, target_list, slot_idx = frame
-            kind, nid = type(cur), None
-            # A value whose type alone settles its case is stated by it at once; any other is asked each
-            # check in turn, and one `known` states is stated so first.
-            if id(kind) not in _TOLD and not (use_known and id(cur) in self.known):
-                if id(kind) in _CONTAINERS:
-                    nid = self._visit_container_or_callable(cur, cur_at, entry, use_known=use_known)
-                else:
-                    if id(kind) not in self.records:
-                        self.records[id(kind)] = kind, _record_fields(kind)
-                    names = self.records[id(kind)][1]
-                    if names is not None and not _names_another(cur):
-                        nid = self._visit_record(cur, names, cur_at, entry, use_known=use_known)
-            if nid is None:
-                nid = self._visit_scalar_or_array(cur, cur_at, entry, use_known=use_known)
-            if nid is None:
-                nid = self._visit_program_or_code(cur, cur_at, entry, use_known=use_known)
-            if nid is None:
-                nid = self._visit_container_or_callable(cur, cur_at, entry, use_known=use_known)
-            if nid is None:
-                nid = self._visit_library_value(cur, cur_at, entry, use_known=use_known)
-            target_list[slot_idx] = nid
-        return root_slot[0]
-
-    def walk(self, value, at: str) -> tuple[str, dict[str, int]]:
-        return self.session.finalize(self._build_root(value, at))
-
-    def walk_config_key(self, domain: str, value, at: str) -> str:
-        return self.session.finalize_config_key(domain, self._build_root(value, at))
+    if (stated := _callable(cur, cur_at, entry)) is not None:
+        return stated
+    return _library_value(cur, cur_at, entry)
 
 
-def _canon_walk(
-    value, at: str, known: Mapping[int, JSON], *, installed: bool
-) -> tuple[str, dict[str, int]]:
-    """Iteratively reflects `value` into Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
-    return _CanonWalker(known, installed).walk(value, at)
+def _jax_array(cur: jax.Array, cur_at: str, entry: _Entry) -> _rime.StatedNode:
+    """An array of JAX's by its weak type, its dtype, its bits (`terms.held_bits`) and its sharding: refused
+    under `own=False` (`stated`) and where this process holds only part of it."""
+    if not _OWN.get():
+        raise Unestablished(f"{cur_at}: an array on a device, which naming it would read whole")
+    if not cur.is_fully_addressable:
+        raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
+    from dew.algebra import terms
+
+    dtype, bits = terms.held_bits(cur)
+    weak = b"\x01" if jax.typeof(cur).weak_type else b"\x00"
+    return _rime.StatedNode(_NK.JAX_ARRAY, weak, [(dtype, f"{cur_at}.dtype", entry), (bits, cur_at, entry),
+                                                (cur.sharding, f"{cur_at}.sharding", entry)])
+
+
+def _program_or_code(cur, cur_at: str, entry: _Entry
+                     ) -> _rime.StatedLeaf | _rime.StatedNode | None:
+    """An outer program, a jitted function, a module, a logger, code `_walked` states with what it reads, a
+    wrapper of the user's code (`custom_rule`), a class a function of Dew's made, or a value its module holds
+    under its own name; None for any other."""
+    from dew.nn.kernels.options import OuterProgram
+
+    if isinstance(cur, OuterProgram):
+        return _rime.StatedNode(_NK.OUTER_PROGRAM, b"", [
+            (cur.function, f"{cur_at} (its function)", entry),
+            (cur.arguments, f"{cur_at} (its arguments)", entry),
+        ], interned=True)
+    if isinstance(cur, PjitFunction):
+        wrapped_fn = getattr(cur, "__wrapped__", None)
+        if wrapped_fn is None:
+            raise Unestablished(f"{cur_at}: a jitted {type(cur).__qualname__} recording no function it wraps")
+        if not _sources.hand_written(wrapped_fn, _walked) and (named := _named(cur, cur_at)) is not None:
+            return _rime.StatedLeaf(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
+        return _rime.StatedNode(_NK.JIT, b"", [
+            (wrapped_fn, cur_at, entry),
+            *(_named_field(f"opt:{k}".encode(), _jit_option_wrap(v), f"{cur_at} (jit option {k})", entry,
+                           cur_at)
+              for k, v in sorted(_jit_options(cur).items())),
+        ], interned=True)
+    if isinstance(cur, types.ModuleType):
+        mod_name = _coded(cur.__name__, cur_at)
+        if not _walked(cur.__name__):
+            return _rime.StatedLeaf(_NK.MODULE, f"{mod_name}\0unwalked".encode())
+        return _rime.StatedNode(_NK.MODULE, f"{mod_name}\0walked".encode(), [
+            _named_field(f"m:{mname}".encode(), member, f"{cur_at} ({cur.__name__}.{mname})", entry, cur_at)
+            for mname, member in _sources.members(cur, _walked)
+        ], interned=True)
+    if isinstance(cur, logging.Logger):
+        return _rime.StatedLeaf(_NK.LOGGER, cur.name.encode())
+    if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
+        return _walked_code(cur, cur_at, entry)
+    if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
+        rule_kind, rule_parts = wrapped_rule
+        return _rime.StatedNode(_NK.CUSTOM_RULE, rule_kind.encode(), [
+            _named_field(pname.encode(), pval, f"{cur_at} (its {pname})", entry, cur_at)
+            for pname, pval in rule_parts.items()
+        ], interned=True)
+    if isinstance(cur, type) and "_dew_made" in vars(cur):
+        made = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
+        return _rime.StatedNode(_NK.MADE_CLASS, b"", [made], interned=True)
+    if (named := _named(cur, cur_at)) is not None:
+        return _rime.StatedLeaf(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
+    if isinstance(cur, type):
+        _refuse_local(cur, cur_at)
+        return _rime.StatedLeaf(_NK.CLASS, f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}".encode())
+    return None
+
+
+def _walked_code(cur: types.FunctionType | type, cur_at: str, entry: _Entry
+                 ) -> _rime.StatedNode:
+    """A function or a class whose module `_walked` states with what it reads: a function by its code and
+    what it reads, a class by each walked class of its MRO's definition, of a plugin's only the members its
+    entry reaches (`_reached`)."""
+    mod_name = _coded(cur.__module__, cur_at)
+    if isinstance(cur, types.FunctionType):
+        payload = f"fn\0{mod_name}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
+        reads = (_reads_synthetic(cur, cur_at, entry), cur_at, entry)
+        return _rime.StatedNode(_NK.OWN, payload, [reads], interned=True)
+    _refuse_local(cur, cur_at)
+    classes = [held for held in cur.__mro__ if _walked(held.__module__)]
+    kept_map = None if _sources.own_source(cur.__module__) else _reached(cur, entry)
+    defined = [_class_def_synthetic(held, cur_at, entry,
+                                    None if kept_map is None else kept_map.get(held, frozenset()))
+               for held in classes]
+    return _rime.StatedNode(_NK.OWN, f"cls\0{mod_name}\0{cur.__qualname__}".encode(),
+                            [(each, cur_at, entry) for each in defined], interned=True)
+
+
+def _refuse_local(cur: type, cur_at: str) -> None:
+    """Refuses a class made inside a function, which no module holds."""
+    if "<locals>" in cur.__qualname__:
+        raise Unestablished(f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a "
+                            "function")
+
+
+def _callable(cur, cur_at: str, entry: _Entry
+              ) -> _rime.StatedLeaf | _rime.StatedNode | None:
+    """A bound method, a function, a value of Rime's, or an instance of a class a generator made; None for
+    any other."""
+    if isinstance(cur, types.MethodType):
+        function = cur.__func__
+        receiver = cur.__self__ if isinstance(cur.__self__, type) else type(cur.__self__)
+        walks = (_INSTALLED.get() and not _sources.own_source(receiver.__module__)
+                 and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
+        body_names = _dispatched(function.__code__)[0] if walks else set()
+        children: list = [(cur.__self__, cur_at, (receiver, frozenset({cur.__name__, *body_names})))]
+        if (isinstance(function, types.FunctionType) and not _sources.own_source(function.__module__)
+                and _walked(function.__module__)):
+            children.append((function, f"{cur_at}.{cur.__name__}", entry))
+        return _rime.StatedNode(_NK.METHOD, cur.__name__.encode(), children, interned=True)
+    if isinstance(cur, types.FunctionType):
+        payload = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
+        reads = (_reads_synthetic(cur, cur_at, entry), cur_at, entry)
+        return _rime.StatedNode(_NK.FUNCTION, payload, [reads], interned=True)
+    named = f"{type(cur).__module__}.{type(cur).__qualname__}"
+    if (handle := _rime_facts.target_handle_of(cur)) is not None:
+        return _rime.StatedLeaf(_NK.NATIVE, f"{named}\0{handle.semantic_key()}".encode())
+    if isinstance(cur, _RIME_VALUE_TYPES):
+        return _rime.StatedLeaf(_NK.NATIVE, f"{named}\0{cur!r}".encode())
+    if _sources.generated_instance(cur):
+        return _record(cur, _sources.field_names(type(cur)), cur_at, entry)
+    return None
+
+
+def _record(cur, names: list[str], cur_at: str, entry: _Entry) -> _rime.StatedNode:
+    """An instance of a class a generator made, by its type and its fields `names`."""
+    return _rime.StatedNode(_NK.RECORD, b"", [
+        (type(cur), cur_at, entry),
+        *(_named_field(name.encode(), getattr(cur, name, None), f"{cur_at}.{name}", entry, cur_at)
+          for name in names),
+    ], interned=True)
+
+
+def _library_value(cur, cur_at: str, entry: _Entry
+                   ) -> _rime.StatedLeaf | _rime.StatedNode:
+    """A value of a library's: a mesh or a sharding by its devices' places (`stated`'s `here`), a value
+    `terms.parameter_key` states, a traceback, a tree's structure, a format, a device, a single device's
+    sharding, an object of JAX's by its slots, an attrs converter, or an instance holding nothing of its own;
+    refused otherwise."""
+    from dew.algebra import terms
+
+    if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
+        # Down to its devices, each stated by its place (`stated`).
+        parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
+                 else (cur.axis_names, cur.axis_types, cur.devices.shape, *cur.devices.flat))
+        return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in (type(cur), *parts)])
+    key = terms.parameter_key(cur)
+    if isinstance(key, tuple) and key[0] != "object":
+        return _rime.StatedLeaf(_NK.NATIVE, _plain_check(key, cur_at))
+    if isinstance(cur, xla_client.Traceback):
+        return _rime.StatedLeaf(_NK.TRACEBACK, "\n".join(traceback_frames(cur)).encode())
+    if isinstance(cur, _TREEDEF):
+        return _pytreedef_synthetic(cur, cur_at, entry)
+    if isinstance(cur, Format):
+        return _rime.StatedNode(_NK.FORMAT, b"", [(cur.layout, f"{cur_at}.layout", entry),
+                                                 (cur.sharding, f"{cur_at}.sharding", entry)])
+    if cur is Layout.AUTO:
+        return _rime.StatedLeaf(_NK.LAYOUT_AUTO, b"")
+    if isinstance(cur, jax.Device):
+        here = cur.client.local_devices() if _HERE.get() else []
+        name = f"here {here.index(cur)}" if cur in here else cur.id
+        return _rime.StatedLeaf(_NK.DEVICE, f"{cur.platform}\0{name}\0{cur.device_kind}".encode())
+    if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
+        [device] = cur.device_set
+        return _rime.StatedNode(_NK.DEVICE_SHARDING, str(cur.memory_kind).encode(), [(device, cur_at, entry)])
+    t_cur = type(cur)
+    if t_cur.__module__.partition(".")[0] in ("jax", "jaxlib"):
+        slots = [slot for held in t_cur.__mro__ for slot in getattr(held, "__slots__", ())
+                 if slot not in ("__weakref__", "__dict__")]
+        names = [*slots, *vars(cur)] if hasattr(cur, "__dict__") else slots
+        if names:
+            unset = [name for name in names if not hasattr(cur, name)]
+            if unset:
+                raise Unestablished(f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} leaves "
+                                    f"{', '.join(sorted(unset))} unset, which has no form an identity can "
+                                    "state")
+            return _rime.StatedNode(_NK.OBJECT, b"", [
+                (t_cur, cur_at, entry),
+                *(_named_field(oname.encode(), getattr(cur, oname), f"{cur_at}.{oname}", entry, cur_at)
+                  for oname in sorted(names)),
+            ], interned=True)
+    if (conv := _converter(cur)) is not None:
+        conv_fn, takes_self, takes_field = conv
+        return _rime.StatedNode(_NK.CONVERTER, bytes([int(takes_self), int(takes_field)]),
+                                [(conv_fn, f"{cur_at}'s converter", entry)])
+    if _stateless(cur):
+        return _rime.StatedNode(_NK.STATELESS, b"", [(t_cur, f"{cur_at} (its type)", entry)])
+    raise Unestablished(f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} has no form an identity can "
+                        "state")
+
+
+def _walk(known: Mapping[int, JSON], *, unordered: bool = False) -> _rime.StatedWalk:
+    """Rime's walk of a value under this module's policy (`_ask`, `_record_fields`), `known` stating the
+    objects its keys are the identities of."""
+    return _rime.StatedWalk(_ask, _record_fields, known, Unestablished, unordered=unordered)
 
 
 def config_key(
@@ -1029,18 +728,17 @@ def config_key(
     with non-portable unordered cyclic ties."""
     token = _INSTALLED.set(installed)
     try:
-        return _CanonWalker(known, installed, unordered=True).walk_config_key(domain, value, at)
+        return _walk(known, unordered=True).config_key(domain, value, at, _EMPTY_ENTRY)
     finally:
         _INSTALLED.reset(token)
 
 
 def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *,
                       installed: bool = False) -> tuple[str, dict[str, int]]:
-    """Canonicalizes `value` in Rust `CanonSession` (`O(V + E + B)`) and returns
-    `(versioned_digest, stats)` without materializing an expanded JSON tree."""
+    """`value`'s versioned digest and the statistics of its canonicalization (`rime.StatedWalk`)."""
     token = _INSTALLED.set(installed)
     try:
-        return _canon_walk(value, at, known, installed=installed)
+        return _walk(known).digest(value, at, _EMPTY_ENTRY)
     finally:
         _INSTALLED.reset(token)
 
@@ -1048,7 +746,10 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
            own: bool = True, here: bool = False) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rime (`rime.CanonSession`); with `own` False, a value
+    holds an equal value iterated alike, computed in `O(V + E + B)` via Rime (`rime.StatedWalk`): a mapping's
+    and a set's members in the order they iterate, which code reading them traces in (a set of strings
+    iterates as its process's hash seed orders it, so two seeds may state it, and trace from it, apart); a
+    config key (`config_key`) states them in no order. With `own` False, a value
     that holds a user's own code has none (`Unestablished`), nor one that holds an array on a device (a
     program closing over a model's weights, which naming it would read whole); with `here`, a device of this
     process's is stated by its place among them, so each process of a run states alike what it does on its
