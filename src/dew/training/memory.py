@@ -47,7 +47,7 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
 from dew.mesh import LogicalAxes, batch_axes, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
-from dew.nn.backbones.layer_names import StoredRow, group_layers, stored_layers
+from dew.nn.backbones.layer_names import LAYERS, StoredRow, group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
 from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
@@ -446,19 +446,33 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
 def exchanges_experts[LossT, EffectsT](objective: Objective[LossT, EffectsT], variables: Variables,
                                        mesh: Mesh | AbstractMesh) -> bool:
     """Whether a step of `objective` over `variables` exchanges experts' rows on `mesh`: a bank of its (its
-    experts' dimension past its stack's, `_expert_dimension`) whose experts the rules split over axes of
-    more than one device, which its mixture's dispatch exchanges them over (`expert_routes.exchange_axes`,
-    as `exchanged_banks` reads a layer's). Read off the stored leaves' declared axes and shapes, tracing
-    nothing: a step compiled ahead reads its options where a process traces no program
-    (`telemetry.compiles.ExecutableOnly`)."""
+    experts' dimension past its stack's, `_expert_dimension`, a stored run's layer read as its first layer,
+    `_first_layer`) whose experts the rules split over axes of more than one device, which its mixture's
+    dispatch exchanges them over (`expert_routes.exchange_axes`, as `exchanged_banks` reads a layer's). Read
+    off the stored leaves' names, declared axes and shapes, tracing nothing: a step compiled ahead reads its
+    options where a process traces no program (`telemetry.compiles.ExecutableOnly`)."""
     with objective.boxes():
         for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]:
-            axes = declared_axes(path, leaf.ndim)
+            layer, stacked = _first_layer(path)
+            axes = declared_axes(layer, leaf.ndim - stacked)
             at = None if axes is None else _expert_dimension(axes)
-            if at is not None and exchange_axes(declared_dispatch(path), leaf.shape[at],
-                                                expert_axes(leaf.shape[at], mesh), mesh):
+            experts = None if at is None else leaf.shape[stacked + at]
+            if experts is not None and exchange_axes(declared_dispatch(layer), experts,
+                                                     expert_axes(experts, mesh), mesh):
                 return True
     return False
+
+
+def _first_layer(path: tuple) -> tuple[tuple, int]:
+    """A stored leaf's path as its first layer's, and the leading dimensions that stack its layers: a run held
+    as one array under the run's name (`layers_3_7`, `group_layers`, a scanned or banked store's) stacks them
+    over one; any other leaf none (a stage-local run's, whose stacked dimensions `declared_axes` names none
+    of)."""
+    for index, entry in enumerate(path):
+        layers = isinstance(entry, jax.tree_util.DictKey) and group_layers(str(entry.key))
+        if layers and len(layers) > 1:
+            return (*path[:index], jax.tree_util.DictKey(f"{LAYERS}{layers.start}"), *path[index + 1:]), 1
+    return path, 0
 
 
 def device_tokens[LossT, EffectsT](objective: Objective[LossT, EffectsT], batch: Batch, shards: int) -> float:
