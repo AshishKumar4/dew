@@ -425,15 +425,16 @@ def test_a_blocks_mixed_verify_and_prompts_compute_as_their_separate_calls_do(ki
 
 FUSED = {
     "gated delta net": {"class": "gated_delta_net", "fields": {
-        "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 128,
+        "linear_num_key_heads": 1, "linear_num_value_heads": 2, "linear_key_head_dim": 128,
         "linear_value_head_dim": 128}},
     "kimi delta attention": {"class": "kimi_delta_attention", "fields": {
         "linear_num_heads": 2, "linear_head_dim": 128, "linear_conv_kernel_dim": 4}},
-    "mamba2": {"class": "mamba2", "fields": {"num_heads": 4, "head_dim": 64, "state_size": 128,
+    "mamba2": {"class": "mamba2", "fields": {"num_heads": 2, "head_dim": 64, "state_size": 128,
                                              "n_groups": 1, "chunk_size": 4}},
 }
 """Each recurrent kind whose decode token one kernel takes whole, its conv, gates and update (and its gated
-norm), at the heads' widths that kernel runs."""
+norm), at the heads' widths that kernel runs and as few of them as it shares a key between: interpreted, its
+launches are nearly all the test's time."""
 
 
 @attending("reference")
@@ -453,7 +454,8 @@ def test_a_mixed_calls_decoding_rows_run_the_token_kernel_their_own_decode_call_
 
     from dew.nn.kernels import generation
 
-    model = recurrent(kind).clone(mixer=FUSED[kind])
+    # One layer: the kernel and the state it writes are a layer's own.
+    model = recurrent(kind).clone(mixer=FUSED[kind], num_layers=1)
     mixed, separate = ((mixed_state_step, separate_state_steps) if fed == 1
                        else (mixed_block_step, separate_block_steps))
     draw = state_draw(model, *(() if fed == 1 else (fed,)))
