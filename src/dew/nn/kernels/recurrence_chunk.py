@@ -556,9 +556,9 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                 launch = functools.partial(_tpu_unrated_launch, scale=scale, chunk_size=chunk_size,
                                            work=work, apart=apart)
             else:
-                launch = functools.partial(_portable, hooks, chunk_size, scale=scale, dtype=work, own=own_weight,
-                                           correction=correction, across=across, erase_left=erase_left,
-                                           readout_stride=stride if strided else 1)
+                launch = functools.partial(_portable, hooks, chunk_size, scale=scale, dtype=work,
+                                           own=own_weight, correction=correction, across=across,
+                                           erase_left=erase_left, readout_stride=stride if strided else 1)
             values = own if kernel == 'mosaic_gpu' else wide
             out, final = _turned_or_plain(launch, query[:, reading] if strided else query, key, values,
                                           g, beta, state, skip if on_template else None, turn,
