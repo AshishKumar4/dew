@@ -2210,11 +2210,17 @@ def mixed_positions(index: jax.Array, admitted: Admitted, valid) -> jax.Array:
 
 def mixed_counts(index: jax.Array, admitted: Admitted, positions: jax.Array) -> jax.Array:
     """Each row's count of real tokens `[rows]` after a mixed call whose tokens sit at `positions` `[groups,
-    tokens]` (`mixed_positions`): a decoding row's its real tokens more, an admitted row's its start and its
-    prompt's real tokens, a padding piece's (its slot past its group's rows) dropped."""
+    tokens]` (`mixed_positions`): a decoding row's its real tokens more, an admitted row's the furthest its
+    pieces reach, each its start and its real tokens, a padding piece's (its slot past its group's rows)
+    dropped."""
     layout = AdmittedRows.of(admitted, index.shape[0], positions.shape[1])
     live, prompt = (jnp.sum(side >= 0, axis=1, dtype=jnp.int32) for side in layout.apart(positions))
-    return layout.seated(index + live, admitted.cursors + prompt)
+
+    def reached(counts: jax.Array, slots: jax.Array, ends: jax.Array) -> jax.Array:
+        furthest = jnp.full_like(counts, -1).at[slots].max(ends, mode="drop")
+        return jnp.where(furthest < 0, counts, furthest)
+
+    return layout.slots.apart(reached, index + live, (admitted.cursors + prompt).astype(index.dtype))
 
 
 @dataclasses.dataclass(frozen=True)

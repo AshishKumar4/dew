@@ -13,6 +13,7 @@ import itertools
 import math
 import operator
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from typing import NamedTuple
 
 import numpy as np
 from flax import linen as nn
@@ -39,6 +40,15 @@ LEAST_PIECE = 64
 
 type Step = tuple[AdmittedSize | None, Held]
 """A step a server compiles: the admission it takes, None for a decoding one, and what it reads and runs."""
+
+
+class Costs(NamedTuple):
+    """The seconds an iteration takes (`Padding.costs`): `drawing` alone, `start` more where it reads any
+    prompt, and each `token` of a prompt it runs, padding among them."""
+
+    drawing: float
+    start: float
+    token: float
 
 
 @dataclasses.dataclass
@@ -87,21 +97,12 @@ class Padding:
         del self.spent[chosen]
         return chosen
 
-    def waits(self, waiting: int, tokens: int, width: int, iterations: int) -> Callable[[int, int], float]:
-        """The seconds the `waiting` prompts, at most `tokens` left to read of each and `width` as a step pads
-        them, wait between them where a step reads a count of rows, each padded to a width: called with both.
-        Each waits for its first token until its step ends, and for its last through what every step takes
-        past a draw, its padding read too, and an iteration more for each step before its own, whose draw it
-        missed. Read all in one step every prompt waits for the last one's tokens; one a step, most miss the
-        draws of many. The rows drawing beside them draw at every step.
-
-        A step takes what an iteration that only draws does, of the `iterations` a call of those runs, its
-        rows' tokens, and what any step that reads some takes at all, by the least seconds each has run for
-        (`took`): the line through the steps timed of the most tokens and the fewest, each past the longest
-        that only draws over no more rows and slots than it, as a larger one's seconds say nothing of it, or
-        from no tokens at none where that one takes less. Until two such steps have been timed an iteration is
-        taken to last as long as one prompt's tokens do: the best count at that has them wait less than a
-        third longer than the best there is, for an iteration of between a half and three times as long."""
+    def costs(self, width: int, iterations: int) -> Costs:
+        """What a step takes, by the least seconds each has run for (`took`), an iteration that only draws
+        one of the `iterations` a call of those runs: the line through the steps timed of the most tokens
+        and the fewest, each past the longest that only draws over no more rows and slots than it, as a
+        larger one's seconds say nothing of it, or from no tokens at none where that one takes less. Until
+        two such steps have been timed an iteration is taken to last as long as `width` tokens do."""
         draws = [(held, seconds / iterations) for (size, held), seconds in self.took.items() if size is None]
         timed = []
         for (size, held), seconds in self.took.items():
@@ -113,7 +114,18 @@ class Padding:
         token = beside / read
         if least < read:
             token = min(token, max(beside - sooner, 0.0) / (read - least))
-        start = beside - token * read
+        return Costs(drawing, beside - token * read, token)
+
+    def waits(self, waiting: int, tokens: int, width: int, iterations: int) -> Callable[[int, int], float]:
+        """The seconds the `waiting` prompts, at most `tokens` left to read of each and `width` as a step pads
+        them, wait between them where a step reads a count of rows, each padded to a width: called with both.
+        Each waits for its first token until its step ends, and for its last through what every step takes
+        past a draw, its padding read too, and an iteration more for each step before its own, whose draw it
+        missed. Read all in one step every prompt waits for the last one's tokens; one a step, most miss the
+        draws of many. The rows drawing beside them draw at every step. A step takes what `costs` says; with
+        nothing timed, the best count at an iteration as long as one prompt's tokens has them wait less than a
+        third longer than the best there is, for one of between a half and three times as long."""
+        drawing, start, token = self.costs(width, iterations)
 
         def waited(rows: int, padded: int) -> float:
             steps, pieces = -(-waiting // rows), -(-tokens // padded)
@@ -123,6 +135,34 @@ class Padding:
             return behind * (drawing + past) + (behind - waiting) * drawing + steps * pieces * waiting * past
 
         return waited
+
+    def lost(self, ends: Sequence[Sequence[int]], drawing: int, width: int, iterations: int
+             ) -> Callable[[int, int], float]:
+        """What prompts laid in lanes (`StepSizes.lane`) lose between them and the `drawing` rows beside
+        them, in seconds, where a step reads a count of lanes a group, each of a width: called with both.
+        `ends` counts each group's lanes up to each of its prompts' last, the oldest first.
+
+        A prompt waits until the step that holds its last lane ends: steps of that count, and one of the least
+        power of two that holds what they leave. A row that draws draws at every step, so it loses each step's
+        own start and the time its empty lanes take: the prompts' tokens cost it as much however they are
+        laid. So beside many rows a prompt of five lanes goes in a step of four and one in the next; alone it
+        goes in a step of eight, three of them empty."""
+        costs, last = self.costs(width, iterations), [np.asarray(group) for group in ends]
+        waiting = max(int(group[-1]) for group in last)
+
+        def lose(lanes: int, padded: int) -> float:
+            def step(count: int) -> float:
+                return costs.drawing + costs.start + count * padded * costs.token
+
+            whole = max(1, waiting // lanes)
+            left = max(0, waiting - whole * lanes)
+            least = 1 << (left - 1).bit_length() if left else 0
+            waits = sum(float(np.where(group <= whole * lanes, -(-group // lanes) * step(lanes),
+                                       whole * step(lanes) + step(least)).sum()) for group in last)
+            empty = max(0, lanes - waiting) + least - left
+            return waits + drawing * ((whole + bool(left)) * costs.start + empty * padded * costs.token)
+
+        return lose
 
 
 def soonest(counts: Collection[int], width: int, waits: Callable[[int, int], float]) -> int:
@@ -166,6 +206,10 @@ class StepSizes:
     spreads: bool = False
     """Whether a step takes no more of the prompts that wait than have them all wait least
     (`Server._spread`), as where the caller names no admission; else as many as wait, `share` at most."""
+    lane: int | None = None
+    """The tokens of each piece a step lays its prompts in end to end, the oldest prompt first, as many
+    pieces of one as it takes and the rest the next step's (`Server._laned`), so its rows are pieces, none
+    padded but a prompt's last; None where a row is a prompt, each padded to the longest one's width."""
 
     @property
     def whole(self) -> Held:
@@ -339,6 +383,8 @@ class StepSizes:
         """What sizes the step that prefills each of `spans`, a prompt's tokens `(start, end)` a row and the
         most a piece of it holds (0 for no bound), which it is padded to where that is short of its bucket;
         and pieces that go on from those, up to the token `through`, where one is given."""
+        if self.lane is not None:
+            return Piece(self.lane if spans else 0)
         width = max((min(shape_bucket(end - start, LEAST_PIECE), self.capacity,
                          most if end - start <= most else self.capacity) for start, end, most in spans),
                     default=0)
@@ -349,9 +395,26 @@ class StepSizes:
             return Piece(width, width)
         return Piece(width, self.apart_slots(max(through, *(end for _, end, _ in spans))), continues=True)
 
+    def lanes(self, tokens: int) -> int:
+        """The lanes `tokens` of a prompt fill (`lane`)."""
+        assert self.lane is not None, "prompts laid in lanes"
+        return -(-tokens // self.lane)
+
+    def laned(self, lanes: int, *, counted: bool) -> AdmittedSize:
+        """The admission of `lanes` lanes a group."""
+        width = self.lane if lanes and self.lane is not None else 0
+        return AdmittedSize(lanes, Piece(width), (), counted=counted, alone=False)
+
+    def lane_counts(self, lanes: int) -> list[int]:
+        """The counts of lanes a group's share of a step may take where `lanes` wait, the most first: each
+        power of two up to the least that holds them, so a server compiles a handful of steps."""
+        return [1 << power for power in range((lanes - 1).bit_length(), -1, -1)]
+
     def waiting(self, pieces: Sequence[NextPiece], waits: Callable[[int, int], float] | None) -> Waiting:
         """What a program takes to prefill `pieces`, the next of their prompts, and what they wait between
-        them for it (`stand_in`)."""
+        them for it (`stand_in`): any that takes a lane, where they lie in lanes."""
+        if self.lane is not None:
+            return Waiting(self.lane, self.lane, Piece(self.lane), ending=True, waits=waits)
         spans = [(piece.start, piece.end, piece.most) for piece in pieces]
         return Waiting(max(piece.end - piece.start for piece in pieces),
                        max(piece.least - piece.start for piece in pieces),

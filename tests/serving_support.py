@@ -122,6 +122,7 @@ def flow_task(kind: str) -> TextGeneration:
     plain, looped = decoder().clone(max_seq_len=128, num_layers=2), {"loop": Loop(3, step_norm=False)}
     models = {
         "hybrid": hybrid_model, "thin hybrid": lambda: hybrid_model(delta_net=THIN_DELTA_NET),
+        "hybrid bf16": lambda: hybrid_model().clone(dtype="bfloat16"),
         "depths": lambda: plain.clone(num_nextn_predict_layers=2),
         "hybrid depths": lambda: hybrid_model().clone(num_nextn_predict_layers=1),
         "drafter": lambda: longrope_drafter().clone(rope_scaling=None),

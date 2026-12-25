@@ -76,6 +76,12 @@ LAUNCHED = ((tuple(1 + at * 5 % 11 for at in range(40)), 2),
 """Requests of a few tokens each, for a flow that runs each launch's meaning, and one whose prompt fills more
 than a tile of the launch's queries (`kv_cache.WorkList`)."""
 
+LANES = tuple((tuple(1 + at * 5 % 11 for at in range(length)), budget)
+              for length, budget in ((100, 3), (70, 4), (3, 5), (66, 2), (120, 3)))
+"""Prompts of a lane or two (`StepSizes.lane`), each the first tokens of the longest."""
+IN_LANES = {"admission": None, "capacity": 128}
+"""A server that chooses what a step takes, so its prompts lie in lanes."""
+
 
 def states(first: tuple[int, ...], *flips: tuple[int, ...]) -> tuple:
     """Rounds of one request each: `first`, then it with each of `flips`' places changed."""
@@ -143,6 +149,16 @@ FLOWS = {
     # Each device's launch over its group's rows and pieces, its heads and the pages they lie in (row 20132).
     "tensor, launched": Flow("wide", (LAUNCHED,), {"cache": unshared(32)}, mesh="tensor", slots=4,
                              admission=4, target="sm90"),
+    # Prompts of unlike lengths laid end to end, two lanes of one in a step, over whole rows and over pages,
+    # whose prompts name the pages one before them writes in that step; and in each of two groups (row 20219).
+    "lanes, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, target="sm90"),
+    "lanes over pages, launched": Flow("wide", (LANES,), {"cache": PagedKV(
+        page_size=16, pages=40, prefix_cache=True), **IN_LANES}, hits=224, target="sm90"),
+    "lanes in groups, launched": Flow("wide", (LANES,), {"cache": DenseKV(), **IN_LANES}, mesh="groups",
+                                      target="sm90"),
+    # Rows whose recurrent state a prompt's later piece reads as its earlier one leaves it: none in lanes.
+    "recurrent, unlike, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
+                                        target="sm90"),
     # Pieces of fewer tokens than the heads over a key head, on the vector kernels an fp32 step takes.
     "short pieces, launched": Flow("wide fp32", (LAUNCHED[1:4],), {"cache": DenseKV(), "chunk": 2}, slots=2,
                                    target="sm90"),
@@ -220,10 +236,11 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     the pages. A prompt that parts from the ones before it short of a state leaves its own there, and those
     that share as much wait for it: only the first two after one system prompt compute it. A step runs its
     rows' blocks and its prompts' pieces in one forward, over one group of rows or several (row 19415), and
-    pieces that end no prompt beside no row that draws run no block. A row whose budget's last token would
-    land past its pages writes no slot past them, and one preempted seats again holding its last draw unfed,
-    its key, history and grammar where they were; a slot is charged for each token a step feeds, not for each
-    draw. A state goes with its prefix's deepest page alone, the later booking's where two prompts leave one
+    pieces that end no prompt beside no row that draws run no block; prompts of unlike lengths lie end to end
+    in it, one that does not fit going on in the next. A row whose budget's last token would land past its
+    pages writes no slot past them, and one preempted seats again holding its last draw unfed, its key,
+    history and grammar where they were; a slot is charged for each token a step feeds, not for each draw. A
+    state goes with its prefix's deepest page alone, the later booking's where two prompts leave one
     together; a store of one entry evicts it or sends it to the host's tier, which reads nothing back without
     its pages."""
     flow = FLOWS[name]
@@ -231,6 +248,7 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     if "weights" not in name and flow.kind not in ("biased", "sunk depths") and not flow.apart:
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
+    assert (server.sizes.lane is not None) == name.startswith("lanes")
     if name.startswith("offloaded"):
         pooled = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
                   if leaf_name(path) in POOLED]
