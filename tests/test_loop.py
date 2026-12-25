@@ -695,8 +695,16 @@ def _typed(params) -> collections.Counter:
     return collections.Counter((leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(params))
 
 
-@pytest.mark.parametrize("name", COUNTS)
-def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
+COUNTED_CASES = [pytest.param(name, remat, count, id=name if count is None else f"{name}, {count} of them"
+                              + (", recomputed" if remat else ""))
+                 for name, by_remat in COUNTS.items() for remat, counts in by_remat.items()
+                 for count in counts or (None,)]
+"""Each loop of `COUNTS` at each of its counts, its passes recomputed or not, a case of its own: a loop held
+to no count its program's structure alone."""
+
+
+@pytest.mark.parametrize(("name", "remat", "count"), COUNTED_CASES)
+def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, remat, count):
     """One program of a count of passes given per call, up to its loop's own, computes what a loop of that
     many does at each count: its logits, exits, gates, which passes ran, and the gradients its cut leaves; a
     first pass's exit scored alone run once after the passes and skipped at a count of one, its passes
@@ -706,29 +714,28 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
     passes run under a scan that differentiates nothing, its window's hand their carry on (`loop_window`,
     rows 16817, 17108), and a recomputed pass's spans run their sub-blocks forward once under the gradient,
     as alone."""
-    for remat, counts in COUNTS[name].items():
-        capped, counted = _capped(name, remat=remat)
-        plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
-        tree, *rest = plain(0)
-        # Traced as check 1's run below traces it, so that run reads this trace again.
-        program = jax.jit(counted).trace(tree, *rest, jnp.int32(2)).jaxpr.jaxpr
-        coda = _typed({layer: leaves for layer, leaves in tree["params"].items()
-                       if capped.loop.exits == (0,) and capped.num_layers - 1 in (group_layers(layer) or ())})
-        filled = _filled(program, tree["params"])
-        assert not filled - coda, (filled, coda)
-        if capped.loop.backprop_steps is not None:
-            assert any(map(_handing_on, _skips(program))) and sum(map(_runs_nothing, _skips(program))) >= 2
-        if name == STREAMED:
-            forward = jax.make_jaxpr(functools.partial(capped.apply, train=True, mutable=["exits"]))(
-                tree, rest[0], loop_passes=jnp.int32(2))
-            ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
-                            for each in (forward.jaxpr, program))
-            assert ran and stepped == ran, (ran, stepped)
-        for count in counts:
-            assert_as_exact(counted, dew_path(_looped(name, count)),
-                            lambda seed, plain=plain, count=count: (*plain(seed), jnp.int32(count)),
-                            f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
-                            seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
+    capped, counted = _capped(name, remat=remat)
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
+    tree, *rest = plain(0)
+    # Traced as check 1's run below traces it, so that run reads this trace again.
+    program = jax.jit(counted).trace(tree, *rest, jnp.int32(2)).jaxpr.jaxpr
+    coda = _typed({layer: leaves for layer, leaves in tree["params"].items()
+                   if capped.loop.exits == (0,) and capped.num_layers - 1 in (group_layers(layer) or ())})
+    filled = _filled(program, tree["params"])
+    assert not filled - coda, (filled, coda)
+    if capped.loop.backprop_steps is not None:
+        assert any(map(_handing_on, _skips(program))) and sum(map(_runs_nothing, _skips(program))) >= 2
+    if name == STREAMED:
+        forward = jax.make_jaxpr(functools.partial(capped.apply, train=True, mutable=["exits"]))(
+            tree, rest[0], loop_passes=jnp.int32(2))
+        ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
+                        for each in (forward.jaxpr, program))
+        assert ran and stepped == ran, (ran, stepped)
+    if count is not None:
+        assert_as_exact(counted, dew_path(_looped(name, count)),
+                        lambda seed: (*plain(seed), jnp.int32(count)),
+                        f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
+                        seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
 
 
 @pytest.mark.parametrize("name", ["a block, its last two passes trained", FIRST_EXIT, READS_CUT])
