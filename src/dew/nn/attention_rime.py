@@ -264,6 +264,12 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
+    # The output's cotangent in the call's dtype, as the launches take it (their dO): a 16-bit call's
+    # reaches the launch's f32 output through the call's cast to its dtype (`rime_attention`'s). A gated
+    # call's stays f32: its pullback through the gate (`dO_eff`, in `dout`'s dtype) would round past check 1
+    # in a 16-bit one, so Rime's plan admits its reverse only where its launches take an f32 dO.
+    if statics.gate is None:
+        dout = dout.astype(prologued.dtype)
     given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),

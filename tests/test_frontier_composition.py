@@ -433,11 +433,15 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     """A bf16 decoder of one QSA attention layer that keeps 71 windows a query, 72 runs with the query's own,
     more than a GPU walk holds in registers: its training step lowered for an H100 packs its selection's
     keys as bits with no runs (`selected_bits`; no bitwise-or scatter of runs into words, row 16707) and
-    hands its attention kernels those bits as it writes them (`bits_words`, `KeyBits.bounded`: no pad or
+    hands its attention kernels those bits as it writes them (`key_words`, `KeyBits.bounded`: no pad or
     clip of them between), a word to 32 keys of each query, never runs' bounds, which a walk would stream
-    from memory every step, forward and back (row 16618)."""
-    from dew.nn.attention_masks import bits_words
+    from memory every step, forward and back (row 16618). Compiled, the step runs Rime's attention kernels
+    forward, delta and back, each its ABI's operands: a word past the keys, and an f32 cotangent of a bf16
+    call's output, each failed it, and XLA inlined each launch's composite (a 32K-key B300 step's attention
+    looped over its key blocks in XLA's fusions)."""
+    from dew.nn.attention_masks import key_words
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
+    from dew.nn.kernels.templates import assembled
     from dew.training import MeshSpec
 
     keys = 256
@@ -445,7 +449,9 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     attention = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": selecting}}}
     model = CausalTransformer(**{**SHAPE, "max_seq_len": keys, "dtype": "bfloat16"}, num_layers=1,
                               layer_types=("full_attention",), kinds=attention)
-    lowered = lowered_step(model, "sm90", 1, MeshSpec(), keys)
+    with _stepping(model, "sm90", 1, MeshSpec(), keys) as (step, operands):
+        lowered = jax.jit(step).trace(*operands).lower()
+        compiled = lowered.compile()
 
     def ored(operation):
         # A scatter of unsigned words whose update ors each into its place.
@@ -456,13 +462,13 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
 
     assert ("ui32", True) not in read_operations(lowered, ored), read_operations(lowered, ored)
     # Rime's attention launches, forward and back (`rime.attention`'s directions), each reading the keys'
-    # bits, `[B, W, Q]` words of 32 keys over every key and one past (`attention_masks.bits_words`), and none
-    # the runs' bounds.
+    # bits, `[B, W, Q]` words of 32 keys over every key (`attention_masks.key_words`), and none the runs'
+    # bounds.
     attending = [call for call in kernel_calls(lowered) if call.kind == "rime" and call.name == "attention"]
     forward, backward = ([call for call in attending if f'direction = "{direction}"' in call.config]
                          for direction in ("forward", "backward"))
     launches = forward + backward
-    bits = ((4, bits_words(keys), keys), "i32")
+    bits = ((4, key_words(keys), keys), "i32")
 
     def rewritten(operation):
         # A pass over a value of the bits' shape: a pad growing it, or an and narrowing it (`clipped_bits`).
@@ -479,6 +485,9 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     assert forward and backward and not unread and not bounded, ([call.name for call in launches], unread,
                                                                  bounded)
     assert not passes, passes
+    kernels = [binary.kernel for binary in assembled.binaries(compiled)]
+    assert all(any(name.startswith(f"rime_s4_attn_{direction}") for name in kernels)
+               for direction in ("fwd", "delta", "bwd")), kernels
 
 
 def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():
