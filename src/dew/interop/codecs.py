@@ -497,8 +497,11 @@ def _mxfp4_as_nvfp4(tensors: Mapping[str, Stored], name: str) -> NvFp4Parts | st
     out]` it decodes to (`SourceQuantization.as_nvfp4`); dense where it holds no experts (a 2-D weight's
     blocks) or its experts' group powers span past one tensor scale's reach (`mxfp4_tensor_powers`); of any
     depth (gpt-oss's 2880, which `NvFp4.of` holds to whole stages). For a load that reads no values (its
-    headers', `weights=False`), the parts' shapes and dtypes (`jax.ShapeDtypeStruct`), so it holds the tree a
-    load of values holds and its admission tells the banks it packs (`quantized_loads.refuse_unrounded`)."""
+    headers', `weights=False`), the parts' shapes and dtypes (`jax.ShapeDtypeStruct`), every expert bank
+    taken as packing: it reads no powers, so it holds the tree a load of values holds where each expert's
+    group powers fit one tensor scale, and packs a bank that load decodes dense where they do not (or its
+    scales hold the NaN byte 0xff); its admission (`quantized_loads.refuse_unrounded`) refuses on the same
+    reading (row 20187)."""
     blocks, scales = (unread.held(tensors[name + suffix]) for suffix in MXFP4_SUFFIXES)
     if len(blocks.shape) != 4:
         return "it holds no experts"
