@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 def verdict_rows(verdict: dict) -> dict[str, list[dict]]:
     """Main's CI `verdict`'s rows by test file, as its floor Python ran each file's groups or whole: no
     collection's, site's or variant's row, and none of a file the checkout no longer has or has changed since
-    the verdict's commit, whose rows observed tests it may no longer hold (`folded`, `cuts.ran`)."""
+    the verdict's commit, whose rows observed tests it may no longer hold (`folded_entries`)."""
     changed = set(subprocess.run(["git", "diff", "--name-only", verdict["sha"], "--", "tests"], check=True,
                                  capture_output=True, text=True).stdout.split())
     rows: dict[str, list[dict]] = {}
@@ -41,60 +41,12 @@ def verdict_rows(verdict: dict) -> dict[str, list[dict]]:
     return rows
 
 
-def folded_entries(record: dict[str, "Entry"], verdict: dict, target: float,
-                   rows: dict[str, list[dict]]) -> dict:
-    """The durations `record`'s entries with main's CI `verdict` folded in, its `rows` (`verdict_rows`): each
-    file whole (`folded`), each cold-timed test seen at its warm record where it has one, a cold run moving
-    no warm time (a test no warm run has timed takes its cold time as its warm one, which a warm run lowers),
-    each test's warm time lowered first to what its green runs take (fold.py's `lowered`, so the same verdict
-    folded again moves nothing), then its cold time and peak (fold.py's `entries`); each file's sites read
-    once for both."""
+def folded_entries(record: dict[str, "Entry"], target: float, rows: dict[str, list[dict]]) -> dict:
+    """The durations `record`'s entries with main's CI's `rows` (`verdict_rows`) folded in (fold.py's
+    `entries`), but those of a file the checkout no longer has."""
+    kept = {node: held for node, held in record.items() if Path(ci.grading.owning(node)).is_file()}
     marks = {name: ci.run_keys.sites(name) for name in rows}
-    warm = ci.fold.lowered(ci.session, {node: ci.session.warm_cold(held)[0] for node, held in record.items()},
-                           rows, marks, target)
-    # A green row that is no planning evidence (fold.py's `evidence`: reused, or run alone after a failure
-    # beside other tasks) and each test a row timed cold keep its record's time: they count for whether a
-    # file is whole, never as its time; a red row's raises, isolated or not, as `raised` takes them (review).
-    calm = {name: [{**row_, "tests": {node: warm[node] if node in warm and (
-        node in row_.get("cold", ()) or (row_["exitCode"] == 0 and not ci.fold.evidence(row_))) else seconds
-        for node, seconds in row_.get("tests", {}).items()}} for row_ in held] for name, held in rows.items()}
-    # Classify each file's complete green timing-bearing cut ONCE and share across warm and cold folds.
-    complete_by_file = {
-        name: ordered
-        for name, held in rows.items()
-        if (ordered := ci.cuts.complete_rows(held, require_tests=True)) is not None
-    }
-    warm_folded = ci.folded(warm, verdict, target, calm, marks, complete_by_file=complete_by_file)
-    return ci.fold.entries(
-        ci.session, record, warm_folded, rows, ci.grading.owning,
-        target=target, cuts=ci.cuts, complete_by_file=complete_by_file,
-    )
-
-
-def folded(record: dict[str, float], verdict: dict, target: float, rows: dict[str, list[dict]] | None = None,
-           marks: dict[str, dict] | None = None,
-           complete_by_file: dict[str, list[dict]] | None = None) -> dict[str, float]:
-    """The durations `record` with main's CI `verdict` (`armada verdict <sha> --json`) folded in, one test
-    file at a time, each whole, as its floor Python's rows ran it."""
-    read: dict[str, list[dict]] = ci.verdict_rows(verdict) if rows is None else rows
-    kept = {node: seconds for node, seconds in record.items() if Path(ci.grading.owning(node)).is_file()}
-    for name, held in read.items():
-        ordered = (
-            complete_by_file.get(name) if complete_by_file is not None
-            else ci.cuts.complete_rows(held, require_tests=True)
-        )
-        marked = marks[name] if marks is not None else ci.run_keys.sites(name)
-        if ordered is None:
-            kept.update(ci.fold.raised(ci.session, kept, held, marked))
-            continue
-        observed = {node: seconds for row_ in held for node, seconds in row_["tests"].items()}
-        own = {node: seconds for node, seconds in kept.items() if ci.grading.owning(node) == name
-               and ci.session.site_name(node, marked) not in marked}
-        took = sum(float(row_.get("seconds", 0.0)) for row_ in held)
-        if ci.cuts.stale(ci.session, own, observed, took, len(ordered), target):
-            kept = {node: seconds for node, seconds in kept.items() if node not in own}
-            kept.update({node: round(seconds, 3) for node, seconds in observed.items()})
-    return dict(sorted(kept.items()))
+    return ci.fold.entries(ci.session, ci.cuts, kept, rows, marks, ci.grading.owning, target)
 
 
 def coverage_items(target: float, timings: dict, scenarios: bool = False) -> list[str]:
@@ -148,8 +100,9 @@ def pythons(*, check: bool) -> int:
 
 
 BESIDE = "DEW_VERDICTS_BESIDE"
-"""The files of recent whole verdicts a slow test's machine is judged by (`paces`), as `slow`'s caller names
-them: a variable, never a flag, as a commit's ci.py from before it refuses one it lacks."""
+"""The files of recent whole verdicts a machine's pace is told by (`paced`), as the caller of `slow`,
+`durations` or `paces` names them: a variable, never a flag, as a commit's ci.py from before it refuses one it
+lacks."""
 FELT, PAIRS = 5.0, 20
 """The least seconds a test takes for its time to say its machine's pace, and the least such tests a class
 shares with another for its own to be known (`paces`)."""
@@ -187,9 +140,11 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
     `paces`; a reused row's, its green run's), as a slow machine makes no test slow: one of 95 s took 250 on
     one. A test past what a task may take (`planning.wall_budget`) is reported as it ran, whatever ran it.
     With `base` (main's durations record), only the tests it lacks: a new slow test.
-    A check-1 site's map task past the plan's bound on one (`cut_draws`: four
-    targets) is reported whatever the record holds (its test is recorded whole): its mark gives a task too
-    many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729: 1,366 s)."""
+    A check-1 site's task has the site's bound, `costs.site_most`, one that runs it whole too: the plan runs
+    a site so where that fits a task (row 20019: one of 280 to 370 s was slow again in every train). Its
+    map task past it is reported whatever the record holds (its test is recorded whole): its mark gives a
+    task too many units, which fewer a task (per_task, conditioning_per_task) bring within it (row 3729:
+    1,366 s)."""
     found, budget = [], ci.planning.wall_budget()
     for row_ in verdict["rows"]:
         drawn = ci.invocation.SITE.fullmatch(ci.parsed_row(row_["name"])[2]) if "name" in row_ else None
@@ -197,8 +152,8 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
         host = (row_.get("result_pointer") or {}).get("class") or row_.get("host")
         for test, ran in (row_.get("tests") or {}).items():
             seconds = ran / (paced or {}).get(host, 1.0)
-            most = target * ci.costs.SITE_TARGETS if mapped else target
-            if seconds <= most and ran > budget and not mapped:
+            most = ci.costs.site_most(target) if mapped or row_.get("inline") else target
+            if seconds <= most and ran > budget:
                 seconds, most = ran, budget
             if seconds <= most or (base is not None and test in base and not mapped):
                 continue
@@ -210,15 +165,35 @@ def slow(verdict: dict, target: float, base: dict[str, float] | None = None,
     return sorted(found, key=lambda item: (-item["seconds"], item["test"]))
 
 
+def paced(verdict: dict) -> dict[str, float]:
+    """The classes' `paces` by `verdict` and those `BESIDE` names."""
+    beside = os.environ.get(BESIDE, "").split()
+    return paces([verdict, *(json.loads(Path(each).read_text()) for each in beside)])
+
+
+def evened(verdict: dict, taking: Mapping[str, float]) -> dict:
+    """`verdict` with the seconds each row it ran took as the fastest class would have taken them (`taking`,
+    the classes' `paces`), and a row on a class of no known pace `unpaced`, no evidence of its tests'
+    (fold.py's `evidence`): a record that took them as they came flipped with the class a test last ran on,
+    119 s to 72 and back, and cut about a hundred files anew each fold. As it is where no pace is known."""
+    def even(row_: dict) -> dict:
+        if row_.get("cached") or not row_.get("tests"):
+            return row_
+        if (pace := taking.get(row_.get("host") or "")) is None:
+            return {**row_, "unpaced": True}
+        return {**row_, "seconds": row_.get("seconds", 0.0) / pace,
+                "tests": {test: seconds / pace for test, seconds in row_["tests"].items()}}
+    return {**verdict, "rows": [even(row_) for row_ in verdict["rows"]]} if taking else verdict
+
+
 def flagged(verdict: Path, new: Path | None) -> int:
     """`slow` on the verdict at `verdict` and this checkout's group target, each test a line of JSON; with
     `new` (a durations record), 1 where any test that record lacks passes the target. Its machines' paces are
     its own and `BESIDE`'s verdicts' (`paces`)."""
     target = json.loads(Path(".armada.json").read_text())["target"]
     base = json.loads(new.read_text()) if new is not None else None
-    graded, *beside = (json.loads(Path(each).read_text())
-                       for each in (verdict, *os.environ.get(BESIDE, "").split()))
-    found = ci.slow(graded, target, base, paces([graded, *beside]))
+    graded = json.loads(verdict.read_text())
+    found = ci.slow(graded, target, base, paced(graded))
     for item in found:
         print(json.dumps(item))
     return 1 if found and base is not None else 0

@@ -55,8 +55,8 @@ def supported(case: dict[str, str]) -> bool:
             called = PagedCase(heads=heads, kv_heads=kv_heads, head_dim=width, value_dim=width, dtype=dtype,
                                pool=dtype, page_size=PAGE, quantized=None, groups=1, head_shards=1,
                                softcap=CAP if case["hook"] == "softcap" else None, arithmetic=False,
-                               named="auto", rows=ROWS, queries=1, keys=CAPACITY,
-                               sinks=case["hook"] == "sinks")
+                               named="auto", rows=ROWS, queries=1, keys=CAPACITY, windowed=False,
+                               sinks=case["hook"] == "sinks", query_sinks=False, biased=False)
         if called is None or case["kernel"] not in KERNELS[_choice(case)]:
             return False
         try:
@@ -79,8 +79,7 @@ class _Paged(nn.Module):
             self.variable("cache", "written", lambda: True)
             return None
         store.write(key, value, jnp.broadcast_to(jnp.arange(CAPACITY), (rows, CAPACITY)))
-        kernel = store.paged_kernel(query, softcap=self.softcap, arithmetic=False, named="auto",
-                                    sinks=sinks is not None)
+        kernel = store.paged_kernel(query, softcap=self.softcap, arithmetic=False, named="auto", sinks=sinks)
         assert kernel is not None
         return store.decode(query, lengths, kernel, self.softcap, sinks=sinks)
 

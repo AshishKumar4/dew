@@ -410,8 +410,8 @@ class SafetensorsBanks(LayerBanks):
         calls it during execution.
 
         This works for single-device inference only. A mesh of more than one
-        device, host placement in `layout`, or a stack run unrolled (not under
-        `generation.chosen(layer_scan="scanned")`) raises ValueError before any
+        device, host placement in `layout`, or a stack run unrolled (under
+        `generation.chosen(layer_scan="plain")`) raises ValueError before any
         weight is loaded. The host callback needs the CPU backend beside the
         accelerator, so set
         `JAX_PLATFORMS=cuda,cpu` if you set platforms explicitly. Keep this
@@ -422,7 +422,7 @@ class SafetensorsBanks(LayerBanks):
             raise ValueError("disk streaming requires a single-device mesh")
         if any(not site.scanned for site in sites):
             raise ValueError("disk streaming reads a scanned stack's runs for bounded device prefetch; this "
-                             "one runs unrolled: stream it under generation.chosen(layer_scan='scanned')")
+                             "one runs unrolled (layer_scan='plain'): stream it naming no layer_scan")
         if any(sharding.memory_kind != "device" for sharding in jax.tree.leaves(placement)):
             raise ValueError(
                 "disk streaming uses its own bounded host cache; leave layout host placement empty")
@@ -604,13 +604,6 @@ def spread(tree: Mapping, rows=lambda leaf, count: [leaf[offset] for offset in r
                                is_leaf=lambda node: isinstance(node, tuple))
             spread_tree[f"layers_{index}"] = merge(spread_tree.get(f"layers_{index}", {}), row)
     return spread_tree
-
-
-def holds_banks(tree) -> bool:
-    """Whether `tree` holds a run's bank under the run's name (`layers_3_7`, `banked`) at any depth."""
-    return isinstance(tree, Mapping) and any(
-        (isinstance(value, Mapping) and len(group_layers(name) or ()) > 1) or holds_banks(value)
-        for name, value in tree.items())
 
 
 def banked(tree, sites, stack, release=None):

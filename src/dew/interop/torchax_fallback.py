@@ -56,7 +56,7 @@ from dew._cache import outside_pricing
 from dew._records import JSON, scoped
 from dew.batch import COORDINATES_FIELD, Variables
 from dew.distributed.placement import Layout
-from dew.interop import sources, verify
+from dew.interop import loop_release, sources, verify
 from dew.interop.decoder_parts import context_lengths
 from dew.interop.generation_config import read_generation_config
 from dew.interop.pickles import host_dtype, host_view
@@ -932,6 +932,18 @@ def refuse_quantized(config: Mapping[str, object]) -> None:
             f"tier 3 reads float weights only, and this source declares a "
             f"{method or 'quantization'} quantization_config; load the model's BF16 or FP32 "
             f"release, or drop fallback for a registered family whose codec Dew reads")
+
+
+def refuse_looped(config: Mapping[str, object], name: str) -> None:
+    """Refuse a release of a decoder looped by residual reads (its decoder's `loopres_config`,
+    `loop_release.stated`) before any weight is read: transformers' forward runs its decoder alone, one pass,
+    which tier 3 would serve in its place (row 19903), whether a load asked for it (`fallback='torchax'`) or
+    its family has no native decoder (`TorchRoute`)."""
+    if loop_release.stated(config) is not None:
+        raise ValueError(
+            f"{name} releases a decoder looped by residual reads ({loop_release.SECTION}), and transformers' "
+            "forward runs its decoder one pass; Dew runs the loop on its family's native decoder: load it "
+            "without fallback='torchax', a family Dew registers")
 
 
 def planned_axes(model: PreTrainedModel) -> tuple[tuple[str, LogicalAxes], ...]:
@@ -2134,6 +2146,7 @@ def load(source: sources.SourceReference, root: Path, *, dtype: str,
             f"{name_or_dir} has none; load a repo that ships config.json and its weights")
     config = json.loads((directory / "config.json").read_text())
     refuse_quantized(config)
+    refuse_looped(config, name_or_dir)
     try:
         import torch
         from torchax.interop import JittableModule, extract_all_buffers

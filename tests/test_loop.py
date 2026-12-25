@@ -695,8 +695,16 @@ def _typed(params) -> collections.Counter:
     return collections.Counter((leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(params))
 
 
-@pytest.mark.parametrize("name", COUNTS)
-def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
+COUNTED_CASES = [pytest.param(name, remat, count, id=name if count is None else f"{name}, {count} of them"
+                              + (", recomputed" if remat else ""))
+                 for name, by_remat in COUNTS.items() for remat, counts in by_remat.items()
+                 for count in counts or (None,)]
+"""Each loop of `COUNTS` at each of its counts, its passes recomputed or not, a case of its own: a loop held
+to no count its program's structure alone."""
+
+
+@pytest.mark.parametrize(("name", "remat", "count"), COUNTED_CASES)
+def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, remat, count):
     """One program of a count of passes given per call, up to its loop's own, computes what a loop of that
     many does at each count: its logits, exits, gates, which passes ran, and the gradients its cut leaves; a
     first pass's exit scored alone run once after the passes and skipped at a count of one, its passes
@@ -706,29 +714,28 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name):
     passes run under a scan that differentiates nothing, its window's hand their carry on (`loop_window`,
     rows 16817, 17108), and a recomputed pass's spans run their sub-blocks forward once under the gradient,
     as alone."""
-    for remat, counts in COUNTS[name].items():
-        capped, counted = _capped(name, remat=remat)
-        plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
-        tree, *rest = plain(0)
-        # Traced as check 1's run below traces it, so that run reads this trace again.
-        program = jax.jit(counted).trace(tree, *rest, jnp.int32(2)).jaxpr.jaxpr
-        coda = _typed({layer: leaves for layer, leaves in tree["params"].items()
-                       if capped.loop.exits == (0,) and capped.num_layers - 1 in (group_layers(layer) or ())})
-        filled = _filled(program, tree["params"])
-        assert not filled - coda, (filled, coda)
-        if capped.loop.backprop_steps is not None:
-            assert any(map(_handing_on, _skips(program))) and sum(map(_runs_nothing, _skips(program))) >= 2
-        if name == STREAMED:
-            forward = jax.make_jaxpr(functools.partial(capped.apply, train=True, mutable=["exits"]))(
-                tree, rest[0], loop_passes=jnp.int32(2))
-            ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
-                            for each in (forward.jaxpr, program))
-            assert ran and stepped == ran, (ran, stepped)
-        for count in counts:
-            assert_as_exact(counted, dew_path(_looped(name, count)),
-                            lambda seed, plain=plain, count=count: (*plain(seed), jnp.int32(count)),
-                            f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
-                            seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
+    capped, counted = _capped(name, remat=remat)
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
+    tree, *rest = plain(0)
+    # Traced as check 1's run below traces it, so that run reads this trace again.
+    program = jax.jit(counted).trace(tree, *rest, jnp.int32(2)).jaxpr.jaxpr
+    coda = _typed({layer: leaves for layer, leaves in tree["params"].items()
+                   if capped.loop.exits == (0,) and capped.num_layers - 1 in (group_layers(layer) or ())})
+    filled = _filled(program, tree["params"])
+    assert not filled - coda, (filled, coda)
+    if capped.loop.backprop_steps is not None:
+        assert any(map(_handing_on, _skips(program))) and sum(map(_runs_nothing, _skips(program))) >= 2
+    if name == STREAMED:
+        forward = jax.make_jaxpr(functools.partial(capped.apply, train=True, mutable=["exits"]))(
+            tree, rest[0], loop_passes=jnp.int32(2))
+        ran, stepped = (sum(_span_scan(eqn, reverse=False) for eqn in equations(each))
+                        for each in (forward.jaxpr, program))
+        assert ran and stepped == ran, (ran, stepped)
+    if count is not None:
+        assert_as_exact(counted, dew_path(_looped(name, count)),
+                        lambda seed: (*plain(seed), jnp.int32(count)),
+                        f"{count} of {COUNTED_CAP} passes per call, recomputed {remat}, over {name}",
+                        seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
 
 
 @pytest.mark.parametrize("name", ["a block, its last two passes trained", FIRST_EXIT, READS_CUT])
@@ -1424,32 +1431,41 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats():
     assert size(2, "plain") - size(1, "plain") > threes[False] / 4
 
 
-@attending("reference")
-def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_compute_them_apart():
-    """A training loop reading its residuals a sub-block at a time (`ResidualReads` of four layers, adapted
-    reads by time shifting the anchor), its block a 3:1 hybrid's period, its attention reading its own keys
-    or its prelude's (`kv_shared_layers`, row 19370: a publishing decoder traced every sub-block apart), runs
-    each pass's sub-blocks as one scan of the period (`looping._spans`): one more sub-block grows its program
-    by less than a tenth of what it grows traced apart, three quarters of the two sub-blocks' program (row
-    16551). Reading its prelude's, its logits and gradients are its
-    passes' traced apart (its own keys' are held in tests/test_contracts_loops.py's spans)."""
-    from test_residual_reads import moved_reads
-
+def _reading_hybrid(blocks: int, *, shared: bool, dtype="float32"):
+    """A 3:1 hybrid of `blocks` periods past its prelude's one (`HYBRID`), its loop's later passes reading
+    their residuals a sub-block of a period at a time (`ResidualReads` of four layers, adapted reads by time
+    shifting the anchor), its attention reading its own keys or, `shared`, its prelude's
+    (`kv_shared_layers`)."""
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
                           adapter_rank=2)
+    layers = 4 * (blocks + 1)
+    return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS, layer_types=HYBRID * (blocks + 1),
+                kv_shared_layers=tuple(range(7, layers, 4)) if shared else None,
+                loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
 
-    def model(blocks: int, *, shared: bool, dtype="float32"):
-        layers = 4 * (blocks + 1)
-        return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS, layer_types=HYBRID * (blocks + 1),
-                    kv_shared_layers=tuple(range(7, layers, 4)) if shared else None,
-                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
 
+@attending("reference")
+def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count():
+    """A training loop reading its residuals a sub-block at a time (`_reading_hybrid`), its attention reading
+    its own keys or its prelude's (row 19370: a publishing decoder traced every sub-block apart), runs each
+    pass's sub-blocks as one scan of the period (`looping._spans`): one more sub-block grows its program by
+    less than a tenth of what it grows traced apart, three quarters of the two sub-blocks' program (row
+    16551)."""
     for shared in (False, True):
-        two, three = (_step_size(model(blocks, shared=shared)) for blocks in (2, 3))
+        two, three = (_step_size(_reading_hybrid(blocks, shared=shared)) for blocks in (2, 3))
         # A sub-block traced apart grows the step by three quarters of its two sub-blocks' program: a tenth of
         # that is the bound.
         assert three - two < 3 * two / 40, (shared, two, three)
-    looped = model(2, shared=True)
+
+
+@attending("reference")
+def test_a_residual_read_passs_scanned_sub_blocks_compute_what_they_compute_traced_apart():
+    """A residual-read pass's sub-blocks run as one scan of their period (`_reading_hybrid`, its attention
+    reading its prelude's keys): its logits and gradients are its passes' traced apart (check 1; its own
+    keys' are held in tests/test_contracts_loops.py's spans)."""
+    from test_residual_reads import moved_reads
+
+    looped = _reading_hybrid(2, shared=True)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
     def draw(seed):
@@ -1458,7 +1474,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
 
     assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
                     "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
-                    truth_fn=_logits_and_gradients(model(2, shared=True, dtype=jnp.float64)))
+                    truth_fn=_logits_and_gradients(_reading_hybrid(2, shared=True, dtype=jnp.float64)))
 
 
 @pytest.mark.parametrize("rung, shared", [("full", False), ("saving", False), ("offloading", False),

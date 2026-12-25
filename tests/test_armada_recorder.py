@@ -3,6 +3,7 @@ record keys the file's row in the test cache (tools/armada/ci.py's `cache_key`):
 read, imported and started, for the process's whole life, and its children's."""
 
 import json
+import shutil
 import time
 
 import pytest
@@ -231,14 +232,21 @@ def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(c
 def test_each_start_needs_its_own_record_though_two_start_alike(ci, tmp_path, monkeypatch, cache_worker):
     """Two children a file starts alike are two starts, each owing a record: two that record themselves
     keep the file's key, and one that records itself beside one that starts with no site (-S), which no
-    recorder sees, leave the file without one, so an edit to what the second ran cannot reuse its row."""
+    recorder sees, leave the file without one, so an edit to what the second ran cannot reuse its row. A
+    tool that runs none of the checkout's code owes none, and a file with no test to run keeps its row by its
+    text."""
     plain = "    subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_two.py": "import subprocess, sys\ndef test_two():\n" + plain * 2,
         "test_twice.py": "import subprocess, sys\ndef test_twice():\n" + plain
                          + "    subprocess.run([sys.executable, '-S', 'src/other.py'], check=True)\n",
+        "test_tool.py": "import subprocess\ndef test_tool():\n    subprocess.run(['sleep', '0'])\n",
+        "test_none.py": "def helper():\n    return 1\n",
+        "test_away.py": "import pytest\n@pytest.mark.network\ndef test_away():\n    pass\n",
         "test_b.py": PASSING["test_b.py"]}, {"other.py": "print('other')\n"})
-    assert reused() == [True, False, True]
+    assert reused() == [True, False, True, True, True, True]
+    (tmp_path / "tests/test_none.py").write_text("def helper():\n    return 2\n")
+    assert reused() == [True, False, True, False, True, True]
 
 
 MODULE = """import functools
@@ -246,10 +254,12 @@ LIMIT = 3
 
 
 def scaled(x, by=2):
+    '''x by two.'''
     return x * by
 
 
 def unused(x):
+    '''Less one.'''
     return x - 1
 
 
@@ -269,11 +279,13 @@ def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_pat
     """A file's key covers the code its run executed, each function it ran and the top level of each module
     it imported (all but function bodies: its imports, constants, classes' attributes and methods'
     signatures, defaults and decorators), not a module's whole text: an edit to a function no run executed,
-    or one that only moves lines, reruns no file, and an edit to what a run executed reruns it alone, each
-    file of a task run in a process of its own (ci.py's `task`)."""
+    or one that only moves lines or rewords a docstring, reruns no file, and an edit to what a run executed
+    reruns it alone, each file of a task run in a process of its own (ci.py's `task`)."""
     edits = [
         ("a function no test ran",
-         ("def unused(x):\n    return x - 1", "def unused(x):\n    return x - 2"), [False, False]),
+         ("    return x - 1", "    return x - 2"), [False, False]),
+        ("the docstring of one no test ran", ("Less one.", "One less."), [False, False]),
+        ("the docstring of one a test ran", ("x by two.", "Twice x."), [False, False]),
         ("a function the first file ran", ("    return x * by", "    return by * x + 0"), [True, False]),
         ("a method the last file ran",
          ("        return side * side", "        return side ** 2"), [False, True]),
@@ -298,15 +310,14 @@ def test_an_edit_reruns_the_files_whose_run_executed_what_it_changed(ci, tmp_pat
 
 def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, monkeypatch, cache_worker):
     """What a run sees of a function it never entered is its input as the code it ran is: the function
-    value's docstring and kind (a generator's), its code object (`__code__`), the module's text it compiled
-    itself, and whether the module still compiles, which a body left out would hide."""
+    value's kind (a generator's), its code object (`__code__`), the module's text it compiled itself, and
+    whether the module still compiles, which a body left out would hide."""
     # The body's constant a string, which every Python keeps in co_consts (3.14 loads a small int inline).
     module = ('import sys\n# note\n\n\ndef unused(x):\n    """Less one."""\n    return x, \'one\'\n\n\n'
               'def counted(x):\n    yield x\n')
     # Order files so plain-import `syntax` runs before `exec` ever calls `loader.get_source('m')`.
     cases = [
         ("syntax", "pass", ("    return x, 'one'", "    return x, 'one'\n    break")),
-        ("doc", "assert m.unused.__doc__ == 'Less one.'", ('"""Less one."""', '"""Less two."""')),
         ("gen", "import inspect\n    assert inspect.isgeneratorfunction(m.counted)",
          ("    yield x", "    return x")),
         ("code", "assert 'one' in m.unused.__code__.co_consts",
@@ -322,10 +333,10 @@ def test_what_a_run_sees_of_code_it_never_entered_is_its_input(ci, tmp_path, mon
     # A valid edit inside an unused body misses `code` and `exec` but keeps plain-import `syntax` green,
     # proving `syntax` is not tainted by `exec`'s later explicit `get_source` read.
     (tmp_path / "src/m.py").write_text(module.replace("    return x, 'one'", "    return x, 'two'"))
-    assert reused() == [True, True, True, False, False]
+    assert reused() == [True, True, False, False]
     # A comment-only edit leaves bytecode/co_consts intact so only `exec`'s full-source read misses.
     (tmp_path / "src/m.py").write_text(module.replace("# note", "# edited"))
-    assert reused() == [True, True, True, True, False]
+    assert reused() == [True, True, True, False]
     (tmp_path / "src/m.py").write_text(module)
     assert reused() == [True] * len(cases)
     for idx, (name, _, (old, changed)) in enumerate(cases):
@@ -442,7 +453,8 @@ def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_pa
                                                                        cache_worker):
     """A child a test file starts that forks, as the suite's fork server does each worker, keeps the file its
     key, which holds what ran before the fork and in the forked child alike, though that child is killed. So
-    does one the test process spawns through multiprocessing, whose key holds what the child ran."""
+    does one the test process spawns through multiprocessing, whose key holds what the child ran, where Python
+    audits that start too, as 3.14 does."""
     forks = ("import os, signal, site, sys, sysconfig\n"
              "site.addsitedir(sysconfig.get_paths()['purelib'])\n"
              "sys.path.insert(0, 'src')\nimport m\nm.before()\npid = os.fork()\n"
@@ -452,7 +464,12 @@ def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_pa
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_forks.py": "import subprocess, sys\ndef test_forks():\n"
                          "    subprocess.run([sys.executable, 'tests/forks.py'], check=True)\n",
-        "test_spawns.py": ON_SRC + "import multiprocessing, m\ndef test_spawns():\n"
+        "test_spawns.py": ON_SRC + "import _posixsubprocess, multiprocessing, m\n"
+                          "started = _posixsubprocess.fork_exec\n"
+                          "def audited(args, programs, *rest):\n"
+                          "    sys.audit('_posixsubprocess.fork_exec', programs, args, None)\n"
+                          "    return started(args, programs, *rest)\n"
+                          "_posixsubprocess.fork_exec = audited\ndef test_spawns():\n"
                           "    child = multiprocessing.get_context('spawn').Process(target=m.after)\n"
                           "    child.start()\n    child.join()\n    assert child.exitcode == 0\n",
         "forks.py": forks}, {"m.py": module})
@@ -524,21 +541,26 @@ def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_
     """`dew._code.whole_digest` names the records Dew's caches look for (the rung cache's, a verified
     mapping's, a saved source's export) by every source file of the package, so a file that calls it runs
     again for any edit to Dew, which a cache hit may have hidden from it, but not for a release's version
-    (`dew._version`), which no code computes from: train 396 reused 1 of 2,279 rows for its version bump."""
-    import shutil
-
+    (`dew._version`), which no code computes from: train 396 reused 1 of 2,279 rows for its version bump. A
+    run that names its records itself (`DEW_CODE_ID`), as the suite's do, finds none another's code made, and
+    runs again for the code it ran alone."""
     package = tmp_path / "src" / "dew"
     shutil.copytree(REPO_ROOT / "src" / "dew", package, ignore=shutil.ignore_patterns("__pycache__"))
     (package / "_version.py").write_text('__version__ = "0.2.0"\n')
     (package / "spare.py").write_text("def spare():\n    return 1\n")
-    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
-        "test_digested.py": ON_SRC + "from dew._code import whole_digest\n"
-                                     "def test_digested():\n    assert whole_digest()\n"}, {})
+    files = {"test_digested.py": ON_SRC + "from dew._code import whole_digest\n"
+                                          "def test_digested():\n    assert whole_digest()\n"}
+    monkeypatch.delenv("DEW_CODE_ID", raising=False)
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, files, {})
     assert reused() == [True]
     (package / "_version.py").write_text('__version__ = "0.3.0"\n')
     assert reused() == [True]
     (package / "spare.py").write_text("def spare():\n    return 2\n")
     assert reused() == [False]
+    monkeypatch.setenv("DEW_CODE_ID", "a run's own")
+    ci.task("3.12", ["tests/test_digested.py"], "", tmp_path / "verdict.json", 600.0)
+    (package / "spare.py").write_text("def spare():\n    return 3\n")
+    assert reused() == [True]
 
 
 def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp_path):
@@ -598,6 +620,16 @@ def test_each_start_of_a_followed_child_owes_a_record_of_its_own(tmp_path, monke
     monkeypatch.setattr(followed, "over", ending)
     assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/late.py", "src/other.py",
                                                                     "src/worker.py"]
+    # uv's child is told by who launched uv: a child of what uv ran, itself with no recorder, is not it.
+    shutil.rmtree(children)
+    children.mkdir()
+    log.write_text(log.read_text().replace("start:followed", "start:launched"))
+    child(30, 29, "file\tsrc/deep.py", "closed\t1")
+    record = followed.recorded(log, {})["tests/a.py"]
+    assert record["depends"] is None and record["why"] == [
+        "0 child logs for 1 launches of one process", "1 child logs for 0 starts of one process"]
+    (children / "30.log").write_text((children / "30.log").read_text().replace("parent\t29", "launcher\t7"))
+    assert followed.recorded(log, {})["tests/a.py"]["depends"] == ["src/deep.py"]
 
 
 def test_read_only_mount_hardlink_ctime_bump_does_not_mark_fixture_written(tmp_path, monkeypatch):

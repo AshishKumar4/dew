@@ -5,6 +5,7 @@ import errno
 import json
 import multiprocessing
 import os
+import zlib
 from pathlib import Path
 
 import pytest
@@ -27,8 +28,10 @@ def test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does
     store.put("records/a", b"again")
     assert store.get("records/a") == b"again"
     store.delete("records/a")
-    # A read of a key with none leaves an empty directory (`newest`), which is no key.
     assert store.get("records/a") is None and list(store.keys("records/")) == ["b/c"]
+    # A read of a key with none makes nothing.
+    held = sorted((tmp_path / "ci").rglob("*"))
+    assert store.get("records/none/here") is None and sorted((tmp_path / "ci").rglob("*")) == held
     with pytest.raises(ValueError):
         store.put("records/../x", b"escape")
     assert store.get("x") is None
@@ -145,6 +148,27 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
     assert sorted(store.keys("a/")) == sorted(k[2:] for k in keys if k.startswith("a/"))
     for key in keys:
         assert store.get(key) == key.encode()
+
+
+def test_a_json_body_is_kept_compressed_and_reads_whole_held_to_the_readers_limit(tmp_path):
+    """A JSON body past a block is kept compressed (`r2.PACKED`), any other as it is; it reads as it was
+    written, its length and its ETag the whole's, and past the reader's limit it is refused, small as its file
+    is."""
+    store = FileStore(tmp_path)
+    whole = json.dumps({"parts": dict.fromkeys(map(str, range(5000)), "same")}).encode()
+    store.put("records/a", whole)
+    assert store.read("records/a") == (1, whole)
+    kept = {}
+    for name, body in (("json", whole), ("small", b'{"key": "a"}'), ("program", bytes(range(256)) * 64)):
+        store.put(f"records/{name}", body)
+        kept[name] = (tmp_path / f"records/{name}.v/{1:0{r2.WIDTH}d}").read_bytes()
+        assert store.get(f"records/{name}") == body
+    assert kept["json"] == r2.PACKED + zlib.compress(whole, 1) and len(kept["json"]) < len(whole) / 4
+    assert kept["small"] == b'{"key": "a"}' and kept["program"] == bytes(range(256)) * 64
+    with store.request("GET", "records/a") as reply:
+        assert reply.headers["Content-Length"] == str(len(whole)) and reply.body.whole() == whole
+    with pytest.raises(ValueError):
+        store.get("records/a", limit=len(whole) - 1)
 
 
 def test_a_write_says_the_version_it_made_even_past_a_tombstone_it_did_not_read(tmp_path):

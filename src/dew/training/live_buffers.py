@@ -39,7 +39,7 @@ import jax
 from jax._src import ad_checkpoint
 
 from dew.telemetry import hlo
-from dew.telemetry.instrumentation import array_bytes, call_scratch, xla_gemm
+from dew.telemetry.instrumentation import array_bytes, call_scratch, kernel_launch, xla_gemm
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1544,59 +1544,63 @@ values where it sorts pairs, then its scratch."""
 
 
 def _custom(instruction, operands, shape):
-    """A custom call's provenance: as its `output_dims` frontend attribute states it (one list an output, one
-    entry a dimension, each a list of [operand, axis] pairs, empty for a size descending from none, null for
-    one unknown; `dew.nn.kernels.templates.outputs`, a Rime launch's its kernel contract's), one it updates
-    in place among them; an output it updates in place and states none of, its operand's, as its
-    `operand_dims` attribute states that operand where it does (a buffer a launch fills, whose own provenance
-    is a constant's: `outputs.OPERAND_DIMS`); a cuBLAS call's from its dot's dimension numbers, its
-    workspace's from none; a CUB sort's as a sort's (`_SORTS`); else unknown. The stated outputs are the
-    call's arrays in order, however its results nest: a launch beside its scratch returns `((results...),
-    scratch)`, its results the first arrays."""
-    attributes = instruction.frontend_attributes.map
-    stated, filled = attributes.get("output_dims"), attributes.get("operand_dims")
-    # An output's alias by its place among the call's results: a lone result's index empty, its place first.
-    aliased = {tuple(alias.output_shape_index) or (0,): alias.operand_index
-               for alias in instruction.output_operand_aliasing}
-    # A cuBLAS call's own provenance its dot's, an accumulator it updates in place and its workspace alike.
-    if stated or (aliased and not xla_gemm(instruction.custom_call_target)):
-        given = json.loads(stated) if stated else []
-        fills = json.loads(filled) if filled else []
-        arrays = itertools.count()
-
-        def output(element, path: tuple[int, ...]):
-            if element.tuple_shapes:
-                return [output(inner, (*path, at)) for at, inner in enumerate(element.tuple_shapes)]
-            index = next(arrays)
-            if index < len(given) and given[index] is not None:
-                # As the launch states it, one it updates in place among them: an accumulator's sums of what
-                # it adds (a Rime launch's dQ into the zeros it is handed), whatever buffer they start from.
-                return _stated_dims(given[index], operands)
-            if (path or (0,)) in aliased:
-                # An operand updated in place (a ref a kernel adds into): its own, as its fill states it.
-                operand = aliased[path or (0,)]
-                fill = fills[operand] if operand < len(fills) else None
-                return operands[operand] if fill is None else _stated_dims(fill, operands)
-            # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
-            return _filled(element, None)
-
-        return output(shape, ())
-    if instruction.custom_call_target in _SORTS:
+    """A custom call's provenance: a CUB sort's as a sort's (`_SORTS`); a cuBLAS call's from its dot's
+    dimension numbers, its workspace's from none; a kernel launch's as its `output_dims` frontend attribute
+    states it (one list an output, one entry a dimension, each a list of [operand, axis] pairs, empty for a
+    size descending from none, null for one unknown; `dew.nn.kernels.templates.outputs`, a Rime launch's its
+    kernel contract's), one it updates in place among them; an output any other call updates in place and
+    states none of, its operand's, as a launch's `operand_dims` attribute states that operand where it does
+    (a buffer a launch fills, whose own provenance is a constant's: `outputs.OPERAND_DIMS`); else unknown.
+    A launch's attributes alone state its outputs (`kernel_launch`): a library call XLA makes of an inlined
+    composite's decomposition carries the composite's, which name operands it may not have (row 20131). The
+    stated outputs are the call's arrays in order, however its results nest: a launch beside its scratch
+    returns `((results...), scratch)`, its results the first arrays."""
+    target = instruction.custom_call_target
+    if target in _SORTS:
         # Each sorted output its operands' positions, as a `sort`'s (`_reordered`); its trailing scratch
         # none's.
         elements = list(shape.tuple_shapes) if shape.tuple_shapes else [shape]
         outputs = [_same_positions(element, operands) if index < len(operands)
                    else _filled(element, frozenset()) for index, element in enumerate(elements)]
         return outputs if shape.tuple_shapes else outputs[0]
-    if xla_gemm(instruction.custom_call_target):
+    if xla_gemm(target):
+        # Its own provenance its dot's, an accumulator it updates in place and its workspace alike.
         config = json.loads(instruction.backend_config or "{}")
         numbers = config.get("gemm_backend_config", {}).get("dot_dimension_numbers")
-        if numbers is not None:
-            product = _dot(operands[0], operands[1], _Numbers(numbers))
-            if shape.tuple_shapes:
-                return [product, *(_filled(element, frozenset()) for element in shape.tuple_shapes[1:])]
-            return product
-    return _filled(shape, None)
+        if numbers is None:
+            return _filled(shape, None)
+        product = _dot(operands[0], operands[1], _Numbers(numbers))
+        if shape.tuple_shapes:
+            return [product, *(_filled(element, frozenset()) for element in shape.tuple_shapes[1:])]
+        return product
+    attributes = instruction.frontend_attributes.map if kernel_launch(target) else {}
+    stated, filled = attributes.get("output_dims"), attributes.get("operand_dims")
+    # An output's alias by its place among the call's results: a lone result's index empty, its place first.
+    aliased = {tuple(alias.output_shape_index) or (0,): alias.operand_index
+               for alias in instruction.output_operand_aliasing}
+    if not (stated or aliased):
+        return _filled(shape, None)
+    given = json.loads(stated) if stated else []
+    fills = json.loads(filled) if filled else []
+    arrays = itertools.count()
+
+    def output(element, path: tuple[int, ...]):
+        if element.tuple_shapes:
+            return [output(inner, (*path, at)) for at, inner in enumerate(element.tuple_shapes)]
+        index = next(arrays)
+        if index < len(given) and given[index] is not None:
+            # As the launch states it, one it updates in place among them: an accumulator's sums of what
+            # it adds (a Rime launch's dQ into the zeros it is handed), whatever buffer they start from.
+            return _stated_dims(given[index], operands)
+        if (path or (0,)) in aliased:
+            # An operand updated in place (a ref a kernel adds into): its own, as its fill states it.
+            operand = aliased[path or (0,)]
+            fill = fills[operand] if operand < len(fills) else None
+            return operands[operand] if fill is None else _stated_dims(fill, operands)
+        # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
+        return _filled(element, None)
+
+    return output(shape, ())
 
 
 STATED_ROWS = (-1, 0)

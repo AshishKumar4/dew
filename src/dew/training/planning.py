@@ -955,13 +955,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.at(top[1])
             if remat_offloaded(self.objective) and self.fits_here(top[0]):
                 found.append(self.probes[-1])
-        if regathered and not admitted.gathered and not decoder_stages.scanned():
+        if regathered and not admitted.gathered and not self.staged and not decoder_stages.scanned():
             # Where the plan's compile gathers weights again in its backward, the plan keeping each layer's
             # gathered compute weights for it, at its split and rung: another program, its speed and room its
             # compile's to tell (row 14441), listed where its backward is read to gather less, else holding
             # more for no fewer gathers. None where the plan keeps them already, whatever it gathers again (a
-            # split vector, which no product names): that sibling is the plan. An unrolled stack's alone: a
-            # scanned run's products are the partitioner's, which gather through no kept copy.
+            # split vector, which no product names): that sibling is the plan. An unrolled stack's alone, its
+            # state's layers stored apart (`staged`, which a scan follows): a scanned run's products are the
+            # partitioner's, which gather through no kept copy.
             self.at(dataclasses.replace(admitted, gathered=True))
             kept = self.probes[-1].regathered() if self.fits_here(split) else None
             if kept is not None and kept < regathered:
@@ -1853,7 +1854,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         decoder, variables = looped
         # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps holds
         # its base apart (frozen), which only the adapted step's view binds.
-        if (not isinstance(decoder, Looped) or decoder.loop is None or decoder.loop.gathered is not False
+        if (not isinstance(decoder, Looped) or decoder.loop is None or not decoder.loop.planned_read
                 or decoder.loop.blocks is not None or decoder.loop.steps < 2
                 or not gatherable(variables, decoder.gathered_span(), self.mesh.shape.get(FSDP_AXIS, 1))):
             return None
@@ -2393,7 +2394,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return None
         least = {pair: min(margin for each in margins for *at, margin in each if tuple(at) == pair)
                  for pair in pairs}
-        return max(sorted(pairs), key=lambda pair: (places[pair[0]] not in self.asked, least[pair]))
+        # Of places priced alike, the start's copies kept first, as `jumped` orders the places that fit: their
+        # release frees no more than their casts' buffers (`priced`), the bank held again by the reads in
+        # their place, so a place and its copy-free twin are often priced alike.
+        return max(sorted(pairs), key=lambda pair: (places[pair[0]] not in self.asked, least[pair],
+                                                    places[pair[0]].narrow == start.narrow))
 
     def stated_place(self, place: Rung) -> dict[str, JSON]:
         """`place` as a record states a rung (`current`), the search left where it stood."""

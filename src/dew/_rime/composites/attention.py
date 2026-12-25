@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable
@@ -12,7 +13,17 @@ import jax.numpy as jnp
 
 from dew._hashing import fmix32
 
-from .common import AttrInput, _emit, _logistic_f32, _silu_f32, _take_optional
+from .common import (
+    AttrInput,
+    Work,
+    _emit,
+    _emit_working,
+    _first_split,
+    _logistic_f32,
+    _silu_f32,
+    _take_optional,
+    bounded_products_work,
+)
 
 
 def _visible(mask: str, window_size: int, q_pos: jax.Array, k_pos: jax.Array) -> jax.Array:
@@ -183,7 +194,7 @@ def _laid(value: jax.Array, layout: str) -> jax.Array:
     return jnp.moveaxis(value, 2, 1).reshape(batch * heads, length, width)
 
 
-def _stats_shape(q: jax.Array, layout: str, heads: int) -> tuple[int, int, int]:
+def _stats_shape(q: jax.Array | jax.ShapeDtypeStruct, layout: str, heads: int) -> tuple[int, int, int]:
     """A call's statistics' `(B, Hq, Sq)` from its queries `q` laid as `layout` (`heads` a bhsd call's)."""
     return ((q.shape[0], q.shape[2], q.shape[1]) if layout == "bshd"
             else (q.shape[0] // heads, heads, q.shape[1]))
@@ -668,9 +679,13 @@ def _gate_pulled(dout: jax.Array, out_u: jax.Array, gate: Gate) -> tuple[jax.Arr
 
 
 def _key_block(width: int, keys: int) -> int:
-    """The keys the decomposition's walk takes a block (`_Walk`): as many as a row's values are wide, a
-    block's scores then no larger than the output they weigh, all of them where fewer."""
-    return min(keys, max(width, 1))
+    """The keys the decomposition's walk takes a block (`_Walk`): at most as many as a row's values are wide,
+    a block's scores then no larger than the output they weigh, and the most that divide the keys, so none is
+    padded: on a mesh XLA inlines a composite that holds a pad (row 20153). Where that takes more than twice
+    the blocks, as many as the values are wide, the last block padded."""
+    most = min(keys, max(width, 1))
+    filling = next(block for block in range(most, 0, -1) if keys % block == 0)
+    return filling if 2 * filling >= most else most
 
 
 _BIAS_TERMS = {"key": 1, "dense": 1, "separable": 2, "band": 1}
@@ -849,6 +864,41 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
     return found
 
 
+@dataclasses.dataclass(frozen=True)
+class _SurfaceWork:
+    """`rime.attention`'s work (`WorkRule`) as a fused attention's is counted (`instrumentation.
+    attention_work`), never its decomposition's walk (every key block of the square): the pairs its static
+    mask lets each query see (`_visible`, the first query's own key the first key), at most `reads` of them
+    where given (a selection's budget, QSA's), at its queries' width and its values', a backward's two
+    products of each (the queries' gradient's alone one, `grads` "dq") and the scores it recomputes, the
+    hardware's alone; a delta's model none, its output form's rows' sums pointwise work, its products form
+    (`delta_form`, a dropping call's always: a sink's or dropout's `D` from its keys' weights) recomputing the
+    scores and `dP`, a forward's products, the hardware's alone; the most its data takes where its spans
+    hide keys beside the mask (`spans`)."""
+
+    reads: int | None
+
+    def __call__(self, decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *, direction: str,
+                 mask: str, layout: str, heads: int, window_size: int = 0, value_dim: int | None = None,
+                 grads: str = "all", spans: bool = False, delta_form: str | None = None,
+                 dropout: float | None = None, **unread: AttrInput) -> Work:
+        from dew.telemetry.instrumentation import attention_work
+
+        del decomposition, unread
+        products = (delta_form or ("products" if dropout is not None else "output")) == "products"
+        if direction == "delta" and not products:
+            return Work(0.0, 0.0, bounded=False)
+        q, k = operands[0], operands[1]
+        batch, query_heads, queries = _stats_shape(q, layout, heads)
+        # The keys left of its own a query reaches (-1 unbounded) and right of it (`_visible`).
+        window = (window_size - 1 if mask == "sliding_window" else -1, -1 if mask == "full" else 0)
+        model, hardware = attention_work(
+            queries, k.shape[1], window, first=0, reads=self.reads, rows=batch * query_heads,
+            width=q.shape[-1], value=operands[2].shape[-1] if value_dim is None else value_dim,
+            backward=direction == "backward", keys_too=grads != "dq")
+        return Work(0.0 if direction == "delta" else model, hardware, bounded=spans)
+
+
 def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
                         softcap: float | None, spans: Spans | None, bias: Bias | None, fill: float | None,
                         dropout: Dropping | None, value_dim: int | None, accurate: bool,
@@ -884,7 +934,7 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
                       query_scales: jax.Array | None = None, key_scales: jax.Array | None = None,
                       rounds: float | None = None, gate: Gate | None = None, keeps_ungated: bool = False,
                       prologue: Prologue | None = None, keeps_prologued: bool = False,
-                      uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                      uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s forward over `layout`'s Q, K and V (`bshd` `[B, S, H, D]`, `bhsd`
     `[B * H, S, D]`, `heads` of Q's rows a batch row), V the leading `value_dim` columns of K where `v` is
     None: the f32 output in V's width and the softmax's base-2 log-sum-exp in the statistics' layout
@@ -900,7 +950,8 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
     from no sinks or carried state. Its `prologue` norms and rotates the queries before their scores (bshd;
     its keys arrive prologued), and its `gate` multiplies the output (`Gate`); a call keeping its residuals
     returns the softmax's ungated output (`keeps_ungated`) and then the prologued queries
-    (`keeps_prologued`) after the rest."""
+    (`keeps_prologued`) after the rest. `reads` the most keys each query's spans let it see where given (a
+    selection's budget, QSA's), which the work its launch states holds to (`_SurfaceWork`)."""
     if (v is None) != (value_dim is not None):
         raise ValueError("values from the keys' leading columns take their width (`value_dim`), and V none")
     if sinks is not None and carried is not None:
@@ -913,8 +964,9 @@ def attention_surface(q: jax.Array, k: jax.Array, v: jax.Array | None = None, *,
            *(() if sinks is None else (sinks,)),
            *(() if carried is None else (each for each in carried if each is not None)),
            *(() if prologue is None else prologue.operands())]
-    return _emit(
-        "rime.attention", _surface_decomp, *ops, direction="forward", **_gate_attributes(gate),
+    return _emit_working(
+        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="forward",
+        **_gate_attributes(gate),
         keeps_ungated=True if gate is not None and keeps_ungated else None,
         keeps_prologued=True if prologue is not None and prologue.operands() and keeps_prologued else None,
         **({} if prologue is None else prologue.attributes()),
@@ -942,7 +994,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
                             dlse: jax.Array | None = None, carried: Carried | None = None,
                             value_dim: int | None = None, heads: int = 1, accurate: bool = False,
                             gate: Gate | None = None, deterministic: bool = False,
-                            uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                            uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s delta of `attention_surface`'s call: its backward's `D` (f32, the statistics'
     layout) from its output's cotangent `dout`, its base-2 `lse` and that's `lse_tail`, plus its terms: the
     base-2 log-sum-exp's cotangent `dlse` times -log2(e). Its output form `rowsum(dO o O)` reads the output
@@ -955,12 +1007,12 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     (the output form's), then its products `D` from the cotangent through the gate (the products form takes
     no gate, a pullback per row no key tile walks). A prologued call's `q` and `k` are its prologued queries
     and keys. A `deterministic` call sums a products `D`'s partials in a fixed order over two counters of
-    zeros (`_counters`)."""
+    zeros (`_counters`). `reads` as `attention_surface`'s."""
     products = products or dropout is not None
     given = {"scale": scale, "layout": layout, "mask": mask, "window_size": window_size, "softcap": softcap,
              "spans": spans, "bias": bias, "fill": fill, "dlse": dlse, "carried": carried,
              "value_dim": value_dim, "heads": heads, "accurate": accurate, "deterministic": deterministic,
-             "uses_pdl": uses_pdl}
+             "uses_pdl": uses_pdl, "reads": reads}
     if gate is not None and products:
         _, effective, dgate = attention_surface_delta(q, k, v, dout, out, lse, lse_tail, gate=gate, **given)
         (delta,) = attention_surface_delta(q, k, v, effective, out, lse, lse_tail, dropout=dropout,
@@ -978,8 +1030,9 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=False)
     ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
            *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
-    return _stripped(tuple(_emit(
-        "rime.attention", _surface_decomp, *ops, direction="delta", **_gate_attributes(gate),
+    return _stripped(tuple(_emit_working(
+        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="delta",
+        **_gate_attributes(gate),
         deterministic=True if deterministic else None, delta_form="products" if products else None,
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
@@ -995,7 +1048,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
                                dropout: Dropping | None = None, value_dim: int | None = None,
                                heads: int = 1, dq_only: bool = False, accurate: bool = False,
                                rotary: Rotary | None = None, deterministic: bool = False,
-                               uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                               uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s backward of `attention_surface`'s call (without sinks or a carried state, whose
     gradients `initial_gradients` states) from its base-2 `lse` and that's `lse_tail`, its output's
     cotangent `dout` and its `D` (`delta`, `attention_surface_delta`'s): `(dq, dk, dv, *dbias)`, each fp32,
@@ -1003,7 +1056,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
     gradient of each of `bias`'s terms after them, laid out as its term; a prologued call's `q` and `k` its
     prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
     call's `dout` the delta's `dO_eff`. A `deterministic` call sums the queries' gradient in a fixed order
-    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32)."""
+    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32). `reads` as `attention_surface`'s."""
     terms = () if bias is None else bias.terms
     turned = rotary is not None and rotary.query_angles is not None
     counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=turned)
@@ -1012,8 +1065,9 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
            *(() if rotary is None else rotary.operands()),
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
     lead = 1 if dq_only else 2 if v is None else 3
-    return _stripped(_emit(
-        "rime.attention", _surface_decomp, *ops, direction="backward", grads="dq" if dq_only else None,
+    return _stripped(_emit_working(
+        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="backward",
+        grads="dq" if dq_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
         **({} if rotary is None else rotary.attributes()),
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
@@ -1218,10 +1272,9 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         return out.astype(q.dtype), lse
     batch, queries, heads, width = out.shape
     splits = max(1, requested_splits)
-    partials = jnp.zeros((batch * heads, queries, splits, width), jnp.float32)
-    partials = partials.at[:, :, 0].set(jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width))
-    sums = jnp.full((batch * heads, queries, splits), -jnp.inf, jnp.float32)
-    return partials, sums.at[:, :, 0].set(lse.reshape(batch * heads, queries))
+    partials = jnp.swapaxes(out, 1, 2).reshape(batch * heads, queries, width)
+    return (_first_split(partials, splits, 2),
+            _first_split(lse.reshape(batch * heads, queries), splits, 2, -math.inf))
 
 
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
@@ -1242,10 +1295,11 @@ def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array
     `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`
     (`[H]` or `[B, T, H]`, each one more key) and a `carried` state (`[B, H, T]` natural statistics,
     `[B, T, H, Dv]` values): its output in `q`'s dtype and its base-2 log-sum-exp `[B, H, T]`."""
-    return _emit("rime.attention_decode_direct", _decode_decomp,
-                 *_decode_operands(q, kv_lens, cache, spans, sinks, carried),
-                 **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
-                                      softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+    # Its work its walk's over every key the cache holds, the most its rows' cached lengths take.
+    return _emit_working("rime.attention_decode_direct", _decode_decomp, bounded_products_work,
+                         *_decode_operands(q, kv_lens, cache, spans, sinks, carried),
+                         **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
+                                              softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
 
 
 def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
@@ -1254,10 +1308,10 @@ def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Arr
     """Emit `rime.attention_decode_split_kv` at `splits` (Rime's plan's, `attention_decode_merge` folding the
     sinks and carried state): `attention_decode_direct`'s call's partials `[B * H, T, splits, Dv]` f32 and
     their base-2 log-sum-exps `[B * H, T, splits]`."""
-    return _emit("rime.attention_decode_split_kv", _decode_decomp,
-                 *_decode_operands(q, kv_lens, cache, spans, None, None), requested_splits=splits,
-                 **_decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
-                                      softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+    return _emit_working("rime.attention_decode_split_kv", _decode_decomp, bounded_products_work,
+                         *_decode_operands(q, kv_lens, cache, spans, None, None), requested_splits=splits,
+                         **_decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
+                                              softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,

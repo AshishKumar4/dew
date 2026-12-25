@@ -15,7 +15,9 @@ sequence out of every one that exists, under whatever length normalization is
 asked for.
 """
 
+import functools
 import json
+import math
 from pathlib import Path
 
 import jax
@@ -23,13 +25,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import attending, initialized_decoder
+from jax.experimental import checkify
+from model_support import allocated_cache, attending, initialized_decoder
 from recorded_runs import assert_arms_as_recorded
 
 from dew.interop import Pretrained
+from dew.nn.inputs import ModelInputs
 from dew.nn.kernels import generation
-from dew.nn.kv_cache import KVCache, regrouped_layout
+from dew.nn.kv_cache import POOLED, KVCache, gather_cache_rows, leaf_name, regrouped_layout
 from dew.sampling import Beam, Sampling, generate
+from dew.sampling.text import decode_ops, prefill_state
 
 
 @pytest.fixture(scope="module")
@@ -142,13 +147,15 @@ def test_beams_are_transformers_beam_search(name):
 
 
 @pytest.mark.parametrize("store", ["resident", "offloaded bank"])
-@pytest.mark.parametrize("page_size", [2, 4])
-def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(model, page_size, store):
-    """A beam search over a model that declares an undivided paged pool (`KVCache(page_size=...)`) keeps
+@pytest.mark.parametrize("page_size, groups", [(2, 1), (4, 1), (2, 2), (4, 2)])
+def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(
+        model, page_size, groups, store):
+    """A beam search over a model that declares a paged pool (`KVCache(page_size=...)`) keeps
     its pages (`regrouped_layout`), each regrouped row sharing its parent's written pages: two prompts of
     five tokens, whose whole pages every beam of the prompt reads and whose part page the first child
     keeps and its siblings copy, decoded six tokens across their pages' ends, draw the dense search's
-    tokens, lengths and scores bit for bit (row 8034), the paged decode reading its gathered rows through
+    tokens, lengths and scores bit for bit (row 8034), as they do over a pool split between two groups of
+    rows, a prompt's beams in each (row 5315), the paged decode reading its gathered rows through
     the layer's attention (`paged_decode='gathered'`), the dense cache's arithmetic (a paged kernel's own
     is held to it by its cells); and the pool holds fewer slots than the dense cache's rows, by the
     prompts' whole pages its beams share. So does one over scanned layers whose pool lies in host memory
@@ -159,7 +166,7 @@ def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(mode
     decoder = model[0].clone(max_seq_len=24)
     params = nn.unbox(decoder.init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
     prompts = jnp.asarray([[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]], jnp.int32)
-    layout = KVCache(page_size=page_size, offloaded=banked)
+    layout = KVCache(page_size=page_size, groups=groups, offloaded=banked)
     # The paged decode reads its gathered rows through the layer's attention, the dense cache's arithmetic,
     # so its scores are the dense search's bit for bit wherever it runs.
     # The offloaded bank's layers scanned, the dense store's a layer at a time.
@@ -172,11 +179,78 @@ def test_a_search_over_a_paged_model_draws_what_it_draws_over_the_dense_one(mode
                                       np.asarray(getattr(found["dense"], field)), err_msg=field)
     pool = regrouped_layout(layout, 2, 3, 5, 6, decoder.max_seq_len)
     assert pool.pages is not None and pool.pages * page_size < 2 * 3 * decoder.max_seq_len
+    assert pool.groups == groups
     # A loop scanning past its budget (`trips`) advances every row on, its pool sized for the scan.
     with generation.chosen(paged_decode="gathered"):
         tripped = {name: generate(held, params, prompts, 2, key=jax.random.key(0), trips=6,
                                   sampling=Sampling(pad_token_id=0, strategy=Beam(width=3)), n=2)
                    for name, held in (("dense", decoder), ("paged", decoder.with_kv_cache(layout)))}
     np.testing.assert_array_equal(np.asarray(tripped["paged"].tokens), np.asarray(tripped["dense"].tokens))
+
+
+def test_one_prompt_searched_over_a_pool_split_between_groups_keeps_its_pages(model):
+    """One prompt searched over a model whose pool is split between two groups of rows, which it cannot fill
+    evenly, draws what it draws over the dense cache, its beams over an undivided pool."""
+    params = nn.unbox(model[0].init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
+    layout, policy = KVCache(page_size=2, groups=2), Sampling(pad_token_id=0, strategy=Beam(width=3))
+    pool = regrouped_layout(layout, 1, 3, 5, 6, model[0].max_seq_len)
+    assert (pool.page_size, pool.groups) == (2, 1)
+    with generation.chosen(paged_decode="gathered"):
+        dense, paged = (generate(held, params, jnp.asarray([[1, 2, 3, 4, 5]], jnp.int32), 6,
+                                 key=jax.random.key(0), sampling=policy, n=2)
+                        for held in (model[0], model[0].with_kv_cache(layout)))
+    np.testing.assert_array_equal(np.asarray(paged.tokens), np.asarray(dense.tokens))
+
+
+@pytest.mark.parametrize("layout", [KVCache(), KVCache(page_size=2), KVCache(page_size=2, groups=2)],
+                         ids=["dense", "paged", "split"])
+def test_a_regrouped_rows_parent_is_one_of_its_own_prompts_rows(model, layout):
+    """A strategy of a caller's own that regroups its rows (`Regrouping`) takes each row's parent, counted
+    from either end, from its own prompt's: one that names another prompt's row, whose text would answer the
+    wrong prompt, is refused as its draws are read, over every cache alike and not on a mesh alone."""
+    decoder = model[0].with_kv_cache(layout)
+    params = nn.unbox(model[0].init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
+
+    def regrouped(rows: list[int]) -> checkify.Error:
+        def step(params):
+            ops = decode_ops(decoder, params, 0, None, prompts=2)
+            state, _ = prefill_state(decoder, params, ModelInputs(jnp.ones((4, 3), jnp.int32)), ops)
+            return ops.reindex(state, jnp.asarray(rows, jnp.int32)).logits
+        return checkify.checkify(step)(params)[0]
+
+    regrouped([1, 1, -1, 2]).throw()
+    with pytest.raises(checkify.JaxRuntimeError):
+        regrouped([1, 2, 3, 2]).throw()
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_split_pools_rows_regroup_on_the_device_that_holds_their_pages(model):
+    """Rows over a pool split between two devices' groups are regrouped (`gather_cache_rows`) as they are on
+    one device, each device copying the pages of its own rows: nothing as large as a page goes between the
+    two."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from sharded import collectives
+
+    decoder = model[0].clone(max_seq_len=24).with_kv_cache(KVCache(page_size=4, groups=2))
+    params = nn.unbox(model[0].init(jax.random.key(0), jnp.ones((1, 3), jnp.int32)))
+    tokens = jax.random.randint(jax.random.key(1), (8, 5), 1, decoder.vocab_size)
+    cache = decoder.apply({**params, "cache": allocated_cache(decoder, params, 8)}, tokens, decode=True,
+                          mutable=["cache"])[1]["cache"]
+    rows, mesh = jnp.asarray([1, 1, 0, 3, 5, 4, 4, 4]), Mesh(np.array(jax.devices()[:2]), ("data",))
+    # A pool's pages lie by group, every other leaf by row.
+    by_page, by_row = (NamedSharding(mesh, PartitionSpec(*axes)) for axes in ((None, "data"), ("data",)))
+    lies = jax.tree_util.tree_map_with_path(
+        lambda path, _: by_page if leaf_name(path) in POOLED else by_row, cache)
+    step = functools.partial(gather_cache_rows, groups=2)
+    compiled = jax.jit(step, in_shardings=(lies, by_row), out_shardings=lies).lower(cache, rows).compile()
+    regrouped = compiled(jax.device_put(cache, lies), jax.device_put(rows, by_row))
+    jax.tree.map(np.testing.assert_array_equal, regrouped, jax.jit(step)(cache, rows))
+    page = min(leaf[:, 0].size for path, leaf in jax.tree_util.tree_leaves_with_path(cache)
+               if leaf_name(path) in {"cached_key", "cached_value"})
+    # The rows' own numbers may go between them.
+    assert page > rows.size
+    moved = [shapes for _, shapes in collectives(compiled)
+             if any(math.prod(shape) >= page for shape in shapes)]
+    assert not moved, moved
 
 

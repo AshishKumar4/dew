@@ -792,17 +792,37 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
 
 def installed(python: str) -> dict[str, list[str]]:
     """Each top-level module the tests' environment of `python` installs, with the distributions that own it,
-    as its own interpreter reads its metadata (importlib.metadata's `packages_distributions`): the supervisor
-    runs under another Python, whose packages are not the tests' (followed.py's `distributions`). Read once a
-    process for each environment, which every file of a packed task records under (`_installed`)."""
+    as its own interpreter reads its metadata (`OWNERS`): the supervisor runs under another Python, whose
+    packages are not the tests' (followed.py's `distributions`). Read once a process for each environment,
+    which every file of a packed task records under (`_installed`)."""
     return _installed(Path(f".venv-{python}").resolve())
+
+
+OWNERS = """
+import collections, csv, importlib.metadata, inspect, json, os
+owners = collections.defaultdict(list)
+for held in importlib.metadata.distributions():
+    modules = (held.read_text("top_level.txt") or "").split()
+    if not modules:
+        there = {}
+        for file, *_ in csv.reader((held.read_text("RECORD") or "").splitlines()):
+            top, _, rest = file.partition("/")
+            module = top if rest else inspect.getmodulename(top) or top
+            if "." not in module and not there.get(module):
+                there[module] = os.path.exists(held.locate_file(file))
+        modules = [module for module, found in there.items() if found]
+    for module in modules:
+        owners[module].append(held.metadata["Name"])
+print(json.dumps(owners))
+"""
+"""importlib.metadata's `packages_distributions`, which looks for each of an environment's 118,000 files where
+one of a module's is enough: 0.7 s of a task on the fleet, where this takes 0.17, and 3 on a slow disk."""
 
 
 @functools.cache
 def _installed(venv: Path) -> dict[str, list[str]]:
-    read = subprocess.run([str(venv / "bin" / "python"), "-c", "import importlib.metadata, json; "
-                           "print(json.dumps(importlib.metadata.packages_distributions()))"],
-                          check=True, capture_output=True, text=True)
+    read = subprocess.run([str(venv / "bin/python"), "-c", OWNERS], check=True, capture_output=True,
+                          text=True)
     return json.loads(read.stdout)
 
 

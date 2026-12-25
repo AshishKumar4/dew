@@ -100,7 +100,8 @@ class PagedKV:
     """The states a group keeps at its prompts' prefixes where the model keeps a row's state beside its
     pages (`dew.inference.pages.States`); None, one a slot."""
     prefix_state_every: int | None = None
-    """The pages between the states kept below a prompt's deepest shareable page boundary."""
+    """The pages between the states kept below a prompt's deepest shareable page boundary, beside the one
+    where it parts from the prompts before it (`Pages.parting`); None, that one alone."""
     host_pages: int = 0
     """The prefix pages a host tier holds, split over the groups (`dew.inference.pages`): copied there behind
     the steps as the pool reclaims them, the next to be reclaimed along with one that is, and back ahead of

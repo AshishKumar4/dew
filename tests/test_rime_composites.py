@@ -867,6 +867,91 @@ def test_a_product_whose_rows_a_mesh_splits_alone_runs_each_devices_rows_on_rime
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
+def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work():
+    """A step's FLOP count (`instrumentation.step_flops`, MFU's) sizes each of Rime's launches by the work its
+    composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMMs
+    three products of 2 x rows x depth x width, exact (its kernel gradient one group of every row); a causal
+    attention's forward, delta and backward the pairs its mask computes as a fused attention's are counted
+    (`instrumentation.attention_work`: its forward one product at each width, its delta none, its backward
+    two and the scores it recomputes, the hardware's alone; a sink's products-form delta the scores and `dP`
+    it recomputes, the hardware's alone), never its decomposition's walk of the square;
+    a selection's (QSA's: spans hiding keys, each query reading at most its budget, `reads`) the most its
+    spans let it read, a bound; a grouped weight gradient each row's product once, a bound, never its
+    decomposition's once a group. Every Rime launch went unsized and MFU counted none (row 20217)."""
+    from dew.nn.kernels import gemm, generation
+    from dew.telemetry.instrumentation import step_flops
+
+    def counted(step, specs, launches, expected):
+        # `step` compiled for a B300, its Rime launches as `launches` reads them, its count `expected`.
+        with generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]):
+            lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in specs))
+            flops = step_flops(lowered.compile())
+        launched = [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+        assert launches(launched) and flops is not None, (launched, flops)
+        assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == expected, (launched, flops)
+
+    rows, depth, width = 256, 128, 384
+
+    def project(x, w):
+        return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.float32,
+                         precision=jax.lax.Precision.DEFAULT)
+
+    def projected(x, w, cotangent):
+        out, pull = jax.vjp(project, x, w)
+        return out, *pull(cotangent)
+
+    product = 2.0 * rows * depth * width
+    counted(projected, (((rows, depth), jnp.bfloat16), ((width, depth), jnp.bfloat16),
+                        ((rows, width), jnp.float32)), bool, (3 * product, 3 * product, 0, 0))
+
+    batch, length, head = 4, 128, 64
+    given = {"layout": "bhsd", "mask": "causal", "scale": 0.125}
+    operands = [((batch, length, head), jnp.bfloat16)] * 4
+
+    def three(launched):
+        return launched.count("attention") == 3
+
+    def attended(q, k, v, cotangent):
+        out, lse, tail = composites.attention_surface(q, k, v, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+
+    pairs = 2.0 * batch * (length * (length + 1) // 2)
+    forward = pairs * (head + head)
+    counted(attended, operands, three, (3 * forward, 3 * forward + pairs * head, 0, 0))
+
+    def sunk(q, k, v, cotangent, sinks):
+        out, lse, tail = composites.attention_surface(q, k, v, sinks=sinks, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, products=True,
+                                                      **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+
+    counted(sunk, [*operands, ((1,), jnp.float32)], three, (3 * forward, 4 * forward + pairs * head, 0, 0))
+
+    reads = 32
+
+    def selected(q, k, v, cotangent, start, end):
+        spans = composites.Spans(start, end)
+        out, lse, tail = composites.attention_surface(q, k, v, spans=spans, reads=reads, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, spans=spans,
+                                                      **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, spans=spans,
+                                                           reads=reads, **given)
+
+    chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
+    hardware = 3 * chosen * (head + head) + chosen * head
+    counted(selected, [*operands, *[((batch, length), jnp.int32)] * 2], three,
+            (3 * chosen * (head + head), hardware, 0, hardware))
+
+    tokens, columns, groups = 512, 128, 4
+    product = 2.0 * tokens * depth * columns
+    counted(lambda a, b, offsets: composites.grouped_tgmm(a, b, offsets),
+            (((tokens, depth), jnp.bfloat16), ((tokens, columns), jnp.bfloat16), ((groups + 1,), jnp.int32)),
+            lambda launched: launched == ["grouped_tgmm"], (product, product, 0, product))
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
 def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups_on_rimes_gemm():
     """A grouped product through an epilogue whose group sizes are traced (a capacity's routing, its last rows
     no group's): Rime's grouped GEMM takes it (a B300 compile-only), and run on the host (its composites'
@@ -1665,6 +1750,42 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
+def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_once():
+    """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 512 rows, 128 by 64 features),
+    named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows into parts
+    (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm` returns them FP32,
+    rounded to bf16 once after, and its value is the product's of each group's rows rounded once."""
+    from dew._rime import composites
+    from dew.nn.kernels import gemm, generation
+
+    sizes = np.asarray([200, 312], np.int32)
+
+    def gradient(x, cotangent):
+        return gemm.gemm_t(x, cotangent, jnp.asarray(sizes), out_dtype=jnp.bfloat16)
+
+    specs = (jax.ShapeDtypeStruct((512, 128), jnp.bfloat16), jax.ShapeDtypeStruct((512, 64), jnp.bfloat16))
+    assert composites.tgmm_parts("sm_103a", *specs, len(sizes), gather_mode="none") > 1
+    named = (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"))
+    with named[0], jax.default_device(generation.compile_only_gpus("sm103")[0]), named[1]:
+        lowered = jax.jit(gradient).lower(*specs)
+    made = [element for call in kernel_calls(lowered) if call.name.split("__")[0] == "grouped_tgmm"
+            for _, element in call.signature[1]]
+    assert made == ["f32"], kernel_calls(lowered)
+
+    rng = np.random.default_rng(20063)
+    x, cotangent = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+        got = np.asarray(jax.jit(gradient)(x, cotangent), np.float32)
+    bounds = np.concatenate([[0], np.cumsum(sizes)])
+    wide = (np.asarray(x, np.float64), np.asarray(cotangent, np.float64))
+    want = np.stack([np.asarray(jnp.asarray(wide[0][lo:hi].T @ wide[1][lo:hi], jnp.bfloat16), np.float32)
+                     for lo, hi in itertools.pairwise(bounds)])
+    assert_rows_near(got.reshape(-1, got.shape[-1]), want.reshape(-1, want.shape[-1]),
+                     "a narrow kernel gradient's parts", scaled=1e-2)
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
 def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gemms():
     """A grouped product whose rows a mixture's combine weighs and sums into their tokens
     (`combined.Combined`, an expert MLP's down projection), named on Rime's GEMMs: its reverse reads each
@@ -2364,3 +2485,30 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
         assert native and all(each.spills == 0 for each in native), native
+
+
+def test_a_diagonal_walk_plans_its_spans_on_the_devices_own_multiprocessors():
+    """An H100 of 114 multiprocessors (a PCIe part's), not the catalog H100's 132 (row 19951): the diagonal
+    walk's arguments to Rime carry the device's multiprocessors (`rows_dispatch.target_facts`), so the span
+    Dew plans (`rows_dispatch.diagonal_span`) is the one Rime's layout derives on the device, filling its
+    multiprocessors, another than the catalog part's at this shape; and Rime's planner at the device's facts
+    (`composites.common.declined`, as XLA's lowering plans the composite there) admits the walk carrying
+    it."""
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common, walks
+    from dew.nn.kernels import diagonal, generation
+
+    rows, length, channels = 1, 65536, 256
+    case = diagonal.DiagonalCase(varying=False, shape=(rows, length, channels), dtype=jnp.dtype(jnp.bfloat16),
+                                 gate_dtype=jnp.dtype(jnp.float32), group=1, starts=False)
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, length, channels), jnp.float32),
+                jax.ShapeDtypeStruct((rows, channels), jnp.float32))
+    with generation.assumed(generation.gpu_target("sm90").replace(multiprocessors=114)):
+        walk = case.walk("sm_90a")
+        assert walk is not None and walk[1] == 114, walk
+        device = rows_dispatch.diagonal_span(*walk)
+        catalog = rows_dispatch.diagonal_span(walk[0], 0, *walk[2:])
+        assert device != catalog, (device, catalog)
+        launch = functools.partial(walks.diagonal_scan, span_tokens=device)
+        assert common.declined("sm_90a", launch, *operands) is None

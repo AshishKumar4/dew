@@ -336,6 +336,16 @@ def microbatched(value: jax.Array, axis: int, count: int) -> jax.Array:
     return jnp.moveaxis(split, axis + 1, 0)
 
 
+def layered_parts(value: jax.Array, count: int) -> jax.Array:
+    """A pipeline's input held by row and by layer (`decoder_stack.run_pipeline`'s `layered`, its rows at
+    axis 0) as each of `count` microbatches takes it, `[count, ...]`: its rows `microbatched`, or one row
+    every row shares (a layer's depth, `LayerInputs.depth`'s `[1, 1, layers]`) each microbatch's whole, which
+    no split of the rows cuts (a batch microbatched holds at least a row a microbatch)."""
+    if value.shape[0] == 1:
+        return jnp.broadcast_to(value[None], (count, *value.shape))
+    return microbatched(value, 0, count)
+
+
 @contextlib.contextmanager
 def measured_links(links: Mapping[str, Link]) -> Iterator[Mapping[str, Link]]:
     """Trace with `links`, each mesh axis's measured interconnect by axis
@@ -741,6 +751,14 @@ def placed_back[T](spec: jax.sharding.PartitionSpec, x: T) -> T:
         return x
     auto = frozenset(mesh.auto_axes)
     return constrained(resharded_as(kept_axes(spec, lambda axis: axis not in auto), x), spec)
+
+
+def residual_carry(x: jax.Array) -> jax.Array:
+    """`x`, a scanned run's carry, as each of its layers returns it: placed as the residual stream is
+    (`residual_axes`) over the mesh's Explicit axes too (`placed_back`). A scan holds its carry's type
+    fixed, and on a mesh whose Explicit axes split the positions a stack's input arrives as its tokens lay,
+    unsplit, where its layers return it split: a run updated in its backward scans so as well."""
+    return placed_back(logical_spec(residual_axes(x), x.shape), x)
 
 
 def rows_over(spec: jax.sharding.PartitionSpec, axes: tuple[str, ...]) -> jax.sharding.PartitionSpec:

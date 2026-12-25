@@ -1335,8 +1335,8 @@ jax==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jax==0.12.2.post43 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:9e6a3199c837f030de34b9c800e5f0c6332195773cfcbbcdc3751d497551a007
+jax==0.12.2.post49 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:66bc9f24fb4b47ef4e3d1179dfb0513e7960e9bc57ddc23f2585ffeda05ac98e
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
@@ -1366,10 +1366,10 @@ jaxlib==0.12.2.post31 ; platform_machine != 'x86_64' or sys_platform != 'linux' 
     #   optax
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post36 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
-    --hash=sha256:46f3fb2028d6b53e04fb2295246e7847d87d2d369a0e16cd567c80a24e5a6b0c \
-    --hash=sha256:a75db3b12c39b507f75c3032930cc4b13fa1fdf9ddfe55f17d196d4df8f94fee \
-    --hash=sha256:eb9bbe4792d3cc054081838ba8276ca5993b670658efc39b39e95646f7b14d82
+jaxlib==0.12.2.post49 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:ac01087538e5d1e9f2f976022e50246a03c46b23b9ef9ea9a40a92ea37f99260 \
+    --hash=sha256:d1db8682c887e044a67aa6c71d62c5beec8be03e0d57dc6de8c7f977ac3fb913 \
+    --hash=sha256:eeed68ee6f159b8227c8acc3e5c3383bcf840a45b0063cd2dd498efdbfa1a073
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
@@ -3283,11 +3283,11 @@ rich==15.0.0 \
     #   dewml (pyproject.toml)
     #   flax
     #   typer
-rime==0.2.10 \
-    --hash=sha256:3acd22f4ab07358fc56e54e6bbfd9aeaa412ec5e52f824582512ca9238c20b49 \
-    --hash=sha256:8b8c25cdfc99cea883c9d172d9dee7088b15f16c4b0a23ed44c799ad71abeb0e \
-    --hash=sha256:924d1c2be7af17fb12b48f5f58f8bddf798269a5d46fdd78fa259952d52e2cd3 \
-    --hash=sha256:f999a5c54f53497992002e051258bba778812f8a4ba0d514d2a321a95e8a51b4
+rime==0.2.16 \
+    --hash=sha256:1ef9d2b73703106ab5da66e5a139d69a4878f3dca88e45d70cda217373801b35 \
+    --hash=sha256:5079108db01ae27aeac3efe2711f5bd960370623c4e0cc9e6b494a48163a61cc \
+    --hash=sha256:55552961a8f2a1a8fd92ea6d4421475aa7ac0f320c2acab3f4835b5afaf30604 \
+    --hash=sha256:bce6b0a11bad033d943675a7abb837fb56e05b3163b25999798c44b015f914a6
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt

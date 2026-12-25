@@ -522,12 +522,11 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(devices, 
         trained = dew.jit(step).trace(*args).lower(lowering_platforms=("cuda",))
     banks = [entry for c, count in kernel_launches(trained) if c.name.startswith("grouped_tgmm")
              for _ in range(int(count)) for entry in c.signature[1]]
-    # Rime's kernel gradient stores the gate and up banks' gradients in fp32, not yet narrowed to keep each
-    # shard's bank compact before its reduce-scatter (row 19967); the down bank's in bf16 over a split mesh,
-    # where one device's runs no grouped kernel gradient of its own.
-    leaves = jax.tree.leaves(params)
-    wide = [(v.shape, "f32") for v in leaves if v.shape[-1] == hidden]
-    narrow = [(v.shape, "bf16") for v in leaves if v.shape[-1] == depth] if devices > 1 else []
-    assert sorted(banks) == sorted((wide + narrow) * passes)
+    # Each bank's gradient is Rime's kernel gradient, the rows a table gathers gathered before it, stored in
+    # bf16: each shard's bank compact before its reduce-scatter. One device's down bank, whose store the
+    # algebra's epilogue widens for the update reading it, is XLA's products' (a kernel gradient's epilogue,
+    # which Rime's programs do not run yet).
+    stored = [(v.shape, "bf16") for v in jax.tree.leaves(params) if devices > 1 or v.shape[-1] == hidden]
+    assert sorted(banks) == sorted(stored * passes)
 
 

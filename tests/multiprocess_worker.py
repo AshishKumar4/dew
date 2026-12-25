@@ -1861,6 +1861,8 @@ def _undefined_draw(task, request, rank: int, processes: int) -> str:
 def _ragged_decoding_checks(model, params, prompts, placed, request):
     """Check search and speculation while peers finish different-length rows."""
     from dew.inference import TextGeneration
+    from dew.nn.kernels import generation
+    from dew.nn.kv_cache import KVCache
     from dew.sampling import Beam, Sampling, Speculative, decoding
 
     # Ragged rows: a criterion ends some of them early, so the search and the
@@ -1873,10 +1875,14 @@ def _ragged_decoding_checks(model, params, prompts, placed, request):
         step = jnp.argmax(model.apply(params, walked)[:, -1], axis=-1)[:, None].astype(jnp.int32)
         walked = jnp.concatenate([walked, step], axis=1)
     early = (decoding.EndOfSequence(jnp.asarray([int(walked[0, -1])], jnp.int32)),)
-    searched = TextGeneration(model, placed,
-                              sampling=Sampling(pad_token_id=12, stopping=early,
-                                                strategy=Beam(width=3, length_penalty=0.7)), n=2)(
-                                  request, 4, key=7).host()
+    policy = Sampling(pad_token_id=12, stopping=early, strategy=Beam(width=3, length_penalty=0.7))
+    searched = TextGeneration(model, placed, sampling=policy, n=2)(request, 4, key=7).host()
+    if (processes := jax.process_count()) > 1:
+        # Over a paged pool split among the processes' rows, sized for every process's prompts.
+        paged = model.with_kv_cache(KVCache(page_size=2, groups=processes))
+        with generation.chosen(paged_decode="gathered"):
+            found = TextGeneration(paged, placed, sampling=policy, n=2)(request, 4, key=7).host()
+        np.testing.assert_array_equal(found.tokens, searched.tokens)
     drafted = TextGeneration(model, placed,
                              sampling=Sampling(temperature=0, pad_token_id=12, stopping=early,
                                                strategy=Speculative(block=3)))(

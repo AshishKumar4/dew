@@ -26,6 +26,7 @@ from dew.nn.protocols import (
     OutputTable,
     RecomputeStatement,
     ReplacesTokens,
+    RoutingEntries,
     VocabularyRows,
     block_chunks_of,
     cache_ceiling,
@@ -126,6 +127,12 @@ class DecoderHooks(nn.Module):
         """The decoder's trunk layers that read blocks, by their attention chunk (`BlockReading`); the
         wrapper's own modules read none."""
         return block_chunks_of(self._hooked)
+
+    @nn.nowrap
+    def routing_entries(self) -> tuple[int, ...] | None:
+        """The stack layer each entry of its decoder's routing record runs (`RoutingEntries`), whose records a
+        rollout of the wrapper replays; None where its decoder states none."""
+        return self._hooked.routing_entries() if isinstance(self._hooked, RoutingEntries) else None
 
 
 class DecoderWrapper(DecoderHooks):

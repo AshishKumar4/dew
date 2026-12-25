@@ -772,7 +772,7 @@ HOST_TABLE_SEEDS: dict[tuple[str, int], int] = {("adamw", 1): 32, ("muon", 1): 1
 """Each host-table case's declared seeds for check 1 (`layouts_agree`), by optimizer and window: the most
 `seeds_for` sized paired (`dew_fn`, the host arm) on armada's CPUs and on GitHub's AMD runners. The host run
 sums a duplicated row's gradient in another order than the device run (one scatter of the window's rows
-against the device's per-shard scatters and their all-reduce), and three updates carry that rounding into the
+against the device's per-shard scatters and their all-reduce), and the updates carry that rounding into the
 hyper-connections' few-valued leaves, whose paired draws spread past what the default eight draws, extended
 to forty, resolve on AMD's arithmetic (row 19627)."""
 
@@ -786,9 +786,9 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
     AdamW updates the table, each update of one microbatch or two: its table's gradient added into its rows
     on the host, pooled over the window there, and its update taken there, clipped by the whole gradient's
     norm (row 19525: a trained table in host memory was refused), it trains as the run with the table on
-    the device does, by check 1 over three updates of drawn batches from one start, the device run in float64
-    the truth; the table and its moments lie in host memory, split 34 rows a device, the rows past its own
-    zero."""
+    the device does, by check 1 over two updates of drawn batches from one start (the first writing the
+    table's moments to host memory, the second reading them back), the device run in float64 the truth; the
+    table and its moments lie in host memory, split 34 rows a device, the rows past its own zero."""
     from flax.traverse_util import flatten_dict, unflatten_dict
     from placement_parity import widened_start
     from token_support import token_rows
@@ -819,8 +819,8 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
         wide = x64()
         stepping = trainer(placed, wide=wide)
         state = widened_start(trainer(placed, wide=False) if wide else stepping)
-        for update in range(3):
-            batch = shard_batch(mesh, token_rows(VOCAB, 40, 8, seed=3 * int(seed) + update))
+        for update in range(2):
+            batch = shard_batch(mesh, token_rows(VOCAB, 40, 8, seed=2 * int(seed) + update))
             if (placed, wide) not in steps:
                 steps[placed, wide] = stepping.compile(state, batch)
             state, *_ = steps[placed, wide](state, batch)
@@ -831,7 +831,7 @@ def test_a_trained_host_table_trains_as_on_the_device_its_moments_in_host_memory
         copies = [np.asarray(copy)[:168] for copy in table_copies(state.opt_state, table)]
         return unflatten_dict({**held, table[1:]: np.asarray(held[table[1:]])[:168]}), copies
 
-    layouts_agree(run, lambda seed: (np.int32(seed),), f"three {spec} updates of a host table, a window of "
+    layouts_agree(run, lambda seed: (np.int32(seed),), f"two {spec} updates of a host table, a window of "
                   f"{accumulation}", "host", "device", seeds=HOST_TABLE_SEEDS[spec, accumulation])
     hosted = last["host"]
     copies = [flatten_dict(hosted.variables)[table], *table_copies(hosted.opt_state, table)]

@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import uuid
 
-from benchmark_lm_serving import engine_sweep, stamped, vllm_parallelism
+from benchmark_lm_serving import engine_sweep, longest_prompt, stamped, vllm_parallelism
 
 COHORT = "vllm"
 """The releases this file runs against, which its type check reads (tools/reference_releases.RELEASES)."""
@@ -26,7 +26,7 @@ async def engine_points(args):
     from vllm.v1.engine.async_llm import AsyncLLM
 
     engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
-        model=args.model, dtype="bfloat16", max_model_len=args.prompt + args.output,
+        model=args.model, dtype="bfloat16", max_model_len=longest_prompt(args) + args.output,
         max_num_seqs=max(args.slots), gpu_memory_utilization=0.90,
         generation_config="vllm", enable_prefix_caching=False, disable_log_stats=True, **parallelism))
 

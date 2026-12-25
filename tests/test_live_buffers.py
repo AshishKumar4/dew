@@ -530,6 +530,33 @@ def test_a_launchs_stated_output_it_updates_in_place_is_what_it_states():
     assert found["k"] == (frozenset({(0, 0)}), frozenset({(0, 1)})), found
 
 
+def test_a_cublas_call_an_inlined_composite_made_is_its_dots_whatever_the_composite_states():
+    """A cuBLAS call XLA makes of a composite's decomposition it inlines carries the composite's frontend
+    attributes, its `output_dims` among them, which state the composite's outputs: the call's provenance is
+    its dot's all the same, its workspace's none's, whether they name an operand it lacks (the composite's
+    third) or misplace the ones it has (row 20131: read as the call's own, they indexed past its operands)."""
+    from live_buffers_support import descended
+
+    numbers = ('backend_config={"gemm_backend_config":{"dot_dimension_numbers":{"lhs_contracting_dimensions":'
+               '["1"],"rhs_contracting_dimensions":["0"],"lhs_batch_dimensions":[],"rhs_batch_dimensions":[]}}}')
+    found = descended(
+        "HloModule m, entry_computation_layout={(f32[8,4]{1,0}, f32[4,16]{1,0})->(f32[8,16]{1,0}, "
+        "f32[8,16]{1,0})}\n\n"
+        "ENTRY e {\n"
+        "  p0 = f32[8,4]{1,0} parameter(0)\n"
+        "  p1 = f32[4,16]{1,0} parameter(1)\n"
+        '  past = (f32[8,16]{1,0}, s8[64]{0}) custom-call(p0, p1), custom_call_target="__cublas$gemm",\n'
+        f"    {numbers}, frontend_attributes={{output_dims=\"[[[[2,0]],[[2,1]]]]\"}}\n"
+        '  misplaced = (f32[8,16]{1,0}, s8[64]{0}) custom-call(p0, p1), custom_call_target="__cublas$gemm",\n'
+        f"    {numbers}, frontend_attributes={{output_dims=\"[[[[1,1]],[[0,0]]]]\"}}\n"
+        "  a = f32[8,16]{1,0} get-tuple-element(past), index=0\n"
+        "  b = f32[8,16]{1,0} get-tuple-element(misplaced), index=0\n"
+        "  ROOT t = (f32[8,16]{1,0}, f32[8,16]{1,0}) tuple(a, b)\n"
+        "}\n")
+    dot = (frozenset({(0, 0)}), frozenset({(1, 1)}))
+    assert found["past"] == found["misplaced"] == [dot, (frozenset(),)], found
+
+
 def test_a_lone_output_a_launch_updates_in_place_is_the_fill_it_updates():
     """A launch's one result aliased to a fill it adds into (a lone result, its alias's output index empty),
     stating no `output_dims`: its dimensions those the launch's `operand_dims` states the fill's (row 16716),

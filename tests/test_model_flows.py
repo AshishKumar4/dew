@@ -31,11 +31,14 @@ def store():
 
 
 def test_a_packed_flows_exact_banks_are_its_banks_values():
-    """A packed flow's truths read each bank's exact matrix from its bits (`model_flows.exact_banks`, by
-    integer arithmetic and casts, its products in the truth's float64): each value its bfloat16 decode (code
-    times block scale over 2^8, exact) times its factor (2^8 times its expert's scale), multiplied on the
-    host in float64, where their product is exact, bit for bit."""
+    """A packed flow's truths read each bank's exact matrix from its bits (`model_flows.exact_banks`, each
+    code's value selected by its nibble, its products in the truth's float64): each value its bfloat16 decode
+    (code times block scale over 2^8, exact) times its factor (2^8 times its expert's scale), multiplied on
+    the host in float64, where their product is exact, bit for bit; and a float64 truth's, no narrower
+    result feeding them (`_of_float64`: the decode's float32 multiply of a subnormal code's value fed them,
+    refused as a narrow truth in a packed flow's prepare)."""
     from flax.traverse_util import flatten_dict
+    from reference_error import _of_float64
 
     from dew.algebra.bits import NVFP4_OWED
     from dew.nn.kernels.formats import NvFp4
@@ -60,6 +63,12 @@ def test_a_packed_flows_exact_banks_are_its_banks_values():
                     * np.asarray(bank.scale, np.float64)[..., None, None])
             assert matrix.dtype == jnp.float64
             np.testing.assert_array_equal(np.asarray(matrix), want)
+
+        def matrices(taken):
+            return model_flows.exact_banks(taken)[QUANTIZATION]
+
+        wide = jax.tree.map(widened, drawn)
+        _of_float64("a packed flow's exact banks", jax.jit(matrices), (drawn,), matrices(wide))
 
 
 def test_the_flows_prepares_hold_every_program_once_each_in_one_variants_process():

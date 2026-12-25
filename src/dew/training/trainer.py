@@ -155,9 +155,9 @@ from dew.training.distributed import (
     Produced,
     check_batch,
     check_stream,
+    in_trainer_scope,
     marked,
     microbatch_shapes,
-    numbered,
     placed_start,
     ruled,
     stage_microbatches,
@@ -302,7 +302,7 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     numerics: Numerics | None = None
     """The run's numerics (`dew.nn.numerics.Numerics`), a run config's `trainer.precision`: every program
     the trainer traces runs under its products, forms, low-precision recipe and outputs
-    (`generation.run_precision`), its entry points' and a step compiled ahead's (`under_numerics`), the
+    (`generation.run_precision`), its entry points' and a step compiled ahead's (`trainer_scope`), the
     parameters it draws fresh are stored in its `dtypes.params` and its `loss_scaling` scales the loss
     (`numerics_read`); a model it trains computing in another dtype than its `dtypes.compute` is refused.
     It states what `param_dtype` and `dynamic_scale` state, so it is set without them."""
@@ -469,7 +469,7 @@ class Trainer(Generic[Loss, Effects]):
     # ------------------------------------------------------------------ The state
     # ------------------------------------------------------------------
 
-    @numbered
+    @in_trainer_scope
     def initial_state(self, initializer: Initializer | None = None,
                       key: int | jax.Array | None = None) -> TrainState:
         """Build the state a fresh run starts from, a DiLoCo run's with its groups' copies (`DiLoCo.started`),
@@ -541,6 +541,7 @@ class Trainer(Generic[Loss, Effects]):
         """`state` (`initial_state`'s, `stored`'s) held and placed as the step holds it, as `fit` starts."""
         return self._staging.supplied(self._staging.received(self.objective, state), self.shardings)[0]
 
+    @in_trainer_scope
     def stored(self, state: TrainState) -> TrainState:
         """`state` with a stage-local run's layers on `layers_N`, whole on every stage, every mirror alike,
         each host table at its own rows: for a reader by layer name (an export), each layer on each device."""
@@ -683,11 +684,16 @@ class Trainer(Generic[Loss, Effects]):
                         self._validation, _cache.carried())
 
     @functools.cached_property
+    @in_trainer_scope
     def _staging(self) -> StageLocal:
         """Where the step keeps each pipelined run stacked by stage (`StageLocal.of`); none for a CPU-owned
         state, which streams its stack's banks, nor a DiLoCo run, whose groups' copies stack apart. An
         optimizer read layer by layer (`OptimConfig.stacked`, `layerwise`) is trusted to; any other is read as
-        its commit calls it, handed the run's progress where it is bounded in examples."""
+        its commit calls it, handed the run's progress where it is bounded in examples. Decided in the
+        trainer's scope wherever it is first read (`trainer_scope`: a one-stage state's runs stacked as their
+        scan reads them), so a caller placing its state before any entry point (`_as_step`) holds it as
+        `fit` does (the scanned default's train: a draw placed first stepped its layers apart, its fit
+        scanned them, and their states parted bit for bit)."""
         built = self._config.stacked() if self._config is not None else self._layerwise
         local = self.layout.stage_local and self.diloco is None and not self.host_master
         return StageLocal.of(self.objective, self.device_mesh, optimizer=None if built else self.optimizer,
@@ -701,6 +707,7 @@ class Trainer(Generic[Loss, Effects]):
         with self._declared():
             return self._config.groups(state.variables["params"])
 
+    @in_trainer_scope
     @ruled
     def shardings(self, state: TrainState) -> Placement[TrainState]:
         """Return where each field of `state` is placed, on the axes that suit its kind.
@@ -765,7 +772,7 @@ class Trainer(Generic[Loss, Effects]):
             pending = dataclasses.replace(pending, started=started)
         return dataclasses.replace(placed, accumulation=pending)
 
-    @numbered
+    @in_trainer_scope
     @ruled
     def validate(self, batch: Batch | None = None, *, steps: int | None = None) -> Validation:
         """What `fit` checks of the state before it places it (`Layout.validate`), read without
@@ -826,7 +833,7 @@ class Trainer(Generic[Loss, Effects]):
             return agreed("state placement", functools.partial(
                 self.layout.validate, self.device_mesh, placed))
 
-    @numbered
+    @in_trainer_scope
     @ruled
     def place(self) -> tuple[TrainState, Placement[TrainState], bytes | None]:
         """Put the state on the mesh, fresh or restored, once `validate`'s checks pass.
@@ -845,6 +852,7 @@ class Trainer(Generic[Loss, Effects]):
         # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
         return self.placed_passes(state, training), shardings, position
 
+    @in_trainer_scope
     def placed_passes(self, state: TrainState, training: JSON) -> TrainState:
         """`state`, a placement's, bound to the key its run's pass counts draw under (`passes_words`): the
         one its checkpoint's training record states (`training`, `recorded_words`), else this trainer's own
@@ -860,6 +868,7 @@ class Trainer(Generic[Loss, Effects]):
             return ()
         return recorded_words(training) or key_words(self.key)
 
+    @in_trainer_scope
     def passes_words(self, state: TrainState) -> tuple[int, ...]:
         """The words of the key `state`'s run draws its pass counts under (`PhasePasses.draw`): those its
         placement bound it to, carried to each state a compiled step made of it (`DrawBindings`), so a later
@@ -1085,7 +1094,7 @@ class Trainer(Generic[Loss, Effects]):
             raise ValueError(f"an update of {self.update.tokens} tokens pools the data's token batches, "
                              "which no loader has stated yet: fit it with a loader, which states one")
 
-    @numbered
+    @in_trainer_scope
     @ruled
     def compile(self, state: TrainState, batch: Batch, trials: Trials | None = None) -> CompiledStep:
         """Compile a transaction over the state and one produced global batch (`StepCompiler.compile`).
@@ -1264,7 +1273,7 @@ class Trainer(Generic[Loss, Effects]):
         """
         return self._fit(dataset, state=state, resume=resume, **asked)
 
-    @numbered
+    @in_trainer_scope
     @ruled
     def _fit(self, dataset: Dataset | Loader | Handed, *, state: TrainState | None = None,
              resume: Resume = "auto", admitted: Resumed | None = None, **asked: Unpack[FitArguments]
@@ -1973,8 +1982,10 @@ class Trainer(Generic[Loss, Effects]):
         if run.pooled:
             run.emptied = Emptied(functools.partial(pooled_first, plan.dataset, run.partition), run.marked,
                                   functools.partial(shard_batch, self.device_mesh, reads=reads))
+        # Its batches ahead placed once the step reading the first is compiled (`FitRun.placed_ahead`).
         return DevicePrefetchIterator(source, self.device_mesh, self._shape.prefetch, source_state=position,
-                                      reads=reads, prepare=prepare, restore=restore, primed=primed,
+                                      ahead=False, reads=reads, prepare=prepare, restore=restore,
+                                      primed=primed,
                                       records_start=self._rolls_back,
                                       started=run.primed_from if primed is not None else None)
 
@@ -2465,6 +2476,8 @@ class Trainer(Generic[Loss, Effects]):
                          int(trials.state.step) if reported is None else reported)
             self._unproven = True
         settled_heap(run)  # A step the process held, its fit's start collected all the same.
+        # The step admitted on the devices as its reads left them, its stream places batches ahead of it.
+        run.placed_ahead()
         # The step compiled for this batch's signature, which a profile window that stops after it names.
         run.signature = run.signatures.get(signature)
         return (*self._compiler.drawn(compiled[signature], interval, run.current), trials.state)

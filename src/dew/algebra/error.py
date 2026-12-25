@@ -9,9 +9,8 @@ differ in error, which depends on every operand form a candidate reads."""
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import logging
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -182,40 +181,56 @@ def _chosen(written: Candidate, candidates: list[Candidate], *, admits: Callable
             accurate: bool, in_range: Callable[[Callable], bool] | None,
             baseline: Callable | None = None) -> Choice:
     """`choose`'s choice among `candidates`, `written` the form as written (`choose`'s `baseline` the
-    reference in its place where given)."""
+    reference in its place where given). Each candidate's range and admission are judged once, as the choice
+    first needs them: under the default numerics none after the one chosen."""
     proposed_all = tuple(candidates)
-    ordered: Iterator[Candidate] = iter(proposed_all)
-    if in_range is not None:
-        # Each candidate's range judged once, as its turn in price order comes: under the default numerics
-        # none after the one chosen is judged. The form as written is judged first, as the anchor; where it is
-        # out of range the first in range is, put back in front of the rest.
-        as_written, standing_held = written, in_range(written.function)
-        ordered = (candidate for candidate in proposed_all
-                   if (standing_held if candidate is as_written else in_range(candidate.function)))
-        if not standing_held:
-            if (kept := next(ordered, None)) is None:
-                names = [found.name for found in proposed_all]
-                raise OutOfRange("no candidate is finite wherever its truth is: the engine holds no rule "
-                                 f"reaching a form in range (proposed {names})")
-            written, ordered = kept, itertools.chain((kept,), ordered)
+    ranges: dict[int, bool] = {}
+
+    def ranged(candidate: Candidate) -> bool:
+        if in_range is None:
+            return True
+        if (found := ranges.get(id(candidate))) is None:
+            found = ranges[id(candidate)] = in_range(candidate.function)
+        return found
+
+    # The form as written is judged first, as the anchor; where it is out of range, the first in range in
+    # price order is.
+    if not ranged(written):
+        if (kept := next((candidate for candidate in proposed_all if ranged(candidate)), None)) is None:
+            names = [found.name for found in proposed_all]
+            raise OutOfRange("no candidate is finite wherever its truth is: the engine holds no rule "
+                             f"reaching a form in range (proposed {names})")
+        written = kept
     # The anchor every candidate is admitted against: the form as written, which stands admitted itself, or
     # the baseline, a reference alone.
     anchor, standing = (written.function, written) if baseline is None else (baseline, None)
-    passing = (candidate for candidate in ordered
-               if candidate is standing or admits(candidate.function, anchor))
+    admissions: dict[int, bool] = {}
+
+    def admitted(candidate: Candidate) -> bool:
+        if (found := admissions.get(id(candidate))) is None:
+            found = admissions[id(candidate)] = ranged(candidate) and (
+                candidate is standing or admits(candidate.function, anchor))
+        return found
+
     if not accurate:
         # The first in price order admitted: no later candidate judged.
-        if (first := next(passing, None)) is not None:
+        first = next((candidate for candidate in proposed_all if admitted(candidate)), None)
+        if first is not None:
             return Choice(first, proposed_all)
         raise ValueError("no candidate is as exact as its baseline: the gate admits none")
-    # Under the accurate numerics, every candidate as exact as the anchor is a reference too, each admitted
-    # against it once: one that is not (a regrouping past the float's range where the form as written is
-    # finite) raises no bar and is never chosen.
-    admitted = list(passing)
-    references = [anchor, *(candidate.function for candidate in admitted if candidate is not standing)]
-    for candidate in admitted:
-        if all(admits(candidate.function, reference) for reference in references
-               if reference is not candidate.function and (candidate is standing or reference is not anchor)):
+
+    # Under the accurate numerics, every admitted candidate but the standing one (the anchor itself) is a
+    # reference too: the first admitted in price order as exact as every other reference is chosen. One not
+    # admitted (a regrouping past the float's range where the form as written is finite) raises no bar and is
+    # never chosen; so a reference a candidate is as exact as bars none whatever its admission, which is then
+    # never judged (every proposal's range, judged before any choice, took most of a generation's time).
+    def bars(candidate: Candidate, reference: Candidate) -> bool:
+        return not admits(candidate.function, reference.function) and admitted(reference)
+
+    for candidate in proposed_all:
+        if admitted(candidate) and not any(
+                bars(candidate, reference) for reference in proposed_all
+                if reference is not standing and reference.function is not candidate.function):
             return Choice(candidate, proposed_all)
     raise ValueError("no candidate is as exact as every other: the gate admits none")
 

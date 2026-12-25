@@ -24,8 +24,6 @@ each pair of value heads sharing a key head's moment; eight key heads, so a draw
 key head's sum over every token and key, holds eight (two held its pooled ratio's interval past 1.5 at 80
 draws)."""
 CHUNK = 16
-SEEDS = 16
-"""Each site's declared seeds."""
 TEMPLATED = (2, 80, 2, 4, 32, 32)
 """The delta rule erasing along reads of its own on the recurrence template (`chunk_forward.forward`'s
 `reads`): a whole chunk of its 64 tokens and a part one, two value heads a key head's."""
@@ -62,7 +60,6 @@ def with_key_decays(query, key, value, log_decay, beta, state, reads):
     """Give every key the same decay as its head."""
     keyed = jnp.broadcast_to(log_decay[..., None], (*log_decay.shape, key.shape[-1]))
     return read_erased_on_the_template(query, key, value, keyed, beta, state, reads)
-
 
 
 def but_state(fn):
@@ -186,19 +183,21 @@ def sixteen_bit_read_erase(seed):
     return q, k, v, g, beta, state, reads, (d_out, d_final)
 
 
-def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart():
+@pytest.mark.check1_shards(seeds=16, per_task=8)
+def test_a_grouped_read_erase_on_the_template_is_as_exact_as_its_heads_apart(request):
     """A 16-bit delta rule erasing along reads of its own through the chunked op on the template, its keys
     and reads a key head's over two value heads each (`TEMPLATED`), on par from float64 with the same call
     whose keys and reads are repeated a value head's each before it (check 1, the truth its recurrence a
     token at a time): its output, final memory and every operand's gradient, the key heads' summed over
     their value heads by the repeat's own derivative. A value head reading another key head's keys or
     reads, or a gradient summed onto the wrong key head, moves its leaves far past the repeated call's,
-    whose arithmetic is the grouped call's (head review of 410aee86f)."""
+    whose arithmetic is the grouped call's (head review of 410aee86f). Its seeds two tasks' (row 20088: a
+    task of all 16 ran past a task's bound)."""
     group = TEMPLATED[3] // TEMPLATED[2]
     assert_as_exact(jax.jit(with_gradients(read_erased_on_the_template)),
                     jax.jit(with_gradients(functools.partial(read_erased_on_the_template, group=group))),
-                    sixteen_bit_read_erase, "a grouped read erase on the template", seeds=SEEDS,
-                    truth_fn=jax.jit(with_gradients(read_erased)))
+                    sixteen_bit_read_erase, "a grouped read erase on the template",
+                    seeds=marked_seeds(request), truth_fn=jax.jit(with_gradients(read_erased)))
 
 
 def test_a_read_erase_on_rimes_launches_is_as_exact_as_fla_on_its_tied_rule():
@@ -378,7 +377,6 @@ def test_the_squash_saturated_keeps_the_centers_and_moments_gradients():
     for got, want in zip(found, expected, strict=True):
         assert np.all(got != 0)
         np.testing.assert_array_equal(np.sign(got), np.sign(want))
-
 
 
 def test_the_squash_saturated_keeps_its_second_derivative():

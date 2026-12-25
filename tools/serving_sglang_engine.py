@@ -4,7 +4,7 @@ interpreter (the fleet's DEW_SGLANG_PYTHON), the bench's clocks and sweep its ow
 from __future__ import annotations
 
 
-from benchmark_lm_serving import engine_sweep, stamped
+from benchmark_lm_serving import engine_sweep, longest_prompt, stamped
 
 COHORT = "sglang"
 """The releases this file runs against, which its type check reads (tools/reference_releases.RELEASES)."""
@@ -14,7 +14,8 @@ async def sglang_points(args):
     """SGLang's engine in-process, on the same clocks as vllm-engine, its output token ids."""
     import sglang
 
-    engine = sglang.Engine(model_path=args.model, dtype="bfloat16", context_length=args.prompt + args.output,
+    engine = sglang.Engine(model_path=args.model, dtype="bfloat16",
+                           context_length=longest_prompt(args) + args.output,
                            max_running_requests=max(args.slots), mem_fraction_static=0.90,
                            disable_radix_cache=True, skip_tokenizer_init=True, log_level="error")
     policy = {"temperature": 0, "top_p": 1, "top_k": -1, "min_p": 0, "repetition_penalty": 1,

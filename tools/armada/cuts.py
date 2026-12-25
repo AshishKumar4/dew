@@ -536,11 +536,10 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
     return _with_orphan(groups, whole_risk)
 
 
-def complete_rows(held_: list[dict], *, require_tests: bool = False) -> list[dict] | None:
-    """One canonical complete-cut classifier (shared by `complete`, warm `verdicts.folded`, and cold
-    `fold.entries`, row 19078): returns `held_` in group order iff every row is green (and carries
-    `tests` when `require_tests=True`) and covers either the whole file (`""`) or exact `1/N..N/N`."""
-    if not held_ or any(row["exitCode"] != 0 or (require_tests and "tests" not in row) for row in held_):
+def complete_rows(held_: list[dict]) -> list[dict] | None:
+    """`held_`, a file's rows in main's CI's verdict, in group order iff every one is green and carries its
+    `tests` and they cover either the whole file (`""`) or exact `1/N..N/N` (row 19078)."""
+    if not held_ or any(row["exitCode"] != 0 or "tests" not in row for row in held_):
         return None
     groups = {row["name"].partition("#")[2]: row for row in held_}
     if set(groups) == {""}:
@@ -550,22 +549,6 @@ def complete_rows(held_: list[dict], *, require_tests: bool = False) -> list[dic
     if None not in matched and len(counts) == 1 and len(groups) == (count := counts.pop()):
         return [groups[f"{group}/{count}"] for group in range(1, count + 1)]
     return None
-
-
-def complete(rows: Mapping[str, list[dict]]) -> dict[str, list[dict]]:
-    """Each test file main's CI ran whole or as every group of one cut, from its rows by file (ci.py's
-    `verdict_rows`), every row green: its rows in group order (one, its whole row, where it ran whole)."""
-    found: dict[str, list[dict]] = {}
-    for name, held_ in rows.items():
-        if (ordered := complete_rows(held_)) is not None:
-            found[name] = ordered
-    return found
-
-
-def ran(rows: Mapping[str, list[dict]]) -> dict[str, list[float]]:
-    """How main's CI ran each test file (`complete`): each group's seconds in order (one, its whole row's,
-    where it ran whole); none where a row is red or a group is missing."""
-    return {name: [row["seconds"] for row in held_] for name, held_ in complete(rows).items()}
 
 
 def stale(session, own: dict[str, float], observed: dict[str, float], seconds: float, cut: int,

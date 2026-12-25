@@ -137,6 +137,14 @@ def array_rows(path, leaf, shape: tuple[int, ...]) -> list:
     return [leading_row(leaf, index) for index in np.ndindex(*leaf.shape[:len(shape)])]
 
 
+def holds_banks(tree) -> bool:
+    """Whether `tree` holds a run's bank under the run's name (`layers_3_7`, `dew.inference.banks.banked`)
+    at any depth."""
+    return isinstance(tree, Mapping) and any(
+        (isinstance(value, Mapping) and len(group_layers(name) or ()) > 1) or holds_banks(value)
+        for name, value in tree.items())
+
+
 def stage_count(tree) -> int:
     """How many stages the first run `tree` holds stacked by stage (`stored_by_stage`) stacks over, one
     for a tree that holds none."""
