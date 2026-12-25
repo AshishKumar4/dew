@@ -2376,3 +2376,32 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
         assert not [each for each in calls if each.kind == "mosaic_gpu"], calls
         native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
         assert native and all(each.spills == 0 for each in native), native
+
+
+def test_a_diagonal_walk_plans_its_spans_on_the_devices_own_multiprocessors():
+    """An H100 of 114 multiprocessors (a PCIe part's), not the catalog H100's 132 (row 19951): the diagonal
+    walk's span Dew plans (`rows_dispatch.diagonal_span`) is the one Rime's layout derives on the device,
+    another than the catalog part's at this shape, and Rime's planner at the device's facts
+    (`composites.common.declined`, as XLA's lowering plans the composite there) admits the walk carrying it
+    and declines the catalog part's span: the route Dew gives Rime is the launch Rime's lowering takes, never
+    the decomposition XLA inlines in its place."""
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common, walks
+    from dew.nn.kernels import diagonal, generation
+
+    rows, length, channels = 1, 65536, 256
+    case = diagonal.DiagonalCase(False, (rows, length, channels), jnp.dtype(jnp.bfloat16),
+                                 jnp.dtype(jnp.float32), 1, False)
+    operands = (jax.ShapeDtypeStruct((rows, length, channels), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, length, channels), jnp.float32),
+                jax.ShapeDtypeStruct((rows, channels), jnp.float32))
+    with generation.assumed(generation.gpu_target("sm90").replace(multiprocessors=114)):
+        walk = case.walk("sm_90a")
+        assert walk is not None and walk[1] == 114, walk
+        device = rows_dispatch.diagonal_span(*walk)
+        catalog = rows_dispatch.diagonal_span(walk[0], 0, *walk[2:])
+        assert device != catalog, (device, catalog)
+        for span, held in ((device, None), (catalog, "declined")):
+            refused = common.declined("sm_90a", functools.partial(walks.diagonal_scan, span_tokens=span),
+                                      *operands)
+            assert (refused is None) == (held is None), (span, refused)

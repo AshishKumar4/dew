@@ -153,19 +153,25 @@ def _launch_dims(plan: XlaCompositePlanDict) -> str | None:
 def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[str, AttrInput],
                    operands: tuple[jax.Array, ...]) -> XlaCompositePlanDict:
     """Rime's plan of `name`'s launch on `sm` over `operands` (`rime.codegen_plan_xla_composite`), its
-    results typed as `decomposition`'s, planned and not emitted: whether its lowering admits it (and why
-    not), its layouts and aliases, and its outputs' dimensions as its kernel's contract states them. The one
-    statement a launch's admission and its dimensions are read from, once for each composite, attributes and
-    operand types."""
-    return _plan_of(sm, name, decomposition, tuple(sorted(attrs.items())),
+    results typed as `decomposition`'s, planned and not emitted, on the target's device as XLA describes it
+    to Rime's lowering (`rows_dispatch.target_facts`: its multiprocessors and a block's opt-in shared memory):
+    whether its lowering admits it (and why not), its layouts and aliases, and its outputs' dimensions as its
+    kernel's contract states them. The one statement a launch's admission and its dimensions are read from,
+    once for each composite, attributes, operand types and device."""
+    from dew._rime.rows_dispatch import target_facts
+
+    return _plan_of(sm, target_facts(), name, decomposition, tuple(sorted(attrs.items())),
                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
 
 
 @functools.lru_cache(maxsize=1024)
-def _plan_of(sm: str, name: str, decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
+def _plan_of(sm: str, facts: tuple[int, int], name: str, decomposition: Callable,
+             attrs: tuple[tuple[str, AttrInput], ...],
              operands: tuple[jax.ShapeDtypeStruct, ...]) -> XlaCompositePlanDict:
+    sm_count, shared = facts
     result_types = jax.tree.leaves(jax.eval_shape(functools.partial(decomposition, **dict(attrs)), *operands))
-    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs))
+    return _rime.codegen_plan_xla_composite(sm, name, operands, tuple(result_types), dict(attrs),
+                                            sm_count=sm_count, smem_per_block_optin=shared)
 
 
 def _makes_nothing(decomposition: Callable, args: tuple, attrs: dict) -> bool:

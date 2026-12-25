@@ -52,12 +52,13 @@ class DiagonalCase:
     starts: bool
 
     def walk(self, sm: str) -> tuple | None:
-        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`), None
-        where a dtype is none Rime's walk reads."""
+        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`) on
+        `sm`'s device of the target's multiprocessors (`rows_dispatch.target_facts`), None where a dtype is
+        none Rime's walk reads."""
         tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
         if None in tags or len(self.shape) != 3 or 0 in self.shape:
             return None
-        return (sm, *self.shape, *tags, self.group, self.starts)
+        return (sm, _rime_rows.target_facts()[0], *self.shape, *tags, self.group, self.starts)
 
 
 SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (

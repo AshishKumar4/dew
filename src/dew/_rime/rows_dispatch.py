@@ -152,6 +152,16 @@ def target_sm() -> str | None:
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
+def target_facts() -> tuple[int, int]:
+    """The active target's multiprocessors and the shared memory a block of it may opt into, as XLA describes
+    the device Rime's lowering plans for (`generation.gpu_target`'s: a real GPU's own, an assumed one's
+    stated or canonical); zero where unknown, which Rime reads as its catalog part's. Every plan Dew asks of
+    Rime reads them, so its admission, a residual's shape and the launches its lowering emits are planned
+    alike."""
+    target = generation.gpu_target()
+    return target.multiprocessors or 0, target.shared_limit or 0
+
+
 def io_dtype_tag(dtype: DTypeLike) -> str | None:
     """Map a Dew floating dtype to the native Rime planner IO tag, or None when unsupported."""
     return _IO_DTYPE_TAGS.get(jnp.dtype(dtype))
@@ -251,25 +261,27 @@ def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
 
 
 @functools.lru_cache(maxsize=512)
-def diagonal_planned(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
-                     gate_group: int, has_starts: bool) -> bool:
+def diagonal_planned(sm: str, sm_count: int, batch: int, seq_len: int, channels: int, io_dtype: str,
+                     gate_dtype: str, gate_group: int, has_starts: bool) -> bool:
     """Whether Rime's native channel walk admits the diagonal recurrence's forward and backward
-    (`rime.diagonal_scan` and `_bwd`) on `sm`, a log decay serving `gate_group` channels."""
+    (`rime.diagonal_scan` and `_bwd`) on `sm`'s part of `sm_count` multiprocessors (`target_facts`), a log
+    decay serving `gate_group` channels."""
     return all(
         accepts(_rime.codegen_emit_diagonal_scan_ptx, sm, batch, seq_len, channels, io_dtype=io_dtype,
-                 gate_dtype=gate_dtype, gate_group=gate_group, has_starts=has_starts, backward=backward)
+                gate_dtype=gate_dtype, gate_group=gate_group, has_starts=has_starts, backward=backward,
+                sm_count=sm_count)
         for backward in (False, True))
 
 
 @functools.lru_cache(maxsize=512)
-def diagonal_span(sm: str, batch: int, seq_len: int, channels: int, io_dtype: str, gate_dtype: str,
-                  gate_group: int, has_starts: bool) -> int:
-    """The tokens of a span of Rime's channel walk on `sm` (its layout's), at which the forward returns each
-    span's entering state: the composites' `span_tokens`, which Rime refuses where its layout derives
-    another."""
+def diagonal_span(sm: str, sm_count: int, batch: int, seq_len: int, channels: int, io_dtype: str,
+                  gate_dtype: str, gate_group: int, has_starts: bool) -> int:
+    """The tokens of a span of Rime's channel walk on `sm`'s part of `sm_count` multiprocessors (its layout's,
+    which the multiprocessors it fills derive), at which the forward returns each span's entering state: the
+    composites' `span_tokens`, which Rime refuses where its layout on the device derives another."""
     walk = _rime.codegen_emit_diagonal_scan_ptx(sm, batch, seq_len, channels, io_dtype=io_dtype,
                                                 gate_dtype=gate_dtype, gate_group=gate_group,
-                                                has_starts=has_starts)
+                                                has_starts=has_starts, sm_count=sm_count)
     return int(walk["layout"]["tokens"])
 
 
