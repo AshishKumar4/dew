@@ -1894,11 +1894,11 @@ class CausalTransformer(LinearProducts):
     def _layer_inputs(self, tokens, x, routed_experts, routed) -> LayerInputs | None:
         """The per-layer signal and routing replay the stack slices by layer."""
         embeddings = self.per_layer_inputs(tokens, x) if self.per_layer_input_dim else None
-        # A mixer computing by its layer's place reads it as data (`MixerBase.reads_depth`).
+        # A mixer computing by its layer's place reads it as data (`MixerBase.reads_depth`): one index a
+        # layer, the same at every token, so a scan holds L of them, not a row's tokens' worth each.
         mixers = {self.kind_of(kind).mixer or self.layer_mixer for kind in set(self.per_layer_types)}
         reads = any(mixer.reads_depth for mixer in mixers)
-        depth = None if not reads else jnp.broadcast_to(jnp.arange(self.num_layers, dtype=jnp.int32),
-                                                        (*tokens.shape, self.num_layers))
+        depth = None if not reads else jnp.arange(self.num_layers, dtype=jnp.int32)[None, None]
         if routed_experts is None:
             if routed is not None:
                 raise ValueError("routed marks the tokens a routing record covers; pass routed_experts")

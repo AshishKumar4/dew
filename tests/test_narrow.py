@@ -33,7 +33,7 @@ def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16, precision=None):
 
 
 def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8,
-             remat=None, longer=None, seed=0):
+             remat=None, longer=None, seed=0, dynamic_scale=False):
     """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons."""
     from dew.batch import TEXT_KEY
     from dew.training import Layout, MeshSpec, Trainer
@@ -46,7 +46,8 @@ def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8
     with chosen(narrow_copies='on' if copies else 'off', layer_scan='plain'):
         trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=MeshSpec(),
                           advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                                   param_dtype="float64" if wide else None),
+                                                   param_dtype="float64" if wide else None,
+                                                   dynamic_scale=dynamic_scale),
                           accumulation=accumulation,
                           split=split)
         # A configured optimizer built over the run's updates, as a fit builds it.
@@ -697,17 +698,21 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
 def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did_bit_for_bit(optimizer):
     """A run whose step takes each weight one narrowing read reads once at its copy (`at_copies`), its
     gradient held in bfloat16 from the backward to the update, trains bit for bit as the same optimizer
-    over no copies, each read casting its weight and widening its cotangent at the read: three steps of a
-    decoder, its parameters and moments; a clipped optimizer, which widens each gradient in its own reads,
-    and one wrapped in a chain, which reads its gradients as the step hands them over, widened."""
+    handed every gradient widened to fp32 at its read: under a loss scale of one, which takes no gradient at
+    a copy (its division would round one) and scales nothing. Three steps of a decoder over its copies, its
+    parameters, moments and copies; a clipped optimizer, which widens each gradient in its own reads, and
+    one wrapped in a chain, which reads its gradients as the step hands them over, widened."""
+    from flax.training import dynamic_scale
+
     from dew.optim import AdamW, Muon
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
     built = optax.chain(config.build(3)) if optimizer == "chained" else config
     taken, _, _ = _trained(built, copies=True)
-    widened, _, _ = _trained(built, copies=False)
-    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.opt_state)),
-                            jax.tree.leaves((widened.variables, widened.opt_state)), strict=True):
+    widened, _, _ = _trained(built, copies=True, dynamic_scale=dynamic_scale.DynamicScale(scale=1.0))
+    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.compute, taken.opt_state)),
+                            jax.tree.leaves((widened.variables, widened.compute, widened.opt_state)),
+                            strict=True):
         np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
 
 
