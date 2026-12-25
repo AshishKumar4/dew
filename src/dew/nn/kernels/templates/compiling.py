@@ -26,7 +26,7 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
 from dew import _cache, _records, communicators
-from dew._devices import RIME_PLATFORMS, deviceless, run_flag, xla_flag
+from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 from dew.telemetry import hlo
@@ -739,10 +739,8 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return options
     from dew.nn.kernels import options as kernel_options
 
-    if kernel_options.rime_rewriter_disabled() and run_flag(kernel_options.DISABLED_PASSES) is None:
-        options = kernel_options.merged(
-            options, {kernel_options.DISABLED_PASSES: kernel_options.RIME_REWRITER_PASS}
-        )
+    if kernel_options.rime_rewriter_disabled(has_rime_composite=has_rime_composite(lowered)):
+        options = kernel_options.without_pass(options, kernel_options.RIME_REWRITER_PASS)
     device = next(iter(devices))
     if (xla_flag("xla_gpu_enable_triton_gemm") is None
             and triton_wrong(lowered, generation.device_target(device))):
@@ -768,6 +766,8 @@ class _Requirements:
     reads_binaries: bool = False
     """Whether any region calls a Mosaic GPU or Pallas-Triton kernel (`reads_binaries`), a branch no run
     takes among them: XLA compiles every region, so certification reads each."""
+    rime_composite: bool = False
+    """Whether any region holds a `stablehlo.composite` targeting Rime (`rime.*`)."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -779,6 +779,9 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True
+            case "stablehlo.composite":
+                name = ir.StringAttr(op.attributes["name"]).value
+                needs.rime_composite |= name.startswith("rime.")
             case "stablehlo.custom_call":
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
                 needs.reads_binaries |= custom_call_kind(target) in ("mosaic_gpu", "triton")
@@ -794,6 +797,11 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     assert module is not None, "a lowered program states its StableHLO module"
     module.operation.walk(visit)
     return needs
+
+
+def has_rime_composite(lowered: jax.stages.Lowered) -> bool:
+    """Whether `lowered` contains any `stablehlo.composite` whose name begins with `'rime.'`."""
+    return _requirements(lowered).rime_composite
 
 
 def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:

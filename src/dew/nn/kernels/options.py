@@ -85,33 +85,37 @@ RIME_REWRITER_PASS = "rime-composite-rewriter"
 """XLA:GPU's in-process Rime HLO pass (`DISABLED_PASSES`), owning explicit `rime.*` composite lowering and
 Stage 5 plain-HLO fusion until Stage 5 splits into its own pass."""
 
-_STAGE5_XLA_CHOICES = frozenset({"grouped_matmul", "attention", "rms_norm", "swiglu"})
-"""Kernel choices whose plain XLA HLO patterns Stage 5 inside `RIME_REWRITER_PASS` auto-fuses into
-`__rime$kernel` when active."""
+
+def without_pass(options: Mapping[str, Option] | None, pass_name: str) -> dict[str, Option]:
+    """`options` with `pass_name` added to `DISABLED_PASSES`, preserving any passes disabled by `XLA_FLAGS`
+    (`run_flag`) or `options` itself (`merged`)."""
+    existing = run_flag(DISABLED_PASSES)
+    base = {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else None
+    return merged(base, options, {DISABLED_PASSES: pass_name})
 
 
-def rime_rewriter_disabled() -> bool:
-    """Whether the current compile context disables `RIME_REWRITER_PASS` so Stage 5 plain-HLO fusion does
-    not override `algebra.passes(on=False)` or explicit `xla` choices for Stage 5 families
-    (`_STAGE5_XLA_CHOICES`), unless an explicit `rime` route is named beside them."""
-    if not _cache.ALGEBRA.value.on:
-        return True
-    choices = _cache.KERNEL_CHOICES.value
-    return (any(name in _STAGE5_XLA_CHOICES and kernel == "xla" for name, kernel in choices)
-            and not any(kernel == "rime" for _, kernel in choices))
+def rime_rewriter_disabled(*, has_rime_composite: bool = False) -> bool:
+    """Whether the current compile context disables `RIME_REWRITER_PASS`: on `algebra.passes(on=False)` or
+    any explicit `xla` kernel choice, never when the lowered module already holds a `rime.*` composite."""
+    if has_rime_composite:
+        return False
+    return (not _cache.ALGEBRA.value.on
+            or any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value))
 
 
 def compiler_options() -> dict[str, Option]:
     """The XLA options a program Dew compiles takes beyond its target's (`compiling.targeted`), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, save those the run's XLA_FLAGS
-    sets itself (`run_flag`; Dew's own policy sets none of them there), plus `RIME_REWRITER_PASS` disabled
-    when `rime_rewriter_disabled()` holds. JAX takes compiler options on a program's outermost jit alone,
-    so a module's own jitted method runs under its calling program's options. It reads no device: a process
-    may form a program's options before joining its peers (`jax.distributed.initialize`)."""
+    sets itself (`run_flag`; Dew's own policy sets none of them there), plus `RIME_REWRITER_PASS` unioned
+    into `DISABLED_PASSES` when `algebra.passes(on=False)` holds (`without_pass`). Per-module `xla` kernel
+    choices are applied in `compiling.targeted` so modules holding `rime.*` composites keep their launches.
+    JAX takes compiler options on a program's outermost jit alone, so a module's own jitted method runs
+    under its calling program's options. It reads no device: a process may form a program's options before
+    joining its peers (`jax.distributed.initialize`)."""
     scoped = [{name: value for name, value in opened.items() if run_flag(name) is None}
               for opened in _COMPILED_WITH.get()]
-    if rime_rewriter_disabled() and run_flag(DISABLED_PASSES) is None:
-        scoped.append({DISABLED_PASSES: RIME_REWRITER_PASS})
+    if not _cache.ALGEBRA.value.on:
+        scoped.append(without_pass(None, RIME_REWRITER_PASS))
     return merged(*scoped)
 
 

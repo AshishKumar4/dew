@@ -495,10 +495,12 @@ def test_a_hybrid_moe_start_short_of_all_but_its_elementwise_values_jumps_to_the
         recurrent, context, full = (need_ahead(cut(ROOMY, remat), HYBRID_TEXT)
                                     for remat in ("all_but_recurrence_memory", CONTEXT, "full"))
         assert full < context < recurrent, (full, context, recurrent)
+        # Calibrate the start's peak under a tight limit (`context`) so the midpoint lies between `context`
+        # and the actual tight-device start need, independent of `ROOMY`-vs-tight XLA savings.
+        tight_start = need_ahead(cut(context), HYBRID_TEXT)
+        assert context < tight_start, (full, context, tight_start, recurrent)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
-        # Closer to `context` than midpoint, past what XLA's tighter-device schedule and dynamic-slice
-        # fusion save relative to `ROOMY` so the start misses while `CONTEXT` still fits.
-        plan = planned(cut(context + (recurrent - context) // 4), HYBRID_TEXT)
+        plan = planned(cut((context + min(recurrent, tight_start)) // 2), HYBRID_TEXT)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "refused"))
         with pytest.raises(PlanRefused) as refused:
             planned(cut(2 * full - recurrent), HYBRID_TEXT)
