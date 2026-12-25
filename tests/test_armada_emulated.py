@@ -73,7 +73,7 @@ def test_a_listed_file_runs_on_emulated_gpus_alone_as_a_task_of_its_own(ci, tmp_
     rows = ci.verdict_rows(verdict)
     assert list(rows) == ["tests/test_a.py"]
     record = {"tests/test_a.py::test_a": 1.0, f"{FILE}::test_e": 1.0}
-    folded = ci.folded_entries(record, verdict, 30.0, rows)
+    folded = ci.folded_entries(record, 30.0, rows)
     assert folded[f"{FILE}::test_e"] == 1.0 != folded["tests/test_a.py::test_a"]
 
 
