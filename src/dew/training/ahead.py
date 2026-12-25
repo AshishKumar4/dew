@@ -947,8 +947,10 @@ class BuildTarget:
         the host's CPUs for a CPU's build (`cpu`), which a GPU's process holds beside its GPUs; else those
         of the backend its compiler is (`compiler`): Rime's plugin's for Rime's, and for XLA's its CUDA
         backend's for a CUDA GPU's build (one of a compute capability), whichever backend is the process's
-        default, else the process's own."""
-        return jax.devices(self.own_backend)
+        default, else the process's own. A process without that backend gives its default's, which `held`
+        then refuses as another target's."""
+        backend = self.own_backend
+        return jax.devices(backend if backend in backends() else None)
 
     @property
     def own_backend(self) -> str | None:
