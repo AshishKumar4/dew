@@ -353,8 +353,9 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
             placed = trainer._as_step(widened_state(initial) if exact else jax.tree.map(jnp.copy, initial))
             axes = trainer.objective.parameter_axes
             # Held as the trainer holds it (a pipelined run stacked by stage, `Trainer.staged`): one whose
-            # placement keeps the state's tree reorders a copy of it, its placement kept.
-            moved = None if jax.tree.structure(placed) != jax.tree.structure(initial) else jax.jit(
+            # placement keeps its variables' tree reorders a copy of it, its placement kept.
+            stacked = jax.tree.structure(placed.variables) != jax.tree.structure(initial.variables)
+            moved = None if stacked else jax.jit(
                 lambda state, order: reordered(state, order, axes), donate_argnums=0,
                 out_shardings=jax.tree.map(lambda leaf: leaf.sharding, placed))
             built.extend([trainer, placed, moved])
