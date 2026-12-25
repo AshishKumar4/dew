@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import optax
 
 from dew import _cache
+from dew._records import scoped
 from dew.mesh import DATA_AXIS, DILOCO_AXIS, STAGE_AXIS, spec_axes
 from dew.nn.precision import configured_precision, iteration_dtype
 
@@ -121,16 +122,11 @@ def spread_on(placement) -> Iterator[None]:
         yield
 
 
-@contextlib.contextmanager
-def released(group: int | None) -> Iterator[None]:
+def released(group: int | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, an `orthogonalized` whose run states no group joins `group` stacks of one shape at
     a time, all where None: a plan's release of the joined stacks' copies
     (`dew.training.planning.FitSearch`)."""
-    token = _RELEASED.set(group)
-    try:
-        yield
-    finally:
-        _RELEASED.reset(token)
+    return scoped(_RELEASED, group)
 
 
 @contextlib.contextmanager

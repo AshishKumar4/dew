@@ -15,7 +15,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -30,6 +30,7 @@ from jax.typing import DTypeLike
 from numpy.lib.array_utils import normalize_axis_tuple
 from typing_extensions import TypeIs
 
+from dew._records import scoped
 from dew.mesh import explicit_placement
 from dew.nn.kernels.formats import CodedRows
 
@@ -275,17 +276,12 @@ _HELD: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("held_n
 """The whole gradient's norm a step holds while its optimizer's update reads part of its leaves (`held`)."""
 
 
-@contextlib.contextmanager
-def held(norm: jax.Array) -> Iterator[None]:
+def held(norm: jax.Array) -> contextlib.AbstractContextManager[None]:
     """The context in which Dew's clip (`dew.optim._widened_clip`) scales by `norm`, the whole gradient's,
     rather than by its own leaves': a step whose trained tables lie in host memory updates them there, apart
     from the leaves on the device (`dew.training.host_tables`), each call clipping its leaves by the norm a
     call over all of them takes, the norm's sum taken once where each leaf lies (`global_norm`)."""
-    token = _HELD.set(norm)
-    try:
-        yield
-    finally:
-        _HELD.reset(token)
+    return scoped(_HELD, norm)
 
 
 def held_norm() -> jax.Array | None:
