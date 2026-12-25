@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import functools
 import json
+import logging
 import math
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from rime._rime import XlaCompositePlanDict
 
 type CompositeOut = jax.Array | tuple[jax.Array, ...]
+
+_log = logging.getLogger(__name__)
 
 COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
@@ -154,18 +157,23 @@ def _stated_work(decomposition: Callable, attrs: Mapping[str, AttrInput], operan
 
     flops = _work_of(decomposition, tuple(sorted(attrs.items())),
                      tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
-    return {UNSIZED: "1"} if flops is None else {MODEL_FLOPS: repr(flops)}
+    if isinstance(flops, str):
+        _log.info("a Rime launch's work goes unsized in the step's FLOP count: %s", flops)
+        return {UNSIZED: "1"}
+    return {MODEL_FLOPS: repr(flops)}
 
 
 @functools.lru_cache(maxsize=1024)
 def _work_of(decomposition: Callable, attrs: tuple[tuple[str, AttrInput], ...],
-             operands: tuple[jax.ShapeDtypeStruct, ...]) -> float | None:
+             operands: tuple[jax.ShapeDtypeStruct, ...]) -> float | str:
+    """The FLOPs of `decomposition`'s products at `operands` (`traced_flops`), or why that count cannot
+    state them."""
     from dew.nn.flops import MissingFlopsCount, traced_flops
 
     try:
         return traced_flops(functools.partial(decomposition, **dict(attrs)), *operands)
-    except MissingFlopsCount:
-        return None
+    except MissingFlopsCount as missing:
+        return str(missing)
 
 
 def _launch_dims(plan: XlaCompositePlanDict) -> str | None:
