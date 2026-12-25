@@ -30,7 +30,6 @@ from dew.nn.sharding import (
     placed_like,
     rows_like,
     spec_partitions,
-    varying,
     varying_like,
     with_partitions,
 )
