@@ -41,7 +41,16 @@ from .activations import logistic
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_tangent
 from .precision import accumulated, at_least_fp32, rms_statistics
-from .sharding import REPLICAS, LogicalAxes, Replicas, constrained, over_replicas, residual_axes, sums_first
+from .sharding import (
+    REPLICAS,
+    LogicalAxes,
+    Replicas,
+    constrained,
+    explicit_spec,
+    over_replicas,
+    residual_axes,
+    sums_first,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -482,9 +491,19 @@ def mixed_table(weights: RowWeights, table: jax.Array, dtype: DTypeLike | None =
     if not weights.start.ndim:
         return jnp.tensordot(run, jax.lax.dynamic_slice_in_dim(table, weights.start, run.shape[0]), axes=1)
     lanes = (1,) * (table.ndim - 1)
-    terms = (run[..., index].reshape(*weights.start.shape, *lanes)
-             * jnp.take(table, weights.start + index, axis=0, mode="clip") for index in range(run.shape[-1]))
+    terms = (run[..., index].reshape(*weights.start.shape, *lanes) * _rows_at(table, weights.start + index)
+             for index in range(run.shape[-1]))
     return functools.reduce(operator.add, terms)
+
+
+def _rows_at(table: jax.Array, rows: jax.Array) -> jax.Array:
+    """`table`'s rows at each of `rows` `[...]`, `[..., *table.shape[1:]]`, placed as `rows` are where an
+    Explicit axis splits them (a token's run's rows, split as its tokens are), the table's own axes whole:
+    JAX places no gather of split indices without its output's placement."""
+    placed = explicit_spec(rows, table.ndim - 1)
+    if placed is None:
+        return jnp.take(table, rows, axis=0, mode="clip")
+    return table.at[rows].get(mode="clip", out_sharding=placed)
 
 
 @overload
