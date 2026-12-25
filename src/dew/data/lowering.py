@@ -1306,7 +1306,7 @@ class _Build:
         workers to filter after them instead (`MapDataset.mp_prefetch`). The workers are the ones
         written (`.workers(n)`), else the loading's; a corpus of a mixture that writes its own reads
         in those."""
-        count = _workers(pipeline, self.loading)
+        count = worker_stage(pipeline, self.loading).count
         written = any(isinstance(stage, Workers) for stage in _steps(pipeline))
         # An elastic read reads its inputs as workers do, by index (`_InputOrder`) or as a stream
         # (`_StreamOrder`), none of them too, so its position is the same whatever their count; after its
@@ -1664,7 +1664,7 @@ class _Build:
         the bound whole before it cuts its shares. Each loading worker reads its own slice of its share's
         root (`dew.data.shards`), a copy of the stages after it, so a bound the workers would each take whole
         is dealt to their slices as a pool's shares are dealt theirs."""
-        one_reader = partition.count == 1 and _workers(pipeline, self.loading) < 2
+        one_reader = partition.count == 1 and worker_stage(pipeline, self.loading).count < 2
         if self.global_order or not self.training or one_reader:
             return None
         return examples_limit(pipeline.stages)
@@ -2022,13 +2022,12 @@ class _Build:
             options = gx.DatasetOptions(min_shm_size=SHARED_BYTES)
             mirrored = WorkerMirrors(_as_iter(rows, self.loading))
             absl_flags_parsed()
-            # Each worker its share of the read's memory for decoded tables, among its pool's workers.
-            tables = self.loading.tables_share(self.pool.count if self.pool is not None else stage.count)
             rows = gx.WithOptionsIterDataset(mirrored, options).mp_prefetch(
                 pygrain.MultiprocessingOptions(
                     num_workers=stage.count, per_worker_buffer_size=stage.buffer
                 ),
-                worker_init_fn=functools.partial(started_worker, tables=tables),
+                worker_init_fn=functools.partial(started_worker, tables=self.loading.tables_share(
+                    stage.count if self.pool is None else self.pool.count)),
             )
         elif isinstance(stage, Native):
             # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
@@ -2362,12 +2361,12 @@ class _Build:
         with the loading's own workers last when the pipeline names none. Host steps run in the
         reader that wraps this stream."""
         stages = [(at, pipeline.stages[at]) for at in after]
-        if self.loading.workers and self.pool is None and _at(pipeline.stages, Workers) is None:
-            workers = Workers(self.loading.worker_count, self.loading.ahead)
-            stages.append((len(pipeline.stages), workers))
-        elif not self.loading.workers and self.pool is None and _at(pipeline.stages, Workers) is None:
-            # Read in this process: its whole budget for the decoded tables it reads by index.
-            hold_tables(self.loading.tables_share(1))
+        if self.pool is None and _at(pipeline.stages, Workers) is None:
+            # Read in workers of the loading's own, or in this process with its whole share of tables.
+            if self.loading.workers:
+                stages.append((len(pipeline.stages), Workers(self.loading.worker_count, self.loading.ahead)))
+            else:
+                hold_tables(self.loading.tables_share(1))
         for at, stage in stages:
             # A pooled read's workers read before its batch (`pooled`).
             if not isinstance(stage, MapBatch) and not (isinstance(stage, Workers) and self.pool is not None):
@@ -2422,10 +2421,6 @@ def worker_stage(pipeline: Pipeline, loading: Loading) -> Workers:
     its loading holds ready (`Loading.ahead`)."""
     return next((stage for stage in pipeline.stages if isinstance(stage, Workers)),
                 Workers(loading.worker_count, loading.ahead))
-
-
-def _workers(pipeline: Pipeline, loading: Loading) -> int:
-    return worker_stage(pipeline, loading).count
 
 
 @dataclasses.dataclass(frozen=True)

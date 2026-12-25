@@ -1576,7 +1576,7 @@ class _ArrowRecords:
         self.ranges = Ranges(tuple(int(rows) for rows in source._pieces.rows))
         # Its pieces' tables held by this number in each process reading it (`_HeldTables`): one no other
         # read takes, in the process that made it or in a worker it is handed to.
-        self.number = uuid.uuid4().int
+        self.number = int(uuid.uuid4())
 
     def __len__(self) -> int:
         return len(self.ranges)
