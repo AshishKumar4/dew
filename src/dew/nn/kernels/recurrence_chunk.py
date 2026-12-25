@@ -1850,8 +1850,8 @@ def _rated_scan(hooks: recurrence.Hooks, query, key, value, g, beta, given: dict
         output_dtype = operand if narrow else work
         if kernel == 'rime':
             # The linear rule on Rime's launches, its write gate the step, the skip added after in `work`.
-            out, final = rime_rule(query, key, value, g, beta, state, starts=starts,
-                                   max_segments=max_segments, scale=1.0, forked=documents, delta=False)
+            out, final = rime_rule(query, key, value, g, beta, state, starts=starts, scale=1.0,
+                                   forked=documents, delta=False)
             return recurrence.skipped(hooks, out, value.astype(work), {'skip': skip}, work).astype(
                 output_dtype), final
         if kernel in ('pallas', 'tpu'):
