@@ -77,6 +77,9 @@ env:
   # Always use uv-managed CPython builds so tools/armada/install.sh compiles writable stdlib
   # bytecode instead of picking root-owned system /usr/lib/python3.14 on ubuntu-latest.
   UV_PYTHON_PREFERENCE: only-managed
+  # A process's heap in huge pages, of which a kernel zeroes one to a fault where it zeroed 512: 2 to 3% of a
+  # shard's CPU, as on the fleet.
+  GLIBC_TUNABLES: glibc.malloc.hugetlb=1
 
 jobs:
   # Trusted main-only cache warmer: candidate workflow_dispatch jobs stay strictly restore-only so
