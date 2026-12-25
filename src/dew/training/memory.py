@@ -41,7 +41,7 @@ from dew._devices import (
     stated_share,
     xla_flag,
 )
-from dew._records import JSON, integer, integers, json_value, listed, record
+from dew._records import JSON, integer, integers, json_value, listed, record, scoped
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
@@ -1619,16 +1619,11 @@ def host_memory_rate() -> float:
     return _host_memory_rate() if stated is None else stated
 
 
-@contextlib.contextmanager
-def host_memory_stated(rate: float) -> Iterator[None]:
+def host_memory_stated(rate: float) -> contextlib.AbstractContextManager[None]:
     """Within the block, the host a run is priced for moves `rate` bytes a second (`host_memory_rate`): a
     host other than the one measuring, as a stated GPU is another than the one compiling
     (`dew.training.ahead.stand_in_gpus`)."""
-    token = _HOST_RATE.set(rate)
-    try:
-        yield
-    finally:
-        _HOST_RATE.reset(token)
+    return scoped(_HOST_RATE, rate)
 
 
 @functools.cache

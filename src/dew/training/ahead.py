@@ -74,7 +74,7 @@ from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
-from dew._records import JSON, boolean, record
+from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
 from dew.nn.kernels import options
@@ -1547,14 +1547,9 @@ def whole_steps() -> bool:
     return _WHOLE.get()
 
 
-@contextlib.contextmanager
-def stepping_whole() -> Iterator[None]:
+def stepping_whole() -> contextlib.AbstractContextManager[None]:
     """Within the block, every step commits its window in its own program (`whole_steps`)."""
-    token = _WHOLE.set(True)
-    try:
-        yield
-    finally:
-        _WHOLE.reset(token)
+    return scoped(_WHOLE, value=True)
 
 
 def target_devices(target: AheadTarget) -> tuple:

@@ -14,6 +14,7 @@ from typing import ClassVar, NamedTuple, Self
 import jax
 
 from dew import _cache
+from dew._records import scoped
 
 
 def executable_device(executable: jax.stages.Compiled):
@@ -92,16 +93,6 @@ _OWNER: contextvars.ContextVar[Owner | None] = _cache.untraced(
     contextvars.ContextVar("dew_compile_owner", default=None))
 
 
-@contextlib.contextmanager
-def _held_as[Held](variable: contextvars.ContextVar[Held | None], held: Held) -> Iterator[Held]:
-    """`variable` set to `held` within the block, and `held` yielded."""
-    token = variable.set(held)
-    try:
-        yield held
-    finally:
-        variable.reset(token)
-
-
 def spanning(called: str) -> contextlib.AbstractContextManager[Span]:
     """Within the block, the work JAX does in this context is the compile of the program `called` the
     `Span` it yields stands for: each program a block hears there carries it (`Program.span`). Dew's
@@ -109,11 +100,13 @@ def spanning(called: str) -> contextlib.AbstractContextManager[Span]:
     return spanned(Span(called))
 
 
-def spanned(span: Span) -> contextlib.AbstractContextManager[Span]:
+@contextlib.contextmanager
+def spanned(span: Span) -> Iterator[Span]:
     """`spanning` for a `span` whose program is lowered in one block and compiled in another, beside others
     (`dew.nn.kernels.options.compiled_together`)."""
     _listening()
-    return _held_as(_SPAN, span)
+    with scoped(_SPAN, span):
+        yield span
 
 
 class Making:
@@ -147,7 +140,8 @@ def making() -> Iterator[Making]:
     one an earlier process traced and kept (`dew.nn.kernels.restarts`), by what that one's record says, and
     an executable of JAX's persistent cache, by what JAX keeps of its compile. A read's own seconds, a tenth
     of a compile's or less, say nothing of what a program none kept would take."""
-    with _held_as(_MAKING, Making()) as block:
+    block = Making()
+    with scoped(_MAKING, block):
         try:
             yield block
         finally:
@@ -188,13 +182,16 @@ def tracing() -> None:
         span.traced = True
 
 
-def owning() -> contextlib.AbstractContextManager[Owner]:
+@contextlib.contextmanager
+def owning() -> Iterator[Owner]:
     """Within the block, the work JAX does in this context, and in every context copied from it (a compile
     begun on a thread of its own, a certification's), is the block's own: each program a block hears there
     carries the `Owner` it yields (`Program.owner`), which another block's work, a concurrent run's or
     another thread's own, never does. What a host step's startup and its steps read their own compiles by
     (`dew.training.compiler.HostStartup`, `HostRun`)."""
-    return _held_as(_OWNER, Owner())
+    owner = Owner()
+    with scoped(_OWNER, owner):
+        yield owner
 
 
 def called_name(name: str) -> str:
