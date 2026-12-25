@@ -515,16 +515,18 @@ class PagedRows:
         """Whether a shared prefix is read with the state its prompt left (`check`)."""
         return self.pages[0].states is not None
 
-    def boundaries(self, row: Row, part: Pages) -> tuple[int, ...]:
-        """The page boundaries past the row's shared prefix in `part` after which its state is kept, where its
-        rows keep states: its deepest shareable one, the pages before its last token; where it parts from the
-        prompts before it (`Pages.parting`), which later ones will as well; and every `every` pages."""
-        if part.states is None:
+    def boundaries(self, row: Row, part: Pages | None = None) -> tuple[int, ...]:
+        """The page boundaries past the row's shared prefix after which its state is kept, where the pool's
+        rows keep states: its deepest shareable one, the pages before its last token; every `every` pages;
+        and in `part`, the group's that seats it, where it parts from the prompts before it there
+        (`Pages.parting`), which later ones will as well. None names no group: those alone that hold whatever
+        each has read, which every process of a pool says alike of a prompt (`Server.prepare`)."""
+        if not self.stateful:
             return ()
-        deepest = part.whole(len(row.prompt) - 1)
-        kept = {deepest, part.parting(row.prompt, row.salt),
-                *(range(self.every, deepest, self.every) if self.every else ())}
-        return tuple(sorted(page * part.size for page in kept if page * part.size > row.prefilled))
+        size, deepest = self.pages[0].size, self.pages[0].whole(len(row.prompt) - 1)
+        kept = {deepest, *(range(self.every, deepest, self.every) if self.every else ()),
+                *(() if part is None else (part.parting(row.prompt, row.salt),))}
+        return tuple(sorted(page * size for page in kept if page * size > row.prefilled))
 
     def refuse(self, length: int, budget: int) -> None:
         needed = self.needed(written_slots(length, budget))
