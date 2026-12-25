@@ -6,9 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from generation_support import COMPILES_ON_CPU
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
-from dew.nn.kernels import deltaformer
+from dew.nn.kernels import deltaformer, generation
 
 DOCUMENTS = {0: (0, 5, 16, 33), 1: (0, 21)}
 """Each packed row's documents' first tokens: one on a step's first token (16), the others inside a step."""
@@ -56,3 +57,24 @@ def test_deltaformer_on_the_template_trains_as_the_recurrence(packed, dtype):
         for out in (ours(hidden, hidden, values, gates, hidden)[0],
                     run(deltaformer.recurrent_deltaformer)(hidden, hidden, values, gates, hidden)[0]):
             assert float(out[0, 2, 0, 0]) != 0.0, out[0, :3, 0, 0]
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('target', ['sm80', 'sm90'])
+def test_a_deltaformers_training_step_lowers_for_a_gpu_whose_rime_attention_declines_it(target):
+    """DeltaFormer's attention, its forward and its gradient, lowered for a compile-only A100 and H100
+    (`kernel_compile.lowered_for`): its attends, fp32 prefills Rime's attention declines on every GPU, walk
+    that launch's meaning in XLA (`composites.meaning`), each reporting its route, the attention's Rime
+    launch or that walk (`blockwise`); a declined launch traced for the GPU raised there
+    (`composites.CompositeDeclined`), every DeltaFormer call on an sm80 or later GPU."""
+    from kernel_compile import lowered_for
+
+    shaped = jax.ShapeDtypeStruct((1, 96, 2, 32), jnp.bfloat16)
+
+    def loss(query, key, value):
+        return jnp.sum(deltaformer.deltaformer(query, key, value).astype(jnp.float32))
+
+    with generation.routes() as found:
+        lowered_for(jax.grad(loss, argnums=(0, 1, 2)), (shaped, shaped, shaped), target)
+    attended = {route.kernel for route in found if route.choice == generation.Choice.ATTENTION}
+    assert attended and attended <= {'rime', 'blockwise'}, found
