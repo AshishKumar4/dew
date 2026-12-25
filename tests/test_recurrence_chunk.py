@@ -891,9 +891,9 @@ def test_fla_refuses_a_forked_call_named_or_handed_to_it():
 
 def test_the_runs_accurate_forms_hand_a_16_bit_call_on_from_rimes_launches():
     """Rime's chunked launches round a call's states and scores at the upstream's points, the run's fast
-    forms' numbers (`RIME_FORMS`): a 16-bit forked delta rule at an H100's facts that its selector gives
-    Rime's launches under the fast forms is handed on from them under the accurate forms, named or not, to
-    a kernel that keeps them whole, the forms its route's refusal."""
+    forms' numbers (`recurrence_chunk._rime_forms`): a 16-bit forked delta rule at an H100's facts that its
+    selector gives Rime's launches under the fast forms is handed on from them under the accurate forms,
+    named or not, to a kernel that keeps them whole, the forms its route's refusal."""
     from dew.nn.numerics import Numerics
 
     hooks = HOOKS[4]
