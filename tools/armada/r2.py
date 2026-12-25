@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -529,6 +530,12 @@ WIDTH = 12
 """The newest versions an object keeps; older ones its writer removes."""
 TRIES = 32
 """The reads an unconditional write or a read retries past versions another writer took or emptied."""
+PACKED = b"\x89dew-zlib\n"
+"""What a body kept compressed begins with (zlib's after it), which no other body does."""
+
+
+def _unpacked(data: bytes) -> bytes:
+    return zlib.decompress(data[len(PACKED):]) if data.startswith(PACKED) else data
 
 
 def _path_of_key(key: str) -> Path:
@@ -571,23 +578,25 @@ class FileStore:
         return path.with_name(path.name+VERSIONS)
 
     def newest(self, key: str) -> int:
-        """The newest version of `key`, 0 where it has none. A key with no directory yet is given one, empty
-        (no key, `listed`): a mount that cached its absence would read it absent long after another node wrote
-        it (dew-ci, 2026-12-03: 15 s and more), where it reads a directory it holds again as soon as it
-        changes (in 20 to 60 ms)."""
+        """The newest version of `key`, 0 where it has none. A mount may answer so for a while after another
+        node wrote it (dew-ci, 2026-12-03: 15 s and more), which costs a read a miss; no write rests on it, as
+        each links the version it makes (`linked`). A miss makes nothing: where it made the key a directory,
+        to be read fresh, the store gave 732 misses a second for 10,350 (2026-12-25), and 5,300 of a cold
+        plan's 12,800 reads are misses."""
         try:
             names = os.listdir(self.versions(key))
         except FileNotFoundError:
-            self.versions(key).mkdir(parents=True, exist_ok=True)
-            names = os.listdir(self.versions(key))
+            return 0
         return max((int(name) for name in names if name.isdigit()), default=0)
 
     def current(self,key: str) -> tuple[int, Path, int]:
         for _ in range(TRIES):
             version=self.newest(key)
             path=self.versions(key)/f'{version:0{WIDTH}d}'
+            if not version:
+                return version, path, 0
             try:
-                size = path.stat().st_size if version else 0
+                size = path.stat().st_size
             except FileNotFoundError:
                 continue
             if size or self.newest(key) == version:
@@ -607,7 +616,9 @@ class FileStore:
                 continue
             if len(data) != size:
                 raise Unavailable(f"{key}: immutable generation changed while reading")
-            return version,data
+            if len(body := _unpacked(data)) > limit:
+                raise ValueError(f"GET {key}: {len(body)} bytes unpacked, past the {limit} read")
+            return version, body
         raise Unavailable(f'{key}: its generations retired during every read')
 
     def linked(self, key: str, version: int, body: bytes) -> bool:
