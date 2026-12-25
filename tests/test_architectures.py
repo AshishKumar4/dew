@@ -354,8 +354,8 @@ def drawn_steps(case: Case, tmp_path, mesh: MeshSpec, devices, initial, steps: i
             # The momentum every order starts from is zero, which no order moves (`reordered`).
             assert not len(order) or all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(
                 initial.opt_state) if jnp.issubdtype(leaf.dtype, jnp.floating))
-            built.extend([trainer, jax.jit(functools.partial(_placed, trainer, trainer.objective.parameter_axes),
-                                           donate_argnums=0)])
+            placing = functools.partial(_placed, trainer, trainer.objective.parameter_axes)
+            built.extend([trainer, jax.jit(placing, donate_argnums=0)])
         trainer, placed = built[:2]
         axes = trainer.objective.parameter_axes
         # A copy each draw, as each step donates the state it is handed.
