@@ -339,10 +339,12 @@ def test_the_prologue_pullback_matrix_holds_on_this_gpu():
 
 def test_the_mx_matrix_holds_on_this_gpu():
     """Check-1 matrix: the template's MXFP8 and NVFP4 products against decoded operands' product in XLA;
-    Blackwell's block-scaled MMA and scale loads, which no interpreter runs, though no red seeded them."""
+    Blackwell's block-scaled MMA and scale loads, which no interpreter runs, though no red seeded them, and
+    the launch's fp32 sums through an epilogue in XLA (`rime_sums`)."""
     run_cells(covering(cells_of(
         kernel_matrix.check("mxfp8"),
-        native=lambda case: dict(zip(("format", "out_dtype"), (case[1], case[4]), strict=True)))))
+        native=lambda case: dict(zip(("format", "out_dtype", "epilogue"), (case[1], case[4], case[5]),
+                                     strict=True)))))
 
 
 @in_parts(JOIN_PARTS)
