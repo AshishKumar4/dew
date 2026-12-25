@@ -119,8 +119,8 @@ APART = b"\0each whole file in a pytest of its own"
 """What a whole file's key holds beside its inputs: that its run was its process's alone (`cache_key`)."""
 
 
-def cache_key(common: str, name: str, split: str, depends: list[str],
-              reading: Reading | None = None) -> str:
+def cache_key(common: str, name: str, split: str, depends: list[str], reading: Reading | None = None,
+              stated: Mapping[str, str] | None = None) -> str:
     """The key of test file `name`'s row in `split`'s group whose run executed or read `depends`
     (executed.py): its `inputs`' contents, its directories' entries, `common`, and for a group of a split
     file, the group, the tests split.py cuts into it from the durations record (`members`) and the names of
@@ -130,7 +130,7 @@ def cache_key(common: str, name: str, split: str, depends: list[str],
     A check-1 site's judge is keyed by its test, its inputs its map tasks' with its own (`site_inputs`): the
     site's key; a map task's, by its seeds besides (`sites`). The inputs as `reading` finds them: the keys of
     one reading read each input once, however many rows name it. The parts it hashes are `key_parts`'."""
-    return hashed(common, key_parts(name, split, depends, reading))
+    return hashed(common, key_parts(name, split, depends, reading, stated))
 
 
 def hashed(common: str, parts: Sequence[tuple[str, bytes]]) -> str:
@@ -151,7 +151,7 @@ def key_parts(name: str, split: str, depends: list[str], reading: Reading | None
               stated: Mapping[str, str] | None = None) -> list[tuple[str, bytes]]:
     """What a row's key (`cache_key`) hashes beside what every row's run shares, in its order, each part
     named: each input by its path (`inputs`, its path and what `reading` finds of it, or, of a run on another
-    host, what that host `stated` of it: `left_ran`), a test node by `node`,
+    host, what that host `stated` of it: `left_ran`, `linked`), a test node by `node`,
     a whole file's run apart by `apart`, a check-1 site by `site`, and a group by `group` (its split, and for
     a cut group the tests split.py cuts into it and those the record names for the file). The names are what a
     lookup that misses says changed (`changed_parts`)."""
@@ -177,6 +177,16 @@ def key_parts(name: str, split: str, depends: list[str], reading: Reading | None
         held = json.dumps([members(name, cut, reading), reading.named(name)]).encode() if cut else b""
         parts.append(("group", split.encode() + held))
     return parts
+
+
+def linked(record: Mapping, held: str) -> Mapping[str, str] | None:
+    """What the run `record` keeps found of its host's linker cache (`followed.LINKER_CACHE`), for a lookup
+    under class `held`, where that is not this host's: a row green on one class is reused on any, and the
+    libraries a host links are its class's as its processor is, so this host's say nothing of it (2026-12-25:
+    an unchanged main ran 46 rows again for this alone, 7,680 of its 17,765 s, as a runner's libraries are not
+    a fleet node's). None under this host's own, whose changed libraries run its rows again."""
+    stated = record.get("linked")
+    return stated if stated and held != device_class() else None
 
 
 def part_digests(parts: Sequence[tuple[str, bytes]]) -> dict[str, str]:
@@ -934,6 +944,8 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
     run's and its shared inputs' are read (`write_result`), and its key by itself for a green: its body, and
     whether the store took it."""
     ran, parts, green = run.ran, run.parts, row_["exitCode"] == 0
+    linker = {name: part[len(name.encode()):].hex() for name, part in parts or ()
+              if name.startswith(followed.LINKER_CACHE)}
     stated = (run.why or None) if key is None and green else None
     # A pending outbox revocation belongs to this execution, not to a reusable stored row.
     kept_row = {k: v for k, v in row_.items() if k != "pending_revocations"}
@@ -942,6 +954,7 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
                        "parts": run.digests,
                        **({"probes": answers} if parts is not None and (answers := probe_answers(parts))
                           else {}),
+                       **({"linked": linker} if linker else {}),
                        "shared": SHARED_PARTS.get(common),
                        **({"read": run.read} if ran["depends"] is None and run.read is not None else {}),
                        "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
