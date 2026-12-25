@@ -694,18 +694,19 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
     assert reads.mixed == {("rotated",), ("replaced",), ("overwritten",)}, reads.mixed
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=2)
 @pytest.mark.parametrize("optimizer", ["muon", "adamw"])
-def test_a_step_taking_its_gradients_at_its_copies_trains_bit_for_bit_as_one_taking_them_at_its_masters(
-        optimizer):
+def test_a_step_taking_its_gradients_at_its_copies_trains_as_one_taking_them_at_its_masters(optimizer):
     """A step taking each weight one narrowing read reads once at its copy (`at_copies` of the copies the
     trainer holds and its model's reads: the decoder's layer matrices, its tied table read twice aside)
-    holds that gradient in bfloat16 from the backward to the update, and trains a decoder's parameters and
-    optimizer state over three steps bit for bit as the same run under a unit loss scale, which takes every
-    gradient at its master (`at_copies` takes none under a scale), its float32 widening of the same values.
-    It hands the gradient over two ways (`transaction._handed`): as it arrived to a clipped optimizer, which
-    widens each gradient in its own reads (`dew.optim.widens`), and widened to its parameter's float32 to
-    the same optimizer wrapped in a chain, which reads its gradients as the step hands them over; the two
-    train parameters, copies and optimizer state alike."""
+    holds that gradient in bfloat16 from the backward to the update and hands it over two ways
+    (`transaction._handed`): as it arrived to a clipped optimizer, which widens each gradient in its own
+    reads (`dew.optim.widens`), and widened to its parameter's float32 to the same optimizer wrapped in a
+    chain, which reads its gradients as the step hands them over; the two train a decoder's parameters,
+    copies and optimizer state bit for bit alike over three steps. Its parameters, optimizer state and
+    losses are on par from float64 with a run under a unit loss scale, which takes every gradient at its
+    master (`at_copies` takes none under a scale) and holds no copies, its products casting the masters
+    themselves (check 1)."""
     from flax import linen as nn
     from flax.training.dynamic_scale import DynamicScale
 
@@ -713,21 +714,24 @@ def test_a_step_taking_its_gradients_at_its_copies_trains_bit_for_bit_as_one_tak
     from dew.training.narrow import at_copies, held_copies, program_reads
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    taken, _, trainer = _trained(config, copies=True)
-    chained, _, _ = _trained(optax.chain(config.build(3)), copies=True)
-    masters, _, _ = _trained(config, copies=True, dynamic_scale=DynamicScale(scale=1.0))
-    tokens = jnp.ones((1, 8), jnp.int32)
-    variables = nn.unbox(taken.variables)
-    reads = program_reads(jax.make_jaxpr(trainer.objective.model.apply)(variables, tokens), variables,
-                          ("params",))
-    assert at_copies(reads.once, held_copies(taken.compute), window=1, scaled=False, apart=False), reads
+    if not drawing():
+        taken, _, trainer = _trained(config, copies=True)
+        chained, _, _ = _trained(optax.chain(config.build(3)), copies=True)
+        tokens, variables = jnp.ones((1, 8), jnp.int32), nn.unbox(taken.variables)
+        reads = program_reads(jax.make_jaxpr(trainer.objective.model.apply)(variables, tokens), variables,
+                              ("params",))
+        assert at_copies(reads.once, held_copies(taken.compute), window=1, scaled=False, apart=False), reads
+        jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
+                     (taken.variables, taken.compute, jax.tree.leaves(taken.opt_state)),
+                     (chained.variables, chained.compute, jax.tree.leaves(chained.opt_state)))
 
-    def same(ours, theirs):
-        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
+    def run(copies, seed):
+        state, losses, _ = _trained(config, copies=True, seed=int(seed),
+                                    dynamic_scale=False if copies else DynamicScale(scale=1.0))
+        return {"state": (state.variables, state.opt_state), "losses": losses}
 
-    jax.tree.map(same, (taken.variables, taken.opt_state), (masters.variables, masters.opt_state))
-    jax.tree.map(same, (taken.variables, taken.compute, jax.tree.leaves(taken.opt_state)),
-                 (chained.variables, chained.compute, jax.tree.leaves(chained.opt_state)))
+    layouts_agree(run, lambda seed: (np.int32(seed),), f"{optimizer}'s gradients taken at the copies",
+                  layout=True, reference=False)
 
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():
