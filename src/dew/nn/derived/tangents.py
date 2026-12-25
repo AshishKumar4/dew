@@ -1,9 +1,9 @@
 """Derivatives the engine derives (docs/design/algebra.md §1.3): a function's tangent taken from its meaning
 as written (`spec`), never from the implementation that computes its value. JAX differentiates the meaning
-(`jax.jvp`), the forward's own value read wherever that derivative reads the meaning's output
-(`derivative`), and error-aware extraction (§1.5, `dew.algebra.error.choose`) chooses the form the derivative
-runs in, so an accurate value's implementation (an error-free transform, a series, a range-safe split) never
-has its own arithmetic differentiated."""
+(`jax.jvp`), the forward's own value read wherever that derivative reads the meaning's output (`derivative`),
+and error-aware extraction (§1.5, `tools.algebra.error.choose`) chooses the form the derivative runs in, so an
+accurate value's implementation (an error-free transform, a series, a range-safe split) never has its own
+arithmetic differentiated."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from jax._src import ad_util, core
 from jax.extend import core as jcore
 
 from dew import _cache
-from dew.algebra import _generated
+from dew.nn.derived import _generated
 
 
 def derivative(spec: Callable, primals: Sequence[jax.ShapeDtypeStruct], *,
@@ -193,7 +193,7 @@ class Overrides:
 
 
 _OVERRIDES: contextvars.ContextVar[Overrides | None] = contextvars.ContextVar(
-    "dew.algebra.tangents.overrides", default=None)
+    "dew.nn.derived.tangents.overrides", default=None)
 
 
 @contextlib.contextmanager
@@ -217,7 +217,7 @@ def stand_in(tables: Mapping[str, _generated.Forms]) -> None:
 
 
 _STOOD_READ: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
-    "dew.algebra.tangents.stood_read", default=None)
+    "dew.nn.derived.tangents.stood_read", default=None)
 """The names whose standing-in forms a `stood_read` block read (`_forms`)."""
 
 
@@ -243,7 +243,7 @@ def _forms(name: str) -> _generated.Forms:
         if (read := _STOOD_READ.get()) is not None:
             read.add(name)
         return held.tables[name]
-    from dew.algebra import tangent_cases_derived
+    from dew.nn.derived import tangent_cases as tangent_cases_derived
 
     return _generated.table(tangent_cases_derived, name)
 
@@ -252,7 +252,7 @@ def derived(primal: Callable, name: str | Callable[..., str], *, layout: str = "
             axes: Callable[..., int | Sequence[int] | None] | None = None,
             nondiff_argnums: Sequence[int] = (), kind=None) -> Callable:
     """`primal` with the tangent the engine derived for it, the declaration `name` of
-    `dew.algebra.tangent_cases`, bound by the one binder (`dew.nn.derivatives.bind`): its rule an `Algebra`
+    `tools.algebra.tangent_cases`, bound by the one binder (`dew.nn.derivatives.bind`): its rule an `Algebra`
     span, which the program pass rewrites as any math, in the primal's span `kind` (`Protected` by default:
     an accurate primal's error-free transforms are kept as written), its operands laid out in `layout`
     (`Realization.layout`, `axes`), under the numerics in force where the primal is called
@@ -270,7 +270,7 @@ def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: st
     derived for `primal`, the declared function itself (its value read through its own declaration, so a
     second order differentiates the rule again, never the value's implementation, whose own derivative
     overflows where it does not: `1 / (1 + e^-x)` past `e^-x`'s range), as the binder binds it
-    (`dew.nn.derivatives.bind`): `dew.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the
+    (`dew.nn.derivatives.bind`): `tools.algebra.tangent_cases`' declaration `name` (or `name(*fixed)`, of the
     values of the primal's static arguments), its value `primal`'s and its tangent the generated form for
     the numerics its first static argument holds, those in force where the primal was called (`numerics`),
     the rule run under them (its form theirs, and each call it makes, a logistic's in a softplus's form,
@@ -391,7 +391,7 @@ def _laid(name: str, primals: int, reduced: int) -> tuple[bool, ...]:
     """Which of a rows declaration's values are rows of its primals' shape, as its meaning's outputs state
     them (`tangent_meanings.MEANINGS`): traced over primals of one kept axis and `reduced` reduced ones, each
     of extent two, an output of that shape a row and any other a reduction's."""
-    from dew.algebra import tangent_meanings
+    from dew.nn.derived import tangent_meanings
 
     shape = (2,) * (1 + reduced)
     found = jax.eval_shape(tangent_meanings.MEANINGS[name],
@@ -402,9 +402,9 @@ def _laid(name: str, primals: int, reduced: int) -> tuple[bool, ...]:
 def _derivative(name: str, operands: Sequence, values: int) -> tuple:
     """The derived tangent `name`'s float64 tangent at `(*primals, *directions, *values)` laid as its form
     reads them, where its declaration generates none for float64: its meaning's own JAX derivative
-    (`dew.algebra.tangent_meanings`), a declaration whose meaning's derivative rounds its tangent away or has
-    a pole generating its float64 form (`tangent_cases.WIDE`)."""
-    from dew.algebra import tangent_meanings
+    (`dew.nn.derived.tangent_meanings`), a declaration whose meaning's derivative rounds its tangent away or
+    has a pole generating its float64 form (`tangent_cases.WIDE`)."""
+    from dew.nn.derived import tangent_meanings
 
     count = (len(operands) - values) // 2
     primals, directions = tuple(operands[:count]), tuple(operands[count:2 * count])

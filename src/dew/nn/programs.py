@@ -13,7 +13,6 @@ import enum
 import functools
 import importlib
 import io
-import itertools
 import math
 import pickle
 import sys
@@ -151,6 +150,20 @@ def with_equations(jaxpr: jcore.Jaxpr, eqns: list[jcore.JaxprEqn], **changes) ->
     token (row 12217: a call lowered inside a branch that stated none raised `KeyError: OrderedIOEffect`)."""
     return jaxpr.replace(eqns=eqns, effects=jax_core.join_effects(
         jaxpr.effects, *(outer_effects(equation.effects) for equation in eqns)), **changes)
+
+
+def pruned(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """`jaxpr`'s equations without the work none of its outputs reads, its binders as its callers bind them:
+    JAX's dead-code elimination (`partial_eval.dce_jaxpr`), whose rules enter every region, a call, a marked
+    span, a checkpoint, a custom derivative, a loop, and keep of it what is read and every effect (row 6783:
+    lm-moe's start certified and built two grouped launches of its forward, which XLA then dropped), every
+    level of it (`live` walks its own equations alone). `jaxpr` itself where it holds no such work, which JAX
+    reboxes: its identity and its equations' provenance kept."""
+    kept, _ = partial_eval.dce_jaxpr(jaxpr, used_outputs=True, instantiate=True)
+    before, after = jaxpr.eqns, kept.eqns
+    if len(before) == len(after) and all(old is new for old, new in zip(before, after, strict=True)):
+        return jaxpr
+    return jaxpr.replace(eqns=after)
 
 
 def with_bodies_of(equation: jcore.JaxprEqn, params: dict) -> jcore.JaxprEqn:
@@ -461,8 +474,7 @@ def _format(side) -> tuple[int, float]:
 def ragged_layout(lhs_rank: int, rhs_rank: int, numbers) -> RaggedLayout | None:
     """Which grouped product a `ragged_dot_general` of operands of those ranks under `numbers` (its
     `RaggedDotDimensionNumbers`) is, its left operand's rows ragged and no batch axes; None for any other.
-    The one reading of those dimensions: the algebra's fusion takes a product's form from it
-    (`dew.algebra.fusion`)."""
+    The one reading of those dimensions."""
     (contracted, against), batch = (tuple(map(tuple, pair)) for pair in numbers.dot_dimension_numbers)
     grouped = tuple(numbers.rhs_group_dimensions)
     if batch != ((), ()) or lhs_rank != 2 or tuple(numbers.lhs_ragged_dimensions) != (0,):
@@ -495,59 +507,6 @@ def live(equations: Sequence[jcore.JaxprEqn], outvars: Sequence) -> list[jcore.J
             kept.append(equation)
             wanted.update(value for value in equation.invars if computed(value))
     return kept[::-1]
-
-
-LEAST_HELD_ROOTS = 4
-"""The most outputs' producers `least_held` tries every order of; past them, their order and its reverse."""
-
-
-def least_held(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
-    """`jaxpr` without its dead equations (`live`), each equation then placed just before its first reader:
-    of its post-orders from its outputs (each order of its outputs' producers, up to `LEAST_HELD_ROOTS` of
-    them, else theirs as they lie and reversed; each equation's operands' producers as they lie or reversed),
-    the one holding the fewest bytes live at once (`held_bytes`), its own order where none holds fewer. A
-    kernel's body is emitted in its program's order, which the register allocator past it largely keeps:
-    a pullback's values a forward made early (a sigmoid's `s(1 - s)`, a linearization's residual) held
-    across the other output's work raised a GEMM epilogue's live fp32 tiles from six to seven. A program
-    with an effect keeps its order whole, its dead equations too."""
-    if any(equation.effects for equation in jaxpr.eqns):
-        return jaxpr
-    kept = live(jaxpr.eqns, jaxpr.outvars)
-    producer = {var: equation for equation in kept for var in equation.outvars}
-    roots = list({id(producer[var]): producer[var] for var in jaxpr.outvars
-                  if computed(var) and var in producer}.values())
-    orders = (itertools.permutations(roots) if len(roots) <= LEAST_HELD_ROOTS
-              else (roots, roots[::-1]))
-    best, least = kept, held_bytes(jaxpr, kept)
-    for ordered in orders:
-        for reverse in (False, True):
-            placed = _post_order(ordered, producer, reverse)
-            if (held := held_bytes(jaxpr, placed)) < least:
-                best, least = placed, held
-    return with_equations(jaxpr, best)
-
-
-def _post_order(roots: Iterable[jcore.JaxprEqn], producer: Mapping[jcore.Var, jcore.JaxprEqn],
-                reverse: bool) -> list[jcore.JaxprEqn]:
-    """The equations `roots` read, each after the producers of its operands (`producer`), taken as its
-    operands lie or `reverse`d, each once: a depth-first post-order."""
-    placed: list[jcore.JaxprEqn] = []
-    seen: set[int] = set()
-    for root in roots:
-        stack = [(root, False)]
-        while stack:
-            equation, expanded = stack.pop()
-            if expanded:
-                placed.append(equation)
-                continue
-            if id(equation) in seen:
-                continue
-            seen.add(id(equation))
-            stack.append((equation, True))
-            operands = [producer[value] for value in equation.invars if computed(value) and value in producer]
-            # Popped last-in first: the producer read first is pushed last.
-            stack.extend((operand, False) for operand in (operands if reverse else operands[::-1]))
-    return placed
 
 
 def _nbytes(var: jcore.Var) -> int:
@@ -598,7 +557,7 @@ def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None
     equation runs as, its constants, the operands it reads and its frame's tag, None for a leaf; where None,
     every call (`called`), as XLA runs it and a kernel's body reads it (`fused_gemm._inlined`), whose work a
     reader counts across what the calls held apart (a product added outside the call that made it, one
-    multiply-add). `templates.layers.flattened` opens its own."""
+    multiply-add)."""
     opening = _called_opening if opened is None else opened
     equations: list[jcore.JaxprEqn] = []
     within: list[tuple[int, ...]] = []
@@ -640,7 +599,7 @@ def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
     """`body`'s equations, each value its own fresh variable, read over `operands` and its constants over
     `consts`, and its results: a program run in its caller as one of its own, as one body traced once may
     be run more than once. A constant is the caller's variable or literal where `consts` gives one (a
-    constant the caller holds among its own, `dew.algebra.program`'s span opened), else a literal of the
+    constant the caller holds among its own, a span opened), else a literal of the
     value given (a program compiled whole)."""
     local: dict[jcore.Var, jcore.Var | jcore.Literal] = dict(zip(body.invars, operands, strict=True))
     for var, value in zip(body.constvars, consts, strict=True):
@@ -655,6 +614,14 @@ def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
         equations.append(equation.replace(invars=[read(value) for value in equation.invars], outvars=fresh))
         local.update(zip(equation.outvars, fresh, strict=True))
     return equations, [read(value) for value in body.outvars]
+
+
+def traced_as(traced: jax.stages.Traced, closed: jcore.Jaxpr) -> jax.stages.Traced:
+    """jit's own trace `traced` of a program over another program `closed` of the same arguments and results
+    (the trace with the work none of its outputs reads dropped, a jaxpr of its own): what it lowers, compiles
+    and runs is `closed`, never traced again."""
+    return jax.stages.Traced(traced._meta_tys_flat, {**traced._params, "jaxpr": closed}, traced._in_tree,
+                             traced.out_tree, traced._consts, traced._fun_sourceinfo)
 
 
 def pickled(program: jcore.Jaxpr) -> bytes:
@@ -909,7 +876,7 @@ def purely_called(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     The pure calls are a `jit`'s and an evaluated jaxpr's (`is_transparent_call`; an optax helper's `jit`
     over a whole tree, `jnp.einsum`'s). A checkpoint's, a custom
     derivative's and a custom batching rule's call do more than their program, a rule of their own, and a
-    marked span is a boundary the algebra pass reads (`dew.nn.derivatives.marked`: a protected span's inside
+    marked span is a boundary the algebra reads (`dew.nn.derivatives.marked`: a protected span's inside
     no rule touches), so each keeps its rule only as a call."""
     return called(equation) if is_transparent_call(equation.primitive) else None
 
@@ -1567,7 +1534,7 @@ def host_evaluated(primitive, operands: Sequence, params: Mapping) -> list | Non
 FOLDED_ELEMENTS = 1 << 14
 """The most entries an integer or boolean array `_host_folded` folds entry by entry, each by the scalars'
 exact rule: an attention mask's plane over a validation's rows and keys (its iota, comparisons, selections
-and conjunctions, `dew.algebra.normal_form`'s fold, row 15369) folds here, and a larger one is bound as
+and conjunctions, row 15369) folds here, and a larger one is bound as
 before."""
 
 
@@ -1665,8 +1632,7 @@ def _whole(primitive: jcore.Primitive, held: Sequence[np.ndarray], params: Mappi
     """`primitive` over its operands' arrays at once, `dtype` its output's, each entry what `scalar_folded`
     computes of it: a conversion as JAX folds a constant's (`_cast`), and a primitive of `_WHOLE` over
     operands of one dtype it takes so; None for any other, a parameter `scalar_folded` does not read among
-    them, which `_array_folded` folds entry by entry (an attention mask's plane by its scalars was 93 of
-    test_algebra_recognize's 588 s)."""
+    them, which `_array_folded` folds entry by entry."""
     if any(value is not None for name, value in params.items() if name not in _READ):
         return None
     if primitive is jax.lax.convert_element_type_p:
@@ -1873,7 +1839,7 @@ def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[No
     """The context a manual mesh's body is traced in (`jax.shard_map`'s staging, jax/_src/shard_map.py): its
     `manual` axes of `mesh` bound, its abstract mesh with them manual, and its variance checked as the map
     checks it (`check_vma`). The one convention by which a program a map holds is traced again in it: a
-    body the algebra rewrites in place (`dew.algebra.program`), a launch's identity a lowering reads before
+    launch's identity a lowering reads before
     wrapping the launch in its map (`templates.report.lowered_launch`)."""
     from jax._src import shard_map
 
@@ -1971,10 +1937,10 @@ def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None =
     its own context; `params` in place of its own where given. Under the abstract mesh `mesh` where given (a
     launch's tiles, which hold no placement of the program it was traced in), else under a manual map's
     where one holds the operands and the equation was traced under another (a region a map runs on each
-    device's rows, its program traced outside the map: `dew.algebra.shards`, `fused_gemm`'s inliner), its
+    device's rows, its program traced outside the map: `fused_gemm`'s inliner), its
     other configs and metadata its own (`meshed_context`). Its results as a list: each evaluator of a
     program's equations binds them here (`on_first_read`, `on_tile`, `dew.nn.widening`,
-    `dew.algebra.forms`, `dew.algebra.fusion.stages_bound`)."""
+    `dew.algebra.forms`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
     if mesh is None:

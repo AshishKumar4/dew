@@ -8,10 +8,11 @@ registry reads as a surrogate (tests/test_derivative_seams.py) and no rewrite of
 replaces with the value's own derivative.
 
 A marked span (`marked`) is a computation carried as one call of its kind (`Kind`), which every transform
-keeps a call of that kind, its tangent and cotangent too (docs/design/algebra.md §6.10). The algebra pass
-reads its kind (`dew.algebra.program`): a protected span (`Protected`, an error-free transform's) is kept as
-it is, a surrogate's bodies (`Surrogate`) and a kernel derivative's glue (`KernelGlue`) are rewritten within
-their call, and a derivative written to restructure algebra (`Algebra`) opens into the region around it.
+keeps a call of that kind, its tangent and cotangent too (docs/design/algebra.md §6.10). Its kind states
+what a reader of the program may do with it: a protected span (`Protected`, an error-free transform's) is
+kept as it is, a surrogate's bodies (`Surrogate`) and a kernel derivative's glue (`KernelGlue`) may be
+rewritten within their call, and a derivative written to restructure algebra (`Algebra`) opens into the
+region around it.
 
 A custom derivative is declared with its kind, which makes its primal and each of its rules one marked call
 of that kind within the custom rule:
@@ -66,7 +67,8 @@ from dew.nn.derivative_kinds import (
 )
 
 if TYPE_CHECKING:
-    from dew.algebra.fusion import Recorded
+    from dew.nn.kernels.tuning import Seen
+
 
 _log = logging.getLogger(__name__)
 
@@ -391,9 +393,8 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     # The launch's value, its primal where it states one, and its forward, each a span declared with its
     # statement, the forward's value its first outputs and what it saves after them; and its pullback a span
     # declared with this reverse mode of its meaning as the statement's (`pulled`): the spans a reader
-    # replays as the meaning or its reverse, called as they are (`dew.algebra.fusion`, which writes a
-    # launch's region where its neighbours join it). The rule's own spans (its tangents, the rule around a
-    # level) are undeclared glue, as partial evaluation splits them into pieces that compute neither.
+    # replays as the meaning or its reverse, called as they are. The rule's own spans (its tangents, the rule
+    # around a level) are undeclared glue, as partial evaluation splits them into pieces that compute neither.
     value = bound_span(kind, realization.value)
     primal = None if (stated := _primal(realization)) is None else bound_span(kind, stated)
 
@@ -490,7 +491,7 @@ type Law = StraightThrough | Reverse | Multilinear | Staged
 class Statement:
     """What a site's derivatives are, and the contract that holds them: exactly one of `meaning` (its
     derivatives JAX's of the meaning, a value computed otherwise), `derived` (the engine's generated
-    tangent, `dew.algebra.tangent_cases`' declaration of that name, or a function of the static arguments
+    tangent, `tools.algebra.tangent_cases`' declaration of that name, or a function of the static arguments
     naming one) or `law` (a stated law replacing the meaning's derivative); `contract` the one test function
     of tests/test_contracts_*.py holding every order of it (tools/lint_derivatives.py reads it here);
     `nondiff_argnums` its static arguments, as `jax.custom_jvp` takes them; `reads_value`, a meaning told the
@@ -552,8 +553,8 @@ class Realization:
     one's dropped; a scalar a side of no dimension where that operand is among `hooked_scalars`; with
     `hooked_parts`, a hook on its first operand's collapsed cotangent, `[*rows, parts, columns]`, taking every
     part of a tile of its rows at once, `formed_rows.AtOnce`, its outputs stored a part each or summed over
-    the parts or along the row: a collapsed norm's reverse; `KernelGlue.hooked`, which the algebra pass fills
-    with that result's consumers where it writes the program as it lowers), `formed` that
+    the parts or along the row: a collapsed norm's reverse; `KernelGlue.hooked`, which its caller fills
+    with that result's consumers), `formed` that
     pullback with its first operand formed in its pass (`formed(saved, operands, cotangent, live, *, formed)`:
     `formed` a `templates.hooks.Hook` whose program makes the operand's tiles from its sides', each a part of
     the operand's rows, that operand's own place among `operands` a zero of its type; its results as the
@@ -571,7 +572,7 @@ class Realization:
     compensated sum; unnested, a value its forward names, `checkpoint_name`, a residual an enclosing remat
     policy keeps, never replayed), its forward mode and every order above the first the meaning's, its span
     its realization's kind (`Protected` where None), no launch's barriers;
-    `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
+    `layout` its operands' layout (`dew.nn.derived.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
     `intercepted` whether a model's interception takes its derivative; `differentiated_meaning`, a
@@ -649,8 +650,7 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
     undeclared (it states no meaning a reader could reach). A kind an arm does not bind
     is refused (`ValueError`), never dropped. A protected span that states its operation
     (`Protected.computes`) is declared with `statement`, so a reader that takes the span for that operation
-    takes its derivative only where it is this statement's (`dew.algebra.recognize`,
-    `dew.nn.activations.LOGISTIC`)."""
+    takes its derivative only where it is this statement's (`dew.nn.activations.LOGISTIC`)."""
     law, given = statement.law, realization.kind
     if realization.launch:
         return _launch_kind(statement, realization)
@@ -728,7 +728,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
     """The one maker of a custom derivative (docs/design/algebra.md §1.3): `realization`'s value with
     `statement`'s derivatives, every order. A meaning's are JAX's of it (a launch's through its launch
     rule, `_launched`); a derived tangent's the engine's generated form
-    (`dew.algebra.tangents.derived_rule`); a straight-through law's its operand's tangent; a reverse law's
+    (`dew.nn.derived.tangents.derived_rule`); a straight-through law's its operand's tangent; a reverse law's
     its reverse program, forward mode refused."""
     fixed, law = _static_places(statement.nondiff_argnums), statement.law
     kind = bound_kind(statement, realization)
@@ -767,7 +767,7 @@ def bind(statement: Statement, realization: Realization) -> Callable:
             realization.value, lambda *arguments: scheduled(*arguments[-2])[law.operand],
             nondiff_argnums=fixed))
     if statement.derived is not None:
-        from dew.algebra.tangents import derived_rule, numerics
+        from dew.nn.derived.tangents import derived_rule, numerics
 
         # The numerics in force where the value is called its first static argument, its rule run under them
         # wherever it runs (`derived_rule`'s): a scan's or a checkpoint's body is traced in the scope a call
@@ -1219,7 +1219,7 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     evaluation splits it into pieces that compute no such one operation; the statement it is declared with
     is the binder's to state (`bound_kind`). `rule_kind`, where given, is the rule's own kind apart from the
     primal's: an accurate primal kept `Protected` beside a rule the engine derived (`Algebra`,
-    `dew.algebra.tangents.derived`)."""
+    `dew.nn.derived.tangents.derived`)."""
     fixed = _static_places(nondiff_argnums)
     # Each settled argument's places (`Marks`) the leading static of every entry.
     rule = contracted("test_a_declared_derivative_holds_every_order")(jax.custom_jvp(
@@ -1350,9 +1350,40 @@ def _evaluating() -> bool:
 SPANS_HELD = 4096
 """The most marked spans' programs a process holds (`_SPANS`), the least recently used dropped first."""
 
+class Recorded(NamedTuple):
+    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (`tuning.Observed`) and
+    what it collected for a block around it (`_cache.collected_apart`). A program written from that trace
+    reports and collects them again (`replay`), only there; its facts go with its held value."""
+
+    routes: tuple
+    launches: Seen
+    collected: tuple = ()
+
+    def replay(self) -> None:
+        """The trace's routes, launches and collections reported where its program is written."""
+        from dew.nn.kernels import generation
+        from dew.nn.kernels.tuning import noted
+
+        generation.reported(self.routes)
+        noted(self.launches)
+        _cache.collect_again(self.collected)
+
+
+def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
+    """`make()`, a trace of Dew's, and what it reported (`Recorded`): the record-and-replay of a held marked
+    span's reports (`_traced_span`), held through `_cache.holding`."""
+    # Imported where used: the kernels' selectors import this module.
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.tuning import seen as launched
+
+    with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
+        made = make()
+    return made, Recorded(tuple(routes), seen, tuple(collected))
+
+
 class _HeldSpan(NamedTuple):
     """A marked span's traced program (`_traced_span`): it, its outputs' structure, its known zeros and what
-    its trace reported (`fusion.Recorded`)."""
+    its trace reported (`Recorded`)."""
 
     closed: jax_core.Jaxpr
     structure: object
@@ -1427,8 +1458,6 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         # kernels lowered twice).
         closed = trace()
         return closed, returned["structure"], returned["zeros"]
-    from dew.algebra.fusion import recorded
-
     fresh: dict[str, _HeldSpan] = {}
 
     def made() -> _HeldSpan | None:
@@ -1685,7 +1714,7 @@ def _rounded_value(x, rounded):
 
 def rounded_tangent(primals, tangents, value):
     """The straight-through quantizer's tangent, the written input's (`StraightThrough(0)`), as the engine's
-    generated surrogate bodies read it (`dew.algebra.format_cases`)."""
+    generated surrogate bodies read it (`tools.algebra.format_cases`)."""
     return tangents[0]
 
 
@@ -1750,7 +1779,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     `jax.jvp`) differentiates through XLA while each level's value comes from the kernels; what
     `saved` holds is a function of the operands, whose tangents carry it. This composes with
     `jax.vmap` of a gradient, the gradient of a `jax.vmap` and forward over reverse. Each is declared as
-    the caller's `kind` (`declared_tangent`), which the algebra pass reads: a kernel's
+    the caller's `kind` (`declared_tangent`), which the algebra reads: a kernel's
     glue (`KernelGlue`), a rule its numerics need as written (`Protected`) or algebra's own (`Algebra`).
 
     With `live_cotangents`, `backward(saved, operands, cotangent, live)` gives the cotangents of the operands
@@ -1927,7 +1956,7 @@ def _tiled(meaning: Callable, tiling: Tiling, kind: TangentKind) -> Callable:
 
     def tangent(primals, tangents):
         # The value from the primals alone beside the tangent's stage: a tiling whose evaluation a
-        # linearization cannot see into (a producer's prologue tile, the algebra pass's rewrite) leaves a
+        # linearization cannot see into (a producer's prologue tile) leaves a
         # primal formed with the tangents unknown to reverse mode.
         return value(*primals), _tiled(_tangent_of(meaning, len(primals)), tiling.doubled(), kind)(
             *primals, *tangents)

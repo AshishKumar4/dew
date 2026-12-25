@@ -13,8 +13,10 @@ import pytest
 from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
-from dew.algebra import _generated, format_cases, means, scan, windows
+from dew.algebra import means, scan, windows
 from dew.nn.derivatives import linear_tangent
+from dew.nn.derived import _generated
+from tools.algebra import format_cases
 
 
 class _Recorded:
@@ -44,8 +46,8 @@ def _recorded(module):
 
 @pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16])
 def test_generated_rounded_bodies_keep_the_written_surrogate_law(dtype):
-    from dew.algebra import format_cases_derived
     from dew.nn import precision
+    from dew.nn.derived import format_cases as format_cases_derived
 
     emitted, taken = _recorded(format_cases_derived)
     composed = format_cases.ROUNDED.assembled(emitted)
@@ -104,8 +106,8 @@ def test_the_convex_mean_holds_every_order(taken):
 
 
 def _declared_tangents() -> list[str]:
-    """Every derived tangent's declaration (`dew.algebra.tangent_cases`), by name."""
-    from dew.algebra import generate, tangent_cases
+    """Every derived tangent's declaration (`tools.algebra.tangent_cases`), by name."""
+    from tools.algebra import generate, tangent_cases
 
     return [qualified.rsplit(".", 1)[1] for qualified in generate.DECLARATIONS
             if qualified.rsplit(".", 1)[0] == tangent_cases.__name__]
@@ -115,7 +117,8 @@ def _declared_tangents() -> list[str]:
 def test_every_derived_tangent_holds_its_bound_orders(name):
     """Each derived tangent (`tangents.derived`) bound to its meaning over a leading batch axis holds a bound
     orders (`BOUND_ORDERS`), finite wherever float64 and the JAX derivatives are at each scale."""
-    from dew.algebra import generate, tangent_cases, tangents
+    from dew.nn.derived import tangents
+    from tools.algebra import generate, tangent_cases
 
     form = generate.DECLARATIONS[f"{tangent_cases.__name__}.{name}"]
     assert isinstance(form, generate.TangentForm)
@@ -174,8 +177,8 @@ def test_derived_programs_match_unplaced_results_on_two_devices(case):
     """Exercise Explicit sharding and checked manual maps at their original per-shard shapes."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
-    from dew.algebra import format_cases_derived
     from dew.nn import activations, precision
+    from dew.nn.derived import format_cases as format_cases_derived
 
     def derivatives(x):
         _, tangent = jax.jvp(precision.softplus, (x,), (jnp.ones_like(x),))
@@ -487,32 +490,10 @@ def test_a_launchs_second_order_is_as_exact_as_its_twins():
                     seeds=seeds_for(orders(eager), draw, label, dew_fn=orders(bound)))
 
 
-def test_a_leaf_maps_launch_holds_every_order():
-    """An update's maps alike over its leaves, the pass's one launch over them on an H100 (`leaves.leaf_maps`,
-    `rows.leaves`, interpreted off a GPU), bound with the maps as written its meaning: every order of the
-    function rewritten, its reverse among them, is the maps', a launch's own transpose none."""
-    from kernel_outputs import launched_outputs
-
-    from dew import algebra
-    from dew.nn.kernels import generation
-
-    def maps(x, y):
-        return jnp.sum(x * x + x) + jnp.sum(y * y + y)
-
-    primals = normal_draw(6513, (4096,), (8192,))
-    along = normal_draw(6514, (4096,), (8192,))
-    (cotangent,) = normal_draw(6515, ())
-    with generation.assumed("sm90"):
-        rewritten = algebra.rewritten(maps, kernels=True)
-        assert ["leaf_maps" in label for label, _ in launched_outputs(rewritten, *primals)] == [True]
-        assert_contract(rewritten, primals, along, cotangent, "an update's leaf maps under the pass",
-                        truth_fn=maps, plain_fn=maps)
-
-
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
 def test_a_generated_body_takes_its_float_literal_at_its_operands_width(dtype):
     """The emitted logistic tangent uses literals at the width of its operands."""
-    from dew.algebra import tangent_cases_derived
+    from dew.nn.derived import tangent_cases as tangent_cases_derived
 
     with jax.enable_x64(new_val=dtype == jnp.float64):
         x = jnp.zeros((4,), dtype)
@@ -632,7 +613,7 @@ def test_a_bound_meanings_tangent_through_an_effect_keeps_every_output(effect):
 
 def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate over a generated module whose table lacks or adds a declared case is refused."""
-    from dew.algebra import format_cases_derived
+    from dew.nn.derived import format_cases as format_cases_derived
 
     for change in ("missing", "extra"):
         tables = {}
@@ -1088,8 +1069,8 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
         return tuple(sorted(tuple(shape) for shape in shapes))
 
     def summed(equation) -> str:
-        # The dtype a product sums in: its stated preset's (a product the pass narrows to its result's dtype
-        # states its own preset, float32 sums, `dew.algebra.xla_dots`), else its result's.
+        # The dtype a product sums in: its stated preset's (a product narrowed to its result's dtype states
+        # its own preset, float32 sums), else its result's.
         precision = equation.params["precision"]
         preset = precision.accumulation_type if isinstance(precision, jax.lax.DotAlgorithmPreset) else None
         return str(jnp.dtype(preset or equation.outvars[0].aval.dtype))

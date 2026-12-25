@@ -1758,7 +1758,6 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
 HELD_KEY = """
 import json
 from test_plan import BATCH, lm
-from dew.algebra.program import nameable, passes
 from dew.data.text import ByteTokenizer
 from dew.objectives.lm import LMObjective
 from dew.objectives.lm.objective import Samples
@@ -1766,9 +1765,8 @@ from dew.training.rungs import rung_key
 samples = Samples(prompt=[1, 2], max_new_tokens=2, decode=ByteTokenizer().decode)
 trainer = lm(objective=lambda model, seq_len: LMObjective(model, seq_len=seq_len, samples=samples))
 state, _, _ = trainer.place()
-with passes(without=nameable()):
-    print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
-                              settings=trainer._settings())))
+print(json.dumps(rung_key(trainer.objective.program_key(), (state, BATCH), [1, 2], trainer.device_mesh,
+                          settings=trainer._settings())))
 """
 
 

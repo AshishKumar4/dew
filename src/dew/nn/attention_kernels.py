@@ -48,16 +48,9 @@ def cudnn_takes(dtype) -> bool:
     return _cudnn_takes(jnp.dtype(dtype))
 
 
-def chosen_for() -> str:
-    """The generation a call's kernels are chosen for: the GPU it lowers for
-    (`generation.lowering_generation`, a compile-only one a CPU process places it on among them), else the
-    devices it is placed on (`device_generation`: an assumption's, a TPU's, a host's)."""
-    return generation.lowering_generation() or device_generation()
-
-
 def cudnn_max_head_dim() -> int:
     """Max bf16/fp16 head width for cuDNN fused attention (256 on sm90+, 128 earlier)."""
-    named = capability(chosen_for())
+    named = capability(device_generation())
     return 256 if named is not None and named >= (9, 0) else 128
 
 
@@ -171,7 +164,7 @@ _Need = Requirement[AttentionCase]
 
 
 def _flash_widest() -> int:
-    named = capability(chosen_for())
+    named = capability(device_generation())
     return (FLASH_MAX_BACKWARD_HEAD_DIM if named is not None and named[0] == 8 and named[1] > 0
             else FLASH_MAX_HEAD_DIM)
 
@@ -252,7 +245,7 @@ FLASH_SUPPORTS = (
 )
 def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
     """Whether cuDNN runs packed documents natively (own bounded documents, no mask/bias, sm90+)."""
-    named = capability(chosen_for())
+    named = capability(device_generation())
     return own and bounded and not hidden and named is not None and named >= (9, 0)
 
 
@@ -485,16 +478,17 @@ def _dense_peak(case: AttentionCase) -> int | None:
 def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int, width: int, dtype: str,
                    causal: bool, placed, mesh, assumed) -> int | None:
     del mesh, assumed
-    from dew import algebra
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import compiling
     from dew.telemetry.instrumentation import compiled_memory
 
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype, sharding=placed)
     key = jax.ShapeDtypeStruct((rows, keys, kv_heads, width), dtype, sharding=placed)
-    with compiling.read_offline(), algebra.passes(on=False):
+    # XLA's own dense step, as written (Rime's rewriter off, `without_pass`): it would take its attention.
+    with compiling.read_offline():
         compiled = compiling.xla_compiled(
-            options.jit(_dense_step(causal)).lower(query, key, key, query), None)
+            options.jit(_dense_step(causal)).lower(query, key, key, query),
+            options.without_pass(None, options.RIME_REWRITER_PASS))
     memory = compiled_memory(compiled)
     return None if memory is None else memory.summed
 
@@ -712,19 +706,6 @@ DECODE = Op[AttentionCase](Choice.DECODE, (
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),
 ), _decode_preferred, unlowered)
-
-
-def keeps_reference_rows(kernel: str, *, masked: bool, filled: bool, sunk: bool, biased: bool) -> bool:
-    """Whether `kernel` matches `reference_attention`'s massless-row semantics (NaN vs 0) in fwd/VJP."""
-    if kernel == 'reference':
-        return True
-    if filled or sunk:
-        return False
-    if kernel == RIME.name or not (masked or biased):
-        return True
-    if kernel == 'xla':
-        return not masked
-    return kernel in ('flash', 'flash_inference', 'cudnn', 'cudnn_inference') and not biased
 
 
 def reverse_only(kernel: str) -> bool:

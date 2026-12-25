@@ -11,13 +11,12 @@ import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src.interpreters import partial_eval
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 
 from dew.nn.kernels import targets
 from dew.nn.kernels.templates.hooks import lowers
-from dew.nn.programs import branches, called, flattened, held_bytes, live
+from dew.nn.programs import branches, called, flattened, held_bytes, live, pruned
 
 
 @dataclasses.dataclass(frozen=True)
@@ -438,7 +437,7 @@ class PulledPrologue:
 @dataclasses.dataclass(frozen=True)
 class RowsCotangent:
     """A pullback's hook on its rows' cotangent as its input gradient's epilogue (`gemm`'s
-    `Realization.hooked`, the algebra pass's fill of the cotangent's consumers): `fn(dx, *sides)` given the
+    `Realization.hooked`, its caller's fill of the cotangent's consumers): `fn(dx, *sides)` given the
     accumulator rounded to `dtype` (the cotangent the pullback stores without it), each side as the
     algebra's hook reads it, spread over the tile from the cotangent's dimensions it spans (`dims`, as
     `pulled_sides` lays it: a row's value over the row), its results stored in their own dtypes: a tuple of
@@ -602,7 +601,7 @@ def peak_hook_tiles(jaxpr: jax_core.Jaxpr, tile: tuple[int, int | None], *, chun
         body, _, _ = flattened(body, opened)
         # A conditional may return several values of which its caller reads just one. Let JAX prune
         # the unused branch results and their producers before pricing the surviving program.
-        body, _ = partial_eval.dce_jaxpr(body, used_outputs=True, instantiate=True)
+        body = pruned(body)
         take(together(tile_values(body.outvars, tile)))
         for eq, before, across, during in tile_lifetimes(body, tile, [body.invars[i] for i in loaded]):
             if eq.primitive is lax.cond_p:

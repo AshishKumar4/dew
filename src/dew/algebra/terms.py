@@ -25,15 +25,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util, config as jax_config, core as jax_core, effects as jax_effects
-from jax._src.custom_batching import custom_vmap_p
-from jax._src.custom_derivatives import custom_jvp_call_p, custom_vjp_call_p
 from jax._src.hijax import HiPrim
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
 from jax.extend import core as jcore
 
-from dew import _cache, _records
+from dew import _records
 from dew._rime import algebra as _rime_algebra, facts as _rime_facts
 from dew._rime.algebra import AlgebraNode, NodeArg, Term
 from dew._rime.algebra_proofs import (
@@ -145,7 +143,7 @@ WRITTEN = {"binary": Written("binary", 2, "symbol"), "comparison": Written("comp
            "select": Written("select", 3, None), "clamp": Written("clamp", 3, None),
            "product": Written("dot", 2, None)}
 """Each kind of operation (`Operation.kind`) as its term, the one statement of the correspondence: an
-equation is written as a term by it (`_term`, `spoken_as`) and a term's operation read back by it
+equation is written as a term by it (`_term`) and a term's operation read back by it
 (`operations_written`: a rule's left side's head, a stored term's parameters)."""
 
 
@@ -232,7 +230,7 @@ class Region:
     """Each interned entry of `params` by what makes two entries one (`interned`)."""
     held: dict[jcore.Var, Magnitude | None] = dataclasses.field(default_factory=dict)
     """Each value's magnitude (`magnitudes`') by the jaxpr's variable that names it: what a window cut from
-    the jaxpr declares of its inputs (`dew.algebra.program._windowed`)."""
+    the jaxpr declares of its inputs."""
     apart: dict[jcore.Var, Apart] = dataclasses.field(default_factory=dict)
     """What the jaxpr proves of each value beside its magnitude (`Apart`: a number, finite, its side and
     floor) by the variable that names it: with `held`, what a window cut from the jaxpr declares of its
@@ -716,13 +714,12 @@ def _subkeys_equal(left: _SubKey, right: _SubKey) -> bool:
 _JAXPR_DIGESTS: weakref.WeakKeyDictionary[jcore.Jaxpr, tuple[str, tuple[Hashable, ...]]] = (
     weakref.WeakKeyDictionary())
 _IN_PROCESS_DIGESTS: weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey] = weakref.WeakKeyDictionary()
-_BODY_KEYS: dict[bool, weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey | None]] = {
-    setting: weakref.WeakKeyDictionary() for setting in (False, True)}
+_BODY_KEYS: weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey | None] = weakref.WeakKeyDictionary()
 _PROVENANCE_KEYS: weakref.WeakKeyDictionary[jcore.Jaxpr, str] = weakref.WeakKeyDictionary()
 
 
 class _Unshareable(Exception):
-    """Raised internally by `body_key` when a body holds nested consts, cycles, or device arrays."""
+    """Raised internally by `_body_key_of` when a body holds nested consts, cycles, or device arrays."""
 
 
 def _captured_const_key(const) -> Hashable:
@@ -741,52 +738,10 @@ def _extended_dtype(dtype) -> Hashable | None:
     return ("object", "extended_dtype", dtype) if jnp.issubdtype(dtype, jax.dtypes.extended) else None
 
 
-class _FitKeys:
-    """What a fit's keys share while it lowers alternative rungs of its original trace (`fitting`): each
-    reboxed typed body's live owner (`fit_body_owner`), whose structural digest its reboxings read."""
-
-    def __init__(self):
-        self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
-        self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
-            weakref.WeakKeyDictionary())
-
-    def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
-        if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
-            return owner
-        # Attached constants are not in a body's structural digest. Its binders and effects are.
-        key = id(body.eqns), id(body.outvars), id(body.effects), tuple(body.constvars), tuple(body.invars)
-        if (owner := self.wrapped.get(key)) is None:
-            owner = self.wrapped[key] = body
-        self.aliases[body] = weakref.ref(owner)
-        return owner
-
-
-_FIT_KEYS = _cache.untraced(contextvars.ContextVar[_FitKeys | None]("fit_keys", default=None))
-
-
-@contextlib.contextmanager
-def fitting() -> Iterator[None]:
-    """Within the block, a fit's keys share its bodies' owners (`_FitKeys`), as it lowers alternative rungs
-    of its original trace (`dew.algebra.fusion.fit_analysis`)."""
-    token = _FIT_KEYS.set(_FitKeys())
-    try:
-        yield
-    finally:
-        _FIT_KEYS.reset(token)
-
-
-def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
-    """Live owner of a reboxed typed body's structural digest; never used to run the body."""
-    scope = _FIT_KEYS.get()
-    return jaxpr if scope is None else scope.owner(jaxpr)
-
-
 def _owned(jaxpr: jcore.Jaxpr) -> tuple[jcore.Jaxpr, jcore.Jaxpr | None]:
-    """`jaxpr`'s structure as its digests read it (its open program or its reboxing's owner) and the object
-    caches hold it by (the owner, else `jaxpr`); none within `unsized` or `unplaced`, whose keys read less."""
-    inner = jaxpr.jaxpr
-    owner = fit_body_owner(inner)
-    return owner, (jaxpr if owner is inner else owner) if _SIZED.get() and _PLACED.get() else None
+    """`jaxpr`'s structure as its digests read it (its open program) and the object caches hold it by
+    (`jaxpr`); none within `unsized` or `unplaced`, whose keys read less."""
+    return jaxpr.jaxpr, jaxpr if _SIZED.get() and _PLACED.get() else None
 
 
 def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
@@ -794,30 +749,28 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     if held is None:
         return _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
     # A body's whole-body key reading every parameter is this digest; not the reverse (device buffers).
-    if (cached := _BODY_KEYS[False].get(held) or _IN_PROCESS_DIGESTS.get(held)) is None:
+    if (cached := _BODY_KEYS.get(held) or _IN_PROCESS_DIGESTS.get(held)) is None:
         digest = _body_digest(inner, in_process=True, reject_device=False)
         cached = _IN_PROCESS_DIGESTS[held] = _SubKey(*digest)
     return cached
 
 
-def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
-    """`body_key`'s: the body's structure (`_body_digest`, a key by setting of `_rules_unread`) and each
-    constant it holds by value where it lies on the host (`TypedNdArray`); None where one lies on a device."""
+def _body_key_of(jaxpr: jcore.Jaxpr) -> _SubKey | None:
+    """A body's whole-body reuse key: its structure (`_body_digest`) and each constant it holds by value
+    where it lies on the host (`TypedNdArray`); None where one lies on a device, a nested const, a cycle or a
+    traced value (`_Unshareable`)."""
     if any(isinstance(const, jax.Array) for const in jaxpr.consts):
         return None
     inner, held = _owned(jaxpr)
-    keys = _BODY_KEYS[_rules_unread()]
-    if held is not None and held in keys:
-        made = keys[held]
-    elif cached_only:
-        return None
+    if held is not None and held in _BODY_KEYS:
+        made = _BODY_KEYS[held]
     else:
         try:
             made = _SubKey(*_body_digest(inner, in_process=True, reject_device=True))
         except _Unshareable:
             made = None
         if held is not None:
-            keys[held] = made
+            _BODY_KEYS[held] = made
     if made is None or not jaxpr.consts:
         return made
     constants = tuple(parameter_key(const) for const in jaxpr.consts)
@@ -933,7 +886,7 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
 
 
 def _function_key(value: types.FunctionType, opaques: list[Hashable] | None, seen: set[int]) -> Hashable:
-    """A Python function's whole-body reuse key (`body_key`): its code and each value it closes over and
+    """A Python function's whole-body reuse key (`_body_key_of`'s): its code and each value it closes over and
     defaults to (a closure a call makes afresh at each trace, `norm_swiglu._Stored`'s, keys alike where it
     holds alike); by its identity where a value refuses it (a traced value, a device array, a cycle, a cell
     not yet bound: ValueError). Its module's globals are not read."""
@@ -981,31 +934,6 @@ def _collect_opaque(key, opaques: list[Hashable]) -> Hashable:
     return key if rebuilt is None else tuple(rebuilt)
 
 
-_TRANSFORMATION_RULES: dict[jcore.Primitive, frozenset[str]] = {
-    custom_jvp_call_p: frozenset({"jvp", "jvp_jaxpr_fun"}), custom_vmap_p: frozenset({"rule"}),
-    custom_vjp_call_p: frozenset({"fwd", "fwd_jaxpr_thunk", "bwd", "out_trees"})}
-"""Each JAX primitive's parameters only a transformation of its equation reads (a derivative's rule, a
-batching rule; a custom JVP's thunk JAX makes afresh at each trace): it lowers by its others alone."""
-
-
-LOWERED_AS_REWRITTEN: contextvars.ContextVar[bool] = contextvars.ContextVar("lowered_as_rewritten",
-                                                                            default=False)
-"""Whether the program the pass rewrites lowers as rewritten, no transformation applied past it: the compile
-point's (`program.rewritten_program`), not a program rewritten as it traces (`program.rewritten`: a jit of
-Dew's under an eager transformation or within another trace), which a `jax.jvp` outside it may differentiate
-in forward mode. A kernel that defines its reverse-mode derivative alone (`attention_kernels.reverse_only`:
-cuDNN's, the TPU's) replaces a program's own call only where it is set, or where Dew's call supplies the
-kernel's JVP (`attention.forward_mode_attention`): elsewhere the replacement would refuse a JVP the program as
-written takes. Set, it is a context variable every held decision's key reads
-(`options.trace_context`)."""
-
-
-def _rules_unread() -> bool:
-    """Whether no transformation follows a body's rewrite (`LOWERED_AS_REWRITTEN`): its
-    `_TRANSFORMATION_RULES` keyed as unread, its whole-body key one of its own (`_BODY_KEYS`)."""
-    return LOWERED_AS_REWRITTEN.get()
-
-
 def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
                        in_process: bool, reject_device: bool) -> Hashable:
     params = equation.params
@@ -1013,10 +941,7 @@ def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
         return _collect_opaque(parameters_key(equation.primitive, params)[1], opaques)
     parameters_by_name = params.items()
     ordered = sorted(parameters_by_name) if len(params) > 1 else parameters_by_name
-    rules = _TRANSFORMATION_RULES.get(equation.primitive)
-    unread = rules if rules is not None and _rules_unread() else frozenset()
-    return tuple((name, ("rule", "unread") if name in unread else
-                  _in_process_param_key(part, opaques, reject_device=reject_device))
+    return tuple((name, _in_process_param_key(part, opaques, reject_device=reject_device))
                  for name, part in ordered)
 
 
@@ -1257,14 +1182,6 @@ def same_closed_program(first: jcore.Jaxpr, other: jcore.Jaxpr) -> bool:
         return False
     return all(_captured_const_key(mine) == _captured_const_key(theirs)
                for mine, theirs in zip(first.consts, other.consts, strict=True))
-
-
-def body_key(closed: jcore.Jaxpr, *, cached_only: bool = False) -> Hashable | None:
-    """Exact DAG-memoized structural key for whole-body reuse. Bodies holding concrete device buffers or
-    traced values (even in a nested call) are not shared; a constant on the host is keyed by its value.
-    With `cached_only`, read a key already admitted by the owning rewrite; do not digest the body again for
-    recognition."""
-    return _body_key_of(closed, cached_only=cached_only)
 
 
 def _walk_sub_provenance(value, out: list[str], seen: set[int]) -> None:
@@ -1817,7 +1734,7 @@ def proven(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None = No
            deep: bool = False, given: Mapping[jcore.Var, tuple[Magnitude | None, Apart]] | None = None,
            ) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
     """What `jaxpr` proves of each variable (`held` magnitudes and `apart`), without building terms or
-    interning parameters (`dew.algebra.program._held`), sharing `_proven_walk` with `region` so both
+    interning parameters, sharing `_proven_walk` with `region` so both
     produce identical facts when `deep=False`. With `deep=True` and optional `consts`/`targets`, walks only
     the dependency slice of `targets` without touching tracers or device arrays, peeling called bodies and
     tracking `concatenate`, slicing, NaN guards, and unit-norm denominators."""
@@ -1880,7 +1797,7 @@ def stocked() -> Mapping[str, tuple[jcore.Primitive, Mapping]]:
     """The primitives a stable rule writes where the program held none (`rules.stock`), each at the
     parameters JAX binds it with by default, read from JAX's own trace of them, by its symbol; a conversion
     by its target's name (`convert_float32`: a widened sum's, and each of `WIDENED`'s, its result's)."""
-    # An abstract scalar: the pass reads a jit's trace after it is made, where a process compiling for a
+    # An abstract scalar: the algebra reads a jit's trace after it is made, where a process compiling for a
     # device it does not hold (a compile-only GPU) places no array.
     scalar = jax.ShapeDtypeStruct((), jnp.float32)
     traced = jax.make_jaxpr(lambda a: (a / a, a - a, a + a, a * a, -a, jnp.maximum(a, a), a > a, jnp.exp(a),
@@ -1919,13 +1836,6 @@ def written_as(constructor: str, named: str | None = None) -> str | None:
     return written[0].symbol if len(written) == 1 else None
 
 
-def spoken_as(equation: jcore.JaxprEqn) -> str | None:
-    """The symbol `equation` is spoken as in the language (`_term` makes a term of it), None for one outside
-    it: a protected span is one marked call (`dew.nn.derivative_kinds.Protected`), no equation of it."""
-    operation = _in_language(equation)
-    return operation.symbol if operation is not None else None
-
-
 def _held(value: np.ndarray | complex) -> np.ndarray | complex:
     """A literal's value as a region holds it, its own copy and its type (a `TypedNdArray`'s aval, its weak
     type and placement): JAX's literal may view a NumPy scalar a function captured, which its caller may
@@ -1958,7 +1868,7 @@ def literal_key(atom: jcore.Literal) -> Hashable:
     """A literal's identity in a region: its dtype, shape and bits, so two literals are one term where they
     are the same constant, and never where they round apart. Its weak type is no part of it: an equation's
     types are settled where it is traced, so a weak and a strong literal of one dtype compute alike. A
-    constant held as a broadcast (`normal_form.compact`: the recognition's folded masks and fills) is read
+    constant held as a broadcast (a folded mask or fill) is read
     by its values once, with the axes it is broadcast along, never its every entry's bytes."""
     dtype, array = held_bits(atom.val)
     held = compact(array)
@@ -1981,9 +1891,9 @@ def repeats(value: np.ndarray, axis: int) -> bool:
 def compact(value: np.ndarray) -> np.ndarray:
     """`value` with each axis along which every entry holds the same bits one element long: the values it
     holds, each once, in its rank, which with its shape is the value (a broadcast of it). One form whatever
-    holds the value, a broadcast's view or every entry written (`dew.algebra.normal_form`'s folded masks and
-    fills): what a literal is keyed by (`literal_key`) and folded arithmetic computes over. The axes a view
-    repeats are read off its strides; every other is compared, bit for bit, over what is left."""
+    holds the value, a broadcast's view or every entry written (a folded mask or fill): what a literal is
+    keyed by (`literal_key`) and folded arithmetic computes over. The axes a view repeats are read off its
+    strides; every other is compared, bit for bit, over what is left."""
     value = np.asarray(value)
 
     def first(held: np.ndarray, axis: int) -> np.ndarray:

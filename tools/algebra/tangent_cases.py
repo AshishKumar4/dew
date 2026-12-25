@@ -1,8 +1,8 @@
-"""The derivatives the engine derives in place of written tangent rules (`dew.algebra.tangents`,
+"""The derivatives the engine derives in place of written tangent rules (`dew.nn.derived.tangents`,
 docs/design/algebra.md §1.3): each declared by its meaning as written, the function whose JAX derivative its
 tangent is, at the cases its sites call it at, drawn over its domain and over the ranges its written rule was
-made to hold (the adversarial families), and generated beside this module (`tangent_cases_derived.py`,
-`python -m dew.algebra.generate`). A site binds its declaration by name (`tangents.derived`). Each is
+made to hold (the adversarial families), and generated into `dew.nn.derived.tangent_cases`
+(`python -m tools.algebra.generate`). A site binds its declaration by name (`tangents.derived`). Each is
 generated over those declared before it (`generate._bootstrap`): a declaration whose meaning reads another's
 site follows it."""
 
@@ -12,8 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra.generate import Cases, TangentForm, declare
-from dew.algebra.tangent_meanings import (
+from dew.nn.derived.tangent_meanings import (
     compensated_pair_sum,
     compensated_sum,
     exp,
@@ -25,6 +24,7 @@ from dew.algebra.tangent_meanings import (
     squash,
     unit_rows,
 )
+from tools.algebra.generate import Cases, TangentForm, declare
 
 ELEMENTS = 4096
 """An elementwise case's length: its form reads the extent from its operands, so one length serves all."""

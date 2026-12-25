@@ -116,43 +116,26 @@ class Unreadable(ValueError):
 
 @dataclasses.dataclass(frozen=True)
 class Prepared:
-    """A template hook as every launch takes it (`KernelOp.prepared`; docs/design/algebra.md §2): its
-    `source`, a function of a tile and its side tiles, and `run`, its program rewritten by the algebra pass
-    where it is traced, or a form its consumer derived from a program the pass already rewrote
-    (`prepared_as`). Equal, hashed, keyed (`program`, `held_key`) and stored (`encoded`) as its source, so
-    an op holding it compares, keys and stores as one holding the source. Pickled as its source, rebuilt by
-    the constructor that made it (`__reduce__`): a stored truth holds no closure."""
+    """A template hook as every launch takes it (`KernelOp.prepared`): its `source`, a function of a tile and
+    its side tiles. Equal, hashed, keyed (`program`, `held_key`) and stored (`encoded`) as its source, so an
+    op holding it compares, keys and stores as one holding the source. Pickled as its source (`__reduce__`):
+    a stored truth holds no closure."""
 
     source: Callable
-    run: Callable = dataclasses.field(compare=False, repr=False)
 
     def __call__(self, *args, **kwargs):
-        return self.run(*args, **kwargs)
+        return self.source(*args, **kwargs)
 
     def __reduce__(self):
-        # The pass's closure pickles as no function its module holds: a launch a GPU tier part's prepare held
-        # (`Seen`) is its run's.
-        return (prepared_as if self.run is self.source else prepared, (self.source,))
+        return (prepared, (self.source,))
 
 
 def prepared(hook):
-    """`hook` as every template launch takes it, explicit or inferred (`KernelOp.prepared`): rewritten once
-    by the algebra pass where it is traced (`dew.algebra.rewritten`), so a direct hook runs the form an
-    inferred one does; a prepared hook as it is; None as None. A derivative a caller declares for a hook
-    stays the caller's, never prepared: the rewritten form computes the hook's own function, which that
-    derivative differentiates."""
+    """`hook` as every template launch takes it, explicit or inferred (`KernelOp.prepared`): a prepared hook
+    as it is, None as None."""
     if hook is None or isinstance(hook, Prepared):
         return hook
-    from dew import algebra
-
-    return Prepared(hook, algebra.rewritten(hook))
-
-
-def prepared_as(hook: Callable) -> Prepared:
-    """`hook`, a form its consumer derived from a program the algebra pass already rewrote, taken as
-    prepared: a second pass would cost its saturation again and could read through the derivative the form
-    declares."""
-    return hook if isinstance(hook, Prepared) else Prepared(hook, hook)
+    return Prepared(hook)
 
 
 def encoded(value: object) -> JSON:
@@ -638,7 +621,7 @@ class KernelOp(tokamax.Op):
 
     def prepared(self, name: str, value):
         """The hook field or argument `name`'s `value` as every launch of the op takes it, explicit or
-        inferred: a function rewritten once by the algebra pass where it is traced (`prepared`); anything
+        inferred: a function as its launch takes it (`prepared`); anything
         else as it is, a bundle of functions no call reaches whole being prepared in its op's own override
         (a GEMM's `Hooks`)."""
         return prepared(value) if callable(value) else value
@@ -1635,7 +1618,7 @@ class Seen(list[Observed]):
 def shaped(ba: tokamax.BoundArguments) -> tokamax.BoundArguments:
     """`ba` as a record of its launch holds it (`Observed.arguments`): its arrays as their shapes and
     dtypes (`shapes`), so no record holds a tracer of the trace it was made in, past that trace or within
-    it (a marked span's jit, traced within its caller's record, `dew.algebra.fusion.recorded`)."""
+    it (a marked span's jit, traced within its caller's record)."""
     return tokamax.BoundArguments(ba.op, {name: shapes(value) for name, value in ba.arguments.items()})
 
 
@@ -1666,7 +1649,7 @@ def seen() -> Iterator[Seen]:
 def noted(found: Seen) -> None:
     """Record `found`, the launches a trace took under `seen` and their configs (`Observed`), into the
     collection open in this context, as its launches did as they traced: a held, reused trace
-    (`dew.algebra.fusion`'s regions) records the launches it holds where its program is written.
+    (a marked span's jit) records the launches it holds where its program is written.
     None where no collection is open."""
     if (collected := _cache.KERNEL_SEEN.value) is not None:
         collected.found.extend(found)

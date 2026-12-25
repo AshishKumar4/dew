@@ -539,14 +539,14 @@ def compile_site(store: CompiledTruths, dew_fn, reference_fn, draw, label: str, 
         for inputs in firsts:
             shaped.setdefault(named("truth", widened(inputs)), inputs)
 
-        # The algebra's switch and the kernels' report read where a site prepares, never at load: a test of
-        # the gate imports no kernel (the test cache keys a row on every module it loads).
-        from dew.algebra import passes
+        # The kernels' options and report read where a site prepares, never at load: a test of the gate
+        # imports no kernel (the test cache keys a row on every module it loads).
+        from dew.nn.kernels.options import RIME_REWRITER_PASS, compiled_with, without_pass
         from dew.nn.kernels.templates import compiling
 
         programs, held = {}, {}
-        with (jax.enable_x64(new_val=True), passes(on=False), jax.default_device(store.device()),
-              evaluated_on([])):
+        with (jax.enable_x64(new_val=True), compiled_with(without_pass(None, RIME_REWRITER_PASS)),
+              jax.default_device(store.device()), evaluated_on([])):
             for index, inputs in enumerate(shaped.values()):
                 wide = widened(inputs)
                 # A truth the gate runs as given has its value alone to read, held to float64 in its run on

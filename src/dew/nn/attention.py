@@ -903,7 +903,7 @@ def scored(subscripts: str, query: jax.Array, key: jax.Array, *, precision, dtyp
     """The reference path's logits of `scaled_operands`' query and key (`reference_attention`), `dtype` the
     call's operands' own: their product (`unscaled_scores`), then under `wide_logits` or `scale_logits` the
     call's scale, 1/sqrt(D) or `query_scale`: jax.nn's form as jax.nn writes it, op for op, which a program's
-    own attention written out is equal to (`dew.algebra.recognize` proves it so)."""
+    own attention written out is equal to."""
 
     def product(query, key):
         return unscaled_scores(subscripts, query, key, precision=precision, dtype=dtype,
@@ -1060,8 +1060,7 @@ def _weights(logits: jax.Array, *, mask, mask_fill, skipped, sinks, logit_floor,
         # A masked row of no mass, every logit -inf (its keys masked, or a visible one's bias -inf),
         # softmaxed over a dummy row of 0 (finite, its gradient none) and weighed zero after, as the
         # launch's guarded reduction weighs it; a visible NaN score is the NaN it is. A call that hides no
-        # key keeps jax.nn's softmax op for op, which a program's own attention written out is equal to
-        # (`dew.algebra.recognize` proves it so).
+        # key keeps jax.nn's softmax op for op, which a program's own attention written out is equal to.
         empty = jnp.all(logits == -jnp.inf, axis=-1, keepdims=True)
         logits = jnp.where(empty, jnp.zeros((), logits.dtype), logits)
     if skipped is not None:
@@ -1659,21 +1658,23 @@ def _named_context(out, route: Route, output_hook, dropout_seed, mask_fill, quan
     return out if coalesced else checkpoint_name(out, Residual.CONTEXT)
 
 
-def _regrouped(query, key, route: Route | None, implementation: str, facts: dict) -> bool:
-    """Whether a one-token step of grouped query heads takes its heads as query positions (`grouped_query`):
-    its keys' lengths alone hide its keys, and its route is another kernel's (cuDNN's, XLA's) than Rime's
-    decode, which packs a grouped query's heads itself, routed as the call holds them."""
+def _regrouped(query, key, route: Route | None, implementation: str,
+               facts: dict) -> tuple[bool, Route | None]:
+    """Whether a one-token step of grouped query heads takes its heads as query positions (`grouped_query`),
+    and the route the call takes as it holds them where it does not: its keys' lengths alone hide its keys,
+    and its route is another kernel's (cuDNN's, XLA's) than Rime's decode, which packs a grouped query's
+    heads itself. A route asked of the call here is decided once, published where the call takes it."""
     hidden = ("mask", "bias", "sinks", "segment_ids", "key_valid", "key_runs", "block_groups", "image_groups",
               "places")
     if (facts["key_value_seq_lengths"] is None or query.shape[-3] != 1 or facts["causal"]
             or facts["sliding_window"] is not None or query.shape[-2] <= key.shape[-2]
             or query.shape[-2] % key.shape[-2] or facts["dropout"]
             or any(facts[name] is not None for name in hidden)):
-        return False
-    if route is not None:
-        return route.kernel not in RIME_ATTENDED
-    return implementation not in ('auto', 'rime') or resolve_implementation(
-        implementation, query, key, published=False, **facts).kernel not in RIME_ATTENDED
+        return False, route
+    if route is None and implementation in ('auto', 'rime'):
+        decided = resolve_implementation(implementation, query, key, published=False, **facts)
+        return decided.kernel not in RIME_ATTENDED, decided
+    return route is None or route.kernel not in RIME_ATTENDED, route
 
 
 def attention_kernel(query, key, value, dtype=None, precision=None,
@@ -1717,7 +1718,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "dropout_places": dropout_places, "wide_logits": wide_logits,
              "value": value, "filled": mask_fill is not None, "in_key": in_key, "prologues": prologues,
              "output_hook": output_hook}
-    if _regrouped(query, key, route, implementation, facts):
+    regrouped, decided = _regrouped(query, key, route, implementation, facts)
+    if regrouped:
         query, key, prologues, in_key = _prologues_kept(query, key, prologues, keep=False, in_key=in_key)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
         # (key validity, runs, block or image groups, counted places) takes the whole path.
@@ -1733,6 +1735,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             query, key, value)
         out = out if packed is not None or output_hook is None else _output_applied(out, output_hook)
         return checkpoint_name(out, Residual.CONTEXT) if context_named else out
+    route = decided
     if route is None:
         route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
     elif deciding is None:

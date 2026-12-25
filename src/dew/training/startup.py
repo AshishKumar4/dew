@@ -131,9 +131,8 @@ class Startup:
         return self.stepped - started
 
     def work(self) -> dict[str, float]:
-        """Compilation and algebra work accumulated by the active phases."""
-        return {**self.compiles.totals, "algebra_passes": len(self.algebra.passes),
-                "algebra_seconds": sum(self.algebra.passes)}
+        """Compilation work accumulated by the active phases."""
+        return dict(self.compiles.totals)
 
     def timeline(self) -> str:
         """The start in one line, as its first step's result logs it: each phase's seconds and the rest's,
@@ -150,9 +149,8 @@ class Startup:
                 f"{work['lowered_seconds']:.1f} s and compiled {work['compiled_programs']:.0f} programs "
                 f"in {work['built_seconds']:.1f} s ({missed:.0f} misses), read {work['loaded_programs']:.0f} "
                 f"from cache in {work['loaded_seconds']:.1f} s, verified in {work['verified_seconds']:.1f} s,"
-                f" deserialized in {work['deserialized_seconds']:.1f} s; the algebra passed "
-                f"{work['algebra_passes']:.0f} programs in {work['algebra_seconds']:.1f} s, its stored "
-                f"derivations {stored or 'unread'}")
+                f" deserialized in {work['deserialized_seconds']:.1f} s; the algebra's stored derivations "
+                f"{stored or 'unread'}")
 
     def scalars(self) -> dict[str, float]:
         """Report the first beginning and last end of each phase relative to fit. A repeated phase
@@ -193,13 +191,13 @@ class Warmup:
             began = time.perf_counter()
             if self.began is None:
                 self.began = began
-            with enter(), owning() as owner, recording(Recorded()) as algebra:
+            with enter(), owning() as owner:
                 costs = Costs(owner)
                 with costs:
                     prepare()
             self.ended = time.perf_counter()
             self.seconds += self.ended - began
-            for key, value in {**costs.totals, "algebra_seconds": sum(algebra.passes)}.items():
+            for key, value in costs.totals.items():
                 self.work[key] = self.work.get(key, 0.) + value
 
         pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")

@@ -451,8 +451,8 @@ def _portable_projection(x: jax.Array, kernel: jax.Array, group_sizes: jax.Array
     `out_dtype`, where given, is the dtype its sum rounds to in place of the products' (the template's
     fp32 accumulator, which its epilogue reads). `transposed`: each group's matrix `[out, in]`, contracted
     where it lies (`xla_ragged_dot`'s). A protected span (`portable_projection`, bound by its meaning,
-    `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra pass must
-    not move."""
+    `_portable_projection_meaning`): each rounded operand and barrier holds a rounding the algebra must not
+    move."""
     x, kernel = promote_dtype(x, kernel, dtype=dtype)
     accumulated = xla_ragged_dot(x, kernel, group_sizes, precision=precision,
                                  preferred_element_type=at_least_fp32(x.dtype), transposed=transposed)
@@ -487,8 +487,8 @@ def _portable_projection_meaning(x: jax.Array, kernel: jax.Array, group_sizes: j
 portable_projection = bind(
     Statement("test_a_portable_grouped_projection_holds_every_order", meaning=_portable_projection_meaning,
               nondiff_argnums=(3, 4, 5, 6)),
-    # A protected span: each rounded operand and barrier of its value holds a rounding the algebra pass must
-    # not move. Its tangents (`x`'s, the kernel's, the group sizes') scheduled through one barrier, every
+    # A protected span: each rounded operand and barrier of its value holds a rounding the algebra must not
+    # move. Its tangents (`x`'s, the kernel's, the group sizes') scheduled through one barrier, every
     # live floating one a lone one too (`held_together`): each keeps its dtype before the derivative widens
     # it, an activation's bf16 direction or cotangent fused into no wider expression (XLA's excess-precision
     # simplification, `SimplifyFPConversions`, drops a round trip through bf16 a fusion forms), and, both

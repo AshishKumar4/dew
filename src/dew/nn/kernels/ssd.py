@@ -188,10 +188,10 @@ def _last_row(matrix):
 
 def _mm(lhs, rhs):
     """`lhs @ rhs`, the chunk's fp32 operands multiplied at least as exactly as IEEE fp32
-    (`dew.algebra.error.mosaic_tpu_fp32_precision`), where a TPU's Pallas matmul at JAX's default takes one
-    bf16 pass, since a chunk's products carry the recurrent state, whose rounding every later chunk reads
-    compounded."""
-    from dew.algebra.error import mosaic_tpu_fp32_precision
+    (`dew.algebra.dot_precisions.mosaic_tpu_fp32_precision`), where a TPU's Pallas matmul at JAX's default
+    takes one bf16 pass, since a chunk's products carry the recurrent state, whose rounding every later chunk
+    reads compounded."""
+    from dew.algebra.dot_precisions import mosaic_tpu_fp32_precision
 
     return jnp.matmul(lhs, rhs, precision=mosaic_tpu_fp32_precision())
 
@@ -321,7 +321,7 @@ def _chunk_backward(x, b, c, a, state, dy, dnext, *, apart: int = 0,
     `[P, N]` are the gradients of the chunk's output and of the state leaving
     it; returns those of `x`, `b`, `c`, `a` and the unscaled gradient of the
     memory that entered (`load_scale * state`)."""
-    from dew.algebra.error import mosaic_tpu_fp32_precision
+    from dew.algebra.dot_precisions import mosaic_tpu_fp32_precision
 
     (below, above, cut_f, active, decay, entered_live, (ef1, ef2, ef3),
      leaving_live, (lf1, lf2, lf3), alpha_live, (af1, af2, af3)) = _chunk_weights(a, apart=apart)

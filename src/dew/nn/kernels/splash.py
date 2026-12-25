@@ -1139,11 +1139,11 @@ def _shift(peak: jax.Array) -> jax.Array:
 
 def _dot(lhs: jax.Array, rhs: jax.Array, dimension_numbers, *, rhs_dtype=None,
          interpret: bool) -> jax.Array:
-    """Dew: a kernel's product into fp32 at `dew.algebra.error.mosaic_tpu_dot_precision`;
+    """Dew: a kernel's product into fp32 at `dew.algebra.dot_precisions.mosaic_tpu_dot_precision`;
     interpreted on a CPU, the product its operands declare there issued by the declaration's owner
     (`product.interpreted`), as every interpreted template's is, so its sums are the ones its reference's
     contractions take there."""
-    from dew.algebra.error import mosaic_tpu_dot_precision
+    from dew.algebra.dot_precisions import mosaic_tpu_dot_precision
 
     (lhs_c, rhs_c), _ = dimension_numbers
     m, k, n = lhs.shape[1 - lhs_c[0]], lhs.shape[lhs_c[0]], rhs.shape[1 - rhs_c[0]]
@@ -1290,7 +1290,7 @@ def _splash_portable(
     visited, its values' product in fp32, and each product at the precision the kernel's own takes it
     (`_dot`), never the caller's ambient one, which rounds fp32 operands to bf16 on a TPU (a key 2^-9 from
     another kept its own score's tangent)."""
-    from dew.algebra.error import mosaic_tpu_dot_precision
+    from dew.algebra.dot_precisions import mosaic_tpu_dot_precision
     from dew.nn.attention import Products, reference_attention
 
     del dq_mask_info, dkv_mask_info

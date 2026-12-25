@@ -53,12 +53,11 @@ from typing import NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
-from jax._src.interpreters import partial_eval
 from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
-from dew.nn.programs import mixed_reads, narrowed_reads, readers
+from dew.nn.programs import mixed_reads, narrowed_reads, pruned, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
 from dew.nn.sharding import spec_partitions
 
@@ -83,8 +82,7 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
     """Index live uses of weights under the mapping `within`. JAX removes dead selectors but
     preserves effectful reads. Non-dictionary leaves cannot receive a copied overlay."""
     leaves = jax.tree_util.tree_flatten_with_path(tree)[0]
-    live, _ = partial_eval.dce_jaxpr(closed.jaxpr, used_outputs=[True] * len(closed.jaxpr.outvars),
-                                     instantiate=True)
+    live = pruned(closed.jaxpr)
     held = [(tuple(key.key for key in path)[len(within):], leaf, var)
             for (path, leaf), var in zip(leaves, live.invars[:len(leaves)], strict=True)
             if under_roots(path, (within,))

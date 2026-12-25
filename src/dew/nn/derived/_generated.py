@@ -39,7 +39,7 @@ class Forms:
     shaped: bool = True
     """Whether a case is keyed by its operands' shapes and dtypes (`case_of`), else by their dtypes alone
     (`dtypes_of`): a derived tangent's form, printed over its operands' own extents in its layout
-    (`dew.algebra.tangents`), runs at every shape of it."""
+    (`dew.nn.derived.tangents`), runs at every shape of it."""
     ranked: bool = True
     """Whether a shape-general case's key holds its operands' ranks (`dtypes_of`): a rows form printed over
     its operands' own rank (`reduced`, `kept`) runs at every rank, keyed by its dtypes alone."""
@@ -60,7 +60,7 @@ def key(forms: Forms, operands: Sequence) -> tuple:
 
 def reduced(rows) -> tuple[int, ...]:
     """A rows form's reduced axes, every axis of `rows` after its first: a form printed over its operands'
-    rank (`dew.algebra.printed.formed`'s `rows`), which runs at every count of them."""
+    rank (`tools.algebra.printed.formed`'s `rows`), which runs at every count of them."""
     return tuple(range(1, rows.ndim))
 
 

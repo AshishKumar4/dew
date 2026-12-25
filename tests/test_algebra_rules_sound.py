@@ -792,8 +792,7 @@ def _on_par(label, matched, conditions, unions, admitted, both):
 
 
 def _formats(computed, drawn) -> list:
-    """Each output of `computed` over a draw's operands by its shape and dtype, as a splice requires them
-    (`dew.algebra.program._splices`)."""
+    """Each output of `computed` over a draw's operands by its shape and dtype."""
     return [(out.shape, out.dtype) for out in jax.tree.leaves(jax.eval_shape(computed, *drawn(0)))]
 
 

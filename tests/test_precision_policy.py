@@ -397,7 +397,7 @@ def test_an_error_free_transform_is_one_protected_span_its_derivative_keeps(name
     """An error-free transform traces as one marked span of kind `Protected` (`dew.nn.derivatives.marked`)
     holding the whole of it, every array it is given by position or by name an operand of the span (a
     compensated sum's pairs repeat them) and none other, and
-    its derivative's program keeps the mark, so the algebra pass reads what it may never reassociate as an
+    its derivative's program keeps the mark, so the algebra reads what it may never reassociate as an
     object, not a name scope (ledger 3640). A composite (a compensated sum, the significand's rounding)
     is its own span, not only the spans of the transforms it calls."""
     from reference_error import equations

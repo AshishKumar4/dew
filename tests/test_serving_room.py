@@ -35,7 +35,6 @@ from serving_support import (
     submitted,
 )
 
-from dew.algebra import records
 from dew.inference import TextGeneration, serving_caches, serving_sizes
 from dew.inference.serving import DenseKV, PagedKV, Server
 from dew.inference.serving_kernel import AdmittedSize, Dispatched, Held, Piece
@@ -53,7 +52,7 @@ from dew.inference.serving_sizes import Padding
 from dew.nn.kernels import options
 from dew.nn.kv_cache import CURSOR, leaf_name
 from dew.sampling import Sampling, Speculative
-from dew.telemetry.compiles import making
+from dew.telemetry.compiles import Compiles, making
 from dew.training import MeshSpec
 from dew.training.ahead import stand_in_gpus
 
@@ -149,8 +148,8 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
                  interleaved=True, environment=kept)
         for turn, mode in enumerate(("pooled_server", "pooled_server", "measured_server")))
     compiled = [report.pop("compiled") for report in again]
-    assert all(report["rewritten"] for report in (*first, *measured))
-    assert ([report.pop("rewritten") for report in again], compiled[0]) == ([0, 0], 0)
+    assert all(report["traced"] for report in (*first, *measured))
+    assert ([report.pop("traced") for report in again], compiled[0]) == ([0, 0], 0)
     for run in (first, measured):
         assert again == [{name: report[name] for name in again[0]} for report in run]
     # Within less than the four minutes a process waits for a vote its peer never casts.
@@ -707,11 +706,12 @@ def test_a_smaller_step_compiles_once_running_a_larger_in_its_place_has_cost_its
 
     def ran(server: Server) -> tuple[int, int]:
         """The fewest slots a step `server` compiled reads, once it has served the requests, and how many
-        programs it traced meanwhile."""
-        traced, over = len(records.passes()), server.programs.over
-        tickets = served(server, requests)
-        server.programs.drained()
-        traced = len(records.passes()) - traced
+        programs it traced meanwhile (each compile whose program's function it traced, `Span.traced`)."""
+        over = server.programs.over
+        with Compiles(None) as heard:
+            tickets = served(server, requests)
+            server.programs.drained()
+        traced = len({each.span for each in heard.programs if each.span is not None and each.span.traced})
         assert_drawn_alone(tickets, lone, requests)
         return min({*over.decodes}.union(*over.admits.values())).slots, traced
 

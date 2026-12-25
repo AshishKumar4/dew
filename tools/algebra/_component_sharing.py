@@ -8,7 +8,7 @@ from collections.abc import Collection, Iterator
 import numpy as np
 from jax import lax
 
-from dew.algebra.printed import (
+from tools.algebra.printed import (
     Binding,
     Body,
     Call,

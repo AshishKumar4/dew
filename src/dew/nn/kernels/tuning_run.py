@@ -479,7 +479,7 @@ def _stored_rows(kind: str) -> list[_CalibrationRow]:
 
 PRICE_VERSION = 3
 """Schema version of `priced_seconds` in `BenchmarkData.metadata`: v2 added XLA replay work via
-`algebra.program.priced`; v3 adds canonical `(sku, family)` keys, native-only calibration separation via
+`algebra.engine.priced`; v3 adds canonical `(sku, family)` keys, native-only calibration separation via
 `xla_seconds`, and 23-d `residual_features` so Layer 2 GBDT refits on local sweeps while legacy entries stay
 usable as picks."""
 
@@ -684,7 +684,7 @@ def _entrywise_combine(equation: jcore.JaxprEqn) -> bool:
 
 
 def _priceable_xla(equation: jcore.JaxprEqn) -> bool:
-    """Whether a flattened non-native XLA equation can be priced by `algebra.program.priced`."""
+    """Whether a flattened non-native XLA equation can be priced by `algebra.engine.priced`."""
     from dew.algebra import terms
 
     prim = equation.primitive
@@ -764,11 +764,11 @@ def _flattened_live(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr | None:
 
 
 def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
-    """Seconds of non-native XLA work in a flattened live `flat` priced via `algebra.program.priced`
+    """Seconds of non-native XLA work in a flattened live `flat` priced via `algebra.engine.priced`
     across each contiguous XLA segment between native launches; `0.0` where only zero-cost views sit around
     native launches, or `None` where an unpriceable XLA op appears or `target` leaves any work unpriced."""
     from dew._rime import facts as cost
-    from dew.algebra import cost as algebra_cost, program as algebra_program
+    from dew.algebra import cost as algebra_cost, engine as algebra_engine
 
     # Partition live equations into contiguous XLA segments separated by opaque native launches.
     segments: list[tuple[list[jcore.JaxprEqn], set[jcore.Var]]] = []
@@ -809,7 +809,7 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
         if not seg_outvars:
             continue
         sub = jcore.Jaxpr([], seg_invars, seg_outvars, seg, debug_info=flat.debug_info)
-        priced = algebra_program.priced(sub, target)
+        priced = algebra_engine.priced(sub, target)
         written = sum(cost.stored_bytes(v.aval.shape, v.aval.dtype) for v in seg_outvars
                       if isinstance(v.aval, jax_core.ShapedArray))
         work = priced.work + cost.Work(device_bytes=written)

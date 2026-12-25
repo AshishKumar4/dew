@@ -149,7 +149,3 @@ def finished(accumulated: jax.Array, total: jax.Array) -> jax.Array:
     total = jnp.asarray(total, accumulated.dtype)
     return accumulated / _laid(jnp.where(holding(total), total, 1.0), accumulated)
 
-
-def resumed(output: jax.Array, total: jax.Array) -> jax.Array:
-    """A finished state's contraction `acc = o l` (`finished`'s inverse, a resumed state's)."""
-    return output * _laid(jnp.asarray(total, output.dtype), output)

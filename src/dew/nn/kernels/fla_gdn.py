@@ -125,11 +125,11 @@ def _weighted_values(v_ref, u_ref, beta, inverse, start, taken, *, chunk: int, b
 
 def _dot(a, b, *, exact: bool, ieee: bool = False):
     """`a @ b`, same-dtype operands, with fp32 accumulation, at least as exact as fla's own product
-    (`dew.algebra.error.triton_dot_precision`); reject mismatches before any interpreted product, so CPU tests
-    catch dots Triton rejects. Each product names its algorithm, so no global `jax_default_matmul_precision`
-    changes the kernel (a global 'highest' would make every fp32 product IEEE): an fp32 call's products
-    take fla's one TF32 by default, IEEE only where a kernel asks it (`ieee`; among them the output's,
-    `_o_kernel`, and the masks' exact sums, `_exactly`).
+    (`dew.algebra.dot_precisions.triton_dot_precision`); reject mismatches before any interpreted product, so
+    CPU tests catch dots Triton rejects. Each product names its algorithm, so no global
+    `jax_default_matmul_precision` changes the kernel (a global 'highest' would make every fp32 product IEEE):
+    an fp32 call's products take fla's one TF32 by default, IEEE only where a kernel asks it (`ieee`; among
+    them the output's, `_o_kernel`, and the masks' exact sums, `_exactly`).
     - interpreted (`exact`): the product as the interpreted template issues it (`product.interpreted`):
       an IEEE one summed in float64 and rounded once, every other one as Dew sums an fp32 contraction
       (`precision.accumulated`), its products exact; XLA's CPU dot, which picks its fp32 accumulation by
@@ -143,7 +143,7 @@ def _dot(a, b, *, exact: bool, ieee: bool = False):
         product = Product(jnp.dtype(jnp.float32), promoted=ieee, refusal=None)
         return interpreted(product, a.astype(jnp.float32), b.astype(jnp.float32),
                            (((a.ndim - 1,), (0,)), ((), ())))
-    from dew.algebra.error import triton_dot
+    from dew.algebra.dot_precisions import triton_dot
 
     return triton_dot(a, b, ieee=ieee)
 

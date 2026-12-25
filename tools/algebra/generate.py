@@ -1,11 +1,11 @@
 """The generator (docs/design/algebra.md §6.11): each declared stable form (`StableForm`) traced at each of
 its cases, saturated with every rule set dev time runs (`rules.admitted(dev=True)`), its candidates measured
 against its float64 truth on its cases' draws (check 1, `dew.parity.judge`) and the cheapest its policy
-admits chosen (`dew.algebra.error.choose`, §1.5) under each policy, priced for each target; the choices
-written beside the declaring module as ordinary Python (`<module>_derived.py`, `printed.source`). The
-generated module uses only `dew.algebra._generated` for case dispatch, not the registry, rules or
-extractor. Its header names the declarations, rule sets, receipts and Rime algebra version.
-`python -m dew.algebra.generate [--check]`; `--check` regenerates in memory, or reads the texts a process
+admits chosen (`tools.algebra.error.choose`, §1.5) under each policy, priced for each target; the choices
+written as ordinary Python into Dew's derived tables, a module a declaring module (`dew.nn.derived.<module>`,
+`printed.source`). The generated module uses only `dew.nn.derived._generated` for case dispatch, not the
+registry, rules or extractor. Its header names the declarations, rule sets, receipts and Rime algebra version.
+`python -m tools.algebra.generate [--check]`; `--check` regenerates in memory, or reads the texts a process
 kept for the same inputs (the generator's code and the code it can import, the libraries' releases, the
 backend: `_kept`), and fails where a written module differs, which tests/test_algebra_generate.py runs on
 every train.
@@ -38,12 +38,14 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache, parity
-from dew.algebra import _component_sharing, _generated, error, printed, rules, unit_norm
-from dew.algebra._generated import case_of
+from dew.algebra import rules
 from dew.nn import programs
+from dew.nn.derived import _generated
+from dew.nn.derived._generated import case_of
 from dew.nn.kernels import generation
 from dew.nn.numerics import Numerics
 from dew.nn.precision import EXACT_FLOAT32, configured_precision
+from tools.algebra import _component_sharing, error, printed, unit_norm
 
 _log = logging.getLogger(__name__)
 
@@ -55,9 +57,10 @@ TESTS = "tests/test_algebra_generate.py"
 """The suite every generated module is held by: its forms on par with their declarations (check 1) and the
 written module what generation writes (`--check`)."""
 
-DECLARING = ("dew.algebra.acceptance", "dew.algebra.format_cases", "dew.algebra.tangent_cases",
-             "dew.sampling.guidance_cases")
-"""Modules that declare generated functions, imported before generation reads `DECLARATIONS`."""
+DECLARING = ("tools.algebra.acceptance", "tools.algebra.format_cases", "tools.algebra.tangent_cases",
+             "tools.algebra.guidance_cases")
+"""Modules that declare generated functions, imported before generation reads `DECLARATIONS`, in the order
+generation walks them (`_generated_now`): their shared helpers are numbered in it."""
 
 
 type Draw = Callable[[int, tuple[jax.ShapeDtypeStruct, ...]], tuple]
@@ -106,13 +109,13 @@ class ComponentForm:
 
 LAYOUTS = ("elementwise", "rows")
 """The layouts a derived tangent's form is generated in (`TangentForm.layout`), as a call maps it over its
-operands' other axes (`dew.algebra.tangents.tangent`): elementwise, over one axis; rows, over a row axis and
-the axes a row's reduction reads after it, a form a count of them (its case's rank)."""
+operands' other axes (`dew.nn.derived.tangents.tangent`): elementwise, over one axis; rows, over a row axis
+and the axes a row's reduction reads after it, a form a count of them (its case's rank)."""
 
 
 @dataclasses.dataclass(frozen=True)
 class TangentForm:
-    """A derivative the engine derives (`dew.algebra.tangents`): `meaning`, the function as written, whose
+    """A derivative the engine derives (`dew.nn.derived.tangents`): `meaning`, the function as written, whose
     JAX derivative is the tangent's meaning, its value the forward's (`tangents.derivative`); generated over
     `(*primals, *directions, *values)` at `cases` (each case its primals' types, in `layout`'s rank, the draw
     its primals'), each value the meaning's in float64 rounded once to its dtype (an accurate forward's) and
@@ -256,7 +259,7 @@ class SurrogateBodies:
                         for policy in form.cases.policies for target in form.cases.targets}
             if set(_generated.table(emitted, name).cases) != declared:
                 raise ValueError(f"the generated table of {name} is not its declaration's: run `python -m "
-                                 "dew.algebra.generate`")
+                                 "tools.algebra.generate`")
 
     def assembled(self, emitted: ModuleType, *, policy: str = "default", target: str = "sm90"):
         """Opt into the generated module `emitted`'s cases, using the original surrogate rule's argument and
@@ -373,8 +376,8 @@ def declare[Form: (StableForm, ComponentForm, TangentForm)](
         module: str, name: str, form: Form, *,
         registry: dict[str, StableForm | ComponentForm | TangentForm] | None = None) -> Form:
     """`form` registered under its declaring `module` and `name` in `registry` (`DECLARATIONS`, which
-    generation reads, where none is given), generated into `<module>_derived.py` as a function of that
-    name; a name already declared another form refused, never overwritten."""
+    generation reads, where none is given), generated into Dew's derived tables (`dew.nn.derived.<module>`,
+    `_path`) as a function of that name; a name already declared another form refused, never overwritten."""
     qualified = f"{module}.{name}"
     _free(qualified, form, registry)
     (DECLARATIONS if registry is None else registry)[qualified] = form
@@ -395,10 +398,9 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     """The gate a candidate is admitted by (`error.choose`'s `admits`): whether it is as exact as a
     reference from `function`'s float64 truth over each of the cases' draws of `operands` (`Cases.judged`:
     the declaration's own and each adversarial family, judged apart; check 1, `dew.parity.judge`: a site
-    over or left unresolved admits none), each compiled through Dew's compile point with the pass off
-    (`options.owned_program`, `algebra.passes`). `truth` is the float64 truth where it is no `function` at
+    over or left unresolved admits none), each compiled through Dew's compile point
+    (`options.owned_program`). `truth` is the float64 truth where it is no `function` at
     float64 (a derived tangent's, whose program is traced at its working dtypes)."""
-    from dew import algebra
     from dew.nn.kernels import options
 
     truth = options.owned_program(function if truth is None else truth)
@@ -419,19 +421,18 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     def admitted(candidate: Callable, reference: Callable) -> bool:
         ours, theirs = program(candidate), program(reference)
 
-        # Each form computed as it is: the pass off, as the gate holds it for a reference and the truth.
+        # Each form computed as it is, as the gate holds it for a reference and the truth.
         def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
             def draw(seed: int):
                 if (found := fixed.get((family, seed))) is None:
                     values = drawn(seed, operands)
-                    with algebra.passes(on=False), jax.enable_x64(new_val=True):
+                    with jax.enable_x64(new_val=True):
                         true = truth(*map(_widened, values))
                     found = fixed[family, seed] = (values, true)
                 values, true = found
-                with algebra.passes(on=False):
-                    if (other := referenced.get((reference, family, seed))) is None:
-                        other = referenced[reference, family, seed] = theirs(*values)
-                    mine = ours(*values)
+                if (other := referenced.get((reference, family, seed))) is None:
+                    other = referenced[reference, family, seed] = theirs(*values)
+                mine = ours(*values)
                 return mine, other, true
             return draw
 
@@ -461,8 +462,7 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
     family, as the least normals' family refuses one an FTZ target flushes (`_flushed_away`): the accurate
     numerics' float64 case, whose ratio of roundings check 1 does not judge (`_TangentCase.chosen`), never
     takes a form rounding its whole tangent away (the logistic's `s (1 - s)` past 37)."""
-    from dew import algebra
-    from dew.algebra import tangents
+    from dew.nn.derived import tangents
     from dew.nn.kernels import options
 
     true_of = options.owned_program(truth)
@@ -480,7 +480,7 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
         if (found := fixed.get((label, seed))) is not None:
             return found
         along = base = None
-        with tangents.stood_read() as read, algebra.passes(on=False):
+        with tangents.stood_read() as read:
             values = drawn(seed, operands)
             with jax.enable_x64(new_val=True):
                 true = true_of(*map(_widened, values))
@@ -521,15 +521,13 @@ def in_range(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cas
                     # of the range checks' time at each draw), where a case's families hold the least normals.
                     if flushing is None:
                         flushing = options.owned_program(_flushing(candidate))
-                    with algebra.passes(on=False):
-                        mine = flushing(*values)
+                    mine = flushing(*values)
                     if _flushed_away(mine, true):
                         return False
                     continue
-                with algebra.passes(on=False):
-                    first = mine = ours(*values)
-                    if second is not None:
-                        mine = (mine, second(values, along))
+                first = mine = ours(*values)
+                if second is not None:
+                    mine = (mine, second(values, along))
                 if _escapes(mine, true, base) or (kept and _flushed_away(
                         first, true if second is None else true[0])):
                     return False
@@ -715,8 +713,8 @@ def _tangent_case(qualified: str, form: TangentForm, case: int, primals, signatu
 
 
 def tangents_sliced(function: Callable, count: int) -> Callable:
-    """`dew.algebra.tangents.sliced`, imported where it runs."""
-    from dew.algebra import tangents
+    """`dew.nn.derived.tangents.sliced`, imported where it runs."""
+    from dew.nn.derived import tangents
 
     return tangents.sliced(function, count)
 
@@ -748,7 +746,7 @@ class _TangentCase:
 
     @classmethod
     def of(cls, qualified: str, form: TangentForm, primals, made: dict) -> _TangentCase:
-        from dew.algebra import tangents
+        from dew.nn.derived import tangents
 
         values = tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
                        for leaf in jax.tree.leaves(jax.eval_shape(form.meaning, *primals)))
@@ -799,7 +797,7 @@ class _TangentCase:
         return not isinstance(jax.eval_shape(self.function, *self.operands), tuple)
 
     def key(self, policy: str) -> tuple:
-        from dew.algebra import tangents
+        from dew.nn.derived import tangents
 
         return policy, tangents.TARGET, self.signature
 
@@ -821,7 +819,7 @@ class _TangentCase:
         function for each `found` (`boths`), so the gate holds one reference's values and truth at a draw
         for every candidate judged against it (`admits`' `fixed`, which a new function each call missed)
         and compiles it once."""
-        from dew.algebra import tangents
+        from dew.nn.derived import tangents
 
         if (made := self.boths.get(found)) is None:
             sliced = tangents.sliced(found, self.count)
@@ -852,7 +850,7 @@ class _TangentCase:
         """The candidate chosen for `policy` and `target`, judged beside its transpose (reverse mode's
         accuracy is the rule's too), in range strictly or, failing that, excused; and its live program."""
         from dew import algebra
-        from dew.algebra import tangents
+        from dew.nn.derived import tangents
 
         checked = admits(self.both(self.whole), self.pulled, self.pulled_cases, label,
                          truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
@@ -968,12 +966,10 @@ def _check_cases(cases: Cases) -> None:
 @contextlib.contextmanager
 def _generating(policy: str, target: str) -> Iterator[None]:
     """The context a declaration's case is traced and chosen in (`_chosen`), a stable form's and a
-    component's alike: priced for `target` (`algebra.passes`), and the run's numerics `policy` names
+    component's alike: priced for `target` (`_cache.ALGEBRA`'s), and the run's numerics `policy` names
     (`generation.run_precision`: the accurate forms for "accurate", the fast ones for "default"), which a
     declaration reading `generation.numerics()` traces by."""
-    from dew import algebra
-
-    with (algebra.passes(target=target),
+    with (_cache.ALGEBRA(dataclasses.replace(_cache.ALGEBRA.value, target=target)),
           generation.run_precision(Numerics(forms="accurate" if policy == "accurate" else "fast"))):
         yield
 
@@ -1025,7 +1021,7 @@ def _admit_components(module: str, chosen: Sequence[_Chosen], text: str) -> None
 def _bootstrapping() -> Iterator[None]:
     """A scope for generation's own derived tangents (`_bootstrap`), each standing in for the generated
     module's (`tangents.overridden`) until it ends."""
-    from dew.algebra import tangents
+    from dew.nn.derived import tangents
 
     with tangents.overridden({}):
         yield
@@ -1034,7 +1030,7 @@ def _bootstrapping() -> Iterator[None]:
 def _provisional(name: str, single: bool, entries: Mapping[tuple, Callable]):
     """`entries` (each a form by its policy, target and dtype signature) as the derived tangent `name`'s forms
     while a form of it is chosen (`_tangent_chosen`): a context (`tangents.overridden`)."""
-    from dew.algebra import tangents
+    from dew.nn.derived import tangents
 
     def flat(function: Callable) -> Callable:
         def flattened(*values):
@@ -1052,7 +1048,7 @@ def _bootstrap(module: str, chosen: Sequence[_Chosen], declared: Sequence[str]) 
     differentiate an earlier one's site (a logistic's through Dew's accurate exponential) runs its generated
     form, as a run of the written module does: each tangent is generated over those before it, in its
     declaring module's order."""
-    from dew.algebra import tangents
+    from dew.nn.derived import tangents
 
     emitted, factored = _emitted({module: chosen})
     made = {one.name for one in chosen}
@@ -1088,12 +1084,10 @@ def _bodies(chosen: Sequence[_Chosen], numbered: collections.Counter[str], reser
     return bodies, active
 
 
-def _shared() -> str:
-    """The generated module of the component helpers every generated module shares (`_component_sharing`),
-    `shared_derived` in the first declaring module's package (`DECLARING`, `dew.algebra.shared_derived`): one
-    helper wherever a span recurs, in one declaring module or across several, so a module splits along its
-    own seams without writing a helper twice."""
-    return f"{DECLARING[0].rsplit('.', 1)[0]}.shared_derived"
+SHARED = "dew.nn.derived.shared"
+"""The generated module of the component helpers every generated module shares (`_component_sharing`): one
+helper wherever a span recurs, in one declaring module or across several, so a module splits along its own
+seams without writing a helper twice."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1169,7 +1163,7 @@ def _hoisted_body(body: printed.Body, branches: dict[printed.Body, str]) -> prin
 
 def _header(first: str, names: Sequence[str]) -> list[str]:
     sets = rules.admitted(accurate=False, dev=True)
-    lines = [f'"""Generated by `python -m dew.algebra.generate` {first}; do not edit.', ""]
+    lines = [f'"""Generated by `python -m tools.algebra.generate` {first}; do not edit.', ""]
     if names:
         lines.append(f"Declarations: {', '.join(names)}.")
     lines += [f"Rule sets: {', '.join(found.name for found in sets)}.",
@@ -1265,13 +1259,11 @@ def _written(module: str, chosen: Sequence[_Chosen], names: Sequence[str], emitt
     reads = _helper_reads([*emitted.bodies.values(), *emitted.bound.values()], factored)
     imports = printed.imports("\n".join(body))
     if reads:
-        one = f"from {_shared()} import {', '.join(reads)}"
+        one = f"from {SHARED} import {', '.join(reads)}"
         lines = [one] if len(one) <= printed.WIDTH else [
-            f"from {_shared()} import (", *(f"    {name}," for name in reads), ")"]
-        # Within Dew's section, in module order: after `dew.algebra`'s own, before `dew.nn`'s.
-        at = next((index for index, line in enumerate(imports) if line.startswith("from dew.nn")),
-                  len(imports))
-        imports[at:at] = lines
+            f"from {SHARED} import (", *(f"    {name}," for name in reads), ")"]
+        # Last in Dew's section, in module order: after `dew.nn.derived`'s dispatch.
+        imports += lines
     text = "\n".join([*header, *imports, *body]) + "\n"
     inlined = _rendered({name: factored[name] for name in _closure(reads, factored)})
     admitted = "\n".join([*header, *printed.imports("\n".join([*inlined, *body])), *inlined, *body]) + "\n"
@@ -1318,12 +1310,16 @@ def _flowed(lines: list[str]) -> list[str]:
 
 
 def _path(module: str) -> Path:
-    """The generated module's path: `<module>_derived.py` beside the declaring module."""
-    spec = importlib.util.find_spec(module)
-    if spec is None or spec.origin is None:
-        raise ValueError(f"no declaring module {module!r}")
-    origin = Path(spec.origin)
-    return origin.with_name(f"{origin.stem}_derived.py")
+    """The generated module's path: the module of Dew's derived tables named as the declaring module
+    (`dew.nn.derived.<module>`)."""
+    return _derived() / f"{module.rsplit('.', 1)[1]}.py"
+
+
+def _derived() -> Path:
+    """The directory of Dew's derived tables (`dew.nn.derived`)."""
+    from dew.nn import derived
+
+    return Path(derived.__file__).parent
 
 
 GENERATION_MATMUL = EXACT_FLOAT32
@@ -1347,24 +1343,46 @@ def generate(*, check: bool = False) -> tuple[Generated, ...]:
 
 
 _SOURCE = Path(__file__).resolve().parents[2]
-"""The directory holding Dew's package, the written modules' paths kept relative to it (`_kept`): a record
-kept on one checkout serves another."""
+"""The checkout's root, holding the generator and Dew's package, the written modules' paths kept relative to
+it (`_kept`): a record kept on one checkout serves another."""
 
 
 def _inputs() -> list | None:
     """What generation reads, the key of the texts it writes (`_kept`): the code of the generator and its
-    declaring modules, every module of Dew's they can import and what they take of Rime (`_code.code_digest`),
-    the libraries that compute (their releases), Python's and the backend measured on. None where no closure
-    of that code bounds it (`_code.Unscoped`)."""
+    declaring modules (every module beside this one, `_tools`), every module of Dew's they can import and
+    what they take of Rime (`_code.code_digest`), the libraries that compute (their releases), Python's and
+    the backend measured on. None where no closure of that code bounds it (`_code.Unscoped`)."""
+    import hashlib
+
     from dew import _code
 
+    tools = _tools()
     try:
-        digest = _code.scoped_digest(__name__, *DECLARING)
+        digest = _code.scoped_digest(*sorted({name for path in tools for name in _dews(path)}))
     except _code.Unscoped as unscoped:
         _log.info("generation's inputs hold no closure, its texts kept for none: %s", str(unscoped))
         return None
+    own = hashlib.blake2b(b"".join(path.name.encode() + path.read_bytes() for path in tools)).hexdigest()
     releases = [(name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy")]
-    return [digest, releases, sys.version, jax.default_backend()]
+    return [own, digest, releases, sys.version, jax.default_backend()]
+
+
+def _tools() -> list[Path]:
+    """The generator's modules and its declaring modules, every module beside this one, in name order."""
+    return sorted(Path(__file__).resolve().parent.glob("*.py"))
+
+
+def _dews(path: Path) -> set[str]:
+    """The modules of Dew's the module at `path` imports, by name."""
+    import ast
+
+    found = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "dew":
+            found.add(node.module)
+        elif isinstance(node, ast.Import):
+            found |= {alias.name for alias in node.names if alias.name.split(".")[0] == "dew"}
+    return found
 
 
 def _kept() -> Path | None:
@@ -1401,7 +1419,7 @@ def _compared(writes: Sequence[tuple[Path, str, tuple[str, ...]]], sets: Sequenc
                 written.splitlines(), text.splitlines(), "written", "generated", lineterm=""), 40)]))
     if stale:
         raise ValueError("generated modules differ from what generation writes; run `python -m "
-                         "dew.algebra.generate`:\n" + "\n".join(stale))
+                         "tools.algebra.generate`:\n" + "\n".join(stale))
     return tuple(Generated(declared, str(path), TESTS, tuple(sets))
                  for path, _, declared in writes)
 
@@ -1412,11 +1430,13 @@ def _generated_now(check: bool, kept: Path | None) -> tuple[Generated, ...]:
     if not DECLARATIONS:
         raise ValueError(f"no declarations: none of {DECLARING} declared a stable form here (a registry "
                          f"other than the declaring modules' own reads none)")
-    # The declaring modules' own declarations alone: one another module's import made writes nothing.
-    by_module: dict[str, list[str]] = {}
+    # The declaring modules' own declarations alone, in `DECLARING`'s order, each's by name: one another
+    # module's import made writes nothing, and where a module lies orders none.
+    by_module: dict[str, list[str]] = {module: [] for module in DECLARING}
     for qualified in sorted(DECLARATIONS):
-        if (module := qualified.rsplit(".", 1)[0]) in DECLARING:
-            by_module.setdefault(module, []).append(qualified)
+        if (module := qualified.rsplit(".", 1)[0]) in by_module:
+            by_module[module].append(qualified)
+    by_module = {module: declared for module, declared in by_module.items() if declared}
     # A module's derived tangents in the order it declares them: each is generated over those before it
     # (`_bootstrap`), a logistic's after the exponential its forward reads.
     for module, declared in by_module.items():
@@ -1437,8 +1457,7 @@ def _generated_now(check: bool, kept: Path | None) -> tuple[Generated, ...]:
         for module, (_, admitted) in texts.items():
             _admit_components(module, found[module], admitted)
     writes = [(_path(module), text, tuple(by_module[module])) for module, (text, _) in texts.items()]
-    package = _path(DECLARING[0]).parent
-    writes.append((package / f"{_shared().rsplit('.', 1)[1]}.py", _helpers_written(factored), ()))
+    writes.append((_derived() / f"{SHARED.rsplit('.', 1)[1]}.py", _helpers_written(factored), ()))
     if check:
         if kept is not None:
             record = {"writes": [[str(path.resolve().relative_to(_SOURCE)), text, list(declared)]
@@ -1453,7 +1472,7 @@ def _generated_now(check: bool, kept: Path | None) -> tuple[Generated, ...]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """The generator's command: generate every declaration, or `--check`."""
-    parser = argparse.ArgumentParser(prog="python -m dew.algebra.generate", description=__doc__)
+    parser = argparse.ArgumentParser(prog="python -m tools.algebra.generate", description=__doc__)
     parser.add_argument("--check", action="store_true",
                         help="regenerate in memory (or read the texts kept for the same inputs) and compare")
     arguments = parser.parse_args(argv)
@@ -1465,6 +1484,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 if __name__ == "__main__":
     # Run as a script this file is `__main__`, a module of its own beside the one the declaring modules
     # register with: the command is that module's.
-    from dew.algebra import generate as declared
+    from tools.algebra import generate as declared
 
     sys.exit(declared.main())

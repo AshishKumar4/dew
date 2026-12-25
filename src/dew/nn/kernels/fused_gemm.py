@@ -53,9 +53,9 @@ from jax.experimental.pallas import fuser
 from jax.extend import core as jax_core
 from jax.extend.core import primitives
 
-from dew import _cache, algebra
+from dew import _cache
 from dew._rime import facts as cost
-from dew.algebra import bits, cost as algebra_cost, program as algebra_program
+from dew.algebra import bits, cost as algebra_cost, engine as algebra_engine
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -303,7 +303,7 @@ class Formed:
     runs whole for the row or depth values beside it (`sides`, a norm's statistics, its outputs those values,
     `side_bytes` their bytes; None where the stage reads its inputs alone); and the producer's whole program
     (`whole`), XLA's where the operand is formed
-    before the launch. Each program XLA runs is priced by the algebra's one path (`algebra.program.priced`:
+    before the launch. Each program XLA runs is priced by the algebra's one path (`algebra.engine.priced`:
     a reduction of an exponential an exponential an element, of a sum none), never by a kernel body's
     counter, which prices only what a kernel runs (row 7260)."""
 
@@ -327,7 +327,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     depth values where it has a prologue (a norm's statistics); and unfused, XLA's program forming the
     operand whole and writing it, the plain launch writing the product at its result dtype, then XLA's
     fusion of the consumers reading it (`algebra.cost.fused`), each XLA program as the algebra prices it
-    (`algebra.program.priced`). Beside them, whether fused is the cheaper: fewer seconds, and no more work no
+    (`algebra.engine.priced`). Beside them, whether fused is the cheaper: fewer seconds, and no more work no
     rule prices (`cost.Work.unpriced_operations`: a special function a launch compiles in a form no count
     prices, an accurate sine, is no free work). Work at a rate the target leaves unread is the arms' alike
     but for a form's own (an accurate exp's integer operations on a GPU whose integer rate is unread, a
@@ -362,10 +362,10 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         prologue = counted(formed.stage) + cost.Work(device_bytes=formed.side_bytes)
         # XLA's programs as the algebra prices them, beside the arrays they write: the operand formed whole,
         # or its sides alone.
-        whole = algebra_program.priced(formed.whole, target)
+        whole = algebra_engine.priced(formed.whole, target)
         forming, unfused_work = _written(whole, base, xla), whole.work
         if formed.sides is not None:
-            side = algebra_program.priced(formed.sides, target)
+            side = algebra_engine.priced(formed.sides, target)
             sides, fused_work = _written(side, formed.side_bytes, xla), side.work
     # Each arm's launch is the product's kernel (`product_work`'s), its epilogue and prologue within it.
     launch_fused = product + counted(region.consumers) + prologue + cost.Work(
@@ -446,7 +446,7 @@ def _rms_passes(source, target, norm):
 
 
 def _written(program: algebra_cost.Seconds, written: float, xla: algebra_cost.Fused) -> float:
-    """An XLA program's seconds as the algebra prices it (`algebra.program.priced`) with the `written` bytes
+    """An XLA program's seconds as the algebra prices it (`algebra.engine.priced`) with the `written` bytes
     of the arrays it stores beside its reads, its unreadable terms' seconds (`Seconds.extra`) kept."""
     return xla(program.work + cost.Work(device_bytes=written)) + program.extra
 
@@ -522,7 +522,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     separate = traced[0].jaxpr if isinstance(last, Summing) else None
     staged, values, traced = ((last.head, last.read(given), None)
                               if isinstance(last, LastStage) else (consumer, given, traced))
-    # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
+    # The program's names lifted first (`_named`).
     staged, names = _named(staged, values, acc, traced)
     staged, values = _scalars_lifted(staged, values, acc)
     rewritten = _rewritten_consumer(staged, values, acc)
@@ -572,8 +572,8 @@ def _launched_epilogue(rewritten: "_Rewritten", values, axes: tuple, names: tupl
     """The consumer as the launch's epilogue (`_product`'s): its hook, side operands, outputs' dtypes and
     forms, the count of its outputs before the named values, the tensor scale it reads (NVFP4's quantizing
     stage; none else), the program its launch prices and states, and its outputs' tree. Its stage and
-    declared derivative from the consumer's program the algebra pass rewrote (`_rewritten_consumer`), the
-    launch takes as they are (`tuning.prepared_as`), stating what it computes (`hooks.consumer_form`), which a
+    declared derivative from the consumer's program as traced (`_rewritten_consumer`), the
+    launch takes as they are (`tuning.prepared`), stating what it computes (`hooks.consumer_form`), which a
     receipt keys the product's cell by; a quantizing one's (`Quantizing`) with the stage's codec after it
     (`QuantizeStage.rows`), its outputs stored in the stage's forms; a summing one's (`Summing`) its summed
     value stored summed (`SUMMED`), fp32. Outputs in forms are a call's several, as every route stores a
@@ -616,7 +616,7 @@ def _launched_epilogue(rewritten: "_Rewritten", values, axes: tuple, names: tupl
         # codec's blocks a chunk at a time (`hooks.ColumnLocal`, `QuantizedRows.fragment`).
         declared = stage.rows(ColumnLocal(functools.partial(_last_first, declared), rows_local=True), held,
                               acc.dtype)
-    epilogue = tuning.prepared_as(StatedEpilogue(declared, consumer_form(program, len(sides)), out_forms))
+    epilogue = tuning.prepared(StatedEpilogue(declared, consumer_form(program, len(sides)), out_forms))
     return epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef
 
 
@@ -886,16 +886,6 @@ def stage_route(op: Op[Tiling], found: tuple | Refusal) -> generation.Route:
     return decided(op, Tiling(found), named=choice)
 
 
-def unavailable_store() -> Analysis:
-    """A consumer outside the gradient's entrywise update."""
-    reason = Refusal('gradient_store', "the consumer cannot be evaluated on a weight gradient tile")
-    try:
-        route = stage_route(EPILOGUE, reason)
-    except KernelRefused as error:
-        return Analysis.rejected(error)
-    return Analysis(route, None, None, refused=reason.detail)
-
-
 def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
     """The stage its analysis `found`, where `op`'s selector runs it in the kernel; None where it runs in
     XLA's program. The selector decides and reports either way: a refusal is a requirement the fused kernel
@@ -950,24 +940,24 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
     if stage is None:
         return fusion(), {}, None, None
     base, function, sides, axes, derivative, formed = stage
-    # Its stage, from the producer's program the algebra pass rewrote (`_split`), the launch takes as it is
-    # (`tuning.prepared_as`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
+    # Its stage, from the producer's program as traced (`_split`), the launch takes as it is
+    # (`tuning.prepared`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
     # product's formed cell by; its derivative the producer's (`_split`'s `derivative`).
     stated = StatedPrologue(function, prologue_form(formed.stage, axes))
-    return base, {'prologue': Hook(tuning.prepared_as(stated), tuple(map(Side, sides, axes))),
+    return base, {'prologue': Hook(tuning.prepared(stated), tuple(map(Side, sides, axes))),
                   **derivative}, formed, None
 
 
 def _rewritten_consumer(consumer, values, acc) -> "_Rewritten":
-    """The consumer as the algebra pass rewrites it (docs/design/algebra.md §2), traced and rewritten once at
-    the whole product `acc` beside its captured `values`, its calls opened once (`_Rewritten`)."""
-    closed, shapes = jax.make_jaxpr(algebra.rewritten(consumer), return_shape=True)(values, acc)
+    """The consumer traced once at the whole product `acc` beside its captured `values`, its calls opened once
+    (`_Rewritten`)."""
+    closed, shapes = jax.make_jaxpr(consumer, return_shape=True)(values, acc)
     return _Rewritten(programs.flattened(closed.jaxpr)[0], jax.tree.structure(shapes), closed)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class _Rewritten:
-    """A consumer's program as the algebra pass rewrote it (`closed`, `_rewritten_consumer`'s) and its
+    """A consumer's program as traced (`closed`, `_rewritten_consumer`'s) and its
     outputs' tree, evaluated two ways from that one program: as written, each call it makes kept, its declared
     tangent its derivative (`_declared`), what XLA runs whole where the kernels refuse it; and inlined, its
     calls opened once and run in it (`flat`, `programs.flattened`: a marked span's, Dew's one logistic in a
@@ -1132,10 +1122,9 @@ def _widening(source, closed, leaves) -> Widened | None:
 
 
 class _Traced(NamedTuple):
-    """A producer's program as the algebra pass rewrites it, before the fuser stages it (docs/design/
-    algebra.md §2: its calls unopened, `source`), the same opened (`closed`, `_inlined`: a fused norm's launch
-    it reads opened to its meaning where its rows are the operand's, `_opened`), its values' `leaves`, and the
-    producer of them (`flat`)."""
+    """A producer's program as traced, before the fuser stages it (its calls unopened, `source`), the same
+    opened (`closed`, `_inlined`: a fused norm's launch it reads opened to its meaning where its rows are the
+    operand's, `_opened`), its values' `leaves`, and the producer of them (`flat`)."""
 
     source: Any
     closed: Any
@@ -1150,7 +1139,7 @@ def _traced(producer, values) -> _Traced:
     def flat(*leaves):
         return producer(jax.tree.unflatten(treedef, list(leaves)))
 
-    source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
+    source = jax.make_jaxpr(flat)(*leaves)
     operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
     closed = jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves)
     return _Traced(source, closed, leaves, flat)

@@ -591,8 +591,8 @@ print(json.dumps({"seconds": ahead.planned_seconds,
 """
 """A step's planning and compile ahead of its run, for compile-only GPUs of a generation (`compile`): the
 seconds the planner took, its derivations and every compile (`AheadOfTime.planned_seconds`), those seconds by
-their parts (`AheadOfTime.planned_parts`: JAX's traces, lowerings and compiles, and the algebra's passes; None
-in a tree before them), and the configuration it selected (`SELECTED`), the last two diagnostics beside the
+their parts (`AheadOfTime.planned_parts`: JAX's traces, lowerings and compiles; None in a tree before
+them), and the configuration it selected (`SELECTED`), the last two diagnostics beside the
 row."""
 SELECTED = ("split", "rows", "remat", "head_tile", "head_fused", "xla_defaults", "narrow")
 """The fields of a compiled plan that name the configuration its planner selected (dew.training.planning's
@@ -613,17 +613,17 @@ lowerings and compiles, `dew.telemetry.compiles.EVENTS`): a tree whose parts hol
 fresh state's own trace, lowering and compile, keeps it apart from them (6740: since 62a8603cb2 put that
 compile in the planning, its whole gained work a step's compile did not, and dit and finetune read as
 regressed)."""
-SHOWN_PARTS = ("start", "algebra")
+SHOWN_PARTS = ("start",)
 """The planning's other parts, each a row of its own beside the step's (`compile_rows`), gated as it is."""
 
 
 def compile_rows(name: str) -> list[Row]:
     """Compile row `name`'s rows (`compile_battery`): the step's own compile (`STEP_PARTS`) and each of the
-    planning's other parts (`SHOWN_PARTS`), each gated, so a head that slows the initializer's compile or
-    the algebra's is no faster to its first step than it was (train 1104's review F3); and the whole
-    planning and prepare under its own name, as every earlier gate recorded it, shown, not gated, as a tree
-    that moved a compile into it reads more work there that no part of it took longer at (6740). A base
-    whose tree records no start apart compares none of the parts (`compile_samples`)."""
+    planning's other parts (`SHOWN_PARTS`), each gated, so a head that slows the initializer's compile is no
+    faster to its first step than it was; and the whole planning and prepare under its own name, as every
+    earlier gate recorded it, shown, not gated, as a tree that moved a compile into it reads more work there
+    that no part of it took longer at (6740). A base whose tree records no start apart compares none of the
+    parts (`compile_samples`)."""
     return [Row(f"{name} step", "s", "", floor=COMPILE_FLOOR),
             Row(name, "s", "", gated=False, floor=COMPILE_FLOOR),
             *(Row(f"{name} {part}", "s", "", floor=COMPILE_FLOOR) for part in SHOWN_PARTS)]

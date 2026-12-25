@@ -367,10 +367,10 @@ def _key(args) -> Hashable:
 
 
 def _traced(fn, args, key: Hashable) -> tuple:
-    """`fn`'s program as written at `args`, traced with the algebra pass off, a reference's
-    (`arm_arithmetic.unrewritten`), as lowering receives it (`float64_terms.lowered`: each of JAX's
-    high-level calls, a checkpoint's and a residual's name among them, the program it expands to, whose
-    roundings the walk weighs as any call's), and its outputs' tree from the same trace, once a key
+    """`fn`'s program as written at `args`, a reference's (`arm_arithmetic.unrewritten`), as lowering
+    receives it (`float64_terms.lowered`: each of JAX's high-level calls, a checkpoint's and a residual's
+    name among them, the program it expands to, whose roundings the walk weighs as any call's), and its
+    outputs' tree from the same trace, once a key
     (`_key`, `TRACED`): a function is its program, as `SCALES` holds it."""
     held = TRACED.setdefault(fn, {})
     if key not in held:

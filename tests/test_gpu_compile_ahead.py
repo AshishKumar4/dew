@@ -480,20 +480,21 @@ PICKS_READ = """
 import jax
 import jax.numpy as jnp
 
-from dew import algebra
+from dew.nn.kernels.options import RIME_REWRITER_PASS, without_pass
 from dew.nn.kernels.templates import compiling
 
 lowered = jax.jit(jnp.matmul).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
                                       for shape in ((1004, 1020), (1020, 1036))))
-with algebra.passes(on=False):
-    with compiling.picks_read():
-        try:
-            compiling.xla_compiled(lowered, None)
-        except compiling.Untuned:
-            pass
-        else:
-            raise SystemExit("a compile beside a run's steps measured a product no compile had measured")
-    compiling.xla_compiled(lowered, None)
+# XLA's own product, as written: Rime's rewriter takes none of it.
+written = without_pass(None, RIME_REWRITER_PASS)
+with compiling.picks_read():
+    try:
+        compiling.xla_compiled(lowered, written)
+    except compiling.Untuned:
+        pass
+    else:
+        raise SystemExit("a compile beside a run's steps measured a product no compile had measured")
+compiling.xla_compiled(lowered, written)
 """
 """A fresh process on this GPU compiling a product no compile measured (an odd-shaped bf16 GEMM) within
 `compiling.picks_read`, then outside it."""

@@ -309,7 +309,7 @@ def traced(fn, args):
                              getattr(jax.typeof(leaf), "weak_type", False)) for leaf in leaves))
     traces = TRACES.setdefault(fn, {})
     if key not in traces:
-        # A truth's program as written: traced with the algebra pass off (`arm_arithmetic.unrewritten`).
+        # A truth's program as written (`arm_arithmetic.unrewritten`).
         closed, shapes = jax.make_jaxpr(unrewritten(fn), return_shape=True)(*args)
         traces[key] = (closed, jax.tree.structure(shapes))
     return traces[key]

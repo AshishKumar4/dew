@@ -1657,7 +1657,7 @@ def pool_record(devices: Sequence) -> dict[str, JSON]:
     return {"limit": min(limits, default=None), **stated}
 
 def rewrite_record(made) -> dict[str, JSON]:
-    """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
+    """A region the algebra rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
     `records.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes
     and limits, its price before and after, its seconds, the roots its splice took, and whether an earlier
     window of its structure derived it."""

@@ -1,4 +1,4 @@
-"""Printable components of Dew's numeric formats, held off the runtime path (`dew.algebra.generate`,
+"""Printable components of Dew's numeric formats, held off the runtime path (`tools.algebra.generate`,
 docs/design/algebra.md §6.11): FP4, FP8 and E8M0 codes encoded and decoded, MX and NVFP4 block scales read
 and applied, the FP8, MXFP8 and NVFP4 scales and epilogues, a blockwise product's partial scaling, and the
 rounded operand's and the quantizer's straight-through surrogates."""
@@ -13,7 +13,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.algebra import bits
-from dew.algebra.generate import (
+from dew.nn import derivatives, precision
+from dew.nn.kernels import formats
+from dew.nn.kernels.templates import product
+from dew.nn.kernels.templates.gemm import quantized
+from tools.algebra.generate import (
     Cases,
     ComponentForm,
     SurrogateBodies,
@@ -22,10 +26,6 @@ from dew.algebra.generate import (
     float32_cases,
     normal_operands,
 )
-from dew.nn import derivatives, precision
-from dew.nn.kernels import formats
-from dew.nn.kernels.templates import product
-from dew.nn.kernels.templates.gemm import quantized
 
 
 def _rounded(x, *, dtype):
@@ -87,7 +87,7 @@ def _fp8_epilogue_truth(acc):
     maximum = jnp.maximum(jnp.max(jnp.abs(blocks), axis=-1, keepdims=True), 1e-4)
     fraction, exponent = jnp.frexp(maximum)
     # The FP8 ceiling 448 is (7/8) × 2^9. Compare the exact fractions at a scale boundary.
-    power = jnp.ldexp(jnp.ones_like(maximum), exponent - 9 + (fraction > 0.875))
+    power = jnp.ldexp(jnp.ones_like(maximum), exponent - 9 + (8 * fraction > 7))
     encoded = jnp.clip(blocks / power, -448, 448).astype(jnp.float8_e4m3fn).astype(jnp.float64)
     return stored, encoded.reshape(acc.shape), jnp.broadcast_to(power, blocks.shape).reshape(acc.shape)
 

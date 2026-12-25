@@ -1138,7 +1138,7 @@ def _product(lhs, rhs, *, descending: bool = False) -> jax.Array:
     one (a contraction over its stored block's rows or columns, as the MXU takes it); where `descending`
     (`product.Descending`), its contraction read from its last tiles (`_tiles_reversed`), a tile's own rows
     in their order."""
-    from dew.algebra.error import mosaic_tpu_dot_precision
+    from dew.algebra.dot_precisions import mosaic_tpu_dot_precision
 
     left, left_transposed = _operand(lhs)
     right, right_transposed = _operand(rhs)

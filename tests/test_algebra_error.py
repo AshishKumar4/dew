@@ -1,8 +1,9 @@
-"""Error-aware extraction (`dew.algebra.error.choose`, docs/design/algebra.md §1.5): the candidate forms the
+"""Error-aware extraction (`tools.algebra.error.choose`, docs/design/algebra.md §1.5): the candidate forms the
 e-graph proposes, each admitted by the accuracy gate (check 1, `assert_as_exact`, the one owner of the
 policy), and the cheapest admitted chosen: the log-sum-exp fold, `log1p` and `expm1` where the form as
 written loses digits."""
 
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -10,9 +11,9 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact
 
-from dew import algebra
-from dew.algebra.error import choose
+from dew import _cache, algebra
 from dew.parity import GateFailure
+from tools.algebra.error import choose
 
 SHAPE = (8, 16)
 
@@ -76,7 +77,7 @@ def test_a_small_values_digits_are_kept_by_its_stable_form(function, target):
     """`log(1 + x)` and `exp(x) - 1` of a millionth take their stable forms under the accurate policy, priced
     here or for a TPU."""
     admits = gate(function, small)
-    with algebra.passes(target=target):
+    with _cache.ALGEBRA(dataclasses.replace(_cache.ALGEBRA.value, target=target)):
         choice = choose(function, OPERANDS, accurate=True, saturation=algebra.SATURATION, admits=admits)
     assert not admits(function, choice.chosen.function)
 

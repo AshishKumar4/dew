@@ -1281,38 +1281,35 @@ def drawn(name: str, label: str, size: tuple[int, int], parts: Sequence[Part],
 
 def architecture_flow_figure():
     """One training run through Dew, from the user's code to the GPU (docs/design/architecture.md)."""
-    label = ("One training run through Dew. A script calls Trainer(objective, optax, key).fit(data), or "
-             "dew train builds the same Trainer from a RunConfig. Trainer.fit compiles the step: jax.jit "
-             "traces it, the algebra pass rewrites the jaxpr, it is lowered to StableHLO with kernels as "
-             "custom calls, and XLA compiles it. Kernels come from Dew's templates, vendor libraries or XLA, "
-             "and run in one executable per step, where on sm90 and later a Mosaic launch may start the next "
-             "early.")
+    label = ("One training run through Dew. A script calls Trainer(objective, optax, key).fit(data), or dew "
+             "train builds the same Trainer from a RunConfig. Trainer.fit compiles the step: jax.jit traces "
+             "it, it is lowered to StableHLO with kernels as custom calls, and XLA compiles it. Kernels "
+             "come from Dew's templates, vendor libraries or XLA, and run in one executable per step, where "
+             "on sm90 and later a Mosaic launch may start the next early.")
     parts = [
         ("Trainer(…).fit(data)", ["a script or notebook"], "plain", (110, 16, 340, 62), 0),
         ("or: dew train run.json", ["RunConfig builds the same Trainer"], "plain", (462, 16, 282, 62), 0),
         ("Trainer.fit", ["compiles a step per batch shape,", "runs it every micro-batch"], "plain",
          (110, 100, 634, 81), 1),
-        ("jax.jit", ["traces the step"], "plain", (110, 203, 140, 62), 2),
-        ("algebra pass", ["rewrites the jaxpr"], "dew", (258, 203, 160, 62), 3),
-        ("lower", ["StableHLO"], "plain", (426, 203, 150, 62), 4),
-        ("XLA compile", ["fuses, runs ptxas"], "plain", (584, 203, 160, 62), 5),
-        ("Dew's templates", ["Mosaic GPU, Triton, TPU"], "dew", (110, 287, 220, 62), 6),
-        ("vendor kernels", ["FlashAttention, cuDNN"], "plain", (338, 287, 200, 62), 6),
-        ("XLA", ["fusions, cuBLAS"], "plain", (546, 287, 198, 62), 6),
+        ("jax.jit", ["traces the step"], "plain", (110, 203, 206, 62), 2),
+        ("lower", ["StableHLO"], "plain", (324, 203, 206, 62), 3),
+        ("XLA compile", ["fuses, runs ptxas"], "plain", (538, 203, 206, 62), 4),
+        ("Dew's templates", ["Mosaic GPU, Triton, TPU"], "dew", (110, 287, 220, 62), 5),
+        ("vendor kernels", ["FlashAttention, cuDNN"], "plain", (338, 287, 200, 62), 5),
+        ("XLA", ["fusions, cuBLAS"], "plain", (546, 287, 198, 62), 5),
         ("one executable per step", ["its kernels run in order; from sm90 a",
-                                     "Mosaic launch may start the next early"], "plain", (110, 371, 634, 81), 7),
+                                     "Mosaic launch may start the next early"], "plain", (110, 371, 634, 81), 6),
     ]
 
     def wide(svg: Figure) -> None:
         for y, lane in ((49, "YOUR CODE"), (142, "TRAINER"), (236, "COMPILE"), (320, "KERNELS"),
                         (404, "GPU")):
             svg.text(16, y, lane, size=11, weight=600, color="muted")
-        for x1, y1, x2, y2 in ((427, 78, 427, 98), (427, 181, 427, 201), (250, 234, 256, 234),
-                               (418, 234, 424, 234), (576, 234, 582, 234), (427, 265, 427, 285),
-                               (427, 349, 427, 369)):
+        for x1, y1, x2, y2 in ((427, 78, 427, 98), (427, 181, 427, 201), (316, 234, 322, 234),
+                               (530, 234, 536, 234), (427, 265, 427, 285), (427, 349, 427, 369)):
             svg.arrow(x1, y1, x2, y2)
 
-    drawn("architecture-flow", label, (760, 468), parts, wide, flows=range(7))
+    drawn("architecture-flow", label, (760, 468), parts, wide, flows=range(6))
 
 
 def architecture_template_figure():
@@ -1350,41 +1347,6 @@ def architecture_template_figure():
     # The layers are a stack, no arrow between them; the call steps from one to the next.
     drawn("architecture-template", label, (760, 481), parts, wide, note=[recurrence], flows=range(6, 10),
           headings={0: layers, 6: call})
-
-
-def architecture_pass_figure():
-    """The compile-time algebra pass, from a traced jaxpr to the program XLA compiles."""
-    label = ("The compile-time algebra pass. The traced jaxpr's arithmetic becomes terms, the rest opaque "
-             "leaves; windows form around each head a rule can cheapen, and each cluster of them saturates "
-             "under facts and the identities, linear and joined rule sets within a budget; Rime's greedy "
-             "DAG extraction picks each form by its price in seconds; a region's forms go in only where "
-             "it costs less, and the outer jit lowers the result for XLA.")
-    parts = [
-        ("traced jaxpr", ["the whole step,", "backward included"], "plain", (16, 16, 170, 81), 0),
-        ("terms", ["language equations become terms;", "the rest stay opaque"], "dew", (204, 16, 260, 81), 1),
-        ("windows", ["each cheapenable head, two producer", "levels; clusters of 64 equations"], "dew",
-         (482, 16, 262, 81), 2),
-        ("saturate", ["each cluster its own e-graph:", "identities, linear, joined"], "dew",
-         (16, 137, 240, 81), 3),
-        ("extract", ["greedy DAG, priced by cost.fused", "a shared value counted once"], "dew",
-         (274, 137, 220, 81), 4),
-        ("splice", ["a region's forms, where the", "region costs less"], "dew", (512, 137, 232, 81), 5),
-        ("outer jit lowers → XLA", [], "plain", (512, 259, 232, 54), 6),
-    ]
-
-    def wide(svg: Figure) -> None:
-        svg.rect(16, 259, 478, 54, fill="none", stroke="rule")
-        svg.text(28, 281, "switch: dew.algebra.passes(on, target), on by default", size=12, color="muted")
-        svg.text(28, 301, "loop bodies are rewritten in place, never unrolled", size=12, color="muted")
-        svg.arrow(186, 56, 202, 56)
-        svg.arrow(464, 56, 480, 56)
-        svg.polyline([(613, 97), (613, 117), (136, 117), (136, 135)], color="muted", width=1.25)
-        svg.arrow(256, 177, 272, 177)
-        svg.arrow(494, 177, 510, 177)
-        svg.arrow(628, 218, 628, 257)
-
-    drawn("architecture-pass", label, (760, 329), parts, wide, flows=range(6),
-          note=["dew.algebra.passes(on, target), on by default;", "loop bodies rewritten in place"])
 
 
 def architecture_derived_figure():
@@ -1980,7 +1942,6 @@ FIGURES = {"mesh": mesh_figure, "training-loop": training_step_figure, "data-pip
            "pretrained-round-trip": pretrained_round_trip_figure, "jepa-step": jepa_step_figure,
            "lm-next-token": lm_next_token_figure, "agent-episode": agent_episode_figure,
            "agent-lanes": agent_lanes_figure, "architecture-flow": architecture_flow_figure,
-           "architecture-pass": architecture_pass_figure,
            "architecture-template": architecture_template_figure,
            "architecture-derived": architecture_derived_figure, "architecture-cost": architecture_cost_figure,
            "world-loop": world_loop_figure, "world-rssm": world_rssm_figure,

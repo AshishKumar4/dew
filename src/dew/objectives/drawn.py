@@ -17,6 +17,7 @@ from collections.abc import Callable, Hashable, Iterator, Sequence
 import jax
 import optax
 from jax._src import config as jax_config
+from jax.core import eval_jaxpr
 from jax.tree_util import Partial
 
 from dew import _facts
@@ -24,7 +25,6 @@ from dew._cache import holding
 from dew._facts import replay, still
 from dew._records import JSON
 from dew._stated import tree_shape
-from dew.algebra.program import replaying
 from dew.nn.backbones.layer_names import StoredRow
 from dew.nn.host_memory import BankRow, bank_row, fetched_row
 from dew.nn.kernels.options import OuterProgram, abstract_signature, held_context, owned_program
@@ -54,14 +54,20 @@ def fresh_draw() -> Iterator[None]:
     """Where a model's draw of its variables traces, is lowered or runs: its init (`Objective._drawn`), its
     trace (`traced_draw`) and its start's compile (`drawing`). Its forward makes no variable, so every
     selector takes its op's generic program (`generation.drawing`: no launch derived, traced or certified at
-    the draw's shapes, row 11803) and no body of it is rewritten (`dew.algebra.passes` off: an every-template
-    step's start missed 562 of its 803 structural lookups on an sm100, rewriting again under its own trace
-    context what no run reads, row 11803)."""
-    from dew.algebra import passes
-    from dew.nn.kernels import generation
+    the draw's shapes, row 11803), compiled as XLA writes it (`options.without_pass`: Rime's rewriter plans no
+    kernel of a draw, which no run reads)."""
+    from dew.nn.kernels import generation, options
 
-    with generation.drawing(), passes(on=False):
+    with generation.drawing(), options.compiled_with(options.without_pass(None, options.RIME_REWRITER_PASS)):
         yield
+
+
+def _replaying(closed, structure) -> Callable:
+    """A function of a draw's arguments computing its traced program `closed`, its outputs in `structure`:
+    what it builds, with no model code run."""
+    def run(*args):
+        return jax.tree.unflatten(structure, eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(args)))
+    return run
 
 
 def passed_through[Tree, Built, Picked](function: Callable[[Tree, jax.Array], Built],
@@ -373,7 +379,7 @@ def traced_draw[Tree, Built, Rest, Picked](function: Callable[[Tree, jax.Array],
         abstract = trace.out_info
         leaves = jax.tree.structure(parts.split(abstract)[1]).num_leaves
         built = tuple(index for index in range(leaves) if index not in through)
-        replay = replaying(trace.jaxpr, jax.tree.structure(abstract), (), ())
+        replay = _replaying(trace.jaxpr, jax.tree.structure(abstract))
         return TracedDraw(abstract, through, built, replay, drawn_rest(replay, parts, built))
 
     if kept is None:

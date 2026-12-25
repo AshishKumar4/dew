@@ -660,7 +660,7 @@ def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
 
 def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
     """A launch recorded as it traces within an inner trace of the record's block (`tuning.seen`, as a marked
-    span's jit traces within its caller's record, `dew.algebra.fusion.recorded`) holds its operands' shapes:
+    span's jit traces within its caller's record) holds its operands' shapes:
     the record held the inner trace's tracers past that trace's end, which `jax.checking_leaks` reports, so
     no kernel-cache leak witness ran within a session's record."""
     from dew.nn import norms

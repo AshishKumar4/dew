@@ -525,10 +525,8 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(devices, 
     banks = [entry for c, count in kernel_launches(trained) if c.name.startswith("grouped_tgmm")
              for _ in range(int(count)) for entry in c.signature[1]]
     # Each bank's gradient is Rime's kernel gradient, the rows a table gathers gathered before it, stored in
-    # bf16: each shard's bank compact before its reduce-scatter. One device's down bank, whose store the
-    # algebra's epilogue widens for the update reading it, is XLA's products' (a kernel gradient's epilogue,
-    # which Rime's programs do not run yet).
-    stored = [(v.shape, "bf16") for v in jax.tree.leaves(params) if devices > 1 or v.shape[-1] == hidden]
+    # bf16: each shard's bank compact before its reduce-scatter.
+    stored = [(v.shape, "bf16") for v in jax.tree.leaves(params)]
     assert sorted(banks) == sorted(stored * passes)
 
 

@@ -28,26 +28,17 @@ traces each surrogate's written bodies, not its pilot's generated functions.
 
 | Mode | When | Input | Rule sets | Output |
 |---|---|---|---|---|
-| Dev time | `python -m dew.algebra.generate` | stable forms and flat component pilots | search and sample stable forms; check components as written (§1.5) | checked-in modules with a shared accuracy and regeneration suite |
-| Compile time | the program pass, once per program Dew compiles at its seam (§2) | the traced jaxpr of a training step, an evaluation, a rollout or a serving program, a step's backward included | `identities`, `contracted`, `linear`, `joined`: small and fast, admitted by rounding class (§1.4) | the rewritten jaxpr, compiled under the program's own options |
+| Dev time | `python -m tools.algebra.generate` | stable forms and flat component pilots | search and sample stable forms; check components as written (§1.5) | checked-in modules with a shared accuracy and regeneration suite |
 | Runtime | never | — | — | — |
 
 - **Dev time** searches and checks stable numeric forms. It emits flat template and surrogate component
-  pilots as written, without searching them for alternatives. Both write checked-in `*_derived.py`
-  alongside their declarations. They are dev-time checked twins of the written math, never run in
+  pilots as written, without searching them for alternatives. Both write checked-in tables under
+  `dew.nn.derived`, a module a declaring module of `tools.algebra`. They are dev-time checked twins of the written math, never run in
   production (rows 3272, 6109, by measurement: §6.11).
-- **Compile time** covers only what Dew cannot know in advance: the composition a user's model, objective and
-  optimizer make, and the backward JAX's autodiff traces for it. It runs on every program Dew compiles at its
-  seam: training steps, and the forwards of evaluation, rollouts, sampling and serving, which gain from it too,
-  serving above all. Inside a program, the bodies Dew owns are marked (§6.10): a protected
-  body stays as written, a surrogate's and kernel glue's are rewritten within their own marked call, and an
-  algebra span with no effects over arrays opens into the region around it (any other is rewritten within its
-  call); the pass rewrites the composition and its autodiff output
-  around them. Its rule sets are the ones whose saturation
-  is fast and whose rounding class is static, so its cost is bounded by the program's size (§6.6) and it needs no
-  sampling.
 - **Runtime** runs nothing of the engine: a compiled program is ordinary XLA, and a generated module is ordinary
-  Python.
+  Python. A compile-time pass once rewrote each program Dew compiled at its seam (its fusion, recognition and
+  hooks); Dew compiles a program as it is traced since Rime's launches took its kernels, and the e-graph
+  derives forms alone (§2).
 
 ### 1.2 Language, leaves and regions
 
@@ -241,8 +232,8 @@ as glue (§6.2). The dominance rule governs reorderings over its values (§6.3).
   - **contracted** (compile time and dev time): a multiply its add or subtract reads first, as the fused
     multiply-add the compiler makes of the pair, a pricing aid that rounds as the form it replaces.
 - **Rounding:** a rewrite that rounds identically (`exact`) always applies. (Today its set is always
-  admitted, and it fires where a window opens at its head and its region saturates within its limits, §6.6,
-  §6.7; a region whose admitted sets are all aids is not saturated at all.) One that reorders rounding (`reorders`:
+  admitted, and it fires where a window opens at its head and its region saturates within its limits, §6.6;
+  a region whose admitted sets are all aids is not saturated at all.) One that reorders rounding (`reorders`:
   linearity, hoisting, distributivity) applies at compile time under default numerics and never under
   the accurate numerics (`precision="accurate"`). The compile-time pass estimates no error per program: a `reorders` rule is admitted
   under default numerics on the strength of its own gate, the default form's contract for its rounding class
@@ -288,8 +279,8 @@ as Herbie weighs error against cost for floating-point expressions:
     total is at least one, as a softmax's is (it holds its maximum's unit weight); under a smaller total
     `exp(s − m)` falls below float32's normal range where the folded exponent does not.
 
-  They are the generator's first acceptance cases, declared in `dew.algebra.acceptance` and generated beside it
-  (`acceptance_derived.py`): the fold under the accurate policy holds no logarithm, and dV's normalization is
+  They are the generator's first acceptance cases, declared in `tools.algebra.acceptance` and generated into
+  `dew.nn.derived.acceptance`: the fold under the accurate policy holds no logarithm, and dV's normalization is
   proposed on either side of its contraction (the stable set's moved scale), its side chosen by the measured
   error (tests/test_algebra_generate.py).
 - **Each candidate's sums compensated** (the error-free derivation, §1.4) are proposed after every
@@ -330,30 +321,6 @@ fitted to them, and a rule set ships only with measured receipts.
 
 ## 2. Where it applies
 
-- **Programs (compile time):** the pass runs where a function is jitted, so lowering, tracing, compiling and
-  relowering all read one program:
-  - An `OuterProgram` (`dew.nn.kernels.options`) rewrites the trace its jit makes (`_traced`,
-    `dew.algebra.rewritten_program`), and its eager call runs `dew.algebra.rewritten(fn)`. Every outer program Dew
-    builds gets the pass: `options.program` for evaluation and loads, `Objective.program` for the
-    host-master step's forward and the evaluation, rollout and sample programs, and the serving kernel's step and
-    decode programs, whose tuner lowers and compiles the same function.
-  - The resident training step, `step_program`'s `owned_program(step, …)` (`dew.training._candidates`), which every
-    default `dew train` runs and the planner compiles through `compiled_if_it_fits`, is such an outer program, and so does every objective's step it builds, an RL update's included.
-  - The host-master phases (`dew.training.transaction`) and the RL rollouts (`dew.objectives.rl.control`,
-    `dreamer`, `dew.rl.simulator`, `dew.rl.flight`, `dew.rl.hyperlux`) jit theirs the same way: the rollout over
-    an environment through `Objective.program`, the rest through `options.program` and `owned_program`, so none
-    is built as an `OuterProgram` outside that one seam (SLOP025).
-  - A training step's traced jaxpr already holds the backward, since autodiff runs at trace time.
-  - Rewrites stay within checkpoint (remat) regions and never change what a step saves.
-  - The planner judges each candidate by XLA's memory analysis of the program it compiles, which the pass has
-    rewritten inside its lowering (docs/design/training.md §3), so the planner judges what it runs.
-  - `dew.algebra.rewritten(fn)` is a public transform, and the seam's switch (`dew.algebra.passes`, §6.7) lets the
-    accuracy gate run Dew's own programs with the pass on or off per arm (§3).
-- **Template hooks (compile time):** a hook is user code Dew cannot know in advance, a jaxpr, so it and its
-  derivative pass through the same pass before the Pallas fuser places them in a kernel: a stage that runs
-  inside a launch is rewritten where the fuser takes it, and a derivative's XLA glue by the outer pass, as
-  `KernelGlue` (§1.3): the GEMM's producer and consumer each traced once rewritten
-  (`fused_gemm._split`, `_rewritten_consumer`), its prologue's JVP and epilogue's VJP the glue.
 - **Template algebra (trace time):** a template's online, tiled and combine forms, forward and backward, are
   derived from a declaration as a program traces it (§6.9; a reduction's tile derivations stored and shipped,
   §6.8):
@@ -363,102 +330,6 @@ fitted to them, and a rule set ships only with measured receipts.
   The hand-written algebra modules are the reference a generated form is held to. It need not equal them. It
   replaces one when it meets both bars §4 states.
 - **Stable numeric forms and surrogate bodies (dev time):** §1.3 and §1.5.
-- **Fusion:** a search over algebraic forms, fusion boundaries and template compositions for a region of a step
-  (a norm, a projection and an activation, for example), built from the toolkit's composed primitives and its work
-  scheduler. Applied to a whole decoder layer, its output is a generated megakernel, checked in as a dev-time
-  output. Built today (`dew.algebra.fusion`): each product the GEMM template takes (x @ W, dy @ Wᵀ, xᵀ @ dy, and
-  `ragged_dot_general`'s grouped forms), alone or with its elementwise consumers, is substituted at the compile
-  point where its selector gives the template the launch, its consumers into the epilogue where fused prices
-  less; where a stage refuses or does not pay, the product is weighed with fewer (without its prologue,
-  without its epilogue, alone), the stage left as the program wrote it, so a refused consumer leaves no
-  product a plain dot (row 8996); so a plain JAX program compiled through Dew runs the templates its products
-  match (row 3450). A product of rows held in several axes (a model's `[batch, sequence, features]`
-  projections and their gradients, as Dew's own layers trace them) is the template's over its rows
-  flattened, its region the product alone. A product a model launched itself (a projection's, a norm's
-  arithmetic, as Dew's modules bind their launches) is one of these: the search reads each bound launch by
-  its statement (`fusion._launched_meaning`: a training step's forward, its pullback, an undifferentiated
-  primal), and opens it where a region it takes reaches across it, its every product written and a neighbour
-  joined (`fusion._joined`), never a launch of several products a region would split; opened, its products
-  read the rows a model holds in several axes as it holds them and its reverse mode's barrier keeps the
-  values its neighbours make of what it releases (`fusion._canonical`), so a projection's casts, scales,
-  residual adds and Dew's activations are its epilogue, a norm launch's normalization a projection's
-  prologue, and the sum of two input gradients one launch's epilogue (row 16710: before it, a step's pass
-  formed no region around a model's own projection). A search that weighs a region's variants itself (row 9038's
-  whole-layer search) reads them,
-  over one `fusion.Index` a body, through `fusion.regions` (each product region as the pass finds it, before `fused_program` sets aside those an
-  attention or recurrence region holds; `fusion.eligible`, those it weighs beside the calls that excluded the
-  others), `fusion.fewer` (every region of fewer of its stages, the region itself
-  not among them, in the order the pass weighs them, one walk with it), `fusion.analyzed` (the analysis the pass
-  weighs a region by) and `fusion.product_form` (a product's form), and reads the pass's own choice through
-  `fusion.decided` (its decision of a region, the analysis it priced it by held with it,
-  `RegionDecision.analysis`) and `fusion.taken` (the region of a product it selects, before its written call's
-  type check) and the bodies it weighs regions in through
-  `program.fused_bodies` (each body it rewrites as a region of its own, as it reads it, weighed in the
-  context it weighs it in, a manual mesh's; for a platform, a platform choice's branch its lowering runs
-  alone), never a copy of their rules.
-  The [paired gated MLP](kernel-templates.md#appendix-c-coverage-gemm) places its activation pullback at the
-  producer or at down according to the rung's retained operands. The wide form checks and runs its own
-  Mosaic products unless the caller names a product backend. Standalone GEMM receipts do not choose
-  an MLP formulation; its default needs a native whole-MLP receipt. Ampere's ordinary unclamped SwiGLU
-  wide producer can save rounded gate/up as contiguous pairs of column runs. Its packed SwiGLU pullback
-  reads those runs in place; the kernel and input gradients and the plain down projection use dense products.
-  A shape-only region price can survive a process restart (row 5556). The sealed decision store keys the
-  sized region, target capacities and rates, and its typed selection context; opaque values, unregistered
-  contexts, and unstated fact readers stay in-process only. A hit re-asks the recorded facts before taking
-  the price, so the current lowering records the same dependencies. The store checks the key against the
-  whole decision and its facts; an incomplete or mismatched entry misses. A rewrite writes its new prices
-  as one batch per target store and does not require write access to use its computed decisions. Writing the
-  selected region still traces and type-checks the executable separately.
-  Within one fit, probes of an unchanged typed body share its graph, region discovery, structural keys,
-  and range proofs with constants treated as binders. The table has weak trace owners and shares reboxed
-  bodies only when their equation sequence and binders are the same. A changed graph gets its own analysis.
-  Constant contents, selection, and the written program still use their existing live facts and context.
-  Reboxed bodies also read the existing admitted digest from the live owner and a fit spells each plain
-  abstract value key once. Opaque parameters keep their original admission and exact identity checks.
-  A region's written program, Dew's call traced over its inputs' types, is traced once a process for the region's
-  identity in the context a kernel is chosen in (`fusion.choice_context`: the state a trace reads,
-  `dew.nn.kernels.options.trace_context`, XLA's deterministic-ops flag among it, complete by default: a value it leaves
-  out costs a trace, never a stale program; per-launch compile refusals are recorded and re-validated per cached
-  entry through `_cache.holding` and `refusals.refusals_of`, so a refusal on one launch invalidates only entries
-  that read it), and written into each later lowering holding the region, reporting the
-  kernels' routes and launches its trace reported: otherwise a step's relowerings and its planner's
-  candidates trace every region again.
-  The dense gated MLP also offers a named wide form: the gate and up weights are interleaved, the product's
-  epilogue splits the accumulator and applies the gate, then one down product consumes the narrowed result.
-  The paired form and the products apart are its comparisons. At model width, check the output and the
-  input and three weight cotangents against float64 truth; a target uses a fused form by default only on
-  native parity or better and with timing separated from the session's A/A noise where a gain is claimed.
-- **Recognition (compile time, rows 3450, 4783):** a region of a program is written as one of Dew's calls (its
-  attention, chunked linear recurrence, RMSNorm, stream and gated norms, SwiGLU) only where the region is
-  proven to compute that call, by its normal form's identity or in the e-graph (`dew.algebra.recognize`). Each
-  call's math is declared once, as the call itself on its portable path (`implementation='xla'`, attention's
-  `'reference'`, a recurrence's `step_reference`), the arithmetic its kernels are held to; no account of a
-  spelling is written anywhere. Around an equation of the primitive every declaration of a family holds
-  (`exp`, `scan`, `rsqrt`, `logistic`), the family names its candidates: the values the call would read and
-  make, its static arguments read from the region's own constants (an epsilon, a softcap, a mask's fill,
-  which the kernels take as the program holds it), each choice the call takes tried, within the search's bounds
-  (`REACH` equations from an anchor, `SPAN` a region, no barrier crossed, the first region one of whose
-  candidates is proven equal taken). A body without a local unclaimed anchor does not search for candidates.
-  Control-flow bodies are searched separately. Recognition reuses a body digest already proven safe for
-  whole-body reuse, without adopting that cache's output or source locations (rows 5556, 13020). Otherwise
-  it reads the candidate regions directly: their decisions do not need a key for unrelated work. The region's
-  equations and each candidate's declaration are traced over the same operands as one program and brought to
-  a normal form
-  (`normal_form.canonical`: nested programs inlined, constants of masks and divisors folded, a square a
-  product, a narrow float's correctly rounded arithmetic its float32 arithmetic rounded once, axes of one
-  element erased, equal equations once). An explicit reduce-precision keeps its own operation; narrowing
-  and widening can change observable NaN payload bits. Identical canonical results match without an
-  e-graph. Otherwise the program enters one term
-  region and saturates under exactly the rule sets the call's numerics admit (`rules.admitted`: the exact
-  sets alone under the accurate forms), and the region is the call's where each of its results shares its
-  declaration's e-class. Either way the call's selector must give it a kernel of Dew's, and for attention
-  one that reads each row as the declaration does (`attention_kernels.keeps_reference_rows`: a row of no
-  mass, its every logit -inf as written by a mask, a fill or a bias, NaN where the reference's softmax
-  reads it NaN, and an excluded row as the reference excludes it; a product of finite operands that
-  overflows is each kernel's own range, which this does not certify; a kernel this host cannot lower for
-  the target is weighed as the target takes it, and its call, written, refuses a compile ahead). A
-  different constant, cast, axis, statistic or rounding point is another program and stays as traced: a
-  reordering matches only where the fast forms admit it and the engine can bound what it makes (§6.3).
 
 ## 3. Verification
 
@@ -490,52 +361,10 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   input, wider integer corners, floating point edges and draws, sign transfers and interval floors.
   Adversarial families and check 2 use the registered family's instance (`rules.instances`).
   The decoupling rules are checked through the forms they derive (`tests/algebra_laws.py`).
-- **Each program site the pass changes,** in one of two ways:
-  - at a site the gate compiles itself: `assert_as_exact(rewritten(fn), fn, draw, label, seeds=...)`, its truth
-    `fn` on the inputs widened to float64;
-  - at a site running Dew's own programs (`dew_programs`, `as_given` trainer steps): the same arm under
-    `dew.algebra.passes(on=True, target=…)` against `passes(on=False)`.
-
-  The truth is the unrewritten program at float64 in both. The gate holds `passes(on=False)` by default for the
-  reference arm and the float64 truth alone; the candidate runs as users run it, the pass on, priced at the gate's
-  lowering target, as an arm is measured as its users run it (testing.md). A site that compares a program with its
-  unrewritten self passes one function as both arms. A reference that is one of Dew's own paths
-  (`reference_error.dew_path`: the same model packed against alone, under a remat policy against none) claims
-  invariance under what differs, not the rewrite, and runs under the rewrite as the candidate does, so one
-  function at one shape is one program; the rewrite is held by the sites whose references are written apart.
-  Only a site whose claim is invariance (Dew's model run two ways) may declare its reference so: a declaration
-  anywhere else drops the reference's independence, and review checks each declaring site against that. The
-  gate cannot derive it: the same function passed as both arms is the rewrite's own check, its reference
-  unrewritten, and an invariance site's arms are different programs (a packed run and a host loop
-  over rows) that call one function inside. The pass prices for the named target's facts (the generation
-  the gate's lowering traces for), so a CPU lane checks the form a GPU of that target extracts.
-- **Rewritten backwards:** `rewritten(jax.grad(fn))` under check 1 against `jax.grad(fn)`: a rule that only
-  fires on a backward's patterns is caught there, as JAX's derivative of a rewritten forward never exercises
-  it. A backward is a program like any other to the pass. It sees equal-shape ordinary floating cotangent
-  sums without explicit or manual placement and replays their original `add_any` primitive; other
-  cotangent sums stay opaque (§6.2, row 13132). The dominance rule's bounds are held where they are
-  stated: `tests/test_algebra_rules_sound.py` proves each rule's new intermediate fits the bound it
-  publishes (`log2_bound`) under every assignment of its inputs' bounds (§6.3).
-- **Marked regions:** protection is the marker's, whatever its body, so one test holds it: a `Protected` span
-  of a program the pass rewrites unmarked stays as traced however often the pass runs, and an error-free
-  transform's residual (`compensated_add`'s low word) is what a rewritten program computes. A test a
-  transform would repeat the marker's with another body. A `Surrogate` test requires its backward to stay
-  the declared rule, not autodiff's.
 - **Generated modules:** each ships its gate sites and its stability suite (testing.md's fast and accurate
   forms); `generate --check` holds the checked-in output to the generator's.
-- **Determinism:** one jaxpr in gives a bytewise-identical rewritten program out, compared as its lowered
-  StableHLO, across fresh processes with different `PYTHONHASHSEED`s, checked on the multi-process CPU lane. Multi-controller JAX needs every
-  process to compile the same program, and one process repeating itself cannot catch an ordering that follows
-  object identity or string hashing. The e-graph is built in equation order and runs with one thread, and the
-  prices read only pool-agreed facts (§1.6).
-- **Compile time:** the pass's seconds per program are recorded (`records.passes`, §6.8) and measured on the 4B
-  and 9B steps' compiles. A step compiled ahead records its planning's seconds by part
-  (`AheadOfTime.planned_parts`: JAX's traces, the algebra's passes, JAX's lowerings and XLA's compiles, each
-  summed over the planning's threads) beside their whole (`planned_seconds`), for the perf gate's compile
-  rows to report (rows 5339 and 6108). It is a reported measurement, not a
-  gate.
-- **Report:** each region's rule sets that fired and each program's whole pass's seconds go in the one kernel
-  report (`dew.nn.kernels.templates.report`: `records.rewrites`, `records.passes`; §6.8).
+- **Report:** each derived region's rule sets that fired go in the one kernel report
+  (`dew.nn.kernels.templates.report`: `records.rewrites`; §6.8).
 
 ## 4. What it replaces, and what it leaves
 
@@ -656,7 +485,7 @@ class Term(AlgebraNode):
   call of its kind within it, read as §6.10 reads one), and the call, its rules and their derivative programs
   are rebuilt as they were, so the custom derivative stays the site's. Its
   rules are rewritten where autodiff materializes them, as marked bodies (§6.10).
-- A region holds equations of the language alone; the pass's regions are its window clusters (§6.7), not
+- A region holds equations of the language alone; a derivation's regions are its window clusters, not
   every maximal set. It never crosses:
   - a checkpoint (remat) boundary;
   - an opaque equation;
@@ -839,7 +668,7 @@ def nameable() -> frozenset[str]: ...        # dew.algebra.program: every regist
   traces afresh.
 - At dev time every set is admitted, and the declared accuracy (§1.5) decides which forms extraction may take.
 - A set's measured receipt (§1.6) compares programs with the set and without it: a receipt's arm leaves sets
-  out (`passes(without=...)`, §6.7), any of `nameable()`: a registered set but a dev-time one, which runs at
+  out (`_cache.ALGEBRA`'s `without`), any registered set: a registered set but a dev-time one, which runs at
   dev time alone, and a derivation's own set where the derivation still makes a program without it
   (`ARMS`: the carry split's, which then extracts its traced forms). A derivation's defining set (the
   attention derivation's `decoupled`, a scan's own identities, `linear_scan`'s, which no `Rules` holds)
@@ -876,7 +705,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   (`linear_scan`'s candidates, their critical path). Seconds are computed once from the composed work, as
   `dew._rime.facts` combines a launch's, so a span stays a latency and never becomes a count.
 - A candidate is admitted at compile time where every rule set it drew on is (§6.4). At dev time
-  `dew.algebra.error.choose` proposes candidates cheapest first (the form as written, the cheapest and the most
+  `tools.algebra.error.choose` proposes candidates cheapest first (the form as written, the cheapest and the most
   stable extractions, and each root's variants) and takes the first its caller's `admits(candidate,
   reference)` passes, the gate's check of the two against the float64 truth (§1.5): under default numerics
   against the form as written, which is always a candidate. Under accurate numerics the same gate first
@@ -886,7 +715,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   uncompensated candidate precedes every compensated candidate, with each group ordered by seconds where
   the GPU target states its rates. The stable-form generator calls `choose` for each registered
   case, precision policy and target (§6.11).
-- A product's dot algorithm for the accuracy its site asks (`dew.algebra.error.product_precision`, row 5473)
+- A product's dot algorithm for the accuracy its site asks (`dew.algebra.dot_precisions.product_precision`, row 5473)
   is chosen from JAX's presets for the operands as stored (`dew.nn.programs.dot_algorithms`). Filter for
   the site's lowering before pricing: `stated` is the admitted set, or a mapping to what that lowering
   runs; absent `stated`, use the XLA target's algorithms, including its TPU restrictions (row 11738).
@@ -986,8 +815,8 @@ actual capacity still governs which compiler and training plans fit; it is not c
   launch's step, its tile's load and products where its ring does not hide them, is the launch model's (row
   4123).
 - Every rule is the pass's own, applied wherever its cost model prices the rewrite cheaper (today: wherever a
-  window opens at one of its heads, within the window's saturation limits and its greedy extraction, §6.6,
-  §6.7), with no
+  window opens at one of its heads, within the window's saturation limits and its greedy extraction, §6.6),
+  with no
   condition on XLA: where XLA would make the same rewrite the result is the same, and where XLA's factoring
   and reassociation are held to integers, powers of two or fast math, the pass's fire on floats wherever the
   range facts admit them. A study of the pinned pipeline (an H100's and the CPU's optimized programs with the
@@ -997,7 +826,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   `AlgebraicSimplifier::HandleAdd` factored `a c + b c` itself by a power-of-two constant. Commutativity
   only aids saturation (`Rules.aid`), changing no program on its own, so a pass whose admitted sets are all
   aids (the accurate numerics') does not run.
-- The pass saturates and extracts each window cluster in an e-graph of its own (§6.7); two clusters whose
+- A derivation saturates and extracts each window cluster in an e-graph of its own; two clusters whose
   union passes `CLUSTER` stay apart though they share an equation, and a value both yield takes the first's
   form. One e-graph of a program's every window grew its extraction with the program: a gemma3n training
   step's took past 500 seconds, 14 million cost additions in one extraction. A term keys a dictionary by its
@@ -1012,8 +841,8 @@ actual capacity still governs which compiler and training plans fit; it is not c
 
 The engine's e-graph is one module (`dew.algebra.engine`): its graph made fresh for each saturation, a
 region's terms and facts stated in it, its sets run to their limits and its forms extracted, each saturation's
-report (`AlgebraReport`) beside them. The program pass (§6.7) and the derivations (§6.9) each saturate through
-it, and it imports neither the pass nor the kernels' report (`dew.algebra.records` holds what the algebra
+report (`AlgebraReport`) beside them. The derivations (§6.9) saturate through it, and it imports neither them
+nor the kernels' report (`dew.algebra.records` holds what the algebra
 records, §6.8).
 
 ```python
@@ -1053,101 +882,18 @@ class Saturation:
   immutable process-wide integer-indexed join plans (`OnceLock`), so each job pays zero rule-compilation
   overhead without reusing mutable solver state across jobs.
 
-### 6.7 The program pass
-
-```python
-def rewritten_program(closed: jax.extend.core.Jaxpr, *, saturation: Saturation = SATURATION
-                      ) -> jax.extend.core.Jaxpr: ...
-    # a jit's own trace at the compile point, rewritten where the switch is on, its regions written as
-    # Dew's kernels where they take them (§2's fusion and recognition); the same inputs, outputs, avals and
-    # shardings, and `closed` itself where neither changes it (the numerics read from the trace context, the
-    # prices from `setting.target`)
-
-def rewritten(fn: Callable, *, saturation: Saturation = SATURATION, static_argnums=None,
-              static_argnames=None, kernels: bool = False) -> Callable: ...
-    # fn traced over its dynamic arguments, its static ones bound first as jit binds them, rewritten by the
-    # rules and evaluated, its outputs' pytree as fn's; with `kernels`, the compile point's own setting, its
-    # regions are written as Dew's kernels too, as the seam's are, which a program a kernel itself traces
-    # (a fused prologue's producer, a score hook) never is; at `SATURATION` unless a caller gives its own
-    # (`dew.algebra.rewritten`, `dew.algebra.rewritten_program`)
-
-@dataclass(frozen=True)
-class Passes:                         # dew._cache
-    on: bool = True                   # the pass runs
-    target: str | None = None         # the GpuTarget whose facts it prices for; None: the process's own
-    checked: bool = False             # each derivation's greedy extraction held to the exact optimum
-    without: frozenset[str] = frozenset()   # the sets a receipt's arm leaves out (program.nameable, §6.4)
-    dev: frozenset[str] = frozenset()       # cost-qualified dev-time sets enabled (rules.enabling_dev)
-
-ALGEBRA = jax.make_user_context(default_value=Passes())   # dew._cache, in JAX's trace context
-
-@contextlib.contextmanager
-def passes(on: bool = True, target: str | None = None,
-           without: Collection[str] = ()) -> Iterator[None]: ...   # sets ALGEBRA; refuses a name not nameable
-
-@dataclass(frozen=True)
-class Rewrite:                        # one region's
-    region: terms.Region
-    picked: Mapping[Hashable, terms.Term]   # each root's cheaper form by its key; empty where none is
-    report: AlgebraReport
-```
-
-- `rewritten(fn)` binds `fn`'s static arguments as the jit around it does (the same `static_argnums` and
-  `static_argnames`), traces it over the dynamic ones with `jax.make_jaxpr`, rewrites the result with the
-  compile-time sets, and returns a function that evaluates the rewritten jaxpr (`jax.extend.core` and
-  `eval_jaxpr`) and rebuilds the output pytree. Where it is jitted, the jit options and shardings stay the
-  program's own; a static argument keeps the program's Python control flow concrete (a rollout's length, a
-  policy's `random`).
-- The pass sits where a function is jitted (§2): an `OuterProgram` rewrites the trace its jit makes
-  (`_traced`, `rewritten_program`), so `lower`, `trace`, `compiled` and every relowering read one program;
-  `dew.training._candidates.step_program`'s step, the host-master phases and the rollouts are such programs.
-- A region is a window cluster (`program._window_clusters`): each head a rule may lower the price at with
-  the equations of the language that make its operands, `WINDOW` deep, windows that share an equation joined
-  up to `CLUSTER` equations, each saturated and extracted in an e-graph of its own (§6.5), its cheaper roots'
-  forms spliced where their equations stood. A region whose only bounded terms are its literals builds no e-graph
-  (`rules.reorderable`): every reordering makes its new intermediate of an operand the program bounds (§6.3),
-  and commutativity alone leaves every price as it was (a positive literal scale's fact, `positive_scale`,
-  serves a derivation's own rules, §6.9, not a region of the pass). Most of a training step's regions are
-  its own math
-  over unbounded values: a gemma3n step's 2879 each fired commutativity alone.
-- A region's rewrite is derived once per structure in a process while its entry is held (`program._derived`,
-  bounded by `WINDOWS_HELD`; two traces that miss together each derive it): keyed by what its derivation reads (`program.structure`: its values' avals, their
-  placement included, each equation's primitive, parameters as the region holds them, protection,
-  operands by position or literal value, and the values it yields), the numerics' forms, the saturation
-  and the target it is priced for.
-  Every layer of a stack and every compile of one step (the planner's candidates, a resumed run's
-  relowering) take the first derivation, spliced into each program apart.
-  In-process body keys assign opaque parameters their slots while normalizing ordered parameter trees,
-  without a second walk of the same tuples. Unordered parameters are sorted before slots are assigned;
-  identities, const-free admission and the stored derivation digest are unchanged.
-- `passes` is the seam's switch. `ALGEBRA` lives in JAX's trace context, so every jit and every executable map
-  that keys on `trace_context` (jit's own, `OuterProgram.key_of`) retraces when it changes: a program already held
-  never runs a form traced under another switch or priced for another target. The gate opens it per arm: off for
-  the reference and the float64 truth, on for the candidate, priced at a named target (§3). Outside any `passes`,
-  the pass is on and prices for the process's own GPU. Tests hold a retained step to a new executable when the
-  switch or the target changes.
-- The admitted set names key the program beside its compiler options, never inside them (XLA refuses a key it
-  does not know): the switch's state is in the trace context, and the sets are fixed per Dew version, so a
-  rewritten program and an unrewritten one never share an executable.
-
 ### 6.8 The report
 
 `AlgebraReport` joins the one kernel report (`dew.algebra.records.rewrites`), beside the kernels'
 misses, as each program traces, recorded by the algebra (`dew.algebra.records`), whose records the report reads
 and scopes; a relowering's rewrites join it only where its replacement compiles. A compiled
-step records its search's rewrites with its kernels (`StepCompiled.plan`'s `kernels`: its `rewrites`, and
-beside them `passes`, the seconds of each traced program's whole pass, `records.passes`). It is one record a
-region the pass read (`records.rewrites`), each holding:
+step records its search's rewrites with its kernels (`StepCompiled.plan`'s `kernels`: its `rewrites`). It is
+one record a region a derivation read (`records.rewrites`), each holding:
 - the count of the region's equations, and of the roots whose cheaper form the program took;
-- the price before and after, none for a region no rule may fire in (`rules.reorderable`), which is never
-  built and so never priced: a missing price stays missing, never zero;
+- the price before and after, a missing price missing, never zero;
 - the rule sets admitted and each one's matches;
 - the saturation's iterations and node count, its limits, and whether a limit stopped it;
 - the seconds its derivation took, and whether an earlier window of its structure derived it.
-
-Each program's whole pass, its walks of the program among them, is recorded beside them in seconds
-(`records.passes`), by both entries (`program._passed`: a jit's trace at the compile point and
-`rewritten(fn)`'s own), and kept through a relowering's commit as its rewrites are.
 
 ### 6.9 Derived template forms
 
@@ -1559,7 +1305,7 @@ conversion check 2 admits. Production still uses the written bodies (row 3272).
 @dataclass(frozen=True)
 class Generated:
     declarations: tuple[str, ...]     # the declaring module's declarations it holds, each module and name
-    module: str                       # the generated module, beside the declaring one: *_derived.py
+    module: str                       # the generated module: dew/nn/derived/<declaring module>.py
     tests: str                        # the one suite that holds every generated module (`TESTS`)
     rules: tuple[str, ...]            # the rule sets it was saturated with
     rime: str                         # Rime's core version
@@ -1586,7 +1332,7 @@ def generate(*, check: bool = False) -> tuple[Generated, ...]: ...
 **Template and surrogate generation (rows 3272, 6109).** A `ComponentForm` names one flat function,
 its independent reference and its cases. The registry emits its traced arithmetic. Matching contiguous
 primitive bindings share a helper before source is rendered, across every declaring module at once, the
-helpers one generated module of their own (`dew.algebra.shared_derived`), so a declaring module splits
+helpers one generated module of their own (`dew.nn.derived.shared`), so a declaring module splits
 along its seams without writing a helper twice; every declaration therefore generates together. Geometry,
 integer literals and their dtypes, and logical shift direction are static arguments; callers keep their
 own layout and live results. The
@@ -1633,16 +1379,16 @@ the written trace and independent truth. Sharing and case selection add no run-t
   seam was removed (rows 3272, 6109). A template's trace-time derivation at its fixed tiles remains a cold
   process's first-step cost (a large part of a cold attention step's), which these twins do not remove.
 
-- `python -m dew.algebra.generate [--check]` traces every declared case. For a stable form it
+- `python -m tools.algebra.generate [--check]` traces every declared case. For a stable form it
   saturates with the dev-time sets, measures error against the declaration at float64 and selects
-  by accuracy and price (`dew.algebra.error.choose`). For a component it checks the printed arithmetic
+  by accuracy and price (`tools.algebra.error.choose`). For a component it checks the printed arithmetic
   against the traced form and its declared reference, without searching for an alternative form. The
   shared writer emits one function per declaration, keyed by policy, target and operand shapes and
   dtypes. `tests/test_algebra_generate.py` holds Check 1 and checks regeneration in both processes.
-- The output is ordinary Python (`dew.algebra.printed`): each equation its primitive bound at its own
+- The output is ordinary Python (`tools.algebra.printed`): each equation its primitive bound at its own
   parameters (`lax.<name>_p.bind`), so it computes bit for bit what the chosen candidate computed when it was
   measured, with a compensated form's sums through `dew.nn.precision`. Its only Algebra-package
-  dependencies are `dew.algebra._generated`, which selects the checked case by shape, dtype, policy and
+  dependencies are `dew.nn.derived._generated`, which selects the checked case by shape, dtype, policy and
   target without importing the registry, rules or extractor, and the generated shared helpers. Generated modules are linted and typed
   as usual; their headers name the declarations, rule sets, receipts and Rime version. The writer
   refuses equations it cannot print as plain calls, such as a call with a custom derivative rule.

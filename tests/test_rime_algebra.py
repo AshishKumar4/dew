@@ -13,24 +13,10 @@ import pytest
 import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
-from reference_error import assert_as_exact
 
 from dew import algebra
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import (
-    carry,
-    cost,
-    derive,
-    engine,
-    extract,
-    linear_scan,
-    program,
-    records,
-    rules,
-    setting,
-    stored,
-    terms,
-)
+from dew.algebra import carry, cost, derive, engine, extract, linear_scan, rules, setting, stored, terms
 from dew.nn import activations
 
 
@@ -44,28 +30,6 @@ def _negated(operand: dict, params: dict) -> dict:
 
 def _rewrite(left: dict, right: dict) -> dict:
     return {"kind": "rewrite", "lhs": left, "rhs": right, "when": []}
-
-
-def test_algebra_runs_end_to_end_without_python_egglog():
-    """Dew's full algebra pass splices a cheaper form end-to-end without loading Python `egglog`."""
-    def fn(a, b, c):
-        ta, tb, tc = jnp.tanh(a), jnp.tanh(b), jnp.tanh(c)
-        return (ta * tc) + (tb * tc)
-
-    rewritten = algebra.rewritten(fn)
-
-    def draw(seed: int):
-        rng = np.random.default_rng(seed)
-        return tuple(
-            jnp.asarray(rng.standard_normal((16, 64)) * 0.25, jnp.float32) for _ in range(3)
-        )
-
-    with records.scope():
-        jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct((16, 64), jnp.float32) for _ in range(3)))
-        assert any(made.spliced and made.after < made.before for made in records.rewrites())
-
-    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime native e-graph end-to-end", seeds=8)
-    assert "egglog" not in sys.modules
 
 
 def test_a_stored_derivation_reads_back_under_its_own_name_alone():
@@ -439,7 +403,7 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     leaves_rng, _ = cost.region_payload(region_rng, target)
     assert leaves_rng[0]["dtype"].startswith("prng_key:")
     assert leaves_rng[0]["itemsize"] == 8
-    priced_rng = program.priced(closed_rng, target)
+    priced_rng = engine.priced(closed_rng, target)
     assert np.isfinite(priced_rng.value)
 
     # Symbolic `float0` input leaf & mixed-integer VJP cotangent flow cleanly with 0 bytes and `NOWHERE`.
@@ -449,7 +413,7 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     region_f0 = terms.region(closed_f0_in)
     leaves_f0, _ = cost.region_payload(region_f0, target)
     assert leaves_f0[1]["dtype"] == "float0" and leaves_f0[1]["itemsize"] == 0
-    priced_f0 = program.priced(closed_f0_in, target)
+    priced_f0 = engine.priced(closed_f0_in, target)
     assert np.isfinite(priced_f0.value)
     assert terms.input_proof(1.0, jax.dtypes.float0) == (None, _rime.ALGEBRA_NOWHERE)
 
@@ -494,7 +458,7 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
 def test_a_float_raised_to_an_integer_prices():
     """`jax.lax.pow` of a float by an integer, whose operands' dtypes differ, prices as it is traced."""
     closed = jax.make_jaxpr(jax.lax.pow)(ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32))
-    assert np.isfinite(program.priced(closed, setting.target("sm90")).value)
+    assert np.isfinite(engine.priced(closed, setting.target("sm90")).value)
 
 
 def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):

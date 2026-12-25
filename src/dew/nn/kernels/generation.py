@@ -24,7 +24,7 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, deviceless, is_gpu
+from dew._devices import CUDA_LOWERINGS, RIME_PLATFORMS, is_gpu
 from dew.nn.kernels.targets import (
     TARGETS,
     Architecture,
@@ -317,7 +317,7 @@ lab verifies on the GPU. 'flash' and 'cudnn' name CUDA libraries."""
 INTERPRETED_GENERATION = "sm90"
 """The generation whose bundles and facts an interpreted launch takes where no GPU is assumed
 (`interpreted_target`): wgmma's, whose producer role, TMA rings and barriers Mosaic GPU's interpreter
-models; the algebra pass prices a CPU process's forms by its facts too (`dew.algebra.setting.target`)."""
+models; the algebra prices a CPU process's forms by its facts too (`dew.algebra.setting.target`)."""
 
 
 def interpreted_target() -> GpuTarget:
@@ -674,22 +674,19 @@ def device_generation() -> str:
 
     The generation is 'sm89' for a GPU of compute capability 8.9, 'v6e' for a
     TPU v6e, and the platform's name otherwise; within `assumed`, the one it
-    names. A call placed off the process's default backend (`placed_platform`),
-    as a host-layout run's on a GPU host's CPU, takes its platform's name, so
-    every choice keyed on the target follows it there; one placed on a GPU its
-    GPU's own, where the default backend is a GPU's too (XLA's CUDA backend or
-    Rime's plugin, which one process may hold both of), the GPU is Rime's
-    plugin's or one the process runs on (not `deviceless`), or an abstract mesh
-    states it.
+    names. A call placed off the process's default backend (`placed_platform`)
+    on another platform than a GPU's, as a host-layout run's on a GPU host's
+    CPU, takes its platform's name, so every choice keyed on the target follows
+    it there; one placed on a GPU its GPU's own, whatever the default: a GPU
+    the process runs on (XLA's CUDA backend or Rime's plugin, which one process
+    may hold both of), a compile-only one (`deviceless`: a step compiled ahead
+    on a CPU host) or an abstract mesh's.
     """
     import jax
     if (found := assumption()) is not None:
         return found.generation
-    platform, default = placed_platform(), jax.default_backend()
-    on_its_gpu = is_gpu(platform) and (is_gpu(default) or platform in RIME_PLATFORMS
-                                       or jax.sharding.get_abstract_mesh().abstract_device is not None
-                                       or not deviceless(placed_device()))
-    if platform != default and not on_its_gpu:
+    platform = placed_platform()
+    if platform != jax.default_backend() and not is_gpu(platform):
         return platform
     return _generation(placed_device())
 
@@ -877,7 +874,7 @@ def withdrawn(marks: tuple[tuple[_Routes, int], ...]) -> None:
 
 def reported(found: Sequence[Route]) -> None:
     """Report `found`, routes a trace's dispatches reported, again, each as its dispatch did (`published`): a
-    trace held and reused (`dew.algebra.fusion`'s regions, a decision cached by its key) reports the routes it
+    trace held and reused (a span's jit, a decision cached by its key) reports the routes it
     took where its program is written."""
     for each in found:
         published(each)

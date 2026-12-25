@@ -6,7 +6,6 @@ templates take their derived forms behind (`derived`). An extracted form's value
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import inspect
 import weakref
@@ -158,13 +157,6 @@ def is_array(atom) -> bool:
     return isinstance(atom.aval, ShapedArray)
 
 
-def of_arrays(equation: jcore.JaxprEqn) -> bool:
-    """Whether every value `equation` reads and makes is an array (`is_array`): an equation reading or
-    making a ref (a stateful read or write, a ref's making), a token or another abstract value is none of
-    the language's, and no walk of a program's values for a region or a stage crosses it."""
-    return all(map(is_array, (*equation.invars, *equation.outvars)))
-
-
 def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStruct:
     """An atom's array type (or the type itself) as an operand a program is traced at again, the one
     converter the algebra traces with. Its shape and dtype, its weak type with `weak`. Inside a manual mesh's
@@ -174,51 +166,15 @@ def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStr
     same on every device beside the body's varying values, which JAX's check of the body refused). Outside
     one, its sharding with `placed`, so a region read under an Explicit mesh traces as it was typed (a dot's
     batch axes sharded alike on both operands, where one input traced unsharded met a value the region
-    resharded; `meshed` sets that mesh); and none without, the fusion's proof's policy (`fusion._shapes`, a
-    program's windows), whose product regions replayed over sharded operands contract over the sharded
-    axis with no output sharding, which JAX refuses (a JEPA step on an explicit data axis, row 10691)."""
+    resharded); and none without (a program's windows), whose product regions replayed over sharded operands
+    contract over the sharded axis with no output sharding, which JAX refuses (a JEPA step on an explicit data
+    axis, row 10691)."""
     held = atom if isinstance(atom, ShapedArray) else aval(atom)
     if jax.sharding.get_abstract_mesh().manual_axes:
         return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=held.weak_type, sharding=held.sharding,
                                     manual_axis_type=held.mat)
     return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=weak and held.weak_type,
                                 sharding=held.sharding if placed else None)
-
-
-def meshes(atoms, *, unplaced: bool = False) -> set:
-    """The meshes the arrays among `atoms` are typed on (literals and values of no array type aside,
-    `is_array`): each naming axes, and with `unplaced` an unplaced value's too (the empty mesh, of none). The
-    one reading of a value's mesh the algebra's boundaries and its traces' meshes take (`one_mesh`,
-    `mesh_named`)."""
-    return {mesh for atom in atoms if not isinstance(atom, jcore.Literal) and is_array(atom)
-            and ((mesh := atom.aval.sharding.mesh).axis_names or unplaced)}
-
-
-def one_mesh(equation: jcore.JaxprEqn, *, unplaced: bool = False) -> bool:
-    """Whether every array `equation` reads and makes is typed on one mesh (`meshes`): an equation between
-    two (a reshard or a mesh cast between an Auto mesh and an Explicit one: a gathered loop's values made
-    Explicit, `sharding.explicit_over`, and placed back) is a boundary no region holds, whose replay binds
-    each of its stages under one context mesh. An unplaced value (a constant's, one made outside any mesh)
-    binds under every mesh, so it splits none; `unplaced` counts its empty mesh as one, the stricter rule
-    recognition takes for a value moved onto a mesh from none (`recognize._moved`)."""
-    return len(meshes((*equation.invars, *equation.outvars), unplaced=unplaced)) <= 1
-
-
-def mesh_named(atoms):
-    """The one mesh of axes `atoms`' types name (`meshes`), None where they name none; refused where they
-    name several."""
-    named = meshes(atoms)
-    if len(named) > 1:
-        raise Refused(f"a region's values typed under {len(named)} meshes")
-    return next(iter(named), None)
-
-
-def meshed(atoms) -> contextlib.AbstractContextManager:
-    """The mesh `atoms`' types name (`mesh_named`), set as the trace's while a program is traced again at
-    them (`typed`): the Explicit mesh a region's values were typed under, where the trace's own context
-    holds another (a pass run under an Auto mesh); no change where they name none."""
-    mesh = mesh_named(atoms)
-    return contextlib.nullcontext() if mesh is None else jax.sharding.use_abstract_mesh(mesh)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -309,9 +265,9 @@ def softmax_stopped(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     stopped (`jax.lax.stop_gradient`, past the layouts that shape it to the logits) as JAX computed it before
     its custom derivative (`exp(x - stop_gradient(max(x)))`, as programs write the safe softmax and Dew's
     reference path reads it), its stop an equation of its own: evaluated inline in its place
-    (`evaluated_inline`, `normal_form.canonical`), the call, a program's written-out softmax and a
-    declaration's are one normal form. The stop is none of the softmax's derivative (shifting every logit of a
-    row alike leaves the row's softmax as it is). None for any other equation."""
+    (`evaluated_inline`), the call, a program's written-out softmax and a declaration's are one form. The stop
+    is none of the softmax's derivative (shifting every logit of a row alike leaves the row's softmax as it
+    is). None for any other equation."""
     primal = softmax_primal(equation)
     if primal is None:
         return None
@@ -379,8 +335,7 @@ def evaluated_inline(jaxpr: jcore.Jaxpr, consts, values, *, given=None) -> list:
                 raise Refused("weighted moment walk requires weights proved zero or normal")
             return kind.law(*operands)
         if stated_operation(equation) is not None:
-            # A span stating the operation it computes, bound as itself: its values Dew's arithmetic, which
-            # the normal form reads as that operation (`normal_form.canonical`).
+            # A span stating the operation it computes, bound as itself: its values Dew's arithmetic.
             return programs.bound(equation, operands)
         if (called := softmax_stopped(equation) or programs.called(equation)) is not None:
             # A call's program (`dew.nn.programs.called`), its constants with it; JAX's softmax's as JAX

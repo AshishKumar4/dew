@@ -463,9 +463,6 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}
              if isinstance(remat, str) else remat)
     assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
-    # Its compile's probe holds the work of the lowering its pricing made: its trace's algebra passes.
-    settled = next(probe for probe in plan["probes"] if probe["fits"] and probe["split"] == 2)
-    assert settled["work"]["passes"] > 0, settled["work"]
 
 
 CONTEXT = "minimal_with_context_mixer_normed_delta_proj_scan_and_conv"

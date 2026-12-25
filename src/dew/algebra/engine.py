@@ -11,6 +11,7 @@ from collections.abc import Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
+import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import rime as _rime
@@ -323,6 +324,19 @@ def price_traced_fused_native(
         expected_roots=expected_roots,
     )
     return cost.Seconds(traced["work"], cost.fused(target), float(traced["cost"][0]["added"]))
+
+
+def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
+    """`closed` as XLA's fusion runs it on `target`: the equations its outputs read (`programs.pruned`: none
+    it leaves dead) as terms (`terms.region`) in their e-graph, extracted greedily at XLA's schedule
+    (`cost.fused`), each shared value priced once: its leaves' bytes read, its reductions and products each a
+    kernel, its elementwise and special-function work per element (`cost.work`), and one kernel at least, its
+    outputs' fusion, which an elementwise program's launch is (a producer formed whole before a GEMM). The
+    price of an XLA program a launch is weighed against (a fused GEMM's prologue sides, `fused_gemm.priced`);
+    its `Seconds`, whose work no rate of `target` prices its schedule tells (`Schedule.unpriced`)."""
+    found = price_fused_unsaturated(terms.region(programs.pruned(closed)), target)
+    launched = cost.Work(kernels=max(0.0, 1.0 - found.work.kernels))  # its outputs' fusion, at least one
+    return found + cost.Seconds(launched, found.schedule)
 
 
 def price_fused_unsaturated(

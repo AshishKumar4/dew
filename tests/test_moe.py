@@ -64,6 +64,31 @@ def test_a_decode_steps_router_reads_each_devices_tokens():
         assert not products(x.reshape(2, 8, 8)) and products(jnp.ones((2, 16, 8), jnp.float32))
 
 
+def test_a_router_placed_on_a_default_gpu_takes_that_gpus_reduction():
+    """A router's logits over a decode step's 8 tokens placed on a GPU by `jax.default_device` alone, no mesh
+    and no assumption, in a process whose default backend is a CPU: the placed compile-only A100 is their
+    target (`generation.device_generation`, the placed device's own), whose tensor cores issue mma.sync, so
+    the logits are their reduction, no product padded to a warp's rows (row 19844), where on the CPU they are
+    a product."""
+    from flax import linen as nn
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.moe import Router
+
+    router = Router(num_experts=4, in_features=8, top_k=2)
+    params = nn.unbox(router.init(jax.random.key(0), jnp.ones((8, 8), jnp.float32)))["params"]
+
+    def products() -> int:
+        traced = jax.make_jaxpr(lambda x: router.apply({"params": params}, x, method=Router.logits))(
+            jax.ShapeDtypeStruct((8, 8), jnp.float32))
+        return sum(eq.primitive.name == "dot_general" for eq in programs.equations(traced.jaxpr))
+
+    with jax.default_device(generation.compile_only_gpus("sm80")[0]):
+        assert generation.device_generation() == "sm80" and not products()
+    assert products()
+
+
 @pytest.mark.parametrize("product", ["router", "loop read"])
 def test_a_reduction_of_each_devices_tokens_compiles_over_two_gpus_moving_none(product):
     """A decode step's 16 tokens an Auto data axis splits over two GPUs, 8 a device, fewer than a warp's

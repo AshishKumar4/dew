@@ -24,7 +24,6 @@ import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache, newton_schulz
-from dew.algebra.program import traced_as
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
@@ -50,7 +49,7 @@ from dew.nn.kernels.options import (
     program_key,
 )
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.programs import calls_the_host
+from dew.nn.programs import calls_the_host, traced_as
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, spread_axes, spread_over, stacked_axes, stored_at

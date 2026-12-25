@@ -22,7 +22,6 @@ from dew import _facts
 from dew._cache import Carried, untraced
 from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record, scoped
-from dew.algebra.fusion import fit_analysis
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
 from dew.data.dataset import rows_of
 from dew.data.pipeline import DeviceStep
@@ -1526,11 +1525,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         shaped = self.at_base_rung(batch)
         resumed, self._resumed_rung = self._resumed_rung if shaped is None else shaped, None
         try:
-            # A fit's rungs lower alternatives of one trace: the algebra's binder-level analysis of it is
-            # shared among them while the search runs (`fusion.fit_analysis`), and released with it.
             recording = contextlib.nullcontext() if name is None else self.recording_pretrace()
-            with (stepping.traced_on(mesh, links) as schedule, held_objects(), fit_analysis(),
-                  recording, _facts.recording() as reads):
+            with (stepping.traced_on(mesh, links) as schedule, held_objects(), recording,
+                  _facts.recording() as reads):
                 planned, flops, plan, validation, keep = self._planned(
                     stepping, state, batch, mesh, schedule, resumed, trials, frontier, unplaced,
                     provisional or unplaced is not None, placed)

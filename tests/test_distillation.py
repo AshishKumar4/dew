@@ -997,7 +997,7 @@ def test_a_head_tiled_by_columns_distills_as_its_whole_logits_do(gate, tile):
 def test_a_teacher_row_of_a_nan_beside_a_large_logit_pulls_back_in_the_meaning_as_the_uniform_teacher():
     """A teacher whose rows each hold a NaN beside a logit of 100 teaches as the uniform teacher (the KL of a
     non-finite row): the tiled distillation's meaning (`_distill_tiled._distill_meaning`, the statement
-    `derivatives.bind` holds every order of and `dew.algebra.fusion` replays as the launch's reverse) pulls
+    `derivatives.bind` holds every order of) pulls
     back at unit temperature as the uniform teacher's KL written out (row 19818: the row's finite logits
     read at the uniform peak of 0 overflowed, and the reverse of the KL's discarded branch read them as
     NaN)."""

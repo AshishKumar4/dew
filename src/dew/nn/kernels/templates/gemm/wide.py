@@ -141,8 +141,7 @@ class Narrowed:
     (`hooks.Residualized`, as `Gated`'s), which its derivative reads in place of the product formed again in
     fp32: its parts' cotangents in the rounding's dtype, the reverse's products then the 16-bit call's
     (`gemm._rounded_accumulators`, `epilogue_vjp.passes_cotangent`), unless `returned`, which exposes it as
-    an ordinary output in the wide matrix's column order (a program's own value the algebra pass writes the
-    product of, read past the launch, `fusion._narrowed_call`)."""
+    an ordinary output in the wide matrix's column order (a program's own value, read past the launch)."""
 
     combine: Callable
     ways: int
