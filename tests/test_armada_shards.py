@@ -1797,6 +1797,27 @@ def _write_sleeper(script: Path, pid_file: Path, *, burn: float = 0.0) -> None:
     )
 
 
+def test_a_shards_task_runs_on_a_tree_of_its_own_with_the_bytecode_its_host_compiled(tmp_path):
+    """Each task of a bundle has a tree of its own of the commit, and there the bytecode its host compiled."""
+    import os
+    import subprocess
+
+    repo = tmp_path / "dew"
+    (repo / "tools/armada").mkdir(parents=True)
+    (repo / "tools/armada/ci.py").write_text(
+        "import os\nprint(os.getcwd(), *os.listdir('src/__pycache__'))\n")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "a tree"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *command], cwd=repo, check=True)
+    (repo / "src/__pycache__").mkdir(parents=True)
+    (repo / "src/__pycache__/a.pyc").touch()
+    ran = load("shard_task", "tools/armada").run_shard(
+        base_repo=repo, input_sha="HEAD", shard_id=3, mainline="", runner_tmp=tmp_path / "temp", workers=2,
+        cpu_class="c", base_env=dict(os.environ),
+        tasks=[{"idx": idx, "name": "a", "python": "3.12", "tests": "tests/test_a.py"} for idx in range(2)])
+    trees, compiled = zip(*(ran[idx]["tail"].split() for idx in "01"), strict=True)
+    assert compiled == ("a.pyc", "a.pyc") and len({*trees, str(repo)}) == 3
+
+
 def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept(tmp_path):
     """A GitHub shard runs its tasks as tools/armada/shard_task.py runs each: a finished task keeps its exit,
     output, and CPU; a SIGKILL-terminated task preserves negative signal exit `-9` for OOM receipt detection;
