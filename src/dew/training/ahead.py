@@ -1371,11 +1371,12 @@ def host_kind(devices: Sequence) -> str:
 
 
 def held_kind(devices: Sequence) -> str | None:
-    """The kind every GPU of `devices` states (`device_kind`), None where they are not all GPUs of one kind:
-    what a build that pins a kind is held to on each device it runs on (`BuildTarget.device_kind`), a list
-    of an H100 and an H200, both of 132 multiprocessors, pinning none (row 13276)."""
-    kinds = {device.device_kind for device in devices if device.platform == "gpu"}
-    gpus = all(device.platform == "gpu" for device in devices)
+    """The kind every GPU of `devices` states (`device_kind`), None where they are not all GPUs of one kind,
+    XLA's or Rime's plugin's (`is_gpu`): what a build that pins a kind is held to on each device it runs on
+    (`BuildTarget.device_kind`), a list of an H100 and an H200, both of 132 multiprocessors, pinning none
+    (row 13276)."""
+    kinds = {device.device_kind for device in devices}
+    gpus = all(is_gpu(device.platform) for device in devices)
     return next(iter(kinds)) if gpus and len(kinds) == 1 else None
 
 

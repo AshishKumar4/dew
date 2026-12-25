@@ -181,6 +181,29 @@ def test_a_capture_that_holds_less_than_its_run_says_why():
         assert len(held_back(Path("absent"), {"backend": backend, "device_kinds": ["H100"]})) == 1, backend
 
 
+def test_a_gpu_capture_under_either_client_says_when_its_ops_hold_none_of_its_device_time(tmp_path):
+    """A GPU capture whose hlo_stats files its device time under whole modules alone says so under Rime's PJRT
+    plugin (`rime_cuda`) as under XLA's client, the command buffers XLA's flag turns off named for XLA's
+    alone (row 20289); a CPU's says nothing, nor one that attributes time to an op."""
+    from dew.telemetry.profile import COMMAND_BUFFERS, UNKNOWN_ATTRIBUTION, op_attribution
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+
+    def stated(*ops, column="hlo_op_name"):
+        rows = [{"c": [{"v": op}]} for op in ops]
+        (reports / "hlo_stats.json").write_text(json.dumps([{"cols": [{"id": column}], "rows": rows}]))
+
+    stated("XlaModule:jit_step")
+    assert op_attribution(reports, "gpu") == COMMAND_BUFFERS
+    assert op_attribution(reports, "rime_cuda") not in (None, COMMAND_BUFFERS)
+    assert op_attribution(reports, "cpu") is None
+    stated("XlaModule:jit_step", "fusion.3")
+    assert op_attribution(reports, "rime_cuda") is None
+    stated("fusion.3", column="op_name")
+    assert op_attribution(reports, "rime_cuda") == UNKNOWN_ATTRIBUTION
+
+
 def a_gpu_window_past_cuptis_cap_reports_no_device_figure_its_kernels_cannot_establish(tmp_path):
     """A window whose kernels pass CUPTI's activity cap keeps only the events before it: its capture is
     partial, the cap its reason, and the report gives no device figure the surviving kernels cannot

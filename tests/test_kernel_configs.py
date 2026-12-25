@@ -757,6 +757,10 @@ def test_a_build_pinned_to_a_kind_loads_on_no_list_mixing_kinds_in_either_order(
 
     h100, h200 = Gpu("NVIDIA H100 80GB HBM3"), Gpu("NVIDIA H200")
     assert held_kind([h100, h100]) == host_kind([h100, h100]) == h100.device_kind
+    # Rime's PJRT plugin's GPUs state their kind as XLA's do (row 20289's sweep).
+    planned = Gpu(h100.device_kind, "rime_cuda")
+    assert held_kind([planned, planned]) == h100.device_kind
+    assert held_kind([planned, Gpu("cpu", "cpu")]) is None
     pinned = BuildTarget.built(built_target("sm90", device_kind=h100.device_kind), 2,
                                device_kind=h100.device_kind)
     canonical = BuildTarget.built(built_target("sm90"), 2)
