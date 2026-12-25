@@ -10,14 +10,19 @@ softmax and the system within their own tokens."""
 
 from __future__ import annotations
 
+import functools
+
 import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 
+from dew._rime import composites
 from dew.nn import attention_rime
 from dew.nn.attention_masks import KeySpans, dense, spans
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import with_documents
+from dew.nn.kernels import generation
+from dew.nn.kernels.selection import Refusal
 from dew.nn.precision import EXACT_FLOAT32, at_least_fp32, float32_einsum
 
 CHUNK = 64
@@ -50,7 +55,7 @@ def causal_masks(length: int, starts):
 
 
 def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK):
-    """DeltaFormer's attention on Rime's launch (`attention_rime.attend`), `query`, `key` and
+    """DeltaFormer's attention on Rime's launch where its planner takes it (`_attend`), `query`, `key` and
     `value` `[B, T, H, D]`, `beta` `[B, T, H]` (ones where None), `starts` `[B, T]` each packed document's
     first token: its corrected values a `chunk` of tokens a step (`_corrected`), then the causal attention
     over them, every operand of both in at least fp32 (a corrected value rounded to a 16-bit operand's dtype
@@ -77,8 +82,32 @@ def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK
     causal = (spans(length, length, batch, causal=True) if starts is None else
               KeySpans(first, jnp.broadcast_to(tokens + 1, first.shape), None, None, keys=length,
                        reached=(-1, 0)))
-    out, _ = attention_rime.attend(q[:, :length], k[:, :length], corrected, causal, scale=scale, rounded=True)
+    out, _ = _attend(q[:, :length], k[:, :length], corrected, causal, scale=scale, rounded=True)
     return out.astype(dtype)
+
+
+def _attend(query, key, value, seen: KeySpans, **options) -> tuple[jax.Array, jax.Array]:
+    """`attention_rime.attend` of DeltaFormer's attention: on Rime's launches where Rime's planner takes them
+    at these operands, forward and reverse, else their meaning walked in XLA both ways (`composites.meaning`,
+    the attention's `blockwise` route), the route it takes reported either way (`generation.route`): an fp32
+    prefill's reverse, every DeltaFormer call's, Rime's attention declines on every GPU."""
+    from dew.nn.programs import meshless
+
+    launch = functools.partial(attention_rime.attend, **options)
+
+    def step(query, key, value, seen):
+        out, pull = jax.vjp(lambda *operands: launch(*operands, seen), query, key, value)
+        return out, pull(out)
+
+    # Asked of the launches traced on no mesh, as a device runs them (`attention_rime`'s planner's question).
+    with meshless():
+        reason = composites.declined_here(step, query, key, value, seen)
+    generation.route(generation.Choice.ATTENTION, kernel='rime' if reason is None else 'blockwise',
+                     preferred='rime', refusal=None if reason is None else Refusal('plan', reason))
+    if reason is None:
+        return launch(query, key, value, seen)
+    with composites.meaning():
+        return launch(query, key, value, seen)
 
 
 def _corrected(q, k, v, beta, first, *, chunk: int, scale: float):
@@ -172,7 +201,7 @@ def _rows_step(q_c, k, v_c, beta_c, first_c, corrected, place, *, scale: float):
     k_c = jax.lax.dynamic_slice_in_dim(k, place, chunk, axis=1)
     # The earlier tokens of each row's document: its first token's to the step's first.
     earlier = KeySpans(first_c, jnp.full_like(first_c, place), None, None, keys=k.shape[1])
-    read, lse = attention_rime.attend(q_c, k, corrected, earlier, scale=scale)
+    read, lse = _attend(q_c, k, corrected, earlier, scale=scale)
     own = jnp.einsum('bqhd,bkhd->bhqk', q_c, k_c) * scale
     places = place + jnp.arange(chunk)
     # A step's own pairs: each token's earlier ones of its document.
