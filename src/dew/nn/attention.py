@@ -26,6 +26,7 @@ from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from dew import _cache, _facts
+from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -35,6 +36,8 @@ from dew.nn.residuals import Residual, coalesced_context
 from .attention_kernels import (
     ATTENTION,
     DECODE,
+    RIME_ATTENDED,
+    RIME_NAMES,
     SPLASH_LANES,
     TPU_BACKEND,
     VALUE_BLOCK,
@@ -127,8 +130,8 @@ pallas splash kernel, with the older pallas flash kernel behind it for the
 calls splash's mask descriptor cannot carry.
 'rime' is Rime's attention (`attention_rime.attend`): the call's visibility as spans, its bias in one of
 Rime's forms, a softcap, sinks and dropout, on Rime's native launch on a GPU and its meaning in XLA
-elsewhere, which walks the keys a block at a time. 'auto' takes it on every GPU, where the call's declared
-route does not take it (`attention_kernels._attention_preferred`, `DECLARED`). 'flash_inference' and
+elsewhere, which walks the keys a block at a time. 'auto' takes it on every GPU where its plan admits the
+call's launches (`attention_kernels._attention_preferred`, `RIME_SUPPORTS`). 'flash_inference' and
 'cudnn_inference' run FlashAttention's or cuDNN's forward for a call no derivative is taken of and Rime's
 for one differentiated (`attention_kernels.primal_alone`): every kernel the attention selector holds is
 named here, so a run naming any of them (`dew.kernels.use(attention="flash_inference")`) traces.
@@ -467,6 +470,73 @@ def fp32_products(query, precision) -> bool:
     return jnp.dtype(query.dtype) == jnp.float32 and declares_fp32_products(effective_precision(precision))
 
 
+def _planned_by_its_caller(sm: str) -> None:
+    """The planner's verdict on a call whose caller plans the launches it runs itself (`attention_case`'s
+    `planned`): none of its own to ask."""
+    del sm
+
+
+def _kernel_bias(bias, keys: int, resolved: str):
+    """The bias the call's kernel (`resolved`) takes, one rule for its dispatch and Rime's planner probe
+    (`_rime_declined`): Rime's launch a route's as its band and any other as it is, outside a forward-mode
+    block; every other kernel, and Rime's within one, its dense form (`dense_bias`)."""
+    if resolved != 'rime' or _cache.FORWARD_MODE_ATTENTION.value:
+        return dense_bias(bias, keys)
+    return bias.band() if isinstance(bias, RouteBias) else bias
+
+
+def _hooked_output(output_hook: Hook | None, fill) -> bool:
+    """Whether the call's kernel takes its output hook, one rule for its dispatch and Rime's planner probe
+    (`_rime_declined`): a declared entrywise one (`hooks.declared_entrywise`, a model's gate), on a call of no
+    fill outside a forward-mode block."""
+    from .kernels.templates.hooks import declared_entrywise
+
+    return (output_hook is not None and fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+            and declared_entrywise(output_hook.fn))
+
+
+def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dropout: bool, filled: bool,
+                   in_key: bool, prologues, output_hook: Hook | None,
+                   **operands) -> Callable[[str], str | None]:
+    """Why Rime's planner on a target declines a call's own launches (`composites.declined`), asked once a
+    target: `rime_attention` of its operands as its dispatch hands Rime's route them (its prologues kept
+    for the launch, `_prologues_kept`; a route bias as its band; the output hook the dispatch hands the
+    launch, whose gate it takes; a fill's statics and a dropping call's at an abstract seed and its places),
+    forward and, for operands of one batch, reverse, traced abstractly in the call's own mesh context, so
+    that each device's launches are planned at its shard's shapes and its target's facts. None where the
+    planner takes every one."""
+    from dew._rime import composites
+
+    fill = 0.0 if filled else None
+    output = output_hook if _hooked_output(output_hook, fill) else None
+    launched_bias = _kernel_bias(bias, key.shape[-3], 'rime')
+    seed = jax.ShapeDtypeStruct((2,), jnp.uint32) if dropout else None
+
+    def step(query, key, value, seed):
+        query, key, kept, keyed = _prologues_kept(query, key, prologues, 'rime', causal=causal, fill=fill,
+                                                  in_key=in_key)
+
+        def attended(query, key, value):
+            return rime_attention(query, key, value, causal, sliding_window, bias=launched_bias, fill=fill,
+                                  in_key=keyed, prologues=kept, output=output,
+                                  dropout_rate=0.5 if dropout else 0.0, dropout_seed=seed, **operands)
+
+        if jnp.shape(query)[:-3] != jnp.shape(key)[:-3]:
+            # Queries reading keys of other rows (a server's rows over a pool's) are a forward alone: the
+            # launch's reverse takes operands of one batch.
+            return attended(query, key, value)
+        out, pull = jax.vjp(attended, query, key, value)
+        return out, pull(out)
+
+    @functools.cache
+    def declined(sm: str) -> str | None:
+        # A probe of the launches, whose own decisions (a prologue's norm) no caller runs: kept private.
+        with generation.routes(alone=True):
+            return composites.declined(sm, step, query, key, value, seed)
+
+    return declined
+
+
 def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, softcap, segment_ids,
                    lengths, starts, block_groups=None, image_groups=None, key_valid=None, key_runs=None,
                    places=None, query_slots=None, dropout_rate=0.0, dropout_seed=None,
@@ -558,7 +628,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                                        dropout=dropping, sinks=sinks, softcap=softcap,
                                        value_dim=value.shape[-1] if keyed else None, gate=launched_gate,
                                        precision="highest" if fp32_products(query, precision) else "default",
-                                       **fused)
+                                       rounded=gate is None or launched_gate is not None, **fused)
         if gate is not None and launched_gate is None:
             out = output_hooked_rows(out, gate.fn, gate.sides)
         return out.astype(value.dtype)
@@ -1350,6 +1420,15 @@ def _read_nothing(out: jax.Array, live: jax.Array | None) -> jax.Array:
     return out if live is None else jnp.where(live, out, jnp.zeros((), out.dtype))
 
 
+def _fill_weighed(ran: Callable[..., jax.Array], fill: float, query, key,
+                  facts: dict) -> Callable[[], jax.Array]:
+    """The arm that weighs a call's `fill` itself: Rime's attention where it takes the call (its `fill`), or
+    its meaning blockwise does (`BLOCKWISE`), else the reference."""
+    case = attention_case(query, key, named='rime', **facts)
+    refused = all(ATTENTION.kernel(name).refused(case) for name in RIME_ATTENDED)
+    return functools.partial(ran, 'reference' if refused else 'rime', fill)
+
+
 def _filled(ran: Callable[[], jax.Array], filled: Callable[[], jax.Array], fill: float, live, query, key,
             value, *, bias, sinks, softcap, precision, dropping: bool) -> jax.Array:
     """A call's output where every key a row may not see has the logit `fill` (`mask_fill`), exactly the
@@ -1520,7 +1599,7 @@ def _named_context(out, route: Route, output_hook, dropout_seed, mask_fill, quan
     runs as its own attention, not a quantized model's (`quantized`, `quantized_rule`:
     `attention_quantized.attend`, whose forward keeps no `ATTENTION_KEPT`, its context the rung's to save or
     offload as named, row 19290)."""
-    attended = route.kernel == 'rime' and route.choice is not generation.Choice.DECODE
+    attended = route.kernel in RIME_ATTENDED and route.choice is not generation.Choice.DECODE
     coalesced = (attended and not quantized and output_hook is None and dropout_seed is None
                  and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
                  and coalesced_context())
@@ -1539,9 +1618,9 @@ def _regrouped(query, key, route: Route | None, implementation: str, facts: dict
             or any(facts[name] is not None for name in hidden)):
         return False
     if route is not None:
-        return route.kernel != 'rime'
+        return route.kernel not in RIME_ATTENDED
     return implementation not in ('auto', 'rime') or resolve_implementation(
-        implementation, query, key, published=False, **facts).kernel != 'rime'
+        implementation, query, key, published=False, **facts).kernel not in RIME_ATTENDED
 
 
 def attention_kernel(query, key, value, dtype=None, precision=None,
@@ -1581,8 +1660,10 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
              "key_value_seq_lengths": lengths, "key_value_seq_starts": starts, "block_groups": block_groups,
              "image_groups": image_groups, "key_valid": key_valid, "key_runs": key_runs, "places": places,
-             "query_slots": query_slots, "dropout": dropout_seed is not None, "wide_logits": wide_logits,
-             "value": value, "filled": mask_fill is not None, "in_key": in_key}
+             "query_slots": query_slots, "dropout": dropout_seed is not None,
+             "dropout_places": dropout_places, "wide_logits": wide_logits,
+             "value": value, "filled": mask_fill is not None, "in_key": in_key, "prologues": prologues,
+             "output_hook": output_hook}
     if _regrouped(query, key, route, implementation, facts):
         query, key, prologues, in_key = _prologues_kept(query, key, prologues, keep=False, in_key=in_key)
         # The grouped call carries key lengths and starts alone, so a call masking its keys otherwise
@@ -1606,11 +1687,12 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     if deciding is not None:
         deciding.append(route)
         return varying_like(jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype), query, key, value)
-    resolved = route.kernel
+    # A call Rime's planner declines whose scores would not fit whole runs as Rime's route runs it
+    # (`attention_kernels.BLOCKWISE`), XLA walking each declined launch's composite.
+    resolved = 'rime' if route.kernel in RIME_ATTENDED else route.kernel
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
-    bias = (dense_bias(bias, key.shape[-3]) if resolved != 'rime' or _cache.FORWARD_MODE_ATTENTION.value
-            else bias.band() if isinstance(bias, RouteBias) else bias)
+    bias = _kernel_bias(bias, key.shape[-3], resolved)
     call = functools.partial(
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
@@ -1631,12 +1713,9 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
         places=places, query_slots=query_slots)
 
-    # A declared entrywise output hook (a model's gate, `hooks.declared_entrywise`) every arm takes;
-    # any other the call's output takes past it all (`_Arms`).
-    from .kernels.templates.hooks import declared_entrywise
-
-    hooked = (output_hook is not None and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
-              and declared_entrywise(output_hook.fn))
+    # A declared entrywise output hook (a model's gate) every arm takes; any other the call's output takes
+    # past it all (`_Arms`).
+    hooked = _hooked_output(output_hook, mask_fill)
     sides, hook_of = holes(output_hook if hooked else None, lambda _: True)
     kept, prologues_of = holes(prologues, lambda _: True)
     alive, live_of = holes(live, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
@@ -1651,12 +1730,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     elif resolved == 'reference':
         out = ran(fill=mask_fill)
     else:
-        # Rime's attention weighs the fill itself where it takes the call (its `fill`), else the
-        # reference.
-        on_rime = ATTENTION.kernel('rime').refused(attention_case(query, key, named='rime',
-                                                                        **facts))
-        filled = functools.partial(ran, 'reference' if on_rime else 'rime', mask_fill)
-        out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
+        weighed = _fill_weighed(ran, mask_fill, query, key, facts)
+        out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                       softcap=softcap, precision=precision, dropping=dropout_seed is not None)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
     return _named_context(out, route, output_hook, dropout_seed, mask_fill,
@@ -2026,12 +2101,19 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
                    sinks=None, causal=False, sliding_window=None, mask=None, bias=None, segment_ids=None,
                    max_segments=None, key_value_seq_lengths=None, key_value_seq_starts=None,
                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
-                   query_slots=None, dropout: bool = False, wide_logits: bool = False,
-                   named: str = 'auto', filled: bool = False, in_key: bool = False) -> AttentionCase:
+                   query_slots=None, dropout: bool = False, dropout_places=None, wide_logits: bool = False,
+                   named: str = 'auto', filled: bool = False, in_key: bool = False,
+                   prologues: tuple[Hook | None, Hook | None] | None = None, output_hook: Hook | None = None,
+                   planned: bool = True) -> AttentionCase:
     """The `AttentionCase` of a call `scaled_dot_product_attention` takes under the `named`
     `AttentionImpl`, which decides whether splash might run it; its values `value`'s width, a key's where
     the call names none (values as wide as keys), read as the keys' leading columns where `in_key`
-    (`KeyColumns`)."""
+    (`KeyColumns`). On a GPU Rime targets, under a name Rime's launch may take, Rime's planner is asked,
+    when a selector asks its plan, of the very launches the call's dispatch makes of its operands,
+    `prologues` and `output_hook` (`AttentionCase.declined`, `_rime_declined`): a quantized model's launch,
+    or the attention launch; unless `planned` is False, a call whose caller plans the launches it runs
+    itself (a work list's, `KVStore.attends_rows`), or runs none of Rime's (a masked call's), whose case
+    asks Rime's planner nothing (`_planned_by_its_caller`)."""
     cross = isinstance(segment_ids, CrossDocuments)
     q_len, kv_len = query.shape[-3], key.shape[-3]
     laid = (None if bias is None else bias.shape if isinstance(bias, SeparableBias | RouteBias)
@@ -2069,6 +2151,18 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
+    if not planned:
+        case = dataclasses.replace(case, declined=_planned_by_its_caller)
+    elif named in RIME_NAMES and target_sm() is not None:
+        # Traced only where a selector asks Rime's plan of it (attention's Rime kernels, a quantized model's
+        # decode step), never a decode step's own planner (`attention_kernels._rime_decode_planned`).
+        case = dataclasses.replace(case, declined=_rime_declined(
+            query, key, key if value is None else value, causal=bool(causal), sliding_window=sliding_window,
+            bias=bias, dropout=dropout, filled=filled, in_key=in_key, prologues=prologues,
+            output_hook=output_hook, sinks=sinks, softcap=softcap,
+            segment_ids=segment_ids, lengths=key_value_seq_lengths, starts=key_value_seq_starts,
+            block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+            places=places, query_slots=query_slots, dropout_places=dropout_places, precision=precision))
     # Splash's descriptor reads a concrete mask on the host, so it is built only where splash may run,
     # under a name that may choose it on a TPU (`TPU_BACKEND`); its tiling and every other requirement
     # read the case (`TPU_SUPPORTS`).
@@ -2084,8 +2178,10 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
                            max_segments=None,
                            key_value_seq_lengths=None, key_value_seq_starts=None, block_groups=None,
                            image_groups=None, key_valid=None, key_runs=None, places=None, query_slots=None,
-                           dropout: bool = False, wide_logits: bool = False, filled: bool = False,
-                           in_key: bool = False, published: bool = True) -> Route:
+                           dropout: bool = False, dropout_places=None, wide_logits: bool = False,
+                           filled: bool = False,
+                           in_key: bool = False, prologues: tuple[Hook | None, Hook | None] | None = None,
+                           output_hook: Hook | None = None, published: bool = True) -> Route:
     """The route an `AttentionImpl` takes for this call (`Route.kernel`, `Route.forced` what forced it),
     as the attention selector
     reports it (`select`, over `attention_case`): 'auto' takes the kernel the target's row measured
@@ -2095,7 +2191,9 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
     there as jax.nn's own lowering of a decode step, unless `generation.chosen(decode='xla')` names the
     folded attention. A kernel this host cannot lower for an assumed GPU raises (`selection.Unlowerable`).
     Unless `published`, the route is reported nowhere (`selection.decided`): a call's decision read ahead
-    of its dispatch (`dispatched_route`), which its dispatch then runs and reports."""
+    of its dispatch (`dispatched_route`), which its dispatch then runs and reports. Its `prologues` and
+    `output_hook`, those its dispatch hands Rime's launch, are what Rime's planner is asked of
+    (`attention_case`)."""
     attention_implementation(implementation)
     case = attention_case(query, key, value=value, dtype=dtype, precision=precision,
                           force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
@@ -2104,8 +2202,9 @@ def resolve_implementation(implementation: AttentionImpl, query, key, *, value=N
                           key_value_seq_lengths=key_value_seq_lengths,
                           key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
-                          query_slots=query_slots, dropout=dropout, wide_logits=wide_logits,
-                          named=implementation, filled=filled, in_key=in_key)
+                          query_slots=query_slots, dropout=dropout, dropout_places=dropout_places,
+                          wide_logits=wide_logits, named=implementation, filled=filled, in_key=in_key,
+                          prologues=prologues, output_hook=output_hook)
     chosen = select if published else decided
     if not (decodes(case) and implementation in ('auto', 'cudnn', 'xla')):
         return chosen(ATTENTION, case, None if implementation == 'auto' else implementation)
@@ -2207,6 +2306,7 @@ def _masked_kernel(implementation: AttentionImpl, named: str | None, query, key,
     case = dataclasses.replace(
         attention_case(query, key, dtype=dtype, precision=precision,
                        force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap,
-                       sinks=True if sinks else None, wide_logits=wide_logits, named=implementation),
+                       sinks=True if sinks else None, wide_logits=wide_logits, named=implementation,
+                       planned=False),
         **form)
     return attention_implementation(selected(ATTENTION, case, named, preference=preference).name)

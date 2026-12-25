@@ -17,6 +17,8 @@ import rime as _rime
 from jax import lax
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew import _cache
+
 if TYPE_CHECKING:
     from rime._rime import XlaCompositePlanDict
 
@@ -49,8 +51,11 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
     raise TypeError(f"Unsupported Rime composite attribute type: {type(value).__name__}")
 
 
-_PLANNING: contextvars.ContextVar[tuple[str, list[tuple[str, str | None]]] | None] = contextvars.ContextVar(
-    "rime_planning", default=None)
+_PLANNING: contextvars.ContextVar[tuple[str, list[tuple[str, str | None]]] | None] = _cache.unheld_while(
+    contextvars.ContextVar("rime_planning", default=None))
+"""A planner's target and the verdicts each composite traced within it adds (`planned`): no marked span is
+held or taken from the held ones while it is set, so every launch a planned call makes is traced, and
+asked."""
 
 
 @contextlib.contextmanager

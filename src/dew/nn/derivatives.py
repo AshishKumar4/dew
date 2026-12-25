@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import contextvars
 import copy
 import dataclasses
 import functools
@@ -1471,7 +1470,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import refusals
 
-    if refusals.launch_tracing() or any(variable.get() is not None for variable in _UNHELD_WHILE):
+    if refusals.launch_tracing() or any(variable.get() is not None for variable in _cache.UNHELD):
         # Within a launch's trace (a Mosaic kernel's body): the launch's own, which its held trace holds
         # (`tuning.lowered_once`); keyed here, its pending launch would miss at every launch and pin its
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
@@ -1533,20 +1532,6 @@ _HELD_PULLBACKS: weakref.WeakSet[Callable] = weakref.WeakSet()
 """The linearized programs of JAX's pullbacks a held span's outputs hold (`_HeldSpan.structure`, its first
 trace's): the ones a later call taking that span holds alike, so a span over one is keyed by it
 (`_span_key`). One no held span holds is its own trace's, which no later call's key holds."""
-
-
-_UNHELD_WHILE: list[contextvars.ContextVar] = []
-"""The contexts within which no marked span is held (`unheld_while`)."""
-
-
-def unheld_while(variable: contextvars.ContextVar) -> contextvars.ContextVar:
-    """`variable`, a context a trace reads that no trace's key states (`dew._cache.untraced`), registered so
-    that no marked span traced while it holds a value is held or taken from `_SPANS` (`_span_key`): a span
-    held there would carry what the context made it trace into every later trace of the same key, the
-    context set or not, a span enclosing one that reads it among them, whose key states only its own kind
-    (`dew.nn.in_backward`'s plan and gates, row 12980's review)."""
-    _UNHELD_WHILE.append(variable)
-    return variable
 
 
 def marked[Result](kind: Kind, function: Callable[..., Result], *,

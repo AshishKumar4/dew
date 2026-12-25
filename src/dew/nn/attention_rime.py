@@ -90,6 +90,9 @@ class Statics(NamedTuple):
     """The keys left and right of its own a query reaches beside its spans (`KeySpans.reached`: its static
     causality and window, which its static mask, full over spans, does not state), its launches' stated
     work's bound."""
+    rounded: bool = False
+    """Whether its caller rounds its output to the queries' dtype as the call returns it, nothing between
+    (`attend`'s `rounded`)."""
 
 
 class Parts(NamedTuple):
@@ -158,7 +161,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
            gate: composites.Gate | None = None, prologue: composites.Prologue | None = None,
            key_angles: tuple[jax.Array, jax.Array] | None = None,
            key_rope: tuple[str, str] = ("half", "leading"),
-           precision: str = "default") -> tuple[jax.Array, jax.Array]:
+           precision: str = "default", rounded: bool = False) -> tuple[jax.Array, jax.Array]:
     """A call on Rime's launch over bshd `[B, S, H, D]` operands (`value` None where the values are the
     keys' leading `value_dim` columns): its f32 output `[B, Q, H, Dv]` and its softmax's natural log-sum-exp
     `[B, H, Q]`, each differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
@@ -167,7 +170,9 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     `prologue` (QK-norm, RoPE) and the output its `gate` in the launch; the keys arrive normed, are rotated at
     `key_angles` (`key_rope`'s pairing and span) before it, and their gradient is rotated back in it. Its
     products at `precision` ("highest" for an fp32 call declaring IEEE fp32's, `attention_kernels`'
-    `fp32_products`), forward and backward."""
+    `fp32_products`), forward and backward. `rounded` where its caller rounds the output to the queries' dtype
+    as it returns it, nothing between (`dew.nn.attention.rime_attention`'s cast), so its cotangent reaches the
+    launch in that dtype, which a 16-bit call's launches take."""
     mask, held = rime_spans(spans)
     statics = Statics(mask, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
                       None if bias is None else bias.form, value_dim, spans.excluded,
@@ -176,7 +181,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
                       None if key_angles is None else key_rope, generation.numerics().forms == "accurate",
-                      precision, spans.reads, spans.reached)
+                      precision, spans.reads, spans.reached, rounded)
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -281,11 +286,12 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
     dout, dlse = cotangents
-    # The output's cotangent in the call's dtype, as the launches take it (their dO): a 16-bit call's
-    # reaches the launch's f32 output through the call's cast to its dtype (`rime_attention`'s). A gated
-    # call's stays f32: its pullback through the gate (`dO_eff`, in `dout`'s dtype) would round past check 1
-    # in a 16-bit one, so Rime's plan admits its reverse only where its launches take an f32 dO.
-    if statics.gate is None:
+    # The output's cotangent in the call's dtype, as the launches take it (their dO), where it reaches the
+    # launch's f32 output through the caller's cast to that dtype alone (`Statics.rounded`), so the cast
+    # rounds nothing. Any other stays f32: a gated call's pullback through the gate (`dO_eff`, in `dout`'s
+    # dtype) and one through a hook or arithmetic after the launch would round past check 1 in a 16-bit
+    # one, so Rime's plan admits its reverse only where its launches take an f32 dO.
+    if statics.gate is None and statics.rounded:
         dout = dout.astype(prologued.dtype)
     given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),

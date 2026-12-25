@@ -2,6 +2,7 @@
 
 
 import dataclasses
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -235,14 +236,102 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
 def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     """A call a CPU process places on a compile-only GPU (`jax.default_device`: a step compiled ahead on a CPU
     host) chooses its attention's kernels for that GPU, the one it lowers for (`attention_kernels.chosen_for`,
-    `generation.lowering_generation`): its declared cell (`AttentionCase.cell`) and cuDNN's widest head."""
-    from dew.nn.attention import attention_case
-
+    `generation.lowering_generation`): Rime's launch, its planner asked for that GPU, and cuDNN's widest
+    head."""
     query = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]):
         assert attention_kernels.chosen_for() == generation.lowering_generation() == "sm90"
-        assert attention_case(query, query).cell[0] == "sm90"
+        assert attention.resolve_implementation("auto", query, query, published=False).kernel == "rime"
         assert attention_kernels.cudnn_max_head_dim() == 256
+
+
+def _routed(implementation: str, query, key, **facts) -> str:
+    """The kernel a call's route takes (`attention.resolve_implementation`, reported nowhere), or the one a
+    host without that kernel's library refuses to lower for the assumed GPU (`selection.Unlowerable`)."""
+    from dew.nn.kernels.selection import Unlowerable
+
+    try:
+        return attention.resolve_implementation(implementation, query, key, published=False, **facts).kernel
+    except Unlowerable as refused:
+        return refused.kernel
+
+
+@pytest.mark.parametrize(("target", "dtype", "rows", "queries", "width"), [
+    ("sm90", jnp.bfloat16, 4, 1024, 128), ("sm100", jnp.bfloat16, 8, 2048, 128),
+    ("sm80", jnp.bfloat16, 4, 1024, 64), ("sm90", jnp.float32, 4, 1, 128),
+], ids=["h100 bf16", "b200 bf16", "a100 bf16", "h100 decode"])
+def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(target, dtype, rows,
+                                                                                        queries, width):
+    """Row 20185: at shapes the retired templates' receipts sent to a reference (an H100's bf16 calls to
+    FlashAttention-3, its fp32 decode steps to xla, a B200's bf16 grid to cuDNN, an A100's to
+    FlashAttention-2), 32 query heads over 8, causal (a decode step over 4096 keys of its lengths), traced
+    for that GPU, 'auto' takes Rime's launch, its planner asked of the call's own launches: those receipts
+    timed the template Rime replaced, not Rime."""
+    query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
+    keys = 4096 if queries == 1 else queries
+    key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
+    facts = ({"key_value_seq_lengths": jax.ShapeDtypeStruct((rows,), jnp.int32)} if queries == 1
+             else {"causal": True})
+    with generation.assumed(target):
+        assert _routed("auto", query, key, **facts) == "rime"
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
+    """A causal bf16 attention's training step under 'auto' (32 query heads over 8, 128 wide), traced for an
+    H100 and a B200: its forward, its delta and its backward are each a `rime.attention` launch Rime's
+    planner takes (`composites.planned`), none declined for XLA to inline in its place; its output's
+    cotangent reaches the delta and the backward in the call's dtype, as their dO is (an f32 one had every
+    16-bit call's backward declined)."""
+    from dew._rime import rows_dispatch
+    from dew._rime.composites import common
+
+    query = jax.ShapeDtypeStruct((2, 512, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 512, 8, 128), jnp.bfloat16)
+
+    def step(query, key, value):
+        out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True),
+                            query, key, value)
+        return pull(out)
+
+    with generation.assumed(target):
+        sm = rows_dispatch.target_sm()
+        assert sm is not None
+        with common.planned(sm) as verdicts:
+            jax.eval_shape(step, query, key, key)
+    assert [verdict for name, verdict in verdicts if name == "rime.attention"] == [None] * 3, verdicts
+
+
+def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_call_is_routed():
+    """Row 20183: the attention selector asks Rime's planner of the call's own launches, forward and reverse,
+    at the target's own facts (`AttentionCase.declined`, `rows_dispatch.target_facts`), never a launch
+    shape's at its catalog part's: on an H100 stated with 4 KiB of shared memory a block, which no launch's
+    tiles of 128-wide heads fit, 'auto' routes a causal bf16 call past Rime's launch and a call naming
+    Rime's is refused with the planner's reason (`KernelRefused`, its `plan`), where the catalog H100's
+    launches take it; a launch the planner declines is XLA's inlining of its decomposition only where the
+    call's whole scores fit no GPU's memory, its route saying so (`blockwise`)."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.targets import GpuTarget
+
+    query = jax.ShapeDtypeStruct((2, 256, 8, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((2, 256, 2, 128), jnp.bfloat16)
+    small = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", shared_limit=4 * 1024, multiprocessors=132,
+                      host_links={})
+    with generation.assumed("sm90"):
+        assert _routed("auto", query, key, causal=True) == "rime"
+    with generation.assumed(small):
+        assert _routed("auto", query, key, causal=True) != "rime"
+        with pytest.raises(KernelRefused) as refused:
+            attention.resolve_implementation("rime", query, key, causal=True, published=False)
+    assert refused.value.first.code == "plan", refused.value
+    # A capped call, which no other kernel of bounded memory takes (FlashAttention's, cuDNN's and XLA's take
+    # no softcap), whose scores held whole would not fit the GPU either: its route is Rime's meaning
+    # blockwise (`BLOCKWISE`), each declined launch's composite walked a block of keys at a time, never the
+    # reference's whole scores.
+    tight = GpuTarget("sm90", "NVIDIA H100 80GB HBM3", shared_limit=4 * 1024, multiprocessors=132,
+                      memory=2**20, host_links={})
+    with generation.assumed(tight):
+        assert _routed("auto", query, key, causal=True, softcap=30.0) == "blockwise"
 
 
 def _scaled_output(out, scale):

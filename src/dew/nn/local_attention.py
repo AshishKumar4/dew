@@ -19,7 +19,7 @@ from .attention import (
     resolve_implementation,
     scaled_dot_product_attention,
 )
-from .attention_kernels import SPLASH_LANES
+from .attention_kernels import RIME_ATTENDED, SPLASH_LANES
 from .attention_masks import chunk_mask, combined_attention_mask
 from .attention_parallel import query_split, split_with_queries, tensor_shards
 from .documents import with_documents
@@ -129,10 +129,11 @@ def _local_attention(query, key, value, *, window, chunk, places, segment_ids, m
         implementation, query, key, dtype=dtype, precision=precision,
         force_fp32_for_softmax=force_fp32_for_softmax, softcap=softcap, sinks=sinks,
         causal=True, sliding_window=window, segment_ids=segment_ids, max_segments=max_segments).kernel
-    if resolved == 'rime':
-        # Rime's launch walks only the key tiles its spans reach, in memory linear in the sequence, so it
-        # takes the whole call: the window, or each query's run of its chunk's keys (`chunk_runs`), with
-        # the documents, the valid keys, the sinks and the softcap as they are, no band and no mask.
+    if resolved in RIME_ATTENDED:
+        # Rime's launch, or its meaning blockwise, walks only the key tiles its spans reach, in memory
+        # linear in the sequence, so it takes the whole call: the window, or each query's run of its chunk's
+        # keys (`chunk_runs`), with the documents, the valid keys, the sinks and the softcap as they are, no
+        # band and no mask.
         runs = (None if chunk is None
                 else chunk_runs(places, segment_ids, valid, query.shape[0], length, chunk))
         return whole(implementation=implementation, causal=True, sliding_window=window,

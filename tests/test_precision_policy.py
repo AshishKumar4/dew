@@ -111,22 +111,25 @@ LAYERS = {
 }
 
 
-@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("rime", "sm80"), ("tpu", None)])
+@pytest.mark.parametrize("implementation, target", [("xla", "sm90"), ("rime", None), ("tpu", None)])
 def test_an_fp32_call_stating_highest_multiplies_every_product_at_highest(implementation, target):
     """An fp32 call stating precision='highest' in a run at the default precision multiplies every fp32
     product of its gradient, forward and backward, at HIGHEST on each fused route that takes it
     (`precision.at_precision`, which holds the call's precision over the backward a custom derivative traces
-    after the call): jax.nn's xla attention, fp32's declared cell on an H100 and an A100, traced as an H100
-    runs it; Rime's launch on an A100 at its highest precision, its meaning's products IEEE fp32's
-    (`attention.fp32_products`); and splash's route, its Pallas kernels interpreted off a TPU. Never at the
-    run's default."""
+    after the call): jax.nn's xla attention, traced as an H100 runs it; Rime's route, whose launch's meaning
+    (`composites.attention_surface`'s decomposition) a host targeting no GPU runs, its composites stating the
+    call's precision (`attention.fp32_products`), as Rime's launch computes at it where its planner takes an
+    fp32 call; and splash's route, its Pallas kernels interpreted off a TPU. Never at the run's default."""
     def loss(q, k, v):
         return jnp.sum(scaled_dot_product_attention(q, k, v, implementation=implementation,
                                                     precision="highest", causal=True) ** 2)
 
     draw = jax.random.normal(jax.random.key(1), (3, 1, 128, 2, 64), jnp.float32)
-    with generation.run_precision(Numerics("32-true")), generation.assumed(target):
+    with (generation.run_precision(Numerics("32-true")), generation.assumed(target),
+          generation.routes() as routes):
         precisions = dot_precisions(jax.grad(loss, argnums=(0, 1, 2)), *draw)
+    taken = {route.kernel for route in routes if route.choice is generation.Choice.ATTENTION}
+    assert taken == {implementation}, routes
     narrowed = [stated for stated, dtype, _ in precisions if dtype == jnp.float32 and stated != HIGHEST]
     assert precisions and not narrowed, narrowed
 

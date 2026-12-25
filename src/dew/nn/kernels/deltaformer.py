@@ -75,8 +75,9 @@ def deltaformer(query, key, value, beta=None, starts=None, *, chunk: int = CHUNK
     corrected = _corrected(q, k, v, laid(beta), laid(first, padded), chunk=chunk, scale=scale)[:, :length]
     # Each token's document's tokens to its own: a plain causal call's, else from its document's first.
     causal = (spans(length, length, batch, causal=True) if starts is None else
-              KeySpans(first, jnp.broadcast_to(tokens + 1, first.shape), None, None, keys=length))
-    out, _ = attention_rime.attend(q[:, :length], k[:, :length], corrected, causal, scale=scale)
+              KeySpans(first, jnp.broadcast_to(tokens + 1, first.shape), None, None, keys=length,
+                       reached=(-1, 0)))
+    out, _ = attention_rime.attend(q[:, :length], k[:, :length], corrected, causal, scale=scale, rounded=True)
     return out.astype(dtype)
 
 

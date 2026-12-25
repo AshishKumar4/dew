@@ -2225,9 +2225,12 @@ class CausalSelfAttention(nn.Module):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
+        # The work list's launches its store plans (`attends_rows`): the case asks whether its attention is
+        # Rime's.
         case = attention_case(query, keys, dtype=self.ctx.dtype, precision=self.ctx.precision,
                               force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
-                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=chosen_attention())
+                              softcap=self.ctx.attn_logit_softcap, sinks=sinks, named=chosen_attention(),
+                              planned=False)
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
