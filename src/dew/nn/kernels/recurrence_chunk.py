@@ -210,13 +210,18 @@ def _erases_laid(hooks: recurrence.Hooks, query, key, value, g, beta, given: dic
         # heads; the portable math repeats them, `_portable`), the keys in their dtype: a 16-bit call's a
         # 16-bit call on the template (`port_kernel`'s `reads`).
         return query, key, value, g, beta, (None, -given['erase_read'].astype(g.dtype)), starts, firsts
-    b, a = (jnp.repeat(given[name].astype(g.dtype), heads // given[name].shape[2], axis=2)
-            for name in ('erase_read', 'erase_key'))
     if hooks.erase == 'additive':
+        b, a = (jnp.repeat(given[name].astype(g.dtype), heads // given[name].shape[2], axis=2)
+                for name in ('erase_read', 'erase_key'))
         return query, key, value, g, beta, (a, -b), starts, firsts
+    # An untied erase's laid keys hold its erase vectors and its keys in turn, and its laid queries its
+    # queries: one stream in their common dtype, a 16-bit call's 16-bit (Rime's launches take it so).
+    common = jnp.result_type(query, key, given['erase_key'], given['erase_read'])
+    b, a = (jnp.repeat(given[name].astype(common), heads // given[name].shape[2], axis=2)
+            for name in ('erase_read', 'erase_key'))
     group = heads // key.shape[2]
-    keys = jnp.repeat(key.astype(g.dtype), group, axis=2)
-    queries = jnp.repeat(query.astype(g.dtype), group, axis=2)
+    keys = jnp.repeat(key.astype(common), group, axis=2)
+    queries = jnp.repeat(query.astype(common), group, axis=2)
 
     def laid(first, second):
         return jnp.stack([first, second], axis=2).reshape(first.shape[0], -1, *first.shape[2:])

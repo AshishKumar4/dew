@@ -550,16 +550,20 @@ def test_a_strided_call_on_rimes_launches_reads_each_tokens_last_update():
     np.testing.assert_array_equal(np.asarray(final), np.asarray(last))
 
 
-def test_a_read_erase_of_undeclared_reads_takes_rimes_launches():
-    """The delta rule's erase along reads of its own not declared unit (`Hooks.unit_reads`), a transition of
-    its own the template takes none of, at an H100's facts, its tokens 16-bit as a layer hands them over: the
-    delta rule's selector takes Rime's chunked launches for its forward and its gradient, not the portable
-    math (a handoff of every transition of its own ahead of Rime's needs sent it there)."""
-    hooks = dataclasses.replace(UNTIED, erase='read')
+@pytest.mark.parametrize('hooks', [UNTIED, dataclasses.replace(UNTIED, erase='read')],
+                         ids=['untied erase', 'undeclared reads'])
+def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
+    """The delta rule's erase along vectors of its own (GDN-2's and Comba's untied erase, its laid tokens in
+    their common dtype) and along reads of its own not declared unit (`Hooks.unit_reads`), each a transition
+    of its own the template takes none of, at an H100's facts, its tokens and erase vectors 16-bit as a layer
+    hands them over: the delta rule's selector takes Rime's chunked launches for its forward and its
+    gradient, not the portable math (a handoff of every transition of its own ahead of Rime's needs sent both
+    there, and an untied erase laid its tokens in its decay's fp32)."""
     # Its values 16 wide, the narrowest Rime's launches lay.
     (given,) = draw(hooks, packed=False, seed=20254, value_width=16)
     query, key, value = (jnp.asarray(x, jnp.bfloat16) for x in (given.query, given.key, given.value))
-    erased = dataclasses.replace(given, query=query, key=key, value=value, erase_read=key)
+    erased = dataclasses.replace(given, query=query, key=key, value=value, erase_read=key,
+                                 erase_key=key if hooks.erase == 'untied' else None)
 
     def loss(query, key, value):
         out, final = chunk(hooks, dataclasses.replace(erased, query=query, key=key, value=value),
