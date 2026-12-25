@@ -32,6 +32,8 @@ from orbax.checkpoint._src.asyncio_utils import run_sync
 from orbax.checkpoint._src.serialization import limits
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
 
+from dew._records import scoped
+
 if TYPE_CHECKING:
     from jaxlib._jax import Device
 
@@ -565,14 +567,9 @@ and name (`reading`): one descriptor each, which the step's metadata and its res
 (`open_validated_plane_stores`), where `Checkpoints._step_metadata` keeps one (row 19692)."""
 
 
-@contextlib.contextmanager
-def reading(opened: dict[tuple[str, str], OpenedPlanes] | None):
+def reading(opened: dict[tuple[str, str], OpenedPlanes] | None) -> contextlib.AbstractContextManager[None]:
     """Within the block, each plane item opened once into `opened` and read from it after (`OPENED`)."""
-    token = OPENED.set(opened)
-    try:
-        yield
-    finally:
-        OPENED.reset(token)
+    return scoped(OPENED, opened)
 
 
 async def open_validated_plane_stores(
