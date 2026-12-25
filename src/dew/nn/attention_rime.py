@@ -20,7 +20,7 @@ from dew._devices import deterministic_ops_requested
 from dew._rime import composites
 from dew._rime.composites.attention import LOG2E
 from dew._rime.rows_dispatch import accepts, target_sm
-from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
 from dew.nn.kv_formats import KVDtype, format_of
 from dew.nn.programs import meshless
@@ -64,9 +64,10 @@ class Statics(NamedTuple):
     keys where they are its leading columns, whether a row seeing no key reads zeros (else NaN, as jax.nn's
     softmax over no mass reads), its dropout's rate, its output gate's activation and scale, its queries'
     prologue's own statics (`composites.Prologue`'s, its operands none) and whether it norms them, its
-    keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`), and whether
+    keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`), whether
     its launches take their accurate forms (the run's numerics', which Rime's plan admitted them by:
-    `attention_kernels._rime_planned`), forward, delta and backward alike."""
+    `attention_kernels._rime_planned`) and their products' precision ("highest": an fp32 call declaring IEEE
+    fp32 products, `composites.attention_surface`'s), forward, delta and backward alike."""
 
     mask: str
     scale: float
@@ -81,6 +82,7 @@ class Statics(NamedTuple):
     queries_normed: bool = False
     key_rope: tuple[str, str] | None = None
     accurate: bool = False
+    precision: str = "default"
     reads: int | None = None
     """The most keys any query sees where its spans state one (`KeySpans.reads`), its launches' stated
     work's bound."""
@@ -155,14 +157,17 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
            softcap: float | None = None, scale: float | None = None, value_dim: int | None = None,
            gate: composites.Gate | None = None, prologue: composites.Prologue | None = None,
            key_angles: tuple[jax.Array, jax.Array] | None = None,
-           key_rope: tuple[str, str] = ("half", "leading")) -> tuple[jax.Array, jax.Array]:
+           key_rope: tuple[str, str] = ("half", "leading"),
+           precision: str = "default") -> tuple[jax.Array, jax.Array]:
     """A call on Rime's launch over bshd `[B, S, H, D]` operands (`value` None where the values are the
     keys' leading `value_dim` columns): its f32 output `[B, Q, H, Dv]` and its softmax's natural log-sum-exp
     `[B, H, Q]`, each differentiable; `bias`'s terms, `sinks`, the `gate`'s values, the queries' `prologue`'s
     norm weight and the operands take their gradients in their own dtypes, the rotary angles none (constants
     of their positions). `scale` defaults to the head width's inverse root. The queries enter their
     `prologue` (QK-norm, RoPE) and the output its `gate` in the launch; the keys arrive normed, are rotated at
-    `key_angles` (`key_rope`'s pairing and span) before it, and their gradient is rotated back in it."""
+    `key_angles` (`key_rope`'s pairing and span) before it, and their gradient is rotated back in it. Its
+    products at `precision` ("highest" for an fp32 call declaring IEEE fp32's, `attention_kernels`'
+    `fp32_products`), forward and backward."""
     mask, held = rime_spans(spans)
     statics = Statics(mask, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
                       None if bias is None else bias.form, value_dim, spans.excluded,
@@ -171,7 +176,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
                       None if key_angles is None else key_rope, generation.numerics().forms == "accurate",
-                      spans.reads, spans.reached)
+                      precision, spans.reads, spans.reached)
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -212,7 +217,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
         spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
         dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
         gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-        accurate=statics.accurate, reads=statics.reads, reached=statics.reached)
+        accurate=statics.accurate, precision=statics.precision, reads=statics.reads,
+        reached=statics.reached)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -257,9 +263,12 @@ def _route(statics: Statics) -> Callable:
 
 
 def _aligned(gradient, operand) -> list:
-    """`gradient` an operand's leaf for each of `operand`'s leaves, none where no gradient reaches it."""
-    count = len(jax.tree.leaves(operand))
-    return [None] * count if gradient is None else list(jax.tree.leaves(gradient))
+    """`gradient` an operand's leaf for each of `operand`'s leaves, a zero cotangent of each where no
+    gradient reaches it (`zero_cotangent`: its parts' rotary angles, constants of their positions, which a
+    reverse pass still differentiates where its operands all move, an offloaded pass scan's switch)."""
+    if gradient is None:
+        return [zero_cotangent(leaf) for leaf in jax.tree.leaves(operand)]
+    return list(jax.tree.leaves(gradient))
 
 
 def _attend_backward(statics: Statics, residuals, cotangents):
@@ -281,7 +290,8 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
-             "accurate": statics.accurate, "reads": statics.reads, "reached": statics.reached}
+             "accurate": statics.accurate, "precision": statics.precision, "reads": statics.reads,
+             "reached": statics.reached}
     gated = parts.gate(statics, gate)
     # A row a sink dominates holds a `dP - D` all but zero, which the output's rounding would swamp: its `D`
     # is its keys' weights' (the products form), as a dropping call's is.

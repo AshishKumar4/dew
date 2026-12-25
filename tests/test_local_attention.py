@@ -1,7 +1,6 @@
 """Bounded local attention (`local_attention`): sliding-window and chunked attention against Splash/MaxText
 dense masks, memory scaling, packed documents, caller places, gradients, and GPU bf16 band parity."""
 
-import contextlib
 
 import jax
 import jax.numpy as jnp
@@ -36,18 +35,6 @@ def _inputs(length, heads=4, kv_heads=2, width=16, batch=2, seed=0):
     return (jax.random.normal(keys[0], (batch, length, heads, width), jnp.float32),
             jax.random.normal(keys[1], (batch, length, kv_heads, width), jnp.float32),
             jax.random.normal(keys[2], (batch, length, kv_heads, width), jnp.float32))
-
-
-def _declared(implementation, fn):
-    """`fn`, an arm on `implementation`, run where Rime's fp32 products are declared TF32's as its launch
-    computes them (`attention_kernels.TF32_PRODUCTS`, the suite's run declaring IEEE fp32's), its forward
-    and its gradients alike; any other's as the run states them."""
-    def run(*args, **kwargs):
-        with (jax.default_matmul_precision("tensorfloat32") if implementation == "rime"
-              else contextlib.nullcontext()):
-            return fn(*args, **kwargs)
-
-    return run
 
 
 def _packed(length, cuts):
@@ -156,7 +143,7 @@ def test_packed_documents_restart_their_windows_and_chunks():
 
         def ours(q, k, v, span=span, real=real):
             pl = counted_places(segment_ids, jnp.asarray(valid))
-            return {impl: _on_rows(_declared(impl, local_attention)(
+            return {impl: _on_rows(local_attention(
                 q, k, v, **span, places=pl, segment_ids=segment_ids, valid=jnp.asarray(valid),
                 implementation=impl), real) for impl in ("xla", "rime")}
 
@@ -184,8 +171,7 @@ def test_chunks_count_tokens_from_the_place_a_caller_gives_their_first():
                 positions = (jnp.arange(length) + origin if given in ("origin", "wide")
                              else jnp.zeros((length,), jnp.int32))
                 pl = counted_places(positions=positions)
-            return {impl: _declared(impl, local_attention)(q, k, v, chunk=chunk, places=pl,
-                                                           implementation=impl)
+            return {impl: local_attention(q, k, v, chunk=chunk, places=pl, implementation=impl)
                     for impl in ("xla", "rime")}
 
         def draw_len(seed, length=length):
@@ -213,8 +199,8 @@ def test_gradients_match_the_dense_masked_kernel():
         else:
             keep &= rows[:, None] // span["chunk"] == rows[None, :] // span["chunk"]
         ref_g = with_gradients(_masked(np.broadcast_to(keep, (2, length, length))))
-        arms = {impl: _declared(impl, with_gradients(lambda q, k, v, sp=span, impl=impl: local_attention(
-            q, k, v, **sp, implementation=impl))) for impl in ("xla", "rime")}
+        arms = {impl: with_gradients(lambda q, k, v, sp=span, impl=impl: local_attention(
+            q, k, v, **sp, implementation=impl)) for impl in ("xla", "rime")}
         assert_as_exact(jax.jit(lambda *xs, arms=arms: {impl: fn(*xs) for impl, fn in arms.items()}),
                         jax.jit(lambda *xs, r=ref_g: dict.fromkeys(("xla", "rime"), r(*xs))),
                         draw, f"local gradients {span}", seeds=SEEDS)

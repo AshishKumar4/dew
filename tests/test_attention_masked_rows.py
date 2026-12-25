@@ -93,11 +93,8 @@ def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation
 
 def test_a_rime_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
     """Rime's spans exclude a padded row (`KeySpans.excluded`): its launch writes that row's output and query
-    gradient zero, with no select over the output or its cotangent beside the launch. Its fp32 products are
-    declared TF32's, as Rime's attention computes them (`attention_kernels.TF32_PRODUCTS`, the suite's run
-    declaring IEEE fp32's)."""
-    with jax.default_matmul_precision("tensorfloat32"):
-        structure = _run("rime", "padding", jnp.float32)
+    gradient zero, with no select over the output or its cotangent beside the launch."""
+    structure = _run("rime", "padding", jnp.float32)
     shape = (2, 256, 4, 64)
 
     def step(query, key, value, cotangent):

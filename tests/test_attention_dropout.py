@@ -1,7 +1,6 @@
 """Attention probability dropout on Rime's attention: a dropping call's forward and gradients on par with the
 reference path's (Check 1) across its visibility's forms and its dtypes."""
 
-import contextlib
 
 import jax
 import jax.numpy as jnp
@@ -64,11 +63,8 @@ def _pulled(case: dict, implementation: str):
                 q, k, v, implementation=implementation, sinks=s,
                 dropout_rate=RATE, dropout_rng=rng, deterministic=False, **opts)
 
-        # Rime's arm declares its fp32 products TF32's, as its launch computes them (`TF32_PRODUCTS`).
-        with (jax.default_matmul_precision("tensorfloat32") if implementation == "rime"
-              else contextlib.nullcontext()):
-            out, pull = jax.vjp(call, query, key, value, sinks)
-            return (out, *pull(dout))
+        out, pull = jax.vjp(call, query, key, value, sinks)
+        return (out, *pull(dout))
 
     return run
 

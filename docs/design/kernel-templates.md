@@ -583,7 +583,7 @@ Each entry also names the deletion it enables.
 | # | Variant | Rime's launch | Notes |
 |---|---|---|---|
 | 47 | probability dropout | `dropout` with its seed and the call's global places (rows, heads, queries, keys) | The denominator takes the undropped weights. |
-| 48 | `precision` / `force_fp32_for_softmax` / `arithmetic` | none where Rime does not compute the declaration: XLA's or the reference's | `TF32_PRODUCTS`: Rime multiplies fp32 operands in TF32. |
+| 48 | `precision` / `force_fp32_for_softmax` / `arithmetic` | Rime's at its highest precision for an fp32 call declaring IEEE fp32 products (`attention.fp32_products`), where its plan admits fp32 products (mma.sync's families); else XLA's or the reference's | — |
 | 49 | sequence-parallel wrappers (stripe, exchanged heads, gathered keys) | per shard | `RIME_SUPPORTS`' `shards` refuses an automatic sequence split. |
 
 #### Determinism and accuracy
