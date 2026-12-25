@@ -872,7 +872,8 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
     three products of 2 x rows x depth x width, exact (its kernel gradient one group of every row); a causal
     attention's forward, delta and backward the pairs its mask computes as a fused attention's are counted
     (`instrumentation.attention_work`: its forward one product at each width, its delta none, its backward
-    two and the scores it recomputes, the hardware's alone), never its decomposition's walk of the square;
+    two and the scores it recomputes, the hardware's alone; a sink's products-form delta the scores and `dP`
+    it recomputes, the hardware's alone), never its decomposition's walk of the square;
     a selection's (QSA's: spans hiding keys, each query reading at most its budget, `reads`) the most its
     spans let it read, a bound; a grouped weight gradient each row's product once, a bound, never its
     decomposition's once a group. Every Rime launch went unsized and MFU counted none (row 20217)."""
@@ -917,6 +918,17 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
     assert launched.count("attention") == 3 and flops is not None, (launched, flops)
     assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
         3 * forward, 3 * forward + pairs * head, 0, 0), (launched, flops)
+
+    def sunk(q, k, v, cotangent, sinks):
+        out, lse, tail = composites.attention_surface(q, k, v, sinks=sinks, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, products=True,
+                                                      **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **given)
+
+    launched, flops = compiled(sunk, *([((batch, length, head), jnp.bfloat16)] * 4), ((1,), jnp.float32))
+    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
+    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
+        3 * forward, 4 * forward + pairs * head, 0, 0), (launched, flops)
 
     reads = 32
 

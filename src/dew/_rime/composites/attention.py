@@ -867,22 +867,26 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
 @dataclasses.dataclass(frozen=True)
 class _SurfaceWork:
     """`rime.attention`'s work (`WorkRule`) as a fused attention's is counted (`instrumentation.
-    attention_work`), never its decomposition's walk (every key block of the square, the scores walked again
-    for the backward's `D`): the pairs its static mask lets each query see (`_visible`, the first query's own
-    key the first key), at most `reads` of them where given (a selection's budget, QSA's), at its queries'
-    width and its values', a backward's two products of each (the queries' gradient's alone one, `grads`
-    "dq") and the scores it recomputes; a delta's none, its rows' sums pointwise work; the most its data
-    takes where its spans hide keys beside the mask (`spans`)."""
+    attention_work`), never its decomposition's walk (every key block of the square): the pairs its static
+    mask lets each query see (`_visible`, the first query's own key the first key), at most `reads` of them
+    where given (a selection's budget, QSA's), at its queries' width and its values', a backward's two
+    products of each (the queries' gradient's alone one, `grads` "dq") and the scores it recomputes, the
+    hardware's alone; a delta's model none, its output form's rows' sums pointwise work, its products form
+    (`delta_form`, a dropping call's always: a sink's or dropout's `D` from its keys' weights) recomputing the
+    scores and `dP`, a forward's products, the hardware's alone; the most its data takes where its spans
+    hide keys beside the mask (`spans`)."""
 
     reads: int | None
 
     def __call__(self, decomposition: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], *, direction: str,
                  mask: str, layout: str, heads: int, window_size: int = 0, value_dim: int | None = None,
-                 grads: str = "all", spans: bool = False, **unread: AttrInput) -> Work:
+                 grads: str = "all", spans: bool = False, delta_form: str | None = None,
+                 dropout: float | None = None, **unread: AttrInput) -> Work:
         from dew.telemetry.instrumentation import attention_work
 
         del decomposition, unread
-        if direction == "delta":
+        products = (delta_form or ("products" if dropout is not None else "output")) == "products"
+        if direction == "delta" and not products:
             return Work(0.0, 0.0, bounded=False)
         q, k = operands[0], operands[1]
         batch, query_heads, queries = _stats_shape(q, layout, heads)
@@ -892,7 +896,7 @@ class _SurfaceWork:
             queries, k.shape[1], window, first=0, reads=self.reads, rows=batch * query_heads,
             width=q.shape[-1], value=operands[2].shape[-1] if value_dim is None else value_dim,
             backward=direction == "backward", keys_too=grads != "dq")
-        return Work(model, hardware, bounded=spans)
+        return Work(0.0 if direction == "delta" else model, hardware, bounded=spans)
 
 
 def _surface_attributes(q: jax.Array, *, layout: str, heads: int, mask: str, scale: float, window_size: int,
@@ -990,7 +994,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
                             dlse: jax.Array | None = None, carried: Carried | None = None,
                             value_dim: int | None = None, heads: int = 1, accurate: bool = False,
                             gate: Gate | None = None, deterministic: bool = False,
-                            uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+                            uses_pdl: bool = False, reads: int | None = None) -> tuple[jax.Array, ...]:
     """Emit `rime.attention`'s delta of `attention_surface`'s call: its backward's `D` (f32, the statistics'
     layout) from its output's cotangent `dout`, its base-2 `lse` and that's `lse_tail`, plus its terms: the
     base-2 log-sum-exp's cotangent `dlse` times -log2(e). Its output form `rowsum(dO o O)` reads the output
@@ -1003,12 +1007,12 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     (the output form's), then its products `D` from the cotangent through the gate (the products form takes
     no gate, a pullback per row no key tile walks). A prologued call's `q` and `k` are its prologued queries
     and keys. A `deterministic` call sums a products `D`'s partials in a fixed order over two counters of
-    zeros (`_counters`)."""
+    zeros (`_counters`). `reads` as `attention_surface`'s."""
     products = products or dropout is not None
     given = {"scale": scale, "layout": layout, "mask": mask, "window_size": window_size, "softcap": softcap,
              "spans": spans, "bias": bias, "fill": fill, "dlse": dlse, "carried": carried,
              "value_dim": value_dim, "heads": heads, "accurate": accurate, "deterministic": deterministic,
-             "uses_pdl": uses_pdl}
+             "uses_pdl": uses_pdl, "reads": reads}
     if gate is not None and products:
         _, effective, dgate = attention_surface_delta(q, k, v, dout, out, lse, lse_tail, gate=gate, **given)
         (delta,) = attention_surface_delta(q, k, v, effective, out, lse, lse_tail, dropout=dropout,
@@ -1027,7 +1031,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
     ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
            *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
     return _stripped(tuple(_emit_working(
-        "rime.attention", _surface_decomp, _SurfaceWork(None), *ops, direction="delta",
+        "rime.attention", _surface_decomp, _SurfaceWork(reads), *ops, direction="delta",
         **_gate_attributes(gate),
         deterministic=True if deterministic else None, delta_form="products" if products else None,
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
