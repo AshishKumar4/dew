@@ -68,7 +68,7 @@ null,
 "tests/test_aggregation.py::test_an_agent_trained_to_imitate_labels_learns_the_labels_not_the_actions_taken": [
 67.623,
 70.923,
-741658624,
+1578864640,
 "task"
 ],
 "tests/test_ahead_certification.py::test_a_scanned_compile_ahead_carries_the_unstack_its_fit_returns_through": [
@@ -3636,99 +3636,99 @@ null,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run": [
-7.242,
+14.299,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplaced": [
-2.596,
+3.266,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller of a task cancelled]": [
-6.673,
+11.254,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller of a task whose artifacts are full]": [
-9.2,
+16.807,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[controller]": [
-9.21,
+14.754,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not[task]": [
-9.551,
+17.417,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_red_whose_inputs_cannot_be_read_still_asks_for_its_epoch_and_revokes": [
-3.428,
+5.442,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_pinned": [
-2.695,
+6.084,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time": [
-3.59,
+3.428,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_every_file": [
-3.833,
+6.864,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_a_task_its_cached_row_and_a_targeted_run_name_the_same_tests_a_cpu_can_run": [
-5.477,
+7.758,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_an_inactive_cpu_class_listed_first_never_masks_the_active_class_miss_cause": [
-2.689,
+4.616,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_compile_invalid_standalone_string_before_future_import_invalidates_cached_row": [
-2.451,
+3.243,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_planner_hashes_an_exact_green_once_and_strict_cpu_classes_isolate_reuse": [
-1.799,
+2.903,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_site_classes_keeps_eager_cell_draw_cpu_classes_while_site_costs_excludes_them": [
-0.051,
+0.107,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_reuse.py::test_the_modules_an_environment_installs_are_owned_as_importlib_tells": [
-1.397,
+1.667,
 null,
-275070976,
+423161856,
 "task"
 ],
 "tests/test_armada_shards.py::test_a_capture_naming_no_owner_arms_under_child_groups_and_its_collector_dies_with_its_process": [
@@ -6791,73 +6791,73 @@ null,
 "tests/test_check_tool_types.py::test_a_relocated_tool_overlay_rebuilds_its_real_import_paths": [
 0.149,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_run_parses_each_shared_dependency_once": [
 0.029,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_source_pins_checkout_holds_its_python_alone": [
 0.352,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_cohorts_are_read_from_its_module_level_cohorts[COHORT = \"torch\"-cohorts3]": [
 0.01,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_cohorts_are_read_from_its_module_level_cohorts[COHORTS = \"torch\"-cohorts0]": [
 0.025,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_cohorts_are_read_from_its_module_level_cohorts[COHORTS = [\"transformers\", \"torch\"]-cohorts1]": [
 0.01,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_cohorts_are_read_from_its_module_level_cohorts[COHORTS: dict = {\"a\": \"torch\", \"b\": [\"transformers\", \"torch\"], \"c\": \"torch\"}-cohorts2]": [
 0.01,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_cohorts_are_read_from_its_module_level_cohorts[X = 1-None]": [
 0.011,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_environments_are_its_cohorts_pins_its_headers_or_dews": [
 0.012,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_key_covers_what_it_imports_through_their_imports_and_nothing_else": [
 0.072,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_a_tools_key_moves_with_the_neighbour_its_execution_environment_imports": [
 0.015,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_check_tool_types.py::test_the_shards_check_every_tool_once": [
 0.01,
 null,
-213970944,
+1578864640,
 "task"
 ],
 "tests/test_checkpoint_averaging.py::test_a_lora_run_and_a_fine_tune_average_their_effective_weights_as_float64_does[frozen]": [
@@ -8747,1615 +8747,1615 @@ null,
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-calibrate-0]": [
 0.087,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-context_text_trained-0]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-head-0]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-head-1]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-head-2]": [
 0.076,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-head-3]": [
 0.088,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-loop-0]": [
 0.072,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-option_text-0]": [
 0.053,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-option_text-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-passes-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-passes-1]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.framing-0]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.framing-1]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.framing-2]": [
 0.055,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.head_max_len-0]": [
 0.05,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.head_max_len-1]": [
 0.05,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.max_len-0]": [
 0.056,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.max_len-1]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.max_state_tokens-0]": [
 0.049,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.max_state_tokens-1]": [
 0.051,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.option_tokens-0]": [
 0.055,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.option_tokens-1]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.order-0]": [
 0.05,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.order-1]": [
 0.049,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.order-2]": [
 0.048,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.parallel-0]": [
 0.051,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.parallel-1]": [
 0.051,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.segments-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.shared_state-0]": [
 0.056,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.shared_state-1]": [
 0.055,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.siblings-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.siblings-1]": [
 0.054,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.split-0]": [
 0.048,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.split-1]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.split-2]": [
 0.05,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.split-3]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.unit-0]": [
 0.053,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[decision-rows.unit-1]": [
 0.051,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-audio-0]": [
 0.027,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-audio-1]": [
 0.026,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-audio-2]": [
 0.026,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-autoencoder-0]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-autoencoder-1]": [
 0.055,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-autoencoder-2]": [
 0.053,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-preset.P_mean-0]": [
 0.085,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-preset.P_std-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-preset.min_snr_gamma-0]": [
 0.046,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-preset.regime-0]": [
 0.051,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-preset.regime-1]": [
 0.05,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-rollout-0]": [
 0.031,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-rollout-1]": [
 0.032,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.dtype-0]": [
 0.052,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.dtype-1]": [
 0.047,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.dtype-2]": [
 0.049,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.dtype-3]": [
 0.047,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.max_length-0]": [
 0.046,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.max_length-1]": [
 0.051,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.param_dtype-0]": [
 0.07,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.param_dtype-1]": [
 0.05,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[diffusion-text.param_dtype-2]": [
 0.054,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[jepa-probe_classes-0]": [
 0.045,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[jepa-probe_classes-1]": [
 0.044,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-data_plan_version-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-data_plan_version-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-2]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-3]": [
 0.058,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-4]": [
 0.059,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-5]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-6]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-7]": [
 0.058,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-8]": [
 0.059,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.attention-9]": [
 0.058,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.blockwise_fp8-0]": [
 0.057,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.blockwise_fp8-1]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.blockwise_fp8-2]": [
 0.058,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.decode-0]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.decode-1]": [
 0.058,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.decode-2]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.decode-3]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.delta_decode-0]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.delta_decode-1]": [
 0.074,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.delta_decode-2]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.delta_decode-3]": [
 0.077,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.delta_gates-0]": [
 0.073,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.delta_gates-1]": [
 0.071,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.diagonal_scan-0]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.diagonal_scan-1]": [
 0.069,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gate_up-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gate_up-1]": [
 0.081,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_delta_rule-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_delta_rule-1]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_delta_rule-2]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_delta_rule-3]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_delta_rule-4]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_mlp-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_mlp-1]": [
 0.095,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_mlp-2]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_read-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gated_read-1]": [
 0.059,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gemm_epilogue-0]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gemm_epilogue-1]": [
 0.059,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gemm_prologue-0]": [
 0.059,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.gemm_prologue-1]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.grouped_matmul-0]": [
 0.08,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.grouped_matmul-1]": [
 0.071,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.grouped_matmul-2]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.indexer_scores-0]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.indexer_scores-1]": [
 0.058,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.layer_scan-0]": [
 0.037,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.layer_scan-1]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.linear_ce-0]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.linear_ce-1]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.low_rank-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.low_rank-1]": [
 0.061,
 0.134,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.memory_blend-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.memory_blend-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.memory_blend-2]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.memory_form-0]": [
 0.059,
 0.121,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.memory_form-1]": [
 0.06,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.memory_form-2]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.mx_quantize-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.mx_quantize-1]": [
 0.079,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.mxfp8-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.mxfp8-1]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.mxfp8-2]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.narrow_copies-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.narrow_copies-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4-1]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4_block-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4_block-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4_block-2]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4_quantize-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.nvfp4_quantize-1]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.paged_decode-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.paged_decode-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.paged_decode-2]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.prologue_pullback-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.prologue_pullback-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.qkv-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.qkv-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.rms_norm-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.rms_norm-1]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.rms_norm-2]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.routed_sum-0]": [
 0.08,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.routed_sum-1]": [
 0.112,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.routed_sum-2]": [
 0.092,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.router-0]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.router-1]": [
 0.072,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.selected_bits-0]": [
 0.076,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.selected_bits-1]": [
 0.085,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.selective_scan-0]": [
 0.098,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.selective_scan-1]": [
 0.089,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.short_conv-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.short_conv-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.sinkhorn-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.sinkhorn-1]": [
 0.079,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.sparse_attention-0]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.sparse_attention-1]": [
 0.071,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.ssd-0]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.ssd-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.ssd-2]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.ssd-3]": [
 0.071,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.ssd-4]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.swiglu-0]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.swiglu-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.top_k-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.top_k-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.wkv4-0]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.kernels.wkv4-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-diagnostics.tune_kernels-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-loop-0]": [
 0.045,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.decay_mask-0]": [
 0.04,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.decay_mask-1]": [
 0.04,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.decay_norms_and_biases-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.forced_weight_normalization-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.lr-0]": [
 0.084,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.lr-1]": [
 0.091,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.lr-2]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.optimizer.nesterov-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.optimizer.state_dtype-0]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.optimizer.state_dtype-1]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.optimizer.state_dtype-2]": [
 0.061,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.schedule-0]": [
 0.041,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.schedule-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.schedule-2]": [
 0.04,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.schedule-3]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.schedule-4]": [
 0.04,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-optim.schedule-5]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-passes-0]": [
 0.043,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-passes-1]": [
 0.043,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.eos_token_ids-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.eos_token_ids-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.pad_token_id-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.pad_token_id-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.strategy-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.strategy-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.strategy-2]": [
 0.08,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.top_k-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.top_k-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.top_k-2]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-sampling.top_k-3]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.ema-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.ema-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.packed_weights-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.prediction_depths-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.prediction_depths-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.step-0]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.step-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-source.text_only-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.accumulation-0]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.accumulation-1]": [
 0.069,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_codec-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_codec-1]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_codec-2]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_every-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_every-1]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_every-2]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_faults-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.checkpoint_final-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.data_resume-0]": [
 0.068,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.epochs-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.epochs-1]": [
 0.069,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.eval_every-0]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.eval_every-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.eval_every-2]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.examples-0]": [
 0.076,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.examples-1]": [
 0.083,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.keep.every-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.keep.every-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.keep.ranked-0]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.keep.weights_only-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.layout-0]": [
 0.069,
 0.151,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.layout-1]": [
 0.094,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.local_every-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.local_every-1]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.log_every-0]": [
 0.069,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.log_every-1]": [
 0.073,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.log_every-2]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.max_tokens-0]": [
 0.054,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.max_tokens-1]": [
 0.048,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.microbatches-0]": [
 0.076,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.microbatches-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.multi_host-0]": [
 0.107,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.multi_host-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.precision.forms-0]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.precision.loss_scaling-0]": [
 0.062,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.precision.loss_scaling-1]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.precision.low_precision-0]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.quantization-0]": [
 0.069,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.quantization-1]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.quantization-2]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.remat-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.remat-1]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.remat-2]": [
 0.078,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.restore_best-0]": [
 0.077,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.resume-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.resume-1]": [
 0.064,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.skip_nonfinite-0]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.split-0]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.split-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.steps-0]": [
 0.063,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.steps-1]": [
 0.065,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.tokens-0]": [
 0.072,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.tokens-1]": [
 0.067,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.update_tokens-0]": [
 0.066,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_config_paths.py::test_each_path_that_sets_an_option_sets_the_same_run[lm-trainer.update_tokens-1]": [
 0.079,
 null,
-717471744,
+442707968,
 "task"
 ],
 "tests/test_continual_eval.py::test_label_scores_refuse_a_prompt_with_no_token_to_score_a_label_from": [
@@ -17099,31 +17099,31 @@ null,
 "tests/test_derived_stability.py::test_the_derived_chunk_holds_every_order_at_the_decays_edges[gated]": [
 2.949,
 4.007,
-457404416,
+3386851328,
 "task"
 ],
 "tests/test_derived_stability.py::test_the_derived_chunk_holds_every_order_at_the_decays_edges[rated]": [
 1.153,
 5.591,
-457404416,
+3386851328,
 "task"
 ],
 "tests/test_derived_stability.py::test_the_derived_chunk_holds_every_order_at_the_decays_edges[scalar delta]": [
 3.405,
 6.334,
-457404416,
+3386851328,
 "task"
 ],
 "tests/test_derived_stability.py::test_the_derived_chunk_holds_every_order_at_the_decays_edges[scalar write]": [
 1.435,
 2.594,
-457404416,
+3386851328,
 "task"
 ],
 "tests/test_derived_stability.py::test_the_derived_chunk_holds_every_order_at_the_decays_edges[vector delta]": [
 2.433,
 4.968,
-457404416,
+3386851328,
 "task"
 ],
 "tests/test_device_image_augmentation.py::test_a_device_steps_rows_keep_their_explicit_axis_where_the_run_reads_them": [
@@ -17411,7 +17411,7 @@ null,
 "tests/test_diffusion_nft.py::test_a_rollouts_program_traces_under_a_compile_only_mesh": [
 4.702,
 7.623,
-1258659840,
+362287104,
 "task"
 ],
 "tests/test_diffusion_objective.py::test_a_host_master_step_draws_each_examples_noise_as_the_resident_step_does": [
@@ -17561,19 +17561,19 @@ null,
 "tests/test_diloco.py::test_a_group_whose_step_overflows_closes_its_window_on_the_step_the_other_group_closes_its_own": [
 2.52,
 4.277,
-2520711168,
+520376320,
 "task"
 ],
 "tests/test_diloco.py::test_a_single_replica_diloco_run_between_syncs_trains_as_a_plain_run": [
 4.742,
 35.515,
-2520711168,
+520376320,
 "task"
 ],
 "tests/test_diloco.py::test_groups_meet_at_the_shortened_commit_that_is_their_everyth_update": [
 2.457,
 3.356,
-2520711168,
+520376320,
 "task"
 ],
 "tests/test_discrete.py::test_a_bidirectional_media_wrapper_fills_a_response_after_an_image": [
@@ -18143,7 +18143,7 @@ null,
 "tests/test_distillation_gate.py::test_a_gated_student_normalizing_its_targets_weights_averages_its_gated_ce_over_its_gated_mass": [
 8.0,
 24.663,
-1602457600,
+550580224,
 "task"
 ],
 "tests/test_distillation_views.py::test_a_distillations_flops_count_its_teachers_own_view": [
@@ -18718,13 +18718,13 @@ null,
 "tests/test_dream_walk.py::test_a_run_over_a_dream_release_resumes_walking_its_walk": [
 16.052,
 15.489,
-951717888,
+1223790592,
 "task"
 ],
 "tests/test_dream_walk.py::test_a_run_over_a_dream_release_saves_and_serves_its_walk": [
 24.888,
 21.342,
-951717888,
+1223790592,
 "task"
 ],
 "tests/test_dreamer.py::test_an_equal_objective_built_anew_counts_its_update_from_the_first_ones_trace": [
@@ -18748,133 +18748,133 @@ null,
 "tests/test_dsa_kpool.py::test_a_gated_layer_gates_its_heads_context_as_latent_attention_does": [
 3.22,
 4.637,
-1822130176,
+1273200640,
 "task"
 ],
 "tests/test_dsa_kpool.py::test_a_parallel_prediction_mixer_hands_its_kpool_branch_the_chains_phases": [
 17.494,
 21.115,
-1822130176,
+1273200640,
 "task"
 ],
 "tests/test_dsa_kpool.py::test_decode_cache_preserves_the_expanded_projection_storage_dtype": [
 3.482,
 10.454,
-1822130176,
+1273200640,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_fails_the_gate_and_one_owner_its_callers_share_passes_it": [
 0.844,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[a constructor computing its parent]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[a copied run of one call]": [
 0.005,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[a copy written on one line]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[a function two files write under other names]": [
 0.005,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[a local annotation]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[an inner function copied with its outer one]": [
 0.005,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[one file writing a function twice]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[seven statements, one copy]": [
 0.005,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[six statements two functions share, their functions apart]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[two algorithms both functions copy, apart in each]": [
 0.006,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[two files closing alike on exit]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_a_copy_is_named_by_its_owners[two files evaluating alike]": [
 0.004,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_each_reading_alone_fails_its_own_copies_and_passes_the_others": [
 1.336,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_held_to_a_base_a_new_copy_beside_a_held_one_fails": [
 0.859,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_held_to_a_base_an_uncommitted_copy_fails": [
 0.382,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_held_to_a_base_only_a_copy_the_base_lacked_fails": [
 1.231,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_no_pragma_holds_a_text_copy": [
 0.205,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_duplicates.py::test_seven_lines_two_files_copy_fail_the_gate_and_six_or_one_owner_pass_it": [
 0.882,
 null,
-717352960,
+250916864,
 "task"
 ],
 "tests/test_emission.py::test_a_b300s_walk_prices_its_dependent_path_as_a_b200s_does": [
@@ -19516,37 +19516,37 @@ null,
 "tests/test_episode_recovery.py::test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_and_recovered": [
 1.407,
 13.721,
-776499200,
+1949487104,
 "task"
 ],
 "tests/test_episode_recovery.py::test_a_journal_an_earlier_dew_wrote_recovers_its_cohort_as_collected": [
 0.489,
 null,
-776499200,
+1949487104,
 "task"
 ],
 "tests/test_episode_recovery.py::test_a_journaled_cohort_asked_at_another_count_of_its_policys_passes_is_refused": [
 1.181,
 1.459,
-776499200,
+1949487104,
 "task"
 ],
 "tests/test_episode_recovery.py::test_a_journaled_heads_absent_entries_are_written_null_and_read_back": [
 1.324,
 1.744,
-776499200,
+1949487104,
 "task"
 ],
 "tests/test_episode_recovery.py::test_a_journaled_policy_holding_a_function_is_recorded_by_its_path_and_read_back": [
 2.14,
 3.049,
-776499200,
+1949487104,
 "task"
 ],
 "tests/test_episode_recovery.py::test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_refused_a_counted_one": [
 0.945,
 null,
-776499200,
+1949487104,
 "task"
 ],
 "tests/test_example_draws.py::test_a_meanflow_update_read_as_halves_is_on_par_with_its_whole_batch": [
@@ -20158,13 +20158,13 @@ null,
 "tests/test_fit_heap.py::test_a_compile_mid_fit_collects_before_the_steps_after_it": [
 3.323,
 4.75,
-656572416,
+900517888,
 "task"
 ],
 "tests/test_fit_heap.py::test_no_full_collection_runs_among_a_fits_steps_and_a_held_steps_fit_forces_none": [
 4.468,
 3.914,
-656572416,
+900517888,
 "task"
 ],
 "tests/test_fla_gdn.py::test_a_gated_delta_net_on_fla_matches_it_on_xla[bfloat16]": [
@@ -21033,25 +21033,25 @@ null,
 "tests/test_flux2_source.py::test_every_published_tensor_maps_and_exports_bit_identical[dev]": [
 0.204,
 null,
-1850273792,
+472592384,
 "task"
 ],
 "tests/test_flux2_source.py::test_every_published_tensor_maps_and_exports_bit_identical[narrow]": [
 0.185,
 null,
-1850273792,
+472592384,
 "task"
 ],
 "tests/test_flux2_source.py::test_every_published_tensor_maps_and_exports_bit_identical[rect]": [
 0.009,
 null,
-1850273792,
+472592384,
 "task"
 ],
 "tests/test_flux2_source.py::test_every_published_tensor_maps_and_exports_bit_identical[unguided]": [
 0.007,
 null,
-1850273792,
+472592384,
 "task"
 ],
 "tests/test_flux_source.py::test_a_trained_flux_step_exports_and_reloads": [
@@ -22137,19 +22137,19 @@ null,
 "tests/test_frozen_tree.py::test_a_runs_frozen_tree_is_its_objectives_held_arrays_through_every_step[False]": [
 6.251,
 23.333,
-1154412544,
+655245312,
 "task"
 ],
 "tests/test_frozen_tree.py::test_a_runs_frozen_tree_is_its_objectives_held_arrays_through_every_step[True]": [
 5.971,
 4.078,
-1154412544,
+655245312,
 "task"
 ],
 "tests/test_frozen_tree.py::test_trial_runs_of_a_plan_leave_the_frozen_tree_whole": [
 4.142,
 4.077,
-1154412544,
+655245312,
 "task"
 ],
 "tests/test_fused_gemm.py::test_a_captured_scalars_effect_is_never_computed_before_the_launch": [
@@ -22233,127 +22233,127 @@ null,
 "tests/test_gate_arms.py::test_a_draw_declared_shaped_alike_wrongly_is_red_at_its_run": [
 0.156,
 0.22,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_a_draw_shaped_alike_is_drawn_at_its_first_seed_alone_to_learn_its_shapes": [
 0.023,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_a_function_check_1_made_forms_of_is_released_with_them": [
 0.233,
 0.302,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_a_held_record_names_a_custom_derivative_of_a_callable_value_by_its_type": [
 0.003,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_a_jax_arm_on_a_numpy_draw_is_traced_and_not_run": [
 0.2,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_a_sites_prepare_draws_each_of_its_seeds_once": [
 0.211,
 0.401,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_a_sites_prepare_keeps_one_of_its_concrete_draws_of_each_shapes": [
 0.253,
 0.603,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused[one draw-handed]": [
 0.007,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused[one draw-methods]": [
 0.004,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused[one draw-numpy]": [
 0.004,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused[windows-handed]": [
 0.007,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused[windows-methods]": [
 0.004,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_computing_in_numpy_on_a_numpy_draw_is_refused[windows-numpy]": [
 0.004,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_held_for_a_store_is_traced_once_through_its_check_and_first_compile": [
 0.007,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_of_the_cpu_lanes_options_is_built_by_where_its_calls_are_placed": [
 0.459,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_the_gate_compiles_takes_the_options_of_where_each_call_is_placed": [
 0.006,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store": [
 6.019,
 2.572,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_compiled_once_compiles_a_program_two_workers_ask_for_at_once_once": [
 0.204,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_compiled_once_shares_no_program_another_structure_or_its_constants_tell_apart": [
 0.047,
 0.097,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_sites_sharing_their_programs_compile_each_once_in_a_gpu_parts_prepare": [
 1.118,
 3.396,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_arms.py::test_the_arms_arithmetic_is_that_of_where_their_calls_are_placed": [
 0.005,
 null,
-476659712,
+1018236928,
 "task"
 ],
 "tests/test_gate_findings.py::test_a_reference_exactly_zero_on_a_residue_row_does_not_measure_it": [
@@ -24715,19 +24715,19 @@ null,
 "tests/test_gemma4_unified.py::test_unified_runtime_observations_follow_the_reference[cached-cached_functions]": [
 17.231,
 55.304,
-3480530944,
+1289551872,
 "task"
 ],
 "tests/test_generate.py::test_drawn_tokens_continue_the_prompts_positions_as_its_response_does": [
 17.144,
 23.046,
-1793736704,
+1334202368,
 "task"
 ],
 "tests/test_generate.py::test_every_native_sampler_takes_the_key_it_draws_from": [
 8.736,
 13.564,
-1793736704,
+1334202368,
 "task"
 ],
 "tests/test_gha_venv_workflow.py::test_a_bundles_verdicts_are_out_before_its_programs_are_packed_whatever_became_of_either[green]": [
@@ -24811,19 +24811,19 @@ null,
 "tests/test_gpu_attention_kernels.py::test_the_attention_kernels_run_on_this_gpu_part3": [
 0.001,
 null,
-950165504,
+315154432,
 "task"
 ],
 "tests/test_gpu_attention_kernels.py::test_the_attention_kernels_run_on_this_gpu_part6": [
 0.0,
 null,
-950165504,
+315154432,
 "task"
 ],
 "tests/test_gpu_checkpoint_banks.py::test_a_cpu_owned_lora_run_saves_across_its_two_meshes": [
 0.001,
 null,
-1669304320,
+338202624,
 "task"
 ],
 "tests/test_gpu_compile_ahead.py::test_a_certification_compiles_alike_on_this_gpu_and_a_compile_only_one_of_its_generation": [
@@ -24901,151 +24901,151 @@ null,
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[UNet denoiser bf16 + UNet denoiser fp32]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[delta attention (KDA) (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[delta attention (KDA) (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[dense bf16, a user's (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[dense bf16, a user's (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[dense bf16, the lane's]": [
 0.002,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[dense fp32]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[gated delta net and its short conv (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[gated delta net and its short conv (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[latent attention, a user's]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[latent attention, the lane's]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[lightning attention (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[lightning attention (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[selective scan (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[selective scan (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[sinks, a user's (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[sinks, a user's (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[sinks, the lane's (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[sinks, the lane's (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[state-space duality (SSD), bf16]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[state-space duality (SSD), fp32, a user's]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[window and softcap, a user's (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[window and softcap, a user's (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[window and softcap, the lane's (decode)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_flows.py::test_a_model_trains_and_decodes_on_its_gpu_routes[window and softcap, the lane's (train)]": [
 0.0,
 null,
-321835008,
+1334202368,
 "task"
 ],
 "tests/test_gpu_gated_mlp.py::test_the_gated_mlp_matrix_holds_on_this_gpu[part0]": [
@@ -25237,79 +25237,79 @@ null,
 "tests/test_gpu_models.py::test_the_gpus_train_a_gathered_loops_experts_over_nccl": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_keep_their_hosts_precision_on_the_gpu": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[a bf16 joint head on flash]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[a packed window's joint arm]": [
 0.001,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[paged decode width 256 softcap 0.5]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[paged decode width 256 softcap None]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[paged decode width 64 softcap 0.5]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[paged decode width 64 softcap None]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels[the paged decode and an NCCL push]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_models_run_their_gpu_kernels_as_a_users_process_does": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_routed_sum_matrix_holds_on_this_gpu": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu[part0]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu[part1]": [
 0.0,
 null,
-477122560,
+1581805568,
 "task"
 ],
 "tests/test_gpu_models_prepare.py::test_gpu_models_cells_prepare_and_match_arm_roles_across_devices[causal]": [
@@ -25333,31 +25333,31 @@ null,
 "tests/test_gpu_numerics.py::test_a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses": [
 0.001,
 null,
-3480530944,
+628424704,
 "task"
 ],
 "tests/test_gpu_numerics.py::test_a_gpus_numerics_and_kernels_hold_on_this_gpu[grouped]": [
 0.001,
 null,
-3480530944,
+628424704,
 "task"
 ],
 "tests/test_gpu_numerics.py::test_a_gpus_numerics_and_kernels_hold_on_this_gpu[norms]": [
 0.001,
 null,
-3480530944,
+628424704,
 "task"
 ],
 "tests/test_gpu_numerics.py::test_a_gpus_numerics_and_kernels_hold_on_this_gpu[numerics]": [
 0.001,
 null,
-3480530944,
+628424704,
 "task"
 ],
 "tests/test_gpu_numerics.py::test_a_gpus_numerics_and_kernels_hold_on_this_gpu[vocabulary]": [
 0.001,
 null,
-3480530944,
+628424704,
 "task"
 ],
 "tests/test_gpu_recurrence.py::test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal": [
@@ -25555,7 +25555,7 @@ null,
 "tests/test_gpu_unplaced_room.py::test_a_lora_start_keeping_its_base_compiles_in_the_room_its_admission_reads": [
 0.001,
 null,
-1144094720,
+356429824,
 "task"
 ],
 "tests/test_gpu_world_model.py::test_tutorial_12s_tokenizer_reconstructs_the_balls_it_was_trained_on": [
@@ -26066,13 +26066,13 @@ null,
 "tests/test_hf_classic_gpt.py::test_exact_nanogpt_architecture_trains_through_dew[False]": [
 5.94,
 18.463,
-787894272,
+1543147520,
 "task"
 ],
 "tests/test_hf_classic_gpt.py::test_exact_nanogpt_architecture_trains_through_dew[True]": [
 5.195,
 10.824,
-787894272,
+1543147520,
 "task"
 ],
 "tests/test_hf_decoder_hybrids.py::test_a_checkpoint_decodes_through_its_cache_as_it_scores_in_parallel[gemma3n]": [
@@ -28436,13 +28436,13 @@ null,
 "tests/test_inference_media.py::test_host_and_resident_media_generate_equivalent_public_results[diffusion-gemma-workflow]": [
 11.519,
 40.208,
-1558904832,
+1094311936,
 "task"
 ],
 "tests/test_inference_media.py::test_host_and_resident_media_generate_equivalent_public_results[gemma3-native-tiny]": [
 4.669,
 12.775,
-1558904832,
+1094311936,
 "task"
 ],
 "tests/test_inference_sampling.py::test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws": [
@@ -28580,37 +28580,37 @@ null,
 "tests/test_initial_state.py::test_a_kept_draw_over_trees_alike_under_other_keys_draws_each_tree_its_own": [
 0.055,
 0.068,
-863526912,
+1220218880,
 "task"
 ],
 "tests/test_initial_state.py::test_a_run_from_layers_held_as_one_array_trains_each_in_buffers_of_its_own": [
 8.881,
 34.732,
-863526912,
+1220218880,
 "task"
 ],
 "tests/test_initial_state.py::test_a_state_built_outside_a_trace_is_one_program_its_frozen_tree_the_held_arrays": [
 5.95,
 9.225,
-863526912,
+1220218880,
 "task"
 ],
 "tests/test_initial_state.py::test_an_initial_state_from_another_initializer_draws_that_initializer": [
 0.47,
 1.104,
-863526912,
+1220218880,
 "task"
 ],
 "tests/test_initial_state.py::test_an_initial_state_override_changes_the_state_once_eager_or_traced": [
 0.756,
 3.857,
-863526912,
+1220218880,
 "task"
 ],
 "tests/test_initial_state.py::test_two_instances_of_an_overriding_trainer_each_build_their_own_state": [
 1.07,
 4.78,
-863526912,
+1220218880,
 "task"
 ],
 "tests/test_inkling2.py::test_a_cached_decode_at_given_places_scores_as_its_whole_call": [
@@ -28784,37 +28784,37 @@ null,
 "tests/test_inkling2_draft.py::test_a_block_drafter_of_no_loop_drafts_its_blocks_and_records_no_visits": [
 1.199,
 null,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_head_that_rounds_its_input_scores_each_correction_alone": [
 10.512,
 16.301,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_local_draft_layer_caches_its_window_alone[dense]": [
 0.079,
 0.072,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_local_draft_layer_caches_its_window_alone[paged]": [
 16.414,
 25.43,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_release_is_one_generation_whatever_file_its_save_fails_at": [
 0.075,
 null,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_release_writes_each_sidecars_tensors_to_its_own_file": [
 0.012,
 null,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_a_replayed_block_drafts_as_a_prefill_of_its_history": [
@@ -28825,19 +28825,19 @@ null,
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft-float32-context]": [
 16.603,
 26.706,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft-float32-logits]": [
 13.06,
 20.828,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft_bf16-bfloat16-context]": [
 18.804,
 20.208,
-3896741888,
+1649246208,
 "task"
 ],
 "tests/test_inkling2_draft.py::test_its_taps_and_draft_are_on_par_with_the_releases[draft_bf16-bfloat16-logits]": [
@@ -30989,295 +30989,667 @@ null,
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[narrow_copies-a narrow copy training run is on par: sm90-float16-scanned-accumulated-combination105]": [
 6.987,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-gated_read-contiguous-bfloat16-beyond-combination114]": [
 0.151,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-gated_read-contiguous-float16-ragged-combination112]": [
 0.125,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-collapsed-bfloat16-beyond-combination138]": 0.345,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-collapsed-float16-ragged-combination136]": 0.121,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-gated-bfloat16-wide-combination124]": 0.171,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-plain-float32-ragged-combination122]": 0.065,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-stream-float16-wide-combination117]": 0.104,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-swiglu-apart-float32-narrow-combination120]": 0.036,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-swiglu-packed-bfloat16-beyond-combination118]": 0.038,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-gated_read-contiguous-bfloat16-narrow-combination111]": 0.204,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-gated_read-contiguous-float32-wide-combination113]": 0.31,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-collapsed-bfloat16-narrow-combination135]": 0.153,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-collapsed-float32-wide-combination137]": 0.17,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-gated-bfloat16-ragged-combination132]": 0.064,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-gated-float16-narrow-combination126]": 0.098,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-collapsed-bfloat16-beyond-combination138]": [
+0.345,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-collapsed-float16-ragged-combination136]": [
+0.121,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-gated-bfloat16-wide-combination124]": [
+0.171,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-plain-float32-ragged-combination122]": [
+0.065,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-rms_norm-stream-float16-wide-combination117]": [
+0.104,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-swiglu-apart-float32-narrow-combination120]": [
+0.036,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm80-swiglu-packed-bfloat16-beyond-combination118]": [
+0.038,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-gated_read-contiguous-bfloat16-narrow-combination111]": [
+0.204,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-gated_read-contiguous-float32-wide-combination113]": [
+0.31,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-collapsed-bfloat16-narrow-combination135]": [
+0.153,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-collapsed-float32-wide-combination137]": [
+0.17,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-gated-bfloat16-ragged-combination132]": [
+0.064,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-gated-float16-narrow-combination126]": [
+0.098,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-gated-float32-beyond-combination119]": [
 0.198,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-plain-bfloat16-narrow-combination115]": 0.115,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-plain-bfloat16-narrow-combination115]": [
+0.115,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-plain-bfloat16-wide-combination130]": [
 0.1,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-plain-float16-beyond-combination125]": 0.112,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-stream-bfloat16-beyond-combination131]": 0.072,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-plain-float16-beyond-combination125]": [
+0.112,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-stream-bfloat16-beyond-combination131]": [
+0.072,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-stream-bfloat16-ragged-combination123]": [
 0.104,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-stream-float32-narrow-combination127]": 0.113,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-apart-bfloat16-beyond-combination133]": 0.058,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-apart-bfloat16-wide-combination128]": 0.078,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-apart-float16-ragged-combination116]": 0.058,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-packed-bfloat16-ragged-combination134]": 0.038,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-packed-float16-narrow-combination129]": 0.063,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-packed-float32-wide-combination121]": 0.058,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-rms_norm-stream-float32-narrow-combination127]": [
+0.113,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-apart-bfloat16-beyond-combination133]": [
+0.058,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-apart-bfloat16-wide-combination128]": [
+0.078,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-apart-float16-ragged-combination116]": [
+0.058,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-packed-bfloat16-ragged-combination134]": [
+0.038,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-packed-float16-narrow-combination129]": [
+0.063,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[norm_swiglu-a fused entrys training step is on par: sm90-swiglu-packed-float32-wide-combination121]": [
+0.058,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[nvfp4-an nvfp4 products training step is on par: sm80-128-256-bfloat16-combination139]": [
 0.933,
-0.933
+0.933,
+1884000256,
+"task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[nvfp4-an nvfp4 products training step is on par: sm80-256-512-float32-combination142]": [
 0.896,
-0.896
+0.896,
+1884000256,
+"task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[nvfp4-an nvfp4 products training step is on par: sm90-128-256-float32-combination140]": [
 0.636,
-0.636
+0.636,
+1884000256,
+"task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[nvfp4-an nvfp4 products training step is on par: sm90-128-512-float32-combination143]": [
 1.51,
-1.51
+1.51,
+1884000256,
+"task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[nvfp4-an nvfp4 products training step is on par: sm90-256-256-float32-combination144]": [
 0.522,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[nvfp4-an nvfp4 products training step is on par: sm90-256-512-bfloat16-combination141]": [
 1.877,
-1.877
+1.877,
+1884000256,
+"task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[prologue_pullback-a prologue pullback is on par: sm80-geglu-bfloat16-combination148]": [
 0.195,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[prologue_pullback-a prologue pullback is on par: sm80-swiglu-float32-combination147]": 0.11,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[prologue_pullback-a prologue pullback is on par: sm90-geglu-float32-combination146]": 0.228,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[prologue_pullback-a prologue pullback is on par: sm80-swiglu-float32-combination147]": [
+0.11,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[prologue_pullback-a prologue pullback is on par: sm90-geglu-float32-combination146]": [
+0.228,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[prologue_pullback-a prologue pullback is on par: sm90-swiglu-bfloat16-combination145]": [
 0.189,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-gated delta net-fla-bfloat16-packed-combination151]": 0.506,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-gated delta net-fla-bfloat16-packed-combination151]": [
+0.506,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-kimi delta attention-mosaic_gpu-bfloat16-packed-combination156]": [
 4.474,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-rated scan-mosaic_gpu-bfloat16-one-combination153]": [
 4.662,
-4.662
+4.662,
+1884000256,
+"task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-rated scan-pallas-bfloat16-one-combination152]": 0.505,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-write gate-xla-float32-packed-combination155]": 0.778,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-rated scan-pallas-bfloat16-one-combination152]": [
+0.505,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm80-write gate-xla-float32-packed-combination155]": [
+0.778,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-gated delta net-mosaic_gpu-bfloat16-one-combination149]": [
 9.03,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-gated delta net-xla-float32-one-combination159]": 1.053,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-kimi delta attention-fla-bfloat16-one-combination158]": 0.562,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-kimi delta attention-xla-float32-one-combination154]": 2.761,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-rated scan-mosaic_gpu-float32-one-combination162]": 1.103,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-gated delta net-xla-float32-one-combination159]": [
+1.053,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-kimi delta attention-fla-bfloat16-one-combination158]": [
+0.562,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-kimi delta attention-xla-float32-one-combination154]": [
+2.761,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-rated scan-mosaic_gpu-float32-one-combination162]": [
+1.103,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-rated scan-pallas-bfloat16-packed-combination150]": [
 0.587,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-rated scan-xla-float32-one-combination160]": 0.394,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-write gate-mosaic_gpu-bfloat16-one-combination161]": 2.82,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-write gate-xla-bfloat16-one-combination157]": 0.692,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v5e-gated delta net-mosaic_gpu-bfloat16-one-combination163]": 1.14,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-rated scan-xla-float32-one-combination160]": [
+0.394,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-write gate-mosaic_gpu-bfloat16-one-combination161]": [
+2.82,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence-a recurrences training step is on par: sm90-write gate-xla-bfloat16-one-combination157]": [
+0.692,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v5e-gated delta net-mosaic_gpu-bfloat16-one-combination163]": [
+1.14,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v5e-kimi delta attention-mosaic_gpu-bfloat16-one-combination169]": [
 3.164,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v5e-rated scan-tpu-float32-packed-combination164]": 0.812,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v5e-rated scan-tpu-float32-packed-combination164]": [
+0.812,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v6e-gated delta net-mosaic_gpu-float32-packed-combination168]": [
 3.756,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v6e-kimi delta attention-mosaic_gpu-bfloat16-packed-combination165]": [
 3.364,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v6e-rated scan-mosaic_gpu-float32-one-combination166]": [
 2.365,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v6e-rated scan-tpu-bfloat16-one-combination167]": 0.386,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[recurrence_tpu-a recurrences training step on a tpu is on par: v6e-rated scan-tpu-bfloat16-one-combination167]": [
+0.386,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm80-combine-bfloat16-8-combination173]": [
 0.047,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm80-combine-float32-2-combination174]": 0.03,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm80-routes-float32-8-combination172]": 0.021,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm80-combine-float32-2-combination174]": [
+0.03,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm80-routes-float32-8-combination172]": [
+0.021,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm90-combine-float32-8-combination171]": [
 0.047,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm90-routes-bfloat16-2-combination170]": 0.049,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[routed_sum-a routed sum is on par: sm90-routes-bfloat16-2-combination170]": [
+0.049,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-128-2-scored-combination177]": [
 0.237,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-512-8-normalized-combination180]": 0.244,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-60-8-scored-combination176]": 0.11,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-8192-2-scored-combination182]": 0.119,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-128-8-normalized-combination178]": 0.426,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-512-2-scored-combination179]": 0.201,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-512-8-normalized-combination180]": [
+0.244,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-60-8-scored-combination176]": [
+0.11,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm80-8192-2-scored-combination182]": [
+0.119,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-128-8-normalized-combination178]": [
+0.426,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-512-2-scored-combination179]": [
+0.201,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-60-2-normalized-combination175]": [
 0.258,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-8192-8-normalized-combination181]": 0.227,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-bf16-combination190]": 2.174,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-decays-near-one-combination192]": 0.314,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[router-a routers choice is on par: sm90-8192-8-normalized-combination181]": [
+0.227,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-bf16-combination190]": [
+2.174,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-decays-near-one-combination192]": [
+0.314,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-decays-near-zero-combination193]": [
 0.322,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-documents-combination195]": 0.194,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-fp32-combination191]": 0.33,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-long-combination196]": 0.446,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-documents-combination195]": [
+0.194,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-fp32-combination191]": [
+0.33,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-long-combination196]": [
+0.446,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm80-saturated-steps-combination194]": [
 0.06,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-bf16-combination183]": 0.646,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-bf16-combination183]": [
+0.646,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-decays-near-one-combination185]": [
 0.357,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-decays-near-zero-combination186]": 0.194,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-documents-combination188]": 0.351,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-fp32-combination184]": 0.541,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-long-combination189]": 0.328,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-saturated-steps-combination187]": 0.035,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm80-0.8b-bfloat16-packed-combination197]": 1.554,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm80-9b-float32-one-combination201]": 0.768,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-decays-near-zero-combination186]": [
+0.194,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-documents-combination188]": [
+0.351,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-fp32-combination184]": [
+0.541,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-long-combination189]": [
+0.328,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[selective_scan-a selective scan is as exact as mamba ssm: sm90-saturated-steps-combination187]": [
+0.035,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm80-0.8b-bfloat16-packed-combination197]": [
+1.554,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm80-9b-float32-one-combination201]": [
+0.768,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-0.8b-bfloat16-one-combination198]": [
 1.141,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-0.8b-float32-one-combination199]": 1.11,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-9b-bfloat16-one-combination200]": 1.025,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-9b-float32-packed-combination202]": 0.951,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm80-bfloat16-4-combination209]": 0.124,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-0.8b-float32-one-combination199]": [
+1.11,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-9b-bfloat16-one-combination200]": [
+1.025,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[short_conv-a short convs training step is on par: sm90-9b-float32-packed-combination202]": [
+0.951,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm80-bfloat16-4-combination209]": [
+0.124,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm80-bfloat16-5-combination210]": [
 0.276,
 null,
-1455341568,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm80-float32-4-combination207]": [
 0.225,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm80-float32-5-combination208]": 0.12,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-bfloat16-4-combination205]": 0.393,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-bfloat16-5-combination206]": 0.127,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-float32-4-combination203]": 0.094,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-float32-5-combination204]": 0.176,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm80-bfloat16-combination213]": 0.784,
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm80-float16-combination214]": 0.351,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm80-float32-5-combination208]": [
+0.12,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-bfloat16-4-combination205]": [
+0.393,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-bfloat16-5-combination206]": [
+0.127,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-float32-4-combination203]": [
+0.094,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sinkhorn-a sinkhorn normalized softmax is on par: sm90-float32-5-combination204]": [
+0.176,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm80-bfloat16-combination213]": [
+0.784,
+null,
+1884000256,
+"task"
+],
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm80-float16-combination214]": [
+0.351,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm90-bfloat16-combination211]": [
 0.888,
 null,
-1455341568,
+1884000256,
 "task"
 ],
-"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm90-float16-combination212]": 0.052,
+"tests/test_kernel_matrix.py::test_a_declared_cell_is_a_combination_its_route_serves[sparse_attention-a sparse attention step is on par: sm90-float16-combination212]": [
+0.052,
+null,
+1884000256,
+"task"
+],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[attention_kernels]": [
 5.864,
 2.14,
-1086668800,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[blockwise_fp8]": [
 0.004,
 1.655,
-1086668800,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[channel_walk]": [
 0.003,
 null,
-1086668800,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[decode]": [
 0.279,
 0.912,
-1086668800,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[delta_decode]": [
 0.004,
 null,
-1086668800,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[fused_gemm]": [
 0.93,
 null,
-1086668800,
+1884000256,
 "task"
 ],
 "tests/test_kernel_matrix.py::test_a_familys_cells_cover_every_pair_of_axis_values_its_route_offers[gated_mlp]": [
@@ -31655,121 +32027,121 @@ null,
 "tests/test_kv_cache.py::test_a_block_scaled_tile_decodes_the_formats_edge_scales_as_the_format_does": [
 0.349,
 0.636,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered[sm103-None-mxfp8-1-False-1]": [
 1.023,
 2.029,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered[sm103-None-mxfp8-2-True-1]": [
 1.206,
 2.873,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered[sm90-None-None-2-False-1]": [
 0.744,
 3.98,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered[sm90-rime-None-2-False-2]": [
 0.691,
 0.732,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered[sm90-rime-float8_e4m3fn-1-True-1]": [
 0.83,
 2.747,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_paged_kernel_reads_a_pool_as_attention_reads_its_rows_gathered[sm90-rime-float8_e4m3fn-2-True-2]": [
 0.797,
 1.055,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_pool_draws_what_the_dense_cache_draws_and_one_too_small_for_every_row_is_refused": [
 8.735,
 11.249,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds[None]": [
 0.147,
 null,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds[float8_e4m3fn]": [
 0.077,
 null,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds[int8]": [
 0.083,
 null,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_store_reads_back_its_formats_rounding_of_what_was_written[float8 paged]": [
 1.372,
 1.775,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_store_reads_back_its_formats_rounding_of_what_was_written[int8]": [
 1.956,
 3.313,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_store_reads_back_its_formats_rounding_of_what_was_written[mxfp8 grouped]": [
 1.759,
 2.051,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_store_reads_back_its_formats_rounding_of_what_was_written[mxfp8]": [
 2.32,
 3.301,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mesh_splitting_rows": [
 1.259,
 1.702,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks[None-True-True]": [
 0.255,
 null,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks[int8-False-True]": [
 0.32,
 null,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_a_work_list_runs_where_rimes_plan_takes_it_with_the_layers_sinks[int8-True-False]": [
 1.17,
 null,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_kv_cache.py::test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order": [
 1.042,
 2.503,
-1407582208,
+827109376,
 "task"
 ],
 "tests/test_latent_attention_cache.py::test_a_latent_attention_refuses_to_decode_under_a_sequence_axis_as_attention_does[dense]": [
@@ -31787,97 +32159,97 @@ null,
 "tests/test_launch.py::test_a_gpu_pool_of_more_processes_than_gpus_is_refused_before_any_rank_starts": [
 5.558,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_on_a_gpu_host_starts_one_process_that_drives_every_gpu": [
 1.388,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_on_rimes_gpu_platform_places_a_process_on_each_gpu": [
 1.792,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_launch_whose_rank_may_be_stuck_writes_every_ranks_stacks": [
 3.439,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_line_holding_a_readers_pid_and_xlas_stuck_warning_asks_every_rank": [
 0.531,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_ranks_lines_reach_the_launch_while_the_rank_runs": [
 1.313,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[15]": [
 1.729,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[1]": [
 1.729,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_signalled_launch_stops_its_pool_and_reports_the_signal[2]": [
 1.371,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun": [
 1.765,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_allocation_starts_one_task_a_node_with_the_nodes_cpus": [
 1.299,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_step_of_a_task_a_gpu_each_bound_to_its_own_runs_in_place": [
 1.273,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_slurm_step_of_one_task_a_node_runs_in_place_and_joins_with_every_gpu": [
 1.658,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_a_tpu_ranks_stacks_are_asked_for_over_its_workers_gcloud_ssh": [
 1.298,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_an_allocation_stating_one_task_a_node_starts_it_with_the_nodes_cpus": [
 2.886,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_launch.py::test_dew_and_its_launcher_import_where_the_platform_has_no_posix_only_signals": [
 1.344,
 null,
-1272721408,
+3215577088,
 "task"
 ],
 "tests/test_layer_boundary.py::test_a_deeper_decoder_holds_no_more_unreduced_gradients_than_the_one_layer_in_flight[mamba3-no copies]": [
@@ -32224,25 +32596,25 @@ null,
 "tests/test_layout_validation.py::test_a_fine_tune_over_a_devices_capacity_is_refused_before_anything_is_placed": [
 4.116,
 8.316,
-1101922304,
+1708679168,
 "task"
 ],
 "tests/test_layout_validation.py::test_a_fit_given_a_state_whose_whole_overflows_its_devices_is_refused_before_placing_it": [
 2.863,
 11.538,
-1101922304,
+1708679168,
 "task"
 ],
 "tests/test_layout_validation.py::test_a_fit_whose_whole_state_overflows_its_devices_is_refused_before_it_initializes_any": [
 1.238,
 1.931,
-1101922304,
+1708679168,
 "task"
 ],
 "tests/test_layout_validation.py::test_the_check_before_placing_reads_a_run_in_the_splits_its_plan_may_take": [
 5.309,
 2.968,
-1101922304,
+1708679168,
 "task"
 ],
 "tests/test_layouts.py::test_a_decoder_subclass_is_unwritable_whether_or_not_it_declares_fields_of_its_own": [
@@ -32308,7 +32680,7 @@ null,
 "tests/test_level_stacking.py::test_a_stacked_row_refuses_several_packed_documents": [
 1.487,
 2.921,
-1989480448,
+326864896,
 "task"
 ],
 "tests/test_lfm3.py::test_plain_and_looped_lfm3_train_through_a_decision_run[looped]": [
@@ -33136,7 +33508,7 @@ null,
 "tests/test_llama4.py::test_a_windowed_kind_tunes_its_temperature_as_written": [
 4.534,
 17.433,
-3369517056,
+1453699072,
 "task"
 ],
 "tests/test_llama_cpp_export.py::test_llama_cpp_reads_the_decoder_dew_exports_at_dews_logits": [
@@ -33424,19 +33796,19 @@ null,
 "tests/test_log_linear.py::test_a_rung_recomputing_the_levels_keeps_none_of_their_reads_for_the_backward": [
 2.264,
 null,
-640241664,
+1258430464,
 "task"
 ],
 "tests/test_log_linear.py::test_key_heads_serve_their_own_value_heads_packed": [
 8.57,
 22.551,
-640241664,
+1258430464,
 "task"
 ],
 "tests/test_log_linear.py::test_the_bf16_fast_levels_are_as_exact_as_fla": [
 6.268,
 7.793,
-640241664,
+1258430464,
 "task"
 ],
 "tests/test_loop.py::test_a_count_of_one_pass_runs_no_coda_for_its_first_exit": [
@@ -34090,61 +34462,61 @@ null,
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[by_pass]": [
 3.405,
 4.804,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[differential_attention]": [
 3.991,
 5.769,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[exit_gate]": [
 3.077,
 3.256,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[horizon]": [
 2.357,
 null,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[memory_lanes]": [
 4.062,
 4.739,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[step_gate]": [
 4.381,
 4.605,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_loop_its_section_cannot_state_is_refused_naming_what_it_would_lose[sublayers]": [
 5.594,
 7.943,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_residual_read_loop_saves_loads_back_and_pushes_whole": [
 26.107,
 23.955,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_whole_stack_residual_read_loop_saves_and_loads_back": [
 16.727,
 15.958,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_release.py::test_a_wrappers_loop_loads_back_with_its_language_model_read_alone": [
 7.783,
 9.114,
-2518777856,
+944594944,
 "task"
 ],
 "tests/test_loop_sampled.py::test_a_checkpoint_resumes_only_as_its_run_counted_its_passes": [
@@ -35020,181 +35392,181 @@ null,
 "tests/test_lowering_workers.py::test_a_gated_attentions_output_hook_reaches_a_lowering_worker_as_the_function_it_is[sigmoid]": [
 0.094,
 1.217,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_gated_attentions_output_hook_reaches_a_lowering_worker_as_the_function_it_is[silu]": [
 0.36,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[admitted batch]": [
 0.003,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[discovered probes]": [
 0.003,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[every slot read]": [
 1.006,
 1.453,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[example groups]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[fanned streams]": [
 0.003,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[held rows]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[host rate]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[live rows]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[loss scale]": [
 0.005,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[moving weights]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[padded tables]": [
 0.003,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[part of a model]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[slots reached]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[staged verify]": [
 0.004,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernel_keeps_its_portable_context_in_each_setting_a_step_makes_of_its_layers[watched positions]": [
 0.003,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_ones_its_workers_rebuild": [
 0.009,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_imported_first": [
 4.307,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here": [
 0.023,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings": [
 0.261,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_map_certified_on_a_tpu_is_placed_over_compile_only_tpus_of_a_topology_holding_it[v5e-widths0]": [
 0.15,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_map_certified_on_a_tpu_is_placed_over_compile_only_tpus_of_a_topology_holding_it[v5p-widths1]": [
 0.006,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_by_their_types": [
 0.046,
 0.054,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id": [
 0.23,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them": [
 0.421,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_a_solvers_model_call_keeps_its_portable_context_within_marked_arithmetic": [
 0.003,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_dews_kernels_import_where_the_system_states_no_resource_module": [
 2.168,
 null,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_every_projection_a_served_step_traces_is_priced_in_a_portable_context[sampled]": [
 5.144,
 7.352,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_lowering_workers.py::test_every_projection_a_served_step_traces_is_priced_in_a_portable_context[speculative]": [
 9.698,
 24.273,
-1356173312,
+1829408768,
 "task"
 ],
 "tests/test_mamba.py::test_a_rate_past_float32s_range_scans_as_the_recurrence[16-a decay of e^-3]": [
@@ -35678,43 +36050,43 @@ null,
 "tests/test_masked_diffusion_export.py::test_a_masked_diffusion_run_exports_and_reloads_as_a_masked_decoder[dream-tiny]": [
 6.058,
 9.913,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_diffusion_export.py::test_a_masked_diffusion_run_exports_and_reloads_as_a_masked_decoder[llada-tiny]": [
 8.251,
 11.104,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_diffusion_export.py::test_a_masked_run_of_a_family_stating_no_mask_loads_as_its_release_reads[named by its model]": [
 6.387,
 null,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_diffusion_export.py::test_a_masked_run_of_a_family_stating_no_mask_loads_as_its_release_reads[unnamed]": [
 6.874,
 11.767,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_diffusion_export.py::test_a_model_runs_release_is_the_kind_its_run_loads_as": [
 0.285,
 null,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_diffusion_export.py::test_transformers_reads_the_trained_export[dream]": [
 17.969,
 7.634,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_diffusion_export.py::test_transformers_reads_the_trained_export[llada]": [
 18.284,
 19.408,
-3161190400,
+1299693568,
 "task"
 ],
 "tests/test_masked_expert_balance.py::test_a_masked_run_moves_each_balancing_bias_once_per_committed_update": [
@@ -35732,7 +36104,7 @@ null,
 "tests/test_mdlm_reference.py::test_the_nelbo_and_its_gradient_are_mdlms": [
 7.43,
 4.125,
-1154412544,
+519036928,
 "task"
 ],
 "tests/test_memory.py::test_a_residual_memory_built_by_position_reads_its_fields_as_given": [
@@ -38064,7 +38436,7 @@ null,
 "tests/test_modelopt_mixed.py::test_a_modelopt_fp8_model_with_fused_projections_quantizes_every_member_input": [
 4.556,
 25.117,
-1273327616,
+529399808,
 "task"
 ],
 "tests/test_models.py::test_a_group_norm_narrower_than_its_input_normalizes_at_its_own_width": [
@@ -41960,85 +42332,85 @@ null,
 "tests/test_nvgpu_lean_run.py::test_a_bundle_another_machine_published_first_is_kept_and_the_task_runs": [
 0.26,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_carried_cudnn_written_over_in_place_is_hashed_again_and_refused": [
 0.373,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cuda12_plugin_beside_a_cuda13_cudnn_is_given_its_own": [
 0.259,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cuda13_environment_runs_on_its_own_cudnn_first_on_both_paths": [
 0.16,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cudnn_another_wheel_overwrote_is_not_the_plugins": [
 0.251,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cudnn_whose_engines_another_wheel_overwrote_is_not_the_plugins": [
 0.289,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_cudnn_whose_linked_engines_are_another_wheels_is_not_the_plugins": [
 0.29,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_hosts_regular_nvidia_package_cannot_put_its_cudnn_under_the_plugins_preload": [
 0.259,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_a_launch_over_an_unchanged_cudnn_reads_none_of_its_libraries": [
 0.062,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_nvgpu_lean_run.py::test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library_path_and_anew_for_a_new_pin": [
 0.494,
 null,
-1793736704,
+206831616,
 "task"
 ],
 "tests/test_objectives.py::test_a_decision_objective_is_built_computing_nothing": [
 3.351,
 22.912,
-1461420032,
+2583973888,
 "task"
 ],
 "tests/test_objectives.py::test_an_objective_holding_others_answers_each_capability_they_state[distillation]": [
 0.596,
 null,
-1461420032,
+2583973888,
 "task"
 ],
 "tests/test_objectives.py::test_an_objective_holding_others_answers_each_capability_they_state[ppo]": [
 0.006,
 null,
-1461420032,
+2583973888,
 "task"
 ],
 "tests/test_objectives.py::test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_updates": [
 43.986,
 55.372,
-1461420032,
+2583973888,
 "task"
 ],
 "tests/test_online_loader.py::test_a_cached_fetch_with_threads_of_its_own_fetches_that_many_at_once[indexed-fewer read threads]": [
@@ -42399,25 +42771,25 @@ null,
 "tests/test_outer_programs_pass.py::test_a_pass_over_shapes_returns_each_result_in_the_layout_its_program_states[column-major]": [
 0.289,
 0.786,
-563597312,
+1973927936,
 "task"
 ],
 "tests/test_outer_programs_pass.py::test_a_pass_over_shapes_returns_each_result_in_the_layout_its_program_states[row-major]": [
 0.03,
 0.037,
-563597312,
+1973927936,
 "task"
 ],
 "tests/test_outer_programs_pass.py::test_a_program_returning_a_token_compiles_at_the_compile_point": [
 0.036,
 0.039,
-563597312,
+1973927936,
 "task"
 ],
 "tests/test_outer_programs_pass.py::test_a_text_generation_and_an_rl_rollout_are_read_by_the_pass_unless_it_is_off": [
 16.98,
 56.026,
-563597312,
+1973927936,
 "task"
 ],
 "tests/test_outside_packages.py::test_a_packages_own_run_artifact_metric_and_axis_train_from_its_record_in_a_new_process": [
@@ -42483,25 +42855,25 @@ null,
 "tests/test_packed_grpo.py::test_a_split_steps_mismatch_diagnostics_pool_into_the_whole_batchs": [
 23.121,
 25.764,
-967659520,
+2210852864,
 "task"
 ],
 "tests/test_packed_grpo.py::test_mismatch_metrics_describe_every_trainable_token_whatever_a_mask_rejects": [
 3.086,
 2.712,
-967659520,
+2210852864,
 "task"
 ],
 "tests/test_packed_grpo.py::test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains[cispo]": [
 9.354,
 15.504,
-967659520,
+2210852864,
 "task"
 ],
 "tests/test_packed_grpo.py::test_packed_grpo_computes_per_call_grpo_on_the_unmerged_chains[ppo]": [
 9.301,
 19.239,
-967659520,
+2210852864,
 "task"
 ],
 "tests/test_paired_sizing.py::test_a_fault_fails_at_the_paired_count": [
@@ -42915,25 +43287,25 @@ null,
 "tests/test_perf_gate.py::test_a_step_compiled_ahead_for_an_absent_gpu_is_a_sample_of_its_planners_seconds": [
 24.498,
 33.522,
-975982592,
+1299693568,
 "task"
 ],
 "tests/test_perf_gate.py::test_a_tree_imports_the_wheels_its_lock_names_and_dew_from_its_own_source": [
 1.669,
 null,
-975982592,
+1299693568,
 "task"
 ],
 "tests/test_perturbation.py::test_a_node_perturbations_moved_forwards_read_their_moved_parameters_not_the_steps_copies": [
 26.919,
 13.565,
-1130008576,
+1853403136,
 "task"
 ],
 "tests/test_perturbation.py::test_an_indexer_warmup_trains_its_indexer_alone_without_backpropagation": [
 36.342,
 64.42,
-1130008576,
+1853403136,
 "task"
 ],
 "tests/test_pipeline_core.py::test_a_compiled_reader_hashes_its_store_in_memory_no_more_to_name_it[indexed]": [
@@ -46878,13 +47250,13 @@ null,
 "tests/test_publish.py::test_a_published_lora_run_downloads_to_a_run_that_loads_and_restores[upload]": [
 26.975,
 23.743,
-985575424,
+3228880896,
 "task"
 ],
 "tests/test_publish.py::test_a_published_lora_run_downloads_to_a_run_that_loads_and_restores[uri]": [
 7.537,
 null,
-985575424,
+3228880896,
 "task"
 ],
 "tests/test_published_packing.py::test_a_best_fit_stream_resumes_grains_multi_field_bin_assignment": [
@@ -47964,103 +48336,103 @@ null,
 "tests/test_recurrence_cells.py::test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory": [
 0.711,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[diagonal scan, rows' documents alone]": [
 0.383,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[diagonal scan]": [
 0.236,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[gated delta net, port]": [
 15.008,
 33.221,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[gated delta net, template]": [
 22.208,
 19.607,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rated scan, port]": [
 1.414,
 3.123,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rated scan, template]": [
 16.531,
 14.701,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rwkv4, rows' documents alone]": [
 2.123,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[rwkv4]": [
 1.522,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[selective scan, rows' documents alone]": [
 0.685,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_call_trains_on_its_kernel_natively[selective scan]": [
 0.73,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_checked_maps_gated_delta_net_trains_on_the_template_on_a_tpu_core": [
 5.7,
 4.473,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws": [
 0.006,
 null,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_skips_pullback_joins_its_rows_bands_and_keeps_a_nan": [
 4.121,
 6.026,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it": [
 1.228,
 0.482,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_aligned_and_fla_site_arrays_trace_under_eval_shape": [
 1.929,
 1.094,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_cells.py::test_an_interpreted_checked_maps_call_refuses_the_template_named": [
 0.04,
 0.068,
-2409779200,
+967192576,
 "task"
 ],
 "tests/test_recurrence_chunk.py::test_a_call_inside_a_map_holding_an_axis_manual_selects_its_kernel": [
@@ -48504,85 +48876,85 @@ null,
 "tests/test_recurrence_momentum.py::test_a_chunk_solves_its_inputs_with_no_float_solver": [
 3.273,
 1.766,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_chunks_corrected_sides_past_float32s_range_are_never_landed_alone": [
 0.76,
 0.583,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_chunks_momentum_past_float32s_range_carries_as_the_token_walks": [
 0.553,
 null,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_chunks_writes_past_float32s_range_cancel_as_the_token_walks": [
 1.36,
 1.849,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_coupled_momentum_runs_in_a_shard_map_that_checks_varying_axes": [
 3.993,
 2.394,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_decay_past_float32s_least_normal_keeps_the_memorys_normal_reads": [
 2.05,
 1.088,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_momentum_cancelling_past_float32s_range_carries_finite": [
 2.281,
 4.844,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_a_query_reads_a_memory_near_float32s_largest_decayed_first": [
 3.215,
 8.984,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_an_exact_zero_decay_is_differentiated_finite": [
 2.905,
 2.104,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time[one sequence]": [
 4.529,
 4.798,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time[own erase keys packed]": [
 1.572,
 4.621,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time[own erase keys]": [
 1.449,
 4.628,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time[packed bf16]": [
 1.303,
 3.833,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_momentum.py::test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time[packed]": [
 3.558,
 6.082,
-778334208,
+1653256192,
 "task"
 ],
 "tests/test_recurrence_mosaic.py::test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice[derived]": [
@@ -49623,7 +49995,7 @@ null,
 "tests/test_recurrence_solve_range.py::test_a_16bit_delta_rule_whose_form_proves_no_range_solves_at_fp32s_range": [
 15.266,
 46.965,
-680435712,
+2160496640,
 "task"
 ],
 "tests/test_recurrence_stability.py::test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences[gated-a fading memory]": [
@@ -50138,37 +50510,37 @@ null,
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[rated-saturated gates-accurate]": [
 0.877,
 11.096,
-831102976,
+1080295424,
 "task"
 ],
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[rated-saturated gates-fast]": [
 0.715,
 2.413,
-831102976,
+1080295424,
 "task"
 ],
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[rated-spread gates-accurate]": [
 4.042,
 19.07,
-831102976,
+1080295424,
 "task"
 ],
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[rated-spread gates-fast]": [
 0.662,
 8.257,
-831102976,
+1080295424,
 "task"
 ],
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[rated-the decay bound-accurate]": [
 21.571,
 5.644,
-859623424,
+1080295424,
 "task"
 ],
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[rated-the decay bound-fast]": [
 6.535,
 6.923,
-859623424,
+1080295424,
 "task"
 ],
 "tests/test_recurrence_template_stability.py::test_each_form_the_template_takes_stays_on_par_in_its_ordinary_regimes_interpreted[scalar delta-saturated gates-None]": [
@@ -50234,37 +50606,37 @@ null,
 "tests/test_recurrence_walks.py::test_a_launch_runs_on_the_issuer_its_tiles_name_for_its_kernel[sm100-qwen3.5-27b-gdn-pinned1-recurrence_output]": [
 13.063,
 14.329,
-874098688,
+1258430464,
 "task"
 ],
 "tests/test_recurrence_walks.py::test_a_launch_runs_on_the_issuer_its_tiles_name_for_its_kernel[sm90-kimi-linear-kda-pinned2-recurrence_weighted]": [
 12.654,
 15.007,
-874098688,
+1258430464,
 "task"
 ],
 "tests/test_recurrence_walks.py::test_a_launch_runs_on_the_issuer_its_tiles_name_for_its_kernel[sm90-qwen3.5-27b-gdn-pinned0-recurrence_output]": [
 19.856,
 28.63,
-874098688,
+1258430464,
 "task"
 ],
 "tests/test_recurrence_walks.py::test_a_rows_walks_fill_the_device_or_take_a_program_a_pair[one row]": [
 27.741,
 27.842,
-874098688,
+1258430464,
 "task"
 ],
 "tests/test_recurrence_walks.py::test_a_rows_walks_fill_the_device_or_take_a_program_a_pair[packed]": [
 35.151,
 35.791,
-874098688,
+1258430464,
 "task"
 ],
 "tests/test_recurrence_walks.py::test_a_waves_walks_take_each_live_pair_once_and_as_many_chunks_as_each_other": [
 0.467,
 0.53,
-874098688,
+1258430464,
 "task"
 ],
 "tests/test_recurrence_witness.py::test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures[delta-sm80]": [
@@ -50755,13 +51127,13 @@ null,
 "tests/test_reference_runs.py::test_lm_fine_tune_steps_are_as_exact_as_torch": [
 70.04,
 92.91,
-1949511680,
+1005907968,
 "task"
 ],
 "tests/test_reference_runs.py::test_reference_reads_work_without_importing_dew_or_jax": [
 0.654,
 null,
-1949511680,
+1005907968,
 "task"
 ],
 "tests/test_reference_worker.py::test_a_cleanup_that_fails_after_a_block_that_did_not_is_raised_with_the_rest_ended": [
@@ -51781,19 +52153,19 @@ null,
 "tests/test_reporting.py::test_a_clocked_fit_starts_its_display_on_its_bound_and_estimates_its_steps": [
 0.516,
 4.195,
-536088576,
+1958842368,
 "task"
 ],
 "tests/test_reporting.py::test_a_fit_records_the_compilation_cache_its_process_reads_and_what_it_holds": [
 0.577,
 0.556,
-536088576,
+1958842368,
 "task"
 ],
 "tests/test_reporting.py::test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_one": [
 2.54,
 2.329,
-536088576,
+1958842368,
 "task"
 ],
 "tests/test_resident_store.py::test_a_decode_step_holds_one_body_a_run_whatever_its_depth[looped]": [
@@ -52741,13 +53113,13 @@ null,
 "tests/test_rime_decode.py::test_delta_decode_rime_per_shard_compiles_with_shard_local_rows": [
 2.35,
 5.147,
-1704005632,
+719319040,
 "task"
 ],
 "tests/test_rime_decode.py::test_rime_supplied_total_fusion_decode_and_blend_contracts": [
 12.088,
 17.269,
-1704005632,
+719319040,
 "task"
 ],
 "tests/test_rime_facts.py::test_a_code_digest_covers_the_rime_names_it_takes": [
@@ -54733,7 +55105,7 @@ null,
 "tests/test_rl_acceptance.py::test_a_runs_report_reads_its_curve_and_each_splits_return_from_the_tracking_it_wrote": [
 13.164,
 63.69,
-1009295360,
+1282580480,
 "task"
 ],
 "tests/test_rl_contracts.py::test_episode_rollouts_refuse_replicated_readers_before_any_tool_runs[native]": [
@@ -54799,43 +55171,43 @@ null,
 "tests/test_rl_methods.py::test_a_rollout_run_read_in_microbatches_trains_as_it_trains_whole[penalized]": [
 25.303,
 21.291,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rl_methods.py::test_a_rollout_run_read_in_microbatches_trains_as_it_trains_whole[rescored]": [
 34.002,
 27.666,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rl_methods.py::test_a_rollout_stating_no_row_split_is_read_whole": [
 0.006,
 null,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rl_methods.py::test_a_run_drawing_further_batches_past_its_orders_end_trains_the_groups_it_admitted": [
 1.718,
 5.103,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rl_methods.py::test_a_run_drawing_further_batches_resumes_after_the_last_it_drew": [
 10.635,
 9.361,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rl_methods.py::test_a_running_rollout_goes_stale_by_the_weights_that_began_it": [
 0.029,
 null,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rl_methods.py::test_an_asynchronous_run_drawing_further_batches_draws_each_batch_ahead_at_its_steps_count": [
 16.151,
 17.64,
-1366810624,
+1872785408,
 "task"
 ],
 "tests/test_rollout_scheduler.py::test_a_served_rollout_named_whole_keeps_each_rows_cache_whole": [
@@ -54863,13 +55235,13 @@ null,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_cancelled_draw_hangs_up_on_its_engine_and_a_queued_one_reports_the_weights_it_meets": [
-1.239,
+1.265,
 1.225,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither": [
-4.853,
+7.607,
 null,
 1332969472,
 "task"
@@ -54887,61 +55259,67 @@ null,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_push_reads_its_export_a_chunk_ahead_of_what_it_sends": [
-0.039,
+0.041,
 null,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices[adapted]": [
-0.595,
+0.521,
 null,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices[apart]": [
-0.098,
+0.104,
 null,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices[banked]": [
-0.182,
+0.15,
 null,
 1332969472,
 "task"
 ],
+"tests/test_rollout_servers.py::test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices[fp8]": [
+0.136,
+null,
+1354596352,
+"task"
+],
 "tests/test_rollout_servers.py::test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices[stacked]": [
-0.274,
+0.235,
 null,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_a_server_that_closes_as_another_thread_submits_cancels_every_draw_it_took": [
-1.014,
+1.021,
 null,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_an_emulated_push_delivers_every_tensor_to_each_replica_on_another_device[bfloat16]": [
-3.078,
+3.166,
 3.672,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_an_emulated_push_delivers_every_tensor_to_each_replica_on_another_device[fp8]": [
-2.106,
+2.21,
 2.414,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_an_emulated_push_whose_replica_refuses_its_join_aborts_its_group": [
-0.561,
+0.565,
 null,
 1332969472,
 "task"
 ],
 "tests/test_rollout_servers.py::test_no_push_overtakes_a_draw_and_one_that_fails_sends_none": [
-2.522,
+2.54,
 null,
 1332969472,
 "task"
@@ -55153,43 +55531,43 @@ null,
 "tests/test_run_budgets.py::test_a_clocked_runs_cooldown_and_its_step_compiled_ahead_take_its_batches_as_its_fit_does": [
 0.714,
 0.725,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_budgets.py::test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused": [
 5.541,
 7.201,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_budgets.py::test_a_split_steps_rejected_part_leaves_its_window_closing_at_the_steps_end": [
 1.012,
 1.944,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_budgets.py::test_a_window_summed_otherwise_than_the_step_sums_is_laid_out_anew_empty_and_refused_part_filled": [
 2.037,
 2.618,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_budgets.py::test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_its_every_piece[an-empty-piece]": [
 0.109,
 null,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_budgets.py::test_an_example_first_fit_lays_apart_completes_in_the_window_emitted_after_its_every_piece[pieces]": [
 1.748,
 null,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_budgets.py::test_each_completed_window_credits_its_source_documents_once": [
 0.038,
 null,
-584962048,
+1687298048,
 "task"
 ],
 "tests/test_run_option_matrix.py::test_a_fork_of_a_run_found_where_it_was_moved_trains_under_its_own_name[jepa]": [
@@ -55369,7 +55747,7 @@ null,
 "tests/test_run_records.py::test_a_record_keeps_what_it_states_and_defaults_what_it_lacks": [
 0.349,
 null,
-1597612032,
+1018236928,
 "task"
 ],
 "tests/test_runtime_started.py::test_a_probe_calling_any_library_but_the_one_asked_alone_is_never_run[another]": [
@@ -55861,7 +56239,7 @@ null,
 "tests/test_sandbox.py::test_parent_death_kills_the_worker": [
 4.837,
 null,
-445235200,
+2589028352,
 "task"
 ],
 "tests/test_saved_models.py::test_a_dreamer_run_exports_its_world_model_and_agent_whole": [
@@ -56425,91 +56803,91 @@ null,
 "tests/test_selection_margins.py::test_a_candidate_pools_blocks_are_ranked_by_their_best_scores_beside_its_newest[1.0-True]": [
 0.003,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_candidate_pools_blocks_are_ranked_by_their_best_scores_beside_its_newest[1e-09-False]": [
 0.003,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_deepseek_v4_decoder_shows_every_selection_it_makes": [
 7.302,
 26.847,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_looped_routers_margin_is_its_nearest_passes": [
 0.26,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_mixture_routes_where_any_layer_it_holds_is_not_hashed[mixture0-True]": [
 0.003,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_mixture_routes_where_any_layer_it_holds_is_not_hashed[mixture1-True]": [
 0.002,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_mixture_routes_where_any_layer_it_holds_is_not_hashed[mixture2-False]": [
 0.002,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_mixture_routes_where_any_layer_it_holds_is_not_hashed[mixture3-True]": [
 0.002,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_pool_of_negative_scores_is_as_near_a_flip_as_its_gap_over_their_size": [
 0.003,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_router_that_selects_every_expert_and_group_flips_nothing[1]": [
 0.253,
 0.523,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_router_that_selects_every_expert_and_group_flips_nothing[4]": [
 0.073,
 0.205,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_selection_sown_whole_is_read_over_the_keys_it_may_take_at_its_own_budget[False-False]": [
 0.003,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_selection_sown_whole_is_read_over_the_keys_it_may_take_at_its_own_budget[True-True]": [
 0.003,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_zero_tie_holds_only_while_its_keys_stay_clear_of_every_heads_agreement[0.5-True]": [
 0.004,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selection_margins.py::test_a_zero_tie_holds_only_while_its_keys_stay_clear_of_every_heads_agreement[1e-09-False]": [
 0.008,
 null,
-3480530944,
+1514029056,
 "task"
 ],
 "tests/test_selective_template.py::test_a_decode_steps_scan_lowers_on_the_template[forward-1-sm100]": [
@@ -57501,31 +57879,31 @@ null,
 "tests/test_serving_compiled.py::test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on_rimes_launch[admitting]": [
 22.361,
 22.113,
-2229399552,
+2970562560,
 "task"
 ],
 "tests/test_serving_compiled.py::test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on_rimes_launch[drawing]": [
 12.708,
 40.951,
-2229399552,
+2970562560,
 "task"
 ],
 "tests/test_serving_compiled.py::test_a_pools_spilled_launches_are_one_list_on_every_process": [
 2.182,
 1.13,
-2229399552,
+2970562560,
 "task"
 ],
 "tests/test_serving_compiled.py::test_a_prefill_states_the_rows_it_leaves_with_no_trace_of_its_own": [
 0.037,
 0.038,
-2229399552,
+2970562560,
 "task"
 ],
 "tests/test_serving_compiled.py::test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100[decoding]": [
 6.661,
 6.969,
-2229399552,
+2970562560,
 "task"
 ],
 "tests/test_serving_compiled.py::test_a_scanned_servers_step_over_a_cache_in_host_memory_compiles_for_an_h100[drafting]": [
@@ -58647,211 +59025,211 @@ null,
 "tests/test_short_conv.py::test_a_16_bit_convs_weight_gradients_round_once_with_its_rows_split": [
 0.993,
 1.098,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d[bfloat16]": [
 1.292,
 1.822,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_a_narrow_conv_named_on_rime_launches_both_ways_and_computes_causal_conv1d[float32]": [
 0.952,
 1.153,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do[one token each]": [
 2.27,
 3.34,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do[permuted]": [
 2.846,
 4.329,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do[tree]": [
 2.305,
 3.217,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_rwkv4s_channel_walk_spans_are_as_long_as_their_checkpoints_fit": [
 5.167,
 null,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape0-parts0-4-False-False-False-True]": [
 1.584,
 3.181,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape1-parts1-4-False-True-False-True]": [
 1.189,
 2.546,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape10-parts10-10-False-False-True-True]": [
 1.915,
 4.736,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape2-parts2-4-False-False-True-True]": [
 1.101,
 2.886,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape24-parts24-2-True-False-False-False]": [
 0.589,
 1.021,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape25-parts25-4-True-False-False-False]": [
 0.885,
 1.191,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape3-parts3-4-True-False-False-True]": [
 1.17,
 2.74,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape4-parts4-4-True-False-True-True]": [
 1.157,
 2.602,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape5-parts5-3-True-True-False-True]": [
 1.264,
 3.573,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape6-parts6-3-True-True-True-True]": [
 1.084,
 2.756,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape7-parts7-3-True-True-False-True]": [
 1.142,
 2.691,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape8-parts8-2-True-False-False-True]": [
 0.779,
 1.527,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-bfloat16-shape9-parts9-3-True-True-False-True]": [
 1.297,
 2.77,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-float32-shape22-parts22-4-True-False-True-True]": [
 0.727,
 0.803,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[bfloat16-float32-shape23-parts23-3-True-True-True-True]": [
 0.702,
 0.897,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape11-parts11-4-False-False-False-True]": [
 0.734,
 1.351,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape12-parts12-4-False-True-False-True]": [
 0.738,
 1.591,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape13-parts13-4-False-False-True-True]": [
 0.668,
 1.204,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape14-parts14-4-True-False-False-True]": [
 0.753,
 0.888,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape15-parts15-4-True-False-True-True]": [
 0.737,
 0.826,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape16-parts16-3-True-True-False-True]": [
 0.941,
 1.679,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape17-parts17-3-True-True-True-True]": [
 0.775,
 1.341,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape18-parts18-3-True-True-False-True]": [
 0.804,
 1.363,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape19-parts19-2-True-False-False-True]": [
 0.436,
 0.973,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape20-parts20-3-True-True-False-True]": [
 0.855,
 2.364,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape21-parts21-10-False-False-True-True]": [
 1.016,
 1.386,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape26-parts26-2-True-False-False-False]": [
 0.359,
 0.401,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_short_conv.py::test_the_kernels_compute_causal_conv1d[float32-float32-shape27-parts27-4-True-False-False-False]": [
 0.616,
 0.603,
-1247289344,
+744128512,
 "task"
 ],
 "tests/test_single_file.py::test_a_single_file_converts_to_the_tensors_diffusers_from_single_file_does[flux]": [
@@ -58893,43 +59271,43 @@ null,
 "tests/test_slots.py::test_the_additive_gate_carries_a_nan_write_on": [
 0.361,
 0.543,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_slots.py::test_the_slots_are_as_exact_as_fla[abc/bf16]": [
 5.574,
 9.217,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_slots.py::test_the_slots_are_as_exact_as_fla[abc/fp32]": [
 1.324,
 5.361,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_slots.py::test_the_slots_are_as_exact_as_fla[gsa/bf16]": [
 0.783,
 2.376,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_slots.py::test_the_slots_are_as_exact_as_fla[gsa/fp32]": [
 0.788,
 2.268,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_slots.py::test_the_slots_are_as_exact_as_fla[lightnet/bf16]": [
 2.269,
 5.512,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_slots.py::test_the_slots_are_as_exact_as_fla[lightnet/fp32]": [
 1.041,
 2.986,
-1025277952,
+724688896,
 "task"
 ],
 "tests/test_source_schedulers.py::test_a_brownian_paths_slope_is_the_derivative_a_descent_to_its_point_reads": [
@@ -60158,13 +60536,13 @@ null,
 "tests/test_stacked_blocks.py::test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them[banked, weighed by probability]": [
 22.176,
 42.616,
-1056362496,
+3228880896,
 "task"
 ],
 "tests/test_stacked_blocks.py::test_a_rows_blocks_step_as_the_literal_chunk_loop_reads_them[layers]": [
 17.731,
 30.28,
-1056362496,
+3228880896,
 "task"
 ],
 "tests/test_stage_blocks.py::test_a_stack_of_like_blocks_over_stages_computes_what_one_device_computes[crossed_dit-fsdp2_stage2]": [
@@ -60794,13 +61172,13 @@ null,
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[kimi_delta_attention-plain]": [
 66.254,
 142.848,
-1731584000,
+1187106816,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[kpool_sparse_attention-plain]": [
 27.044,
 114.434,
-1731584000,
+1187106816,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[lightning_attention-plain]": [
@@ -60824,19 +61202,19 @@ null,
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[mamba3-plain]": [
 35.692,
 74.27,
-1919336448,
+1393754112,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[memory-plain]": [
 49.801,
 66.385,
-1919336448,
+1393754112,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[mla-plain]": [
 12.796,
 39.835,
-1652154368,
+1221345280,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[mlp-plain]": [
@@ -60854,13 +61232,13 @@ null,
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[qsa_attention-plain]": [
 32.43,
 55.352,
-1652154368,
+1221345280,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[short_conv-plain]": [
 16.091,
 27.399,
-1652154368,
+1221345280,
 "task"
 ],
 "tests/test_step_phases.py::test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in": [
@@ -61538,13 +61916,13 @@ null,
 "tests/test_supervised.py::test_a_run_restores_its_parameters_in_the_dtype_asked_or_refuses_one_this_process_cannot_hold": [
 3.369,
 6.399,
-1297424384,
+3201044480,
 "task"
 ],
 "tests/test_support_replay.py::test_an_adapted_head_rescores_its_support_and_trains_its_factors_alone": [
 65.504,
 97.94,
-707448832,
+967192576,
 "task"
 ],
 "tests/test_supported_products.py::test_a_product_of_a_support_issues_its_tiles_instructions_alone[sm120]": [
@@ -61562,25 +61940,25 @@ null,
 "tests/test_tensor_parallel_remat.py::test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_expert_collectives_alone": [
 6.181,
 8.195,
-2155757568,
+1581805568,
 "task"
 ],
 "tests/test_tensor_parallel_remat.py::test_a_step_rimes_plugin_compiles_takes_no_xla_option_and_no_place_apart_by_one": [
 0.004,
 null,
-2155757568,
+1581805568,
 "task"
 ],
 "tests/test_tensor_parallel_remat.py::test_a_tensor_parallel_step_at_its_rooms_edge_gathers_what_it_gathers_with_room_to_spare": [
 23.827,
 36.738,
-2155757568,
+1581805568,
 "task"
 ],
 "tests/test_tensor_parallel_remat.py::test_all_finite_tree_plan_signature_loop_runs_and_detached_distill_temperature": [
 2.106,
 2.077,
-2155757568,
+1581805568,
 "task"
 ],
 "tests/test_text_data.py::test_a_saved_runs_tokenizer_record_naming_a_file_out_of_its_directory_is_refused_before_any_io[../../saved_runs/victim/run.json]": [
@@ -61664,55 +62042,55 @@ null,
 "tests/test_text_rollout_contract.py::test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_reference[0.0-custom]": [
 0.209,
 null,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_reference[0.0-scheduler]": [
 0.534,
 0.821,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_reference[0.5-custom]": [
 0.182,
 null,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_reference[0.5-scheduler]": [
 0.31,
 null,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does[constructed]": [
 2.593,
 null,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does[episodes]": [
 4.525,
 7.515,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_eos_counts_as_action_and_reward_excludes_eos_and_padding": [
 3.888,
 7.31,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_every_registered_mixer_draws_padded_rows_as_their_unpadded_full_forwards_score[mamba3]": [
 19.487,
 27.497,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_text_rollout_contract.py::test_real_trainer_update_matches_raw_policy_ratio_with_behavior_recorded": [
 18.715,
 32.546,
-1110814720,
+1454710784,
 "task"
 ],
 "tests/test_tfds_read.py::test_prepared_records_reach_grain_batches_without_split_overlap[0]": [
@@ -62750,223 +63128,223 @@ null,
 "tests/test_tool_episodes.py::test_aborted_episode_leaves_the_previous_trainer_checkpoint_intact[cancel]": [
 1.568,
 1.858,
-3137331200,
+930131968,
 "task"
 ],
 "tests/test_tool_episodes.py::test_aborted_episode_leaves_the_previous_trainer_checkpoint_intact[tool]": [
 1.209,
 1.48,
-3137331200,
+930131968,
 "task"
 ],
 "tests/test_tool_episodes.py::test_trainer_update_and_checkpoint_continue_without_replaying_committed_episodes[1]": [
 9.585,
 28.252,
-3137331200,
+930131968,
 "task"
 ],
 "tests/test_tool_episodes.py::test_trainer_update_and_checkpoint_continue_without_replaying_committed_episodes[2]": [
 2.711,
 3.925,
-3137331200,
+930131968,
 "task"
 ],
 "tests/test_tools.py::test_a_bare_jit_anywhere_in_the_package_is_reported": [
 0.116,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_binders_statement_names_its_contract_written_in_place_or_by_name": [
 0.035,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_choice_keyed_on_the_device_generation_is_reported_outside_the_target_table": [
 0.071,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_comment_is_held_to_its_markers_alone_and_a_jax_private_read_to_foreign_objects": [
 0.032,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_construct_built_outside_its_owner_module_is_reported[checkpoint names]": [
 0.094,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_construct_built_outside_its_owner_module_is_reported[custom derivative]": [
 0.129,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_construct_built_outside_its_owner_module_is_reported[hlo modules]": [
 0.116,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_construct_built_outside_its_owner_module_is_reported[outer program]": [
 0.127,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_construct_built_outside_its_owner_module_is_reported[silu]": [
 0.127,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_construct_built_outside_its_owner_module_is_reported[softplus]": [
 0.124,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_feature_detected_by_its_exception_is_reported": [
 0.063,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_first_party_patch_is_reported_however_its_owner_was_imported_and_a_boundary_is_not": [
 0.037,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_kernel_file_read_on_a_clock_is_at_the_process_boundary_and_a_named_one_is_not": [
 0.052,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_module_rebound_for_every_caller_is_reported_outside_the_suite": [
 0.058,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_pallas_call_outside_the_launch_point_is_reported": [
 0.1,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_plugin_package_checks_its_own_source_with_dews_rules": [
 0.157,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_private_member_read_on_a_name_declared_a_foreign_class_is_no_models": [
 0.056,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_sleep_a_poll_or_a_retry_is_reported_where_nothing_leaves_the_process": [
 0.065,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_suppression_is_reported_in_every_file_and_a_string_or_function_that_spells_one_is_not": [
 0.038,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_test_that_checks_wording_or_source_text_is_reported_and_one_that_checks_behaviour_is_not": [
 0.047,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_a_test_that_skips_on_its_own_packages_import_is_reported": [
 0.032,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_an_errors_or_a_processs_wording_is_reported_and_its_parsed_output_is_not": [
 0.03,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_an_exception_a_logging_call_takes_whole_is_reported": [
 0.049,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_an_image_pipeline_receipt_names_its_dataset_and_none_of_its_hosts_directories": [
 1.066,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_gemma4_tiny_reference_check_exits_nonzero_on_mismatch_without_writing": [
 6.755,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_hf_reference_b_overlays_mtp_checkpoint_and_drops_retired_layer_scalars": [
 1.783,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_layout_parity_refuses_a_loss_whose_randomness_or_rounding_escapes_its_witness[loose]": [
 1.523,
 3.59,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_layout_parity_refuses_a_loss_whose_randomness_or_rounding_escapes_its_witness[narrowed]": [
 0.053,
 0.118,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_layout_parity_refuses_a_loss_whose_randomness_or_rounding_escapes_its_witness[unbounded]": [
 0.019,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_lint_slop_shares_alias_decoding_and_slop009_reports_a_module_past_its_limit": [
 0.063,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_the_delta_gates_timing_cells_run_each_arm_on_its_route": [
 1.356,
 2.548,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_the_host_offload_benchmark_counts_each_parameter_in_the_memory_space_it_was_compiled_for": [
 0.61,
 2.319,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_tools.py::test_the_host_offload_receipt_names_none_of_its_hosts_directories": [
 0.009,
 null,
-790044672,
+1144893440,
 "task"
 ],
 "tests/test_torchax_fallback.py::test_a_frozen_torch_base_kept_whole_drops_fsdp_from_the_name_tables_placement": [
@@ -63296,223 +63674,223 @@ null,
 "tests/test_trainer.py::test_a_cooldown_pending_at_a_checkpoint_a_failed_warm_landed_runs_first_on_resume[local]": [
 1.539,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_cooldown_pending_at_a_checkpoint_a_failed_warm_landed_runs_first_on_resume[persistent]": [
 1.675,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_preview_reading_its_batch_on_the_host_is_handed_each_evaluations_live_batch_alone": [
 0.613,
 1.017,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_records_where_its_optimizers_split_sent_each_parameter": [
 3.971,
 3.388,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_scores_its_validation_a_training_microbatch_at_a_time": [
 1.246,
 1.2,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_trains_past_a_midway_evaluation_that_fails_unscored": [
 5.443,
 6.362,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[best weights, local]": [
 0.771,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[cooldown fails]": [
 0.916,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[final fails, raised, last save refused]": [
 0.538,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[final fails, raised, last save short]": [
 0.612,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[final fails, raised]": [
 0.39,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[final fails]": [
 0.37,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[midway fails, raised]": [
 0.398,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[tuned, local, save short]": [
 0.485,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[tuned, local]": [
 0.745,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[tuned, save refused]": [
 0.677,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[tuned, saved first]": [
 1.035,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[tuned]": [
 0.419,
 1.968,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[warm fails, raised, local, last step]": [
 0.462,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[warm fails, raised, local]": [
 0.466,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[warm fails, raised]": [
 0.539,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_evaluation_or_the_save_before_it_fails_ends_as_its_policy_says[warm fails]": [
 0.458,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first[tuned landing short]": [
 0.897,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first[tuned]": [
 1.058,
 3.036,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first[warmed]": [
 0.699,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt": [
 0.339,
 null,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_runs_start_reports_each_phase_it_took_once": [
 0.727,
 1.051,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_state_built_from_a_held_tree_steps_without_freeing_the_tree": [
 4.836,
 5.671,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_step_compiles_from_its_arrays_shapes_before_they_are_placed": [
 7.65,
 7.582,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_step_read_in_microbatches_over_rows_a_data_axis_splits_trains_as_it_trains_whole[auto]": [
 1.017,
 3.305,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_step_read_in_microbatches_over_rows_a_data_axis_splits_trains_as_it_trains_whole[explicit]": [
 2.265,
 1.682,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_subclasss_own_initializer_starts_the_state_a_run_places": [
 2.079,
 3.54,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_supplied_state_keeps_an_optimizer_record_that_is_a_mapping_of_its_own_kind": [
 0.669,
 0.569,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters[init]": [
 0.592,
 1.564,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters[supplied]": [
 0.953,
 0.71,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_a_tree_of_any_kind_of_mapping_is_held_as_dicts_where_it_enters[write-back]": [
 0.47,
 0.432,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_trainer.py::test_native_frozen_variables_train_save_and_resume_as_plain_ones": [
 14.578,
 12.696,
-2076401664,
+848924672,
 "task"
 ],
 "tests/test_training_dtypes.py::test_a_lookup_at_its_threshold_takes_narrow_and_scalar_ids_as_the_whole_take[int8]": [
@@ -64004,103 +64382,103 @@ null,
 "tests/test_tree_checkpoints.py::test_a_leaf_marks_the_same_from_the_host_as_on_the_devices[bfloat16]": [
 0.019,
 0.042,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_leaf_marks_the_same_from_the_host_as_on_the_devices[bool]": [
 0.54,
 0.797,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_leaf_marks_the_same_from_the_host_as_on_the_devices[float64]": [
 0.024,
 0.056,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_leaf_marks_the_same_from_the_host_as_on_the_devices[int32]": [
 0.019,
 0.044,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_leaf_marks_the_same_from_the_host_as_on_the_devices[uint8]": [
 0.022,
 0.048,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_listing_after_a_restore_and_close_opens_nothing": [
 2.236,
 null,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_reader_beside_the_run_lists_each_step_as_it_commits": [
 0.141,
 null,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_sharded_tree_restores_onto_another_mesh": [
 0.133,
 0.234,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_steps_rollout_tree_restores_alone_and_a_step_without_one_holds_none": [
 3.356,
 3.497,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_tree_reads_as_host_arrays_without_a_template": [
 0.092,
 0.086,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_tree_restores_bit_for_bit_with_its_control": [
 1.022,
 0.94,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_a_where_rule_reads_the_direction_of_the_ranking_a_step_is_ranked_by": [
 0.113,
 null,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_an_interrupted_run_resumes_to_the_uninterrupted_state": [
 0.33,
 1.329,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_keep_retains_latest_periodic_and_best_tree_steps": [
 1.217,
 1.259,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_checkpoints.py::test_two_keys_of_one_data_and_two_implementations_are_told_apart": [
 0.205,
 0.748,
-520114176,
+1239937024,
 "task"
 ],
 "tests/test_tree_speculation.py::test_a_trees_first_two_tokens_are_drawn_as_the_target_draws_them[picked]": [
 61.356,
 50.427,
-984903680,
+1764438016,
 "task"
 ],
 "tests/test_tree_speculation.py::test_a_trees_first_two_tokens_are_drawn_as_the_target_draws_them[sampled]": [
 26.792,
 25.913,
-984903680,
+1764438016,
 "task"
 ],
 "tests/test_truth_float64.py::test_a_tpus_truth_is_float64s_past_float32s_range": [
@@ -65336,7 +65714,7 @@ null,
 "tests/test_world_model_runs.py::test_a_dynamics_stage_over_labeled_clips_derives_its_action_width_from_them": [
 16.56,
 20.622,
-922705920,
+1474768896,
 "task"
 ],
 "tests/test_wrapped_runs.py::test_a_block_run_the_trainer_quantizes_reloads_quantized": [
