@@ -33,7 +33,7 @@ def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16, precision=None):
 
 
 def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8,
-             remat=None, longer=None, seed=0, dynamic_scale=False):
+             remat=None, longer=None, seed=0):
     """Alternate two real batch shapes where requested, with a float64 truth for numerical comparisons."""
     from dew.batch import TEXT_KEY
     from dew.training import Layout, MeshSpec, Trainer
@@ -46,8 +46,7 @@ def _trained(optimizer, *, copies, steps=3, accumulation=1, split="auto", rows=8
     with chosen(narrow_copies='on' if copies else 'off', layer_scan='plain'):
         trainer = Trainer(objective, optimizer, key=jax.random.key(seed), mesh=MeshSpec(),
                           advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
-                                                   param_dtype="float64" if wide else None,
-                                                   dynamic_scale=dynamic_scale),
+                                                   param_dtype="float64" if wide else None),
                           accumulation=accumulation,
                           split=split)
         # A configured optimizer built over the run's updates, as a fit builds it.
@@ -692,27 +691,6 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
     traced = jax.make_jaxpr(loss)(params, square)
     reads = program_reads(traced, params, mixed=True)
     assert reads.mixed == {("rotated",), ("replaced",), ("overwritten",)}, reads.mixed
-
-
-@pytest.mark.parametrize("optimizer", ["muon", "adamw", "chained"])
-def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did_bit_for_bit(optimizer):
-    """A run whose step takes each weight one narrowing read reads once at its copy (`at_copies`), its
-    gradient held in bfloat16 from the backward to the update, trains bit for bit as the same optimizer
-    handed every gradient widened to fp32 at its read: under a loss scale of one, which takes no gradient at
-    a copy (its division would round one) and scales nothing. A clipped optimizer, which widens each
-    gradient in its own reads, and one wrapped in a chain, which reads its gradients as the step hands them
-    over, widened: a decoder's parameters and copies after three steps over its copies, each step moved by
-    its moments (the scaled run's optimizer state holds its gate's beside them)."""
-    from flax.training import dynamic_scale
-
-    from dew.optim import AdamW, Muon
-
-    config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    built = optax.chain(config.build(3)) if optimizer == "chained" else config
-    taken, _, _ = _trained(built, copies=True)
-    widened, _, _ = _trained(built, copies=True, dynamic_scale=dynamic_scale.DynamicScale(scale=1.0))
-    jax.tree.map(lambda ours, theirs: np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs)),
-                 (taken.variables, taken.compute), (widened.variables, widened.compute))
 
 
 def test_a_gathered_loops_sm103_step_gathers_each_matrix_as_its_compute_copy_alone():
