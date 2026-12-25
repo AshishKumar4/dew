@@ -179,10 +179,10 @@ def _launched(target: str, program, operands) -> set[str]:
             for equation in programs.equations(traced.jaxpr) if equation.primitive in programs.NATIVE_KERNELS}
 
 
-def test_a_bf16_layer_trains_on_the_template():
-    """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward and its gradient each on the recurrence
-    template (`generation.routes`), its op's output in bf16 as mamba_ssm's `y`, which the template's fast
-    backward takes. Asked in fp32, its gradient fell to the portable math (row 16681)."""
+def test_a_bf16_layer_trains_on_rimes_launches():
+    """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward and its gradient each on Rime's launches
+    (`generation.routes`), its op's output in bf16 as mamba_ssm's `y`. Asked in fp32, its gradient fell to
+    the portable math (row 16681)."""
     from dew.nn.kernels import generation
 
     sites = mamba3_sites
@@ -191,7 +191,7 @@ def test_a_bf16_layer_trains_on_the_template():
         with generation.assumed("sm90"), generation.routes() as found:
             jax.eval_shape(product, *operands)
         kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
-        assert kernels == {"mosaic_gpu"}, found
+        assert kernels == {"rime"}, found
 
 
 BACKWARD_LAUNCHES = ("recurrence_scores_back", "recurrence_reverse", "recurrence_local_back",
