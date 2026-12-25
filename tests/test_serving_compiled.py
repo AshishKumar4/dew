@@ -130,13 +130,15 @@ def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm103"])
 def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(target):
     """A server's decoding step that drafts and verifies blocks of four over 16-key pages, compiled for
-    `target`: its verify's queries read the pool through their rows' table, and nothing in the step gathers
-    the keys or values of every row (row 19915: each layer copied them, and sorted each slot's document to
-    find which a query sees). Nor does it copy a pool of pages to hold it as it was before the draft wrote
-    them. It writes the tokens a row keeps into its history once, where no criterion reads one between."""
+    `target`: its verify's queries read the pool through their rows' table, as do those that hand the block's
+    states from one prediction depth to the next, and nothing in the step gathers the keys or values of every
+    row (row 19915: each layer copied them, and sorted each slot's document to find which a query sees; row
+    20224: so did each depth but the last). Nor does it copy a pool of pages to hold it as it was before the
+    draft wrote them. It writes the tokens a row keeps into its history once, where no criterion reads one
+    between."""
     from dew.sampling import Speculative
 
-    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=1)
+    decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_nextn_predict_layers=2)
     params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
                           initialized(decoder, jnp.ones((1, 4), jnp.int32)))
     policy = dataclasses.replace(GREEDY, strategy=Speculative(block=4))

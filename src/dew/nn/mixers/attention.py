@@ -1778,12 +1778,18 @@ class CausalSelfAttention(nn.Module):
         """Whether a cached call's queries, each over its row's one document up to its own slot, run as a
         mixed step's rows do (`_one_work_list`), each row's keys read where they lie (`_spanned`): a
         speculative block's verify (`staged`, a few queries a row), whose forward read a dense copy of every
-        row's pages a layer and found by a sort of each slot's document which its queries see; and any call
-        under a relative bias, a decode step's one query or an admission's prompts, where the launch adds the
-        bias (`KVStore.attends_rows`' `biased`), which wrote its bias out over every slot of the cache and
-        turned every row's keys and values over to read them."""
-        queries = masking.query.shape[1]
-        if self.relative_bias is None and not (is_staged() and queries > 1):
+        row's pages a layer and found by a sort of each slot's document which its queries see; over a pool any
+        queries of a row that one tile of the launch takes, as a prediction depth's over the block a row
+        keeps, which reads a row's pages once, as a copy of them does; and any call under a relative bias, a
+        decode step's one query or an admission's prompts, where the launch adds the bias
+        (`KVStore.attends_rows`' `biased`), which wrote its bias out over every slot of the cache and turned
+        every row's keys and values over to read them."""
+        queries, softcap = masking.query.shape[1], self.ctx.attn_logit_softcap
+        sinks = self.sinks if not self.projected_sinks else jax.ShapeDtypeStruct(
+            masking.query.shape[:3], jnp.float32)
+        few = is_staged() or (store.layout.page_size is not None
+                              and store.tile(masking.query, softcap, sinks) == queries)
+        if self.relative_bias is None and not (queries > 1 and few):
             return False
         if queries > 1:
             ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
@@ -1794,10 +1800,7 @@ class CausalSelfAttention(nn.Module):
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
-                and self._one_work_list(
-                    store, masking.query, self.sinks if not self.projected_sinks else
-                    jax.ShapeDtypeStruct(masking.query.shape[:3], jnp.float32),
-                    biased=self.relative_bias is not None))
+                and self._one_work_list(store, masking.query, sinks, biased=self.relative_bias is not None))
 
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
