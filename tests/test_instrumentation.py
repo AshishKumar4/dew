@@ -214,6 +214,20 @@ class TickGatedTracker(RecordingTracker):
             self.ticked[step].set()
 
 
+def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_past_it():
+    """A compiled program's modules are read from XLA once within a plan's block (`modules_held`), however
+    many of its readers ask, nested blocks sharing the outermost's; past it each read takes its own and none
+    is kept beside the program, whose module copies a live trainer or server would otherwise hold for as long
+    as it runs (row 20292)."""
+    compiled = jax.jit(lambda x: x * 2).lower(jnp.ones(4)).compile()
+    with hlo.modules_held():
+        with hlo.modules_held():
+            first = hlo.compiled_modules(compiled)
+        assert first and hlo.compiled_modules(compiled) is first
+    assert hlo.compiled_modules(compiled) is not first
+    assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
+
+
 def test_making_programs_counts_each_moment_once_and_the_compiles_of_a_batch_side_by_side():
     """What making a program takes (`compiles.made`): JAX's work on it, a trace within another a part of it,
     and where its compile is read from JAX's persistent cache, what that saved; or, where an earlier process
