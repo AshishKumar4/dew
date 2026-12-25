@@ -11,7 +11,15 @@ from reference_error import as_given, assert_as_exact, dew_path
 from test_residual_reads import decoder, moved_draw
 
 from dew.nn.backbones.decoder_stack import Loop
-from dew.nn.pass_rules import PassReads, ResidualReads, TimeReads, active_rows, mixed_table, weighed_rows
+from dew.nn.pass_rules import (
+    ActiveRows,
+    PassReads,
+    ResidualReads,
+    TimeReads,
+    active_rows,
+    mixed_table,
+    weighed_rows,
+)
 
 
 @pytest.mark.parametrize("read_at, step", [(PassReads(5), None), (TimeReads(5), None),
@@ -51,9 +59,12 @@ def test_a_pass_contracts_the_rows_its_weights_reach_as_it_contracts_every_row(r
     weights = reads.row_weights(index=4, tau=0.5, step=step)
     held = weighed_rows(active_rows(weights, read_at.active_rows, read_at.knot_rows), table)[1]
     assert held.shape == (run, 3)
-    # Each token's own run of its rows, its tables' rows read at it alone (row 19917).
+    # Each token's own run of its rows, its tables' rows read at it alone (row 19917), where the run is
+    # fewer rows than the reads hold; every row otherwise.
     tokens = active_rows(every[-1], read_at.active_rows, read_at.knot_rows)
-    assert tokens.weights.shape == (1, 9, run) and tokens.start.shape == (1, 9)
+    assert isinstance(tokens, ActiveRows) == (run < read_at.rows)
+    if isinstance(tokens, ActiveRows):
+        assert tokens.weights.shape == (1, 9, run) and tokens.start.shape == (1, 9)
 
 
 @pytest.mark.parametrize("read_at, step", [(TimeReads(5), None), (TimeReads(5, shortcut=True), 0.25),
