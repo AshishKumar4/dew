@@ -153,7 +153,13 @@ def owned() -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session):
-    """From the session's end on, what runs is every file's; and how collection found each file."""
+    """From the session's end on, what runs is every file's; and how collection found each file. One that ran
+    no test, as it holds none or the selection set each aside, is visited here: its row hangs on its
+    collection, which every record holds (unvisited it kept no record, and 18 files' empty rows ran again in
+    every train)."""
+    for name, count in collected.items():
+        if count == deselected.get(name, 0):
+            lifetime.switch(name)
     lifetime.switch(lifetime.SHARED)
     if counted := os.environ.get("DEW_COLLECTED"):
         with open(counted, "w") as out:

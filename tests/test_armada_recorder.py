@@ -232,14 +232,21 @@ def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(c
 def test_each_start_needs_its_own_record_though_two_start_alike(ci, tmp_path, monkeypatch, cache_worker):
     """Two children a file starts alike are two starts, each owing a record: two that record themselves
     keep the file's key, and one that records itself beside one that starts with no site (-S), which no
-    recorder sees, leave the file without one, so an edit to what the second ran cannot reuse its row."""
+    recorder sees, leave the file without one, so an edit to what the second ran cannot reuse its row. A
+    tool that runs none of the checkout's code owes none, and a file with no test to run keeps its row by its
+    text."""
     plain = "    subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_two.py": "import subprocess, sys\ndef test_two():\n" + plain * 2,
         "test_twice.py": "import subprocess, sys\ndef test_twice():\n" + plain
                          + "    subprocess.run([sys.executable, '-S', 'src/other.py'], check=True)\n",
+        "test_tool.py": "import subprocess\ndef test_tool():\n    subprocess.run(['sleep', '0'])\n",
+        "test_none.py": "def helper():\n    return 1\n",
+        "test_away.py": "import pytest\n@pytest.mark.network\ndef test_away():\n    pass\n",
         "test_b.py": PASSING["test_b.py"]}, {"other.py": "print('other')\n"})
-    assert reused() == [True, False, True]
+    assert reused() == [True, False, True, True, True, True]
+    (tmp_path / "tests/test_none.py").write_text("def helper():\n    return 2\n")
+    assert reused() == [True, False, True, False, True, True]
 
 
 MODULE = """import functools
@@ -446,7 +453,8 @@ def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_pa
                                                                        cache_worker):
     """A child a test file starts that forks, as the suite's fork server does each worker, keeps the file its
     key, which holds what ran before the fork and in the forked child alike, though that child is killed. So
-    does one the test process spawns through multiprocessing, whose key holds what the child ran."""
+    does one the test process spawns through multiprocessing, whose key holds what the child ran, where Python
+    audits that start too, as 3.14 does."""
     forks = ("import os, signal, site, sys, sysconfig\n"
              "site.addsitedir(sysconfig.get_paths()['purelib'])\n"
              "sys.path.insert(0, 'src')\nimport m\nm.before()\npid = os.fork()\n"
@@ -456,7 +464,12 @@ def test_a_fork_of_a_files_child_is_followed_with_what_its_parent_ran(ci, tmp_pa
     reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
         "test_forks.py": "import subprocess, sys\ndef test_forks():\n"
                          "    subprocess.run([sys.executable, 'tests/forks.py'], check=True)\n",
-        "test_spawns.py": ON_SRC + "import multiprocessing, m\ndef test_spawns():\n"
+        "test_spawns.py": ON_SRC + "import _posixsubprocess, multiprocessing, m\n"
+                          "started = _posixsubprocess.fork_exec\n"
+                          "def audited(args, programs, *rest):\n"
+                          "    sys.audit('_posixsubprocess.fork_exec', programs, args, None)\n"
+                          "    return started(args, programs, *rest)\n"
+                          "_posixsubprocess.fork_exec = audited\ndef test_spawns():\n"
                           "    child = multiprocessing.get_context('spawn').Process(target=m.after)\n"
                           "    child.start()\n    child.join()\n    assert child.exitcode == 0\n",
         "forks.py": forks}, {"m.py": module})
