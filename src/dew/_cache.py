@@ -764,6 +764,13 @@ def collecting[Context: Hashable](context: Context, attribute: str | None = None
     return context
 
 
+def _collectors() -> tuple[Hashable, ...]:
+    """The contexts registered as collecting (`COLLECTING`), read in one step: a module registering its own
+    (`collecting`, on its first import) in another thread while a trace reads them grows the registry, which
+    a loop over it would be walking."""
+    return tuple(COLLECTING)
+
+
 def _listed(context: Hashable, collection) -> list:
     """The list `collection`, `context`'s, collects into (`collecting`'s attribute of it, or itself)."""
     attribute = COLLECTING[context].attribute
@@ -792,7 +799,7 @@ def collecting_as_stated() -> Iterator[None]:
     """A block in which each collecting context holding a collection (`COLLECTING`) holds `COLLECTS`: a held
     trace's key read in it states whether each collects, never which collection, as JAX keys on it."""
     with contextlib.ExitStack() as stack:
-        for context in COLLECTING:
+        for context in _collectors():
             if _held_by(context) is not None:
                 stack.enter_context(_holding(context, COLLECTS))
         yield
@@ -804,7 +811,7 @@ def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
     into the block around it only where its trace is taken (`collect_again`), its first time too."""
     found: list[tuple[Hashable, tuple]] = []
-    fresh = [(context, type(held)()) for context in COLLECTING if (held := _held_by(context)) is not None]
+    fresh = [(context, type(held)()) for context in _collectors() if (held := _held_by(context)) is not None]
     with contextlib.ExitStack() as stack:
         for context, made in fresh:
             stack.enter_context(_holding(context, made))
@@ -818,7 +825,7 @@ def collectors_key() -> tuple:
     context collecting replayable facts that holds a collection (`COLLECTING`: what the trace collected is
     collected again wherever it is taken, `collect_again`), so a trace made where none collected is no
     weighing's."""
-    return tuple(context for context in COLLECTING if _held_by(context) is not None)
+    return tuple(context for context in _collectors() if _held_by(context) is not None)
 
 
 def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:
