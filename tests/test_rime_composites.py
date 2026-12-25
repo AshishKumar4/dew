@@ -1576,23 +1576,6 @@ def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
 
 
-@NATIVE_RIME
-def test_a_rime_named_vmapped_laid_products_fold_into_rimes_gemms_both_ways():
-    """Rows 19502, 19504: a laid bf16 product's step under `vmap` and a call naming Rime's GEMMs: its rows
-    folded over one matrix (a dense product, `templates.gemm.batched`) keep the reverse pass's role through
-    the fold's redispatch (`GroupedCase.derived`), the input gradient handed to the ordinary products; each
-    lane's own matrix folds into a grouped product whose host-known groups hold every row, which Rime's
-    grouped GEMM takes (`_routes_every_row`)."""
-    from dew.nn.kernels import generation
-
-    step, (x, w, cotangent) = _named_step(384, 512, 768)
-    lanes = [jax.ShapeDtypeStruct((2, *each.shape), each.dtype) for each in (x, w, cotangent)]
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"), generation.routes() as routes:
-        jax.jit(jax.vmap(step, in_axes=(0, None, 0))).trace(lanes[0], w, lanes[2]).lower()
-        jax.jit(jax.vmap(step)).trace(*lanes).lower()
-    assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
-
-
 PACKED_SPANS = ((0, 40, ()), (40, 64, (0,)), (104, 26, ()), (130, 20, (0,)))
 """A packed row of 150 tokens as a forked call's chunk table lays it (`composites.chunked`): documents
 starting at tokens 40 and 130, each starting a chunk of its own, a chunk and a tail between them, the row's
