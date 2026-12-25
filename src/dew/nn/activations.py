@@ -33,7 +33,7 @@ import jax
 import jax.numpy as jnp
 from flax.typing import Dtype
 
-from dew.algebra import tangents
+from dew.nn.derived import tangents
 
 from . import derivative_kinds
 from .derivative_kinds import Protected
@@ -93,13 +93,14 @@ def _logistic(x) -> jax.Array:
 
 def logistic_meaning(x):
     """`1 / (1 + e^-x)` in at least float32, rounded once to `x`'s dtype: the one logistic's meaning, whose
-    JAX derivative the engine derives `logistic`'s tangent from (`dew.algebra.tangent_cases`' `logistic`)."""
+    JAX derivative the engine derives `logistic`'s tangent from (`tools.algebra.tangent_cases`'
+    `logistic`)."""
     wide = x.astype(jnp.promote_types(x.dtype, jnp.float32))
     return jax.nn.sigmoid(wide).astype(x.dtype)
 
 
 LOGISTIC = Statement("test_silu_holds_every_order", derived="logistic")
-"""Dew's one logistic's derivative: the engine's tangent (`dew.algebra.tangent_cases`' `logistic`), under
+"""Dew's one logistic's derivative: the engine's tangent (`tools.algebra.tangent_cases`' `logistic`), under
 the numerics in force where it is called."""
 
 _LOGISTIC_REALIZATION = Realization(_logistic, kind=Protected(computes=logistic_value))
@@ -107,8 +108,8 @@ _LOGISTIC_REALIZATION = Realization(_logistic, kind=Protected(computes=logistic_
 algebra's normal form reads as that operation."""
 
 LOGISTIC_KIND = bound_kind(LOGISTIC, _LOGISTIC_REALIZATION)
-"""The span kind the binder binds the logistic in (`bound_kind`), which the algebra's recognizer takes for
-the logistic and its derivative (`dew.algebra.recognize`)."""
+"""The span kind the binder binds the logistic in (`bound_kind`), which the generator reads as Dew's one
+logistic (`tools.algebra.printed`)."""
 
 _bound_logistic = bind(LOGISTIC, _LOGISTIC_REALIZATION)
 
@@ -236,7 +237,7 @@ class Xielu(nn.Module):
 
 def ungated_activation(name: str, x: jax.Array) -> jax.Array:
     """`x` through the `UNGATED` activation `name`, in `x`'s dtype, one region
-    (`derivative_kinds.Activation`, a fusion pass's epilogue's); callers check `name` first."""
+    (`derivative_kinds.Activation`); callers check `name` first."""
     return marked(derivative_kinds.Activation(name, gated=False), UNGATED[name])(x)
 
 
@@ -444,9 +445,9 @@ def _dispatched(activation, portable, kernel, implementation, axes):
     for its call (every order of its derivative is the portable product's;
     every level runs the kernels), else `portable`, which every other activation runs, on the operands'
     sums where they hold partial ones (`sharding.sums_first`, row 17929). Whichever runs is
-    one region of `activation`'s gated product over the operands (`derivative_kinds.Activation`), the seam a
-    fusion pass's epilogue replaces from its kind (`_gate_function`'s activation and the rounded product,
-    `_gated`); inlined, it is what the dispatcher emits."""
+    one region of `activation`'s gated product over the operands (`derivative_kinds.Activation`: its
+    activation and the rounded product, `_gate_function`, `_gated`); inlined, it is what the dispatcher
+    emits."""
     from .sharding import sums_first
 
     @sums_first

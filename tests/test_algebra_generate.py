@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 from reference_error import assert_as_exact, seeds_for
 
-from dew.algebra import acceptance, format_cases, generate, tangent_cases, tangents
-from dew.sampling import guidance_cases
+from dew.nn.derived import tangents
+from tools.algebra import acceptance, format_cases, generate, guidance_cases, tangent_cases
 
 DECLARING = (acceptance, format_cases, tangent_cases, guidance_cases)
 """The declaring modules (`generate.DECLARING`), imported: `generate.DECLARATIONS` holds each declaration."""
@@ -19,9 +19,10 @@ FORMS = [(name, policy) for name, form in generate.DECLARATIONS.items() for poli
 
 
 def _derived(name: str):
-    """The generated function of a declaration, from its module beside the declaring one."""
+    """The generated function of a declaration, from Dew's derived tables' module named as its declaring
+    one (`generate._path`)."""
     module, function = name.rsplit(".", 1)
-    return getattr(importlib.import_module(f"{module}_derived"), function)
+    return getattr(importlib.import_module(f"dew.nn.derived.{module.rsplit('.', 1)[1]}"), function)
 
 
 @pytest.fixture
@@ -45,19 +46,17 @@ def test_the_written_modules_are_what_generation_writes(on_its_platform):
 
 def test_a_compiled_ftz_replay_flushes_each_equation_before_the_next_reads_it():
     """A compiled FTZ replay flushes fp32's least normal halved to zero before the doubling reads it."""
-    from dew import algebra
     from dew.nn.kernels import options
 
     least = jnp.full((4,), np.finfo(np.float32).tiny, jnp.float32)
-    with algebra.passes(on=False):
-        found = options.owned_program(generate._flushing(lambda x: (x * 0.5) * 2.0))(least)
+    found = options.owned_program(generate._flushing(lambda x: (x * 0.5) * 2.0))(least)
     np.testing.assert_array_equal(np.asarray(found), np.zeros(4, np.float32))
 
 
 def test_one_helper_shares_a_mask_whose_literal_is_typed_by_the_value_it_selects():
     """A literal's dtype anchor can share a slot only where every copy fills them alike
     (row 15684)."""
-    from dew.algebra import _component_sharing, printed
+    from tools.algebra import _component_sharing, printed
 
     def masked(gate, value):
         spread = jax.lax.broadcast_in_dim(gate, (4, 3), (0,))

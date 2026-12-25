@@ -410,8 +410,7 @@ class GatedMLP(nn.Module):
         if self.activation == XIELU:
             return self._learned
         if isinstance(self.activation, str) and self.activation in UNGATED:
-            # A named activation is one region wherever it runs (`ungated_activation`), a fusion pass's
-            # epilogue of the projection before it, the down projection's too where it follows it.
+            # A named activation is one region wherever it runs (`ungated_activation`).
             return functools.partial(ungated_activation, self.activation)
         return self.activation
 

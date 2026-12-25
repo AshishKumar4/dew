@@ -34,7 +34,7 @@ class _Norm:
 def laws(meaning: Callable, primals: Sequence[jax.ShapeDtypeStruct]) -> list[tuple[str, Callable]]:
     """The unit norm's form of `meaning`'s tangent where `meaning` (of one primal) is a unit norm beside its
     inverse length (`_matched`), over `(primal, direction, *values)` returning its tangents and then its
-    values, as a derived tangent's whole derivative does (`dew.algebra.tangents.derivative`); none for any
+    values, as a derived tangent's whole derivative does (`dew.nn.derived.tangents.derivative`); none for any
     other meaning."""
     norm = _matched(jax.make_jaxpr(meaning)(*primals)) if len(primals) == 1 else None
     if norm is None:

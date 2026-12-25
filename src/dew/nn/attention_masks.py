@@ -763,7 +763,7 @@ def reaching_rows(key_length: int, sliding_window: int | None) -> int | None:
     (`window_sides`), each later one's window ending before the keys do; None where every row does (no
     window, causality keeping key 0 in every row's reach); none of a call of no keys. A call with no mask,
     key bounds, key validity, counted places or another sequence's documents sees what this says
-    (`visible_rows`), and a recognized program's call is read by it (`dew.algebra.recognize`)."""
+    (`visible_rows`)."""
     if int(key_length) == 0:
         return 0
     if sliding_window is None:

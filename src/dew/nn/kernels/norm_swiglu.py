@@ -39,7 +39,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Hashable
-from typing import ClassVar, NamedTuple, Protocol, overload
+from typing import ClassVar, NamedTuple, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -55,7 +55,7 @@ from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_
 from dew.nn.kernels import launches
 
 from .. import programs
-from ..precision import EXACT_FLOAT32, activation_and_slope, float32_dot_general, rms_weighted, rounded_to
+from ..precision import EXACT_FLOAT32, activation_and_slope, rms_weighted, rounded_to
 from ..sharding import (
     automatic_axes,
     excess_axes,
@@ -73,7 +73,7 @@ from .generation import INHERENT, Choice
 from .row_maps import shard_spec, whole_rows
 from .selection import Kernel, Op, Requirement, select
 from .templates import layout
-from .templates.hooks import Hook, Side
+from .templates.hooks import Hook
 
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 ROW_ELEMENTS = 2048
@@ -296,7 +296,6 @@ class _Logical:
                     Realization(self.function, kind=KernelGlue(), tile=LogicalShape(self.shape)))(y)
 
 
-
 @functools.lru_cache(maxsize=256)
 def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
     """Whether a norm launch's `epilogue` (the launch's prepared hook of a `_Logical` activation), or with
@@ -353,25 +352,16 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     return place(*entries), place(*entries[:-2], entries[-1])
 
 
-@overload
 def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: int = 0, kept: int | None = None
-                  ) -> T: ...
-
-
-@overload
-def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, ...]) -> tuple: ...
-
-
-def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
+                  ) -> T:
     """`local(*operands)` as it runs: whole where no mesh axis splits, else on each shard (`on_shards`) of
     whole rows, the first operand's last `whole` dimensions whole on every device (`whole_rows`), the others
     placed as its rows and those marked `replicated` (a norm's weight) whole on every shard, widened
     (`sharding.widened_whole`), so the weight's gradient sums over the shards before it is rounded to its own
     dtype. Every
     output takes the first operand's place, an Explicit one's as it was given; with `kept`, each keeps only
-    the last `kept` of the first's whole dimensions (a collapsed read's features of its streams'), or each
-    output its own of a tuple (written streams beside a value a row: `formed_statistics`). Its map on the
-    context's mesh, else on the one its first operand's type places it on (`sharding.typed_mesh`, row
+    the last `kept` of the first's whole dimensions (a collapsed read's features of its streams'). Its map on
+    the context's mesh, else on the one its first operand's type places it on (`sharding.typed_mesh`, row
     17924); its rows and outputs `reduced` as its rows' types all are, on the map and placed back alike
     (`sharding.reduced_by`, rows 17929 and 17979), its public dispatch taking partial sums
     (`sharding.sums_first`)."""
@@ -386,11 +376,10 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
         def kept_spec(dims: int) -> jax.sharding.PartitionSpec:
             return jax.sharding.PartitionSpec(*entries, *(None,) * dims, reduced=reduced)
 
-        specs = tuple(map(kept_spec, kept)) if isinstance(kept, tuple) else kept_spec(kept)
         outputs = on_shards(local, kept_spec(whole),
                             tuple(widened_whole(operand) if index in weights else operand
                                   for index, operand in enumerate((first, *operands[1:]))), weights,
-                            out_specs=specs)
+                            out_specs=kept_spec(kept))
         if placed is None:
             return outputs
         given = spec_partitions(placed.spec, first.ndim)
@@ -399,9 +388,6 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
             return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
                 *given[:first.ndim - whole], *given[first.ndim - dims:], reduced=reduced))
 
-        if isinstance(kept, tuple):
-            return tuple(jax.sharding.reshard(each, back(dims))
-                         for each, dims in zip(outputs, kept, strict=True))
         return jax.tree.map(lambda each: jax.sharding.reshard(each, back(kept)), outputs)
 
 
@@ -541,18 +527,6 @@ NORM: Op[NormCase] = Op(
                   else RIME_NORM.name if _rime_rows.rime_planned(case, _rime_rows.plan_norm_case)
                   else FUSED_NORM.name))
 """The norm selector: `rime`, `pallas`, or `xla`."""
-WRITTEN_SUPPORTS: tuple[Requirement[NormCase], ...] = (
-    *NORM_SUPPORTS,
-    Requirement('register_budget', lambda case: case.written_fits,
-                "a single output part of the formed write exceeds the hardware register budget",
-                row=INHERENT),
-)
-FUSED_WRITTEN = Kernel[NormCase]('pallas', WRITTEN_SUPPORTS)
-WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_WRITTEN, Kernel('xla', (), generic=True, portable=True)),
-                           lambda case: 'pallas')
-"""A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused norm's
-requirements hold, a run's norms' choice (`rms_norm`) naming it alike: it writes the streams once, where XLA
-writes them and reads them back for their squares and the next site's map, whatever a norm's receipt."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *, branch=None, axes=None,
@@ -993,11 +967,11 @@ def _realized(forward, backward, *, hooking: bool = False, forming: bool = False
     meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
     (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue). With
     `hooking`, its pullback hooked too (`Realization.hooked`): `backward` takes a hook on its first operand's
-    cotangent, whose consumers the algebra pass fuses into the reverse launch; with `parts`, a hook taking
+    cotangent, whose consumers run in the reverse launch; with `parts`, a hook taking
     every part of a collapsed cotangent's tile at once (`Realization.hooked_parts`). With `forming`, its
     pullback with its first operand formed in the launch (`Realization.formed`): `backward` takes `formed`, a
-    `Hook` making that operand's tiles from its sides, which the algebra pass fills with the program making
-    it, the operand itself a zero never read."""
+    `Hook` making that operand's tiles from its sides, which its caller fills with the program making it,
+    the operand itself a zero never read."""
     def pulled(saved, operands, cotangents, live, **formed):
         leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents, **formed),
                                                         operands, strict=True) if operand is not None]
@@ -1535,117 +1509,6 @@ def _parted_axes(axes):
     hyper-connection's streams) from those of its features' result (`axes`, None for none): its parts' axis
     named by none."""
     return None if not axes else (*axes[:-1], None, axes[-1])
-
-
-@tuning.lowered_once(('dtype', 'interpret', 'formed', 'plan'))
-def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed, plan=None) -> tuple:
-    """Streams formed from their laid `sides` (`formed`, a `formed_rows.Formed`) written in `dtype` beside
-    each row's fp32 sums of them as written (`stream_map.statistics_walk`)."""
-    from dew.nn.kernels import stream_map
-
-    return stream_map.statistics_walk(sides, table, dtype=dtype, interpret=interpret, formed=formed,
-                                      round_tile=_round, refused=_refused("register_budget"), plan=plan)
-
-
-@dataclasses.dataclass(frozen=True)
-class FormedStatistics(_Relieved):
-    """A hyper-connection's written streams and each row's sums of them (`_statistics_walk`): one column
-    walk, its tile and programs its own (`rows.column_walk`), its one config the heuristic, read by none."""
-
-    config_cls: ClassVar[type[RowsConfig]] = RowsConfig
-
-    ROWS: ClassVar[tuple[str, ...]] = ('sides',)
-
-    HOOKS: ClassVar[tuple[str, ...]] = ('formed',)
-
-    def traced(self, name: str, value) -> str | None:
-        del name
-        return formed_rows.traced(value)
-
-    def _fwd(self, sides: tuple, table, *, dtype: str, interpret: bool, config: RowsConfig, formed,
-             plan=None, return_residuals: bool = False):
-        del config
-        return _statistics_walk(sides, table, dtype=dtype, interpret=interpret, formed=formed,
-                                plan=plan), None
-
-    def _get_heuristics_config(self, ba) -> RowsConfig:
-        width = ba.arguments['sides'][0].shape[1] // formed_rows.taken(ba.arguments['formed']).parts
-        return RowsConfig(_row_block(width), 4)
-
-    def variants(self, ba) -> tuple[RowsConfig, ...]:
-        return (ba.heuristics_config,)
-
-
-_FORMED_STATISTICS = FormedStatistics()
-
-
-def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, interpret: bool,
-                        plan=None) -> tuple:
-    """`formed_statistics` of the streams its side `at` holds (`formed_rows.anchor`), on the tokens it is
-    given (a shard's, or every token where XLA's program runs over the mesh as it is): its launch
-    (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same, `kernel` 'xla'."""
-    out = jnp.dtype(out)
-    if kernel == 'xla':
-        # The sides read on their own axes (`formed_rows.whole`: no split features merged with their parts nor
-        # split tokens flattened, row 17621); the squares summed where each token's parts are whole (17727).
-        streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
-        wide = streams.astype(jnp.float32)
-        squares = jnp.sum(jnp.square(wide), axis=(-2, -1))
-        placed = formed_rows.parts_placed(streams, formed.sides[at])
-        if table is None:
-            return placed, squares
-        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`).
-        mixes, parts, width = table.shape[0], *streams.shape[-2:]
-        sums = float32_dot_general(wide, table.astype(jnp.float32).reshape(mixes, parts, width),
-                                   (((wide.ndim - 2, wide.ndim - 1), (1, 2)), ((), ())))
-        return placed, squares, sums
-    *rows, parts, width = formed.sides[at].value.shape
-    lead = tuple(rows)
-    made, laid = formed_rows.formed_sides(formed, lead, parts, _refused("formed_side"))
-    streams, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made,
-                                                interpret=interpret, plan=plan)
-    written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
-    if sums is None:
-        return written
-    return (*written, sums.reshape(*lead, table.shape[0]))
-
-
-def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementation: str = 'auto'):
-    """A hyper-connection's written streams and each token's fp32 sum of their squares: `(streams, squares)`,
-    the streams `[..., parts, width]` formed by `formed` (a `Hook`, `fn(*reads)` the streams' `parts` tiles,
-    as the program forming them rounds each, from its sides' reads, each side's kind by its axes,
-    `formed_rows.KINDS`) rounded to `dtype` and written once, `squares` `[...]` their sum of squares, each
-    value rounded first (`hyper_connections.stream_mixes`'); with `table` (`[mixes, parts * width]`, the next
-    site's map) `(streams, squares, sums)`, `sums` `[..., mixes]` each token's fp32 written streams flattened
-    parts-major against each of its rows, unscaled. One launch where its selector takes the streams' rows
-    (`WRITTEN`; `implementation` as a norm's), else XLA's program of the same. `axes`, the streams'
-    features' logical axes: a mesh's split of the tokens runs a shard each (`_per_shard`), the table whole on
-    each, XLA's program over the mesh as it is. Forward alone: the algebra pass's form of a step's write."""
-    from dew.nn.kernels import stream_map
-
-    at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
-    parts, width = formed.sides[at].value.shape[-2:]
-    plan = stream_map.plan_formed_write(formed, parts=parts, first=at, dtype=out, width=width)
-    # The norm's case of the streams' rows as the launch lays them, including the derived write budget.
-    case = dataclasses.replace(norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
-                               written_fits=plan is not None)
-    kernel = _selected(WRITTEN, case, implementation)
-    if kernel == 'xla':
-        # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
-        # which a mesh's split of no stated axes leaves none of.
-        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
-    order = formed_rows.ordered(at, len(formed.sides))
-    count = len(order)
-
-    def local(*values):
-        given = dict(zip(order, values[:count], strict=True))
-        hook = Hook(formed.fn, tuple(Side(given[each], side.axes) for each, side in enumerate(formed.sides)))
-        return _written_statistics(hook, at, values[count] if table is not None else None, out, kernel=kernel,
-                                   interpret=not generation.cuda_at_least(8, 0), plan=plan)
-
-    values = (*(formed.sides[each].value for each in order), *(() if table is None else (table,)))
-    return _per_shard(local, _parted_axes(axes), values, (False,) * count + (True,) * (table is not None), 2,
-                      kept=(2, 0) if table is None else (2, 0, 1))
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,

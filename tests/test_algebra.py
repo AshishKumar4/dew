@@ -1,7 +1,6 @@
-"""Dew's algebraic rewrite of a program (`dew.algebra`, docs/design/algebra.md): a jaxpr held as an e-graph,
-its rules applied, and the cheapest form under the cost model extracted, which computes the program's values.
-The rewritten programs are held to the accuracy gate against the unrewritten ones (check 1), every rule to its
-own left side, and the rewrite to one output for one input in any process."""
+"""Dew's algebra (`dew.algebra`, docs/design/algebra.md): a jaxpr held as an e-graph, its rules applied, and
+the cheapest form under the cost model extracted. Every rule is held to its own left side (check 1), and an
+extraction to one output for one input in any process."""
 
 import json
 import os
@@ -15,35 +14,6 @@ import numpy as np
 from reference_error import assert_as_exact
 
 from dew import algebra
-from dew.algebra import records
-from dew.nn.kernels.templates import refusals
-
-
-def rows(seed: int, *shapes) -> tuple[jax.Array, ...]:
-    """Rows of `shapes` drawn from `seed`, in float32."""
-    rng = np.random.default_rng(seed)
-    return tuple(jnp.asarray(rng.standard_normal(shape), jnp.float32) for shape in shapes)
-
-
-def traces_cheaper(traced, *operands) -> bool:
-    """Whether tracing `traced` splices a form priced cheaper than as traced, read from the rewrite report."""
-    with refusals.scope():
-        jax.make_jaxpr(traced)(*operands)
-        return any(made.spliced and made.after < made.before for made in records.rewrites())
-
-
-def cheaper_spliced(program, *operands) -> bool:
-    """Whether tracing `program` rewritten splices a cheaper form (`traces_cheaper`)."""
-    return traces_cheaper(algebra.rewritten(program), *operands)
-
-
-def count_above(x, a):
-    return jnp.sum((x > a).astype(x.dtype), axis=-1)
-
-
-def two_sums(x, y, a):
-    """Two exact floating counts of different masks, a legal single-pass reduction."""
-    return count_above(x, a) + count_above(y, a)
 
 
 def test_each_rule_holds_its_right_side_to_its_left_side():

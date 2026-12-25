@@ -169,7 +169,7 @@ class StepCompiled:
     its plan: the microbatches it reads each batch in, their rows, every
     compile the search made (`dew.training.memory.Probe`), its kernels
     (`dew.training._lowering.KernelReport.record`), and the kernels those compiles found spilling, the
-    launch configs they refused and the regions the algebra pass rewrote as they traced
+    launch configs they refused and the regions the algebra rewrote as they traced
     (`dew.training.planning.FitSearch.kernels`)."""
     seconds: float
     remat: JSON

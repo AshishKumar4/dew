@@ -250,13 +250,12 @@ def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_na
     assert (accumulation > 1) == bool(set(block) & set(handed)), sorted(handed)
 
 
-def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ, *,
-                 jit=jax.jit) -> jax.stages.Lowered:
-    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, traced by
-    `jit` and lowered for `devices` GPUs of `target` split as `mesh` splits them, as their programs are
-    compiled (`_stepping`)."""
+def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
+    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, traced and
+    lowered for `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled
+    (`_stepping`)."""
     with _stepping(model, target, devices, mesh, length) as (step, operands):
-        return jit(step).trace(*operands).lower()
+        return jax.jit(step).trace(*operands).lower()
 
 
 @contextlib.contextmanager
@@ -342,47 +341,6 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert "ui16" in keys and "i16" not in keys, keys
     banks = [(entry[1], entry[2]) for entry in found if entry[0] == "bank gradient"]
     assert not banks, banks
-
-
-def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[tuple[int, float]]:
-    """Each collapsed norm reverse's call in `lowered`'s StableHLO (`rms_norm_backward`'s launch reading each
-    row's `streams` weights) the step reaches, each lowered once with the times a step runs it
-    (`lowered.kernel_launches`: a function every layer calls, once a call), as a device's typed operands
-    state it: how many arrays of its streams' layout (the rows' streams laid side by side, its cotangent's
-    own) it reads. Its streams themselves, one; the residual streams' cotangent its hook adds to its own,
-    another: one the call left to an add outside it reads none beside them."""
-    from dew.nn.kernels.lowered import kernel_launches
-
-    found = []
-    for call, times in kernel_launches(lowered):
-        operands, results = call.signature
-        laid = max((shape for shape, _ in results), key=math.prod, default=())
-        if (call.name.startswith("rms_norm_backward") and laid
-                and (laid[0], streams) in {shape for shape, _ in operands}):
-            found.append((sum(shape == laid for shape, _ in operands), times))
-    return found
-
-
-def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in_their_launch():
-    """The frontier decoder in bf16, its training step through its compile point (`dew.jit`, the algebra
-    pass's `hooked.written`) for four compile-only B200s under fully sharded weights: each
-    hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`) reverses with the residual streams'
-    cotangent added to its own in its launch's hook, a stream's tile each, so in its lowered program every
-    collapsed norm reverse's call reads that cotangent beside its streams (`norm_reverses_streams_read`),
-    none leaving the `[t, streams, width]` add after it (sm103's largest boundary row: an add and convert
-    after each read norm's reverse), one norm's as another's; as `jax.jit` traces the step, each reads its
-    streams alone, the add XLA's after it. The two launch as many, site for site: a norm whose reverse the
-    pass left to XLA's operations would launch none."""
-    import dew
-    from dew.training import MeshSpec
-
-    model, mesh = frontier(1, 1, 1, dtype="bfloat16"), MeshSpec(fsdp=4)
-    streams = model.hyper_connections.hc_mult
-    written = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh), streams)
-    rewritten = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh, jit=dew.jit), streams)
-    assert written and {reads for reads, _ in written} == {1}, written
-    assert rewritten and min(reads for reads, _ in rewritten) >= 2, (rewritten, written)
-    assert sum(times for _, times in rewritten) == sum(times for _, times in written), (rewritten, written)
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
@@ -604,9 +562,7 @@ def test_each_mixer_dispatch_and_arm_traces_inside_a_gathered_loops_explicit_reg
     """A training step of a two-layer decoder looped twice over both layers, gathered (`Loop.gathered`: its
     passes read each weight gathered once, inside a region where every mesh axis is Explicit and the copies'
     gradients stay reduced over fsdp), traced for an assumed H100 with its parameters placed as a run's
-    layout places them and its program rewritten into Dew's kernels as the compile point rewrites it
-    (`dew.algebra.rewritten`): it traces, and its passes read the weights gathered."""
-    from dew.algebra.program import rewritten
+    layout places them: it traces, and its passes read the weights gathered."""
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels import generation
     from dew.nn.kernels.generation import compile_only_gpus
@@ -635,7 +591,7 @@ def test_each_mixer_dispatch_and_arm_traces_inside_a_gathered_loops_explicit_reg
     with contextlib.ExitStack() as stack:
         for context in contexts:
             stack.enter_context(context)
-        program = jax.jit(rewritten(jax.grad(loss), kernels=True)).trace(tree["params"], rest, ids).jaxpr
+        program = jax.jit(jax.grad(loss)).trace(tree["params"], rest, ids).jaxpr
     gathered = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "all_gather"]
     assert gathered, case
 
@@ -832,8 +788,6 @@ def _assert_hybrid_looped_sm103_contracts(lowered, launched_calls, calls: set[st
     """Verify row 18758/18759/19006 contracts on compiled hybrid `sm103` HLO and binaries: positive forward
     and reverse evidence at the adapted ResidualReads site, FSDP-local row placement, zero singleton scatters,
     zero spills, and bounded compiled temporary memory."""
-    import math
-
     from dew.nn.pass_rules import READ_SITES
     from dew.telemetry.instrumentation import hlo_instructions
 
@@ -961,11 +915,10 @@ def test_an_offloaded_loop_over_explicit_fsdp_and_manual_experts_steps_as_its_sa
 def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot) -> None:
     """All-Manual `shard_map(check_vma=True)` offloaded MoE parity + compiled `sm103` HLO offload witness
     + GPU pipelined host-offload compiler options + derived multi-rank/low-cgroup host-memory defaults
-    + stable `_cache.OFFLOADED` registration order (rows 19027, 19028)."""
+    (rows 19027, 19028)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from reference_error import assert_rows_near
 
-    from dew import _cache
     from dew.nn.kernels import generation
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.objectives.lm.objective import LMObjective
@@ -1043,8 +996,6 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
     assert "xla_gpu_pipeline_all_gather" not in off_opts
     assert save_opts is None or "xla_gpu_enable_pipelined_host_offloading" not in save_opts
 
-    # `_cache.OFFLOADED` is appended after `NAMED_DECISIONS` so existing context IDs never shift.
-    assert _cache._CONTEXTS.index(_cache.OFFLOADED) > _cache._CONTEXTS.index(_cache.NAMED_DECISIONS)
     _check_host_memory_defaults()
 
 

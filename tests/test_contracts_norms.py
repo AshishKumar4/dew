@@ -216,7 +216,7 @@ def test_the_precision_seams_hold_every_order():
 
 
 def test_generated_compensated_words_hold_every_order():
-    from dew.algebra._generated import added_words, multiplied_words
+    from dew.nn.derived._generated import added_words, multiplied_words
 
     def written(a, b, c, d):
         return (a * b) + (c + d)

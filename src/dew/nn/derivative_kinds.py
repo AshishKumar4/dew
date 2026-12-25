@@ -1,5 +1,5 @@
 """What a marked span of a program is (`Kind`), read as an object, never a name, and the call primitive that
-marks one (`marked_call_p`): to the algebra pass, a span it keeps (`Protected`), rewrites freely (`Algebra`,
+marks one (`marked_call_p`): to the algebra, a span it keeps (`Protected`), rewrites freely (`Algebra`,
 `KernelGlue`, `Surrogate`) or ends a region at (`Activation`); to a kernel's count of its work, a walk's
 step, a tile's visit, a streamed step, an issued product or a rare span (`templates.emission`).
 
@@ -31,22 +31,20 @@ class FieldHook:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class Protected:
-    """A span the algebra pass keeps as it is: an error-free transform's (`dew.nn.precision`), whose
-    residual a reassociation would cancel; or, where it names what it `computes`, one operation of Dew's
-    in at least float32 and rounded once to its operand's dtype (`dew.nn.precision.logistic_value`, Dew's
-    one logistic, `dew.nn.activations.logistic`), which the algebra's normal form reads as that operation
-    (`dew.algebra.normal_form`), its arithmetic Dew's wherever it is fused. Every protected span bound with a
-    derivative of its own is `declared` with that derivative's statement (`dew.nn.derivatives.bound_kind`,
+    """A span the algebra keeps as it is: an error-free transform's (`dew.nn.precision`), whose residual a
+    reassociation would cancel; or, where it names what it `computes`, one operation of Dew's in at least
+    float32 and rounded once to its operand's dtype (`dew.nn.precision.logistic_value`, Dew's one logistic,
+    `dew.nn.activations.logistic`), its arithmetic Dew's wherever it is fused. Every protected span bound with
+    a derivative of its own is `declared` with that derivative's statement (`dew.nn.derivatives.bound_kind`,
     set there alone), so a reader of the span reaches its meaning (a typed replay's widening); a reader that
     takes one naming what it computes for its operation takes its derivative for the operation's only where
-    the statement is the one Dew's own binding of it states (`dew.algebra.recognize`:
-    `dew.nn.activations.LOGISTIC`). A declared span states its call's static arguments too (`statics`, each
-    position and value, `dew.nn.derivatives.bound_span`), so a reader tracing the statement's meaning places
-    them as the binder does. The kind is compared and hashed by what it computes and its statement (`key`),
-    its statement by its own equality where it hashes, as a frozen statement does (the recognizer's
-    logistic, `dew.algebra.recognize`, whatever numerics its call states), else as its identity states it;
-    never by its statics, a call's own (its span's function holds them), nor by a hash a statement's
-    callable lacks."""
+    the statement is the one Dew's own binding of it states (`dew.nn.activations.LOGISTIC`). A declared span
+    states its call's static arguments too (`statics`, each position and value,
+    `dew.nn.derivatives.bound_span`), so a reader tracing the statement's meaning places them as the binder
+    does. The kind is compared and hashed by what it computes and its statement (`key`), its statement by its
+    own equality where it hashes, as a frozen statement does (Dew's logistic, whatever numerics its call
+    states), else as its identity states it; never by its statics, a call's own (its span's function holds
+    them), nor by a hash a statement's callable lacks."""
     computes: Callable | None = None
     declared: Statement | None = None
     statics: tuple[tuple[int, object], ...] = ()
@@ -127,11 +125,11 @@ class KernelGlue:
     read: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
     hooked: Callable | None = dataclasses.field(default=None, compare=False)
     """A launch's pullback span's call with a hook on its first result before its store
-    (`dew.nn.derivatives.Realization.hooked`), which the algebra pass fills; None for any other span."""
+    (`dew.nn.derivatives.Realization.hooked`), which its caller fills; None for any other span."""
     formed: Callable | None = dataclasses.field(default=None, compare=False)
     """A launch's pullback span's call with its first operand formed in its pass from the values a row-local
-    program reads (`dew.nn.derivatives.Realization.formed`), which the algebra pass fills; None for any
-    other span."""
+    program reads (`dew.nn.derivatives.Realization.formed`), which its caller fills; None for any other
+    span."""
     hooked_operands: tuple[int, ...] = dataclasses.field(default=(0,), compare=False)
     """The operands whose cotangent its hook may take (`dew.nn.derivatives.Realization.hooked_operands`):
     the first, a product's matrix too, whose kernel gradient its launch forms."""
@@ -168,7 +166,7 @@ def undeclared[K](kind: K) -> K | Protected | KernelGlue:
 
 @dataclasses.dataclass(frozen=True)
 class Algebra:
-    """A derivative written only to restructure algebra, which the pass rewrites freely and the engine
+    """A derivative written only to restructure algebra, which the algebra rewrites freely and the engine
     retires once it derives the form itself."""
 
 
@@ -203,10 +201,8 @@ class Issued:
 @dataclasses.dataclass(frozen=True)
 class Activation:
     """An activation's region (`dew.nn.activations`): `name`'s activation of its operand, or where `gated` a
-    gated product's, the activation of its gate times its up projection, its operands gate then up. A gated
-    one a fusion pass replays as a matmul's epilogue (`dew.algebra.fusion._activation`); either ends the
-    algebra's region around it (`program.WITHIN`); inlined, it lowers to its body, Dew's arithmetic as it
-    stands."""
+    gated product's, the activation of its gate times its up projection, its operands gate then up. Inlined,
+    it lowers to its body, Dew's arithmetic as it stands."""
     name: str
     gated: bool
 
@@ -265,7 +261,7 @@ class Quantized:
 
 type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued | Taken
              | Activation | Rare | Quantized | RowWeights)
-"""What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
+"""What a marked span is, read as an object, never a name: to the algebra, or to a kernel's count."""
 
 
 type TangentKind = Protected | KernelGlue | Algebra

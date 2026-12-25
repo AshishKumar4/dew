@@ -4,8 +4,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra.generate import Cases, ComponentForm, SurrogateBodies, SurrogateCase
 from dew.sampling import guidance
+from tools.algebra.generate import Cases, ComponentForm, SurrogateBodies, SurrogateCase
 
 
 def _flat_tangent(c, u, scale, dc, du, ds, value):

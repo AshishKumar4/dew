@@ -518,12 +518,14 @@ def _placed(mesh, drawn):
 
 @contextlib.contextmanager
 def _on_float64():
-    """The float64 run's context (`assert_contract`'s truths): x64 on its float64 device, the algebra pass
-    off, as the gate runs every float64 truth (`arm_arithmetic.unrewritten`), so the gate's check 1 runs the
-    same compiled program (`_on_a_mesh`'s truth)."""
-    from dew.algebra import passes
+    """The float64 run's context (`assert_contract`'s truths): x64 on its float64 device, compiled as XLA
+    writes it (Rime's rewriter off, `options.without_pass`), as the gate runs every float64 truth
+    (`arm_arithmetic.unrewritten`), so the gate's check 1 runs the same compiled program (`_on_a_mesh`'s
+    truth)."""
+    from dew.nn.kernels.options import RIME_REWRITER_PASS, compiled_with, without_pass
 
-    with jax.enable_x64(new_val=True), on_float64_device(), passes(on=False):
+    with (jax.enable_x64(new_val=True), on_float64_device(),
+          compiled_with(without_pass(None, RIME_REWRITER_PASS))):
         yield
 
 

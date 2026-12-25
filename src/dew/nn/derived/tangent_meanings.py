@@ -1,6 +1,6 @@
-"""The meanings of the derivatives the engine derives (`dew.algebra.tangent_cases`' declarations): each
-the function as written whose JAX derivative its tangent is, by its declaration's name (`MEANINGS`). Plain
-JAX alone, read at run time where an operand's dtype has no generated form (`dew.algebra.tangents.tangent`):
+"""The meanings of the derivatives the engine derives (`tools.algebra.tangent_cases`' declarations): each the
+function as written whose JAX derivative its tangent is, by its declaration's name (`MEANINGS`). Plain JAX
+alone, read at run time where an operand's dtype has no generated form (`dew.nn.derived.tangents.tangent`):
 its JAX derivative the tangent. Their float64 truths, generation's alone, are the declarations'."""
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def unit_rows(x, eps: float | None = None):
     least float32 and `rsqrt(sum(w^2) + eps)`, eps under the root (`precision.L2NORM_EPS` where None):
     `precision.l2norm`'s meaning, its inverse length an output of its own, so an order above the first reads
     it through the derived rule, never `rsqrt`'s own derivative. The eps is a static of the value: the law
-    that derives its tangent (`dew.algebra.unit_norm`) reads it nowhere."""
+    that derives its tangent (`tools.algebra.unit_norm`) reads it nowhere."""
     from dew.nn.precision import L2NORM_EPS
 
     wide = _wide(x)

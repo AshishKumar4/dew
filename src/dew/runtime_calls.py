@@ -179,21 +179,22 @@ def runtime_probe(call: str, device: Device, element: str
 
 
 def _library_program(call: str, element: str, operands: tuple) -> jax.stages.Compiled:
-    """Lower the probe without replacing its library call with a custom kernel."""
+    """Lower the probe, its library call as the program states it, which Rime's rewriter in XLA
+    (`options.RIME_REWRITER_PASS`) takes none of."""
     import jax.numpy as jnp
 
-    from dew.algebra.program import passes
-    from dew.nn.kernels.options import program
+    from dew.nn.kernels.options import RIME_REWRITER_PASS, program, without_pass
 
-    with passes(on=False):
-        if call == "__cudnn$conv":
-            return program(_convolved).compiled(*operands)
-        options = {"xla_gpu_enable_triton_gemm": False,
-                   "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
-        if call == "__cublas$gemm" and element in ("f32", "f64"):
-            return program(_solved, step=options).compiled(*operands)
-        product = functools.partial(jnp.matmul, preferred_element_type=jnp.int32 if element == "s8" else None)
-        return program(product, step=options).compiled(*operands)
+    written = without_pass(None, RIME_REWRITER_PASS)
+
+    if call == "__cudnn$conv":
+        return program(_convolved, step=written).compiled(*operands)
+    options = {**written, "xla_gpu_enable_triton_gemm": False,
+               "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
+    if call == "__cublas$gemm" and element in ("f32", "f64"):
+        return program(_solved, step=options).compiled(*operands)
+    product = functools.partial(jnp.matmul, preferred_element_type=jnp.int32 if element == "s8" else None)
+    return program(product, step=options).compiled(*operands)
 
 
 def runtime_started(devices: Sequence[Device],

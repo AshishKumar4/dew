@@ -8,7 +8,6 @@ import jax
 import jax.numpy as jnp
 import kernel_matrix
 import pytest
-import test_algebra_recognize as recognize_tests
 import test_attention_masked_rows as masked_rows
 import test_decode_attention as decode
 import test_kernels as kernels
@@ -21,14 +20,12 @@ from dew.nn.kernels.generation import bf16_dot_runs
 
 pytestmark = pytest.mark.gpu(reason="each route's GPU kernel: Triton, flash, cuDNN and the band")
 
-EXACT_NAN_ROWS = "exact NaN rows its run compiles and reads, no check-1 site for a prepare to compile ahead"
-FORWARD_MODE_ORDERS = "retained jits traced outside and inside forward mode in turn, in each order"
 FUSED_PARTS = 2
 FLASH_SEEDS = 8
 
 
 def test_the_fused_attention_routes_run_on_this_gpu(without_deterministic_ops):
-    """Fused GPU attention routes (Flash cache documents, windowed bf16 band, cuDNN recognizer cells)."""
+    """Fused GPU attention routes (Flash cache documents, windowed bf16 band, FlashAttention-2 on an A100)."""
     run_cells([
         *(Cell(f"flash reads a cache call's documents as exactly as jax.nn reads its mask: window {window}",
                functools.partial(
@@ -38,14 +35,6 @@ def test_the_fused_attention_routes_run_on_this_gpu(without_deterministic_ops):
         Cell("packed windowed bf16 attention runs its band on par",
              when(bf16_dot_runs(), BF16_PRODUCTS, functools.partial(
                  local.packed_windowed_bf16_attention_runs_its_band_on_par, without_deterministic_ops))),
-        Cell("a plain program's row of no mass is left off cuDNN",
-             when(bf16_dot_runs(), BF16_PRODUCTS,
-                  recognize_tests.a_plain_programs_row_of_no_mass_is_left_off_cudnn),
-             at_run=EXACT_NAN_ROWS),
-        Cell("a plain program's forward-mode attention on cuDNN is on par",
-             when(bf16_dot_runs(), BF16_PRODUCTS,
-                  recognize_tests.a_plain_programs_forward_mode_attention_on_cudnn_is_on_par),
-             at_run=FORWARD_MODE_ORDERS),
         *cells_of(_flash_inference_forward_is_on_par_on_an_a100, "sm80",
                   fault=lambda: "rows 13288 / 13319: FlashAttention-2's forward, flash_inference's "
                                 "undifferentiated arm, native at the A100 cell's shape"),

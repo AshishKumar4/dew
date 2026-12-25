@@ -1,6 +1,6 @@
 """The generator's first acceptance cases (docs/design/algebra.md §1.5): two forms of a derived attention
 backward, each equal to its alternative in the reals, whose choice is decided by their error alone
-(`dew.algebra.generate`). Each declared here and generated beside this module (`acceptance_derived.py`).
+(`tools.algebra.generate`). Each declared here and generated into `dew.nn.derived.acceptance`.
 
 - The probabilities through a saved log-sum-exp, `exp(s - (m + log t))`: `log t` rounded into a value as
   large as the logits (past the reference's error on mapped dK and dQ), where `exp(s - m) / t` is on par,
@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra.generate import Cases, StableForm, declare
+from tools.algebra.generate import Cases, StableForm, declare
 
 ROWS, KEYS, WIDTH = 64, 256, 64
 """A block of queries, its keys and the head's width."""

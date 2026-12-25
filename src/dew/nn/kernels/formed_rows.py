@@ -90,16 +90,15 @@ def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, wi
 
 def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     """The streams `[..., parts, width]` `hook` forms (`fn(*reads)` the streams' `parts` tiles) of its sides
-    read whole on their own axes, as a launch's tiles read them (`Formed`'s): a stream's parts each
-    `[rows, width]`, a value a row a part `[rows, 1]` each (a pair's `tiles[j][k]`), a row's columns as they
-    lie, a value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows'
-    last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
-    row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
-    (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
-    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie: the
-    streams' parts whole on each device, which a caller reduces over there and splits again after
-    (`parts_placed`, row 17727); `refused(why)` raised where a side follows no kind's axes, lies on none of
-    the rows at its kind's extents, or none holds a stream's parts."""
+    read whole on their own axes, as a launch's tiles read them (`Formed`'s): a stream's parts each `[rows,
+    width]`, a value a row a part `[rows, 1]` each (a pair's `tiles[j][k]`), a row's columns as they lie, a
+    value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows' last
+    mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one row,
+    as a launch lays them. XLA's program of the sides as they lie, merging none of their axes (a mesh may
+    split a stream's features apart from its parts, row 17621), each axis it reads a part at a time whole
+    where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie: the streams' parts
+    whole on each device (row 17727); `refused(why)` raised where a side follows no kind's axes, lies on none
+    of the rows at its kind's extents, or none holds a stream's parts."""
     if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -123,30 +122,6 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     values = tuple(map(_parts_whole, hook.sides))
     # One row: a leading axis of one beside the sides' own placement, dropped from the streams formed.
     return formed(*values) if lead else formed(*(value[None] for value in values))[0]
-
-
-def parts_placed(streams: jax.Array, held: Side) -> jax.Array:
-    """`streams`, formed of sides read a part whole (`whole`), their parts axis split again as `held`
-    (the side holding their parts) split it, as a launch's streams are each device's own parts
-    (`_per_shard`'s kept parts): over each of its mesh axes, in their order, that no other axis of the
-    streams took as their forming placed them (a branch's features split, say)."""
-    from dew.mesh import mesh_axes
-    from dew.nn.sharding import explicit_spec, reduced_by
-
-    if (placed := explicit_spec(held.value)) is None:
-        return streams
-    split = placed.spec.partitions[held.value.ndim - len(held.axes) + held.axes.index("parts")]
-    formed = explicit_spec(streams)
-    entries: list[str | tuple[str, ...] | None] = (
-        [None] * streams.ndim if formed is None else list(formed.spec.partitions))
-    used = {axis for entry in entries for axis in mesh_axes(entry)}
-    # Each of the parts' mesh axes no other axis of the streams took, in its order.
-    free = tuple(axis for axis in mesh_axes(split) if axis not in used)
-    if not free:
-        return streams
-    entries[-2] = free[0] if len(free) == 1 else free
-    return jax.sharding.reshard(streams, jax.sharding.NamedSharding(
-        placed.mesh, jax.sharding.PartitionSpec(*entries, reduced=reduced_by(streams))))
 
 
 def _parts_whole(side: Side) -> jax.Array:
@@ -310,8 +285,8 @@ class AtOnce:
 class Cotangent:
     """A norm reverse's fused consumers of its input's cotangent (`RmsBackward`'s `cotangent`): `fn(dx,
     *sides) -> outputs`, `dx` a tile of the cotangent as its consumers read it, rounded to its stored
-    `dtype`, each side tile in its own (`sides`, one a laid operand) at the tile's shape; the algebra pass's
-    fill of a norm's hooked reverse (`Realization.hooked`). With `fn` an `AtOnce` (`parted`), its streams'
+    `dtype`, each side tile in its own (`sides`, one a laid operand) at the tile's shape; a caller's fill of
+    a norm's hooked reverse (`Realization.hooked`). With `fn` an `AtOnce` (`parted`), its streams'
     consumers at once: `dx` every stream's tile (a tuple a part) and each side read as its kind (`kinds`, a
     collapsed read's sides following named axes, `KINDS`) across the `parts` (`laid`), giving each output's
     tiles a part: a mix's sides formed in the launch (row 15739)."""
@@ -392,11 +367,10 @@ def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Tile, ...], side_parts
 @dataclasses.dataclass(frozen=True)
 class Formed:
     """Streams formed in a row launch from their sides (`rows.reduce_rows`' `formed`: a collapsed norm's,
-    `norm_swiglu._collapsed_backward_call`'s, and a hyper-connection's written streams',
-    `norm_swiglu.formed_statistics`): `fn(*sides)` gives the streams' `parts` tiles in `dtype`, each side
-    read as its kind (`grouped`) in its own of `dtypes`, as the region it stands for reads it (the row
-    engine reads every source in fp32). The launch reads the side at `first` (a stream's parts side by
-    side, whose rows and width it lays its rows by) first and the rest after in their order (`roles`)."""
+    `norm_swiglu._collapsed_backward_call`'s): `fn(*sides)` gives the streams' `parts` tiles in `dtype`, each
+    side read as its kind (`grouped`) in its own of `dtypes`, as the region it stands for reads it (the row
+    engine reads every source in fp32). The launch reads the side at `first` (a stream's parts side by side,
+    whose rows and width it lays its rows by) first and the rest after in their order (`roles`)."""
 
     fn: Callable
     kinds: tuple[str, ...]

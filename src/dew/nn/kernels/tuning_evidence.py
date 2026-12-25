@@ -28,7 +28,7 @@ def fingerprint(closed) -> str:
         digest.update(repr(parts).encode())
 
     def read(parameter) -> Hashable:
-        # A parameter as the algebra pass keys it, an object no structural key reads by its type alone: the
+        # A parameter as the algebra keys it, an object no structural key reads by its type alone: the
         # same in every process (`terms.opaque`).
         return opaque(parameter_key(parameter))
 

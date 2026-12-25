@@ -48,7 +48,6 @@ from numpy.lib.array_utils import normalize_axis_tuple
 
 from dew import _cache, _environment, _facts
 from dew._devices import on_cuda
-from dew.algebra import tangents
 from dew.mesh import explicit_placement, kept_axes, mesh_axes
 from dew.nn.derivative_kinds import Protected
 from dew.nn.derivatives import (
@@ -62,6 +61,7 @@ from dew.nn.derivatives import (
     with_gradients_formed_at,
     with_tangents_formed,
 )
+from dew.nn.derived import tangents
 
 # The division's public names, which its callers read here as before it had a module of its own; its
 # lowerings and software form its own module's (`dew.nn.division`).
@@ -634,7 +634,7 @@ def scalar_power2(x: jax.Array, k: jax.Array) -> jax.Array:
 
 _exp = contracted("test_accurate_exp_holds_every_order")(
     tangents.derived(_exp_value, lambda base2: "exp2" if base2 else "exp", nondiff_argnums=(0,)))
-"""`_exp_value`, its derivative the engine's (`dew.algebra.tangent_cases`' `exp` and `exp2`)."""
+"""`_exp_value`, its derivative the engine's (`tools.algebra.tangent_cases`' `exp` and `exp2`)."""
 
 
 def accurate_exp(x, *, base2: bool = False) -> jax.Array:
@@ -665,11 +665,11 @@ def logistic_value(x) -> jax.Array:
 
 
 def logistic_and_slope(x) -> tuple[jax.Array, jax.Array]:
-    """The one logistic's value `s(x)` and derivative (`logistic_value`), as a kernel's body differentiates
-    it by hand, by the run's numerics as `activations.logistic`'s derived tangent is
-    (`dew.algebra.tangent_cases`' `logistic`): the fast forms' `s (1 - s)`, JAX's own, which reads the rounded
-    `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8; the accurate
-    forms' `s(x) s(-x)`, which keeps it."""
+    """The one logistic's value `s(x)` and derivative (`logistic_value`), as a kernel's body differentiates it
+    by hand, by the run's numerics as `activations.logistic`'s derived tangent is
+    (`tools.algebra.tangent_cases`' `logistic`): the fast forms' `s (1 - s)`, JAX's own, which reads the
+    rounded `s(x)`, one past x near 17 in fp32, its derivative then zero where float64's is 4.1e-8; the
+    accurate forms' `s(x) s(-x)`, which keeps it."""
     from dew.nn.kernels import generation
 
     value = logistic_value(x)
@@ -730,7 +730,7 @@ def _softplus_value(x) -> jax.Array:
 
 
 softplus = contracted("test_softplus_holds_every_order")(tangents.derived(_softplus_value, "softplus"))
-"""Dew's one softplus (`_softplus_value`, its derivative the engine's, `dew.algebra.tangent_cases`'
+"""Dew's one softplus (`_softplus_value`, its derivative the engine's, `tools.algebra.tangent_cases`'
 `softplus`), which every softplus of `src/dew` calls (tools/lint_slop.py's SLOP030); a kernel's body, which
 differentiates nothing and whose Mosaic GPU lowering has no `log1p`, calls `softplus_series`."""
 
@@ -1294,7 +1294,7 @@ def l2norm(x: jax.Array, eps: float = L2NORM_EPS) -> jax.Array:
 def l2_normed(x: jax.Array, dtype, eps: float = L2NORM_EPS) -> jax.Array:
     """`x`'s rows over their L2 lengths, `wide * rsqrt(sum(wide^2) + eps)` of their copy in at least fp32,
     rounded once to `dtype`: `l2norm`, its derivative the engine's (`tangent_cases.unit_rows`, through the
-    unit norm's law, `dew.algebra.unit_norm`), every order reading the row's unit and inverse length, never
+    unit norm's law, `tools.algebra.unit_norm`), every order reading the row's unit and inverse length, never
     `rsqrt`'s own derivative (nGPT's join and hidden norm, row 11940). `eps` is a static of the value alone,
     each a trace of its own: the law's form reads the unit row, its inverse length and the direction, never
     the eps, so one derivation holds at every eps."""
@@ -1502,7 +1502,7 @@ def rounded_to(x: jax.Array, dtype: Dtype) -> jax.Array:
 
 
 def _protected(transform: Callable) -> Callable:
-    """`transform` as one span the algebra pass keeps as it is (`dew.nn.derivative_kinds.Protected`), as
+    """`transform` as one span the algebra keeps as it is (`dew.nn.derivative_kinds.Protected`), as
     reassociation would cancel the residual an error-free transform keeps (`bound_span`: its arrays the span's
     operands, its constants bound in, so a constant still splits where it is known, `two_product`)."""
     return bound_span(Protected(), transform)
@@ -1824,7 +1824,7 @@ def compensated_add(left, right):
 def renormalized_add(left, right):
     """`compensated_add`'s arithmetic over pairs whose his no multiply makes in the same fusion (each read as
     one value, `uncontracted`, or a compensated reduction's or scan's accumulator, made by additions alone):
-    `renormalized_sum`, as one span the algebra pass keeps (`_protected`). The combine of a compensated
+    `renormalized_sum`, as one span the algebra keeps (`_protected`). The combine of a compensated
     reduction (`summed_pairs`) and a compensated scan (`dew.algebra.scan.compensated`)."""
     return renormalized_sum(left, right)
 
@@ -1868,7 +1868,7 @@ def fp32_sum(values: jax.Array, axes: tuple[int, ...]) -> jax.Array:
 def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
                     residual: jax.Array | None = None) -> jax.Array:
     """One compensated reduction rounded once (`summed_total`), with an optional low word of the same shape
-    and type: the algebra's compensated forms' sum (`dew.algebra.printed`), never a default path's, which
+    and type: the algebra's compensated forms' sum (`tools.algebra.printed`), never a default path's, which
     sums plainly (`fp32_sum`). The tangent sums both words. Narrow floats add in float32; integers use
     `jnp.sum`."""
     if not jnp.issubdtype(values.dtype, jnp.floating):
@@ -1881,8 +1881,8 @@ def compensated_sum(values: jax.Array, axes: tuple[int, ...], *,
 
 
 def _compensated(axes: tuple[int, ...], values: jax.Array, residual: jax.Array) -> jax.Array:
-    """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra pass
-    cannot cancel its residual."""
+    """The pair's rounded sum, protected (`dew.nn.derivatives.declared_tangent`) so the algebra cannot
+    cancel its residual."""
     wide = values.astype(at_least_fp32(values.dtype))
     return summed_total((wide, residual.astype(wide.dtype)), axes).astype(values.dtype)
 
@@ -2034,7 +2034,7 @@ def compensated_total(pair: tuple[jax.Array, jax.Array], plain: jax.Array) -> ja
 _compensated_alone = contracted("test_the_precision_seams_hold_every_order")(
     tangents.derived(_compensated_one, "compensated_sum", layout="rows", axes=lambda axes: axes,
                      nondiff_argnums=(0,)))
-"""A compensated sum of one word, its derivative the engine's (`dew.algebra.tangent_cases`'
+"""A compensated sum of one word, its derivative the engine's (`tools.algebra.tangent_cases`'
 `compensated_sum`): the plain sum's."""
 
 _compensated_pair = contracted("test_the_precision_seams_hold_every_order")(

@@ -424,7 +424,7 @@ def compensated_pair(a: jax.Array, a_error: jax.Array, b: jax.Array, b_error: ja
 
 def compensated(terms: Sequence[jax.Array]) -> tuple[jax.Array, jax.Array]:
     """`terms`' sum (each an array of one shape), compensated, in pairs: a tree over their order, each
-    pair's sum exact (`precision.two_sum`, a span the algebra pass keeps as written) and its error carried
+    pair's sum exact (`precision.two_sum`, a span the algebra keeps as written) and its error carried
     with its halves' errors, so a sum of `n` terms is `log2 n` dependent steps (a kernel's program, the
     decode merge's: a slice order's `n` steps were its span, measured on a GH200) and the
     rounded sum and its partial sums' exact errors' sum, added once, are within `u |sum|` and the rounding

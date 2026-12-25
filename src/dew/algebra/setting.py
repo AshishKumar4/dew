@@ -14,7 +14,7 @@ from dew.nn.kernels.targets import GpuTarget
 
 
 def target(named: str | None = None) -> GpuTarget:
-    """The device a price is for: the one `named` names, else the algebra pass's (`program.passes`'s
+    """The device a price is for: the one `named` names, else the algebra's (`_cache.ALGEBRA`'s
     target), else the process's own or the one it assumes (`generation.gpu_target`: a GPU no row names its
     family's and its runtime's facts); a process of no accelerator prices as the interpreted templates'
     target (`generation.interpreted_target`: an H100's, or the device an interpreted check assumes), as the
@@ -35,9 +35,9 @@ def context() -> tuple:
     declaration's trace may read of JAX's numerics, not the device a trace is assumed for (its capacity
     priced apart, `cost.pricing_key`).
     The extractor oracle may be on or off (`Passes.checked`), its solves and an exact extraction's under its
-    options (`Passes.oracle`, the solver's versions fixed in a process), and the pass may leave out a
-    registered set of rules (`Passes.without`, a receipt's arm, which shares no derivation or recognition
-    with another arm).
+    options (`Passes.oracle`, the solver's versions fixed in a process), and the algebra may leave out a
+    registered set of rules (`Passes.without`, a receipt's arm, which shares no derivation with another
+    arm).
     The collections a trace records into (`dew._cache.RECORDING`'s, keyed on their identities) are not part
     of this key: they are new in each lowering, which would derive again and grow the cache without end."""
     return (jax.sharding.get_abstract_mesh(), cost.pricing_key(target()), generation.numerics(),

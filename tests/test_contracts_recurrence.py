@@ -740,7 +740,7 @@ def _squash_emitted(primals: jax.Array, along: jax.Array) -> tuple[jax.Array, ja
     """ATK's squash's emitted tangent at `primals` along `along` and that form's transpose of `along`, as its
     binding dispatches it (`tangents.tangent`, its generated form at the operands' width, under the
     numerics in force)."""
-    from dew.algebra import tangents
+    from dew.nn.derived import tangents
 
     value = preconditioned._squash(primals)
 

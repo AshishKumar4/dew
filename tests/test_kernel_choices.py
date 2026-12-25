@@ -303,14 +303,14 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     """Under `kernels.use(attention="xla")`, a mixed program with a selector-chosen Rime grouped GEMM keeps
     its `__rime$kernel` launch because the lowered module holds a `rime.*` composite; a plain XLA GEMM under
     `kernels.use(grouped_matmul="xla")` compiles without `RIME_REWRITER_PASS` and unions it with any passes
-    already named in `XLA_FLAGS` (`options.without_pass`)."""
+    already named in `XLA_FLAGS` (`options.without_pass`), as a block disabling it (`options.compiled_with`)
+    does."""
     import jax
     import jax.numpy as jnp
     import numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
-    from dew import algebra
     from dew.nn.kernels import gemm, options
     from dew.nn.kernels.templates import compiling
     from dew.telemetry import hlo
@@ -339,7 +339,8 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     (plain_mod,) = hlo.compiled_modules(plain_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(plain_mod))
 
-    with algebra.passes(on=False):
-        alg_opts = options.compiler_options()
-    alg_disabled = set(str(alg_opts[options.DISABLED_PASSES]).split(","))
-    assert {"horizontal-loop-fusion", options.RIME_REWRITER_PASS} <= alg_disabled, alg_opts
+    # A block compiling as XLA writes it: its disabled pass joins the run's own, which an option replaces.
+    with options.compiled_with({options.DISABLED_PASSES: options.RIME_REWRITER_PASS}):
+        written = options.compiler_options()
+    written_disabled = set(str(written[options.DISABLED_PASSES]).split(","))
+    assert {"horizontal-loop-fusion", options.RIME_REWRITER_PASS} <= written_disabled, written

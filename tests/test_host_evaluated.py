@@ -42,7 +42,7 @@ def test_a_trees_holes_take_a_mask_as_they_take_a_predicate():
 
 def test_an_attention_masks_constants_fold_on_the_host_with_no_program_compiled():
     """A mask's constants over a plane of rows and keys (two iotas, an offset, comparisons, a conjunction and
-    a selection by it, the chain `dew.algebra.normal_form` folds tracing an attention) fold on the host entry
+    a selection by it, the chain a masked attention's trace states) fold on the host entry
     for entry as their binds compute them, no program compiled: each compiled as XLA's on its CPU, or its GPU
     where a process runs no CPU, which a run compiled ahead may not (row 15369)."""
     import jax.numpy as jnp
@@ -79,7 +79,7 @@ def test_an_arrays_constants_evaluate_on_the_host_as_jax_computes_them_compiling
     least, greatest, zero and one beside random entries, and each conversion between them: the host's
     evaluation (`host_evaluated`) is JAX's own, value for value and dtype for dtype, a width's wrap
     included, and compiles no program; JAX refusing an operation (a boolean's difference or negation), the
-    host refuses it alike. An array was folded scalar by scalar, 93 of test_algebra_recognize's 588 s."""
+    host refuses it alike."""
     import jax.numpy as jnp
 
     from dew.telemetry.compiles import Compiles

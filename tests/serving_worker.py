@@ -11,6 +11,7 @@ import contextlib
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,16 @@ def reloaded_as_trained(server, model, fsdp_size: int) -> bool:
     return refused == 2
 
 
+def tracing() -> Callable[[], int]:
+    """A count of the programs Dew's compile point traces from here on: each compile that traces its function
+    (`Span.traced`), not one a restart reads as an earlier process traced it."""
+    from dew.telemetry.compiles import Compiles
+
+    listened = Compiles(None).__enter__()
+    return lambda: len({id(program.span) for program in listened.programs
+                        if program.span is not None and program.span.traced})
+
+
 def mode_pooled_server(args) -> dict:
     """`PROMPTS` served through one server over the pool's mesh, each draw keyed by its prompt's place in
     the list, the pool stepping it together (`Server.run`), in two rounds: three requests on the last
@@ -84,13 +95,12 @@ def mode_pooled_server(args) -> dict:
     store serves the same rounds `again`; with `interleaved` it serves them again `reloaded`, with weights a
     trainer lays over two meshes, neither its own, one of them the processes' devices in reverse, and once it
     `refused` weights the first process alone held. One process serves every prompt in both rounds. Each says
-    how many programs it traced and `rewritten`, and how many it `compiled` that its cache held none of."""
+    how many programs it `traced` (`tracing`), and how many it `compiled` that its cache held none of."""
     import jax
     from jax.experimental.multihost_utils import sync_global_devices
     from model_support import initialized, serving_task
     from serving_support import hybrid_task
 
-    from dew.algebra import records
     from dew.inference import Engine
     from dew.inference.loading import place
     from dew.inference.serving import Server
@@ -102,6 +112,7 @@ def mode_pooled_server(args) -> dict:
 
     heard = collections.Counter()
     jax.monitoring.register_event_listener(lambda event, **named: heard.update([event]))
+    traced = tracing()
     rank, processes = jax.process_index(), jax.process_count()
     if args.paged:
         bound = hybrid_task()
@@ -180,7 +191,7 @@ def mode_pooled_server(args) -> dict:
         engine = "refuses it"
     asked, hit = (heard[f"/jax/compilation_cache/{event}"] for event in (
         "compile_requests_use_cache", "cache_hits"))
-    return {"engine": engine, "rewritten": len(records.passes()), "compiled": asked - hit, **found}
+    return {"engine": engine, "traced": traced(), "compiled": asked - hit, **found}
 
 
 class SlowService:

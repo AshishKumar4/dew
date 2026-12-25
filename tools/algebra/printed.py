@@ -5,7 +5,7 @@ computes exactly what the jaxpr does, bit for bit, but for a choice by the platf
 its default branch (a GPU's and a TPU's: Dew's products under a CPU's wide arithmetic choose the CPU's own,
 `dew.nn.precision`); and a compensated candidate (`compensated`, §6.9) whose elementwise sums carry their own
 and their direct products' rounding residuals, and whose reductions compensate their sums. The transforms are
-protected from the pass. Generation and dev-time admission measure the same text.
+protected from the algebra's rewrites. Generation and dev-time admission measure the same text.
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ own (a custom derivative's call is refused, its rule not a value's)."""
 
 IMPORTS = ({"functools": "import functools", "Callable": "from collections.abc import Callable"},
            {"jnp": "import jax.numpy as jnp", "np": "import numpy as np", "lax": "from jax import lax"},
-           {"_generated": "from dew.algebra import _generated",
-            "activations": "from dew.nn import activations", "precision": "from dew.nn import precision"})
+           {"activations": "from dew.nn import activations", "precision": "from dew.nn import precision",
+            "_generated": "from dew.nn.derived import _generated"})
 """The imports a printed function or a generated module may read, by the name it reads, in the tree's
 sections (the standard library's, the third parties', Dew's) and order (`imports`)."""
 
@@ -478,12 +478,22 @@ def _switch(printer: _Printer, equation: jcore.JaxprEqn) -> None:
 
 
 def _dews_logistic(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` is Dew's one logistic as its declaration binds it (`recognize._read_as`): a form
-    the evaluator writes through it (`walks.value_of`) prints a call of it, its declared derivative kept."""
-    from dew.algebra import recognize
+    """Whether `equation` is Dew's one logistic as its declaration binds it: a declared derivative whose
+    primal is one marked span of the kind the binder binds Dew's logistic in (`activations.LOGISTIC_KIND`)
+    stating that logistic (`derivative_kinds.stated_operation`, `precision.logistic_value`). A form the
+    evaluator writes through it (`walks.value_of`) prints a call of it, its declared derivative kept."""
+    from dew.nn.activations import LOGISTIC_KIND
+    from dew.nn.derivative_kinds import marked_call_p, stated_operation
+    from dew.nn.precision import logistic_value
 
-    return (equation.primitive is jcore.primitives.custom_jvp_call_p
-            and recognize._read_as(equation) is lax.logistic_p)
+    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
+        return False
+    primal = equation.params["call_jaxpr"].jaxpr
+    if len(primal.eqns) != 1 or list(primal.outvars) != list(primal.eqns[0].outvars):
+        return False
+    (span,) = primal.eqns
+    return (span.primitive is marked_call_p and span.params["kind"] == LOGISTIC_KIND
+            and stated_operation(span) is logistic_value)
 
 
 _EXTENTS = frozenset({"shape", "new_sizes"})
@@ -690,8 +700,8 @@ def reprinted(function: Callable, operands, tree) -> tuple[Callable, str] | None
 
 def loaded_module(text: str, name: str) -> Mapping[str, object]:
     """Compile the rendered module once, so every case runs its actual dispatch entrypoint."""
-    from dew.algebra import _generated
     from dew.nn import activations, precision
+    from dew.nn.derived import _generated
 
     namespace: dict[str, object] = {"Callable": Callable, "jax": jax, "jnp": jnp, "np": np, "lax": lax,
                                     "precision": precision, "activations": activations,

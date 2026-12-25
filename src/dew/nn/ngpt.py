@@ -77,7 +77,7 @@ def stepped(residual: jax.Array, branch: jax.Array, alpha: jax.Array, scale: flo
     a step of `|alpha * scale|` from the residual toward the branch in at least fp32 of the residual,
     the branch and the rate, and the result unit-normed back to the residual's dtype (Dory's
     `slerp_alpha`). Every derivative is JAX's of the formula, each unit norm's the norm's own (`l2_normed`,
-    range-safe where JAX's of `rsqrt` flushes), its reverse's reductions the algebra pass's to arrange (row
+    range-safe where JAX's of `rsqrt` flushes), its reverse's reductions XLA's to arrange (row
     11940: no rule of its own written to restructure them); `alpha`'s gradient formed before the residual's
     cotangent leaves (a launch of its meaning, `derivatives.bind`), which XLA otherwise put off to the step's
     end with each layer's rows it reduces (the attention-nGPT step of tests/test_step_memory.py: 12 MiB of

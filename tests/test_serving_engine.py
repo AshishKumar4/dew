@@ -357,12 +357,20 @@ import numpy as np
 from jax.experimental import checkify
 from model_support import serving_task
 
-from dew.algebra import records
 from dew.decision import Decide
 from dew.inference import PagedKV, ScoringServer, Server
 from dew.nn.activations import logistic
 from dew.nn.kernels.options import answering
 from dew.sampling import Sampling
+from dew.telemetry.compiles import Compiles
+
+listened = Compiles(None).__enter__()
+
+
+def traced():
+    # The programs Dew's compile point traced: each compile that traced its function (`Span.traced`).
+    return len({id(program.span) for program in listened.programs
+                if program.span is not None and program.span.traced})
 
 task = Decide.from_pretrained(sys.argv[1], param_dtype="float32")
 heard = collections.Counter()
@@ -392,23 +400,23 @@ except checkify.JaxRuntimeError as failure:
 half = answering(logistic)
 assert half.shapes(jax.numpy.zeros(3)).shape == half(jax.numpy.zeros(3)).shape == (3,)
 drawn.append(half(jax.numpy.zeros(3)).tolist())
-print(json.dumps({"rewritten": len(records.passes()), "drawn": drawn, "scored": answer.result(),
+print(json.dumps({"traced": traced(), "drawn": drawn, "scored": answer.result(),
                   "compiled": heard["/jax/compilation_cache/cache_misses"]}))
 """
 
 
 def test_a_restarted_server_and_scorer_trace_no_program_and_answer_as_before(tmp_path):
     """A server and a scorer in a new process, over the compilation cache an earlier one left (row 5265): no
-    program they run, nor the draw a checkpoint's load is checked against, is traced and rewritten again, or
-    compiled, and every draw, its likelihoods and every score is the earlier process's bit for bit, and a
-    failed check's message its own, as are one's that keeps nothing."""
+    program they run, nor the draw a checkpoint's load is checked against, is traced again, or compiled, and
+    every draw, its likelihoods and every score is the earlier process's bit for bit, and a failed check's
+    message its own, as are one's that keeps nothing."""
     laya = REPO_ROOT / "tests" / "fixtures" / "laya"
     asked = json.dumps(json.loads((laya / "cases.json").read_text())["quickstart"])
     first, again, alone = (fresh(RESTARTED, str(laya / "tiny"), asked, cache_dir=tmp_path, variables={
         "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS": "0", "JAX_ENABLE_COMPILATION_CACHE": kept})
         for kept in ("true", "true", "false"))
-    assert first["rewritten"] and first["compiled"]
-    assert (again.pop("rewritten"), again.pop("compiled")) == (0, 0)
+    assert first["traced"] and first["compiled"]
+    assert (again.pop("traced"), again.pop("compiled")) == (0, 0)
     assert again == {name: first[name] for name in again} == {name: alone[name] for name in again}
     assert "check" in again["drawn"][3]
 
@@ -419,14 +427,22 @@ import functools, json, site, sys
 sys.path.insert(0, site.getusersitepackages())
 import jax
 import witness_forward
-from dew.algebra import records
 from dew.nn.kernels.options import answering
+from dew.telemetry.compiles import Compiles
+
+listened = Compiles(None).__enter__()
+
+
+def traced():
+    # The programs Dew's compile point traced: each compile that traced its function (`Span.traced`).
+    return len({id(program.span) for program in listened.programs
+                if program.span is not None and program.span.traced})
 
 ones = jax.numpy.ones(2)
 ran = answering(witness_forward.forward)(ones).tolist()
-traced = len(records.passes())
+first = traced()
 answering(functools.partial(witness_forward.weighed, ones))(ones)
-print(json.dumps([ran, traced, len(records.passes()) - traced]))
+print(json.dumps([ran, first, traced() - first]))
 """
 
 
@@ -537,8 +553,16 @@ import contextlib, json, sys
 
 import jax
 import optax
-from dew.algebra import records
 from dew.nn.kernels import generation, options
+from dew.telemetry.compiles import Compiles
+
+listened = Compiles(None).__enter__()
+
+
+def traced():
+    # The programs Dew's compile point traced: each compile that traced its function (`Span.traced`).
+    return len({id(program.span) for program in listened.programs
+                if program.span is not None and program.span.traced})
 
 missed = []
 jax.monitoring.register_event_listener(
@@ -548,10 +572,10 @@ block = blocks[sys.argv[1]]
 ones, counts = jax.numpy.ones(2), []
 missed.clear()
 for made in (options.answering, options.program):
-    before = len(records.passes()), len(missed)
+    before = traced(), len(missed)
     with block():
         made(optax.huber_loss)(ones)
-    counts.append([len(records.passes()) - before[0], len(missed) - before[1]])
+    counts.append([traced() - before[0], len(missed) - before[1]])
 print(json.dumps(counts))
 """
 

@@ -610,16 +610,16 @@ after picks change traces again. Made at `import dew`, as JAX makes a user
 context only beside no other JAX call. A count no other process shares, it states
 nothing a store keeps (`priced=False`): a launch's picks are its configs, which its
 program and its kernels' names hold; counted in a price's context, a tuned cold
-start kept every body the pass left as written under names its warm restart never
-read (a B300 step walking its 450 bodies again before each compile-cache hit)."""
+start kept every body under names its warm restart never read (a B300 step walking
+its 450 bodies again before each compile-cache hit)."""
 
 @dataclasses.dataclass(frozen=True)
 class Passes:
-    """Whether the algebra pass rewrites the programs Dew compiles (`dew.algebra.passes`), the GPU whose
-    facts it prices them for (a `GpuTarget` name; None for the process's own), whether each template
+    """The algebra's derivation settings: the GPU whose facts it prices for (a `GpuTarget` name; None for
+    the process's own), whether each template
     derivation's greedy extraction is held to the exact optimum (`checked`, the test suite's oracle,
-    `dew.algebra.extract.cheapest`), the rule sets it leaves out (`without`, by name, each of
-    `dew.algebra.program.nameable`: a receipt's arm, docs/design/algebra.md §1.6 and §6.4), any
+    `dew.algebra.extract.cheapest`), the rule sets it leaves out (`without`, by name: a receipt's arm,
+    docs/design/algebra.md §1.6 and §6.4), any
     cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
     options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
     optimum (zero relative and absolute gap), MIP feasibility tolerance `1e-8` (strictly below `FEASIBLE`
@@ -627,7 +627,6 @@ class Passes:
     presolve, whose tightened rows refused a feasible program (a level held within its slack over pieces a
     millionth of its unit, a decode merge's priced by issue)."""
 
-    on: bool = True
     target: str | None = None
     checked: bool = False
     without: frozenset[str] = frozenset()
@@ -640,8 +639,8 @@ class Passes:
     )
 
 ALGEBRA = _context(Passes())
-"""The algebra pass's switch (`Passes`), keyed on as `KERNEL_TUNES` is: a program a switch traced is never run
-under another, and the accuracy gate opens it per arm (docs/design/algebra.md §6.7)."""
+"""The algebra's derivation settings (`Passes`), keyed on as `KERNEL_TUNES` is: a program traced under one is
+never run under another."""
 
 INLINE_DEFAULT = _context(default_value=False)
 """An algebra declaration whose platform choices `forms.inlined` resolves to their default arms.
@@ -755,7 +754,7 @@ COLLECTING: dict[Hashable, Collecting] = {}
 regions, a discovery's fusible products), each beside how it collects (`Collecting`). A trace held apart
 from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects, never on
 its collection (`collecting_as_stated`), and collects apart (`collected_apart`), each entry's receipt
-collected again wherever its held trace is taken (`collect_again`, `dew.algebra.fusion.Recorded.replay`),
+collected again wherever its held trace is taken (`collect_again`, `dew.nn.derivatives.Recorded.replay`),
 its first time too: no held trace keeps another trace's values."""
 
 COLLECTS = "collecting"
@@ -827,7 +826,7 @@ def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
 
 def collectors_key() -> tuple:
     """The collections around a held trace as its key states them, read where it is asked for (a region's
-    written trace, a nested body's rewrite, a marked span's: `dew.algebra.fusion.recorded`'s three): each
+    marked span's, `dew.nn.derivatives.recorded`): each
     context collecting replayable facts that holds a collection (`COLLECTING`: what the trace collected is
     collected again wherever it is taken, `collect_again`), so a trace made where none collected is no
     weighing's."""
@@ -907,10 +906,10 @@ KERNEL_TRIAL = _context(None, priced=False)
 @contextlib.contextmanager
 def trial() -> Iterator[None]:
     """A block whose traces are trials no program emits as traced (`dew.nn.kernels.templates.report`'s
-    `certified`): a pass weighing a region's forms (`dew.algebra.fusion`'s `weighed`), a recognizer's probe
-    of a call, a route asking whether a launch keeps its tile; their launches certify nothing, a program
-    tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
-    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
+    `certified`): a weighing of a region's forms (`fused_gemm.analysis`), a route asking whether a launch
+    keeps its tile; their launches certify nothing, a program tracing them for itself certifying each. Keyed
+    on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program never takes a trial's trace and its launches
+    uncertified; no price's or kernel's name's."""
     with KERNEL_TRIAL("trial"):
         yield
 
@@ -923,7 +922,7 @@ choice traces again within it."""
 FORWARD_MODE_ATTENTION = _context(0)
 """1 where this thread traces attention for `jax.jvp` (`dew.nn.attention.forward_mode_attention`), else 0,
 keyed on as `KERNEL_CHOICES` is: a reverse-only kernel's call is written forward-differentiable there and
-plainly elsewhere, and a program's attention recognized there may take one (`dew.algebra.recognize`), so a
+plainly elsewhere, so a
 program traced on either side traces again on the other."""
 
 DONATED_STATE = _context(0)
@@ -1235,13 +1234,6 @@ def _tokamax_contexts() -> None:
 
 
 _tokamax_contexts()
-
-NAMED_DECISIONS = _context(default_value=False, priced=False)
-"""Whether the algebra pass keeps each equation of a product region it weighed and left as written in a scope
-naming the decision that left it (`dew.algebra.region_names.named_decisions`), keyed on as `GATHERED` is: a
-program traced naming them is never run, nor a body rewritten under it reused, where none is named, nor the
-other way; no kernel's price or name states it (a name of no launch's). Made after every other context, so
-none's label (`STATE_LABELS`, by its order) moves and no price kept under one is named anew."""
 
 TUNING_READS = _context(default_value=None, priced=False)
 """Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned

@@ -18,8 +18,8 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra import tangents
 from dew.nn.derivatives import contracted
+from dew.nn.derived import tangents
 from dew.nn.precision import at_least_fp32, broadcast_summed, l2norm
 
 from . import recurrence
@@ -34,7 +34,7 @@ def _squash_value(r):
 
 
 _squash = contracted("test_the_squash_holds_every_order")(tangents.derived(_squash_value, "squash"))
-"""The squash, its derivative the engine's (`dew.algebra.tangent_cases`' `squash`): its quotient rule's
+"""The squash, its derivative the engine's (`tools.algebra.tangent_cases`' `squash`): its quotient rule's
 numerator cancelled over the reals, `dr / (1 + |r|) / (1 + |r|)`, never `(1 + |r| - |r|)`, which cancels to
 zero where `1 + |r|` rounds to `|r|` (a center of -2^25: fla's ATK backward's 2^-50)."""
 

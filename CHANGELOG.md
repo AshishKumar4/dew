@@ -12,6 +12,14 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   rounded an adapted model's base and factors before merging them.
 - A profile captured under Rime's PJRT plugin says where it lacks its GPUs' kernels, and keeps as many of them
   as one under XLA's client. It was reported whole with none at all, which reads as an idle GPU.
+- `dew.jit` compiles a plain JAX or Flax program as written, through Dew's compile point. It no longer rewrites
+  the program's matrix products and attention onto Dew's kernel templates, which are retired, and the algebra's
+  compile-time passes (fusion, recognition and their hooks) are deleted. The Dew layers a program calls take
+  the kernels their selectors give them, as before.
+- A hyper-connection's written streams and the reverse of its streams' mix run as XLA's program; their
+  Mosaic launches, which only those passes called, are deleted. Rime's fusion pass does not take them yet
+  (row 20026).
+
 - A run or release saved pinning the grouped matmul's `cutlass` kernel, or the retired `syrk` choice, loads
   as unpinned, its products taking Rime's GEMMs. Such records failed to load.
 - Dew's grouped and dense products run on Rime's GEMMs; the Mosaic GPU and routed-vector launches are gone. A

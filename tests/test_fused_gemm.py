@@ -41,46 +41,6 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
 
 
-@INTERPRETS
-def test_a_widened_read_keeps_the_matrix_low_bits_and_finishes_the_consumer_once():
-    from dew import algebra
-
-    def project(x, w, prior):
-        return x.astype(jnp.float32) @ w + prior
-
-    def reduced(x, w):
-        product = fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32, interpret_on_cpu=True)
-        return product.sum(axis=-1)
-
-    rng = np.random.default_rng(19233)
-    x = jnp.asarray(rng.integers(-4, 5, (128, 128)), jnp.bfloat16)
-    w = jnp.asarray(rng.integers(-2048, 2049, (128, 128)), jnp.float32) / 1024
-    prior = jnp.ones((128, 128), jnp.float32)
-    with generation.assumed("sm90", interpreted=True), jax.default_matmul_precision("default"):
-        result = jax.jit(algebra.rewritten(project, kernels=True))(x, w, prior)
-        sums = jax.jit(functools.partial(fused_gemm.fused, reduced))(x, w)
-    np.testing.assert_array_equal(result, project(x, w, prior))
-    np.testing.assert_array_equal(sums, (result - prior).sum(axis=-1))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("precision", ["default", "highest"])
-def test_mixed_widening_preserves_both_operand_significands(precision):
-    from dew import algebra
-
-    def project(x, w):
-        return jnp.matmul(x.astype(jnp.float32), w, precision=precision)
-
-    # A diagonal keeps both low parts observable without any reduction error.
-    x = jnp.eye(128, dtype=jnp.float16) * jnp.float16(1 + 3 / 1024)
-    raw = np.random.default_rng(19248).integers(-8192, 8193, (128, 128)).astype(np.float32) / 4096
-    # Each factor has a nonzero last part. Their product straddles a rounding boundary.
-    raw[0, :2] = (1 + 16555 / 2**23) * np.array([1, -1], np.float32)
-    with generation.assumed("sm90", interpreted=True):
-        result = jax.jit(algebra.rewritten(project, kernels=True))(x, jnp.asarray(raw))
-    # Off a GPU the product is XLA's, exact in fp32 at either precision: TF32's rounding of the matrix was the
-    # interpreted template's emulation alone.
-    np.testing.assert_array_equal(result, np.asarray(raw, np.float32) * np.float32(x[0, 0]))
 
 
 @INTERPRETS

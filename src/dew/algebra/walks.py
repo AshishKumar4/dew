@@ -190,7 +190,7 @@ def value_of(term: Term, value: Callable[[Term], jax.Array], region_: terms.Regi
         if (args := terms.args_of(term, constructor)) is not None:
             primitive, given = region_.params[terms.integer(args[-1])]
             if primitive is jax.lax.logistic_p:
-                # A logistic, a program's own or Dew's read as it (`normal_form._computed`), computed as Dew's
+                # A logistic, a program's own or Dew's read as it, computed as Dew's
                 # one logistic (`activations.logistic`: its arithmetic `precision.logistic_value`, never a
                 # backend's, a v5e's approximate one or Mosaic's under `approx_math`; its tangent declared, so
                 # a rewritten program JAX differentiates keeps a number where `e^-x` overflows), rounded once
@@ -395,16 +395,3 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
                    {"rounding": "reorders", "walked": declaration.walked, "exponent": declaration.exponent,
                     "rules": ("walking", "decoupled")}, slots=slots), forms, class_of, holds
 
-
-def forms_value(region_: terms.Region, forms: Sequence[Term], values: Sequence) -> list[jax.Array]:
-    """Chosen `forms`' values over `region_`'s leaves' `values` together, each term any of them shares
-    evaluated once (`dew.algebra.program._splices`: roots priced together are made together)."""
-    known: dict[Hashable, jax.Array] = {}
-
-    def value(term: Term) -> jax.Array:
-        named = terms.key(term)
-        if named not in known:
-            known[named] = value_of(term, value, region_, values)
-        return known[named]
-
-    return [value(form) for form in forms]

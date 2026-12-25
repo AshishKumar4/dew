@@ -1,9 +1,9 @@
 """What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
-derivation's, a scan's token or chunk programs'), each program's whole pass in seconds (`program._passed`),
-each stored derivation's lookup by its outcome (`dew.algebra.stored`), each exact extraction's solve by
+derivation's, a scan's token or chunk programs'), each stored derivation's lookup by its outcome
+(`dew.algebra.stored`), each exact extraction's solve by
 its verdict's (`dew.algebra.extract`, `verdicts`, which a session's receipt reads) and each marked
 span that falls short of being shared (`dew.nn.derivatives`, `spans`). The kernel report
-reads them beside the kernels' misses (`dew.algebra.records.rewrites`, `passes`, `stored`) and
+reads them beside the kernels' misses (`dew.algebra.records.rewrites`, `stored`) and
 holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
 reads none of the report's, so a change to the kernels' report keys no derivation afresh
 (`dew.algebra.stored.key`)."""
@@ -16,9 +16,7 @@ import contextvars
 import dataclasses
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
-
-from jax._src import source_info_util
+from typing import TYPE_CHECKING, Literal, get_args
 
 from dew import _cache
 
@@ -26,7 +24,7 @@ if TYPE_CHECKING:
     from dew.algebra.engine import AlgebraReport
 
 RECORDS_HELD = 4096
-"""The rewrites and pass timings a registry keeps (`Records`), the latest, as the kernel report keeps its
+"""The rewrites a registry keeps (`Records`), the latest, as the kernel report keeps its
 misses; a reader of one search's own takes them in a `recording` scope."""
 
 StoredOutcome = Literal["hit", "miss", "unstorable"]
@@ -50,12 +48,10 @@ validly while persisting the verdict into the writable store failed."""
 
 @dataclasses.dataclass
 class Records:
-    """A registry's records (the process's, a `scope`'s): its rewrites and pass timings, the latest
-    `RECORDS_HELD` of each, and its stored derivations' lookups by outcome."""
+    """A registry's records (the process's, a `scope`'s): its rewrites, the latest `RECORDS_HELD`, and its
+    stored derivations' lookups by outcome."""
 
     rewritten: collections.deque[AlgebraReport] = dataclasses.field(
-        default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
-    passes: collections.deque[float] = dataclasses.field(
         default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
@@ -64,11 +60,10 @@ class Records:
 
 @dataclasses.dataclass
 class Recorded:
-    """The rewrites, pass timings and stored lookups made within a `recording` scope, every one: one search's
-    own, which its plan reports."""
+    """The rewrites and stored lookups made within a `recording` scope, every one: one search's own, which its
+    plan reports."""
 
     rewritten: list[AlgebraReport] = dataclasses.field(default_factory=list)
-    passes: list[float] = dataclasses.field(default_factory=list)
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
     spans: collections.Counter[SpanOutcome] = dataclasses.field(default_factory=collections.Counter)
@@ -98,23 +93,17 @@ def _current() -> Records:
     return _SCOPE.get() or _PROCESS
 
 
-def _add(*, rewritten: Iterable[AlgebraReport] = (), passes: Iterable[float] = ()) -> None:
-    """Rewrites and pass timings added to this context's records and to every `recording` open in it."""
-    rewritten, passes = tuple(rewritten), tuple(passes)
+def _add(rewritten: Iterable[AlgebraReport]) -> None:
+    """Rewrites added to this context's records and to every `recording` open in it."""
+    rewritten = tuple(rewritten)
     with _GUARD:
         for held in (_current(), *_RECORDING.get()):
             held.rewritten.extend(rewritten)
-            held.passes.extend(passes)
 
 
 def record_rewrite(made: AlgebraReport) -> None:
     """Record one region's rewrite as each program traces (a window's, a derivation's)."""
-    _add(rewritten=(made,))
-
-
-def record_pass(seconds: float) -> None:
-    """Record one program's whole algebra pass, its seconds (`dew.algebra.program._passed`)."""
-    _add(passes=(seconds,))
+    _add((made,))
 
 
 def record_stored(outcome: StoredOutcome) -> None:
@@ -152,13 +141,6 @@ def rewrites() -> tuple[AlgebraReport, ...]:
         return tuple(_current().rewritten)
 
 
-def passes() -> tuple[float, ...]:
-    """Each program's whole algebra pass, in seconds (`record_pass`), the latest `RECORDS_HELD`: a `scope`'s
-    own within it."""
-    with _GUARD:
-        return tuple(_current().passes)
-
-
 def stored(*, process: bool = False) -> Mapping[StoredOutcome, int]:
     """Each stored derivation's lookup by its outcome (`record_stored`): a `scope`'s own within it; with
     `process`, every lookup the process made, each scope's too."""
@@ -182,10 +164,9 @@ def spans(*, process: bool = False) -> Mapping[SpanOutcome, int]:
 
 @contextlib.contextmanager
 def recording[Into: Recorded](recorded: Into) -> Iterator[Into]:
-    """Within the block, every rewrite, pass timing and stored lookup this context records, in `recorded` (a
-    `Recorded`, the kernel report's with its misses beside them) as well as its records': a search's own,
-    whatever the records hold besides. A proposal's rewrites and passes are recorded once it is kept
-    (`commit`)."""
+    """Within the block, every rewrite and stored lookup this context records, in `recorded` (a `Recorded`,
+    the kernel report's with its misses beside them) as well as its records': a search's own, whatever the
+    records hold besides. A proposal's rewrites are recorded once it is kept (`commit`)."""
     token = _RECORDING.set((*_RECORDING.get(), recorded))
     stored_token = _STORED_RECORDING.set((*_STORED_RECORDING.get(), recorded))
     try:
@@ -208,7 +189,7 @@ def scope() -> Iterator[None]:
 
 @contextlib.contextmanager
 def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
-    """Within the block, a replacement's proposal (the kernel report's `_proposing`): its rewrites and passes
+    """Within the block, a replacement's proposal (the kernel report's `_proposing`): its rewrites
     `proposal`'s alone until it is kept (`commit`), none reaching the records or a `recording` before; its
     stored lookups and verdicts, the store's work done either way, counted in the records' count and every
     `recording` open at once."""
@@ -223,59 +204,6 @@ def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
 
 
 def commit(proposal: Recorded) -> None:
-    """A kept proposal's rewrites and passes (`proposing`'s) recorded as the kept program's."""
-    _add(rewritten=proposal.rewritten, passes=proposal.passes)
+    """A kept proposal's rewrites (`proposing`'s) recorded as the kept program's."""
+    _add(proposal.rewritten)
 
-
-class SourceLineage(NamedTuple):
-    """A source information the pass made of an equation's (`derived_source`): `made` itself, held so its
-    identity keys it, the `parent` it was made of, and the call it was made at (`via`: a span's call its
-    body's equation was inlined at, one occurrence of a body every occurrence of which holds the same
-    equation), None where `parent` is that occurrence's own."""
-
-    made: source_info_util.SourceInfo
-    parent: source_info_util.SourceInfo
-    via: source_info_util.SourceInfo | None
-
-
-type DerivedSources = dict[int, SourceLineage]
-"""Source information the pass derived (`derived_source`), by the made object's identity."""
-
-_DERIVED_SOURCES: contextvars.ContextVar[DerivedSources | None] = _cache.untraced(
-    contextvars.ContextVar("derived_sources", default=None))
-"""Within `sources_derived`, each source information the pass made of an equation's (`derived_source`): a
-record no trace reads to make its program (`_cache.untraced`), so a lowering within it keys and ships as one
-outside it."""
-
-
-def derived_source(made: source_info_util.SourceInfo, parent: source_info_util.SourceInfo, *,
-                   via: source_info_util.SourceInfo | None = None) -> source_info_util.SourceInfo:
-    """`made`, the source information the pass gives an equation it makes of the one `parent` states (a
-    launch's meaning opened in its scope, `fusion._opened`; a declined region renamed,
-    `region_names.declined`; a span's body inlined at its call `via`, `program._opened`): `parent`'s name
-    stack its prefix, its traceback `parent`'s or the made equation's own. Noted where a body's rewrite
-    collects them (`sources_derived`), so its twin's (`program._Stamps`) states it of the twin's own
-    equation at the twin's own occurrence, whichever scope another equation or occurrence of the body
-    shares."""
-    if (held := _DERIVED_SOURCES.get()) is not None:
-        held[id(made)] = SourceLineage(made, parent, via)
-    return made
-
-
-@contextlib.contextmanager
-def sources_derived() -> Iterator[DerivedSources]:
-    """Within the block, each source information the pass derives (`derived_source`), and each a body taken
-    within it derived (`noted_sources`)."""
-    held: DerivedSources = {}
-    token = _DERIVED_SOURCES.set(held)
-    try:
-        yield held
-    finally:
-        _DERIVED_SOURCES.reset(token)
-
-
-def noted_sources(derived: DerivedSources) -> None:
-    """`derived`, a rewritten body's derived source information (`sources_derived`), noted where an enclosing
-    body's rewrite collects them: a body taken within it, held or made, is among its equations."""
-    if derived and (held := _DERIVED_SOURCES.get()) is not None:
-        held.update(derived)

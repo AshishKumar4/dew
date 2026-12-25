@@ -235,14 +235,16 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
 
 def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
     """A call a CPU process places on a compile-only GPU (`jax.default_device`: a step compiled ahead on a CPU
-    host) chooses its attention's kernels for that GPU, the one it lowers for (`attention_kernels.chosen_for`,
-    `generation.lowering_generation`): Rime's launch, its planner asked for that GPU, and cuDNN's widest
-    head."""
+    host) reads that GPU's generation (`generation.device_generation`, the one it lowers for), as every
+    selector does: Rime's launch, its planner asked for that GPU, cuDNN's widest head and the route it
+    reports."""
     query = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
-    with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]):
-        assert attention_kernels.chosen_for() == generation.lowering_generation() == "sm90"
+    with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]), generation.routes() as taken:
+        assert generation.device_generation() == generation.lowering_generation() == "sm90"
         assert attention.resolve_implementation("auto", query, query, published=False).kernel == "rime"
         assert attention_kernels.cudnn_max_head_dim() == 256
+        jax.eval_shape(lambda q: attention.scaled_dot_product_attention(q, q, q), query)
+    assert taken and all(route.target == "sm90" for route in taken), taken
 
 
 def _routed(implementation: str, query, key, **facts) -> str:

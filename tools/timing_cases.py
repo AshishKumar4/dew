@@ -10,12 +10,6 @@ when a choice acts.
     {"builder": "tools/timing_cases.py:dense", "cells": [{"shape": "llama-3-8b qkv", "product": "forward"}],
      "arms": [{"name": "xla", "implementation": "xla"}, {"name": "rime", "implementation": "rime"}]}
 
-`fused`: a SwiGLU projection's two products with their biases and gating, through the program Dew compiles,
-the algebra pass's fusion on ("pass") or off ("nopass").
-
-    {"builder": "tools/timing_cases.py:fused", "cells": [{"shape": "qwen3.5-4b up"}],
-     "arms": [{"name": "pass", "implementation": "pass"}, {"name": "nopass", "implementation": "nopass"}]}
-
 `gated`: a model-width dense SwiGLU MLP with `GatedMLP` named `wide`, `fused` or `apart`. The arm
 must take that route (a handoff is not a comparison). Its forward (cell kind `forward`) or its output
 and gradients of the input and all three kernels (`train`) use one seeded draw per arm (row 1958).
@@ -139,38 +133,6 @@ def dense(cell: dict, implementation: str) -> tuple:
     with chosen:
         compiled = jax.jit(_products(implementation)[cell["product"]]).lower(x, w, dy).compile()
     return compiled, lambda index: (x, w, dy)
-
-
-def fused(cell: dict, implementation: str) -> tuple:
-    """A SwiGLU projection at `cell`'s shape (`cell["shape"]`, `DENSE`: each of its gate and up products),
-    each product with its bias, silu(x @ W_gate + b_gate) * (x @ W_up + b_up), compiled as Dew compiles a
-    program (`dew.nn.kernels.options.program`) on Rime's GEMMs (grouped_matmul "rime"), the algebra pass on
-    (`implementation` "pass": each product fused with its consumers where the launch takes them,
-    `dew.algebra.fusion`) or off ("nopass"), and its one draw of inputs (seed 0).
-    The pass acts as the program traces, so every call holds its switch."""
-    from dew.algebra.program import passes
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.options import program
-
-    width_in, width_out = DENSE[cell["shape"]]
-    rng = np.random.default_rng(0)
-    x = jnp.asarray(rng.normal(size=(TOKENS, width_in)), jnp.bfloat16)
-    weights = [jnp.asarray(rng.normal(size=(width_in, width_out)) / np.sqrt(width_in), jnp.bfloat16)
-               for _ in range(2)]
-    biases = [jnp.asarray(rng.normal(size=(width_out,)), jnp.bfloat16) for _ in range(2)]
-    inputs = (x, weights[0], biases[0], weights[1], biases[1])
-
-    def swiglu(x, w_gate, b_gate, w_up, b_up):
-        return jax.nn.silu(jnp.dot(x, w_gate) + b_gate) * (jnp.dot(x, w_up) + b_up)
-
-    compiled = program(swiglu)
-
-    def call(*arguments):
-        with passes(on=implementation == "pass"), generation.chosen(grouped_matmul="rime"):
-            return compiled(*arguments)
-
-    jax.block_until_ready(call(*inputs))
-    return call, lambda index: inputs
 
 
 def gated(cell: dict, implementation: str) -> tuple:
@@ -374,7 +336,7 @@ def stepped(cell: dict, implementation: str) -> tuple:
     """`cell["case"]`'s training step (tools/perf_gate.py's `STEP_CASES`) as a run compiles and runs it
     (`benchmark_models.compiled_step`, on its first batch each call), under the algebra pass with every
     registered rule set (`implementation` "every") or without the one it names ("without <set>",
-    `dew.algebra.program.passes`' `without`): each call steps the state the last left, its loss the output.
+    `dew._cache.ALGEBRA`'s `without`): each call steps the state the last left, its loss the output.
     The pass acts as the program traces, so its compile and every call hold its switch; the step's batches
     stay placed for the worker's life, the block that placed them closed at its exit."""
     from benchmark_cases import Case
@@ -403,15 +365,18 @@ def stepped(cell: dict, implementation: str) -> tuple:
 @contextlib.contextmanager
 def _algebra_arm(implementation: str):
     """Keep the normal rule sets, leave one out, or add only the named development set."""
-    from dew.algebra.program import passes
+    import dataclasses
+
+    from dew._cache import ALGEBRA
     from dew.algebra.rules import enabling_dev
 
     if implementation.startswith("with "):
         with enabling_dev(implementation.removeprefix("with ")):
             yield
         return
-    without = () if implementation == "every" else (implementation.removeprefix("without "),)
-    with passes(without=without):
+    left = implementation.removeprefix("without ")
+    without = frozenset() if implementation == "every" else frozenset({left})
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, without=without)):
         yield
 
 

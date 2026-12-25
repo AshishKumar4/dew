@@ -2102,10 +2102,10 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
-    with refusals.recording() as recorded, Ledger(None) as work, stepping_whole():
+    with Ledger(None) as work, stepping_whole():
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known,
                                resume=resume)
-    parts = {"start": 0., "algebra": sum(recorded.passes)}
+    parts = {"start": 0.}
     for event in work.programs:
         key = "start" if event.called == START_PROGRAM else event.kind
         parts[key] = parts.get(key, 0.) + event.seconds

@@ -47,8 +47,8 @@ LAYERS: Mapping[str, Contract] = {
     "telemetry imports nothing above the network layer": Contract(
         ("dew.telemetry",), (), tuple(name for name in FEATURES if name not in ("dew.nn", "dew.telemetry")),
         closure=True),
-    # The algebra rewrites the network layer's programs and binds its operations (`recognize`'s attention
-    # among them), so the two are one layer, nothing above which either reaches (rows 5988, 5989).
+    # The algebra derives and prices the network layer's programs and binds its operations, so the two are
+    # one layer, nothing above which either reaches (rows 5988, 5989).
     "the algebra imports nothing above the network layer": Contract(
         ("dew.algebra",), (), tuple(name for name in FEATURES if name not in ("dew.nn", "dew.telemetry")),
         closure=True),

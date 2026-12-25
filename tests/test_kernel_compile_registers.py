@@ -458,22 +458,22 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
         monkeypatch.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_autotune_level={level}")
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-    from dew import algebra
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.options import collecting, owned_program
+    from dew.nn.kernels.options import RIME_REWRITER_PASS, collecting, owned_program, without_pass
     from dew.nn.kernels.templates import compiling
 
     lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
     rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16)
     lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
-    with algebra.passes(on=False), compiling.for_devices(), pytest.raises(compiling.Untuned):
-        compiling.xla_compiled(lowered, None)
-    program, mesh = owned_program(jnp.matmul), Mesh(compile_only_gpus("sm90", 1), ("x",))
+    # XLA's own product, as written: Rime's rewriter takes none of it.
+    written = without_pass(None, RIME_REWRITER_PASS)
+    with compiling.for_devices(), pytest.raises(compiling.Untuned):
+        compiling.xla_compiled(lowered, written)
+    program, mesh = owned_program(jnp.matmul, step=written), Mesh(compile_only_gpus("sm90", 1), ("x",))
     placed = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=NamedSharding(mesh, PartitionSpec()))
               for shape in (lhs, rhs)]
-    # XLA's own product, which the autotuner picks for, not a template's (`algebra.passes`).
-    with (kc.compiling_for("sm90", mesh), compiling.for_devices(), algebra.passes(on=False),
-          collecting() as collected):
+    # XLA's own product, which the autotuner picks for, not Rime's kernel (`written`, the program's own).
+    with kc.compiling_for("sm90", mesh), compiling.for_devices(), collecting() as collected:
         with compiling.picks_read() as deferred:
             product = program(*placed)
         assert (deferred, product.shape, collected.live) == ([program.called], (1000, 1032), {}), deferred

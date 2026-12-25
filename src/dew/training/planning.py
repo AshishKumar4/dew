@@ -864,8 +864,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     kernels: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What the templates' reports found where the search compiled (`admitted`): each kernel its compiles
     found spilling (`refusals.misses`, `spill_record`), each launch config they refused
-    (`refusals.refused_launches`), each region the algebra pass read (`records.rewrites`) and each traced
-    program's whole pass in seconds (`records.passes`), none the registry held before it searched."""
+    (`refusals.refused_launches`) and each region the algebra rewrote (`records.rewrites`), none the registry
+    held before it searched."""
 
     def __post_init__(self):
         if self.remat == "full":
@@ -921,9 +921,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         refused: list[JSON] = [refusal_record(*refusal) for refusal in refusals.refused_launches()
                                if refusal not in held]
         rewrites: list[JSON] = [rewrite_record(made) for made in recorded.rewritten]
-        passes: list[JSON] = list(recorded.passes)
         stored: dict[str, JSON] = {str(outcome): count for outcome, count in recorded.stored.items()}
-        self.kernels.update(spills=spills, refused=refused, rewrites=rewrites, passes=passes, stored=stored)
+        self.kernels.update(spills=spills, refused=refused, rewrites=rewrites, stored=stored)
         if split is None:
             allocators = [device_memory(device) for device in local_devices(self.mesh)]
             raise PlanRefused(self.probes, allocators, candidates, self.unmeasured_lighter(),
@@ -1248,7 +1247,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         refused_by = (None if probe.fits or (failure is None and judged is not None)
                       else "no executable" if failure is None else f"{type(failure).__name__}: {failure}")
         work: dict[str, JSON] = {
-            "algebra_seconds": sum(recorded.passes), "passes": len(recorded.passes),
             "derivations": {str(outcome): count for outcome, count in recorded.stored.items()},
             "verdicts": {str(outcome): count for outcome, count in recorded.verdicts.items()},
             "cache_hits": ledger.hits, "cache_misses": ledger.misses, "backend": ledger.backend()}

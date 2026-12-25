@@ -502,9 +502,8 @@ def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
     its values the product's shape, its blocks along the product's columns, no live-row bound (a codec reads
     every row), its values unrounded and its scales in rows (a stage stores them so, not in the tiles a
     `tiled` quantize writes), and NVFP4's tensor scale supplied (`QuantizedRows` reads it as a side; a scale
-    of the values' own reduces the whole tensor first). None for any other equation: a region's grammar asks
-    it of the equation after a product's epilogue (`dew.algebra.fusion`), the region ending there, its outputs
-    the stage's."""
+    of the values' own reduces the whole tensor first). None for any other equation: a fused product asks
+    it of the equation after its epilogue (`fused_gemm`), the region ending there, its outputs the stage's."""
     from dew.nn import derivative_kinds
 
     kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None

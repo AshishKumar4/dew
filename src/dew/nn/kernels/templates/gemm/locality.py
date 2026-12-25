@@ -687,7 +687,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             if ba.get('dense') and isinstance(source, QuantizedRows):
                 recipe = source.fragment(rows, columns, inputs)
                 if recipe is not None:
-                    return tuning.prepared_as(recipe)
+                    return tuning.prepared(recipe)
             rule = RowProgram(program, tuple(inputs), tuple(axes), unit)
             # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
             # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
@@ -695,7 +695,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             if ba.get('dense'):
                 rule = DenseProgram(rule)
             held = rule if local is None else ColumnLocal(rule, rows_local=True, unit=local)
-            return tuning.prepared_as(held)
+            return tuning.prepared(held)
         return tuning.once_a_call(hook, ('grouped fragment', tuple(arguments), tuple(axes), unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)

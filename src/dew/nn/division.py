@@ -161,7 +161,7 @@ def _significand_quotient(numerator: jax.Array, denominator: jax.Array) -> tuple
 
 
 _rounded_significand = bound_span(Protected(), _significand_quotient)
-"""`_significand_quotient` as one span the algebra pass keeps as it is (`dew.nn.derivative_kinds.Protected`),
+"""`_significand_quotient` as one span the algebra keeps as it is (`dew.nn.derivative_kinds.Protected`),
 as reassociation would cancel the residuals its error-free steps keep."""
 
 

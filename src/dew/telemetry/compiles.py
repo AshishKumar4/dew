@@ -48,16 +48,18 @@ class Took(NamedTuple):
 class Span:
     """A compile through Dew's compile point (`dew.nn.kernels.options.OuterProgram`) and the work JAX does
     for it, wherever its context runs (a thread it is copied to among them): the program it compiles
-    (`called`, `OuterProgram.called`), whether it built its own executable (`built`: compiled or read from
-    JAX's persistent cache, not handed by its fingerprint, `dew.nn.kernels.options.taking`), and that
-    executable once compiled (`executable`), which states the backend it targets (`platform`). What that work
-    took (`worked`), and what reading a compile from JAX's persistent cache saved of it (`saved`)."""
+    (`called`, `OuterProgram.called`), whether it traced that program's function (`traced`, `tracing`: not
+    run as an earlier process traced it, `dew.nn.kernels.restarts`), whether it built its own executable
+    (`built`: compiled or read from JAX's persistent cache, not handed by its fingerprint,
+    `dew.nn.kernels.options.taking`), and that executable once compiled (`executable`), which states the
+    backend it targets (`platform`). What that work took (`worked`), and what reading a compile from JAX's
+    persistent cache saved of it (`saved`)."""
 
-    __slots__ = ("_compiles", "_lowerings", "built", "called", "executable", "saved")
+    __slots__ = ("_compiles", "_lowerings", "built", "called", "executable", "saved", "traced")
 
     def __init__(self, called: str) -> None:
         self.called = called
-        self.built = False
+        self.traced = self.built = False
         self.executable: jax.stages.Compiled | None = None
         self.saved = 0.0
         self._lowerings, self._compiles = list[tuple[float, float]](), list[tuple[float, float]]()
@@ -177,6 +179,13 @@ def _together(programs: Sequence[Took], threads: int) -> float:
     less than the longest compile, nor than the threads' even share of them all."""
     compiles = [program.compiling for program in programs]
     return sum(program.lowering for program in programs) + max(*compiles, sum(compiles) / threads)
+
+
+def tracing() -> None:
+    """The compile open in this context (`spanning`), if any, traced its program's function (`Span.traced`):
+    what a run of the function a compile point's jit traces states (`dew.nn.kernels.options._fresh`)."""
+    if (span := _SPAN.get()) is not None:
+        span.traced = True
 
 
 def owning() -> contextlib.AbstractContextManager[Owner]:

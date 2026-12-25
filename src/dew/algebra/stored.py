@@ -368,40 +368,6 @@ def _write(path: str, text: str | bytes) -> None:
     _files.write_atomically(path, text, durable=False)
 
 
-AS_WRITTEN = "as-written"
-"""The directory, within the store's (`directory`), of the bodies the program pass leaves as written
-(`dew.algebra.program._closed`): each an empty entry named by the body, what its rewrite read and the code
-that rewrote it (`dew.algebra.program._as_written_name`), so a process starting cold walks none of them
-again."""
-
-
-def as_written(name: str) -> bool:
-    """Whether a process kept `name`'s body as one the pass leaves as written (`keep_as_written`), in Dew's
-    cache or the read-only store: a `hit` where it did."""
-    found = any(os.path.exists(os.path.join(held, AS_WRITTEN, name)) for held in (directory(), shipped()))
-    if found:
-        records.record_stored("hit")
-    return found
-
-
-def keep_as_written(name: str) -> None:
-    """`name`'s body kept as one the pass leaves as written (`as_written`): an empty entry, renamed into place
-    whole, a `miss`; `unstorable` where the store is the read-only one or cannot be written, the body walked
-    again where next asked."""
-    try:
-        _write(os.path.join(directory(), AS_WRITTEN, name), "")
-    except (OSError, Unstated) as error:
-        _log.info("the body %s left as written not kept: %s", name, str(error))
-        records.record_stored("unstorable")
-        return
-    records.record_stored("miss")
-
-
-VERDICTS = "verdicts"
-"""The oracle's verdicts' directory within the store's (`directory`), holding Rust `rime-algebra`
-`RIMEDER1`/`RIMEMLP1` binary verdict files keyed by program arrays and HiGHS solver identity."""
-
-
 def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> None:
     """That the shapes a derivation appended to `region` past `shapes_from` are its literals' appended past
     `literals_from`, each in its order at its own shape, as a reading replays them (`loaded`); `Unstated`

@@ -233,7 +233,7 @@ Measured against the kernels the templates replace:
 
 [Performance](https://github.com/AshishKumar4/dew/blob/main/docs/guides/performance.md) has more measurements and shows how to profile your own run.
 
-[Rime](https://rime.dewml.dev), a GPU tensor compiler in Rust, does the compile-time work. Before XLA sees a program, Rime's e-graph rewrites its math into a cheaper equal form: it merges matching reductions into one pass, moves scales through contractions, and merges products that share an operand. A rewrite that reorders floating-point arithmetic runs only where the operands' bounds are known, and the accurate numerics turn those rewrites off.
+[Rime](https://rime.dewml.dev), a GPU tensor compiler in Rust, does the compile-time work. It plans each of Dew's kernel launches, and the pinned jaxlib runs its fusion pass inside XLA. Dew compiles a program as it is traced. At development time Rime's e-graph derives cheaper equal forms of Dew's declared math, each checked against the form as written: it merges matching reductions into one pass, moves scales through contractions, and merges products that share an operand. A rewrite that reorders floating-point arithmetic runs only where the operands' bounds are known.
 
 Rime also compiles kernels of its own. On an NVIDIA GPU under Linux x86-64, the norms, SwiGLU, expert routers and routed sums, short convolutions, hyper-connection mixing and the delta-rule decode step run on Rime's kernels where its planner takes the call. Elsewhere the same operations run as Pallas or XLA kernels.
 

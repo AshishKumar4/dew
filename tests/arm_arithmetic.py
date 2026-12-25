@@ -349,8 +349,8 @@ def once(make: Callable, fn, *options):
 
 
 def unrewritten(fn):
-    """`fn` run with the algebra pass off (`Unrewritten`), the one scope of every reference arm
-    (`reference_error._compiled`) and float64 truth (`reference_error._truth_program`, `Truth`) the gate
+    """`fn` in the one scope (`Unrewritten`) of every reference arm (`reference_error._compiled`) and float64
+    truth (`reference_error._truth_program`, `Truth`) the gate
     runs: the programs they trace or run are Dew's as written, never a rewrite the candidate's check judges
     (docs/design/algebra.md §3). A recorded arm, which replays values and runs no program, is as it is, and
     so is one unrewritten already. A window loop (`over_windows`) stays the outer layer, the arm it runs
@@ -365,19 +365,19 @@ def unrewritten(fn):
 
 
 class Unrewritten:
-    """`wrapped`, called or lowered (`lower`, where it has one: a compiled arm's) with the algebra pass off
-    (`dew.algebra.passes(on=False)`), its other attributes `wrapped`'s (an arm's marks: `as_given`,
-    `pilots`). The switch is in JAX's trace context, which jit's and Dew's programs key their traces and
-    executables on: a reference's program never stands in for the candidate's, and a function's own, wrapped
-    once a site, is the same program at every site of it."""
+    """`wrapped`, called or lowered (`lower`, where it has one: a compiled arm's) with every program Dew
+    compiles of it as XLA writes it (`options.without_pass`: Rime's rewriter off), its other attributes
+    `wrapped`'s (an arm's marks: `as_given`, `pilots`). The options are in JAX's trace context, which jit's
+    and Dew's programs key their traces and executables on: a reference's program never stands in for the
+    candidate's, and a function's own, wrapped once a site, is the same program at every site of it."""
 
     def __init__(self, wrapped):
         self.wrapped = wrapped
 
     def __call__(self, *inputs, **options):
-        from dew.algebra import passes
+        from dew.nn.kernels.options import RIME_REWRITER_PASS, compiled_with, without_pass
 
-        with passes(on=False):
+        with compiled_with(without_pass(None, RIME_REWRITER_PASS)):
             return self.wrapped(*inputs, **options)
 
     def __getattr__(self, name):
@@ -385,12 +385,12 @@ class Unrewritten:
         if name not in ("lower", "trace"):
             return found
 
-        # A compiled arm's trace and lowering, under the switch its calls run under; an arm of neither has
+        # A compiled arm's trace and lowering, under the options its calls run under; an arm of neither has
         # none.
         def staged(*inputs, **options):
-            from dew.algebra import passes
+            from dew.nn.kernels.options import RIME_REWRITER_PASS, compiled_with, without_pass
 
-            with passes(on=False):
+            with compiled_with(without_pass(None, RIME_REWRITER_PASS)):
                 return found(*inputs, **options)
         return staged
 

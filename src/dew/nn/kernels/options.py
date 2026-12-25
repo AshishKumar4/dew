@@ -27,7 +27,7 @@ import numpy as np
 import rime as _rime
 from jax._src import api_util, config as jax_config, core as jax_core, xla_metadata_lib
 from jax._src.array import ArrayImpl
-from jax._src.interpreters import partial_eval, pxla
+from jax._src.interpreters import pxla
 from jax._src.layout import AutoLayoutSingleton
 from jax._src.named_sharding import UnspecifiedValue
 from jax.experimental.layout import Format, Layout
@@ -39,7 +39,7 @@ from jax.sharding import (
     make_single_device_sharding,
 )
 
-from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
+from dew import _cache, _environment, _facts, _records, _stated, communicators
 from dew._devices import RIME_PLATFORMS, deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
@@ -47,8 +47,9 @@ from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.kernels.templates import refusals
 from dew.nn.nested import staged
+from dew.nn.programs import pruned, traced_as
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
-from dew.telemetry.compiles import Span, made, measured, spanned, spanning
+from dew.telemetry.compiles import Span, made, measured, spanned, spanning, tracing
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -88,35 +89,40 @@ Stage 5 plain-HLO fusion until Stage 5 splits into its own pass."""
 
 def without_pass(options: Mapping[str, Option] | None, pass_name: str) -> dict[str, Option]:
     """`options` with `pass_name` added to `DISABLED_PASSES`, preserving any passes disabled by `XLA_FLAGS`
-    (`run_flag`) or `options` itself (`merged`)."""
+    (`run_flag`) or `options` itself (`merged`): a program compiled as XLA writes it takes
+    `without_pass(None, RIME_REWRITER_PASS)`, Rime's rewriter off (a reference's truth, a library call's
+    probe, a dense program's peak)."""
+    return merged(_run_passes(), options, {DISABLED_PASSES: pass_name})
+
+
+def _run_passes() -> dict[str, Option]:
+    """The passes the run's own XLA_FLAGS disables (`DISABLED_PASSES`), which a program's option would
+    replace; none where it names none."""
     existing = run_flag(DISABLED_PASSES)
-    base = {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else None
-    return merged(base, options, {DISABLED_PASSES: pass_name})
+    return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
 def rime_rewriter_disabled(*, has_rime_composite: bool = False) -> bool:
-    """Whether the current compile context disables `RIME_REWRITER_PASS`: on `algebra.passes(on=False)` or
-    any explicit `xla` kernel choice, never when the lowered module already holds a `rime.*` composite."""
+    """Whether the current compile context disables `RIME_REWRITER_PASS`: on any explicit `xla` kernel
+    choice, never when the lowered module already holds a `rime.*` composite."""
     if has_rime_composite:
         return False
-    return (not _cache.ALGEBRA.value.on
-            or any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value))
+    return any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value)
 
 
 def compiler_options() -> dict[str, Option]:
     """The XLA options a program Dew compiles takes beyond its target's (`compiling.targeted`), for its
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, save those the run's XLA_FLAGS
-    sets itself (`run_flag`; Dew's own policy sets none of them there), plus `RIME_REWRITER_PASS` unioned
-    into `DISABLED_PASSES` when `algebra.passes(on=False)` holds (`without_pass`). Per-module `xla` kernel
-    choices are applied in `compiling.targeted` so modules holding `rime.*` composites keep their launches.
-    JAX takes compiler options on a program's outermost jit alone, so a module's own jitted method runs
-    under its calling program's options. It reads no device: a process may form a program's options before
-    joining its peers (`jax.distributed.initialize`)."""
-    scoped = [{name: value for name, value in opened.items() if run_flag(name) is None}
-              for opened in _COMPILED_WITH.get()]
-    if not _cache.ALGEBRA.value.on:
-        scoped.append(without_pass(None, RIME_REWRITER_PASS))
-    return merged(*scoped)
+    sets itself (`run_flag`; Dew's own policy sets none of them there), but for the passes a block disables
+    (`DISABLED_PASSES`), which join the run's own (`without_pass`: a block compiling as XLA writes it,
+    Rime's rewriter off). Per-module `xla` kernel choices are applied in `compiling.targeted` so modules
+    holding `rime.*` composites keep their launches. JAX takes compiler options on a program's outermost jit
+    alone, so a module's own jitted method runs under its calling program's options. It reads no device: a
+    process may form a program's options before joining its peers (`jax.distributed.initialize`)."""
+    scoped = [{name: value for name, value in opened.items()
+               if name == DISABLED_PASSES or run_flag(name) is None} for opened in _COMPILED_WITH.get()]
+    found = merged(*scoped)
+    return merged(_run_passes(), found) if DISABLED_PASSES in found else found
 
 
 @_facts.traced_fact
@@ -467,7 +473,7 @@ class Compiling:
     lowered from (`OuterProgram.abstract_of`, None for a plain jit) and its lowering, which Dew's compile
     point takes where it compiles the same program over the same, lowering nothing again, else where it
     lowers the same program (`program_key`) (`attempting`); and whether a call has taken its lowering
-    (`taken`), exposing a start that lowered again (its algebra passed twice)."""
+    (`taken`), exposing a start that lowered again."""
 
     program: Callable
     abstract: Hashable | None
@@ -980,7 +986,7 @@ def _accepted(kept_from: list[jax.stages.Lowered], lowered: jax.stages.Lowered, 
 
 
 _PASSING: contextvars.ContextVar[bool] = contextvars.ContextVar("outer_program_passing", default=False)
-"""Whether an `OuterProgram`'s trace, which the algebra pass reads whole, encloses the current call."""
+"""Whether an `OuterProgram`'s trace encloses the current call."""
 
 
 def release() -> None:
@@ -1142,10 +1148,9 @@ class OuterProgram:
                 # never takes binds such work (a candidate's operands padded), as much as the verdicts a
                 # process holds leave it to probe, so a cold start and a warm one traced one program apart
                 # in it alone (row 16621).
-                read, _ = partial_eval.dce_jaxpr(program, used_outputs=True, instantiate=True)
-                rewritten = algebra.rewritten_program(read)
-                if rewritten is not program:
-                    traced = algebra.program.traced_as(traced, rewritten)
+                read = pruned(program)
+                if read is not program:
+                    traced = traced_as(traced, read)
                 return traced, made, program
         except refusals.ReadingRefused as refused:
             # Only the reader owning a frozen snapshot can retry past its refusal.
@@ -1153,28 +1158,16 @@ class OuterProgram:
                 raise
             return refused
 
-    @functools.cached_property
-    def _rewriting(self) -> Callable:
-        """The function rewritten as it traces (`algebra.rewritten`): where no trace of it is read first, the
-        pass reads the program it makes there."""
-        @functools.wraps(self.function)
-        def traced(*args, **kwargs):
-            return algebra.rewritten(self.function, static_argnums=self.numbers,
-                                     static_argnames=tuple(self.names), kernels=True)(*args, **kwargs)
-        return traced
-
     def _eager(self) -> jax.stages.Wrapped:
         """A jit of it called under an eager transformation, which traces it where no trace of it can be read
-        first: the function rewritten as it traces (`_rewriting`), one program as its compiles'."""
-        return jax.jit(_fresh(self._rewriting), **self.arguments)
+        first, one program as its compiles'."""
+        return jax.jit(_fresh(self.function), **self.arguments)
 
-    def _nested(self, whole: bool) -> jax.stages.Wrapped:
+    def _nested(self) -> jax.stages.Wrapped:
         """A jit of it within another trace, compiling under the enclosing program's options (JAX takes
-        compiler options on the outermost jit alone): as written where the pass reads the enclosing program
-        whole (`_PASSING`; `_traced` one of these); rewritten as it traces where it does not, so a
-        transformation outside it reads the pass's program, templates' derivatives among it (row 3450)."""
+        compiler options on the outermost jit alone)."""
         arguments = {name: value for name, value in self.arguments.items() if name != "compiler_options"}
-        return jax.jit(_fresh(self.function if whole else self._rewriting), **arguments)
+        return jax.jit(_fresh(self.function), **arguments)
 
     def _trace_facts(self, program: jax_core.Jaxpr, reads: Facts | None) -> Facts | None:
         """A fresh trace recorded its own facts. A JAX cache hit must replay the facts of
@@ -1210,12 +1203,10 @@ class OuterProgram:
         # own options (`_nested`); under an eager transformation alone, or `jax.disable_jit`, its jit
         # compiles itself with its options, or runs the function as Python.
         if jax_config.disable_jit.value:
-            # Its function run as Python, every fact it reads read as it runs: as written where the pass reads
-            # an enclosing program whole, else rewritten (`_nested`, `_eager`).
-            return (self.function if staged() and _PASSING.get() else self._rewriting)(*args, **kwargs)
+            # Its function run as Python, every fact it reads read as it runs.
+            return self.function(*args, **kwargs)
         if staged():
-            whole = _PASSING.get()
-            return self._held_call(("nested", whole), lambda: self._nested(whole), args, kwargs)
+            return self._held_call(("nested",), self._nested, args, kwargs)
         if not jax_core.trace_state_clean():
             with self._captured_options():
                 return self._held_call(("eager",), self._eager, args, kwargs)
@@ -1937,10 +1928,9 @@ def kernel_context() -> PriceContext | None:
     kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
     under no judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their
     binaries, never the module a kernel lowers to; under no route choices, pins, stored picks read, or outer
-    algebra-pass settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`, `_cache.ALGEBRA`; a tuned
-    pick's count no price states, `_cache.KERNEL_TUNES`) and lowered as written
-    (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its
-    kernels' names, never a launch's body;
+    settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`, the algebra's derivation settings,
+    `_cache.ALGEBRA`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`), which choose a program's
+    launches and their configs, each a part of its kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
     on no device, for no run's devices, read for no binaries (`refusals.certifying`, `refusals.targeting`,
@@ -1952,18 +1942,40 @@ def kernel_context() -> PriceContext | None:
     by where they run (`_price_device`'s `provenance`): a kernel's body is one lowered for an attached GPU
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
-    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.templates import compiling
 
     # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
-          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
-          _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
+          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
         return price_context(provenance=False)
+
+
+DECISIONS_HELD = 256
+"""How many of a kernel's held decisions (`choice_context`'s) a cache holds, the least recently taken
+dropped past them: a model's distinct projections, each shape once."""
+
+
+def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hashable, Hashable]:
+    """The context a kernel of Dew's is chosen in, which every held kernel decision keys (`_cache.holding`:
+    a grouped product's fusion, a squared product's, a projection's launch): the derivation's
+    (`setting.context`: the mesh, the target priced for, the numerics and precision) beside the thread's
+    trace context less the contexts a trace reads only as facts (`trace_context`'s `facts_apart`: the
+    device a launch is certified on), reusing a precomputed `base` where given. Those facts and the
+    individual launch refusals are recorded and validated per entry by `_cache.holding`
+    (`_facts.traced_fact`, `refusals.refusals_of`), so a refusal on one launch invalidates only entries that
+    read that launch's refusals."""
+    if base is not None:
+        return base
+    from dew.algebra import setting
+
+    # Whether a block around it collects what its traces select or price, never which collection: a held
+    # decision collects again where taken (`_cache.collecting`), each weighing a collection apart.
+    with _cache.collecting_as_stated():
+        return setting.context(), trace_context(facts_apart=True)
 
 
 def price_context(*, _trace: TraceContext | None = None, provenance: bool = True) -> PriceContext | None:
@@ -1994,12 +2006,11 @@ class _TracedSelector:
 def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
     """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
     and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
-    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels import generation
     from dew.nn.kernels.templates import compiling
 
     return (
-        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, generation.LOWERED_FOR,
+        _COMPILED_WITH, _PASSING, generation.LOWERED_FOR,
         _TracedSelector("dew_reading_picks", _cache.TUNING_READS,
                         lambda raw: None if raw is None else bool(raw)),
         *refusals.price_settings(), *compiling.price_settings(),
@@ -2246,11 +2257,13 @@ again runs each as an earlier one traced it (`dew.nn.kernels.restarts`)."""
 def _fresh[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     """`function` as a callable of its own: JAX keys its trace cache on the function a jit wraps, so a jit
     of it traces afresh where one of `function` would reuse a held trace. Each run of it marks where a call
-    reads its facts (`_read_by`), so a traced run is told from one JAX's cache answered."""
+    reads its facts (`_read_by`), so a traced run is told from one JAX's cache answered, and the compile it
+    runs in (`telemetry.compiles.tracing`)."""
     @functools.wraps(function)
     def called(*args: P.args, **kwargs: P.kwargs) -> R:
         if (ran := _RAN.get()) is not None:
             ran.append(True)
+        tracing()
         return function(*args, **kwargs)
     return called
 
@@ -2282,10 +2295,8 @@ def owned_program[**P, R](function: Callable[P, R], *, step: Mapping[str, Option
 
 def jit[**P, R](function: Callable[P, R], **arguments: Unpack[JitArguments]) -> OuterProgram:
     """`function` compiled through Dew's compile point, as `jax.jit` compiles it (static arguments, donated
-    arguments, placements): a plain JAX or Flax program's products, alone or with their elementwise
-    consumers, run the kernel templates where their selectors give them (`dew.algebra.fusion`;
-    `dew.kernels.use` names a choice), under the algebra pass, its gradients' too, whichever order `jax.grad`
-    and it take. Its caller holds the program (`owned_program`)."""
+    arguments, placements), its gradients' too, whichever order `jax.grad` and it take. Its caller holds the
+    program (`owned_program`)."""
     return owned_program(function, **arguments)
 
 

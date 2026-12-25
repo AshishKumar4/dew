@@ -1008,7 +1008,7 @@ def _whole_head(hidden, table, targets, excluded, softcap, chunks: int, precisio
     pass holds no whole logits, and a tangent is that tiled forward's (`linear_tangent`)."""
     statics = (chunks, precision, predict, temperature, picked, group, gather)
     primal = functools.partial(_whole_head_impl, *statics)
-    # A rule of its own, not a launch (`bind`): a launch's span is kernel glue, which the algebra pass
+    # A rule of its own, not a launch (`bind`): a launch's span is kernel glue, which the algebra
     # rewrites as any math, where the whole head's backward keeps its bf16 logits' arithmetic as written
     # (`Protected`, `_whole_logits`).
     return contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(

@@ -3,7 +3,7 @@
 The authoritative rule definitions, ASTs, head patterns, and SMT-LIB2 proof obligations live in
 Rust (`rime-algebra::rules`, queried via `_rime.algebra_rulesets_ast()`). This module binds the
 pure-JAX check-1 oracle instances (`Drawn`, `Instance`), runtime-registered test rulesets
-(`register`), and window-head/admissibility selectors (`admitted`, `firing`, `heads`, `window_depth`).
+(`register`), and window-head/admissibility selectors (`admitted`, `heads`).
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import rime as _rime
 from jax.typing import DTypeLike
 
 from dew._cache import ALGEBRA, Same
-from dew.algebra import terms
 
 CONTRACTED = {"mul": "fmul", "add": "fadd", "sub": "fsub"}
 """Fused multiply-add operation tags priced as one FMA instruction."""
@@ -421,7 +420,7 @@ _RECEIPTS: Mapping[str, str] = {
     "contracted": f"docs/design/algebra.md §6.5; the scaled softmax's maximum, ledger 3721; {_MEASURED}",
     "stable": (
         "docs/design/algebra.md §1.5; the log-sum-exp fold; a dev-time set, each form it proposes "
-        "measured from the float64 truth before it is taken (dew.algebra.error.choose)"
+        "measured from the float64 truth before it is taken (tools.algebra.error.choose)"
     ),
     "linear": (
         "docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and decode "
@@ -448,21 +447,10 @@ _RECEIPTS: Mapping[str, str] = {
 RULES: dict[str, Rules] = {}
 _HEAD_PATTERNS: dict[str, set[tuple[tuple[str, int], ...]]] = {}
 _DEV_PATTERNS: dict[str, dict[str, set[tuple[tuple[str, int], ...]]]] = {}
-_DEPTHS: dict[str, int] = {}
-_ROOTS: dict[str, frozenset[str]] = {}
-
-
-def window_depth(*, post_ad: bool = False) -> int:
-    """How deep a window reaches from a rule's head, in operations."""
-    enabled = ALGEBRA.value.dev if post_ad else ()
-    return max(
-        (depth for name, depth in _DEPTHS.items() if not RULES[name].dev or name in enabled),
-        default=1,
-    )
 
 
 def register(ruleset: Rules) -> None:
-    """Add a Rust-compiled ruleset to `RULES` and index its window head patterns and depth."""
+    """Add a Rust-compiled ruleset to `RULES` and index its window head patterns."""
     if ruleset.name in RULES:
         raise ValueError(f"a rule set named {ruleset.name!r} is registered already")
     if not ruleset.families:
@@ -475,9 +463,6 @@ def register(ruleset: Rules) -> None:
             "operation of the language, so no window of a program opens for it"
         )
     RULES[ruleset.name] = ruleset
-    _ROOTS[ruleset.name] = ruleset._rust_roots
-    if not ruleset.aid:
-        _DEPTHS[ruleset.name] = max(1, ruleset._rust_depth)
     if ruleset._rust_patterns is not None:
         patterns = {root: set(pats) for root, pats in ruleset._rust_patterns.items()}
     else:
@@ -541,14 +526,6 @@ UNDIFFERENTIATED = _load_sourced_rulesets()
 _SOURCED: dict[str, Rules] = {**RULES, UNDIFFERENTIATED.name: UNDIFFERENTIATED}
 
 
-def head_primitives(*, post_ad: bool = False) -> frozenset[str]:
-    """Operation symbols where any active registered rule's left side heads."""
-    enabled = ALGEBRA.value.dev if post_ad else ()
-    if not enabled:
-        return frozenset(_HEAD_PATTERNS)
-    return frozenset(_HEAD_PATTERNS).union(*(_DEV_PATTERNS.get(name, ()) for name in enabled))
-
-
 def _matches_head(
     patterns: set[tuple[tuple[str, int], ...]],
     operands: Sequence[str | None],
@@ -581,11 +558,6 @@ def heads(
         for name in enabled
         if (dev_patterns := _DEV_PATTERNS.get(name, {}).get(primitive))
     )
-
-
-def reorderable(proof: terms.Analysis) -> bool:
-    """A nonliteral variable with a bound can justify a reordered intermediate."""
-    return any(bound is not None for bound in proof.held.values())
 
 
 @contextlib.contextmanager
@@ -621,19 +593,6 @@ def admits(sets: Rules) -> bool:
 def admitted_key(accurate: bool, *, post_ad: bool = False) -> tuple[str | Same, ...]:
     sets = admitted(accurate, post_ad=post_ad)
     return tuple(group.name for group in sets) if sourced(sets) else tuple(map(Same, sets))
-
-
-def firing(sets: tuple[Rules, ...], proof: terms.Analysis) -> tuple[Rules, ...]:
-    """The sets of `sets` that may change `proof`'s region."""
-    if reorderable(proof):
-        return sets
-    held = {operation.symbol for _, operation in proof.equations if operation is not None}
-    exact = tuple(
-        group
-        for group in sets
-        if group.rounding == "exact" and (group.aid or _ROOTS[group.name] & held)
-    )
-    return () if all(group.aid for group in exact) else exact
 
 
 def instances() -> Mapping[str, Instance]:

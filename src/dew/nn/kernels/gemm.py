@@ -305,7 +305,7 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     sides' axes, the output's dtype, the precision and the context a kernel is chosen in, where the hook's
     function is a module's own, closure-free (no captured value or user's equality held); probed afresh
     otherwise."""
-    from dew.algebra.fusion import DECISIONS_HELD, choice_context
+    from dew.nn.kernels.options import DECISIONS_HELD, choice_context
 
     hook = Hook(_no_change, ()) if epilogue is None else epilogue
 

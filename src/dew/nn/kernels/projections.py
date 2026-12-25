@@ -1928,8 +1928,8 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
                     prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
     """The checkpointed rows and their sum of squares where that store wins.
     Else None leaves the caller its ordinary product and norm."""
-    from dew.algebra.fusion import DECISIONS_HELD, choice_context
     from dew.nn.kernels import fused_gemm, gemm_route
+    from dew.nn.kernels.options import DECISIONS_HELD, choice_context
     from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
     from dew.nn.norms import Squared
 
@@ -2024,7 +2024,7 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
                       placed: tuple[jax.sharding.PartitionSpec | None, ...] = (), **kwargs):
     """A projection's product no launch takes, XLA's own (`xla`, any of its forms: a batched one's, DeepSeek
     V4's grouped `o_a_proj`), of its rows and its parameters, its kernel and its bias where it has one
-    (added as `precision.biased` adds it, a span the algebra pass keeps as that one is), through the rule
+    (added as `precision.biased` adds it, a span the algebra keeps as that one is), through the rule
     as the template's is (`derivatives.bind`'s launch arm, bound here with its placements,
     `Realization.placed`): the input's cotangent returned only with the parameters' gradients formed, one
     barrier for both, each gradient formed where `placed` places its parameter (the kernel where the layout
@@ -2404,13 +2404,13 @@ _DECISIONS: collections.OrderedDict[Hashable, Held[_Decision]] = collections.Ord
 def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype: jnp.dtype, product,
              whole: bool) -> _Decision:
     """`launched`'s decision and the routes it found, held as every held kernel decision is
-    (`_cache.holding`, `fusion.DECISIONS_HELD` of them, as the algebra's): by the operands' shapes
+    (`_cache.holding`, `options.DECISIONS_HELD` of them): by the operands' shapes
     and dtypes, the product and whether each is seen whole, in the context a kernel is chosen in
-    (`fusion.choice_context`: the target, the kernels a block names or pins, a draw's, the refused launches),
+    (`options.choice_context`: the target, the kernels a block names or pins, a draw's, the refused launches),
     the facts it read recorded again wherever it is taken (row 12134: a hand-kept subset of that context
     missed a draw's). Traced as a probe, its routes collected apart (`generation.probing`),
     `launched` reporting them at every call."""
-    from dew.algebra.fusion import DECISIONS_HELD, choice_context
+    from dew.nn.kernels.options import DECISIONS_HELD, choice_context
 
     def made() -> _Decision:
         with generation.probing() as found:

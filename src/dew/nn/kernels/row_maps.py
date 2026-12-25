@@ -1,5 +1,5 @@
-"""How a row kernel's map over a mesh places its operands (`norm_swiglu`'s, `mixed_sources`'s, `gated_read`'s
-and `stream_map`'s): the spec a split mesh places its first operand by (`shard_spec`), and that operand with
+"""How a row kernel's map over a mesh places its operands (`norm_swiglu`'s, `mixed_sources`'s and
+`gated_read`'s): the spec a split mesh places its first operand by (`shard_spec`), and that operand with
 its trailing dimensions whole on every device and the rows each shard holds (`whole_rows`), planned from its
 type alone before any operand moves (`whole_rows_plan`), which a launch is sized by before it is chosen."""
 

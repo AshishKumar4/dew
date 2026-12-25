@@ -3,7 +3,7 @@
 
 The suite's processes sum a CPU's float32 products in float64 (Dew's test setting, docs/design/testing.md).
 Every program a test builds outside check 1's arms is the wide one: a training step's shapes and placements,
-a plan's footprint, a partitioning, the regions the algebra pass reads. Each flow here is a test of another
+a plan's footprint, a partitioning. Each flow here is a test of another
 file, run whole by pytest in a child process on the CPU with the suite's devices and none of its arithmetic,
 so a crash or a refusal on the path a library process takes fails a train. Each is the test that first
 showed a class the whole suite run without the setting found (row 5438 and its kin, rows 5422 to 5442); a
