@@ -195,8 +195,8 @@ value its layers read, which a reverse applying them again binds again (`_cache.
 @contextlib.contextmanager
 def passed_with(weights: RowWeights | None) -> Iterator[None]:
     """Within the block, a loop's later pass's `weights` over its routers' pass rows (`Router.pass_delta`,
-    `Loop.router_deltas`): `[rows]` (or `ActiveRows`) a pass's alike over its tokens, or `[..., rows]` a
-    token's own; None, a first pass's, which reads its routers as stored."""
+    `Loop.router_deltas`): `[rows]` a pass's alike over its tokens, or `[..., rows]` a token's own, either as
+    the run of rows it weighs (`ActiveRows`); None, a first pass's, which reads its routers as stored."""
     token = _PASS_WEIGHTS.set(weights)
     try:
         yield
@@ -229,8 +229,9 @@ def pass_change(wide: jax.Array, delta: jax.Array, weights: RowWeights, *,
                 precision: PrecisionLike = None) -> jax.Array:
     """A router's change of its logits over `wide` (its tokens in at least fp32) on a loop's later pass: its
     rows of change `delta` `[rows, in, experts]` (`Router.pass_delta`) weighed by the pass's `weights`
-    (`pass_weights`, `ResidualReads.row_weights`): alike over its tokens (`[rows]`), a token's own, or its
-    row's over its tokens (`[B, 1, rows]`), each row's change of the logits summed in fp32."""
+    (`pass_weights`, `ResidualReads.row_weights`): alike over its tokens (`[rows]`, the run it weighs), a
+    token's own, or its row's over its tokens (`[B, 1, rows]`), each row's change of the logits summed in
+    fp32; a token's own run its whole weights, the changes one product of every row (`weighed_rows`)."""
     weights, delta = weighed_rows(weights, delta)
     if weights.ndim == 1:
         return xla_products.small_product('...d,de->...e', wide, pass_kernel(weights, delta, wide),
