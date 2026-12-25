@@ -37,7 +37,6 @@ from dew.nn.sharding import (
 from .chunked_launch import Forked
 from .recurrence_forked import forked_adjoint, forked_replay, forked_steps, most_segments, taken_up
 
-
 RESET = "first"
 """The derived rule's reset operand (`scan.Scan.reset`): a packed document's first tokens."""
 
