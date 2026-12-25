@@ -28,6 +28,7 @@ from typing import Literal, Protocol, Self, runtime_checkable
 import jax
 
 from dew._devices import is_gpu
+from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON
 from dew.telemetry.benchmark import UNGRAPHED_FLAG
 
@@ -198,6 +199,29 @@ def program_kernels(capture: Path, programs: Sequence[str]) -> dict[str, list[di
     return found
 
 
+UNKNOWN_ATTRIBUTION = "unknown: hlo_stats has no hlo_op_name column"
+"""What a GPU capture's manifest says of its ops' device time where its hlo_stats names no op
+(`op_attribution`)."""
+
+
+def op_attribution(reports: Path, backend: str) -> str | None:
+    """What a capture on `backend` says of the HLO ops its device time is attributed to (`attributed_ops`),
+    None where nothing is amiss or it holds no GPU (`is_gpu`, XLA's or Rime's plugin's): unknown where its
+    hlo_stats names no op (`UNKNOWN_ATTRIBUTION`), and where it attributes time to none, why: XLA's CUDA
+    command buffers on XLA's own GPU client (`COMMAND_BUFFERS`), which its flag turns off, else the backend
+    named, whose launches XProf states no op of."""
+    if not is_gpu(backend):
+        return None
+    attributed = attributed_ops(reports)
+    if attributed is None:
+        return UNKNOWN_ATTRIBUTION
+    if attributed:
+        return None
+    return (COMMAND_BUFFERS if backend in XLA_GPU_PLATFORMS else
+            f"no device time is attributed to HLO ops (reports/hlo_stats.json) on {backend}, whose launches "
+            "XProf names no op of")
+
+
 def attributed_ops(reports: Path) -> int | None:
     """How many HLO ops XProf's hlo_stats in `reports` attributes device time
     to, not counting whole modules (`XlaModule`), as it reports kernels run as
@@ -271,12 +295,11 @@ def _reports(directory: Path, converter: _Converter, metadata: dict[str, JSON]) 
                 except Exception as error:
                     record.update(status="error", error=str(error))
                     failures.append(error)
-    attributed = attributed_ops(reports) if metadata.get("backend") == "gpu" else 1
-    if attributed is None:
-        metadata["op_attribution"] = "unknown: hlo_stats has no hlo_op_name column"
-    elif attributed == 0:
-        metadata["op_attribution"] = COMMAND_BUFFERS
-        _logger.warning("Profile %s: %s", directory, COMMAND_BUFFERS)
+    attribution = op_attribution(reports, str(metadata.get("backend", "")))
+    if attribution is not None:
+        metadata["op_attribution"] = attribution
+        if attribution != UNKNOWN_ATTRIBUTION:
+            _logger.warning("Profile %s: %s", directory, attribution)
     _manifest(directory, metadata, failures)
 
 
