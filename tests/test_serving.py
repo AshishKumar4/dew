@@ -68,8 +68,10 @@ SHORT = tuple((tuple(map(int, prompt)), budget)
               for prompt, budget in zip(PROMPTS, (7, 12, 7, 12, 7), strict=True))
 OUTGROWING = tuple((prompt, 12) for prompt, _ in SHORT)
 """Five requests whose rows seat in a pool of eight pages of four and draw past it."""
-LAUNCHED = tuple((prompt, budget) for (prompt, _), budget in zip(SHORT, (2, 3, 2, 3, 2), strict=True))
-"""Requests of a few tokens each, for a flow whose every launch is interpreted."""
+LAUNCHED = ((tuple(1 + at * 5 % 11 for at in range(40)), 2),
+            *((prompt, budget) for (prompt, _), budget in zip(SHORT[1:], (3, 2, 3, 2), strict=True)))
+"""Requests of a few tokens each, for a flow that runs each launch's meaning, and one whose prompt fills more
+than a tile of the launch's queries (`kv_cache.WorkList`)."""
 
 
 def states(first: tuple[int, ...], *flips: tuple[int, ...]) -> tuple:
@@ -132,7 +134,18 @@ FLOWS = {
     "biased, launched": Flow("biased", (LAUNCHED[:3],), {"cache": DenseKV()}, slots=2, target="sm90"),
     # Weights on a mesh, a group of rows a device.
     "groups": Flow("depths", (APART,), {"cache": PAGES, "chunk": 5}, mesh="groups"),
-    "groups, launched": Flow("wide", (LAUNCHED,), mesh="groups", slots=2, target="sm90"),
+    # Two prompts a group at once, each cut into tiles of the launch's queries (row 20154).
+    "groups, launched": Flow("wide", (LAUNCHED,), {"cache": DenseKV()}, mesh="groups", slots=4, admission=4,
+                             target="sm90"),
+    # Each device's launch over its group's rows and pieces, its heads and the pages they lie in (row 20132).
+    "tensor, launched": Flow("wide", (LAUNCHED,), {"cache": unshared(32)}, mesh="tensor", slots=4,
+                             admission=4, target="sm90"),
+    # Pieces of fewer tokens than the heads over a key head, on the vector kernels an fp32 step takes.
+    "short pieces, launched": Flow("wide fp32", (LAUNCHED[1:4],), {"cache": DenseKV(), "chunk": 2}, slots=2,
+                                   target="sm90"),
+    # A block's verify whose queries each have sinks of their own, on their rows' and heads' devices.
+    "sinks, launched": Flow("sunk depths", (LAUNCHED[:4],), {"cache": DenseKV()}, mesh="tensor", slots=4,
+                            target="sm90"),
     "tensor": Flow("sampled", (APART, ((SHORT[2]),)), {"cache": PAGES, "chunk": 3}, mesh="tensor", slots=8),
     # Each prompt's chunk and cache whole on its positions' axis, over which Rime's attention maps
     # (row 17061).
@@ -205,7 +218,7 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
     tier, which reads nothing back without its pages."""
     flow = FLOWS[name]
     server = assert_flows(flow)
-    if "weights" not in name and flow.kind != "biased" and not flow.apart:
+    if "weights" not in name and flow.kind not in ("biased", "sunk depths") and not flow.apart:
         # Prompts prefill in the rows' own forward.
         assert server.mixed_refusal is None, server.mixed_refusal
     if name.startswith("offloaded"):

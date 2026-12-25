@@ -89,6 +89,7 @@ from dew.nn.kv_cache import (
     KVSpec,
     KVStore,
     SlotLeaf,
+    WorkList,
     cache_leaf,
     cached_validity,
     compute_dtype,
@@ -2085,8 +2086,13 @@ class CausalSelfAttention(nn.Module):
                 return self._mixed_read(store, query, chosen, live, prompt, index.value, layout)
         # A piece reading its groups whole sees its group's keys past its own slot (`visibility_mask`), which
         # the work list's spans, each its query's slot, do not state: its keys by the mask below.
-        if not groups and layout.groups == 1 and self._one_work_list(store, query):
-            return self._worked(store, query, live, prompt, layout, window)
+        listed = jax.ShapeDtypeStruct((rows, max(layout.fed, layout.width), *query.shape[2:]), query.dtype)
+        work = WorkList(layout, store.tile(listed))
+        listed = jax.ShapeDtypeStruct((work.items, work.tile, *query.shape[2:]), query.dtype)
+        if not groups and self._one_work_list(store, listed, groups=layout.groups):
+            queries, slots = work.packed(layout.apart(query), 0), work.packed((live, prompt), -1)
+            out = self._spanned(store, queries, slots, work.readers, window, self.sinks)
+            return layout.joined(*work.apart(out))
         queries, prompted = layout.apart(query)
 
         def continued(queries: jax.Array, slots: jax.Array, owners: GroupedRows | None) -> jax.Array:
@@ -2214,11 +2220,13 @@ class CausalSelfAttention(nn.Module):
         return layout.joined(read(rows, chosen[0], live, None),
                              read(prompted, chosen[1], prompt, layout.owners))
 
-    def _one_work_list(self, store: KVStore, query, *, query_sinks: bool = False,
+    def _one_work_list(self, store: KVStore, query, *, groups: int | None = None, query_sinks: bool = False,
                        biased: bool = False) -> bool:
-        """Whether mixed decode + prompt pieces can run as one work list via `store.attend_rows`, each query
-        its own sinks (`query_sinks`) or a relative bias scoring its logits (`biased`) where it has them."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap, query_sinks=query_sinks, biased=biased):
+        """Whether `query` can run as one work list via `store.attend_rows`, its rows by `groups` where they
+        are a mixed call's (`WorkList`), each query its own sinks (`query_sinks`) or a relative
+        bias scoring its logits (`biased`) where it has them."""
+        if not store.attends_rows(query, self.ctx.attn_logit_softcap, groups=groups, query_sinks=query_sinks,
+                                  biased=biased):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
@@ -2227,29 +2235,10 @@ class CausalSelfAttention(nn.Module):
                               softcap=self.ctx.attn_logit_softcap, named=chosen_attention())
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
-    def _worked(self, store: KVStore, query, live, prompt, layout: AdmittedRows, window: int | None
-                ) -> jax.Array:
-        """Pack decoding queries and prompt pieces into one `store.attend_rows` work list (`_spanned`), each
-        at its slot, `live` `[rows, fed]` and `prompt` `[A, W]`."""
-        rows, admitted, longest = layout.rows, layout.admitted.slots, max(layout.fed, layout.width)
-
-        def padded(x: jax.Array, fill: int) -> jax.Array:
-            return jnp.pad(x, ((0, 0), (0, longest - x.shape[1]), *((0, 0),) * (x.ndim - 2)),
-                           constant_values=fill)
-
-        # A padding piece's row is past the cache's; it reads row 0 over no key, as a padding query does its
-        # own.
-        sources = jnp.concatenate([jnp.arange(rows, dtype=jnp.int32),
-                                   jnp.where(admitted < rows, admitted, 0)])
-        queries = jnp.concatenate([padded(side, 0) for side in layout.apart(query)])
-        slots = jnp.concatenate([padded(live, -1), padded(prompt, -1)])
-        out = self._spanned(store, queries, slots, sources, window, self.sinks)
-        return layout.joined(out[:rows, :layout.fed], out[rows:, :layout.width])
-
-    def _spanned(self, store: KVStore, query, slots: jax.Array, sources: jax.Array | None,
+    def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
                  window: int | None, sinks: jax.Array | None) -> jax.Array:
         """`query` `[B, T, heads, width]`, each at its slot of `slots` `[B, T]` (-1 a padding one's, which
-        reads no key), over the keys of row `sources[b]`, or its own where None, up to it, under its `window`
+        reads no key), over the keys of its row of `sources`, its own where None, up to it, under its `window`
         and a head's `sinks` where it has them: read where they lie in one launch (`KVStore.attend_rows`), no
         copy of the rows' keys made."""
         from dew.nn.attention_masks import KeySpans

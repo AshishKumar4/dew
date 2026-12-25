@@ -64,6 +64,7 @@ from dew.nn.paged_entries import (
     GroupedRows,
     PagedEntries,
     gather_pages,
+    grouped,
     in_groups,
     paged_places,
     shards_are_groups,
@@ -72,7 +73,7 @@ from dew.nn.paged_entries import (
 from dew.nn.precision import declares_fp32_products
 from dew.nn.protocols import computes_in
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import automatic_axes, manual_map, sequence_shards
+from dew.nn.sharding import manual_map, sequence_shards
 
 if TYPE_CHECKING:
     from dew.nn.inputs import Admitted
@@ -1397,48 +1398,88 @@ class KVStore:
             scale = None if scale is None else jnp.swapaxes(scale if rows is None else rows.of(scale), 1, 2)
         return stored.astype(self.dtype) if scale is None else dequantize(stored, scale, self.dtype)
 
-    def attends_rows(self, query: jax.Array, softcap: float | None, *, query_sinks: bool = False,
-                     biased: bool = False) -> bool:
-        """Whether Rime's decode reads this cache for `query` as one work list (`attend_rows`): its rows' keys
-        as it reads them (`RIME_ROWS`: a 16-bit query over keys of its dtype or codes it dequantizes), its
-        sinks a head's or each query's own (`query_sinks`, its plan's) and no relative bias scoring its logits
-        (`biased`), on a GPU whose plan admits the step; no mesh axis left to XLA to split the rows around its
-        one launch (`sharding.per_shard`), and no other kernel named for the steps that read it
-        (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes."""
-        if automatic_axes() or forced(
+    def attends_rows(self, query: jax.Array | jax.ShapeDtypeStruct, softcap: float | None, *,
+                     groups: int | None = None, query_sinks: bool = False, biased: bool = False) -> bool:
+        """Whether Rime's decode reads this cache for `query` `[B, T, H, D]` as one work list (`attend_rows`):
+        its rows' keys as it reads them (`RIME_ROWS`: a 16-bit query over keys of its dtype or codes it
+        dequantizes), its sinks a head's or each query's own (`query_sinks`, its plan's) and no relative bias
+        scoring its logits (`biased`), on a GPU whose plan admits a shard's part of the step; no sequence
+        split over a mesh, and no other kernel named for the steps that read it
+        (`kernels.use(paged_decode=...)`, `decode=` a dense cache's), which each then takes. A list whose rows
+        lie by `groups` of the cache's (`attend_rows`' `sources`) reads a dense cache on a mesh where each of
+        the shards its rows split over holds whole groups; a pool's pages lie where every shard finds them."""
+        if sequence_shards() > 1 or forced(
                 Choice.DECODE if self.layout.page_size is None else PAGED.choice) not in (None, 'rime'):
+            return False
+        row_shards, head_shards = _query_shards((query.shape[0], *query.shape[2:]))
+        if self.layout.page_size is None and groups is not None and groups % row_shards:
             return False
         pool = self._get(self.payloads[0][0])
         case = PagedCase(heads=query.shape[2], kv_heads=self.kv_heads, head_dim=query.shape[3],
                          value_dim=self._value_width(), dtype=query.dtype,
                          pool=pool.dtype, page_size=self.layout.page_size, quantized=self.layout.quantized,
-                         groups=self.layout.groups, head_shards=1, softcap=softcap, arithmetic=False,
-                         named='auto', rows=query.shape[0], queries=query.shape[1], keys=self.keys_read,
-                         query_sinks=query_sinks, biased=biased)
+                         groups=self.layout.groups, head_shards=head_shards, softcap=softcap,
+                         arithmetic=False, named='auto', rows=query.shape[0] // row_shards,
+                         queries=query.shape[1], keys=self.keys_read, query_sinks=query_sinks, biased=biased)
         return RIME_ROWS.refused(case) is None
 
-    def attend_rows(self, query: jax.Array, spans, sources: jax.Array | None, softcap: float | None,
-                    sinks: jax.Array | None = None) -> jax.Array:
-        """`query` `[B, T, H, D]` through Rime's decode over this cache's rows (`attends_rows`): batch row
-        `b` over row `sources[b]`'s keys, its own where None, under `spans` (`attention.KeySpans`), read where
-        they lie, a dense cache's rows by `sources`, a paged pool's by those rows' tables, a quantized cache's
-        codes dequantized in the walk by their scales (`scale_shape`: a cache keeping its keys as its values
-        reads the keys' twice), each query head from its sink's value-free logit where the layer has `sinks`
-        `[H]`. One call over a serving step's work list (ledger 3623)."""
+    def tile(self, query: jax.Array | jax.ShapeDtypeStruct) -> int:
+        """The queries of `query` `[B, T, H, D]` a tile of Rime's decode over this cache takes, at most its
+        `T`, which an item of a work list fills (`WorkList`); all of them where no such launch is planned."""
         from dew.nn import attention_rime
 
+        sm = rows_dispatch.target_sm()
+        return query.shape[1] if sm is None else attention_rime.decode_tile(
+            sm, query.shape[1], self.keys_read, query.shape[2], self.kv_heads, query.shape[3],
+            self._value_width(), jnp.dtype(query.dtype).name, self.layout.page_size or 0)
+
+    def attend_rows(self, query: jax.Array, spans, sources: GroupedRows | None, softcap: float | None,
+                    sinks: jax.Array | None = None) -> jax.Array:
+        """`query` `[B, T, H, D]` through Rime's decode over this cache's rows (`attends_rows`): each batch
+        row over the keys of its row of `sources`, its own where None, under `spans` (`attention.KeySpans`),
+        read where they lie, a dense cache's rows by `sources`, a paged pool's by those rows' tables, a
+        quantized cache's codes dequantized in the walk by their scales (`scale_shape`: a cache keeping its
+        keys as its values reads the keys' twice), each query head from its sink's value-free logit where the
+        layer has `sinks` (a head's `[H]`, or each query's own `[B, T, H]`). One call over a serving step's
+        work list (ledger 3623), and on a mesh one a shard, over its batch rows, its query heads and the keys
+        they read, as a decode step's (`decode`)."""
+        from dew.nn import attention_rime
+
+        paged, quantized = self.layout.page_size is not None, self.layout.quantized is not None
         pools = [self._get(name) for name, _ in self.payloads]
-        scales = None
-        if self.layout.quantized is not None:
-            scales = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1]))
-        if self.layout.page_size is None:
-            keys, values = (pools[0], pools[-1]) if scales is not None else self.read()
-            cache = composites.DecodeCache(keys, values, sources=sources, scales=scales)
+        scales = (self._get(self.payloads[0][1]), self._get(self.payloads[-1][1])) if quantized else ()
+        shape = (query.shape[0], *query.shape[2:])
+        rows, heads = (*logical_spec(DECODE_QUERY, shape), None, None)[:2]
+        split, owner = shards_are_groups(self.layout.groups, rows), None
+        if paged:
+            owner = self._table() if split else self._absolute(self._table())
+            if sources is not None:
+                owner = sources.apart(lambda part, within: part[within], owner)
         else:
-            table = self._absolute(self._table())
-            cache = composites.DecodeCache(pools[0], pools[-1], scales=scales,
-                                           table=table if sources is None else table[sources])
-        return attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap)
+            pools = pools if quantized else self.read()
+            if sources is not None:
+                # Each batch row's row of its shard's part of the cache, whose groups lie in order.
+                size = self.rows // sources.groups
+                group = jnp.arange(shape[0], dtype=jnp.int32) // (shape[0] // sources.groups)
+                owner = sources.within + group % (sources.groups // _ways(rows)) * size
+        bounds, held = jax.tree.flatten(spans)
+
+        def local(query, key, value, *extras):
+            given = iter(extras)
+            spans = jax.tree.unflatten(held, [next(given) for _ in bounds])
+            at = {} if owner is None else {'table' if paged else 'sources': next(given)}
+            each = None if sinks is None else next(given)
+            cache = composites.DecodeCache(key, value, scales=tuple(given) or None, **at)
+            return attention_rime.decode(query, cache, spans, sinks=each, softcap=softcap)
+
+        extras = (*bounds, *(each for each in (owner, sinks) if each is not None), *scales)
+        (_, keyed, valued, by_row, _, *scaled), _ = decode_specs(shape, paged=paged, split=split,
+                                                                 held=len(scales))
+        queries = P(rows, None, heads)
+        sunk = () if sinks is None else (P(heads) if sinks.ndim == 1 else queries,)
+        placed = (*(by_row,) * (len(bounds) + (owner is not None)), *sunk)
+        return manual_map(local, (queries, keyed, valued, *placed, *scaled), queries)(
+            query, pools[0], pools[-1], *extras)
 
     def _absolute(self, table: jax.Array) -> jax.Array:
         """The store's `table` indexing its whole pool, as a kernel over one pool reads it
@@ -1456,13 +1497,14 @@ class KVStore:
         `arithmetic` (`dew.nn.attention.reference_only`) and its `AttentionImpl`, `named`; a `windowed`
         step reads each row from its window's first key; a layer with `sinks` has attention sinks. A query
         reading `kept` slots of its own (`decode`'s `at`) reads the pool in pages of one."""
+        row_shards, head_shards = _query_shards(query.shape)
         return PagedCase(heads=query.shape[-2], kv_heads=self.kv_heads, head_dim=self.head_dim,
                          value_dim=self._value_width(), dtype=jnp.dtype(query.dtype),
                          pool=self.layout.storage(self.dtype),
                          page_size=self.layout.page_size if kept is None else 1,
                          quantized=self.layout.quantized,
-                         groups=self.layout.groups, head_shards=_head_shards(query), softcap=softcap,
-                         arithmetic=arithmetic, named=named, rows=query.shape[0], queries=1,
+                         groups=self.layout.groups, head_shards=head_shards, softcap=softcap,
+                         arithmetic=arithmetic, named=named, rows=query.shape[0] // row_shards, queries=1,
                          keys=self.keys_read if kept is None else kept, windowed=windowed, sinks=sinks)
 
     def paged_kernel(
@@ -1621,8 +1663,8 @@ class PagedCase:
     slots of its own, `KVStore.decode`'s `at`), the format it is
     `quantized` in (None for none), its `groups`; how many ways a mesh splits the query heads
     (`head_shards`); the layer's `softcap`; whether its arithmetic is the reference path's alone
-    (`arithmetic`); the `AttentionImpl` it `named`; its `rows`, each one's `queries` and the `keys` each
-    reads (its table's slots of pages, or a compact cache's capacity), which a kernel that plans the step
+    (`arithmetic`); the `AttentionImpl` it `named`; a shard's `rows`, each one's `queries` and the `keys`
+    each reads (its table's slots of pages, or a compact cache's capacity), which a kernel that plans the step
     plans it over (`_rime_planned`); whether it reads each row from its window's first key (`windowed`);
     whether the layer has attention sinks (`sinks`), each query its own (`query_sinks`, `[B, T, H]`); whether
     a relative bias scores its logits (`biased`); and whether a quantized model's rule owns the step's
@@ -1703,12 +1745,13 @@ def _rime_reads(query, pool, quantized: KVDtype | None) -> bool:
 
 
 def _rime_planned(case: PagedCase, sm: str, *, listed: bool = False) -> bool:
-    """Whether Rime's plan admits `case`'s step on `sm` (`attention_rime.decode_planned`), or a work list
-    (`listed`), each of whose queries reads its own span of its row's keys."""
+    """Whether Rime's plan admits a shard's part of `case`'s step on `sm` (`attention_rime.decode_planned`),
+    or of a work list (`listed`), each of whose queries reads its own span of its row's keys."""
     from dew.nn import attention_rime
 
     return attention_rime.decode_planned(
-        sm, case.rows, case.queries, case.keys, case.heads, case.kv_heads, case.head_dim, case.value_dim,
+        sm, case.rows, case.queries, case.keys, case.heads // case.head_shards,
+        case.kv_heads // case.head_shards, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
         accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
         sources=listed and case.page_size is None, quantized=case.quantized, query_sinks=case.query_sinks)
@@ -1800,11 +1843,16 @@ kernel (`TPU_PAGED_SUPPORTS`), else the gathered rows through the layer's attent
 (`CausalSelfAttention._decode_attention`)."""
 
 
-def _head_shards(query: jax.Array) -> int:
-    """How many ways the mesh splits a decode query's heads."""
+def _ways(split) -> int:
+    """How many ways the mesh in context splits a dimension laid on `split`, a spec's entry."""
     mesh = jax.sharding.get_abstract_mesh()
-    heads = (*logical_spec(DECODE_QUERY, query.shape), None, None)[1]
-    return math.prod(mesh.shape[axis] for axis in mesh_axes(heads))
+    return math.prod(mesh.shape[axis] for axis in mesh_axes(split))
+
+
+def _query_shards(shape: tuple[int, ...]) -> tuple[int, int]:
+    """How many ways the mesh splits a decode query's rows, and its heads, its `shape` `[rows, heads, D]`."""
+    rows, heads = (*logical_spec(DECODE_QUERY, shape), None, None)[:2]
+    return _ways(rows), _ways(heads)
 
 
 def _gathered_attention(query, key, value, table, lengths, starts=None, sinks=None,
@@ -2309,6 +2357,60 @@ class AdmittedRows:
         lead = (slice(None),) if each else ()
         return self.slots.apart(lambda part, within, incoming: part.at[(*lead, within)].set(
             incoming, mode="drop"), held, pieces.astype(held.dtype), axis=len(lead))
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkList:
+    """A mixed call's decoding rows and admitted pieces (`layout`) as the items of one launch
+    (`KVStore.attend_rows`), each `tile` queries over its own row's keys: a row's or a piece's queries fill as
+    many items as they come to, the last one padded. A tile of the launch's holds one item (`KVStore.tile`),
+    so a decoding row's one query costs a tile whatever length the pieces beside it are, and a tile reads its
+    row's keys no further than its own last query does. Each group's items lie together, its rows' and then
+    its pieces', so a mesh that splits the groups over its devices splits the list between them."""
+
+    layout: AdmittedRows
+    tile: int
+
+    @property
+    def _each(self) -> tuple[int, int]:
+        """The items a decoding row fills, and an admitted piece."""
+        return -(-self.layout.fed // self.tile), -(-self.layout.width // self.tile)
+
+    @property
+    def items(self) -> int:
+        row, piece = self._each
+        return self.layout.rows * row + self.layout.pieces * piece
+
+    @property
+    def readers(self) -> GroupedRows:
+        """The cache row each item reads: a decoding row's its own, a piece's its slot's (`owners`)."""
+        groups, group = self.layout.groups, self.layout.group
+        sides = (jnp.broadcast_to(jnp.arange(group, dtype=jnp.int32), (groups, group)),
+                 grouped(self.layout.owners.within, 0, groups).astype(jnp.int32))
+        joined = jnp.concatenate([jnp.repeat(side, each, axis=1)
+                                  for side, each in zip(sides, self._each, strict=True)], axis=1)
+        return GroupedRows(joined.reshape(-1), groups)
+
+    def packed(self, sides: tuple[jax.Array, jax.Array], fill: int) -> jax.Array:
+        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` as the items' `[items, tile,
+        ...]`, `fill` in the places no query takes."""
+        laid = []
+        for side, each in zip(sides, self._each, strict=True):
+            count, held, *tail = side.shape
+            whole = jnp.pad(side, ((0, 0), (0, each * self.tile - held), *((0, 0),) * len(tail)),
+                            constant_values=fill)
+            laid.append(grouped(whole.reshape(count * each, self.tile, *tail), 0, self.layout.groups))
+        joined = jnp.concatenate(laid, axis=1)
+        return joined.reshape(-1, *joined.shape[2:])
+
+    def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """The decoding rows' `[rows, fed, ...]` and the pieces' `[A, W, ...]` of the items' `x`
+        (`packed`'s inverse)."""
+        row, piece = self._each
+        parts, tail = grouped(x, 0, self.layout.groups), x.shape[2:]
+        first = self.layout.group * row
+        return (parts[:, :first].reshape(self.layout.rows, row * self.tile, *tail)[:, :self.layout.fed],
+                parts[:, first:].reshape(self.layout.pieces, piece * self.tile, *tail)[:, :self.layout.width])
 
 
 def admitted_rows(module: nn.Module, metadata, length: int, leaf: str) -> AdmittedRows | None:
