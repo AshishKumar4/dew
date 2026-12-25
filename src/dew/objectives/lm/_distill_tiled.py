@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.categorical import TokenGate, entropy, label_logit, rescaled, target_loss
+from dew.nn.derivative_kinds import FieldHook
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels.templates import hooks
 from dew.nn.precision import at_least_fp32, capped_logits
@@ -550,7 +551,7 @@ def _distill_kl_cotangent(own, t_h, t_mat, t_cols_tile, t_prec, ref_cap, first_c
 
 
 @dataclasses.dataclass(frozen=True)
-class _ForwardKL(hooks.FieldHook):
+class _ForwardKL(FieldHook):
     """A student tile's logits' forward-KL cotangent at each element, `d_div / tau * (p_s - q_t)`, formed
     beside its cross entropy's in its product's epilogue (`linear_ce.head_tile_gradients`' `beside`):
     `logits` the student's as its bf16 product rounds them, the teacher's tile as its own product rounded it

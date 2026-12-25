@@ -58,9 +58,9 @@ from dew.nn.kernels import options
 from dew.nn.kernels.options import owned_program
 from dew.telemetry.instrumentation import LAUNCH
 
+from ..derivative_kinds import FieldHook
 from . import generation, targets, tuning_evidence
 from .templates import kernel_names, refusals
-from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
 
@@ -119,7 +119,7 @@ class Prepared:
     """A template hook as every launch takes it (`KernelOp.prepared`; docs/design/algebra.md §2): its
     `source`, a function of a tile and its side tiles, and `run`, its program rewritten by the algebra pass
     where it is traced, or a form its consumer derived from a program the pass already rewrote
-    (`prepared_as`). Equal, hashed, keyed (`program`, `_held_key`) and stored (`encoded`) as its source, so
+    (`prepared_as`). Equal, hashed, keyed (`program`, `held_key`) and stored (`encoded`) as its source, so
     an op holding it compares, keys and stores as one holding the source. Pickled as its source, rebuilt by
     the constructor that made it (`__reduce__`): a stored truth holds no closure."""
 
@@ -516,12 +516,12 @@ def reading() -> Iterator[None]:
 
 _TRACED: dict[Hashable, tuple[tuple[weakref.ref, ...], str | None]] = {}
 """Each hook's traced key (`KernelOp.identified`) by the op, field and configuration tracing it and its
-callables' identities (`_held_key`), beside weak references to those callables: an entry leaves with the
+callables' identities (`held_key`), beside weak references to those callables: an entry leaves with the
 first of them collected, and a lookup whose references no longer reach its callables (an identity a new
 object took) is none."""
 
 
-def _held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | None = None) -> Hashable:
+def held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | None = None) -> Hashable:
     """`value` as `_TRACED` keys it: a field hook (`FieldHook`) by its class's identity (appended to
     `leaves`) and its fields' keys, or by its own identity where they hold no key (a cycle back to it, an
     array); any other callable by its identity (appended to `leaves`); a tuple's, a list's and a dataclass's
@@ -533,7 +533,7 @@ def _held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | 
     first = {} if first is None else first
     if isinstance(value, Prepared):
         # Keyed as its source, which a launch's layers share however often their ops prepare it.
-        return _held_key(value.source, leaves, path, first)
+        return held_key(value.source, leaves, path, first)
     if id(value) in path:
         raise TypeError("a hook's parts reach the hook again")
     whole = isinstance(value, (tuple, list)) or (dataclasses.is_dataclass(value)
@@ -546,7 +546,7 @@ def _held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | 
         stated = len(first)
         first[id(value)] = (stated, value)
         try:
-            fields = tuple((field.name, _held_key(getattr(value, field.name), held_leaves, inner, first))
+            fields = tuple((field.name, held_key(getattr(value, field.name), held_leaves, inner, first))
                            for field in dataclasses.fields(value))
         except TypeError:
             # Keyed by its identity: a part first keyed within it states no place any later key reads.
@@ -562,9 +562,9 @@ def _held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | 
     if whole:
         first[id(value)] = (len(first), value)
     if isinstance(value, (tuple, list)):
-        return type(value).__name__, tuple(_held_key(part, leaves, inner, first) for part in value)
+        return type(value).__name__, tuple(held_key(part, leaves, inner, first) for part in value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _named(type(value)), tuple((field.name, _held_key(getattr(value, field.name), leaves, inner,
+        return _named(type(value)), tuple((field.name, held_key(getattr(value, field.name), leaves, inner,
                                                                  first))
                                           for field in dataclasses.fields(value))
     hash(value)
@@ -984,7 +984,7 @@ class KernelOp(tokamax.Op):
     def identified(self, name: str, value: Callable | str | None) -> str | None:
         """The hook field or argument `name`'s value as a launch's identity (`refusals._identity`) reads it
         every launch, tuning or not: what it computes (`traced`), traced once per callable object while it
-        lives, at this op's layouts and under the trace's configuration (`_TRACED`, `_held_key`); a key as is.
+        lives, at this op's layouts and under the trace's configuration (`_TRACED`, `held_key`); a key as is.
         Two hooks share an identity only where they lower to one program (the same equations and constants)
         under one configuration: the identity is the program's own digest (`program`), held for the objects it
         was traced from, never a description of them (a callable's parts need not say what its call reads)."""
@@ -999,7 +999,7 @@ class KernelOp(tokamax.Op):
             return self.traced(name, value)
         leaves: list = []
         try:
-            place = (key, jax_config.trace_context(), _held_key(value, leaves))
+            place = (key, jax_config.trace_context(), held_key(value, leaves))
             hash(place)
         except TypeError:
             # A hook holding an array or a cycle can only be kept for this call.

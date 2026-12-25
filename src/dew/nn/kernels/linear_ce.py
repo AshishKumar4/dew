@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn import categorical
+from dew.nn.derivative_kinds import FieldHook
 from dew.nn.kernels import gemm, generation, selection
 from dew.nn.kernels.gemm import _abstract
 from dew.nn.kernels.templates import hooks
@@ -226,7 +227,7 @@ def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array
 
 
 @dataclasses.dataclass(frozen=True)
-class _LogitsCotangent(hooks.FieldHook):
+class _LogitsCotangent(FieldHook):
     """A tile of a bf16 head's logits' cotangent from its product's fp32 sums `acc` (`head_tile_gradients`'
     epilogue): each logit the product rounded to bf16 as the head's (`chunked._tile_logits`), its column's
     bias added past the rounding where `biased`, its exponential against the row's maximum (`peaks`), then

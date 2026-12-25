@@ -22,6 +22,13 @@ if TYPE_CHECKING:
     from dew.nn.derivatives import Statement
 
 
+class FieldHook:
+    """A hook whose call reads its class's code and its frozen dataclass fields alone, which its type
+    promises by subclassing this: one rebuilt each call with equal fields (a softcap's `Capped`) shares its
+    analysis by its class and fields (`tuning.held_key`). Any other callable keys by its identity, whatever
+    its layout: a class's slots, constructor or init-only values may hold state its fields do not."""
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class Protected:
     """A span the algebra pass keeps as it is: an error-free transform's (`dew.nn.precision`), whose

@@ -31,7 +31,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn import activations, precision_values
 from dew.nn.copies import read_narrow
 from dew.nn.dense import _rounds_once
-from dew.nn.derivative_kinds import KernelGlue
+from dew.nn.derivative_kinds import FieldHook, KernelGlue
 from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Leaves, Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections, selection
@@ -40,7 +40,7 @@ from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Require
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
-from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import declared
 from dew.nn.norms import RmsRead
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, offer, retains
