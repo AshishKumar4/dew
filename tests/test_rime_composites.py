@@ -1678,7 +1678,7 @@ def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_o
         return gemm.gemm_t(x, cotangent, jnp.asarray(sizes), out_dtype=jnp.bfloat16)
 
     specs = (jax.ShapeDtypeStruct((512, 128), jnp.bfloat16), jax.ShapeDtypeStruct((512, 64), jnp.bfloat16))
-    assert composites.tgmm_parts("sm103", *specs, len(sizes), gather_mode="none") > 1
+    assert composites.tgmm_parts("sm_103a", *specs, len(sizes), gather_mode="none") > 1
     named = (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"))
     with named[0], jax.default_device(generation.compile_only_gpus("sm103")[0]), named[1]:
         lowered = jax.jit(gradient).lower(*specs)
