@@ -325,13 +325,13 @@ class HeldRow:
 
 
 def whole_bank(rows: Sequence, shape: tuple[int, ...]) -> jax.Array | None:
-    """The bank whose leading axes are `shape` and whose every row `rows` are, in its order (`HeldRow`): the
-    rows stacked, held already. None for any others."""
+    """The bank whose leading axes are `shape` and whose every row `rows` are, in its order and its dtype
+    (`HeldRow`): the rows stacked, held already. None for any others."""
     bank = rows[0].bank if isinstance(rows[0], HeldRow) else None
     if bank is None or tuple(np.shape(bank)[:len(shape)]) != shape or len(rows) != math.prod(shape):
         return None
     held = all(isinstance(row, HeldRow) and row.bank is bank and row.index == index
-               for row, index in zip(rows, np.ndindex(*shape), strict=True))
+               and row.dtype == bank.dtype for row, index in zip(rows, np.ndindex(*shape), strict=True))
     return bank if held else None
 
 

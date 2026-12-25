@@ -276,24 +276,15 @@ def unlooped(model: nn.Module, config: Mapping[str, object]) -> tuple[nn.Module,
 
 
 def held_apart(model, variables: Variables) -> tuple[Variables, Mapping[tuple[str, ...], object]]:
-    """`variables` (thawed: every parameter under `params`) without `model`'s loop's own parameters (`own`),
-    and those by their paths in its decoder's parameters: none where it runs no residual-read loop. A
-    publication casting a tree to its serving dtype holds them apart (`dew.inference.rollouts`), as the
-    release writes them in float32 (`loop_split`), so no cast rounds them first; `rejoined` restores them."""
+    """`variables` (thawed, every parameter under `params`, and held by layer: an export's tree) without
+    `model`'s loop's own parameters (`own`), and those by their paths in its decoder's parameters: none where
+    it runs no residual-read loop."""
     if not held_loop(model):
         return variables, {}
     params = flatten_dict(dict(_decoder_params(model, variables)))
     kept = unflatten_dict({path: leaf for path, leaf in params.items() if not own(path)})
     held = {path: leaf for path, leaf in params.items() if own(path)}
     return _with_decoder_params(model, variables, kept), held
-
-
-def rejoined(model, variables: Variables, held: Mapping[tuple[str, ...], object]) -> Variables:
-    """`variables` holding `model`'s loop's own parameters `held` again (`held_apart`'s inverse)."""
-    if not held:
-        return variables
-    params = flatten_dict(dict(_decoder_params(model, variables)))
-    return _with_decoder_params(model, variables, unflatten_dict({**params, **held}))
 
 
 def loop_split(model: nn.Module, values: Variables, config: Mapping[str, object]

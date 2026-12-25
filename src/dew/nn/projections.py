@@ -683,6 +683,7 @@ def unpacked(model: nn.Module, variables: Variables, *, mixed: bool = False) -> 
     adapter's base over such a tree (`dew.lora`). A tree that holds no group to split is returned as it
     is."""
     from dew.nn.backbones.layer_names import StoredRow
+    from dew.nn.sharding import leading_row
     from dew.quantization import PackedDecode, split_columns
 
     spec = _quantization(model)
@@ -704,6 +705,8 @@ def unpacked(model: nn.Module, variables: Variables, *, mixed: bool = False) -> 
     # (`quantization.deferred_packed`), splits into members each built as it is written (`StoredRow.split`,
     # `PackedDecode.split`).
     def parts(leaf, widths: tuple[int, ...]) -> list:
+        if isinstance(leaf, StoredRow) and isinstance(leaf.bank, PackedDecode):
+            leaf = leading_row(leaf.bank, leaf.index)  # Its members share the one decode of its row.
         if isinstance(leaf, (StoredRow, PackedDecode)):
             return leaf.split(widths)
         return split_columns(leaf, widths)

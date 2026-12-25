@@ -712,18 +712,15 @@ def _served(variables: Variables, dtype: jnp.dtype) -> Variables:
 
 
 def _published(source: Pretrained, variables: Variables, dtype: jnp.dtype) -> Pretrained:
-    """`source` holding `variables` in place of its own tree, each of its trees (a composite release's
-    readout beside its backbone, `Pretrained.map_variables`) cast to the serving `dtype` where it is
-    placed, on its devices: what a publisher exports or saves, a tensor at a time, each read home by the
-    pool together inside `reading_home` as the writer reads it, so no host holds the whole tree (ledger
-    4370). Every process of a pool exports it alike. A residual-read loop's own parameters are held apart
-    from the cast (`loop_release.held_apart`): its release writes them in float32 (`loop_release.loop_split`),
-    which a serving dtype's rounding first would truncate (row 19901)."""
-    from dew.interop import loop_release
-
-    kept, held = loop_release.held_apart(source.model, thaw(variables))
-    published = replace(source, variables=kept).map_variables(lambda tree: _served(tree, dtype))
-    return replace(published, variables=loop_release.rejoined(source.model, published.variables, held))
+    """`source` holding `variables` in place of its own tree, its release written in the serving `dtype`
+    (`Pretrained.export_dtype`), a tensor at a time, each cast on its devices and read home by the pool
+    together inside `reading_home` as the writer reads it, so no host holds the whole tree (ledger 4370) and
+    no device a second copy of a run; any other tree of a composite release's, the readout beside its
+    backbone (`Pretrained.map_variables`), cast where it is placed. Every process of a pool exports it alike.
+    The cast comes once the export has merged an adapter, whose base and factors rounded apart would round the
+    sum twice, and holds a residual-read loop's own parameters apart, which its release writes in float32."""
+    others = replace(source, variables={}).map_variables(lambda tree: _served(tree, dtype))
+    return replace(others, variables=thaw(variables), export_dtype=dtype.name)
 
 
 @dataclass(frozen=True)

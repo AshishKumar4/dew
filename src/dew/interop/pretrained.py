@@ -92,7 +92,7 @@ from dew.interop.saved_sources import (
     released_source,
     saved_source,
 )
-from dew.interop.streaming import WeightLayout
+from dew.interop.streaming import SourceLeaf, WeightLayout, cast_as_read, materialize
 from dew.interop.towers import tower_layout
 from dew.interop.weights import AUTO, checkpoint_dtype, declared_dtype
 from dew.interop.wrapper_export import bundle_media_sections, unprepared_export, wrapper_layouts
@@ -184,7 +184,6 @@ def site_norms_started(added: Variables, loaded: Variables) -> Variables:
         if layer_norm is not None:
             drawn[path] = layer_norm
     return {**added, "params": unflatten_dict(drawn)}
-
 
 
 @dataclass(frozen=True)
@@ -282,6 +281,9 @@ class Pretrained(decoders.ReleaseRecord):
     released: Mapping[str, object] | None = None
     """The release's own config where `config` is a view of it (a wrapper's language model loaded alone:
     `RoutedSource`), whose lineage the source records (`lineage`); None where `config` is the release's."""
+    export_dtype: str | None = None
+    """The dtype `export` writes the floating weights in, an adapter merged first (`streaming.cast_as_read`),
+    a residual-read loop's own in float32 (`loop_release.loop_split`); None as they are held."""
     names_tokenizer: ClassVar[bool] = True
     """Whether generation_config.json may record the tokenizer's name.
 
@@ -828,6 +830,7 @@ class Pretrained(decoders.ReleaseRecord):
         if isinstance(self.model, Differential) and self.model.dex is not None:
             values = self.model.dex_exported(thaw(values))
         values, own = loops.loop_split(self.model, values, self.config)
+        values = cast_as_read(values, self.export_dtype)
         quantization = self._quantization()
         if self.export_adapter is not None:
             tensors = self.export_adapter(model, values, config)
@@ -1218,6 +1221,7 @@ class PretrainedPipeline(Pretrained):
         values = stored_layers(self.model, self.variables if variables is None else variables, banks=True)
         if self.adapter is not None:
             values = self.adapter.merge(values)
+        values = cast_as_read(values, self.export_dtype)
         # The whole pipeline one generation, its index and configs and weights published together, as a
         # model's release is (`published_release`): staged apart and published at once, so no reader of the
         # directory finds its configs without its weights.
@@ -2122,7 +2126,6 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
     All Hub paths remain relative to the resolved snapshot root, including a selected subfolder. `code`
     is the snapshot holding the source's own modules where the load runs them (`trust_remote_code`),
     which the backbone's route and load read at its component's folder, as a decoder alone reads its."""
-    from dew.interop.streaming import materialize
     from dew.interop.weights import record_layouts
 
     component = description.backbone
@@ -2293,8 +2296,6 @@ def _translated(config: Mapping[str, object],
                                                           grid)
     variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
-        from dew.interop.streaming import SourceLeaf
-
         variables = jax.tree.map(lambda leaf: leaf.read() if isinstance(leaf, SourceLeaf) else leaf,
                                  variables, is_leaf=lambda leaf: isinstance(leaf, NvFp4))
     # A model the source's input scales changed holds none of the checked draw's axes: a bundle draws them.

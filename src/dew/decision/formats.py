@@ -126,7 +126,8 @@ def decision_plan(bundle: PretrainedDecision) -> ReleasePlan | Unwritable:
     # record states none (an external release's) leaves its files' own.
     stated = (bundle.source is None or bundle.numerics is not None
               or released(bundle.source).compute is not None)
-    compute = computed_in(bundle.numerics, bundle.model, bundle.variables) if stated else None
+    compute = (computed_in(bundle.numerics, bundle.model, bundle.variables, written=bundle.export_dtype)
+               if stated else None)
     envelope = decision_envelope(backbone.envelope, layout, calibration, max_length=max_length,
                                  numerics=bundle.numerics, compute=compute, kernels=bundle.kernels)
     return ReleasePlan(placed, chosen.head(bundle), assets, envelope)

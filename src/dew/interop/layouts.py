@@ -391,7 +391,7 @@ def written(routes: Routes, variables: Mapping[str, Mapping[str, object]], kept:
     from flax.traverse_util import flatten_dict
 
     from dew.interop.decoder_parts import refuse_export
-    from dew.interop.streaming import WeightLayout
+    from dew.interop.streaming import HostArray, WeightLayout
     from dew.interop.weights import orders, stored_shape
 
     layouts, missing = [], []
@@ -402,7 +402,7 @@ def written(routes: Routes, variables: Mapping[str, Mapping[str, object]], kept:
             if name is None:
                 missing.append("/".join(rooted))
                 continue
-            if not isinstance(leaf, jax.Array | jax.ShapeDtypeStruct | np.ndarray):
+            if not isinstance(leaf, (jax.Array, jax.ShapeDtypeStruct, np.ndarray, HostArray)):
                 raise TypeError(f"{'/'.join(rooted)} is a {type(leaf).__name__}, not a leaf")
             rank = len(leaf.shape)
             order = None if name in kept else orders(rooted, rank)[1]

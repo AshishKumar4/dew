@@ -160,11 +160,24 @@ class StoredRow(HeldRow):
     it (`stored_layers`): its shape and dtype known before, sliced where the bank lies and read home
     (`dew.collective.read_home`) only as it is read, a host array (`np.asarray`, an export's
     `dew.interop.streaming.HostArray`) or a JAX one (`jnp.asarray`), and an index of it (an expert's
-    tensor) a row of it in turn. So a pool's export of a banked store holds one row of it at a time, not
-    a copy of every bank."""
+    tensor) a row of it in turn; in another dtype (`astype`), cast there too as it is read. So a pool's
+    export of a banked store holds one row of it at a time, not a copy of every bank."""
 
-    def __init__(self, bank, index: tuple[int, ...]):
-        self.bank, self.index = bank, index
+    def __init__(self, bank, index: tuple[int, ...], dtype=None):
+        self.bank, self.index, self._dtype = bank, index, dtype
+
+    @property
+    def dtype(self) -> np.dtype:
+        return np.dtype(self.bank.dtype if self._dtype is None else self._dtype)
+
+    def astype(self, dtype) -> StoredRow:
+        """The row read in `dtype`."""
+        return StoredRow(self.bank, self.index, dtype)
+
+    def _read(self) -> jax.Array | np.ndarray:
+        """The row where its bank lies, in its dtype."""
+        row = leading_row(self.bank, self.index)
+        return row if row.dtype == self.dtype else row.astype(self.dtype)
 
     @property
     def ndim(self) -> int:
@@ -180,25 +193,25 @@ class StoredRow(HeldRow):
         return drop_leading(sharding, len(self.index))
 
     def __getitem__(self, index: int) -> StoredRow:
-        return StoredRow(self.bank, (*self.index, index))
+        return StoredRow(self.bank, (*self.index, index), self._dtype)
 
     def split(self, widths: Sequence[int]) -> list[Deferred]:
         """The row's last axis in runs of `widths` (a packed projection's members,
         `dew.nn.projections.unpacked`), each read from the row as it is read."""
         starts = np.cumsum([0, *widths[:-1]])
-        # Each member sliced where the bank lies before it is read home, so a row's members read it home
-        # once between them, a member's share each.
+        # Each member sliced where the bank lies before it is read home (`Deferred`), so a row's members read
+        # it home once between them, a member's share each.
         return [Deferred((*self.shape[:-1], width), self.dtype,
-                         functools.partial(lambda start, width: read_home(leading_row(
-                             self.bank, self.index)[..., start:start + width]), int(start), int(width)))
+                         functools.partial(lambda start, width: self._read()[..., start:start + width],
+                                           int(start), int(width)))
                 for start, width in zip(starts, widths, strict=True)]
 
     def __jax_array__(self) -> jax.Array:
-        return jax.numpy.asarray(leading_row(self.bank, self.index))
+        return jax.numpy.asarray(self._read())
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         del copy
-        held = read_home(leading_row(self.bank, self.index))
+        held = read_home(self._read())
         return held if dtype is None else held.astype(dtype)
 
 
@@ -216,10 +229,18 @@ class Deferred:
     def ndim(self) -> int:
         return len(self.shape)
 
+    def astype(self, dtype) -> Deferred:
+        """The leaf built in `dtype`."""
+        return Deferred(self.shape, dtype, self.build)
+
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         del copy
-        # Rounded once, to the dtype asked for or its own, from what its build makes.
-        return np.asarray(self.build()).astype(self.dtype if dtype is None else dtype, copy=False)
+        # Rounded once, to the dtype asked for or its own, from what its build makes: where that lies, before
+        # it is read home, but to a dtype JAX holds no array in (float64) on the host.
+        built, asked = self.build(), np.dtype(self.dtype if dtype is None else dtype)
+        if isinstance(built, jax.Array) and jax.dtypes.canonicalize_dtype(asked) == asked:
+            built = built.astype(asked)
+        return read_home(built).astype(asked, copy=False)
 
 
 def deferred(leaf) -> bool:
