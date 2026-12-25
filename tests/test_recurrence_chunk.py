@@ -569,8 +569,9 @@ def test_a_delta_rules_erase_of_its_own_takes_rimes_launches(hooks):
                            chunk_size=CHUNK)
         return jnp.sum(out.astype(jnp.float32)) + jnp.sum(final)
 
-    # The gradient's trace selects the forward's kernel and the training product's.
-    with generation.assumed("sm90"), generation.routes() as found:
+    # The gradient's trace selects the forward's kernel and the training product's, under the default
+    # products a run declaring none takes (an untied erase's laid keys are its decay's fp32, in TF32).
+    with generation.assumed("sm90"), jax.default_matmul_precision('default'), generation.routes() as found:
         jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), erased.query, erased.key, erased.value)
     kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
     assert kernels == {"rime"}, found
