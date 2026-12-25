@@ -15,7 +15,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Carried JAX fixes upstream. [5486, 10742]
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
 - XLA:CPU edges. [14606]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19788, 19914, 19956, 19967, 19980, 20007, 20026]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19914, 19956, 19967, 19980, 20007, 20026]
 - P0 findings. [16706, 19991, 20045, 20046, 20063]
 - The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19722, 19723, 19724, 19726, 19728, 19729, 19730, 19733, 19734]
 - Cached and block visibility on the template's spans. [245]
@@ -96,7 +96,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## CI and tooling
 
-- Serving and RL measured where users run them. [5568, 20108, 20153, 20223]
+- Serving and RL measured where users run them. [5568, 20108, 20153, 20223, 20224]
 - P0 findings. [16588, 20067, 20177]
 - Final post18 native wheels and Python correction. [19945]
 - The JAX fork, releases and installs. [15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580, 19946]
