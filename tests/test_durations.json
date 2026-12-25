@@ -1309,247 +1309,247 @@ null,
 ],
 "tests/test_algebra_hyper_connections.py::test_a_four_layer_weighted_mhc_decoder_lowers_cleanly_under_dew_jit": [
 36.929,
-32.434,
+35.614,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_gated_sites_backward_saves_no_f32_slope[Auto data split]": [
 4.963,
-19.097,
+23.3,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_gated_sites_backward_saves_no_f32_slope[Explicit data split]": [
 4.744,
-12.42,
+15.986,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_gated_sites_backward_saves_no_f32_slope[one device]": [
 8.533,
-25.366,
+17.543,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_gated_sites_backward_saves_no_f32_slope[rematerialized]": [
 3.248,
-5.026,
+10.447,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_otherwise[per-stream map]": [
 0.311,
-1.115,
+0.929,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_statistic_launch_takes_no_map_product_it_computes_otherwise[tf32 map]": [
 0.265,
-12.845,
+0.491,
 1138651136,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch[a batched call]": [
 0.861,
-2.004,
+1.414,
 1029857280,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch[one device]": [
 2.903,
-11.091,
+6.275,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch[replicated on an Explicit mesh]": [
 0.496,
-0.51,
+1.292,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch[tokens flattened]": [
 0.772,
-1.617,
+2.104,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch[tokens split, replicated on an Explicit tensor axis]": [
 0.457,
-0.523,
+0.773,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launch[tokens split]": [
 0.463,
-0.553,
+9.627,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_statistic_launch": [
 0.49,
-4.251,
+2.653,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_map_of_streams_flattened_feature_major_reverses_as_written": [
-0.178,
+0.106,
 1.982,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[one device-fp32]": [
 3.307,
-9.707,
+6.031,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[one device-tf32]": [
-0.305,
+0.198,
 7.315,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[replicated on an Explicit mesh-fp32]": [
 2.171,
-7.26,
+4.157,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[replicated on an Explicit mesh-tf32]": [
-0.368,
+0.216,
 null,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[tokens flattened-fp32]": [
 1.463,
-3.374,
+2.082,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[tokens flattened-tf32]": [
-0.187,
+0.107,
 null,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[tokens split, replicated on an Explicit tensor axis-fp32]": [
 2.25,
-7.498,
+3.762,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[tokens split, replicated on an Explicit tensor axis-tf32]": [
-0.273,
+0.191,
 null,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[tokens split-fp32]": [
 2.253,
-7.798,
+4.027,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_and_the_maps_gradient[tokens split-tf32]": [
-0.341,
+0.199,
 7.431,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[one device-bf16 product]": [
 1.19,
-2.267,
+2.391,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[one device-comb of the streams]": [
 2.12,
-3.894,
+4.676,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[one device-given comb]": [
 3.004,
-6.199,
+9.359,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[one device-read raw and rounded]": [
 0.972,
-2.085,
+2.155,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[one device-tf32 product]": [
-0.382,
+0.409,
 null,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[tokens split-bf16 product]": [
 1.221,
-3.223,
+2.908,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[tokens split-comb of the streams]": [
 2.065,
-4.76,
+5.063,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[tokens split-given comb]": [
 1.944,
-8.948,
+10.86,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[tokens split-read raw and rounded]": [
 1.124,
-2.572,
+2.736,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams[tokens split-tf32 product]": [
-0.408,
+0.507,
 8.33,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone[one device]": [
 2.282,
-4.193,
+2.507,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone[tokens split]": [
 2.697,
-5.892,
+2.856,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_seams_reverse_summed_over_its_parts_hooks_each_parts_tile_alone[a residual added, then summed]": [
 0.41,
-1.623,
+0.901,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_seams_reverse_summed_over_its_parts_hooks_each_parts_tile_alone[summed alone]": [
 0.828,
-1.9,
+1.204,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_reverse[one device]": [
 1.471,
-2.682,
+1.563,
 1023791104,
 "task"
 ],
 "tests/test_algebra_hyper_connections.py::test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_reverse[tokens split]": [
 1.567,
-2.75,
+1.754,
 1023791104,
 "task"
 ],
@@ -3396,61 +3396,56 @@ null,
 "task"
 ],
 "tests/test_armada_file_store.py::test_a_baseline_listing_never_returns_the_readable_part_of_an_unreadable_prefix": [
-0.011,
+0.028,
 null,
 313155584,
 "task"
 ],
-"tests/test_armada_file_store.py::test_a_body_kept_compressed_reads_whole_and_is_held_to_the_readers_limit": [
-0.013,
-null,
-319885312,
-"task"
-],
 "tests/test_armada_file_store.py::test_a_conditional_write_holds_only_on_its_etag_and_a_late_or_replayed_one_never_lands": [
-0.031,
+0.073,
 null,
 313155584,
 "task"
 ],
 "tests/test_armada_file_store.py::test_a_file_url_opens_the_filesystem_store_and_it_answers_as_the_worker_does": [
-0.036,
+0.067,
 null,
 313155584,
 "task"
 ],
+"tests/test_armada_file_store.py::test_a_json_body_is_kept_compressed_and_reads_whole_held_to_the_readers_limit": 0.009,
 "tests/test_armada_file_store.py::test_a_write_says_the_version_it_made_even_past_a_tombstone_it_did_not_read": [
-0.021,
+0.008,
 null,
 313155584,
 "task"
 ],
 "tests/test_armada_file_store.py::test_an_old_etag_never_matches_after_delete_and_recreate": [
-0.265,
+0.006,
 null,
 313155584,
 "task"
 ],
 "tests/test_armada_file_store.py::test_directory_prefixes_do_not_walk_class_contents": [
-0.018,
+0.059,
 null,
 313155584,
 "task"
 ],
 "tests/test_armada_file_store.py::test_long_keys_and_literal_path_components_round_trip_without_aliasing": [
-0.02,
+0.007,
 null,
 313155584,
 "task"
 ],
 "tests/test_armada_file_store.py::test_racing_writers_in_separate_processes_lose_no_swap_and_take_no_version_twice": [
-6.608,
+9.066,
 null,
 313155584,
 "task"
 ],
 "tests/test_armada_file_store.py::test_script_mode_uses_its_own_store_and_conditional_error_type": [
-0.255,
+0.111,
 null,
 313155584,
 "task"
@@ -21722,7 +21717,7 @@ null,
 "tests/test_frontier_composition.py::test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices": [
 131.618,
 366.945,
-2842140672,
+5123690496,
 "task"
 ],
 "tests/test_frontier_composition.py::test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs": [
@@ -29565,37 +29560,37 @@ null,
 "tests/test_kept_steps.py::test_a_run_over_two_phases_takes_each_phases_step_and_keeps_none_it_loaded": [
 64.119,
 null,
-3353083904,
+1526902784,
 "task"
 ],
 "tests/test_kept_steps.py::test_a_run_started_again_takes_the_step_its_earlier_process_compiled": [
 107.753,
 null,
-3214495744,
+1337143296,
 "task"
 ],
 "tests/test_kept_steps.py::test_a_run_whose_first_kept_step_fails_ends_once_its_next_is_written": [
 57.469,
 null,
-2347405312,
+1472372736,
 "task"
 ],
 "tests/test_kept_steps.py::test_a_run_whose_groups_each_pool_a_window_takes_its_step_when_resumed": [
 100.784,
 null,
-2347405312,
+1574072320,
 "task"
 ],
 "tests/test_kept_steps.py::test_a_run_with_less_room_resumes_at_the_step_its_search_settled_on_and_searches_again_afresh": [
 99.755,
 null,
-2347405312,
+1330966528,
 "task"
 ],
 "tests/test_kept_steps.py::test_a_steps_digest_states_the_pool_its_run_asked_for_not_the_share_a_process_measured": [
 0.02,
 null,
-2347405312,
+1330966528,
 "task"
 ],
 "tests/test_kernel_choices.py::test_a_call_on_a_gpu_the_process_runs_on_reads_its_generation_whatever_the_default": [
@@ -34585,37 +34580,37 @@ null,
 "tests/test_lora.py::test_a_fresh_adapter_is_the_identity_and_matches_by_suffix": [
 1.411,
 1.596,
-2777976832,
+1581817856,
 "task"
 ],
 "tests/test_lora.py::test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_merges_and_saves_them": [
 33.872,
 28.071,
-2777976832,
+1581817856,
 "task"
 ],
 "tests/test_lora.py::test_a_source_fine_tunes_through_its_own_adapted_bundle": [
 10.866,
 14.982,
-2777976832,
+1581817856,
 "task"
 ],
 "tests/test_lora.py::test_adapters_over_a_loaded_tasks_store_hold_its_base_once[plain]": [
 21.413,
 25.979,
-2777976832,
+1581817856,
 "task"
 ],
 "tests/test_lora.py::test_adapters_over_a_loaded_tasks_store_hold_its_base_once[scanned]": [
 23.642,
 27.811,
-2777976832,
+1581817856,
 "task"
 ],
 "tests/test_lora.py::test_an_adapted_decoders_step_prices_its_kernels_whatever_its_branches_drop[scanned]": [
 4.858,
 9.547,
-2777976832,
+1581817856,
 "task"
 ],
 "tests/test_lora.py::test_an_adapted_dense_on_a_gpu_takes_its_inputs_forward_mode_derivative_through_the_fused_product": [
@@ -55046,25 +55041,25 @@ null,
 "tests/test_run_artifact.py::test_a_load_held_stacked_draws_through_another_model_as_its_layers_do_apart[saved as served]": [
 11.322,
 14.214,
-1843421184,
+1067249664,
 "task"
 ],
 "tests/test_run_artifact.py::test_a_load_held_stacked_draws_through_another_model_as_its_layers_do_apart[saved wider]": [
 20.798,
 38.704,
-1843421184,
+1067249664,
 "task"
 ],
 "tests/test_run_artifact.py::test_a_loaded_task_rebound_to_another_model_serves_on_its_loads_placement": [
 7.06,
 18.582,
-1843421184,
+1067249664,
 "task"
 ],
 "tests/test_run_artifact.py::test_a_loaded_task_recast_after_its_step_is_pruned_serves_on_its_loads_mesh": [
 11.257,
 12.68,
-1843421184,
+1067249664,
 "task"
 ],
 "tests/test_run_artifact.py::test_a_loads_weights_lie_as_the_layer_scan_its_run_or_its_caller_names_reads_them[saved as served]": [
@@ -60687,19 +60682,19 @@ null,
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[deepseek_v4-plain]": [
 37.319,
 56.111,
-2612629504,
+1175748608,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[gated_delta_net-plain]": [
 59.764,
 81.777,
-2612629504,
+1175748608,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[kimi_delta_attention-plain]": [
 66.254,
 142.848,
-2612629504,
+1778270208,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[kpool_sparse_attention-plain]": [
@@ -60711,13 +60706,13 @@ null,
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[lightning_attention-plain]": [
 30.723,
 99.093,
-2311811072,
+1151725568,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[mamba-plain]": [
 21.531,
 64.2,
-2311811072,
+1151725568,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[mamba2-plain]": [
@@ -60747,13 +60742,13 @@ null,
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[mlp-plain]": [
 12.31,
 26.586,
-1917792256,
+1331834880,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[parallel-plain]": [
 53.693,
 78.112,
-1917792256,
+1331834880,
 "task"
 ],
 "tests/test_step_memory.py::test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer[qsa_attention-plain]": [
