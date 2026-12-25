@@ -35,7 +35,7 @@ from jax.core import ShapedArray
 from dew import _cache
 from dew._records import scoped
 from dew.nn.derivative_kinds import Surrogate, marked_call_p
-from dew.nn.derivatives import Realization, Reverse, Statement, bind, unheld_while, with_gradients_formed
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_gradients_formed
 from dew.nn.finite import zeroed_unless
 from dew.nn.programs import called, computed, holes
 
@@ -215,17 +215,17 @@ class InBackward:
     moments and norms, None for what it reads beside them (its input, its rows' values)."""
 
 
-_PLAN: contextvars.ContextVar[InBackward | None] = unheld_while(_cache.untraced(
-    contextvars.ContextVar("dew_in_backward", default=None)))
-_GATE: contextvars.ContextVar[jax.Array | None] = unheld_while(_cache.untraced(
-    contextvars.ContextVar("dew_in_backward_gate", default=None)))
-_FINITE: contextvars.ContextVar[jax.Array | None] = unheld_while(_cache.untraced(
-    contextvars.ContextVar("dew_in_backward_finite", default=None)))
+_PLAN: contextvars.ContextVar[InBackward | None] = _cache.unheld_while(
+    contextvars.ContextVar("dew_in_backward", default=None))
+_GATE: contextvars.ContextVar[jax.Array | None] = _cache.unheld_while(
+    contextvars.ContextVar("dew_in_backward_gate", default=None))
+_FINITE: contextvars.ContextVar[jax.Array | None] = _cache.unheld_while(
+    contextvars.ContextVar("dew_in_backward_finite", default=None))
 """A step's plan and gates for `scanned_run`, which no trace's key states (`_cache.untraced`), so a trace kept
 by `options.trace_context()` (`projections._DECISIONS`, `algebra.fusion`, keyed by their operands and
 regions) neither misses at every step nor holds the plan's update closures, its transaction, its trainer and
-executables, or its tracers (row 12980); and within which no marked span is held (`unheld_while`), whose
-trace may read them."""
+executables, or its tracers (row 12980); and within which no marked span is held
+(`_cache.unheld_while`), whose trace may read them."""
 
 
 def planned(plan: InBackward) -> contextlib.AbstractContextManager[None]:

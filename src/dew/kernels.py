@@ -37,8 +37,8 @@ class Kernels:
     checked (api03)."""
 
     # The kernel choices, written by tools/kernel_choices.py from the selectors: edit none by hand.
-    attention: Literal['cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'reference', 'rime', 'tpu',
-                       'triton', 'xla'] | None = None
+    attention: Literal['blockwise', 'cudnn', 'cudnn_inference', 'flash', 'flash_inference', 'reference',
+                       'rime', 'tpu', 'triton', 'xla'] | None = None
     blockwise_fp8: Literal['rime', 'xla'] | None = None
     decode: Literal['cudnn', 'reference', 'rime', 'xla'] | None = None
     delta_decode: Literal['fused', 'rime', 'step', 'xla'] | None = None

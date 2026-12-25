@@ -489,8 +489,7 @@ def test_a_plain_programs_masked_attention_compiles_under_a_sequence_axis():
 def test_only_attention_written_out_is_rewritten_as_dews(variant, options):
     """Attention scaled after its product or by dividing queries by sqrt(D), filled with -inf or a
     finite constant, runs Dew's kernel on an H100 in bf16; any other step keeps it XLA's, as does an fp32
-    call, which no kernel of Dew's takes there (XLA's measured faster, `attention_kernels.MEASURED`'s fp32
-    cell, and Rime's plan admits none at this width)."""
+    call where Rime's plan admits none of its launches there."""
     import dew
 
     options = dict(options)
