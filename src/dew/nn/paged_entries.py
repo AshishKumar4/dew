@@ -141,13 +141,14 @@ def entry_at(entries: jax.Array, per: int, size: int) -> tuple[jax.Array, jax.Ar
 
 
 def whole_pool_table(table: jax.Array, pages: int, groups: int) -> jax.Array:
-    """A grouped pool's `table` `[rows, pages a row]` indexing its `pages` whole: each group's rows' pages
-    past the start of the group's part (`grouped`); an ungrouped pool's as it is."""
+    """A grouped pool's `table` `[rows, ...]`, its pages by row, indexing its `pages` whole: each group's
+    rows' past the start of the group's part (`grouped`), one that names none, the part's size, past every
+    page; an ungrouped pool's as it is."""
     if groups == 1:
         return table
-    rows = table.shape[0]
-    starts = jnp.arange(rows, dtype=table.dtype) // (rows // groups) * (pages // groups)
-    return table + starts[:, None]
+    rows, part = table.shape[0], pages // groups
+    starts = jnp.arange(rows, dtype=table.dtype) // (rows // groups) * part
+    return jnp.where(table < part, table + starts.reshape(-1, *(1,) * (table.ndim - 1)), pages)
 
 
 def gather_pages(pool: jax.Array, table: jax.Array, groups: int) -> jax.Array:

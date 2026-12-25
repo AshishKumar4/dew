@@ -1988,20 +1988,20 @@ def regrouped_layout(layout: KVCache, prompts: int, width: int, prompt: int, new
     `prompts` rows of `prompt` slots prefilled, then `width` rows each, `new_tokens` more tokens apiece (the
     steps its loop advances them, past its budget too).
 
-    A model that rebuilds its cache past a position (`rebuilds`, LongRoPE's) decodes unpaged (`unpaged`), said
-    in the log: its rebuild opens every row its own block and picks its leaves by row (row 8494). Any other
-    keeps its pages, a regrouped row sharing its parent's written ones (`gather_cache_rows`): a pool split
-    among groups (`KVCache.groups`) within each group's part, which holds a prompt's rows whole and so every
-    parent of theirs, undivided where the prompts do not split evenly among them. The pool is sized for both
-    phases: the prefill's tables give each prompt row
-    its whole block (`default_page_table`, `refuse_unassigned`), `prompts * per_row` pages; past the branch,
-    a prompt of `f` whole pages, which its rows share, holds at most `f + width * min(own, per_row - f)`,
-    each row's own pages past them at most `own = ceil(new_tokens / page_size) + 1` (the prompt's last part
-    page and its decoded tokens' pages, the page its next token lands in among them) and no more than its
-    table's columns past the shared ones. That count grows with `f` while `own` binds and falls after, so a
-    prompt of at most `prompt // page_size` whole pages holds the most at the least of that and
-    `per_row - own`; never more than its rows' whole blocks, the dense cache's slots. A layout naming a
-    smaller pool is refused, with the least it can be. A dense layout is the layout."""
+    A model that rebuilds its cache past a position (`rebuilds`, LongRoPE's) decodes unpaged (`unpaged`),
+    said in the log: its rebuild opens every row its own block and picks its leaves by row (row 8494). Any
+    other keeps its pages, a regrouped row sharing its parent's written ones (`gather_cache_rows`): a pool
+    split among groups (`KVCache.groups`) within each group's part, which holds a prompt's rows whole and so
+    every parent of theirs, undivided where the prompts do not split evenly among them. The pool is sized for
+    both phases: the prefill's tables give each prompt row its whole block (`default_page_table`,
+    `refuse_unassigned`), `prompts * per_row` pages; past the branch, a prompt of `f` whole pages, which its
+    rows share, holds at most `f + width * min(own, per_row - f)`, each row's own pages past them at most
+    `own = ceil(new_tokens / page_size) + 1` (the prompt's last part page and its decoded tokens' pages, the
+    page its next token lands in among them) and no more than its table's columns past the shared ones. That
+    count grows with `f` while `own` binds and falls after, so a prompt of at most `prompt // page_size`
+    whole pages holds the most at the least of that and `per_row - own`; never more than its rows' whole
+    blocks, the dense cache's slots. A layout naming a smaller pool is refused, with the least it can be. A
+    dense layout is the layout."""
     size = layout.page_size
     if size is None:
         return layout
@@ -2010,6 +2010,9 @@ def regrouped_layout(layout: KVCache, prompts: int, width: int, prompt: int, new
                   "whole: its model rebuilds its cache past a position (row 8494)", extra={"row": 8494})
         return unpaged(layout)
     if prompts % layout.groups:
+        _log.info("a search over %d prompts decodes over one undivided pool: its layout splits the pages "
+                  "among %d groups, which would take them unevenly (row 20215)", prompts, layout.groups,
+                  extra={"row": 20215})
         layout = dataclasses.replace(layout, groups=1)
     per_row, own = capacity // size, -(-new_tokens // size) + 1
     whole = min(prompt // size, max(0, per_row - own))
@@ -2151,10 +2154,8 @@ def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, groups: in
             lambda part, own, parents: pages_written(part, own, pages_read(part, parents, 1), 1),
             (pool,), (own, parents), groups, 1)
 
-    def of_pool(places: jax.Array) -> jax.Array:
-        """`places` in each group's part as pages of the whole pool, its size for none."""
-        starts = jnp.broadcast_to(group * pages, (groups, children)).reshape(-1)
-        return jnp.where(places < pages, places + starts, pages * groups)
+    def whole(places: jax.Array) -> jax.Array:
+        return whole_pool_table(places, pages * groups, groups)
 
     regrouped = {}
     for name, leaf in store.items():
@@ -2166,9 +2167,9 @@ def _regrouped_pages(store: Mapping[str, jax.Array], rows: jax.Array, groups: in
             # each group's part, which a mesh holds where the group's rows are, a bank's layers
             # mapped.
             if on_host(leaf) and banked:
-                regrouped[name] = _banked_page_copies(leaf, of_pool(own), of_pool(parents))
+                regrouped[name] = _banked_page_copies(leaf, jax.vmap(whole)(own), jax.vmap(whole)(parents))
             elif on_host(leaf):
-                regrouped[name] = pages_written(leaf, of_pool(own), pages_read(leaf, of_pool(parents), 1), 1)
+                regrouped[name] = pages_written(leaf, whole(own), pages_read(leaf, whole(parents), 1), 1)
             else:
                 regrouped[name] = (jax.vmap(copied) if banked else copied)(leaf, own, parents)
         else:
