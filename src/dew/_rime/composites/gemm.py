@@ -423,9 +423,9 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
     a, w, extra = _normalize_gemm_scale_operands(a, w, extra, scale_mode)
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit(
-        "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra, work=bounded_products_work,
+        "rime.grouped_gmm", _grouped_gmm_decomp, a, w, group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
-        *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
+        *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)), work=bounded_products_work,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),

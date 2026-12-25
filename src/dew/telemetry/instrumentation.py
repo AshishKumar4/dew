@@ -475,18 +475,20 @@ def _window(attention: Attention, config: str) -> tuple[int, int]:
     return sides.get('left', -1), 0 if causal else sides.get('right', -1)
 
 
-def _reached(queries: int, keys: int, window: tuple[int, int], first: int) -> int:
+def _reached(queries: int, keys: int, window: tuple[int, int], first: int, reads: int | None) -> int:
     """How many (query, key) pairs a fused attention computes: each query row
     reaches the keys its call's mask leaves it, under a causal mask the keys up
     to its own position (the first query's own key `first`: FlashAttention aligns
     the last query to the last key, Rime the first to the first) and within a
     sliding window the ones it spans, left of the query and right of it
-    (`window`, `_window`'s)."""
+    (`window`, `_window`'s), at most `reads` of them where given (a selection's
+    budget, QSA's)."""
     left, right = window
     diagonal = np.arange(queries) + first
     low = np.maximum(diagonal - left, 0) if left >= 0 else np.zeros(queries, np.int64)
     high = np.minimum(diagonal + right, keys - 1) if right >= 0 else np.full(queries, keys - 1)
-    return int(np.clip(high - low + 1, 0, None).sum())
+    reached = np.clip(high - low + 1, 0, None)
+    return int((reached if reads is None else np.minimum(reached, reads)).sum())
 
 
 def _fused_attention_flops(instruction: _Instruction, shapes: dict[str, tuple[int, ...]],
@@ -513,15 +515,16 @@ def _fused_attention_flops(instruction: _Instruction, shapes: dict[str, tuple[in
         return None
     batch, length, heads, width = queries
     return attention_work(length, key[1], _window(attention, instruction.config), first=key[1] - length,
-                          rows=batch * heads, width=width, value=value[3], backward=attention.backward,
-                          keys_too=True)
+                          reads=None, rows=batch * heads, width=width, value=value[3],
+                          backward=attention.backward, keys_too=True)
 
 
-def attention_work(queries: int, keys: int, window: tuple[int, int], *, first: int, rows: int, width: int,
-                   value: int, backward: bool, keys_too: bool) -> tuple[float, float]:
+def attention_work(queries: int, keys: int, window: tuple[int, int], *, first: int, reads: int | None,
+                   rows: int, width: int, value: int, backward: bool, keys_too: bool) -> tuple[float, float]:
     """A fused attention's work, the model's and the hardware's, over `rows` rows (its batch's times its query
     heads) of `queries` queries and `keys` keys, the first query's own key `first`, each query reaching the
-    keys `window` leaves it (`_window`'s, `_reached`): a cuDNN, FlashAttention or Rime launch counted alike.
+    keys `window` leaves it, at most `reads` of them where given (`_window`'s, `_reached`): a cuDNN,
+    FlashAttention or Rime launch counted alike.
 
     The forward's `Q K^T` costs one multiply-add per pair, head and query width,
     and its `P V` one per pair, head and value width (`value`), which a model
@@ -533,7 +536,7 @@ def attention_work(queries: int, keys: int, window: tuple[int, int], *, first: i
     counted the whole square, twice its work, before this read the mask. The
     model's work and the hardware's: the backward recomputes the scores it kept
     off memory, one `Q K^T` more at the query's width, the hardware's alone."""
-    pairs = _MAC * rows * _reached(queries, keys, window, first)
+    pairs = _MAC * rows * _reached(queries, keys, window, first, reads)
     if not backward:
         model = pairs * (width + value)
         return model, model

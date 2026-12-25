@@ -871,9 +871,11 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
     composite states (`common.Work`), compiled for a B300: a projection and its gradients on Rime's GEMM
     three products of 2 x rows x depth x width; a causal attention's forward, delta and backward the pairs
     its mask computes as a fused attention's are counted (`instrumentation.attention_work`: its forward one
-    product at each width, its delta none, its backward two and the scores it recomputes), never its
-    decomposition's walk of the square; a grouped weight gradient each row's product once, a bound, never its
-    decomposition's once a group. Every Rime launch went unsized and MFU counted none (row 20217)."""
+    product at each width, its delta none, its backward two and the scores it recomputes, the hardware's
+    alone), never its decomposition's walk of the square; a selection's (QSA's: spans hiding keys, each
+    query reading at most its budget, `reads`) the most its spans let it read, a bound; a grouped weight
+    gradient each row's product once, a bound, never its decomposition's once a group. Every Rime launch
+    went unsized and MFU counted none (row 20217)."""
     from dew.nn.kernels import gemm, generation
     from dew.telemetry.instrumentation import step_flops
 
@@ -915,6 +917,24 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
     assert launched.count("attention") == 3 and flops is not None, (launched, flops)
     assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
         3 * forward, 3 * forward + pairs * head, 0, 0), (launched, flops)
+
+    reads = 32
+
+    def selected(q, k, v, cotangent, start, end):
+        spans = composites.Spans(start, end)
+        out, lse, tail = composites.attention_surface(q, k, v, spans=spans, reads=reads, **given)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, spans=spans,
+                                                      **given)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, spans=spans,
+                                                           reads=reads, **given)
+
+    launched, flops = compiled(selected, *([((batch, length, head), jnp.bfloat16)] * 4),
+                               *([((batch, length), jnp.int32)] * 2))
+    chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
+    forward = chosen * (head + head)
+    assert launched.count("attention") == 3 and flops is not None, (launched, flops)
+    assert (flops.model, flops.hardware, flops.unsized, flops.bounded) == (
+        3 * forward, 3 * forward + chosen * head, 0, 3 * forward + chosen * head), (launched, flops)
 
     tokens, columns, groups = 512, 128, 4
 
