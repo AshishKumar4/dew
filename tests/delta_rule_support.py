@@ -13,7 +13,7 @@ import pytest
 from fla_gdn_support import fla_prefix
 from reference_error import with_gradients
 
-from dew.nn.kernels import fla_gdn, recurrence_chunk, recurrence_mainloop
+from dew.nn.kernels import fla_gdn, recurrence_mainloop
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 
 CHUNKED = 64
