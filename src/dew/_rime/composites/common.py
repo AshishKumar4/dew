@@ -76,7 +76,8 @@ def declined(target_sm: str, launch: Callable, *operands) -> str | None:
     """Why Rime's own planner declines a composite `launch` makes at `operands` (traced abstractly within
     `planned`), its verdicts' reasons; None where it takes every one, "no composite" where it makes none."""
     with planned(target_sm) as verdicts:
-        jax.eval_shape(launch, *operands)
+        # Fresh wrapper so abstract probing under `planned` never pollutes `launch`'s own JAX trace cache.
+        jax.eval_shape(lambda *ops: launch(*ops), *operands)
     reasons = [f"{name}: {reason}" for name, reason in verdicts if reason is not None]
     return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
 
@@ -92,6 +93,40 @@ def declined_here(launch: Callable, *operands) -> str | None:
     if (sm := target_sm()) is None:
         return "no target names Rime's GPU"
     return declined(sm, launch, *operands)
+
+
+class CompositeDeclined(RuntimeError):
+    """Rime's planner declined a composite traced for a CUDA target (`_emitted`), which XLA would
+    otherwise inline silently as its plain-JAX decomposition."""
+
+    def __init__(self, name: str, target_sm: str, reason: str):
+        self.name = name
+        self.target_sm = target_sm
+        self.reason = reason
+        super().__init__(f"{name} declined on {target_sm}: {reason}")
+
+
+_MEANING: contextvars.ContextVar[bool | None] = _cache.unheld_while(
+    contextvars.ContextVar("rime_meaning", default=None))
+"""Whether `_emitted` runs each composite's portable decomposition directly (`meaning`): explicit routes
+such as `attention_kernels.BLOCKWISE` that deliberately walk a declined composite's meaning in XLA."""
+
+
+@contextlib.contextmanager
+def meaning() -> Iterator[None]:
+    """Run every Rime composite traced within as its portable decomposition (`_emitted`), bypassing
+    Rime's planner and `CompositeDeclined` for explicit callers whose route intentionally walks the
+    decomposition (e.g. `attention_kernels.BLOCKWISE`)."""
+    token = _MEANING.set(True)
+    try:
+        yield
+    finally:
+        _MEANING.reset(token)
+
+
+def in_meaning() -> bool:
+    """Whether tracing is currently inside `meaning()`."""
+    return bool(_MEANING.get())
 
 
 def _verdict(plan: XlaCompositePlanDict) -> str | None:
@@ -171,18 +206,27 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
         planned_sm, verdicts = planning
         verdicts.append((name, _verdict(composite_plan(planned_sm, name, decomposition, clean, args))))
         return decomposition(*args, **clean)
+    if _MEANING.get():
+        return decomposition(*args, **clean)
     composite = lax.composite(decomposition, name=name, version=COMPOSITE_VERSION)
 
     # The operands alone positional, the attributes closed over: a custom rule binds its arguments by place.
     def meaning(*operands: jax.Array) -> T:
         return decomposition(*operands, **clean)
 
-    # A program traced for a CUDA target, where Rime's lowering takes the composite as its launch, states
-    # the launch's dimensions as its kernel's contract does (`_launch_dims`) and its work as its meaning's
-    # (`_stated_work`); any other's walk and FLOP count read the decomposition XLA inlines.
+    # A program traced for a CUDA target must be admitted by Rime's lowering: silently emitting a declined
+    # composite lets XLA inline its plain-JAX decomposition unnoticed. Raise `CompositeDeclined` outside
+    # probe contexts (`planned`) instead; any non-CUDA trace runs the decomposition XLA inlines.
     sm = target_sm()
-    dims = None if sm is None else _launch_dims(composite_plan(sm, name, decomposition, clean, args))
-    stated = {} if dims is None else {OUTPUT_DIMS: dims, **_stated_work(work, decomposition, clean, args)}
+    if sm is None:
+        stated: dict[str, str] = {}
+    else:
+        plan = composite_plan(sm, name, decomposition, clean, args)
+        if not plan["admitted"]:
+            raise CompositeDeclined(name, sm, plan["reason"] or "declined")
+        dims = _launch_dims(plan)
+        stated = {**({} if dims is None else {OUTPUT_DIMS: dims}),
+                  **_stated_work(work, decomposition, clean, args)}
 
     def launched(*operands: jax.Array) -> T:
         # Its results' own operation states them, the composite alone: a scope would state them on every

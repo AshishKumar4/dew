@@ -5,6 +5,7 @@ head's or a query's sinks, a softcap and values within the keys, forward and bac
 native kernel; every other host its XLA meaning, which walks the keys a block at a time
 (`composites.attention`), so no host holds a call's whole scores."""
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -93,6 +94,9 @@ class Statics(NamedTuple):
     rounded: bool = False
     """Whether its caller rounds its output to the queries' dtype as the call returns it, nothing between
     (`attend`'s `rounded`)."""
+    meaning: bool = False
+    """Whether forward ran inside `composites.meaning()` (`attention_kernels.BLOCKWISE`), so its reverse
+    traces the blockwise decompositions too instead of failing `CompositeDeclined`."""
 
 
 class Parts(NamedTuple):
@@ -181,7 +185,7 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
                       None if prologue is None else prologue._replace(norm=None, angles=None),
                       prologue is not None and prologue.norm is not None,
                       None if key_angles is None else key_rope, generation.numerics().forms == "accurate",
-                      precision, spans.reads, spans.reached, rounded)
+                      precision, spans.reads, spans.reached, rounded, composites.in_meaning())
     drops = None if dropout is None else (dropout.seed, dropout.rows, dropout.heads, dropout.queries,
                                           dropout.keys)
     parts = Parts(held, None if bias is None else bias.origins, drops,
@@ -217,13 +221,14 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
     log-sum-exp and that's tail, and where it is `kept` for a backward its ungated output (the output
     itself without a gate) and its prologued queries (the queries themselves without a prologue)."""
     prologue = parts.prologue(statics, norm)
-    found = composites.attention_surface(
-        query, key, value, scale=statics.scale, mask=statics.mask, softcap=statics.softcap,
-        spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
-        dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
-        gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
-        accurate=statics.accurate, precision=statics.precision, reads=statics.reads,
-        reached=statics.reached)
+    with (composites.meaning() if statics.meaning else contextlib.nullcontext()):
+        found = composites.attention_surface(
+            query, key, value, scale=statics.scale, mask=statics.mask, softcap=statics.softcap,
+            spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
+            dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
+            gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
+            accurate=statics.accurate, precision=statics.precision, reads=statics.reads,
+            reached=statics.reached)
     out, lse2, tail = found[0], found[1], found[2]
     rest = list(found[3:])
     ungated = rest.pop(0) if kept and statics.gate is not None else out
@@ -257,7 +262,11 @@ def _route(statics: Statics) -> Callable:
         return _launch(statics, query, keys, value, gate, terms, sinks, norm, parts, kept=False)[:2]
 
     def pulled(saved, operands, cotangents, live):
-        gradients = _attend_backward(statics, saved, cotangents)
+        if statics.meaning:
+            with composites.meaning():
+                gradients = _attend_backward(statics, saved, cotangents)
+        else:
+            gradients = _attend_backward(statics, saved, cotangents)
         leaves = [leaf for gradient, operand in zip(gradients, operands, strict=True)
                   for leaf in _aligned(gradient, operand)]
         return tuple(leaves[index] for index in live)

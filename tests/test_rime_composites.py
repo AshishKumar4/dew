@@ -196,6 +196,23 @@ def test_a_mixed_sources_read_departs_from_its_starts_as_the_depth_read_states(a
         # A function of its own, so its trace is the B200's, not the CPU's above.
         jax.jit(lambda *operands: read(*operands)).lower(values, query, starts, known, valid, *extra)
     assert planned == [("rime.mixed_sources", True)], planned
+    if not anchored:
+        # On a CUDA target outside `planned(...)`, a declined composite raises `CompositeDeclined`
+        # instead of silently emitting a composite XLA would inline, while `declined(...)` still
+        # reports the refusal cleanly without raising.
+        def declined_call(x):
+            return composites.block_quantize(x, format="nvfp4", tensor_scale=1.0)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(rows_dispatch, "target_sm", lambda: "sm_80")
+            probe_x = jnp.zeros((16, 64), jnp.bfloat16)
+            reason = composites.declined("sm_80", declined_call, probe_x)
+            assert reason is not None and "rime.block_quantize" in reason, repr(reason)
+            with pytest.raises(composites.CompositeDeclined) as declined_err:
+                jax.jit(declined_call).lower(probe_x)
+            assert declined_err.value.name == "rime.block_quantize"
+            assert declined_err.value.target_sm == "sm_80"
+            assert declined_err.value.reason
     assert found.dtype == (jnp.bfloat16 if anchored else jnp.float32)
     expected = _departed_f64(values, query, starts, sources=sources, eps=1e-6, known=known, valid=valid,
                              bias=extra[0] if anchored else None, state=extra[1] if anchored else None)
