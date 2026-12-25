@@ -329,8 +329,9 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
         out, final = mamba_ssd.ssd_scan(x, dt, A, B, C, D, state, None, shape.chunk, interpret)
         return out.astype(x.dtype), final
 
-    # What the kernels take, whatever this GPU's row prefers.
-    case = scan_case(x, B, shape.chunk)
+    # What the kernels take, whatever this GPU's row prefers, the call on one device (its `shard` the whole
+    # call's: rows, tokens, the keys' width, and the key heads beside the values' heads and width).
+    case = scan_case(x, B, shape.chunk, (*x.shape[:2], B.shape[-1], (B.shape[-2], *x.shape[-2:])))
     refusals = {'hand': '; '.join(refusal.detail for refusal in SCAN.kernel('pallas').refusals(case))}
     return inputs, template, {'hand': hand}, refusals, (given['dy'].astype(jnp.bfloat16), given['dfinal'])
 
