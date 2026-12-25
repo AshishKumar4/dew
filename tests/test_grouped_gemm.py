@@ -195,6 +195,35 @@ def test_a_grouped_product_takes_rimes_gemm_where_x64_is_on():
     assert grouped == {"rime"}, routes
 
 
+@pytest.mark.parametrize("gathered", ["tokens", "cotangent", "both"])
+def test_a_kernel_gradient_of_gathered_rows_is_rimes_launch_on_the_rows_gathered_first(gathered):
+    """Row 20199: a grouped kernel gradient whose tokens' rows a table gathers (a routed expert bank's
+    gradient over its tokens' routes), whose cotangent's do, or both, on a B300 (its composite run on the
+    host), is Rime's kernel gradient, its value the launch's on those rows gathered before it, bitwise, where
+    XLA's ragged dot took a call gathering its tokens and laid every group's rows out over all of them (a
+    `[groups, rows, depth]` select of each operand, a 12 ms kernel a layer's pass in a 32-expert step)."""
+    draw = np.random.default_rng(20199)
+    sizes = jnp.asarray([70, 0, 100, 60], jnp.int32)  # 26 rows past the routed ones
+    rows = 256
+    gathers = {"tokens": (True, False), "cotangent": (False, True), "both": (True, True)}[gathered]
+    held = tuple(jnp.asarray(draw.integers(0, 96, rows), jnp.int32) if each else None for each in gathers)
+    tokens, cotangent = (
+        jnp.asarray(draw.standard_normal((rows if table is None else 96, width)), jnp.bfloat16)
+        for table, width in zip(held, (64, 128), strict=True))
+
+    def gradient(tokens, cotangent, gather):
+        return gemm.gemm_t(tokens, cotangent, sizes, out_dtype=jnp.bfloat16, interpret_on_cpu=True,
+                           gather=gather)
+
+    with generation.assumed("sm103"), generation.routes() as routes:
+        found = jax.jit(gradient)(tokens, cotangent, held)
+        formed = jax.jit(gradient)(*(each if table is None else each[table]
+                                     for each, table in zip((tokens, cotangent), held, strict=True)), None)
+    taken = {each.kernel for each in routes if each.choice is generation.Choice.GROUPED_MATMUL}
+    assert taken == {"rime"}, routes
+    np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(formed, np.float32))
+
+
 def test_a_16_bit_products_stated_dot_algorithm_reaches_xla():
     """`gemm.gemm`'s `xla` arm: where a precision level on 16-bit operands is the default product, a stated
     algorithm reaches XLA as stated, not as the default product: `F16_F16_F16` over rows whose sum a float16
