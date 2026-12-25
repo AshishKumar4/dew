@@ -1086,7 +1086,7 @@ def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_stor
     tokens = jnp.ones((2, SEQ_LEN), jnp.int32)
     variables = model.init(jax.random.key(0), tokens)
     stacked = trainer._as_step(trainer.initial_state()).variables
-    with scanned_named(True):  # banked by run as a scan plans them (`HeldBanks.place`), then read unnamed
+    with scanned_named(scanned=True):  # banked by run as a scan plans them (`HeldBanks.place`), read unnamed
         banked = HeldBanks(variables).place(model)
 
     def scans(store) -> int:

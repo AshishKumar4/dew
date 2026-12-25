@@ -14,7 +14,7 @@ import math
 import statistics
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Concatenate, Protocol
+from typing import TYPE_CHECKING, Any, Concatenate, Protocol
 
 import jax
 import numpy as np
@@ -46,6 +46,9 @@ from dew.objectives.base import Initializer
 from dew.objectives.drawn import Held, Parts, drawing, drawn_rest, reassembled
 from dew.state import TrainState, apart, together
 from dew.telemetry.benchmark import samples
+
+if TYPE_CHECKING:
+    from dew.training.rollout import Rollout
 
 
 def stage_microbatches(mesh: Mesh, asked: int | None) -> int:
@@ -87,7 +90,7 @@ class Scoped(Protocol):
     def numerics(self) -> Numerics | None: ...
 
     @property
-    def rollout(self) -> object | None: ...
+    def rollout(self) -> Rollout | None: ...
 
 
 @contextlib.contextmanager
