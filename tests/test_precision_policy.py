@@ -1226,7 +1226,8 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         return requirement.analysis(SimpleNamespace(dtype=np.dtype(dtype))) is None
 
     query = jnp.ones((1, 4, 2, 8), jnp.float32)
-    ports = (recurrence_chunk.PORT_SUPPORTS, recurrence_chunk.SSD_SUPPORTS, recurrence_chunk.RIME_SUPPORTS)
+    ports = (recurrence_chunk.PORT_SUPPORTS, recurrence_chunk.SSD_SUPPORTS, recurrence_chunk.RIME_SUPPORTS,
+             recurrence_chunk.RIME_SCAN_SUPPORTS)
     # The suite's lanes configure 'highest' (lane_environment); the run here declares the default.
     with generation.run_precision(Numerics("32-true")), jax.default_matmul_precision("default"):
         assert not reference_only(query, None, None, force_fp32_for_softmax=True)

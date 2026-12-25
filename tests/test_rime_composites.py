@@ -1699,14 +1699,25 @@ def _fused_decode_operands(tokens: int | None) -> tuple:
         weight=shaped((width,), jnp.float32))
 
 
+RULE_FORMS = [(decay, delta, ("after", 1)) for delta in (True, False)
+              for decay in ("none", "per_head", "per_key_dim")]
+RULE_FORMS += [("per_key_dim", False, ("before", 1)), ("per_head", False, ("apart", 2)),
+               ("per_head", True, ("before", 1))]
+"""The chunked rules' forms whose launches compile: each decay of the delta rule and the linear rule read
+after each update, then the linear rule read before it along a key dimension's decay (RWKV6's), apart from
+each pair's writes under a head's (Mamba-3's ranks), and the delta rule read before it."""
+
+
 @NATIVE_RIME
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])
-def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
-    """The chunked delta rule's forward and backward (`rime_delta.local_rule`) over a packed row's documents
-    (`PACKED_SPANS`' first tokens, its chunk table theirs) as a layer hands them over (bf16 queries, keys and
-    values, fp32 gates, decays and states, two value heads 64 wide reading one key head), lowered for an
-    sm103: each of its six launches compiles to Rime's native kernel, none spilling."""
+@pytest.mark.parametrize(("decay", "delta", "readout"), RULE_FORMS, ids=str)
+def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta, readout):
+    """The chunked delta rule's forward and backward (`rime_delta.local_rule`), or the linear rule's (its
+    write at its gate, no WY form), each query reading the state `readout` names, over a packed row's
+    documents (`PACKED_SPANS`' first tokens, its chunk table theirs) as a layer hands them over (bf16
+    queries, keys and values, fp32 gates, decays and states, two value heads 64 wide reading one key head),
+    lowered for an sm103: each of its launches (the delta rule's six, the linear rule's states, output and
+    two backward walks) compiles to Rime's native kernel, none spilling."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import rime_delta
@@ -1727,16 +1738,52 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay):
     def trained(q, k, v, beta, h0, *decayed):
         def rule(q, k, v, beta, h0, *decayed):
             g = decayed[0] if decayed else None
-            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, scale=width ** -0.5)
+            return rime_delta.local_rule(q, k, v, g, beta, h0, starts, scale=width ** -0.5, delta=delta,
+                                         readout=readout)
         outputs, pulled = jax.vjp(rule, q, k, v, beta, h0, *decayed)
         return pulled(outputs)
 
     lowered = lowered_for(trained, (keys, keys, values, gates, state, *decays), "sm103")
     names = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
-    assert names == sorted(f"recurrence_chunk_{name}" for name in ("wu", "h", "o", "wu_bwd", "bwd_dq_dh",
-                                                                    "bwd_wy_key")), names
+    launches = ("wu", "h", "o", "wu_bwd", "bwd_dq_dh", "bwd_wy_key") if delta else ("h", "o", "bwd_dq_dh",
+                                                                                     "bwd_wy_key")
+    assert names == sorted(f"recurrence_chunk_{name}" for name in launches), names
     native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert len(native) == 6 and all(each.spills == 0 for each in native), native
+    assert len(native) == len(launches) and all(each.spills == 0 for each in native), native
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it():
+    """Mamba-2's chunked scan as its layer runs it unsplit (`mamba2._chunked`, its output in the tokens'
+    dtype: bf16 `x`, `B` and `C`, fp32 steps, rates and skip; four heads of 64 reading one group's state of 64
+    over 256 tokens) trained as the automatic route gives it on an H100: the scan's selector takes Rime's
+    linear rule (`recurrence_chunk.RIME_SCAN`), each of its forward's and backward's launches Rime's native
+    kernel, none spilling, and no template launch beside them."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.mixers.mamba2 import _chunked
+
+    tokens = jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16)
+    steps = jax.ShapeDtypeStruct((1, 256, 4), jnp.float32)
+    heads = jax.ShapeDtypeStruct((4,), jnp.float32)
+    group = jax.ShapeDtypeStruct((1, 256, 1, 64), jnp.bfloat16)
+
+    def trained(x, dt, rate, b, c, skip):
+        def scan(*operands):
+            return _chunked(*operands, chunk_size=64, dtype=jnp.bfloat16)
+        outputs, pulled = jax.vjp(scan, x, dt, rate, b, c, skip)
+        return pulled(outputs)
+
+    lowered = lowered_for(trained, (tokens, steps, heads, group, group, heads), "sm90")
+    calls = kernel_calls(lowered)
+    names = sorted(call.name for call in calls if call.kind == "rime")
+    launches = ("h", "o", "bwd_dq_dh", "bwd_wy_key")
+    assert names == sorted(f"recurrence_chunk_{name}" for name in launches), names
+    assert not [call for call in calls if call.kind == "mosaic_gpu"]
+    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+    assert len(native) == 4 and all(each.spills == 0 for each in native), native
 
 
 @pytest.mark.parametrize("decay", ["none", "per_head", "per_key_dim"])

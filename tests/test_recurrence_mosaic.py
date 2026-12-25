@@ -1775,7 +1775,9 @@ def test_a_scoreboard_calls_start_holds_at_its_derived_plan(shape, training, tar
     structs = jax.tree.map(lambda each: jax.ShapeDtypeStruct(np.shape(each), each.dtype),
                            (cotangents, *inputs) if training else tuple(inputs))
     before = {id(each) for each in report.certifications()}
+    # The template named, the chunked rules' default route Rime's launches.
     with (refusals.scope(), generation.assumed(target), generation.routes() as routes,
+          generation.chosen(gated_delta_rule='mosaic_gpu', ssd='mosaic_gpu'),
           refusals.certifying(compile_only_gpus(target)[0]),
           refusals.pulled() if training else contextlib.nullcontext()):
         jax.jit(run).trace(*structs).lower(lowering_platforms=('cuda',))

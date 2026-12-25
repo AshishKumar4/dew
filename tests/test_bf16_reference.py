@@ -15,7 +15,6 @@ routes are held alike.
 import contextlib
 import copy
 import json
-import os
 from pathlib import Path
 
 import jax
@@ -333,8 +332,6 @@ MAMBA2_SEEDS = 8
 
 @attending("xla")
 @pytest.mark.network
-@pytest.mark.skipif(not os.environ.get("DEW_NETWORK_TESTS"),
-                    reason=f"DEW_NETWORK_TESTS=1 downloads {MAMBA2_130M}")
 def test_real_mamba2_weights_in_bf16_are_as_exact_as_the_reference():
     """The published 130M port, 24 layers of width 768, where a bf16 run of
     either implementation moves the logits by whole units: on a 44-token

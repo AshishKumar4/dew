@@ -20,18 +20,30 @@ CHUNKED = 64
 """The port's chunk length for the plain prefix."""
 
 
-def rule_math(q, k, v, g, beta, h0, *, scale: float | None = None):
+def rule_math(q, k, v, g, beta, h0, *, scale: float | None = None, delta: bool = True,
+              readout: str = 'after', own=None):
     """The gated delta rule token by token, in whatever dtype it is given: the reference both paths
     are held to, run in float64. `g` decays per head `[B, T, H]`, or per key dimension `[B, T, H, K]`
-    (Kimi's delta attention). The query is scaled by `scale`, the width's inverse root by default."""
+    (Kimi's delta attention). The query is scaled by `scale`, the width's inverse root by default. Without
+    `delta` the linear rule's, `S' = D S + beta k v^T` (GLA's, Mamba-2's). Each query reads the state after
+    its token's update (`readout` 'after'), the state entering it ('before', RWKV6's) or that state decayed,
+    its own write apart ('apart', Mamba-3's); `own` `[H, K]`, where given, weighs that write in it, `o +=
+    scale ((q own k) . 1) beta v` (RWKV6's bonus)."""
     scale = q.shape[-1] ** -0.5 if scale is None else scale
 
     def step(state, inputs):
         qt, kt, vt, gt, bt = inputs
+        entering = state
         state = state * jnp.exp(gt).reshape(*gt.shape[:2], -1, 1)
-        delta = (vt - jnp.einsum('bhk,bhkv->bhv', kt, state)) * bt[..., None]
-        state = state + jnp.einsum('bhk,bhv->bhkv', kt, delta)
-        return state, jnp.einsum('bhk,bhkv->bhv', qt * scale, state)
+        decayed = state
+        erased = jnp.einsum('bhk,bhkv->bhv', kt, state) if delta else 0.0
+        delta_v = (vt - erased) * bt[..., None]
+        state = state + jnp.einsum('bhk,bhv->bhkv', kt, delta_v)
+        read = {'after': state, 'before': entering, 'apart': decayed}[readout]
+        out = jnp.einsum('bhk,bhkv->bhv', qt * scale, read)
+        if own is not None:
+            out = out + (scale * jnp.sum(qt * own * kt, axis=-1) * bt)[..., None] * vt
+        return state, out
 
     final, out = jax.lax.scan(step, h0, tuple(jnp.moveaxis(x, 1, 0) for x in (q, k, v, g, beta)))
     return jnp.moveaxis(out, 0, 1), final
