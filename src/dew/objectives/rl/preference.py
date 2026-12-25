@@ -338,11 +338,11 @@ class DPOObjective(TokenScorer):
         lengths, ancestors = self._document_geometry(batch)
         head_lengths = self._head_lengths(batch)
 
-        def passed(training: bool) -> float:
+        def passed(*, training: bool) -> float:
             head = self._head_training_flops if training else self._head_forward_flops
             return forked_flops(model, lengths, ancestors, training=training) + head(model, head_lengths)
 
-        return passed(training) + passed(False)
+        return passed(training=training) + passed(training=False)
 
     def loss(self, variables, batch, step):
         """Compute the preference term over each pair's completion tokens.
