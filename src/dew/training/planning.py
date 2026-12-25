@@ -27,7 +27,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import communicators, newton_schulz
 from dew._coordination import from_every_process
-from dew._devices import device_memory
+from dew._devices import device_memory, is_gpu
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
@@ -1388,10 +1388,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return [rungs for rungs in ladder if rungs]
 
     def prospective(self, start: Rung, candidates: Sequence[int]) -> tuple[Rung, int] | None:
-        """Price named residuals before the first GPU compile. Their logical bytes guide ordering
-        only. XLA can fuse them, keep unnamed values, change their placement or rematerialize them."""
+        """Price named residuals before the first GPU compile, XLA's or Rime's plugin's (`is_gpu`). Their
+        logical bytes guide ordering only. XLA can fuse them, keep unnamed values, change their placement
+        or rematerialize them."""
         devices = local_devices(self.mesh)
-        if self.mesh.devices.flat[0].platform != "gpu":
+        if not is_gpu(self.mesh.devices.flat[0].platform):
             return None
         split = candidates[0]
         ledger = ProbeCosts()
@@ -1578,7 +1579,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit, device = self.rung_now(), self.mesh.devices.flat[0]
         coarse = max((each for each in candidates if each < split and not self.ruled_out(each)), default=None)
         finer = [each for each in candidates if each > split and not self.ruled_out(each)]
-        if device.platform != "gpu" or (coarse is None and not finer):
+        if not is_gpu(device.platform) or (coarse is None and not finer):
             return split
         places = [start, *self.recomputing(start, self.narrow, self.ns_group)]
         # The ladder is read from the start, the search put back at the fit it prices against.
