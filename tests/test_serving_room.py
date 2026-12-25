@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import itertools
 import threading
+import time
 import types
 from collections.abc import Iterator
 from pathlib import Path
@@ -49,9 +50,10 @@ from dew.inference.serving_room import (
     stand_in,
 )
 from dew.inference.serving_sizes import Padding
-from dew.nn.kernels import options, restarts
+from dew.nn.kernels import options
 from dew.nn.kv_cache import CURSOR, leaf_name
 from dew.sampling import Sampling, Speculative
+from dew.telemetry.compiles import making
 from dew.training import MeshSpec
 from dew.training.ahead import stand_in_gpus
 
@@ -156,6 +158,22 @@ def test_a_restarted_pool_traces_no_program_and_draws_as_before(tmp_path):
                       fsdp_size=4, interleaved=True, environment=kept)
     assert [report["raised"] for report in unread] == [["RuntimeError"] * 2, ["IsADirectoryError"] * 2]
     assert [report["alone"] for report in unread] == [None, "IsADirectoryError"]
+
+
+@pytest.mark.distributed
+def test_a_larger_pool_is_compiled_for_the_prompts_that_wait_on_any_process(tmp_path):
+    """A pool of pages that grows as the first process's row fills it, while the last's, whose own row holds a
+    page, has a wide prompt waiting: every process compiles the larger pool's step for that prompt behind the
+    steps, before the pool grows. A process said what waits on it only where its own rows ran short, so the
+    prompt's step compiled in front of the ones that drew (row 20210)."""
+    pool = run_pool("growing_server", tmp_path, 2, timeout=150, script=WORKER, devices=1)
+    first, last = (report["behind"] for report in pool)
+    assert first == last and [1, 128] in first[0], pool
+    lone = serving_task(capacity=192)
+    lone = lone.bind(initialized(lone.model, key=3))
+    for key, (prompt, budget) in enumerate((("123", 6), ("1234567" * 14, 4))):
+        alone = lone([prompt], budget, key=key).host()
+        assert pool[1]["drawn"][key][-budget:] == alone.tokens[0].tolist()[-budget:], prompt
 
 
 @pytest.mark.distributed
@@ -584,21 +602,46 @@ def test_a_step_is_timed_no_shorter_than_it_ran():
 @pytest.mark.usefixtures("unkept")
 @pytest.mark.parametrize("read_picks", [False, True])
 def test_a_step_is_looked_for_as_its_compile_lowers_it(read_picks):
-    """A step is known as kept once a process has compiled it, and its read says what making it took, whether
-    or not it lowers under the picks stored for its launches, as a GPU's does: what is kept is named by that,
-    and one looked for outside it was never found."""
-    ones, seconds = jnp.ones(3), []
+    """A step is known as kept once a process has compiled it, whether or not it lowers under the picks stored
+    for its launches, as a GPU's does: what is kept is named by that, and one looked for outside it was never
+    found."""
+    ones = jnp.ones(3)
     for kept in (False, True):
         options.release()
         # A library's function, as nothing is kept of a caller's own code.
         step = Dispatched(options.answering(optax.huber_loss, static_argnums=(1,)), varying=(0,),
                           read_picks=read_picks)
         assert step.is_kept(ones) == kept
-        with restarts.making() as making:
-            step.prepared(ones)
-        seconds.append(list(making))
-    assert not seconds[0]
-    assert len(seconds[1]) == 1 and seconds[1][0] > 0
+        step.prepared(ones)
+
+
+@pytest.mark.usefixtures("unkept")
+def test_a_kept_program_says_what_its_own_making_took():
+    """A program read as an earlier process kept it says what that one's trace and compile took (`making`),
+    its own alone: of three compiled together, the quick one's not the block's, which waited for the slow
+    ones; and several read in a block one after another take what each does (row 20209)."""
+    def scored(length: int) -> tuple:
+        """A loss slow to compile, over logits `length` long."""
+        return options.answering(optax.ctc_loss), (
+            jnp.ones((2, length, 5)), jnp.zeros((2, length)), jnp.ones((2, 3), jnp.int32), jnp.zeros((2, 3)))
+
+    quick, slow = (options.answering(optax.huber_loss), (jnp.ones(3),)), (scored(8), scored(9))
+    began = time.perf_counter()
+    with options.compiled_together():
+        for program, given in (quick, *slow):
+            program(*given)
+    together = time.perf_counter() - began
+
+    def read(*programs) -> float:
+        options.release()
+        with making() as block:
+            for program, given in programs:
+                program.executable(*given)
+        return block.seconds
+
+    each = [read(program) for program in slow]
+    assert read(quick) < together / 2
+    assert read(*slow) > max(each) + min(each) / 2
 
 
 @pytest.mark.usefixtures("unkept")
@@ -742,8 +785,7 @@ def test_a_step_takes_as_many_prompts_as_have_them_all_wait_least():
     # A larger pool, compiled behind the steps for what waits, holds the steps those prompts take.
     growing = Server.from_task(lone, slots=8, capacity=128)
     tickets = submitted(growing, requests)
-    waiting = {**growing._waiting_sizes(), "counted": False}
-    assert {size.rows for size in growing._sizes_said([waiting])} == {1, 4}
+    assert {size.rows for size in growing._sizes_said([growing._waiting_sizes()], counted=False)} == {1, 4}
     growing.run()
     assert_drawn_alone(tickets, lone, requests)
 

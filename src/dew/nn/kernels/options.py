@@ -48,7 +48,7 @@ from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.kernels.templates import refusals
 from dew.nn.nested import staged
 from dew.telemetry.benchmark import UNGRAPHED_FLAG, options_of
-from dew.telemetry.compiles import Span, measured, spanning
+from dew.telemetry.compiles import Span, made, measured, spanned, spanning
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -684,12 +684,20 @@ class _Lowering:
     reads: Facts
     """The facts its lowering's trace read (`_facts.recording`)."""
     enter: Callable[[], contextlib.AbstractContextManager[None]]
+    span: Span
+    """The work JAX does for it, its lowering's here and its compile's on a thread of its own (`within`)."""
     relowered: Relowered = dataclasses.field(default_factory=list)
     kept_from: list[jax.stages.Lowered] = dataclasses.field(default_factory=list)
     """The lowering its compile kept (`compiling.compiled`'s `kept_from`)."""
     restart: Restart | None = None
     """Where the call is kept for the next process (`OuterProgram._restart`)."""
     ahead: Callable[[], jax.stages.Compiled] | None = None
+
+    @contextlib.contextmanager
+    def within(self) -> Iterator[None]:
+        """The contexts its compile runs in: its call's own (`enter`), JAX's work there its `span`'s."""
+        with self.enter(), spanned(self.span):
+            yield
 
 
 type _Batch = dict[tuple[int, Hashable], list[_Lowering]]
@@ -768,7 +776,7 @@ def _batched(publishing: Callable) -> Iterator[None]:
             executables = compiling.compiled_at_once([
                 (call.lowered, None, functools.partial(call.program._relowered, call.args, call.kwargs,
                                                        call.relowered, call.restart))
-                for call in held], [call.kept_from for call in held], contexts=[call.enter for call in held])
+                for call in held], [call.kept_from for call in held], contexts=[call.within for call in held])
             for call in staged_calls():
                 if call.ahead is not None:
                     with call.enter():
@@ -785,13 +793,15 @@ def _batched(publishing: Callable) -> Iterator[None]:
             call.program._settle(call.key, call.pending, executable, settled[-1], call.args, call.kwargs)
     # Heard and kept once every compile is settled, so a listener that raises, or a cache that fails, leaves
     # no call waiting.
-    for call, executable, accepted in zip(held, executables, settled, strict=True):
+    took = made([(call.span, None if call.restart is None else call.restart.made) for call in held],
+                compiling.compile_threads())
+    for call, executable, accepted, seconds in zip(held, executables, settled, took, strict=True):
         lowered = call.kept_from[-1] if call.kept_from else call.lowered
         with call.enter():
             if call.ahead is None:
                 _heard(call.program, lowered, executable)
             if call.restart is not None:
-                call.restart.keep(lowered, accepted.refused, accepted.reads)
+                call.restart.keep(lowered, accepted.refused, accepted.reads, seconds)
 
 
 def compiling_together() -> bool:
@@ -1458,19 +1468,20 @@ class OuterProgram:
                 lowered = _lowered_for(restart, traced)
                 return _visible_outputs(lowered), pending, (lowered, refused, reads, restart)
         try:
-            restart = self._restart(args, kwargs)
-            if (held := None if restart is None else restart.found()) is not None:
-                lowered, refused, reads = held
-                _facts.replay(reads)
-            else:
-                traced, refused, reads = self._snapshot_trace(args, kwargs)
-                lowered = _lowered_for(restart, traced)
-            outputs = _visible_outputs(lowered)
-            ahead = taken(lowered, self.options)
+            with spanned(Span(self.called)) as span:
+                restart = self._restart(args, kwargs)
+                if (held := None if restart is None else restart.found()) is not None:
+                    lowered, refused, reads = held
+                    _facts.replay(reads)
+                else:
+                    traced, refused, reads = self._snapshot_trace(args, kwargs)
+                    lowered = _lowered_for(restart, traced)
+                outputs = _visible_outputs(lowered)
+                ahead = taken(lowered, self.options)
         except BaseException as failure:
             self._released(key, pending, failure)
             raise
-        variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter,
+        variants.append(_Lowering(self, key, pending, lowered, args, kwargs, refused, reads, enter, span,
                                   restart=restart, ahead=ahead))
         return outputs, pending, None
 
@@ -1642,8 +1653,9 @@ class OuterProgram:
         # The program kept, a relowering's past the trace its refused config is in, or its own.
         settled = _accepted(kept_from, lowered, relowered, refused, reads)
         lowered = kept_from[-1] if kept_from else lowered
+        took, = made([(span, None if restart is None else restart.made)])
         if restart is not None:
-            restart.keep(lowered, settled.refused, settled.reads)
+            restart.keep(lowered, settled.refused, settled.reads, took)
         # A program no file can hold (its trees hold a node no process names) is collected by no digest;
         # a call over arrays alike still runs it (`_Shapes`).
         digest = None

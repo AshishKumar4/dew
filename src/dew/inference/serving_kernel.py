@@ -16,7 +16,6 @@ import dataclasses
 import functools
 import logging
 import math
-import time
 from collections.abc import Callable, Hashable, Mapping
 from typing import ClassVar, NamedTuple
 
@@ -43,7 +42,6 @@ from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
-from dew.nn.kernels import restarts
 from dew.nn.kernels.options import (
     UNGRAPHED_OPTIONS,
     Option,
@@ -112,6 +110,7 @@ from dew.sampling.text import (
     sown_embeddings,
 )
 from dew.sampling.trees import TreeBlock
+from dew.telemetry.compiles import making
 
 _log = logging.getLogger(__name__)
 
@@ -1451,7 +1450,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                       settling: Settling | None = None) -> tuple[Formats, Step | None, float]:
     """Choose the memory layout the resident state keeps, by asking XLA for it, the decode-only
     step that chose it where it takes the state in that layout, and the seconds making it took: here, or in
-    the process that kept it for this one, which only reads it (`restarts.making`).
+    the process that kept it for this one, which only reads it (`telemetry.compiles.making`).
 
     The attention dot reads the cached keys and values with the slot axis
     minor. Across a jit boundary an array is row-major unless a layout is
@@ -1480,16 +1479,14 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                  transforms, stopping, grammar, progress, head)
     from dew.nn.kernels import tuning_run
 
-    began = time.perf_counter()
     # Compile the settled tuned lowering directly at the agreed boundary (`collective=pooled` so single-
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
-    with restarts.making() as making:
+    with making() as program_made:
         compiled, settled = settled_executable(
             functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
             settling=settling)
-    took = max(time.perf_counter() - began, max(making, default=0.0))
     formats = joined(*compiled.output_formats[1][:2])
-    return formats, _reusable(program, compiled, settled, formats, bindings), took
+    return formats, _reusable(program, compiled, settled, formats, bindings), program_made.seconds
 
 
 type Step = Callable[..., tuple[checkify.Error, tuple[Slots, Slots, Told]]]

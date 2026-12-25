@@ -101,6 +101,7 @@ from dew.nn.protocols import Layered, Looped
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.sampling.decoding import Finishing, LogitsTransform
 from dew.sampling.guided import Grammar
+from dew.telemetry.compiles import making
 from dew.telemetry.records import traceback_text
 from dew.telemetry.room import stated
 
@@ -387,21 +388,19 @@ class Programs:
 
     def compile(self, over: PoolPrograms, calls: Iterable[Call], *, movers: bool = False) -> float:
         """Compile `over`'s steps for `calls` before any runs, and what makes the keys of each one's rows on
-        this process (`compile_row_keys`), in how many seconds on the slowest process, or in the one that kept
-        a program read here, whichever took longer (`restarts.making`); and first, with
-        `movers`, the programs that change its state between them (`_moving`). Each is lowered in turn and
-        all compile at once, as many as the host's cores compile well (`options.compiled_together`), a prefill
-        mesh's own programs among them: one after another, a server prepared for one prompt waited out every
-        step's compile. Where one's compile writes a weight ahead of a read
-        (`Settling`), the rest of its kind compile again at once, stating none. The movers compile apart
-        from the steps, a few small programs, some alike over every pool (`entry_programs`): a step that
-        runs one as a larger pool compiles behind it waits for those alone, and no step's failure is
-        theirs. Where one of several is refused for the devices' memory each compiles in turn, which says
-        which (`_compiled_in_turn`), as every step of a pool of processes does: one refused on a process
-        alone is known to the rest before the next. What else compiles here does within an agreement too,
-        so where one process fails every one raises."""
-        began = time.perf_counter()
-        with restarts.making() as making:
+        this process (`compile_row_keys`), in how many seconds on the slowest process, or in those that kept
+        what is only read here (`telemetry.compiles.making`); and first, with `movers`, the programs that
+        change its state between them (`_moving`). Each is lowered in turn and all compile at once, as many
+        as the host's cores compile well (`options.compiled_together`), a prefill mesh's own programs among
+        them: one after another, a server prepared for one prompt waited out every step's compile. Where
+        one's compile writes a weight ahead of a read (`Settling`), the rest of its kind compile again at
+        once, stating none. The movers compile apart from the steps, a few small programs, some alike over
+        every pool (`entry_programs`): a step that runs one as a larger pool compiles behind it waits for
+        those alone, and no step's failure is theirs. Where one of several is refused for the devices' memory
+        each compiles in turn, which says which (`_compiled_in_turn`), as every step of a pool of processes
+        does: one refused on a process alone is known to the rest before the next. What else compiles here
+        does within an agreement too, so where one process fails every one raises."""
+        with making() as steps_made:
             calls, rows = [call for call in calls if call.size not in over.refused], set[int]()
             if movers:
                 self.agreed("a server's movers", functools.partial(self._compile_movers, over), int)
@@ -419,7 +418,7 @@ class Programs:
                 for count in sorted(rows):
                     with self.context(), jax.set_mesh(None):
                         compile_row_keys(count, self.prng, len(self.local), self._keyed_on)
-                return max(time.perf_counter() - began, max(making, default=0.0))
+                return steps_made.seconds
 
             return max(self.agreed("a server's row keys", keyed, float)[1])
 

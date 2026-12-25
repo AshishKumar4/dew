@@ -651,9 +651,8 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     server.step()
     for prompt in PROMPTS[:2]:
         server.submit(prompt, 4, key=0)
-    here, elsewhere = server._waiting_sizes(), {"sizes": [], "whole": True, "counted": True}
-    for said in ([{**here, "counted": True}], [{**here, "counted": False}, elsewhere]):
-        assert {size.rows for size in server._sizes_said(said) if size.counted} == {1, 2}
+    assert {size.rows for size in server._sizes_said([server._waiting_sizes()], counted=True)
+            if size.counted} == {1, 2}
     server.run()
     for asked in (0, 4):
         with pytest.raises(ValueError):
