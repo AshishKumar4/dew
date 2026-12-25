@@ -158,9 +158,10 @@ class Choice(enum.StrEnum):
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
     "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain" runs
-    every layer unrolled. Where a run names neither, a trainer's programs scan (`decoder_stages.trained`; a
-    run's config names no other form, `dew.config.Diagnostics`) and a decode follows its store
-    (`decoder_stages.scanned`); "plain" named around a trainer is a check's reference arm."""
+    every layer unrolled. Where a run names neither, a trainer's state stores its runs stacked
+    (`decoder_stages.trained`; a run's config names no other form, `dew.config.Diagnostics`), and every
+    stack, a step's and a decode's alike, follows its store (`decoder_stages.scanned`); "plain" named around
+    a trainer is a check's reference arm."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
     MEMORY_BLEND = 'memory_blend'

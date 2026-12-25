@@ -161,9 +161,8 @@ def _teacher_scanned() -> contextlib.AbstractContextManager:
     nothing, so the run stores each scanned run of its layers as one bank (`DecoderBank.root`,
     `dew.training.execution.held_banks`), which its scan reads a layer an iteration, each layer's gather
     behind the one before (row 19635), and plans its runs as it reads them (`_teacher_sites`): wherever its
-    loss runs, a loss read outside a trainer's programs too (whose stacks scan already,
-    `decoder_stages.trained`), as no plain loop reads a bank. A `layer_scan` the run names is honoured:
-    under 'plain' the teacher's layers stay its own."""
+    loss runs, within a trainer's programs and outside them, as no plain loop reads a bank. A `layer_scan`
+    the run names is honoured: under 'plain' the teacher's layers stay its own."""
     from dew.nn.kernels.generation import Choice, chosen, kernel_named
 
     return (contextlib.nullcontext() if kernel_named(Choice.LAYER_SCAN) is not None
@@ -821,7 +820,7 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         holds of that run (`_joined_run`): stacked from the layers' paths, the run would be a second bank of
         them (row 19304). Read as values: a frozen row a host step's snapshot stacks beside its run's moving
         rows lies in a bank its pullback differentiates, which the teacher trains none of."""
-        from dew.inference.banks import holds_banks
+        from dew.nn.backbones.layer_names import holds_banks
 
         teacher = params[TEACHER]
         if not self.shared_frozen:

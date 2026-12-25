@@ -45,7 +45,6 @@ from dew.inference.banks import (
     banked,
     banked_placement,
     entry_tree,
-    holds_banks,
     in_namespace,
     logical,
     narrowed,
@@ -54,7 +53,7 @@ from dew.inference.banks import (
     without_banks,
 )
 from dew.nn.backbones.decoder_stack import LAYER_ROWS, DecoderBank, rowed
-from dew.nn.backbones.layer_names import layer_index
+from dew.nn.backbones.layer_names import holds_banks, layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, abstract_signature, owned_program, program
 from dew.objectives.drawn import held_traced, held_untraced
@@ -136,6 +135,22 @@ def frozen_trees(variables, sites):
                 yield path, tree, held
 
 
+def unscanned(sites) -> str | None:
+    """Why a host layout cannot hold the stacks `sites` in bank memory, None where it can: a stack a caller
+    runs as a plain loop (`decoder_stages.banks_scanned`), whose layer fetches the compiler hoists together
+    (`resident`)."""
+    loops = [".".join(site.namespace) or "<root>" for site in sites if not site.scanned]
+    if not loops:
+        return None
+    return (f"{PLAIN_LOOP}; the decoder at {', '.join(loops)} runs a plain loop (layer_scan='plain', a "
+            "check's reference arm), whose layer fetches the compiler hoists together, so name no "
+            "layer_scan, under which its banks scan (and set bank_layers to bound a run)")
+
+
+PLAIN_LOOP = "a host layout streams a scanned stack"
+"""How `unscanned`'s refusal begins, which a layout's choice says as a warning (`streaming.said`)."""
+
+
 def frozen_laid(objective, variables, *, host: bool) -> tuple[tuple[tuple[str, ...], Variables, tuple], ...]:
     """The frozen trees of `variables` a placement lays out as their layers (`frozen_placement`), each its
     path, the tree and the stacks over it: a CPU-owned (`host`) run's every one (`frozen_trees`), which it
@@ -167,8 +182,15 @@ def resident(placement, sites, accelerator):
     leaf on the shard the layout named. The leaves a scanned run holds in
     every row are placed as that run's bank, layer axis in front (`banked`).
 
-    A trainer's stacks scan (`decoder_stages.trained`): each scan fetches one
-    row per iteration, so the device holds one layer of the bank at a time."""
+    Only a scanned stack is placed in bank memory: its scan fetches one row
+    per iteration, so the device holds one layer of the bank at a time. A
+    plain loop's fetches have no order between them, so the scheduler hoists
+    them all to the front and the whole stack lands on the device. That is
+    the memory the layout was asked to avoid, so a stack a caller runs as a
+    plain loop (`decoder_stages.banks_scanned`) is refused by name (`unscanned`)."""
+    refused = unscanned(sites)
+    if refused is not None:
+        raise ValueError(refused)
     def leaf(path, sharding):
         keys = tuple(entry.key for entry in path)
         kind = BANK_MEMORY if _in_stack(keys, sites) else None

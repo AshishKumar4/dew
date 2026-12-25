@@ -996,51 +996,106 @@ def test_a_scanned_stack_under_a_scoped_capture_of_a_method_keeps_its_non_array_
         assert not isinstance(kept[f"layers_{index}"]["mlp"]["_activation"][0], jax.Array)
 
 
-def test_a_trainers_programs_scan_their_decoders_like_layers():
-    """A trainer's step runs each run of its decoder's like layers as one scanned body where nothing names a
-    layer scan (`decoder_stages.trained`): its compiled step loops over its layers as the step a caller
-    naming the scan compiles does, where the unrolled reference arm's loops over none; outside a trainer's
-    scope a call runs the layers apart; and a run's config naming the unrolled loop is refused
-    (`dew.config.Diagnostics`)."""
+STORES = ("stacked", "diloco", "whole")
+"""The stores a trainer keeps its state in: its runs stacked by default (`decoder_stages.trained`), and on
+its layers in a DiLoCo run (its groups' copies stack apart) and one keeping every layer whole
+(`Layout(stage_local=False)`)."""
+
+
+def _advanced(store: str) -> dict:
+    """The fields of a `TrainerAdvanced` keeping its state in `store` (`STORES`)."""
+    from dew.training import DiLoCo
+
+    return {"stacked": {}, "diloco": {"diloco": DiLoCo(every=2)},
+            "whole": {"layout": Layout(stage_local=False)}}[store]
+
+
+@pytest.mark.parametrize("store", STORES)
+def test_a_trainers_step_scans_its_decoders_runs_where_its_state_stores_them_stacked(store):
+    """A trainer's state stores its decoder's runs of like layers stacked as their scan reads them where
+    nothing names a layer scan (`decoder_stages.trained`), and its step scans them where they lie so
+    (`decoder_stages.scanned`): it loops over its layers as a step naming the scan does, where the unrolled
+    reference arm's loops over none. A state its run keeps on its layers (`STORES`) steps as the reference
+    arm does, stacking none of its layers in its step (the default's head review: each step stacked them
+    all, a 4-layer 2048-wide step's temporaries 575 MB against 284 MB stored stacked). A run's config naming
+    the unrolled loop is refused (`dew.config.Diagnostics`)."""
     import optax
     from model_support import stacked
 
     from dew.config import Diagnostics
     from dew.kernels import Kernels
     from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.training import Trainer
-    from dew.training.distributed import trainer_scope
+    from dew.training import Trainer, TrainerAdvanced
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
                               max_seq_len=SEQ_LEN + 1)
-    tokens = jnp.ones((2, SEQ_LEN), jnp.int32)
-    variables = model.init(jax.random.key(0), tokens)
-
-    def scans() -> int:
-        return str(jax.make_jaxpr(lambda held: model.apply(held, tokens))(variables)).count("scan[")
-
-    outside = scans()
-    with trainer_scope(None):
-        inside = scans()
-    assert inside > 0 == outside, (inside, outside)
-
     batch = {"text": np.tile(np.arange(1, SEQ_LEN + 2, dtype=np.int32), (BATCH, 1))}
 
     def compiled(scope: bool | None = None) -> tuple[int, bool]:
         trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0),
-                          mesh=MeshSpec())
+                          mesh=MeshSpec(), advanced=TrainerAdvanced(**_advanced(store)))
         trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
         with contextlib.nullcontext() if scope is None else stacked(scope):
             state = trainer._as_step(trainer.initial_state())
             trainer.compile(state, batch)
         return trainer.executable.as_text().count(" while("), "stages" in state.variables["params"]
 
-    # Its state holds its runs stacked as the scan reads them, as a named scan's, none stacked in its step.
-    (default, held), (named, stacks) = compiled(), compiled(scope=True)
-    reference, laid = compiled(scope=False)
-    assert default > reference < named and held and stacks and not laid, (default, named, reference)
+    (default, held), (reference, laid) = compiled(), compiled(scope=False)
+    if store == "stacked":
+        (named, stacks) = compiled(scope=True)
+        assert default > reference < named and held and stacks and not laid, (default, named, reference)
+    else:
+        assert default == reference and not held and not laid, (default, reference)
     with pytest.raises(ValueError):
         Diagnostics(kernels=Kernels(layer_scan="plain"))
+
+
+def test_a_rollout_run_keeps_its_state_on_its_layers_and_a_call_follows_its_store():
+    """A run sampling its rollouts from its state (`TrainerAdvanced.rollout`) keeps it on its layers, where
+    a decode's scan of a stacked store copies every layer out of it for a kernel XLA has no FFI handler for
+    (row 19991; the default's head review: its sampler read the trainer's stacked state). Within a trainer's
+    scope a call follows the store it is bound to (`decoder_stages.scanned`): a store on its layers runs them
+    apart, as outside it, and one stacked by stage or banked by run (`dew.inference.banks`) scans them."""
+    import optax
+    from model_support import stacked as scanned_named
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.rl import GRPOObjective, RolloutScheduler
+    from dew.sampling import Sampling
+    from dew.training import Trainer, TrainerAdvanced
+    from dew.training.distributed import trainer_scope
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                              max_seq_len=SEQ_LEN + 1)
+    objective = GRPOObjective(model, SEQ_LEN)
+    rollout = RolloutScheduler.sampled(objective, lambda text, record: float(len(text)), groups=2,
+                                       max_new_tokens=4, sampling=Sampling(temperature=1.0))
+
+    def stacks(given) -> bool:
+        policy = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(),
+                         advanced=TrainerAdvanced(rollout=given))
+        policy.device_mesh = MeshSpec().build(jax.devices()[:1])
+        params = policy._as_step(policy.initial_state()).variables["params"]
+        return any(key.key == "stages" for path, _ in jax.tree_util.tree_leaves_with_path(params)
+                   for key in path if isinstance(key, jax.tree_util.DictKey))
+
+    assert stacks(None) and not stacks(rollout)
+
+    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec())
+    trainer.device_mesh = MeshSpec().build(jax.devices()[:1])
+    tokens = jnp.ones((2, SEQ_LEN), jnp.int32)
+    variables = model.init(jax.random.key(0), tokens)
+    stacked = trainer._as_step(trainer.initial_state()).variables
+    with scanned_named(True):  # banked by run as a scan plans them (`HeldBanks.place`), then read unnamed
+        banked = HeldBanks(variables).place(model)
+
+    def scans(store) -> int:
+        return str(jax.make_jaxpr(lambda held: model.apply(held, tokens))(store)).count("scan[")
+
+    outside = scans(variables)
+    with trainer_scope(trainer):
+        apart, over = scans(variables), [scans({"params": stacked["params"]}), scans(banked)]
+    assert outside == apart == 0 < min(over), (outside, apart, over)
 
 
 def test_a_trainers_stacked_state_resumes_a_checkpoint_on_its_layers_and_reads_back_by_layer(tmp_path):

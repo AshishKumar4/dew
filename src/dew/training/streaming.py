@@ -39,7 +39,7 @@ from dew.telemetry.instrumentation import step_flops
 from dew.training._fit import Start, handed, staged
 from dew.training.diloco import DILOCO_ON_HOST
 from dew.training.distributed import marked, microbatch_shapes
-from dew.training.execution import HostExecution, HostPlan, frozen_trees, stack_sites
+from dew.training.execution import PLAIN_LOOP, HostExecution, HostPlan, frozen_trees, stack_sites, unscanned
 from dew.training.memory import (
     StepPrice,
     Unpriced,
@@ -149,7 +149,19 @@ def refusal(trainer, *, stated: bool, ahead: bool) -> str | None:
         companion_mesh(trainer.device_mesh)
     except ValueError as missing:
         return f"the process holds no CPU companion of its devices: {missing}"
-    return None
+    # A frozen stack a plain loop runs, which no host layout holds in bank memory (`unscanned`), read from
+    # the objective's draw's shapes (row 8336: a LoRA fit over an unscanned decoder raised where its
+    # streamed start placed its frozen base; row 8765: one site refuses by name).
+    return frozen_loops(trainer, trainer.objective.drawn_shapes())
+
+
+def frozen_loops(trainer, variables) -> str | None:
+    """Why a streamed layout of `trainer`'s run over `variables` (shapes alike) cannot place its frozen
+    trees, None where it can: a stack among them a plain loop runs (`execution.unscanned`), which every
+    tree's placement refuses (`execution.resident`)."""
+    reasons = (unscanned(sites) for _, _, sites in frozen_trees(variables, stack_sites(trainer.objective,
+                                                                                         variables)))
+    return next((reason for reason in reasons if reason is not None), None)
 
 
 def _inventory_flops(inventory, split: int):
@@ -185,7 +197,7 @@ def streamed(trainer, start: Start, batch, dtype, device_steps: tuple, update: f
     """Admit the streamed step, its split-prepare companion when active, and any sampled variant before
     placement (row 19022). Include input staging and prefetched batches in the memory estimate, and price
     one microbatch per link transfer plus prepare work once per logical step."""
-    from dew.inference.banks import holds_banks
+    from dew.nn.backbones.layer_names import holds_banks
 
     mesh, abstract = trainer.device_mesh, start.abstract
     # The batch read in the split the run states, each microbatch an attempt of its own that fetches the
@@ -348,7 +360,10 @@ def said(choice: Choice) -> None:
                      "fetching and writing them back: its devices hold no plan of it with them on the "
                      "devices: %s", " and ".join(choice.spilled[-1]), choice.spilled[-1], choice.record())
     elif choice.refused is not None:
-        _log.info("the step does not stream its parameters from the host: %s", choice.refused)
+        # A plain loop's refusal said as loudly as the streaming it costs (the API02 review: a plain decoder
+        # lost the host layout its scanned default chose, unsaid): its remedy names no layer scan.
+        (_log.warning if choice.refused.startswith(PLAIN_LOOP) else _log.info)(
+            "the step does not stream its parameters from the host: %s", choice.refused)
     elif choice.streams:
         _log.warning("the step streams its parameters from the host (Layout(host=('variables',))): %s",
                      choice.record())

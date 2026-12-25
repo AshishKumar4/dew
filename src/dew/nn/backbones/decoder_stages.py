@@ -37,7 +37,7 @@ from .decoder_stack import (
     stored_by_stage,
     weights_on_host,
 )
-from .layer_names import group_layers, stacks_run, stage_count
+from .layer_names import group_layers, holds_banks, stacks_run, stage_count
 
 if TYPE_CHECKING:
     from dew.batch import Variables
@@ -53,8 +53,9 @@ trainer's programs too. The outer trace's state, no kernel's price."""
 
 TRAINED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("trained", default=False))
-"""Whether a trainer traces the program (`trained`): its stacks scan their like layers (`scanned`). The
-outer trace's state, no kernel's price."""
+"""Whether a trainer whose state stores its runs stacked traces the program (`trained`): how a one-stage
+state stores them (`stored_scanned`), which every stack follows (`scanned`). The outer trace's state, no
+kernel's price."""
 
 DECODED: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar("decoded", default=False))
@@ -65,11 +66,14 @@ sequence."""
 
 @contextlib.contextmanager
 def trained() -> Iterator[None]:
-    """Within the block, a trainer's programs (`dew.training.distributed.trainer_scope`): every decoder stack
-    scans its like layers (`scanned`), one body traced, lowered and compiled for each run of them, where an
-    unrolled stack traced, lowered and compiled every layer apart (minutes of a deep model's first step). A
-    run's config names no other form (`dew.config.Diagnostics`); the unrolled loop a caller names
-    (`generation.chosen(layer_scan="plain")`) is a check's reference arm alone."""
+    """Within the block, a trainer's programs (`dew.training.distributed.trainer_scope`): a one-stage state
+    stores its decoders' runs of like layers stacked as their scan reads them (`stored_scanned`), and its
+    stacks scan them where they lie so (`scanned`), one body traced, lowered and compiled for each run, where
+    an unrolled stack traced, lowered and compiled every layer apart (minutes of a deep model's first step). A
+    state its run keeps on its layers (a DiLoCo run's, one keeping every layer whole, `Layout.stage_local`)
+    runs them apart, stacking none in its steps. A run's config names no other form
+    (`dew.config.Diagnostics`); the unrolled loop a caller names (`generation.chosen(layer_scan="plain")`)
+    is a check's reference arm alone."""
     token = TRAINED.set(True)
     try:
         yield
@@ -94,13 +98,14 @@ def stored_scanned(decoder: CausalTransformer) -> bool:
 
 def scanned(decoder: CausalTransformer | None = None) -> bool:
     """Whether a stack scans its like layers, as the run names (`layer_scan`) or, where it names neither form,
-    as follows. A trainer's programs scan them (`trained`): one body traced, lowered and compiled for each
-    run, where an unrolled stack compiled every layer apart. So do a looped decoder's parts: each part, and
-    each pass of its block again, would trace, lower and compile every layer (rows 16223, 16551). So does
-    `decoder`, bound to a store that holds its parameters' runs stacked on one stage (a decode's,
-    `decoding`): each layer reads its rows where the run lies, which separate calls would cut out of it
-    again, and the program holds each run's body once whatever its depth. Elsewhere layers a store holds
-    apart run as separate calls. On an Explicit mesh (such as a gathered loop's region,
+    as follows. A looped decoder's parts scan them: each part, and each pass of its block again, would trace,
+    lower and compile every layer (rows 16223, 16551). So does `decoder`, bound to a store that holds its
+    parameters' runs stacked on one stage (a trainer's, `trained`, or a decode's, `decoding`) or banked by
+    run (a host layout's, `banks_scanned`): each layer reads its rows where the run lies, which separate calls
+    would cut out of it again, and the program holds each run's body once whatever its depth. Elsewhere layers
+    a store holds apart run as separate calls, a trainer's (a DiLoCo run's, `Layout.stage_local`'s) and a
+    decode's within its fit (a rollout's, row 19991) alike: the scan follows the store, so no step stacks a
+    store's layers. On an Explicit mesh (such as a gathered loop's region,
     `loop_gathering._placed_passes`), stackability is derived from actual per-layer leaf placements
     (`_explicit_stackable`, row 17118)."""
     from dew.nn.kernels.generation import Choice, kernel_named
@@ -108,10 +113,31 @@ def scanned(decoder: CausalTransformer | None = None) -> bool:
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    if LOOPED.get() or TRAINED.get():
+    if LOOPED.get():
         return True
-    held = {} if decoder is None else decoder.variables.get('params', {})
-    return stacks_run(held) and stage_count(held) == 1
+    if decoder is None:
+        return False
+    held = decoder.variables.get('params', {})
+    return (stacks_run(held) and stage_count(held) == 1) or banked_store(decoder.variables)
+
+
+def banked_store(variables: Mapping) -> bool:
+    """Whether a stack's `variables` hold its runs banked, its scan's to fetch a row an iteration: a host
+    layout's banks by their runs' names (`holds_banks`, a frozen collection's among them) or a disk stream's
+    handles (`streaming`, `dew.inference.banks.SafetensorsBanks.stream`)."""
+    return 'streaming' in variables or any(holds_banks(tree) for name, tree in variables.items()
+                                           if name != 'cache')
+
+
+def banks_scanned() -> bool:
+    """Whether a stack a store holds banked by run (`banked_store`: a host layout's, a disk stream's) is
+    scanned, each scan fetching one of its rows an iteration, as a stack bound to its banks follows them
+    (`scanned`): but
+    under a caller naming the plain loop (a check's reference arm), whose layer fetches the compiler hoists
+    together, which a host layout refuses (`dew.training.execution.unscanned`)."""
+    from dew.nn.kernels.generation import Choice, kernel_named
+
+    return kernel_named(Choice.LAYER_SCAN) != "plain"
 
 
 class Stacking(NamedTuple):

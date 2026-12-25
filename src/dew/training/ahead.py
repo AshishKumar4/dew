@@ -2188,12 +2188,12 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
         if step is not None and trainer.checkpoints is not None:
             trainer.phase_passes.resumed(admit_checkpoint(trainer, step))
         known = Resumed(step)
-    with trainer_scope(trainer.numerics):
+    with trainer_scope(trainer):
         start = trainer._started(known=known) if trainer.host_master else None
     # Compiled by the devices' own compiler (`compiler_of`): Rime's plugin lowers none of XLA's kernel
     # languages.
     rime = not on_tpus and compiler_of(devices) == "rime"
-    with trainer_scope(trainer.numerics), assumed(on, portable=portable, rime=rime), certifying:
+    with trainer_scope(trainer), assumed(on, portable=portable, rime=rime), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
             resume_shape(trainer, start)

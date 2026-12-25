@@ -1922,7 +1922,7 @@ class RunConfig:
             # A saved task includes the widths of its training data. Admit the same declaration
             # that fit will use, even for an objective a Python caller built from scratch.
             built.objective.bind_widths(dataset.widths)
-            with self.traced(), trainer_scope(built.numerics):
+            with self.traced(), trainer_scope(built):
                 step = resumed_step(built, resume)
             if step is None:
                 return None, None, None

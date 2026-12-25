@@ -330,7 +330,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
 
     def reaches_its_load(held) -> None:
         live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=held)
-        with trainer_scope(live_trainer.numerics), pytest.MonkeyPatch.context() as mp:
+        with trainer_scope(live_trainer), pytest.MonkeyPatch.context() as mp:
             mp.setattr(Executable, "loaded", stop_at_load)
             mp.setattr(compiler_mod, "candidate_for", forbid_gpu_trace)
             with pytest.raises(_ReachedLoad):
@@ -342,7 +342,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     # GPUs, which assumes none, whose other programs have added XLA's picks to its cache since (row 19952).
     own, picks = fine_tune(mesh, dtype="bfloat16"), tmp_path / "picks"
     picks.mkdir()
-    with trainer_scope(own.numerics), own._compiler.recording_pretrace():
+    with trainer_scope(own), own._compiler.recording_pretrace():
         plan = planned(own)
     recorded, links = own._compiler._last_pretrace, own._compiler.links(mesh)
     assert recorded is not None
@@ -2131,7 +2131,7 @@ def _cpu_fit(path, count, *, build):
         trainer = Trainer(Regression(), optax.sgd(.001), key=0, split=2, mesh=MeshSpec().build(devices),
                           advanced=TrainerAdvanced(ahead=saved, inspection=inspection))
         if build:
-            with trainer_scope(trainer.numerics), ahead.stepping_whole():
+            with trainer_scope(trainer), ahead.stepping_whole():
                 plan = trainer._fit_plan(data, **fit)
                 trainer._reading(data, steps=3)
                 start = trainer._started()

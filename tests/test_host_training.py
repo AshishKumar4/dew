@@ -226,6 +226,33 @@ def test_a_warm_host_run_traces_nothing():
     assert int(state.updates) == 3
 
 
+def test_a_host_run_streams_its_banks_scanned_where_nothing_names_a_layer_scan():
+    """A CPU-owned run (`Layout(host=("variables",))`) streams its stack as banks its step scans where
+    nothing names a layer scan, each scan fetching one row an iteration (`decoder_stages.banks_scanned`, a
+    stack bound to its banks following them), and steps."""
+    trainer = Trainer(LMObjective(decoder(num_layers=4), 8, head_chunks=1), optax.adam(.01),
+                      key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST))
+    state, _, _ = trainer.place()
+    state, *_ = trainer.compile(state, tokens())(state, tokens())
+    assert int(state.updates) == 1
+
+
+def test_a_host_run_refuses_a_plain_loop_a_caller_names():
+    """A CPU-owned run under a caller naming the plain loop (a check's reference arm), whose layer fetches
+    the compiler hoists together so the whole stack lands on the device, is refused by name
+    (`execution.unscanned`; the scanned default's head review: dropping the refusal streamed it so)."""
+    import re
+
+    from dew.nn.kernels import generation
+    from dew.training.execution import PLAIN_LOOP
+
+    trainer = Trainer(LMObjective(decoder(num_layers=4), 8, head_chunks=1), optax.adam(.01),
+                      key=jax.random.key(5), advanced=TrainerAdvanced(layout=HOST))
+    with generation.chosen(layer_scan="plain"), pytest.raises(ValueError, match=re.escape(PLAIN_LOOP)):
+        state, _, _ = trainer.place()
+        trainer.compile(state, tokens())
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 def test_streamed_banks_train_a_mixed_frozen_root_decoder_like_the_resident_stack(tmp_path):
     """Per-layer and per-leaf freezing through one banked decoder.
