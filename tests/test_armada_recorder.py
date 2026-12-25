@@ -558,7 +558,7 @@ def test_a_release_runs_none_of_the_files_that_digest_dews_source_again(ci, tmp_
     (package / "spare.py").write_text("def spare():\n    return 2\n")
     assert reused() == [False]
     monkeypatch.setenv("DEW_CODE_ID", "a run's own")
-    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, files, {})
+    ci.task("3.12", ["tests/test_digested.py"], "", tmp_path / "verdict.json", 600.0)
     (package / "spare.py").write_text("def spare():\n    return 3\n")
     assert reused() == [True]
 
