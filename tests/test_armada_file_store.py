@@ -150,13 +150,21 @@ def test_long_keys_and_literal_path_components_round_trip_without_aliasing(tmp_p
         assert store.get(key) == key.encode()
 
 
-def test_a_body_kept_compressed_reads_whole_and_is_held_to_the_readers_limit(tmp_path):
-    """A body the store keeps compressed (`r2.PACKED`) reads as it was written, its length and its ETag the
-    whole's, and past the reader's limit it is refused, small as its file is."""
+def test_a_json_body_is_kept_compressed_and_reads_whole_held_to_the_readers_limit(tmp_path):
+    """A JSON body past a block is kept compressed (`r2.PACKED`), any other as it is; it reads as it was
+    written, its length and its ETag the whole's, and past the reader's limit it is refused, small as its file
+    is."""
     store = FileStore(tmp_path)
     whole = json.dumps({"parts": dict.fromkeys(map(str, range(5000)), "same")}).encode()
-    store.put("records/a", r2.PACKED + zlib.compress(whole))
+    store.put("records/a", whole)
     assert store.read("records/a") == (1, whole)
+    kept = {}
+    for name, body in (("json", whole), ("small", b'{"key": "a"}'), ("program", bytes(range(256)) * 64)):
+        store.put(f"records/{name}", body)
+        kept[name] = (tmp_path / f"records/{name}.v/{1:0{r2.WIDTH}d}").read_bytes()
+        assert store.get(f"records/{name}") == body
+    assert kept["json"] == r2.PACKED + zlib.compress(whole, 1) and len(kept["json"]) < len(whole) / 4
+    assert kept["small"] == b'{"key": "a"}' and kept["program"] == bytes(range(256)) * 64
     with store.request("GET", "records/a") as reply:
         assert reply.headers["Content-Length"] == str(len(whole)) and reply.body.whole() == whole
     with pytest.raises(ValueError):
