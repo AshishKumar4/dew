@@ -688,7 +688,7 @@ def test_a_pipelines_boxed_parameters_train_as_its_unboxed_ones(explicit):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8}
+PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8, "depth": 16}
 """Each pipeline cell's declared draws of token rows for check 1 against its plain step's (`assert_as_exact`),
 sized by `seeds_for` paired with the plain step on the CPU, which every lane keeps for float64."""
 
@@ -763,6 +763,28 @@ def test_a_pipeline_whose_rows_no_axis_splits_computes_the_whole_stacks_step(spe
                     dew_path(stepped(objective, variables, MeshSpec(), devices=four)),
                     token_rows_draw(BATCH, 17, 0x57A), f"a pipeline over {cell}", seeds=PIPELINE_SEEDS[cell],
                     truth_fn=stepped_twin(model, variables, 16))
+
+
+LIGHTNING_STACK = {"layer_types": ("lightning",) * 4, "kinds": {"lightning": {"mixer": {
+    "class": "lightning_attention", "fields": {"num_hidden_layers": 4, "block_size": 4}}}}}
+"""Four of MiniMax's lightning layers, each computing its heads' rates by its place in the stack
+(`MixerBase.reads_depth`)."""
+
+
+@mesh_lane
+def test_a_pipeline_of_layers_reading_their_depth_trains_the_loss_of_the_plain_loop():
+    """Two stages of two lightning layers over four microbatches, each layer reading its place in the stack
+    (`LayerInputs.depth`, one index a layer every row shares, `[1, 1, layers]`), which every microbatch takes
+    whole (`sharding.layered_parts`), where cutting it by rows reshaped its one row into four microbatches'
+    and the trace raised (the train review of layer_scan's head); its loss and gradients on par with the
+    plain loop's against its float64 twin (check 1), each stage's layers reading their own places."""
+    model = tiny(max_seq_len=16, **LIGHTNING_STACK)
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
+    objective = LMObjective(model, 16)
+    assert_as_exact(stepped(objective, variables, MeshSpec(fsdp=2, stage=2), microbatches=4),
+                    dew_path(stepped(objective, variables, MeshSpec(fsdp=4))),
+                    token_rows_draw(PIPELINED_ROWS, 17, 0xDE9), "a pipeline of layers reading their depth",
+                    seeds=PIPELINE_SEEDS["depth"], truth_fn=stepped_twin(model, variables, 16))
 
 
 GLM5_SCAN_SEEDS = 8

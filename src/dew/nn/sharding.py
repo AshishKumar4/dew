@@ -336,6 +336,16 @@ def microbatched(value: jax.Array, axis: int, count: int) -> jax.Array:
     return jnp.moveaxis(split, axis + 1, 0)
 
 
+def layered_parts(value: jax.Array, count: int) -> jax.Array:
+    """A pipeline's input held by row and by layer (`decoder_stack.run_pipeline`'s `layered`, its rows at
+    axis 0) as each of `count` microbatches takes it, `[count, ...]`: its rows `microbatched`, or one row
+    every row shares (a layer's depth, `LayerInputs.depth`'s `[1, 1, layers]`) each microbatch's whole, which
+    no split of the rows cuts (a batch microbatched holds at least a row a microbatch)."""
+    if value.shape[0] == 1:
+        return jnp.broadcast_to(value[None], (count, *value.shape))
+    return microbatched(value, 0, count)
+
+
 @contextlib.contextmanager
 def measured_links(links: Mapping[str, Link]) -> Iterator[Mapping[str, Link]]:
     """Trace with `links`, each mesh axis's measured interconnect by axis

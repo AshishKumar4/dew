@@ -63,6 +63,7 @@ from ..residuals import RESIDUALS, with_gathered
 from ..scoped import applied_in_scope, staged_scan
 from ..sharding import (
     constrained,
+    layered_parts,
     microbatched,
     microbatches,
     pipeline_stage,
@@ -2231,17 +2232,16 @@ def run_pipeline(model: nn.Module, view: StackView, x, stage: Callable[[nn.Modul
 
     `model` is the module whose variables `view` stacks, and `stage(model)`
     builds the module one stage runs, named `stages`: a decoder's
-    `PipelineStage`, a stack of blocks' `BlockStage`. It is called on a
-    microbatch, its slice of `layered`, the inputs held by row and by layer
-    (a decoder's per-layer inputs, the layer at axis 2), and its rows of
-    `rows`, the inputs held by row alone (an attention's metadata, a
+    `PipelineStage`, a stack of blocks' `BlockStage`. It is called on a microbatch, its slice of
+    `layered`, the inputs held by row and by layer (a decoder's per-layer inputs, the layer at axis 2:
+    `layered_parts`), and its rows of `rows`, the inputs held by row alone (an attention's metadata, a
     diffusion model's conditioning).
     """
     stages, count, batch_axis = view.stages, view.microbatches, view.batch_axis
     per_stage = view.per_stage
     micro = functools.partial(microbatched, count=count)
     x = micro(x, batch_axis)
-    inputs = None if layered is None else jax.tree.map(lambda value: micro(value, 0), layered)
+    inputs = None if layered is None else jax.tree.map(lambda value: layered_parts(value, count), layered)
     # A watched summary's real positions are held by row, each stage reading its microbatch's
     # (`watched_positions`).
     held = jax.tree.map(lambda value: micro(value, 0), (rows, current_positions()))
