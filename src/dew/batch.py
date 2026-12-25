@@ -107,12 +107,15 @@ def document_slots(laid: np.ndarray, segments: np.ndarray, slots: int) -> np.nda
     segment's id its first token's. Raises `ValueError` for a window of more segments than `slots`, or a
     segment whose tokens carry no id."""
     held = np.full((slots, 2), -1, np.int32)
-    present = segments > 0
-    numbers, first = np.unique(segments[present], return_index=True)
+    segments = np.asarray(segments)
+    # Each run of a segment's tokens by its first slot: a segment's first token starts its first run.
+    runs = np.flatnonzero(np.diff(segments, prepend=0))
+    runs = runs[segments[runs] > 0]
+    numbers, first = np.unique(segments[runs], return_index=True)
     if numbers.size and int(numbers[-1]) > slots:
         raise ValueError(f"a window holds segment {int(numbers[-1])}, past the {slots} documents its pack "
                          "numbers (Pack.segments)")
-    ids = np.asarray(laid)[present][first].astype(np.int64) - 1
+    ids = np.asarray(laid)[runs[first]].astype(np.int64) - 1
     if (ids < 0).any():
         raise ValueError("a numbered window's segment carries no document id")
     held[numbers - 1, 0] = (ids >> 32).astype(np.int32)

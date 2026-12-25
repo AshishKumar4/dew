@@ -654,12 +654,13 @@ def document_starts(segments, valid, *, xp=jnp):
     laid = None
     if xp is not np:
         (segments, valid), laid = _whole_rows(jnp.asarray(segments), jnp.asarray(valid, bool))
-    order, _ = valid_order(valid, xp=xp)
-    rank = prefix_sum(valid, dtype=np.int32, xp=xp) - 1
-    compact = xp.take_along_axis(segments, order, axis=1)
-    changed = xp.concatenate([xp.zeros_like(compact[:, :1], bool), compact[:, 1:] != compact[:, :-1]],
-                             axis=1)
-    starts = valid & xp.take_along_axis(changed, xp.maximum(rank, 0), axis=1)
+    # Each slot's last real token before it (`prefix_max` of the real tokens' places), -1 before any: a
+    # running maximum, no sort of the row.
+    places = xp.broadcast_to(xp.arange(segments.shape[1], dtype=np.int32), segments.shape)
+    last = prefix_max(xp.where(valid, places, -1), xp=xp)
+    previous = xp.concatenate([xp.full_like(last[:, :1], -1), last[:, :-1]], axis=1)
+    before = xp.take_along_axis(segments, xp.maximum(previous, 0), axis=1)
+    starts = valid & (previous >= 0) & (segments != before)
     return starts if laid is None else jax.sharding.reshard(starts, laid)
 
 

@@ -33,7 +33,7 @@ from etils import epath
 
 from dew._files import inside, is_uri, staged
 from dew.data.pipeline import TOKEN_FIELDS, Rejected
-from dew.data.tokens import chunk_table
+from dew.data.tokens import chunk_counts
 
 if TYPE_CHECKING:
     from datatrove.pipeline.filters.base_filter import BaseFilter
@@ -838,14 +838,15 @@ class Chunks:
 
     def flat_map(self, element: Batch) -> Sequence[Batch]:
         count = len(element[self.fields[0]])
-        _, starts = chunk_table([count], self.length, self.overlap)
+        stride = self.length - self.overlap
+        starts = range(0, int(chunk_counts(count, self.length, self.overlap)) * stride, stride)
         return tuple(
             {
                 key: value[start : start + self.length] if key in self.fields else value
                 for key, value in element.items()
             }
             | {"_dew_length": min(self.length, count - start)}
-            for start in starts.tolist()
+            for start in starts
         )
 
 
