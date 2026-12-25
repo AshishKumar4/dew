@@ -276,7 +276,7 @@ class Told:
             stop = start + math.prod(shape) * max(1, np.dtype(dtype).itemsize // 4)
             part = np.ascontiguousarray(words[:, start:stop])
             part = part.astype(bool) if dtype == "bool" else part.view(dtype)
-            held[name] = np.moveaxis(part.reshape(len(words), *shape), 0, 1)
+            held[name] = part.reshape(len(words), *shape).swapaxes(0, 1)
             start = stop
         return bool(words[:, 0].any()), Drawn(**held) if held else None
 
