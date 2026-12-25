@@ -596,11 +596,9 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     caller reads once. A table read twice (a tied lookup and head), a looped block's matrix each pass of its
     loop reads (a scan's, or a while loop's as often as it iterates, which no program states), and one read
     also outside a narrowing read sum two cotangents, which stay fp32, read through
-    the master; and none at all in a window of more than one microbatch, under a loss scale, in a window
-    committed apart, or for an optimizer that reads its gradients as given (a config's without a clip, a
-    caller's own optax transformation)."""
+    the master; and none at all in a window of more than one microbatch, under a loss scale, or in a window
+    committed apart."""
     from dew.nn.protocols import NARROW_READ
-    from dew.optim import AdamW
     from dew.training.narrow import at_copies, program_reads
 
     def read(weight):
@@ -639,14 +637,9 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     assert set(reads.casts) == {(name,) for name in variables["params"]}, reads.casts
     assert reads.once == {("once",), ("stack",), ("branch",), ("passed",)}, reads.once
     copies = dict.fromkeys(reads.casts, jnp.dtype(jnp.bfloat16))
-    clipped = OptimConfig(optimizer=AdamW(), lr=1e-3, clip=1.0).build(4)
-    assert at_copies(reads.once, copies, window=1, scaled=False, apart=False, optimizer=clipped) == reads.once
-    unclipped = OptimConfig(optimizer=AdamW(), lr=1e-3).build(4)
-    for window, scaled, apart, optimizer in [(2, False, False, clipped), (1, True, False, clipped),
-                                             (1, False, True, clipped), (1, False, False, unclipped),
-                                             (1, False, False, optax.chain(clipped))]:
-        assert not at_copies(reads.once, copies, window=window, scaled=scaled, apart=apart,
-                             optimizer=optimizer)
+    assert at_copies(reads.once, copies, window=1, scaled=False, apart=False) == reads.once
+    for window, scaled, apart in [(2, False, False), (1, True, False), (1, False, True)]:
+        assert not at_copies(reads.once, copies, window=window, scaled=scaled, apart=apart)
 
 
 def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_iteration_mixes_them():
@@ -700,20 +693,21 @@ def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_itera
     assert reads.mixed == {("rotated",), ("replaced",), ("overwritten",)}, reads.mixed
 
 
-@pytest.mark.parametrize("optimizer", ["muon", "adamw"])
+@pytest.mark.parametrize("optimizer", ["muon", "adamw", "chained"])
 def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did_bit_for_bit(optimizer):
-    """A clipped optimizer's run, whose step takes each weight one narrowing read reads once at its copy
-    (`at_copies`), its gradient held in bfloat16 from the backward to the update, trains bit for bit as the
-    same optimizer handed every gradient widened to fp32 at its read (wrapped in a chain, which reads its
-    gradients as given): three steps of a decoder over its copies, its parameters, moments and copies."""
+    """A run whose step takes each weight one narrowing read reads once at its copy (`at_copies`), its
+    gradient held in bfloat16 from the backward to the update, trains bit for bit as the same optimizer
+    over no copies, each read casting its weight and widening its cotangent at the read: three steps of a
+    decoder, its parameters and moments; a clipped optimizer, which widens each gradient in its own reads,
+    and one wrapped in a chain, which reads its gradients as the step hands them over, widened."""
     from dew.optim import AdamW, Muon
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    taken, _, _ = _trained(config, copies=True)
-    widened, _, _ = _trained(optax.chain(config.build(3)), copies=True)
-    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.compute, taken.opt_state)),
-                            jax.tree.leaves((widened.variables, widened.compute, widened.opt_state)),
-                            strict=True):
+    built = optax.chain(config.build(3)) if optimizer == "chained" else config
+    taken, _, _ = _trained(built, copies=True)
+    widened, _, _ = _trained(built, copies=False)
+    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.opt_state)),
+                            jax.tree.leaves((widened.variables, widened.opt_state)), strict=True):
         np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
 
 

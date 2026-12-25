@@ -162,9 +162,9 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
         return sum(int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in leaves)
 
     updating = compile_ahead(built(ADAMW), token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
-    # Its clipping read through a chain, which reads its gradients as given (`dew.optim.widens`): the step
-    # differentiates the masters, as the step updating in its backward does, and takes no gradient at a
-    # compute copy (`dew.training.narrow.at_copies`), which would hold it narrower than the bound reads.
+    # Its clipping read through a chain, which takes no update in the backward (`leaf_local`): its scan holds
+    # every layer's gradient to the update, at its compute copy where one read reads it once
+    # (`dew.training.narrow.at_copies`).
     run = built(optax.chain(dataclasses.replace(ADAMW, clip=1.0).build(8)))
     clipped = compile_ahead(run, token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
     executable = run.executable
