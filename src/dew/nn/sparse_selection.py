@@ -383,10 +383,10 @@ def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.A
     `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA, preserving both batch
     and query sharding on Explicit meshes."""
     from dew.mesh import explicit_placement, spec_partitions
-    from dew.nn.attention_masks import bits_words
+    from dew.nn.attention_masks import key_words
 
     _, _, kept = slots.shape
-    words = bits_words(keys)
+    words = key_words(keys)
     q_ids, k_ids = documents
     at = jnp.arange(kept, dtype=jnp.int32)[None, None, :]
     safe = jnp.clip(slots, 0, max(keys - 1, 0))
@@ -444,12 +444,12 @@ def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.
 
 def _laid_keys(values, rows: int, fill: int) -> jax.Array:
     """Each key's `values` `[B, K]` (or one row every row shares) as the words Rime's attention reads lay
-    the keys (`bits_words`: `32 W` of them, the last word past every key's `fill`), int32 `[rows, 32 W]`: its
-    kernels take the words as written, no pad of them between."""
-    from dew.nn.attention_masks import bits_words
+    the keys (`key_words`: `32 W` of them, those past every key's `fill`), int32 `[rows, 32 W]`: its kernels
+    take the words as written, no pad of them between."""
+    from dew.nn.attention_masks import key_words
 
     keys = values.shape[-1]
-    padded = jnp.pad(values.astype(jnp.int32), ((0, 0), (0, 32 * bits_words(keys) - keys)),
+    padded = jnp.pad(values.astype(jnp.int32), ((0, 0), (0, 32 * key_words(keys) - keys)),
                      constant_values=fill)
     return jnp.broadcast_to(padded, (rows, padded.shape[-1]))
 

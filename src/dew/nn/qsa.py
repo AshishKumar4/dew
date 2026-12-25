@@ -260,12 +260,10 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     attention's walks read no ids beside them; and its causality, each window complete before the query and
     its prefix ending at it, so they read the words as written (`KeyBits.bounded`). Named for every rung to
     keep (`dew.nn.residuals.SELECTION`) while its keys' bits hold at most `kept` bytes (its caller's layer
-    input, which every rung saves), the one word past them `bits_words` appends riding along so its walks
-    take them with no pad copy: integers no derivative reads, so a backward replays none of the indexer; past
+    input, which every rung saves), as many words as its walks read (`key_words`), so they take them with
+    no pad copy: integers no derivative reads, so a backward replays none of the indexer; past
     them (a long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and
     forms them again."""
-    from .attention_masks import key_words
-
     batch, length = query.shape[:2]
     docs = (jnp.ones_like(query[..., 0, 0], dtype=jnp.int32) if documents is None
             else jnp.asarray(documents))
@@ -279,10 +277,9 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     chosen, start = _windows_seen(spec, query, windows, block_keys, places, docs, indexer)
     own = _prefix_runs(start, places)
     words = _windows_packed(windows, chosen, own, (docs, jnp.where(real, docs, 0)))
-    # Its keys' bits against `kept` (`key_words`), not the word past them `bits_words` appends (no key's): a
-    # call whose layer input holds its bits to the byte (32768 tokens at width 2048 in bf16, 128 MiB each)
-    # kept none, its backward ranking again.
-    held = batch * key_words(length) * length * words.dtype.itemsize
+    # Its keys' bits against `kept`: a call whose layer input holds its bits to the byte (32768 tokens at
+    # width 2048 in bf16, 128 MiB each) keeps them, its backward ranking none again.
+    held = words.size * words.dtype.itemsize
     return KeyBits(checkpoint_name(words, SELECTION) if held <= kept else words, documented=True,
                    bounded=True)
 
