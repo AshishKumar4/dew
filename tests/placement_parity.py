@@ -54,9 +54,9 @@ def floats(state) -> dict[str, np.ndarray]:
 def assert_same_leaf(mine, theirs, err_msg: str = "") -> None:
     """Two leaves alike to the bit: their dtypes first, a typed PRNG key's its implementation (two may print
     one tag, `rbg` and `unsafe_rbg`), then their words, a key's its key data
-    (`dew.algebra.terms.held_bits`), word for word, so neither stands for the other: a zero's sign and a
+    (`dew._keys.held_bits`), word for word, so neither stands for the other: a zero's sign and a
     NaN's payload apart too."""
-    from dew.algebra.terms import held_bits
+    from dew._keys import held_bits
 
     (mine_dtype, mine_bits), (their_dtype, their_bits) = held_bits(mine), held_bits(theirs)
     assert mine_dtype == their_dtype, (err_msg, mine_dtype, their_dtype)

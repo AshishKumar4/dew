@@ -44,6 +44,7 @@ from sympy.core.sorting import default_sort_key
 from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
 
+from dew import _keys
 from dew._rime.algebra import AlgebraNode
 from dew.algebra import SATURATION, forms, terms, walks
 from dew.nn import programs
@@ -157,7 +158,7 @@ def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
     region = made.region
 
     def operation(primitive, params):
-        return terms.parameters_key(primitive, {k: v for k, v in params.items() if k not in SHAPES})
+        return _keys.parameters_key(primitive, {k: v for k, v in params.items() if k not in SHAPES})
 
     def root(term):
         return None if term is None else walk(term)
@@ -171,19 +172,19 @@ def skeletons(declaration, shapes: Mapping, at=None) -> tuple:
         if op in ("TermLeaf", "TermLiteral") and isinstance(args[0], int):
             index = args[0]
             if op == "TermLiteral":
-                return op, terms.parameter_key(region.literals[index])
+                return op, _keys.parameter_key(region.literals[index])
             if (opaque := region.made_by.get(index)) is not None:
                 eqn = opaque.equation
-                values = tuple(root(term) if term is not None else terms.parameter_key(value)
+                values = tuple(root(term) if term is not None else _keys.parameter_key(value)
                                for term, value in zip(opaque.inputs, opaque.literals, strict=True))
                 return operation(eqn.primitive, eqn.params), values, opaque.outputs.index(index)
             if index < len(made.consts):
-                return op, index, terms.parameter_key(made.consts[index])
+                return op, index, _keys.parameter_key(made.consts[index])
         if op in PARAMETER_OPS and args and isinstance(args[-1], int):
             return op, tuple(map(walk, args[:-1])), operation(*region.params[args[-1]])
         return op, tuple(map(walk, args))
 
-    return (made.mapped, made.floors, tuple(map(terms.parameter_key, region.literal_outputs)),
+    return (made.mapped, made.floors, tuple(map(_keys.parameter_key, region.literal_outputs)),
             *(tuple(map(root, group)) for group in (made.steps, made.merges, made.finishes, made.outputs)))
 
 

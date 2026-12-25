@@ -35,7 +35,7 @@ from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _sources
+from dew import _keys, _sources
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 
@@ -368,7 +368,7 @@ def _reached(kind: type, entry: _Entry) -> dict[type, frozenset[str]]:
 
 
 def _plain_check(key: Hashable, at: str) -> bytes:
-    """Validates `terms.parameter_key` output iteratively, refusing `'object'` entries."""
+    """Validates `_keys.parameter_key` output iteratively, refusing `'object'` entries."""
     parts: list[str] = []
     stack: list = [key]
     while stack:
@@ -520,15 +520,13 @@ def _ask(cur, cur_at: str, entry: _Entry
 
 
 def _jax_array(cur: jax.Array, cur_at: str, entry: _Entry) -> _rime.StatedNode:
-    """An array of JAX's by its weak type, its dtype, its bits (`terms.held_bits`) and its sharding: refused
+    """An array of JAX's by its weak type, its dtype, its bits (`_keys.held_bits`) and its sharding: refused
     under `own=False` (`stated`) and where this process holds only part of it."""
     if not _OWN.get():
         raise Unestablished(f"{cur_at}: an array on a device, which naming it would read whole")
     if not cur.is_fully_addressable:
         raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
-    from dew.algebra import terms
-
-    dtype, bits = terms.held_bits(cur)
+    dtype, bits = _keys.held_bits(cur)
     weak = b"\x01" if jax.typeof(cur).weak_type else b"\x00"
     return _rime.StatedNode(_NK.JAX_ARRAY, weak, [(dtype, f"{cur_at}.dtype", entry), (bits, cur_at, entry),
                                                 (cur.sharding, f"{cur_at}.sharding", entry)])
@@ -655,17 +653,15 @@ def _record(cur, names: list[str], cur_at: str, entry: _Entry) -> _rime.StatedNo
 def _library_value(cur, cur_at: str, entry: _Entry
                    ) -> _rime.StatedLeaf | _rime.StatedNode:
     """A value of a library's: a mesh or a sharding by its devices' places (`stated`'s `here`), a value
-    `terms.parameter_key` states, a traceback, a tree's structure, a format, a device, a single device's
+    `_keys.parameter_key` states, a traceback, a tree's structure, a format, a device, a single device's
     sharding, an object of JAX's by its slots, an attrs converter, or an instance holding nothing of its own;
     refused otherwise."""
-    from dew.algebra import terms
-
     if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
         # Down to its devices, each stated by its place (`stated`).
         parts = (cur.__reduce__()[1] if isinstance(cur, jax.sharding.NamedSharding)
                  else (cur.axis_names, cur.axis_types, cur.devices.shape, *cur.devices.flat))
         return _rime.StatedNode(_NK.OBJECT, b"", [(part, cur_at, entry) for part in (type(cur), *parts)])
-    key = terms.parameter_key(cur)
+    key = _keys.parameter_key(cur)
     if isinstance(key, tuple) and key[0] != "object":
         return _rime.StatedLeaf(_NK.NATIVE, _plain_check(key, cur_at))
     if isinstance(cur, xla_client.Traceback):

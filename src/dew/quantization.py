@@ -829,8 +829,8 @@ def packed_values(matrix: NvFp4) -> jax.Array:
     product rounded once, a subnormal among them and an overflow an infinity (`float_bits.owed_product`). The
     one decode of a packed matrix's values, a Linear's applied kernel's (`LinearProducts.applied_kernel`, row
     11740) and an export's (`decoded_packed`)."""
-    from dew.algebra.bits import NVFP4_OWED
     from dew.nn.float_bits import owed_product
+    from dew.nn.kernels.bits import NVFP4_OWED
 
     # Its words read once the format admits them (`NvFp4.admitted`), an export's and a Linear's alike.
     # A tensor scale one a matrix, or one a column (`NvFp4.columned`), against its values' [..., depth,
@@ -1206,7 +1206,7 @@ def nvfp4_input_qdq(x: jax.Array, spec: InputQuantizer) -> jax.Array:
     # The format stores fp32 quotients, each NVFP4's division (`bits.nvfp4_quotient`: the backend's own by
     # default, IEEE division's under the accurate forms, so a code on an E2M1 midpoint is the reference's). A
     # float64 reference divides at its own precision and rounds once.
-    from dew.algebra.bits import nvfp4_quotient
+    from dew.nn.kernels.bits import nvfp4_quotient
 
     compute = at_least_fp32(values.dtype)
     divide = nvfp4_quotient(jnp.float32) if compute == jnp.float32 else jnp.divide

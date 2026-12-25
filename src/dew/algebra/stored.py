@@ -5,7 +5,7 @@ derived as it was built by `tools/derived_catalogue.py`, or one a site built), a
 (docs/design/algebra.md §6.5).
 
 A derivation is a pure function of what it reads: its declaration's traced program (its structural digest,
-`terms.jaxpr_digest`, and its captured constants' values), its walked axes, its tile's shapes and dtypes,
+`_keys.jaxpr_digest`, and its captured constants' values), its walked axes, its tile's shapes and dtypes,
 its numerics' class and limits, the context its forms are priced and traced in (`setting.context`), the rule
 sets it saturates with (by name, each as the source registers it, immutable, `rules.sourced`; a set
 registered at run time stores nothing), the code a derivation runs (`DERIVING`) and Rime's and JAX's
@@ -15,9 +15,9 @@ could saturate or extract otherwise. The program's digest states each primitive 
 keyed only where
 each of its primitives, at every depth, is the one JAX binds to its name (`named_primitives`): a region tells
 primitives apart by identity (`terms.OPERATIONS`), and a user's primitive of a JAX name is not keyed.
-An entry is keyed by all of them (`key`, each part by the algebra's structural key, `terms.plain_key`: an
+An entry is keyed by all of them (`key`, each part by the algebra's structural key, `_keys.plain_key`: an
 unordered collection sorted, a structure by its fields, a part held by identity keying nothing), every mesh by
-its axes' names and types and none of their sizes (`terms.unsized`), beside its region in order (`_inventory`:
+its axes' names and types and none of their sizes (`_keys.unsized`), beside its region in order (`_inventory`:
 each output, opaque input and shaped term, its parameter slots normalized): a derivation reads whether an axis
 is explicit or manual (`terms.unplaced_equation`, a tangent sum's add), never its size, so a run on one device
 and one on eight read one entry (its forms in a process, which hold their mesh's avals, are kept per mesh,
@@ -61,7 +61,7 @@ import rime as _rime
 from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, Primitive, primitives
 
-from dew import _code, _environment, _files
+from dew import _code, _environment, _files, _keys
 from dew._builds import dew_cache_dir
 from dew.algebra import records, rules, terms
 from dew.algebra.terms import Term
@@ -132,8 +132,8 @@ def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Seque
         parts: Sequence[object]) -> str | None:
     """The entry's name of a derivation of the traced `closed` saturated with the source's rule sets named
     `sets` (`rules.sourced`), in their order, beside `parts` (everything else it reads, `derive._derived`'s),
-    each by the algebra's structural key (`terms.plain_key`), every mesh among them by its axes' names and
-    types (`terms.unsized`), and JAX's, NumPy's and Python's versions and the code a derivation runs
+    each by the algebra's structural key (`_keys.plain_key`), every mesh among them by its axes' names and
+    types (`_keys.unsized`), and JAX's, NumPy's and Python's versions and the code a derivation runs
     (`derive`'s closure within `DERIVING`, Rime's with it, `dew._code.code_digest`), so a store shared across
     machines reads an entry only where every input of its derivation is the reader's, and an edit of other
     code (a model's, a training loop's, a product's traced again) keeps it; None where a primitive cannot be
@@ -145,14 +145,14 @@ def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Seque
     if not all(isinstance(const, (np.ndarray, np.generic, bool, int, float)) for const in closed.consts):
         _log.info("a derivation not keyed: a constant on a device")
         return None
-    with terms.unsized():
-        digest, opaques = terms.jaxpr_digest(closed, in_process=False)
+    with _keys.unsized():
+        digest, opaques = _keys.jaxpr_digest(closed, in_process=False)
         code = _code.code_digest("dew.algebra.derive", within=DERIVING)
         if indexed is None:
             stated = None
         else:
             table, outputs, opaque, shaped, params = indexed[0]
-            stated = terms.plain_key((list(closed.consts), written_digest(table, outputs, opaque), shaped,
+            stated = _keys.plain_key((list(closed.consts), written_digest(table, outputs, opaque), shaped,
                                       params, list(sets), tuple(parts), *versions(), code))
     if opaques or stated is None:
         _log.info("a derivation not keyed: a program or part held by identity")

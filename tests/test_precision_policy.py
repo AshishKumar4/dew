@@ -1810,8 +1810,8 @@ def test_a_signed_quiet_nan_is_the_formats_own_however_it_is_formed(dtype):
     canonical quiet NaN bit for bit, its sign where asked: the bits numpy's NaN casts to, and its
     negation's; and the E4M3 block scale's two NaN codes decode to float32's, signed as their code
     (`bits.scales_decoded`, 0x7F and 0xFF)."""
-    from dew.algebra import bits
     from dew.nn.float_bits import quiet_nan
+    from dew.nn.kernels import bits
 
     with jax.enable_x64(dtype == jnp.float64):
         formed = np.asarray(quiet_nan(jnp.asarray([False, True]), dtype))

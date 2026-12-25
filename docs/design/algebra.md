@@ -426,7 +426,7 @@ the constructors that write no operation (a leaf, a literal, a bundle of roots, 
 - every other parameter of an equation (its dtype, shape, permutation, a product's dimension numbers and
   precision) by its index in the region's table of them (`Region.params`, interned by a structural key);
 - literals by their index in the region's table of them (`Term.literal`), each held as the program holds
-  it and keyed by its dtype, shape and bits (`terms.literal_key`).
+  it and keyed by its dtype, shape and bits (`dew._keys.literal_key`).
 
 ```python
 class Term(AlgebraNode):
@@ -453,7 +453,7 @@ class Term(AlgebraNode):
     def finished(self) -> Term: ...
 ```
 
-- A term's `params` index the region's table of its equation's parameters (`terms.parameter_key`'s structural
+- A term's `params` index the region's table of its equation's parameters (`dew._keys.parameter_key`'s structural
   key, `Region.params`), so a rule reads a parameter as a fact of its own (a product's dimension numbers; a
   literal's value by its own table, `Region.literals`) and an equation's every parameter rebuilds it as interned: as traced, but a product whose
   preferred type is its operands' own held as one of none, and consecutive broadcasts composed.
@@ -715,7 +715,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   uncompensated candidate precedes every compensated candidate, with each group ordered by seconds where
   the GPU target states its rates. The stable-form generator calls `choose` for each registered
   case, precision policy and target (§6.11).
-- A product's dot algorithm for the accuracy its site asks (`dew.algebra.dot_precisions.product_precision`, row 5473)
+- A product's dot algorithm for the accuracy its site asks (`dew.nn.kernels.dot_precisions.product_precision`, row 5473)
   is chosen from JAX's presets for the operands as stored (`dew.nn.programs.dot_algorithms`). Filter for
   the site's lowering before pricing: `stated` is the admitted set, or a mapping to what that lowering
   runs; absent `stated`, use the XLA target's algorithms, including its TPU restrictions (row 11738).
@@ -1098,7 +1098,7 @@ a derived form replaces a hand-written one only where it states the walk, passes
   own GPUs and meshes, `DEW_DERIVATIONS`), never written, each through the same checks. A key holds Rime's
   and JAX's exact builds, so a shipped entry is read only where the package's builds are installed;
   elsewhere a derivation is derived afresh. A key states every mesh by its axes' names and
-  types and none of their sizes (`terms.unsized`), beside its region's own interning (each use's parameter
+  types and none of their sizes (`dew._keys.unsized`), beside its region's own interning (each use's parameter
   slot and the normalized slot table): a derivation reads whether an axis is explicit or manual (a tangent
   sum's add, an fp32-exact product, a cast's round trip, `terms.unplaced_equation`), never its size, so a step
   on one device and on eight read one entry. It states the target its forms are priced for
@@ -1423,7 +1423,7 @@ JAX differentiates, as references do: a decay's (`scan.scaled_exp`), a contracti
 pair's dot (its nonfinite entries alone rescued by each factor's rows taken by their largest's power of two),
 the central moments' walks.
 
-The merge of finished states (`dew.algebra.means`) is no user of it: a finished state of a row is `(o, m, l)`,
+The merge of finished states (`dew.nn.means`) is no user of it: a finished state of a row is `(o, m, l)`,
 its output, a mean over its channels, its anchor and its total there, and states of disjoint walks join as a
 reference's split-KV combine joins them,
 
@@ -1568,7 +1568,7 @@ Its terms:
   flushing lane), `scales_decoded` the
   two together, the format's integer decode
   (`bits.decoded`) on every code.
-- Each decode a template takes is declared and checked in once, in `dew.algebra.bits`, the one source the
+- Each decode a template takes is declared and checked in once, in `dew.nn.kernels.bits`, the one source the
   engine's and the consumer's tests prove: `NVFP4_BFLOAT16`, eight E2M1 codes of a word in their natural order
   (code `i` at bits `4i`, a byte's low nibble the earlier element) into four bfloat16 pairs, each the code's
   value times 2^-126, and its form `NVFP4_BFLOAT16_FORM`, the search's at shifts of up to 6 places. The codec

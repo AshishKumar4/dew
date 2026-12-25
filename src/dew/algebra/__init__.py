@@ -9,7 +9,7 @@ calls) and of a recurrence's chunk forms and adjoint from its token update (`sca
 
 Each submodule and name is loaded where it is first read (PEP 562's module `__getattr__`, the shared
 `dew._exports.lookup` over `_EXPORTS`), never with the package: importing one module of it
-(`dew.algebra.bits`, `dew.algebra.terms`) runs this file, and an eager import here loaded the cost model and
+(`dew.algebra.terms`, `dew.algebra.scan`) runs this file, and an eager import here loaded the cost model and
 with it the kernels' templates (their resources, emission and report) into every process that read any of it,
 so the test cache keyed every such test on them (3,891 rows moved on one change to the templates' resources,
 train 1107 to 1108)."""

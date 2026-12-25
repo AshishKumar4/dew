@@ -22,6 +22,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments, utils as 
 from jax.experimental.mosaic.gpu.mma import MMALayouts
 from jax.extend.mlir import ir
 
+from dew import _keys
 from dew._rime.op_work import ELEMENTWISE
 from dew.nn import programs
 
@@ -584,15 +585,14 @@ class Numbering:
         return self.of(("bound", len(self.ids)), constant=False)
 
     def operation(self, equation, given: Sequence[int | bool]) -> int:
-        """A static equation's number: its primitive, its parameters' structural key (`terms.parameter_key`)
+        """A static equation's number: its primitive, its parameters' structural key (`_keys.parameter_key`)
         and its operands' numbers, as the compile's CSE keys it; a constant where its operands are, which
         the compile folds."""
         # The algebra reads emission's counts as it is imported (`emission.expanded`).
-        from dew.algebra import terms
 
         constant = bool(given) and all(number in self.constants for number in given)
         if equation not in self.parameters:
-            self.parameters[equation] = terms.parameter_key(dict(equation.params))
+            self.parameters[equation] = _keys.parameter_key(dict(equation.params))
         number = self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
         if number not in self.varying:
             self.varying[number] = varying(equation, [

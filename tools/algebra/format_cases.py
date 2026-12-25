@@ -12,9 +12,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra import bits
 from dew.nn import derivatives, precision
-from dew.nn.kernels import formats
+from dew.nn.kernels import bits, formats
 from dew.nn.kernels.templates import product
 from dew.nn.kernels.templates.gemm import quantized
 from tools.algebra.generate import (

@@ -287,7 +287,7 @@ def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_o
     holds check 1 once for all three."""
     from jax.extend.core import ClosedJaxpr
 
-    from dew.algebra.terms import jaxpr_digest
+    from dew._keys import jaxpr_digest
     from dew.nn.programs import equations
 
     def constants(closed: ClosedJaxpr) -> list[tuple]:

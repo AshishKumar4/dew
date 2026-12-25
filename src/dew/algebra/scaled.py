@@ -416,8 +416,7 @@ def varying(typed, *read):
 def compensated_pair(a: jax.Array, a_error: jax.Array, b: jax.Array, b_error: jax.Array
                      ) -> tuple[jax.Array, jax.Array]:
     """One step of a compensated sum's cascade: two partial sums added exactly (`precision.two_sum`), the
-    rounded sum and its error carried with the halves' errors, `error + a_error + b_error` in that order.
-    The one pair step `windows.joined` takes."""
+    rounded sum and its error carried with the halves' errors, `error + a_error + b_error` in that order."""
     summed, error = two_sum(a, b)
     return summed, error + a_error + b_error
 
@@ -432,7 +431,7 @@ def compensated(terms: Sequence[jax.Array]) -> tuple[jax.Array, jax.Array]:
     additions). Linear in `terms`: a tangent's sum transposes through it. The terms are materialized first
     (`lax.optimization_barrier`), so a compiled sum does not add a product unrounded beside its rounded
     opposite. An infinite partial sum, which only terms of one sign summing past the format make, leaves the
-    errors NaN; a sum of values reads them where the sum is finite (`dew.algebra.windows`). Given apart, never
+    errors NaN; a sum of values reads them where the sum is finite. Given apart, never
     stacked: a kernel's body (Pallas Triton's) stacks no more than two arrays."""
     parts = list(lax.optimization_barrier(tuple(terms)))
     errors = [jnp.zeros_like(parts[0])] * len(parts)

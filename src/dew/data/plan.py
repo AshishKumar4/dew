@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 import jax
 import numpy as np
 
-from dew import _checkout, _sources
+from dew import _checkout, _keys, _sources
 from dew._canonical import Graph, canonical, parts
 from dew._hashing import array_header
 from dew._position import PER_SHARE, STAGES, PlanChanged, unplaced
@@ -615,10 +615,8 @@ def _described(walk: _Described, value) -> tuple[JSON, bool]:
         case jax.Array() if jax.numpy.issubdtype(value.dtype, jax.dtypes.prng_key):
             # A typed PRNG key (a transform's seed field), which NumPy cannot read: its key data's bits and
             # its key type, its implementation stated by its parts (`dew._stated`), as a trace closing over
-            # it states it (`terms.held_bits`).
-            from dew.algebra import terms  # read where called, as `dew._stated` reads it
-
-            dtype, bits = terms.held_bits(value)
+            # it states it (`_keys.held_bits`).
+            dtype, bits = _keys.held_bits(value)
             return {
                 "array": content_fingerprint(bits).hex(),
                 "key": stated(dtype, "a step's key type"),

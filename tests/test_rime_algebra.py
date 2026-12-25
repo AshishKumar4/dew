@@ -15,6 +15,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
 from dew import algebra
+from dew._rime import facts as rime_facts, op_work
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
 from dew.algebra import carry, cost, derive, engine, extract, linear_scan, rules, setting, stored, terms
 from dew.nn import activations
@@ -112,11 +113,11 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     """Native product work (incl. 1-byte/4-bit dtypes), sums planning, runtime rules, and scan schedule."""
     target_h100 = setting.target("sm90")
     target_a100 = setting.target("sm80")
-    pw_f32 = cost.product_work(64, 128, 64, on=target_h100)
+    pw_f32 = op_work.product_work(64, 128, 64, on=target_h100)
     assert pw_f32.operations == 64 * 128 * 64
-    pw_bf16 = cost.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
+    pw_bf16 = op_work.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
     assert pw_bf16.flops > 0.0
-    pw_int4 = cost.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100)
+    pw_int4 = op_work.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100)
     assert pw_int4.kept_bytes == 2.0
     pw_e8m0 = _rime.algebra_product_work(
         1, 1, 1, 1, "float8_e8m0fnu", [], asks_default=True, dot_arith=None, target=target_h100
@@ -160,11 +161,11 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     # `linear_scan.derive` uses `schedule.facts` (never ambient target) and rejects unknown Schedule types.
     extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
     form_h100 = linear_scan.derive(
-        extents, corrects=True, schedule=cost.fused(target_h100), precision=None,
+        extents, corrects=True, schedule=rime_facts.Fused(target_h100), precision=None,
         saturation=algebra.SATURATION, checked=True,
     )
     form_a100 = linear_scan.derive(
-        extents, corrects=True, schedule=cost.fused(target_a100), precision=None,
+        extents, corrects=True, schedule=rime_facts.Fused(target_a100), precision=None,
         saturation=algebra.SATURATION, checked=True,
     )
     assert form_h100.price.value > 0.0 and np.isfinite(form_h100.price.value)

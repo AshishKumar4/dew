@@ -520,8 +520,8 @@ def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: C
     """The most bytes of arrays `eqns`, run in order over `jaxpr`'s inputs into its outputs, hold live at
     once: each value from its making (an input or a value it captures, a hook's tile its launch made, from
     the start) to its last reader (an output to the end), an equation's operands and results both held while
-    it runs. `delayed`, inputs made where first read (a launch's tile loaded at its first use,
-    `on_first_read`): each held from its first reader's equation, counted in that equation's peak; one no
+    it runs. `delayed`, inputs made where first read (a launch's tile loaded at its first use): each held
+    from its first reader's equation, counted in that equation's peak; one no
     equation reads held where the outputs are read if it is one of them (returned as it is), else never.
     `weight`, each value's size in place of its bytes (a count of a prologue's tiles, `hooks.held_tiles`)."""
     last: dict[jcore.Var, int] = {}
@@ -1900,29 +1900,14 @@ def _host_device():
     return jax.local_devices(backend="cpu" if "cpu" in backends() else None)[0]
 
 
-def on_first_read(jaxpr: jcore.Jaxpr, consts, given: Sequence, loads: Sequence[Callable[[], jax.Array]]
-                  ) -> list:
-    """`jaxpr` evaluated as `jax.core.eval_jaxpr` evaluates it on its leading inputs `given`, each further
-    input made by its `loads` entry where an equation first reads it: a kernel's program that holds a
-    parameter from its first use, not from the program's start (an attention prologue's rotation angles,
-    loaded after its norm)."""
-    return interpreted(jaxpr, consts, given, bound, loads=loads)
-
-
 def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, given: Sequence,
-                bind: Callable[[jcore.JaxprEqn, list], Sequence], *,
-                loads: Sequence[Callable[[], jax.Array]] = ()) -> list:
-    """Replay equations with a custom binding. Trailing inputs are loaded once on first use."""
+                bind: Callable[[jcore.JaxprEqn, list], Sequence]) -> list:
+    """Replay equations with a custom binding."""
     values = dict(zip(jaxpr.constvars, consts, strict=True))
-    values.update(zip(jaxpr.invars[:len(given)], given, strict=True))
-    pending = dict(zip(jaxpr.invars[len(given):], loads, strict=True))
+    values.update(zip(jaxpr.invars, given, strict=True))
 
     def read(atom):
-        if isinstance(atom, jcore.Literal):
-            return atom.val
-        if atom in pending:
-            values[atom] = pending.pop(atom)()
-        return values[atom]
+        return atom.val if isinstance(atom, jcore.Literal) else values[atom]
 
     for equation in jaxpr.eqns:
         values.update(zip(equation.outvars, bind(equation, [read(atom) for atom in equation.invars]),
@@ -1939,7 +1924,7 @@ def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None =
     where one holds the operands and the equation was traced under another (a region a map runs on each
     device's rows, its program traced outside the map: `fused_gemm`'s inliner), its
     other configs and metadata its own (`meshed_context`). Its results as a list: each evaluator of a
-    program's equations binds them here (`on_first_read`, `on_tile`, `dew.nn.widening`,
+    program's equations binds them here (`on_tile`, `dew.nn.widening`,
     `dew.algebra.forms`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)

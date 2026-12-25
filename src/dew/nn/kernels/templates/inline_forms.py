@@ -22,7 +22,7 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 from jaxlib.mlir.dialects import llvm as mgpu_llvm
 
-from dew.algebra import bits
+from dew.nn.kernels import bits
 
 
 @dataclasses.dataclass(frozen=True)

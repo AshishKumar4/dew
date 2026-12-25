@@ -14,6 +14,7 @@ from jax import lax
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 
+from dew import _keys
 from dew.nn.kernels import targets
 from dew.nn.kernels.templates.hooks import lowers
 from dew.nn.programs import branches, called, flattened, held_bytes, live, pruned
@@ -203,7 +204,7 @@ def consumer_form(jaxpr, sides: int) -> tuple:
     `fused_gemm` traces `consumer(values, acc)`): each equation's primitive, its operands (the accumulator,
     a side by its place, dtype and which of the accumulator's extents it spans, a constant by its type, an
     earlier equation's output by its place, a literal by its value's key), its parameters
-    (`terms.parameters_key`) and its outputs' dtypes, in order, then the values it returns (`('outputs',
+    (`_keys.parameters_key`) and its outputs' dtypes, in order, then the values it returns (`('outputs',
     operands)`: a named residual, `checkpoint_name`'s fp32 product beside its rounding, is an output a launch
     writes); equations that only lay one operand's entries out again
     (`programs.rearranges`) passed through to it. `fused_gemm` states the program its calls run in
@@ -235,16 +236,15 @@ def _program_form(jaxpr, named: dict) -> tuple:
     """`jaxpr`'s equations and outputs as `consumer_form` records them, its inputs named (`named`)."""
     import jax.extend.core as jcore
 
-    from dew.algebra import terms
     from dew.nn import programs
 
     form = []
 
     def operand(var) -> tuple:
-        # A literal by its value's structural key (`terms.parameter_key`: its dtype, shape and bits), not
+        # A literal by its value's structural key (`_keys.parameter_key`: its dtype, shape and bits), not
         # its display.
         if isinstance(var, jcore.Literal):
-            return 'literal', terms.parameter_key(np.asarray(var.val))
+            return 'literal', _keys.parameter_key(np.asarray(var.val))
         return named[var]
 
     for var in jaxpr.constvars:
@@ -256,9 +256,9 @@ def _program_form(jaxpr, named: dict) -> tuple:
             continue
         for at, out in enumerate(eqn.outvars):
             named[out] = ('eqn', len(form), *((at,) if at else ()))
-        # Its parameters as a region keys an equation's (`terms.parameters_key`): a recorded operation one
+        # Its parameters as a region keys an equation's (`_keys.parameters_key`): a recorded operation one
         # parameter apart (an integer power's exponent, a reduction's axes) is another form.
-        form.append((eqn.primitive.name, operands, terms.parameters_key(eqn.primitive, eqn.params)[1],
+        form.append((eqn.primitive.name, operands, _keys.parameters_key(eqn.primitive, eqn.params)[1],
                      *(str(out.aval.dtype) for out in eqn.outvars)))
     return (*form, ('outputs', tuple(map(operand, jaxpr.outvars))))
 

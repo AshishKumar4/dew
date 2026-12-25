@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 from reference_error import ahead_arm
 
-from dew.algebra import means, windows
+from dew.nn import means
 
-NATURAL = windows.Units()
-"""Natural anchors (`windows.Units`)."""
+NATURAL = means.Units()
+"""Natural anchors (`means.Units`)."""
 
 
 def _merge(outputs, totals, anchors):

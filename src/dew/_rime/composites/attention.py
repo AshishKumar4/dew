@@ -1374,9 +1374,9 @@ def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array,
     mean), each anchored at its base-2 log-sum-exp at a total of one, beside the sinks (a natural logit of no
     value) and a carried state (its natural maximum, its total and its values' over it) as more, their
     anchors taken to base 2: `[B * H, T, Dv]` in `_out_dtype` and the merged base-2 log-sum-exp `[B * H,
-    T]`. Base-2 anchors are a fold's (`windows.Units`), each weighed by `exp2` of its gap, `ln 2 log2(e)`
+    T]`. Base-2 anchors are a fold's (`means.Units`), each weighed by `exp2` of its gap, `ln 2 log2(e)`
     one in f32."""
-    from dew.algebra import means, windows
+    from dew.nn import means
 
     del accurate, uses_pdl
     rows, queries, _, width = partial_o.shape
@@ -1398,7 +1398,7 @@ def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array,
         totals.append(total)
     merged, total, anchor = means.merged_state(
         jnp.concatenate(outs, axis=2), jnp.concatenate(totals, axis=-1), jnp.concatenate(anchors, axis=-1),
-        windows.Units(math.log(2.0), compensated=False), axis=2)
+        means.Units(math.log(2.0), compensated=False), axis=2)
     some = means.holding(total)
     lse = jnp.where(some, anchor + jnp.log2(jnp.where(some, total, 1.0)), -jnp.inf)
     return merged.astype(_out_dtype), lse

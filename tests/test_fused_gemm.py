@@ -17,7 +17,7 @@ from dew.nn.kernels import fused_gemm, gemm, generation
 
 
 def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matrix():
-    """`fused_gemm.priced`, passes priced by `algebra.cost.product_work`: the ambient default priced both
+    """`fused_gemm.priced`, passes priced by `op_work.product_work`: the ambient default priced both
     presets alike, and a grouped product was priced at one bank."""
     x32 = jax.ShapeDtypeStruct((8192, 4096), jnp.float32)
     w32 = jax.ShapeDtypeStruct((4096, 4096), jnp.float32)

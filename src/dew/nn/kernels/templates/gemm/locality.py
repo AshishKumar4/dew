@@ -533,7 +533,7 @@ def _row_invariant(value, axis: int, producers: dict, known: dict) -> bool:
     if value.aval.shape[axis] == 1:
         return True
     if isinstance(value, core.Literal):
-        from dew.algebra.terms import repeats
+        from dew._keys import repeats
 
         # Compared by their bits: -0.0 and 0.0 are distinct values an entrywise program tells apart.
         return repeats(np.asarray(value.val), axis)
@@ -748,9 +748,9 @@ def _alike(first, other) -> bool:
     """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
     every tile: the same binding (a hook declared local), or restrictions each computed by a cell
     (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one
-    (`terms.same_closed_program`), so any tile of either is that cell's map (row 17883: a grouped-query
+    (`_keys.same_closed_program`), so any tile of either is that cell's map (row 17883: a grouped-query
     projection's round trip through bf16 at 128 query and 64 key columns)."""
-    from dew.algebra.terms import same_closed_program
+    from dew._keys import same_closed_program
 
     if other is first:
         return True

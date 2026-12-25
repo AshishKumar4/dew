@@ -37,7 +37,7 @@ from dew.nn.joined import Leaves, Projections, projection_requirements, projecti
 from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
-from dew.nn.kernels.targets import GpuTarget
+from dew.nn.kernels.targets import GpuTarget, pricing_key
 from dew.nn.kernels.templates.gemm import sides as hook_sides, wide
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -583,8 +583,6 @@ def _price_operands(case: GatedCase) -> tuple | None:
     """What a fused MLP's price reads of `case` (`_paired_price`'s arguments), None where it prices none:
     unpaired, of unlike projections, of no kernels a launch reads or of no hook made from an activation,
     each a requirement both fused forms state."""
-    from dew.algebra.cost import pricing_key
-
     if (case.kernels is None or case.hook is None or case.gated is None or not _ACTIVATION.holds(case)
             or not case.uniform or not case.paired):
         return None

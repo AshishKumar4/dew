@@ -15,6 +15,7 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
+from dew import _keys
 from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, sass
 
 
@@ -484,12 +485,11 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
 def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_program():
     """One kernel's body traced within a map whose axes are manual (a step's `shard_map`, its literal typed
     under that mesh) and under no mesh (a lowering worker reading a carried literal) keeps one program
-    (`kept_lowerings.hooked_program`, by its values' types but their placements, `terms.unplaced`): a body
+    (`kept_lowerings.hooked_program`, by its values' types but their placements, `_keys.unplaced`): a body
     runs on each device whatever mesh its values' types name. Keyed by them, a worker named a fused
     epilogue's kernel apart from its parent's, which lowered it again."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    from dew.algebra import terms
     from dew.nn import programs
     from dew.nn.kernels.templates import kept_lowerings
 
@@ -509,7 +509,7 @@ def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_pr
 
     alone, within = traced(kernel), traced(mapped)
     # Keyed apart where their values' placements are stated, as every other structural key states them.
-    assert terms.parameter_key(alone) != terms.parameter_key(within)
+    assert _keys.parameter_key(alone) != _keys.parameter_key(within)
     (first, portable), (second, also) = map(kept_lowerings.hooked_program, (alone, within))
     assert portable and also and first == second, (first, second)
 

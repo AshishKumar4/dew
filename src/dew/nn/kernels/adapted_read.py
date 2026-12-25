@@ -120,12 +120,11 @@ def _dense_epilogue_cheaper(knots: int, rank: int, count: int, tokens: int, widt
     """Whether computing all `knots` packed bias rows in `gemm.gemm`'s epilogue is no slower than writing
     the wide tensor-core adapter product `[tokens, width]` once and running sparse `TableMix.fold` in a
     legal `row_walk` (`columns`-wide tile), priced through shared `dew._rime.facts.seconds` and
-    `algebra.cost.product_work` including side traffic and `TableMix.fold`'s all-knot loop (row 18029)."""
+    `op_work.product_work` including side traffic and `TableMix.fold`'s all-knot loop (row 18029)."""
     active = knots if active_rows is None else min(knots, active_rows)
     if active >= knots:
         return True
-    from dew._rime import facts as cost
-    from dew.algebra import cost as algebra_cost
+    from dew._rime import facts as cost, op_work
 
     from . import generation
 
@@ -134,8 +133,7 @@ def _dense_epilogue_cheaper(knots: int, rank: int, count: int, tokens: int, widt
     if rated.tensor is None or not rated.cuda or not rated.device:
         return True
     elements = tokens * width
-    gemm_work = algebra_cost.product_work(tokens, knots * rank, width, dtype=compute, precision=None,
-                                          on=target)
+    gemm_work = op_work.product_work(tokens, knots * rank, width, dtype=compute, precision=None, on=target)
     gemm_bytes = float((tokens * knots * rank + knots * rank * width) * compute.itemsize)
     leaves_bytes = float((leaves + int(extra_state)) * elements * compute.itemsize)
     out_bytes = float(elements * out_dtype.itemsize)

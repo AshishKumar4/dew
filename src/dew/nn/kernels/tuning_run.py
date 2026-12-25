@@ -768,7 +768,7 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
     across each contiguous XLA segment between native launches; `0.0` where only zero-cost views sit around
     native launches, or `None` where an unpriceable XLA op appears or `target` leaves any work unpriced."""
     from dew._rime import facts as cost
-    from dew.algebra import cost as algebra_cost, engine as algebra_engine
+    from dew.algebra import engine as algebra_engine
 
     # Partition live equations into contiguous XLA segments separated by opaque native launches.
     segments: list[tuple[list[jcore.JaxprEqn], set[jcore.Var]]] = []
@@ -791,7 +791,7 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
         return 0.0
     if not target.memory_rate or target.memory_rate <= 0:
         return None
-    xla = algebra_cost.fused(target)
+    xla = cost.Fused(target)
     total = 0.0
     for seg, escaping in segments:
         if all(_zero_cost_xla(eq) for eq in seg):

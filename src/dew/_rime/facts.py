@@ -104,6 +104,31 @@ cheaper_values = _rime.facts_cheaper_values
 IEEE_DIVISION: Work = _rime.facts_ieee_division()
 
 
+@dataclasses.dataclass(frozen=True)
+class Fused:
+    """XLA's fusion schedule over a target's facts (`FusedSchedule`): the seconds it gives a work, the larger
+    of its pieces at the target's rates (`fused_pieces`) and its span's steps at the device's step latency;
+    no tie between two works of one time; the work no rate of the target prices (`fused_unpriced`)."""
+
+    facts: TargetLike
+
+    def pieces(self, done: Work) -> tuple[float, ...]:
+        return fused_pieces(done, self.facts)
+
+    def spanned(self, done: Work) -> float:
+        return spanned(done, step_latency(self.facts, device=True))[0]
+
+    def __call__(self, done: Work) -> float:
+        return max(*self.pieces(done), self.spanned(done))
+
+    def tiebreak(self, done: Work) -> float:
+        del done
+        return 0.0
+
+    def unpriced(self, done: Work) -> tuple[float, ...]:
+        return fused_unpriced(done, self.facts)
+
+
 class TargetView:
     """Slotted base marker for Python views backed by a single native `TargetHandle`."""
 

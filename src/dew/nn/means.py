@@ -19,15 +19,25 @@ to 0, its anchor -inf where no state's anchor is finite."""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.algebra.windows import Units
 from dew.nn.float_bits import raw_fields
 from dew.nn.precision import at_least_fp32
+
+
+@dataclasses.dataclass(frozen=True)
+class Units:
+    """A walk's units of anchor: its factor from a state's anchor `m` to another `M` is `exp(scale (m - M))`
+    in the reals: a natural walk's (`compensated`, the accurate form's) `exp`, else a fold's (FlashAttention
+    2's): `(m - M)` times `scale log2(e)` rounded through `exp2`, as its kernels weigh a key."""
+
+    scale: float = 1.0
+    compensated: bool = True
 
 
 def _laid(array: jax.Array, like: jax.Array) -> jax.Array:
