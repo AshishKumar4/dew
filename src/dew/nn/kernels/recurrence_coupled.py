@@ -1,6 +1,6 @@
 """A coupled momentum's chunked op (`recurrence.Hooks.coupled`, row 1454; fla's momentum_delta_rule, which
 has no kernel): Momentum DeltaNet's memory and momentum, a pair of states a head under a 2x2 triangular
-transition of scalars, on the portable math's walk (`recurrence_chunk.xla_mainloop`) of the forms its token
+transition of scalars, on the portable math's walk (`recurrence_mainloop.xla_mainloop`) of the forms its token
 update derives (`dew.algebra.coupled_scan`), with the chunked op's own padding, packed documents' resets and
 token entry."""
 
@@ -12,7 +12,7 @@ import jax.numpy as jnp
 
 from dew.algebra import scan
 
-from . import recurrence, recurrence_chunk
+from . import recurrence, recurrence_mainloop
 
 
 def chunked(hooks: recurrence.Hooks, given: dict, query, key, value, g, beta, operands, *, chunk_size: int,
@@ -28,9 +28,9 @@ def chunked(hooks: recurrence.Hooks, given: dict, query, key, value, g, beta, op
     wide_key = key.astype(work)
     erase = wide_key if hooks.erase == 'tied' else given['erase_key'].astype(work)
     erase = jnp.repeat(erase, value.shape[2] // erase.shape[2], axis=2)
-    out, final = recurrence_chunk.xla_mainloop(
-        recurrence_chunk.Tiles(chunk_size), query, wide_key, value, g, beta, operands.state, operands.starts,
-        scale=scale, delta=True, dtype=work, bound=hooks.write_bound,
+    out, final = recurrence_mainloop.xla_mainloop(
+        recurrence_mainloop.Tiles(chunk_size), query, wide_key, value, g, beta, operands.state,
+        operands.starts, scale=scale, delta=True, dtype=work, bound=hooks.write_bound,
         coupled=(erase, given['momentum_decay'].astype(work)))
     return recurrence.normed(hooks, out, given, work).astype(dtype), final
 
@@ -53,7 +53,7 @@ def declaration(scale: float, width: int, columns: int, work, reset: bool, bound
 
     axes = {"q": ("time", "key"), "k": ("time", "key"), "v": ("time", "value"), "g": ("time",),
             "beta": ("time",), "p": ("time", "key"), "mu": ("time",)}
-    marked = recurrence_chunk.RESET
+    marked = recurrence_mainloop.RESET
     declared = {**axes, marked: ("time",)} if reset else axes
     ranges = {"g": (-math.inf, 0.0), "mu": (-math.inf, 0.0), **({} if bound is None else {"beta": bound})}
     state = ((width, columns), jnp.dtype(work))

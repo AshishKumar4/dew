@@ -5,8 +5,8 @@ updates and reads, per head over a state `S` `[Dk, Dv]`,
     S' = (I - delta beta k k^T) Gamma S + iota k v^T,    o = S'^T q
 
 (`recurrence.update` is its one-token form). The portable route is the same forms derived from that update
-(`dew.algebra.scan`, run by the template's plain-JAX mainloop, `recurrence_chunk.xla_mainloop`), which issue
-their products through `portable` and read a chunk's memory through `remembered`. Across a sequence's shards,
+(`dew.algebra.scan`, run by the plain-JAX mainloop, `recurrence_mainloop.xla_mainloop`), which issue their
+products through `portable` and read a chunk's memory through `remembered`. Across a sequence's shards,
 `compose(first, second)` joins two spans' transitions `S -> T S + W` (`Span`) associatively, and
 `entering(span, axis)` gives the memory each shard of a sequence enters its span with, their exclusive prefix
 across the mesh axis. Packed documents restart the decays at each document's first position (varlen).
@@ -84,7 +84,7 @@ def exp2(x) -> jax.Array:
 def portable(name: str, left, right):
     """XLA's product, the portable math's issuer: `left @ right` at `state_precision`, a CPU's float32
     products summed in float64 and rounded once in every process (`float64_summed`); the portable math takes
-    its operands in at least float32 (`recurrence_chunk.xla_mainloop`), a `Transposed` one transposed.
+    its operands in at least float32 (`recurrence_mainloop.xla_mainloop`), a `Transposed` one transposed.
     Summed in XLA:CPU's float32 order, its state and readout contractions put the delta rule's final memory
     under aligned keys past check 1's bound from the token recurrence's error on an AVX2 CPU, where no
     blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product."""
