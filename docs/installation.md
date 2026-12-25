@@ -107,13 +107,13 @@ On a machine with an NVIDIA GPU, a run stops with `dew.training.CPUOnlyJax` if J
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post43,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'`.
+Dew requires `jax>=0.12.2.post49,<0.12.3; sys_platform == 'linux' and platform_machine == 'x86_64'`.
 <!-- END JAX requirement -->
 
 Dew runs on its own build of JAX: upstream JAX's main branch plus fixes that Dew's kernels and compile path need and no JAX release has yet. The source is [AshishKumar4/jax](https://github.com/AshishKumar4/jax), and Dew's package index serves `jax`, `jaxlib` and the CUDA and PJRT plugins that the `cuda12` and `cuda13` extras install, all built from it. The index also serves Dew's releases, [Rime](https://rime.dewml.dev) and Dew's builds of Flax, Qwix and tokamax.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post36's on x86_64 and post31's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post36's. jaxlib is Dew's build too, post36's on Linux x86_64 and post31's on every other machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
+Dew's CUDA and PJRT plugins are post49's on x86_64 and post31's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post49's. jaxlib is Dew's build too, post49's on Linux x86_64 and post31's on every other machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 The build is upstream JAX main of 2026-12-09 (`11e69865ff`) on XLA `4816cb7877`. It adds:

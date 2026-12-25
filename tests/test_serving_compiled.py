@@ -253,12 +253,11 @@ def test_a_servers_step_holds_a_prediction_depths_program_once_however_many_dept
 def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_them(admitting, depths):
     """A server over weights loaded on the host, whose runs of like layers its steps scan, and its like
     prediction depths a block drafts through, compiled for an H100: no launch writes one layer's keys or
-    values whole, which each kernel reads in the run's bank at the loop's own counter (Rime's launches apart
-    until row 19991, `_read_by_rime_alone`). By an index fetched from an array each layer's page pool was
-    copied out every step, however few tokens the step drew (row 19928). Nor does the loop over its layers
-    write their cursors or page tables, one for them all, which each layer sliced out and wrote back, or what
-    it reads of them: how many slots each row reads, clamped again for each layer in its kernel's call (row
-    19915)."""
+    values whole, which each kernel reads in the run's bank at the loop's own counter. By an index fetched
+    from an array each layer's page pool was copied out every step, however few tokens the step drew (row
+    19928). Nor does the loop over its layers write their cursors or page tables, one for them all, which
+    each layer sliced out and wrote back, or what it reads of them: how many slots each row reads, clamped
+    again for each layer in its kernel's call (row 19915)."""
     server = loaded_server(depths)
     banks = {leaf.shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
              if leaf_name(path) in ("cached_key", "cached_value")}
@@ -270,39 +269,22 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
     copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
               and each.opcode in ("copy", "dynamic-slice", "fusion")
               for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-              if math.prod(part.dimensions) in layers and not _read_by_rime_alone(each, every)]
+              if math.prod(part.dimensions) in layers]
     assert not copied, copied
     if not depths:  # Each depth keeps a cursor and a table of its own.
-        alike = {shape for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
-                 if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])}
+        prim_names = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number
+        alike = {
+            (f"{'s' if np.issubdtype(leaf.dtype, np.signedinteger) else 'u'}{leaf.dtype.itemsize * 8}", shape)
+            for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
+            if leaf_name(path) in (CURSOR, TABLE) for shape in (leaf.shape, leaf.shape[1:])
+        }
         bodies = {name for each in every if each.opcode == "while" for name in each.called
                   if (trips := hlo.while_trips(each.proto.backend_config)) is not None and trips.steps == 3}
         assert bodies and alike
         written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
                    for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-                   if tuple(part.dimensions) in alike]
+                   if (prim_names[part.element_type].name.lower(), tuple(part.dimensions)) in alike]
         assert not written, written
-
-
-_PASSED_ON = ("async-start", "async-done", "bitcast", "get-tuple-element")
-"""The instructions that hand a value on as it is: its readers through them are its own."""
-
-
-def _read_by_rime_alone(made, every) -> bool:
-    """Row 19991: whether the value `made` makes is read by Rime's launches alone (`__rime$kernel`), through
-    the async start and done that run it and the views of their result. XLA reads a slice of a scan's bank
-    in place for an FFI call (`DynamicSliceFusionRewriterV2`), not yet for Rime's, so each layer's pools are
-    copied into its launch until the fork admits them, which restores this check whole."""
-    roots = {each.computation for each in every if each.name == made.name and each.root}
-    frontier = {made.name} | {each.name for each in every if each.opcode == "async-start"
-                              and roots & set(each.called)}
-    readers, seen = [], set()
-    while frontier:
-        seen |= frontier
-        step = [each for each in every if frontier & set(each.operands) and each.name not in seen]
-        frontier = {each.name for each in step if each.opcode in _PASSED_ON}
-        readers += [each for each in step if each.opcode not in _PASSED_ON]
-    return bool(readers) and all(each.custom_call_target == "__rime$kernel" for each in readers)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

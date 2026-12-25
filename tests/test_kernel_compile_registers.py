@@ -466,7 +466,7 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
     rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16)
     lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
-    with compiling.for_devices(), pytest.raises(compiling.Untuned):
+    with algebra.passes(on=False), compiling.for_devices(), pytest.raises(compiling.Untuned):
         compiling.xla_compiled(lowered, None)
     program, mesh = owned_program(jnp.matmul), Mesh(compile_only_gpus("sm90", 1), ("x",))
     placed = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=NamedSharding(mesh, PartitionSpec()))

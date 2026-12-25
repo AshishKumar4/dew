@@ -121,9 +121,9 @@ def test_a_primal_dense_bf16_xla_fallback_stores_bf16_as_xlas_own_dot_does():
     (`gemm_xla.direct_dtype`, row 12898): its cuBLAS product stores bfloat16, as XLA's own dense dot (Dense's)
     does, no fp32 temporary beside it; a product of one row, an explicit dot algorithm, and a contraction a
     mesh axis splits keep the fp32 product and its one rounding."""
+    from generation_support import CUBLAS
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
-    options = {"xla_gpu_enable_triton_gemm": False}
     x, w = jax.ShapeDtypeStruct((2048, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 2048), jnp.bfloat16)
     one_row = jax.ShapeDtypeStruct((1, 512), jnp.bfloat16)
 
@@ -134,7 +134,7 @@ def test_a_primal_dense_bf16_xla_fallback_stores_bf16_as_xlas_own_dot_does():
         return gemm.gemm_t(a, b, None, out_dtype=jnp.bfloat16)
 
     def stored(fn, *shapes) -> list[str]:
-        return _cublas_dtypes(lowered_for(fn, shapes, "sm90").compile(compiler_options=options))
+        return _cublas_dtypes(lowered_for(fn, shapes, "sm90").compile(compiler_options=CUBLAS))
 
     with generation.chosen(grouped_matmul="xla"):
         assert set(stored(product, x, w)) == {"bf16"}
@@ -148,7 +148,7 @@ def test_a_primal_dense_bf16_xla_fallback_stores_bf16_as_xlas_own_dot_does():
     split = (jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=NamedSharding(mesh, PartitionSpec(None, "tp"))),
              jax.ShapeDtypeStruct(w.shape, w.dtype, sharding=NamedSharding(mesh, PartitionSpec("tp", None))))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"), jax.set_mesh(mesh):
-        compiled = jax.jit(product).lower(*split).compile(compiler_options=options)
+        compiled = jax.jit(product).lower(*split).compile(compiler_options=CUBLAS)
     assert set(_cublas_dtypes(compiled)) == {"f32"}
     # Two rows an explicit data axis splits: each device's product is one row's, a vector's, kept wide.
     rows = Mesh(devices, ("data",), axis_types=(AxisType.Explicit,))

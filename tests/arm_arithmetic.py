@@ -17,6 +17,7 @@ from jax.extend import core as jcore
 from jax.extend.core import primitives
 
 from dew.nn import programs
+from dew.nn.kernels.options import RIME_REWRITER_PASS
 from dew.nn.precision import FP32_SUMS
 
 
@@ -205,8 +206,8 @@ def summed_as_run():
 
 
 AS_WRITTEN = {"cpu": "algsimp,constant_folding,reduction-splitter,multi_output_fusion",
-              "gpu": "algsimp,constant_folding,multi_output_fusion,horizontal-loop-fusion,"
-                     "horizontal-input-fusion",
+              "gpu": f"algsimp,constant_folding,multi_output_fusion,horizontal-loop-fusion,"
+                     f"horizontal-input-fusion,{RIME_REWRITER_PASS}",
               "tpu": "algsimp,constant_folding,multi_output_fusion"}
 """XLA's passes a reference's twin compiles without (`as_written`), by backend: its algebraic simplifier,
 which divides by a constant through its rounded reciprocal; its constant folding,
