@@ -191,14 +191,17 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
 
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
-def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders_alone(target, admitting):
+@pytest.mark.parametrize("scan", ["plain", "scanned"])
+def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders_alone(
+        target, admitting, scan):
     """A server over weights loaded on the host, of more rows than XLA's product takes (16), its step compiled
-    for a GPU, no scan named: nothing in it writes a matrix of its weights, which each kernel reads where it
-    lies. Its layers scanned by default, every such step, and every one that admits a prompt, copied each of
-    them out of its stack first, for the Rime kernels that read them there (row 19991). A step of fewer rows
-    on an H100 still turns two a layer (row 20007). A looped decoder's layers, which each pass of its block
-    scans, are stacked once, as it loads, and its prediction depths, which none does, lie apart."""
+    for a GPU, its layers apart or scanned: nothing in it writes a matrix of its weights, which each kernel
+    reads where it lies. Scanned, every such step, and every one that admits a prompt, copied each of them out
+    of its stack first, for the Rime kernels that read them there (row 19991). A step of fewer rows on an H100
+    still turns two a layer (row 20007). A looped decoder's layers, which each pass of its block scans, are
+    stacked once, as it loads, and its prediction depths, which none does, lie apart."""
     from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
 
     decoder = wide_decoder(num_layers=3, max_seq_len=1024)
     loaded = jax.tree.map(lambda leaf: np.asarray(leaf.astype(jnp.bfloat16)), initialized(decoder))
@@ -206,11 +209,13 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
     held = TextGeneration(looped, jax.device_get(initialized(looped, jnp.ones((1, 4), jnp.int32))),
                           sampling=GREEDY).placed
     assert "stages" in held["params"] and not stacks_depths(held, 2)
-    server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=32, capacity=1024)
+    with generation.chosen(layer_scan=scan):
+        server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=32, capacity=1024)
+        step = step_compiled(server, target, admitting=admitting)
     matrices = {leaf.shape[-2:] for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)
                 if leaf_name(path) == "kernel"}
-    assert matrices
-    (module,) = hlo.compiled_modules(step_compiled(server, target, admitting=admitting))
+    assert matrices and ("stages" in server.variables["params"]) == (scan == "scanned")
+    (module,) = hlo.compiled_modules(step)
     every = list(hlo.instructions(module))
     fused = {name for each in every if each.opcode == "fusion" for name in each.called}
     copied = [(each.name, tuple(part.dimensions)) for each in every if each.computation not in fused
