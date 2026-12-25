@@ -6,7 +6,7 @@ source's expert banks and a ModelOpt source's W4A16_NVFP4 Linears."""
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -111,18 +111,19 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
-def refuse_unrounded(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization,
-                     dtype: DTypeLike) -> None:
-    """Refuse a load serving any of `tensors`' 4-bit weights packed (`packed_banks`: those its format reads
-    as NVFP4, `SourceQuantization.as_nvfp4`) that computes in another `dtype` than bfloat16: every packed
-    product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products alike), which a
-    load computing in float32 would not, an input its layer quantizes (W4A4's) rounding twice besides; a
-    load packing none computes as it asks. Read off `tensors`' headers at a load's admission, before any of
-    its weights is fetched (`Pretrained.load`, row 19905), or at its translation off the tensors a source
-    stating no headers (PyTorch pickles alone) read."""
-    if np.dtype(dtype) == np.dtype(jnp.bfloat16):
+def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
+                     quantization: SourceQuantization, dtype: DTypeLike) -> None:
+    """Refuse a load serving any of its `tensors()`' 4-bit weights packed (`packed_banks`: those its format
+    reads as NVFP4, `SourceQuantization.as_nvfp4`) that computes in another `dtype` than bfloat16: every
+    packed product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products alike),
+    which a load computing in float32 would not, an input its layer quantizes (W4A4's) rounding twice
+    besides; a load packing none computes as it asks. A bfloat16 load reads no tensor (row 20186). Read off
+    the headers at a load's admission, before any of its weights is fetched (`Pretrained.load`, row 19905;
+    None where its source states none), or at its translation off the tensors a source stating no headers
+    (PyTorch pickles alone) read."""
+    if np.dtype(dtype) == np.dtype(jnp.bfloat16) or (held := tensors()) is None:
         return
-    if any(not isinstance(quantization.as_nvfp4(tensors, name), str) for name in quantization.names(tensors)):
+    if any(not isinstance(quantization.as_nvfp4(held, name), str) for name in quantization.names(held)):
         raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
                          f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
 

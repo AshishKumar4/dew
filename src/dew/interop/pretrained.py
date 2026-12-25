@@ -1325,8 +1325,7 @@ class _Options:
             if codec is None:
                 raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; "
                                  "this source states no quantization")
-            if (held := headers()) is not None:
-                quantized_loads.refuse_unrounded(held, codec, self.dtype)
+            quantized_loads.refuse_unrounded(headers, codec, self.dtype)
 
 
 class RecordedBundle(NamedTuple):
@@ -2254,7 +2253,7 @@ def _translated(config: Mapping[str, object],
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         from dew.interop.quantized_weights import source_aliases
 
-        quantized_loads.refuse_unrounded(tensors, codec, options.dtype)
+        quantized_loads.refuse_unrounded(lambda: tensors, codec, options.dtype)
         packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
         # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
