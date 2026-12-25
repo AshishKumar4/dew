@@ -482,7 +482,10 @@ def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
     plan = _rime.codegen_plan_gemm_launch(target_sm, a.shape[0], a.shape[1], b.shape[1], kind="tgmm",
                                           dtype=_dtype_tag(a.dtype), output_dtype="f32",
                                           gather_mode=gather_mode, groups=groups, allow_split_k=True)
-    return int(plan["splits"])
+    # The binding's plan states its splits as its planner's u32 (its stub types the dict's values `object`).
+    splits = plan["splits"]
+    assert isinstance(splits, int), plan
+    return splits
 
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,

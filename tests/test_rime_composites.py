@@ -1693,7 +1693,7 @@ def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_o
     bounds = np.concatenate([[0], np.cumsum(sizes)])
     wide = (np.asarray(x, np.float64), np.asarray(cotangent, np.float64))
     want = np.stack([np.asarray(jnp.asarray(wide[0][lo:hi].T @ wide[1][lo:hi], jnp.bfloat16), np.float32)
-                     for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)])
+                     for lo, hi in itertools.pairwise(bounds)])
     assert_rows_near(got.reshape(-1, got.shape[-1]), want.reshape(-1, want.shape[-1]),
                      "a narrow kernel gradient's parts", scaled=1e-2)
 

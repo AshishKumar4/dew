@@ -112,7 +112,6 @@ __all__ = [
     "gemm",
     "grouped_gmm",
     "grouped_tgmm",
-    "tgmm_parts",
     "initial_gradients",
     "linear_ce",
     "linear_ce_merge",
@@ -136,5 +135,6 @@ __all__ = [
     "splitk_gemv",
     "swiglu",
     "syrk",
+    "tgmm_parts",
     "top_k_mask",
 ]
