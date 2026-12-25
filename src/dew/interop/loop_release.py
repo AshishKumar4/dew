@@ -20,6 +20,7 @@ lane, or any other field of the loop its later passes compute by.
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -91,10 +92,6 @@ def section(model) -> Mapping[str, object]:
     return _stated(model)
 
 
-type _Reader[T] = Callable[[object, str], T]
-"""A reading of a section's value as its field's type, the field named in its refusal (`_records`')."""
-
-
 @dataclasses.dataclass(frozen=True)
 class _Field:
     """One field a section states (`SECTION`): its `name`, the model's value of it the writer states
@@ -103,12 +100,17 @@ class _Field:
 
     name: str
     of: Callable[[nn.Module], int | float | bool | str]
-    read: _Reader[int | float | bool | str]
+    read: Callable[[object, str], int | float | bool | str]
 
 
-def _choice(options: tuple[str, ...]) -> _Reader[str]:
-    """The reading of a field naming one of `options` (`_one_of`)."""
-    return lambda value, name: _one_of(_records.text(value, name), options, name)
+def _chosen(value: object, name: str, *, options: tuple[str, ...]) -> str:
+    """A section's `value` of the field `name`, one of `options` (`_one_of`)."""
+    return _one_of(_records.text(value, name), options, name)
+
+
+def _choice(options: tuple[str, ...]) -> functools.partial[str]:
+    """The reading of a field naming one of `options` (`_chosen`)."""
+    return functools.partial(_chosen, options=options)
 
 
 _SECTION_FIELDS = (
