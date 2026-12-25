@@ -376,14 +376,20 @@ def _rime_launch(case: GroupedCase, plan: Callable) -> tuple[Callable, tuple]:
     if plan is _rime_composites.grouped_tgmm:
         tables = args[4] if len(args) > 4 else None
         steps = None if tables is None else tables[1]
+        # A bf16 or f16 gradient whose FP32 sums Rime's plan splits into parts takes them as FP32, which Rime
+        # adds up alone, and rounds them once after (`tgmm_parts`).
+        mode = 'none' if steps is None else 'gathered_steps'
+        narrow = jnp.dtype(out_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+        summed = narrow and _rime_composites.tgmm_parts(rows_dispatch.target_sm(), tokens, other,
+                                                       args[2].shape[0], gather_mode=mode) > 1
 
         def gradient(tokens, cotangent, sizes, steps):
             # Each step's row of the cotangent as XLA's gathers read it (`gather_rows`: a slot table's
             # entries are slots, its rows their quotients).
             gathered = () if steps is None else (jnp.asarray(gather_rows(steps), jnp.int32),)
-            return as_stated(plan(tokens, cotangent, group_offsets(sizes), *gathered,
-                                  gather_mode='gathered_steps' if gathered else 'none',
-                                  output_dtype=out_dtype))
+            made = plan(tokens, cotangent, group_offsets(sizes), *gathered, gather_mode=mode,
+                        output_dtype=jnp.float32 if summed else out_dtype)
+            return as_stated(made.astype(out_dtype))
 
         return gradient, (tokens, other, args[2], steps)
     first, gather, scatter = (*args[6:9], None, None, None)[:3]

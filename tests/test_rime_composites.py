@@ -1664,6 +1664,42 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
 
 @COMPILES_ON_CPU
 @NATIVE_RIME
+def test_a_narrow_kernel_gradient_in_parts_takes_its_fp32_sums_and_rounds_them_once():
+    """A bf16 kernel gradient of few output tiles (`gemm.gemm_t`: two groups of 512 rows, 128 by 64 features),
+    named on Rime's GEMMs (a B300 compile-only): Rime's plan of its FP32 sums splits their rows into parts
+    (`composites.tgmm_parts`), which Rime adds up in FP32 alone, so its `rime.grouped_tgmm` returns them FP32,
+    rounded to bf16 once after, and its value is the product's of each group's rows rounded once."""
+    from dew._rime import composites
+    from dew.nn.kernels import gemm, generation
+
+    sizes = np.asarray([200, 312], np.int32)
+
+    def gradient(x, cotangent):
+        return gemm.gemm_t(x, cotangent, jnp.asarray(sizes), out_dtype=jnp.bfloat16)
+
+    specs = (jax.ShapeDtypeStruct((512, 128), jnp.bfloat16), jax.ShapeDtypeStruct((512, 64), jnp.bfloat16))
+    assert composites.tgmm_parts("sm103", *specs, len(sizes), gather_mode="none") > 1
+    named = (generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"))
+    with named[0], jax.default_device(generation.compile_only_gpus("sm103")[0]), named[1]:
+        lowered = jax.jit(gradient).lower(*specs)
+    made = [element for call in kernel_calls(lowered) if call.name.split("__")[0] == "grouped_tgmm"
+            for _, element in call.signature[1]]
+    assert made == ["f32"], kernel_calls(lowered)
+
+    rng = np.random.default_rng(20063)
+    x, cotangent = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="rime"):
+        got = np.asarray(jax.jit(gradient)(x, cotangent), np.float32)
+    bounds = np.concatenate([[0], np.cumsum(sizes)])
+    wide = (np.asarray(x, np.float64), np.asarray(cotangent, np.float64))
+    want = np.stack([np.asarray(jnp.asarray(wide[0][lo:hi].T @ wide[1][lo:hi], jnp.bfloat16), np.float32)
+                     for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)])
+    assert_rows_near(got.reshape(-1, got.shape[-1]), want.reshape(-1, want.shape[-1]),
+                     "a narrow kernel gradient's parts", scaled=1e-2)
+
+
+@COMPILES_ON_CPU
+@NATIVE_RIME
 def test_a_combined_grouped_products_reverse_reads_its_slots_tokens_on_rimes_gemms():
     """A grouped product whose rows a mixture's combine weighs and sums into their tokens
     (`combined.Combined`, an expert MLP's down projection), named on Rime's GEMMs: its reverse reads each

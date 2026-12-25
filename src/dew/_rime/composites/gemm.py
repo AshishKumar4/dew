@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import rime as _rime
 from jax import lax
 
 from .common import (
@@ -472,6 +473,16 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
         steps = x.astype(jnp.float32).reshape(rows // 128, 128, columns)
         return (steps * scales.astype(jnp.float32)[:, None, :]).reshape(rows, columns)
     return _dequantize_gemm_operand(x, scales, scale_mode).T
+
+
+def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
+    """The parts Rime's plan of `grouped_tgmm`'s FP32 sums of `a` (`[M, N]`) and `b` (`[M, K]`) over `groups`
+    groups splits their rows into at `target_sm` (`codegen_plan_gemm_launch`): Rime adds a gradient's parts up
+    in FP32 alone, so a bf16 or f16 output of several takes its sums as FP32 and rounds them once after."""
+    plan = _rime.codegen_plan_gemm_launch(target_sm, a.shape[0], a.shape[1], b.shape[1], kind="tgmm",
+                                          dtype=_dtype_tag(a.dtype), output_dtype="f32",
+                                          gather_mode=gather_mode, groups=groups, allow_split_k=True)
+    return int(plan["splits"])
 
 
 def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
