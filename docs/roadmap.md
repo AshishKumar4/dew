@@ -52,7 +52,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551]
-- P0 findings. [16816, 16817]
+- P0 findings. [16816, 16817, 20131]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]
 - P1 findings. [19525]
@@ -70,8 +70,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
-- P0 findings. [16709]
-- Serving and RL measured where users run them. [5315, 5568, 20108, 20125]
+- P0 findings. [16709, 20132]
+- Serving and RL measured where users run them. [5315, 5568, 20108, 20125, 20137]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
