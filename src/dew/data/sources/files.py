@@ -16,6 +16,7 @@ import posixpath
 import re
 import threading
 import uuid
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1551,6 +1552,12 @@ class _HeldTables:
                 self._bytes -= dropped.bytes
             return self._held.get(key, opened)
 
+    def dropped(self, number: int) -> None:
+        """Its tables of the read numbered `number` dropped: the read has ended (`_ArrowRecords`)."""
+        with self._lock:
+            for key in [key for key in self._held if key[0] == number]:
+                self._bytes -= self._held.pop(key).bytes
+
 
 _TABLES = _HeldTables()
 """This process's decoded tables (`_HeldTables`), one budget over every source it reads by index."""
@@ -1575,8 +1582,9 @@ class _ArrowRecords:
         self.source = source
         self.ranges = Ranges(tuple(int(rows) for rows in source._pieces.rows))
         # Its pieces' tables held by this number in each process reading it (`_HeldTables`): one no other
-        # read takes, in the process that made it or in a worker it is handed to.
+        # read takes, in the process that made it or in a worker it is handed to; dropped as it ends.
         self.number = int(uuid.uuid4())
+        weakref.finalize(self, _TABLES.dropped, self.number)
 
     def __len__(self) -> int:
         return len(self.ranges)

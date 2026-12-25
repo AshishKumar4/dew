@@ -1176,6 +1176,8 @@ class _Build:
     spans: dict[tuple[tuple[int, ...], int, TokenSplit, int], list[tuple[int, int, int]]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
+    tables: int = 0
+    """Each reading process's bytes of decoded tables (`concurrent.TABLES`), as its reader shares them out."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
     """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
     reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
@@ -2026,8 +2028,7 @@ class _Build:
                 pygrain.MultiprocessingOptions(
                     num_workers=stage.count, per_worker_buffer_size=stage.buffer
                 ),
-                worker_init_fn=functools.partial(started_worker, tables=self.loading.tables_share(
-                    stage.count if self.pool is None else self.pool.count)),
+                worker_init_fn=functools.partial(started_worker, tables=self.tables),
             )
         elif isinstance(stage, Native):
             # A Grain step reads cache fills through an iterator that owns them (`_Filled`).
@@ -2362,11 +2363,10 @@ class _Build:
         reader that wraps this stream."""
         stages = [(at, pipeline.stages[at]) for at in after]
         if self.pool is None and _at(pipeline.stages, Workers) is None:
-            # Read in workers of the loading's own, or in this process with its whole share of tables.
             if self.loading.workers:
                 stages.append((len(pipeline.stages), Workers(self.loading.worker_count, self.loading.ahead)))
             else:
-                hold_tables(self.loading.tables_share(1))
+                hold_tables(self.tables)
         for at, stage in stages:
             # A pooled read's workers read before its batch (`pooled`).
             if not isinstance(stage, MapBatch) and not (isinstance(stage, Workers) and self.pool is not None):
