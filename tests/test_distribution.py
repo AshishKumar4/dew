@@ -59,8 +59,10 @@ def start(*arguments: str, devices: int) -> subprocess.Popen:
     CPU devices, or on a GPU run that many GPUs of the machine's own."""
     import jax
 
+    from dew._devices import is_gpu
+
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
-    if jax.default_backend() == "gpu":
+    if is_gpu(jax.default_backend()):
         placement = ["--devices-per-process", str(devices)]
     else:
         env["JAX_PLATFORMS"] = "cpu"
@@ -95,7 +97,9 @@ def launches() -> ThreadPoolExecutor:
     launches share the machine's GPUs."""
     import jax
 
-    return ThreadPoolExecutor(1 if jax.default_backend() == "gpu" else None, thread_name_prefix="launch")
+    from dew._devices import is_gpu
+
+    return ThreadPoolExecutor(1 if is_gpu(jax.default_backend()) else None, thread_name_prefix="launch")
 
 
 def begun(tmp_path: Path, mesh: dict, processes: int, devices: int = 8, *, draws: range = range(0),
