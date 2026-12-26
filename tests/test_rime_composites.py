@@ -666,7 +666,7 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
     sides = [(jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32), ("rows", depth_blocks(span))),
              (jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32), ("depth",))]
     program = hooks.program(lambda tile, inv, scale: tile * inv * scale, 1, sides, ("rows", "depth"),
-                            jnp.bfloat16, (jnp.bfloat16,))
+                            jnp.bfloat16, (jnp.bfloat16,)).text
 
     def project(x, inv_rms, weight, w):
         return composites.gemm(x, w, inv_rms, weight, prologue_a=program, output_dtype=jnp.float32)
@@ -792,7 +792,7 @@ def test_an_element_program_rounds_each_narrow_operation_as_xla_does():
     side = rng.standard_normal((rows, cols)).astype(np.float32)
     tile = jax.ShapeDtypeStruct(hooks.TILE, jnp.float32)
     program = hooks.program(epilogue, 1, [(tile, ("rows", "columns"))], ("rows", "columns"), jnp.float32,
-                            (jnp.float32,))
+                            (jnp.float32,)).text
     (got,) = hooks.apply(program, [jnp.asarray(acc)], [jnp.asarray(side)], rows=jnp.arange(rows)[:, None],
                          cols=jnp.arange(cols)[None, :])
     narrow = acc.astype(jnp.bfloat16).astype(np.float32)
@@ -821,8 +821,8 @@ def test_an_epilogue_reads_each_entry_of_a_side_held_whole_where_it_lies():
              jax.ShapeDtypeStruct((hooks.TILE[0], 1), jnp.float32), jax.ShapeDtypeStruct((), jnp.float32))
     tiles = [((each,) * count, axes) for each, axes in zip(entry, held, strict=True)]
     program = hooks.program(epilogue, 1, tiles, ("rows", "columns"), jnp.float32, (jnp.float32,))
-    sides = hooks.side_operands([jnp.asarray(each) for each in (tables, weights, shifts)], held)
-    (got,) = hooks.apply(program, [jnp.asarray(acc)], sides, rows=jnp.arange(rows)[:, None],
+    sides = program.operands([jnp.asarray(each) for each in (tables, weights, shifts)], held)
+    (got,) = hooks.apply(program.text, [jnp.asarray(acc)], sides, rows=jnp.arange(rows)[:, None],
                          cols=jnp.arange(cols)[None, :])
     want = acc
     for table, weight, shift in zip(tables, weights, shifts, strict=True):
@@ -832,7 +832,7 @@ def test_an_epilogue_reads_each_entry_of_a_side_held_whole_where_it_lies():
 
 def test_an_element_program_declares_only_the_sides_its_hook_reads():
     """A hook need not read every side its call holds (a distillation's cotangent whose term folds away at a
-    temperature): its element program declares only the sides it reads (`hooks.sides_read`), which its
+    temperature): its element program declares only the sides it reads (`hooks.Program.operands`), which its
     launch passes in order, so its value at each element (`hooks.apply`) is the hook's of those."""
     from dew._rime import hooks
 
@@ -846,9 +846,9 @@ def test_an_element_program_declares_only_the_sides_its_hook_reads():
     bias = rng.standard_normal((cols,)).astype(np.float32)
     column = jax.ShapeDtypeStruct((hooks.TILE[1],), jnp.float32)
     sides = [(column, ("columns",))] * 2
-    assert hooks.sides_read(epilogue, 1, sides, jnp.float32) == (False, True)
     program = hooks.program(epilogue, 1, sides, ("rows", "columns"), jnp.float32, (jnp.float32,))
-    (got,) = hooks.apply(program, [jnp.asarray(acc)], [jnp.asarray(bias)], rows=jnp.arange(rows)[:, None],
+    operands = program.operands((jnp.zeros_like(bias), jnp.asarray(bias)), (("columns",),) * 2)
+    (got,) = hooks.apply(program.text, [jnp.asarray(acc)], operands, rows=jnp.arange(rows)[:, None],
                          cols=jnp.arange(cols)[None, :])
     np.testing.assert_array_equal(np.asarray(got), acc + bias)
 

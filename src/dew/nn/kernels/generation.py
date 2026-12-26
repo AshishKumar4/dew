@@ -32,6 +32,7 @@ from dew.nn.kernels.targets import (
     GpuTarget,
     architecture,
     capability,
+    register_bundles,
     shared_budget,
     sku_target,
     tpu,
@@ -762,15 +763,16 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
     itself (multiprocessors, shared memory, clocks and L2, `runtime_facts`), or, within `assumed`, the
     assumed part's; else a named part's, by generation ('sm90'), device kind ('NVIDIA H100 80GB HBM3') or
     alias ('a100'). Raises `ValueError` for a call placed on no GPU and for a part Dew knows nothing of."""
-    from dew.nn.kernels.templates import bundles
-
     if part is None and assumption() is None and not is_gpu((placed := placed_device()).platform):
         raise ValueError(f"the device a call is placed on is a {placed.platform}, not a GPU; "
                          f"name a part to read its facts")
     target = gpu_target(part)
     if capability(target.generation) is None:
         raise ValueError(f"Dew knows no GPU named {part!r}")
-    resources = target.architecture.multiprocessor
+    device = target.architecture
+    resources = device.multiprocessor
+    # A launch with no accumulator scope keeps its sums in registers.
+    bundles = next((names for issuer in device.issuers if (names := register_bundles(device, issuer))), ())
     return GpuFacts(
         part=target.device_kind, generation=target.generation, capability=capability(target.generation),
         multiprocessors=target.multiprocessors, clock_hz=target.clock_hz,
@@ -781,8 +783,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
         dense_peaks=MappingProxyType(dict(target.peaks)),
-        instruction_families=target.architecture.issuers,
-        bundles=tuple(bundle.name for bundle in bundles.layouts(target.generation, 'bfloat16')))
+        instruction_families=device.issuers, bundles=bundles)
 
 
 @functools.lru_cache(maxsize=64)

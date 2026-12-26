@@ -30,7 +30,8 @@ def _widened(*, grouped: bool) -> str:
     from dew._rime import hooks as rime_hooks
 
     del grouped
-    return rime_hooks.program(lambda code: code, 1, [], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,))
+    return rime_hooks.program(lambda code: code, 1, [], ('rows', 'depth'), jnp.float32,
+                              (jnp.bfloat16,)).text
 
 
 FP8_READ = gemm_words.RimeRead(None, _widened)

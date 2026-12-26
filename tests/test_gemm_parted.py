@@ -11,7 +11,7 @@ from generation_support import INTERPRETS
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, tuning
-from dew.nn.kernels.templates.gemm.hooks import Parted, held_tiles
+from dew.nn.kernels.templates.gemm.hooks import Parted
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import held_bytes
 
@@ -119,7 +119,7 @@ def test_sixteen_streams_summed_into_a_product_hold_check_1():
 
 
 def test_eight_ranges_summed_each_read_at_its_first_use_hold_three_tiles():
-    """`hooks.held_tiles`, `programs.held_bytes` of a prologue's tiles with its side tiles read at their first
+    """`programs.held_bytes` of a prologue's tiles with its side tiles read at their first
     use (`delayed`): eight ranges summed hold three tiles at once (the sum so far, the next range and its
     widened value), where read from the start all eight are held beside the first one widened; a prologue
     returning a side tile as it is (one range of two) holds that one, loaded as its output is read."""
@@ -130,7 +130,8 @@ def test_eight_ranges_summed_each_read_at_its_first_use_hold_three_tiles():
         return int(var.aval.shape == tiles[0].shape)
 
     late = held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:], weight=tiled)
-    assert (held_tiles(stream_sum, tiles), late, held_bytes(jaxpr, jaxpr.eqns, weight=tiled)) == (3, 3, 9)
-    assert held_tiles(lambda first, side: side, tiles[:2]) == 1
+    assert (late, held_bytes(jaxpr, jaxpr.eqns, weight=tiled)) == (3, 9)
+    direct = jax.make_jaxpr(lambda first, side: side)(*tiles[:2]).jaxpr
+    assert held_bytes(direct, direct.eqns, delayed=direct.invars[1:], weight=tiled) == 1
 
 

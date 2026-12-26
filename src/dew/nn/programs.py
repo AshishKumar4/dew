@@ -523,7 +523,7 @@ def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: C
     it runs. `delayed`, inputs made where first read (a launch's tile loaded at its first use): each held
     from its first reader's equation, counted in that equation's peak; one no
     equation reads held where the outputs are read if it is one of them (returned as it is), else never.
-    `weight`, each value's size in place of its bytes (a count of a prologue's tiles, `hooks.held_tiles`)."""
+    `weight`, each value's size in place of its bytes (a count of a prologue's tiles)."""
     last: dict[jcore.Var, int] = {}
     first: dict[jcore.Var, int] = {}
     for at, equation in enumerate(eqns):

@@ -242,7 +242,7 @@ def gated_program(activation, out_dtype) -> str | ValueError:
         return activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
 
     try:
-        return hooks.program(hidden, 2, (), ("rows", "columns"), jnp.float32, (dtype,))
+        return hooks.program(hidden, 2, (), ("rows", "columns"), jnp.float32, (dtype,)).text
     except hooks.Untranslatable as untranslatable:
         return untranslatable
 

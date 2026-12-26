@@ -14,7 +14,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew import _cache, _records
-from dew.nn.kernels import launches
+from dew.nn.kernels import launches, targets
 from dew.nn.kernels.templates import fed, issuer, mosaic, product, resources, ring_family, rings, swizzling
 
 WAIT_MOST = 7
@@ -53,7 +53,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     Mosaic GPU's interpreter (jax 0.11.2) takes no register operand to a warpgroup MMA: interpreted, such
     a product is the sum its instructions would compute (`product.stepped_sum`)."""
 
-    name = "wgmma"
+    name = targets.WGMMA
     takes_tf32 = True
     fp8_formats = (jnp.dtype(jnp.float8_e4m3fn), jnp.dtype(jnp.float8_e5m2))
     rows = 64
@@ -313,7 +313,7 @@ class WgmmaFed(fed.ConsumerFed, Wgmma):
     at its program's entry registers, the layout a tile whose consumers need more than a producer leaves
     them takes."""
 
-    name = "wgmma.fed"
+    name = targets.WGMMA_FED
 
 
 FED = WgmmaFed()

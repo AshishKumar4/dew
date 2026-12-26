@@ -120,7 +120,7 @@ from dew.nn.kernels.templates.product import (
 )
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
-from dew.nn.sharding import launched_whole, varying_like
+from dew.nn.sharding import launched_whole, placed_zeros, varying_like
 
 _UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar('gemm_unbuilt', default=False))
@@ -366,7 +366,6 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     prologue, prologue_axes, epilogue, epilogue_axes = (call.prologue, call.prologue_axes, call.epilogue,
                                                         call.epilogue_axes)
     dtypes, several, compute, plain = call.dtypes, call.several, call.compute, call.plain
-    transpose_rhs = plain['transpose_rhs']
     (tokens, own_rhs, group_sizes, prologue_arrays, epilogue_arrays, own_paired, first, gather, scatter,
      applied, own_beside, gathered) = operands
     # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
@@ -384,11 +383,10 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     places = (1, *range(after, after + len(matrices) - 1))
     # An output no reverse pass reaches has no cotangent (None: `Realization.zero_cotangents`).
     cotangents = cotangent if several else (cotangent,)
-    acc_shape = ((tokens if gather is None else gather).shape[0], rhs.shape[1 if transpose_rhs else 2])
     rows_of = None if gather is None else gather_rows(gather)  # each row's token, as XLA's gathers read it
     d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), matrices, group_sizes, prologue,
                                              prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
-                                             epilogue_axes, cotangents, dtypes, compute, acc_shape,
+                                             epilogue_axes, cotangents, dtypes, compute, rows_of,
                                              {**options, 'gather': gather},
                                              dict(zip(call.named, saved, strict=True)), scatter=scatter)
     # Each accumulator's cotangent meets the forward's rounded operands as the portable program's
@@ -434,7 +432,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     active_wanted = tuple(i for i, p in enumerate(places) if p in wanted and d_products[i] is not None)
     by_index = _gradients_together(multiplied, active_wanted, (d_products, matrices, given), group_sizes,
                                    compute, unnarrowed, tabled) or {}
-    gradients = [None if p not in wanted else jnp.zeros(own.shape, own.dtype) if dp is None
+    gradients = [None if p not in wanted else jnp.zeros_like(own) if dp is None
                  else by_index[i] if i in by_index else as_given(_kernel_gradient(
                      multiplied[0], dp, m, group_sizes, *multiplied[1:], compute, w, tabled), own)
                  for i, (p, dp, m, own, w) in enumerate(zip(places, d_products, matrices, given, unnarrowed,
@@ -881,7 +879,7 @@ def _nvfp4_read(*, grouped: bool) -> str:
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(NVFP4_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e4m3fn)
     return rime_hooks.program(read, 1, [(tile, axes)], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
-                              unsigned=(0,))
+                              unsigned=(0,)).text
 
 
 def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.Array, read: RimeRead,
@@ -933,7 +931,7 @@ def _mxfp8_read(*, grouped: bool) -> str:
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(MXFP8_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.uint8)
     return rime_hooks.program(lambda code, scale: code * bits.e8m0_decoded(scale), 1, [(tile, axes)],
-                              ('rows', 'depth'), jnp.float32, (jnp.bfloat16,))
+                              ('rows', 'depth'), jnp.float32, (jnp.bfloat16,)).text
 
 
 MXFP8_READ = RimeRead(None, _mxfp8_read)
@@ -1143,7 +1141,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         d_rows = wide_transpose(cotangent, matrices[0] if dense else matrices, None if dense else sizes,
                                 interpret_on_cpu=interpret)
         if gather is not None:
-            d_rows = jnp.zeros(rows.shape, d_rows.dtype).at[gather].add(d_rows)
+            d_rows = jnp.zeros_like(rows, dtype=d_rows.dtype).at[gather].add(d_rows)
         leaves = (d_rows.astype(rows.dtype), zero_from_primal(words), zero_from_primal(scales),
                   zero_from_primal(sizes), *(() if gather is None else (zero_from_primal(gather),)),
                   *(() if first is None else (zero_from_primal(first),)))
@@ -1281,26 +1279,27 @@ def _summed_on(route: generation.Route, program: str | None, read: Callable) -> 
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
-                    out_forms: tuple | None) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
+                    out_forms: tuple | None, shape: tuple[int, int]
+                    ) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
     (`grouped_matmul.epilogue_program`), beside the sides of a launch's that its launch passes (those the
-    epilogue reads, `grouped_matmul.read_sides`); None and no sides where it has none, or where Rime's
+    epilogue reads, `rime_hooks.Program.operands`); None and no sides where it has none, or where Rime's
     programs do not say it (a formed output, a next product's quantized rows, `quantized.QuantizedRows`),
     and then why: its selector's `STEP_SCALED_SUMS` route stores the launch's fp32 sums, and XLA takes the
     epilogue on them (`_finished`)."""
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import grouped_matmul
 
-    if epilogue is None:
-        return *NO_PROGRAM, None
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
                   out_forms=out_forms)
     try:
-        program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
+        program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0], shape)
     except rime_hooks.Untranslatable as untranslatable:
         return *NO_PROGRAM, str(untranslatable)
-    return program, functools.partial(grouped_matmul.read_sides, hooks, 'epilogue', dtype=jnp.float32), None
+    if program is None:
+        return *NO_PROGRAM, None
+    return program.text, functools.partial(program.operands, axes_of=axes), None
 
 
 def _scaled_stored(program: str | None, epilogue: Callable | None, dtypes: tuple) -> jnp.dtype:
@@ -1358,7 +1357,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     # Its outputs' forms, refused as every route's where no several outputs state them (`forms_of`).
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
+    shape = (lhs.shape[0], kernel.shape[1])
+    program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms, shape)
     per = kernel.shape[1] // column_scales.shape[-1]
 
     def launched(program, read):
@@ -1613,7 +1613,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         sides = tiles
         axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
     out_forms = quantized.forms_of(forms, dtypes) or None
-    program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
+    shape = (rows[0], matrices.codes.shape[-2])
+    program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
     mode = _scale_mode(lhs.codes)
 
     def launched(lhs, matrices, program, read):
@@ -1724,7 +1725,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
-          stages: tuple[generation.Choice, ...] = (), derived: bool = False):
+          stages: tuple[generation.Choice, ...] = (), derived: bool = False, bound=None):
     """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
     recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's exact
     sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads (`_grouped`); `gather`,
@@ -1753,7 +1754,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # A paired call, or matrices side by side, its products apart, each through the launch that takes it
         # (`_apart`); a call Rime's GEMMs take their launch; every other XLA's program.
         launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
-                                         stages=stages, derived=derived)
+                                         stages=stages, derived=derived, bound=bound)
         if launch is grouped_matmul.APART:
             return _apart(lhs, (rhs, *(() if paired is None else (paired,)), *beside), group_sizes,
                           prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
@@ -1775,8 +1776,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         from dew.nn.kernels.projections import rows_split
 
         split = rows_split(lhs)
-        if split is None or not _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
-                                            first):
+        if split is None:
+            return None
+        programs = _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first)
+        if programs is None:
             return None
         count = len(prologue_arrays)
 
@@ -1784,12 +1787,13 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
                          rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-                         dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived)
+                         dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived,
+                         bound=programs)
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
                            (*prologue_axes, *epilogue_axes), dense=dense, extra=(first,))
 
-    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first) -> bool:
+    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first):
         # Whether Rime's GEMMs take a device's call: its rows a device's share, every operand abstract.
         from dew.nn.kernels.projections import device_rows as rows_held
 
@@ -1810,12 +1814,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
             first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
         case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
-        try:
-            with _cache.trial():
-                return grouped_matmul._chosen(case, selected=None).kernel == grouped_matmul.RIME.name
-        except selection.KernelRefused:
-            # A device's call no kernel takes as asked: the whole call raises it as it is.
-            return False
+        return grouped_matmul.row_programs(case, lhs.shape[0])
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):
@@ -1886,7 +1885,7 @@ def _worked(d_accs: tuple, narrow: tuple, compute) -> tuple[tuple, tuple]:
 
 
 def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
-                epilogue_arrays, epilogue_axes, cotangents: tuple, dtypes: tuple, compute, acc_shape: tuple,
+                epilogue_arrays, epilogue_axes, cotangents: tuple, dtypes: tuple, compute, gathered_rows,
                 plain: dict, saved: dict | None = None, scatter=None) -> tuple[tuple, tuple, tuple]:
     """Each accumulator's cotangent (one a matrix of `matrices`: the product's, and its `paired`'s), the
     epilogue side operands' and whether each accumulator's passes an output's through in `compute`'s dtype
@@ -1914,6 +1913,9 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
         outs = as_tuple(epilogue(*args))
         return tuple(quantized.stored(outs[at], forms[at]) for at in reached)
 
+    row_source = lhs if gathered_rows is None else gathered_rows
+    column_axis = -2 if plain['transpose_rhs'] else -1
+    acc_shape = (row_source.shape[0], matrices[0].shape[column_axis])
     rows = functools.partial(hook_sides.rows, axes_of=epilogue_axes, group_sizes=group_sizes,
                              rows=acc_shape[0])
     sides = jax.eval_shape(rows, epilogue_arrays)
@@ -1928,8 +1930,12 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     operands = (lhs, *matrices, *jax.tree.leaves(prologue_arrays),
                 *(table for table in (group_sizes, plain.get('gather'), scatter) if table is not None))
 
+    # The VJP consumes the stored output's cotangent, including its explicit placement. Even
+    # when it reads no primal sum, its stand-in must occupy the product's rows and columns.
+    placement = xla_products.ragged_placement(((row_source, 0), (matrices[0], column_axis)), group_sizes)
+
     def zero() -> jax.Array:
-        return varying_like(jnp.zeros(acc_shape, at_least_fp32(compute)), *operands)
+        return varying_like(placed_zeros(acc_shape, at_least_fp32(compute), placement, *operands), *operands)
 
     acc = jax.eval_shape(zero)
     # The epilogue's VJP, traced once, its accumulators' reads and pass-through cotangents read from it.
@@ -2020,7 +2026,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                     summed_as=(operand_dtype,), **options))
         d_operand = product if d_operand is None else (d_operand + product).astype(out)
     if d_operand is None:
-        return jnp.zeros(lhs.shape, lhs.dtype), tuple(_as_cotangent(jnp.zeros(a.shape, wide), a)
+        return jnp.zeros_like(lhs), tuple(_as_cotangent(jnp.zeros_like(a, dtype=wide), a)
                                                       for a in prologue_arrays), None
     if prologue is None:
         d_lhs = d_operand.astype(rounded if wide_rows else lhs.dtype)
@@ -2110,7 +2116,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient
-    return jax.lax.dynamic_update_slice_in_dim(jnp.zeros(matrix.shape, gradient.dtype), gradient,
+    return jax.lax.dynamic_update_slice_in_dim(jnp.zeros_like(matrix, dtype=gradient.dtype), gradient,
                                                plain['first'], 0)
 
 
