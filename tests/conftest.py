@@ -423,7 +423,7 @@ def compiled_ahead(request):
 @pytest.fixture(autouse=True)
 def exact_oracle(request):
     """Each template derivation's greedy extraction held to the exact optimum (`dew._cache.Passes.checked`):
-    a declaration greedy prices dearer is refused (`dew.algebra.extract.Dearer`) until it is extracted
+    a declaration greedy prices dearer is refused (`rime.GreedyDearerError`) until it is extracted
     exactly (`dew.algebra.derive.Reduction.exact`). A test marked `greedy_extraction` extracts greedily, as
     a run does: one of fitting or memory, whose derivations are the templates' own, which their tests and
     tests/test_algebra_laws.py hold exact, and solved again took a cold case's seconds."""

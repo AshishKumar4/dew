@@ -82,7 +82,7 @@ def _conv_meaning(x: jax.Array, w: jax.Array, bias: jax.Array | None, state_in: 
             [jnp.repeat(documents[:, :1], hist, axis=1), documents], axis=1)
     dtypes = {jnp.dtype(dtype) for _, _, dtype in pieces}
     common = dtypes.pop() if len(dtypes) == 1 else jnp.promote_types(x.dtype, jnp.float32)
-    outputs = xla_conv1d(x, w, has_silu, bias, valid=None if valid is None else valid != 0,
+    outputs = xla_conv1d(x, w[:, None], has_silu, bias, valid=None if valid is None else valid != 0,
                          segments=documents, parts=tuple((width, head or None) for width, head, _ in pieces),
                          dtype=common, eps=norm_eps)
     held = 0 if state_in is None else hist

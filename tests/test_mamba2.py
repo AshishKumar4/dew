@@ -356,10 +356,10 @@ def test_a_layer_trains_with_its_rows_split_over_an_explicit_axis():
                         truth_fn=jax.jit(run(jnp.float64)))
 
 
-@pytest.mark.parametrize("kernel", ["fused", "xla"])
-def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
-    """A bf16 Mamba-2's decode token on the fused step and on the unfused one: the scan's output, named for
-    the remat policy (`Residual.SCAN`, `linear.held_scan`'s), in the layer's compute dtype on both, as its
+@pytest.mark.parametrize("kernel,order", [("fused", "gate_first"), ("rime", None), ("xla", "gate_first")])
+def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel, order):
+    """A bf16 Mamba-2's decode token on the fused step, the step alone and the portable path. The scan's
+    output before its gate (`Residual.SCAN`, `linear.held_scan`'s) is in the layer's compute dtype, as its
     prefill's (`_ssd`), and the recurrent state its cache keeps in the cache's fp32 (row 11726: the fused
     step left its output in fp32 where the unfused one rounded it to the compute dtype), read off the token's
     typed program."""
@@ -371,7 +371,7 @@ def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
     from dew.nn.kernels import generation
     from dew.nn.residuals import Residual
 
-    layer = delta_decode_matrix.initialized('mamba2', dtype=jnp.bfloat16)
+    layer = delta_decode_matrix.initialized('mamba2', dtype=jnp.bfloat16, norm_order=order)
     module = layer.make()
     variables, cache, tokens = layer.drawn(0, jnp.float32)
 

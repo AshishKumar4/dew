@@ -13,9 +13,19 @@ set -eu
 pythons=${ARMADA_INSTALL_PYTHONS:-$(python3 tools/armada/ci.py pythons)}
 fixtures=${ARMADA_FIXTURES:-fetch}
 first_python=""
+# Each Python's exact build. Given a version alone uv takes the newest build its own release knows, and hosts set up on
+# different days ran different ones under one key; this file is in the environment's key and in every test's.
+built() {
+  case $1 in
+    3.12) echo 3.12.15 ;;
+    3.14) echo 3.14.8 ;;
+    *) echo "tools/armada/install.sh names no build of Python $1" >&2; return 2 ;;
+  esac
+}
 for python in $pythons; do
   [ -n "$first_python" ] || first_python=$python
-  uv venv -q --python "$python" ".venv-$python"
+  build=$(built "$python")
+  uv venv -q --python "$build" ".venv-$python"
   VIRTUAL_ENV="$PWD/.venv-$python" sh tools/install_environment.sh cpu -q --compile-bytecode
   # A recorded test may start an isolated Python child. Prepare its standard .pth hook before
   # the installed environment becomes read-only; the child selects its own checkout's recorder.

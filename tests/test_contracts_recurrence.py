@@ -286,7 +286,7 @@ def test_a_split_convs_bias_holds_its_orders(taken):
 
     valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
     mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8))
-    taps, bias = normal_draw(2170, (8, 4), (8,))
+    taps, bias = normal_draw(2170, (8, 1, 4), (8,))
     mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
 
     def split(mixed, bias):
@@ -389,7 +389,7 @@ def test_the_short_conv_holds_every_order():
     at inputs and taps whose products near float32's ends. Two rows, which a mesh's data axis splits as the
     layer launches the kernels per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
+        x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 1, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)
         direction = tuple(along * (scale if at != 1 else 1.0) for at, along in enumerate(drawn))
@@ -410,10 +410,10 @@ def _short_conv_kernel(x, taps, bias):
 
 def _short_conv_plain(x, taps, bias):
     """The causal depthwise conv as its definition sums it, with its bias and silu (`_short_conv_kernel`'s
-    plain arm and truth)."""
-    width = taps.shape[1]
+    plain arm and truth), its taps `[D, 1, K]` as their module stores them."""
+    width = taps.shape[-1]
     padded = jnp.pad(x, ((0, 0), (width - 1, 0), (0, 0)))
-    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, tap] for tap in range(width)) + bias
+    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, 0, tap] for tap in range(width)) + bias
     return jax.nn.silu(summed)
 
 

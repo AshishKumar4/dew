@@ -89,10 +89,7 @@ PACKED = (False, True)
 
 
 def formed(forms: str, fn):
-    """`fn` under the run's `forms` (`generation.numerics`): an fp32 call on the template in three parts
-    under the accurate forms, as the portable math holds it, whose bar is the fp32 recurrence's own distance;
-    in two under the fast forms (`mainloop.FAST_PARTS`), held to recorded upstream's instead, at the default
-    product precision they round at (`rounds_products`; the suite's lanes configure 'highest')."""
+    """Use the run's arithmetic, including default product precision for the fast forms."""
     @functools.wraps(fn)
     def run(*args, **kwargs):
         with (generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)),
@@ -1124,6 +1121,33 @@ def documents_alone(hooks, run, documents):
         return joined_documents(out, final, pieces, rows)
 
     return laid_alone
+
+
+@pytest.mark.parametrize("layout", ["one sequence", "packed"])
+def test_rwkv6_on_rime_is_as_exact_as_fla(layout):
+    """RWKV6's output, final memory and pullback including the current-write weight. One compiled
+    call per layout on Rime's fast bf16 route, judged against fla-core's chunk_rwkv6 and the
+    independent float64 token recurrence at every recorded seed."""
+    from fla_sites import RECORDED, ruled, sites
+    from generation_support import interprets
+    from reference_error import as_given, declared_seeds, indexed_recording, recording
+
+    name = f"rwkv6/bf16/{layout}"
+    site = sites()[name]
+    seeds = declared_seeds(RECORDED)[name]
+    exact = functools.partial(token_by_token, site.hooks)
+    inputs, reference, truth = indexed_recording(
+        recording(RECORDED), name, seeds, inputs_of=site.arrays, leaves=site.leaves,
+        truth_fn=jax.jit(lambda arrays: ruled(exact, arrays, site.leaves)))
+    walk = functools.partial(chunk_on, "rime", site.hooks)
+
+    def run(index, arrays):
+        del index
+        return ruled(walk, arrays, site.leaves)
+
+    with generation.assumed("sm90" if interprets() else None):
+        assert_as_exact(jax.jit(formed("fast", run)), as_given(reference), inputs, name, seeds=seeds,
+                        truth_fn=as_given(truth))
 
 
 RIME_DOCUMENTS = ((0, 23, 24, 40, 64, 101), (9, 48, 130))

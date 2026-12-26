@@ -383,15 +383,17 @@ def recurrence_chunk_h(k, w, u, g=None, h0=None, chunks=None, forks=None, entrie
                  accurate=accurate, uses_pdl=uses_pdl)
 
 
-def _o_decomp(*operands, decay: str, has_chunks: bool = False, readout: str = "after", ranks: int = 1,
-              **attrs):
+def _o_decomp(*operands, decay: str, has_own: bool = False, has_chunks: bool = False, readout: str = "after",
+              ranks: int = 1, wide: bool = False, **attrs):
     """The output launch's meaning: `O = (Q 2^gq) H_c + (Q K^T 2^(gq_i - g_j), read) V_new` in the tokens'
-    dtype, the queries scaled as the layer reads them, each reading the state its `readout` names (`_read`,
-    `_queried`) of its document's writes alone, and the entering state only in its chunk's first document
-    (`_ends`)."""
+    dtype, or fp32 where its caller reads it `wide`, the queries scaled as the layer reads them, each reading
+    the state its `readout` names (`_read`, `_queried`) of its document's writes alone, and the entering state
+    only in its chunk's first document (`_ends`); with `has_own` (a readout before the update), each token's
+    own write weighed in the diagonal that readout leaves empty, `(q_i^T diag(own) k_i) v_i`, undecayed, the
+    score in the tokens' dtype as every other."""
     del attrs
     q, k, corrected, states = operands[:4]
-    (g, table), _ = _take_optional(operands, 4, decay != "none", has_chunks)
+    (g, own, table), _ = _take_optional(operands, 4, decay != "none", has_own, has_chunks)
     batch, length, heads, _ = corrected.shape
     per_key = decay == "per_key_dim"
     table = dense_table(batch, length) if table is None else table
@@ -403,7 +405,10 @@ def _o_decomp(*operands, decay: str, has_chunks: bool = False, readout: str = "a
     entering = jnp.einsum("bnihd,bhndv->bnihv", _scaled(qc, _queried(gc, readout)) * first[..., None, None],
                           _wide(states))
     within = jnp.einsum("bnhij,bnjhv->bnihv", _scores(qc, kc, gc, documents, per_key, readout, ranks), vc)
-    return _tokened(entering + within, at, held, length, corrected.dtype)
+    if own is not None:
+        diagonal = jnp.einsum("bnihd,hd,bnihd->bnih", qc, _wide(own), kc).astype(qc.dtype)
+        within = within + diagonal[..., None] * vc
+    return _tokened(entering + within, at, held, length, jnp.float32 if wide else corrected.dtype)
 
 
 def _readout(readout: str, ranks: int) -> dict:
@@ -411,15 +416,21 @@ def _readout(readout: str, ranks: int) -> dict:
     return {} if readout == "after" else {"readout": readout, "ranks": ranks}
 
 
-def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, decay: str = "per_head",
-                       readout: str = "after", ranks: int = 1, accurate: bool = False,
+def recurrence_chunk_o(q, k, corrected, states, g=None, chunks=None, *, own=None, decay: str = "per_head",
+                       readout: str = "after", ranks: int = 1, wide: bool = False, accurate: bool = False,
                        uses_pdl: bool = False):
     """Emit `rime.recurrence_chunk_o`: each token's output of the scaled queries, keys, `V_new` and each
     chunk's entering state, the cumulative decays, a packed row's table where given, each query reading the
-    state its `readout` names (`READOUTS`, apart from each group of `ranks` tokens' writes)."""
-    ops = [x for x in (q, k, corrected, states, g, chunks) if x is not None]
-    return _emit("rime.recurrence_chunk_o", _o_decomp, *ops, decay=decay, has_chunks=chunks is not None,
-                 **_readout(readout, ranks), accurate=accurate, uses_pdl=uses_pdl)
+    state its `readout` names (`READOUTS`, apart from each group of `ranks` tokens' writes); `own` `F32 [Hv,
+    Dk]` where given each token's own write's weight (RWKV6's bonus, `has_own`), read before the update; in
+    the tokens' dtype, or fp32 where its caller reads it `wide` (an epilogue's sum, a sequence split's earlier
+    shards' states), rounded once there."""
+    ops = [x for x in (q, k, corrected, states, g, own, chunks) if x is not None]
+    weighed = {} if own is None else {"has_own": True}
+    return _emit("rime.recurrence_chunk_o", _o_decomp, *ops, decay=decay, **weighed,
+                 has_chunks=chunks is not None, **_readout(readout, ranks),
+                 **({"wide": True} if wide else {}), accurate=accurate,
+                 uses_pdl=uses_pdl)
 
 
 def _wu_bwd_decomp(*operands, decay: str, has_reads: bool = False, has_chunks: bool = False, **attrs):
