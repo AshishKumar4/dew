@@ -63,7 +63,6 @@ import numpy as np
 import rime as _rime
 from jax.extend import core as jcore
 
-from dew._cache import ALGEBRA
 from dew._rime import cost, op_work as _rime_op_work, terms
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
 from dew.algebra import engine, extract

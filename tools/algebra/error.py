@@ -68,7 +68,7 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
            laws: Sequence[tuple[str, Callable]] = (), variants: int = VARIANTS) -> Choice:
     """`function`'s form chosen for operands of `operands`' shapes and dtypes: its candidates proposed in
     order of price (the form as written, the cheapest and the most stable extractions, and each root's
-    forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole, `_priced`), then each
+    forms beside the others' cheapest, `VARIANTS`, each distinct one priced as a whole), then each
     one's sums compensated (`compensated`), each program proposed once (`_distinct`), and the first the gate
     admits chosen (`admits(candidate, reference)`, whether `candidate` is as exact as `reference` from the
     float64 truth; docs/design/algebra.md §1.5, §6.5): under default numerics against
@@ -150,12 +150,13 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
             continue
         seen.add(key)
         valued = _valued(region, closed.consts, dict(zip(map(terms.key, roots), chosen, strict=True)), tree)
-        price = _priced(region, chosen, facts, expected_roots=expected_roots)
+        price = pricing.price_fused_unsaturated(region, facts, roots=chosen, expected_roots=expected).value
         candidates.append(_reprinted(name, price, valued, operands, tree))
     for name, law in laws:
         # A law's form priced as its own program, each of its values once.
         stated = terms.region(jax.make_jaxpr(law)(*operands))
-        price = _priced(stated, [term for term in stated.outputs if term is not None], facts)
+        outputs = [term for term in stated.outputs if term is not None]
+        price = pricing.price_fused_unsaturated(stated, facts, roots=outputs).value
         candidates.append(_reprinted(name, price, law, operands, tree))
     candidates = _distinct(candidates)
     candidates = _distinct([*candidates, *(found for candidate in candidates
@@ -267,20 +268,6 @@ def _distinct(candidates: Sequence[Candidate]) -> list[Candidate]:
             programs.add(candidate.program)
         kept.append(candidate)
     return kept
-
-
-def _priced(
-    region: terms.Region,
-    chosen: list[terms.Term],
-    target,
-    *,
-    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
-) -> float:
-    """The price of `chosen` together on `target`, each shared value once: extracted from an unsaturated
-    graph of `region`'s facts holding them, where no rule has made another form of theirs."""
-    return pricing.price_fused_unsaturated(
-        region, target, roots=chosen, expected_roots=expected_roots
-    ).value
 
 
 def _valued(region: terms.Region, consts, chosen: dict[Hashable, terms.Term], tree) -> Callable:
