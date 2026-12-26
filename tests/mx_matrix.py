@@ -91,12 +91,15 @@ def _product(format_: str, groups: int, out_dtype: str, kernel: str, epilogue: s
     choice, form, product, _ = FORMATS[format_]
     function = EPILOGUES[epilogue][0]
 
+    decoded = {"decoded": jnp.bfloat16} if format_ == "mxfp8" else {}
+
     def run(rows, matrices):
         with generation.chosen(**{choice: kernel}):
             operands = (form.quantized(rows), form.quantized(matrices), _blocks(groups))
             if function is None:
-                return product(*operands, out_dtype=out_dtype)
-            (out,) = gemm.scaled_plan(*operands, dtypes=(out_dtype,), epilogue=Hook(function))()
+                return product(*operands, out_dtype=out_dtype, **decoded)
+            (out,) = gemm.scaled_plan(*operands, dtypes=(out_dtype,), epilogue=Hook(function),
+                                      **decoded)()
             return out
     return run
 
