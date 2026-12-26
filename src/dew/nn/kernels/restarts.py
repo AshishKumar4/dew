@@ -38,6 +38,7 @@ from jax.sharding import Mesh
 from dew import _builds, _cache, _code, _facts, _records, _stated
 from dew._facts import Facts
 from dew._files import is_uri
+from dew._pool import XLA_GPU_PLATFORMS
 from dew._stated import HeldTraceback, Unestablished
 from dew.telemetry.compiles import Took
 
@@ -456,9 +457,7 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     if not alone:
         with contextlib.suppress(Unestablished):
             alike.append(_static(program, args, kwargs, here=False))
-    restart = Restart(
-        program, args, kwargs, processes, jax.export.default_export_platform()
-        if first.platform == jax.default_backend() else first.platform, _digest(alike))
+    restart = Restart(program, args, kwargs, processes, _exported_on(first), _digest(alike))
     if unplaced or not (alone or _agreeing(processes)) or (releases := _releases()) is None:
         return restart
     try:
@@ -475,6 +474,16 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         restart, kept=None if measured or generation.assumption() is not None else kept_here(),
         key=_digest(call, _code.whole_digest(), releases, generation.target_key(),
                     os.environ.get("XLA_FLAGS", "")))
+
+
+def _exported_on(device) -> str:
+    """The platform JAX's export names `device`'s by: this process's own backend's as JAX exports it
+    (`default_export_platform`), and a compile-only GPU's CUDA, the topology every one is
+    (`generation.compile_only_gpus`), whose devices say `gpu`, a name JAX lowers for only where its backend
+    is present."""
+    if device.platform == jax.default_backend():
+        return jax.export.default_export_platform()
+    return "cuda" if device.platform in XLA_GPU_PLATFORMS else device.platform
 
 
 class _Held(NamedTuple):
