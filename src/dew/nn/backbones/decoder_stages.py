@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import jax
 from flax import linen as nn
 
-from dew import _cache, _records
+from dew import _cache, _facts, _records
 from dew.mesh import LayoutRefused
 from dew.nn.protocols import StagedStacks
 
@@ -45,11 +45,28 @@ if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
 
 
-LOOPED: contextvars.ContextVar[bool] = _cache.outside_pricing(
-    contextvars.ContextVar("looped", default=False))
+LOOPED: contextvars.ContextVar[bool] = _cache.read_as_fact(_cache.outside_pricing(
+    contextvars.ContextVar("looped", default=False)))
 """Whether the stack runs a part of a looped decoder's walk (`looping._part`): its prelude, a pass of its
 block or its coda, whose like layers it scans where the run names no layer scan (`scanned`), outside a
-trainer's programs too. The outer trace's state, no kernel's price."""
+trainer's programs too. The outer trace's state, no kernel's price; read only as a fact (`looped`), so a
+trace held with the facts it read (a marked span's) that never asks keys alike inside and outside a loop."""
+
+
+@_facts.traced_fact
+def looped() -> bool:
+    """Whether the stack runs a part of a looped decoder's walk (`LOOPED`), its one reader."""
+    return LOOPED.get()
+
+
+@contextlib.contextmanager
+def walking_a_loop() -> Iterator[None]:
+    """Within the block the stack runs a part of a looped decoder's walk (`LOOPED`), its own answers of
+    `looped` kept from the recordings around it (`_facts.answering`): a trace held around the block (a
+    server's scoring step) reads the walk's state the block sets itself, never its caller's, so it is taken
+    again under its caller's own, where recorded it was traced again at every call."""
+    with _facts.answering(looped), _records.scoped(LOOPED, value=True):
+        yield
 
 TRAINED: contextvars.ContextVar[bool] = _cache.untraced(contextvars.ContextVar("trained", default=False))
 """Whether a trainer whose state stores its runs stacked works here (`trained`): how a one-stage state stores
@@ -111,7 +128,7 @@ def scanned(decoder: CausalTransformer | None = None) -> bool:
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    if LOOPED.get():
+    if looped():
         return True
     if decoder is None:
         return False

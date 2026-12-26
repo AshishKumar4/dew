@@ -156,3 +156,74 @@ def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_un
             return float(jax.jit(lambda value: span(value))(x)[0, 0])
 
     assert (run({path: ("embed", "mlp")}), run({path: ("mlp", "embed")})) == (10.0, 15.0)
+
+
+def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_read():
+    """A marked span traced within a loop's later pass (`moe.passed_with`: its routers' weights, a traced
+    value of the model's own call, `_cache.traced_ambient`) is keyed by the weights' type alone
+    (`derivatives._ambient_types`): one reading none is traced once and taken at a later call under other
+    weights, and one reading them, closing over its call's value, is held as none and computes by each
+    call's weights."""
+    from dew.nn import derivatives, moe
+    from dew.nn.derivative_kinds import Algebra
+
+    def plain(x):
+        return x * 2.0
+
+    def reading(x):
+        return x * moe.pass_weights()
+
+    spans = derivatives.marked(Algebra(), plain), derivatives.marked(Algebra(), reading)
+    x = jnp.ones((4,), jnp.float32)
+
+    def run(scale: float) -> list[float]:
+        # Traced afresh at each run, a new function no trace of JAX's holds: the spans' held programs alone.
+        def stepped(x, weights):
+            with moe.passed_with(weights):
+                return spans[0](x), spans[1](x)
+        return [float(each[0]) for each in jax.jit(stepped)(x, jnp.full((4,), scale, jnp.float32))]
+
+    before = set(derivatives._SPANS.held)
+    first = run(1.0)
+    made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    second = run(3.0)
+    assert (first, second) == ([2.0, 1.0], [2.0, 3.0])
+    taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    assert taken.keys() == made.keys() and sorted(entry is None for entry in made.values()) == [False, True]
+    assert all(taken[key] is entry for key, entry in made.items() if entry is not None), (made, taken)
+
+
+def test_a_marked_span_asking_nothing_of_a_looped_walk_is_held_inside_and_outside_one():
+    """A marked span traced inside a looped decoder's walk (`decoder_stages.walking_a_loop`, read only as a
+    fact, `decoder_stages.looped`) keys alike outside one: one that never asks is taken there, its first
+    program; one that asks holds the answer it read, traced again where it answers otherwise, computing by
+    it."""
+    import contextlib
+
+    from dew.nn import derivatives
+    from dew.nn.backbones import decoder_stages
+    from dew.nn.derivative_kinds import Algebra
+
+    def plain(x):
+        return x * 2.0
+
+    def asking(x):
+        return x * (3.0 if decoder_stages.looped() else 5.0)
+
+    spans = derivatives.marked(Algebra(), plain), derivatives.marked(Algebra(), asking)
+    x = jnp.ones((4,), jnp.float32)
+
+    def run(*, looped: bool) -> list[float]:
+        # Traced afresh at each run, a new function no trace of JAX's holds: the spans' held programs alone.
+        with decoder_stages.walking_a_loop() if looped else contextlib.nullcontext():
+            return [float(each[0]) for each in jax.jit(lambda value: (spans[0](value), spans[1](value)))(x)]
+
+    before = set(derivatives._SPANS.held)
+    outside = run(looped=False)
+    made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    inside = run(looped=True)
+    taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    assert (outside, inside) == ([2.0, 5.0], [2.0, 3.0])
+    assert taken.keys() == made.keys() and len(made) == 2, (made, taken)
+    assert sorted(taken[key] is entry for key, entry in made.items()) == [False, True], (made, taken)
+

@@ -47,7 +47,7 @@ import numpy as np
 from flax import linen as nn
 from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_filter_empty
 
-from dew import _cache, _records
+from dew import _cache
 from dew.batch import sows_appended
 from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
@@ -414,13 +414,13 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     their providers' publications from a copy of `store` (the prelude's, which every pass enters with) and
     leave their own in it, one store across its message blocks, so a layer reads its provider's own pass's
     publication or the prelude's, never another pass's (row 12929)."""
-    from .decoder_stages import LOOPED
+    from .decoder_stages import walking_a_loop
 
     messages = module.loop.messages
     store = None if store is None else dict(store)
     # The block's like layers one scan a pass where the run names no layer scan, a decode's as its store
     # holds them (`_part`).
-    with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
+    with contextlib.nullcontext() if decode else walking_a_loop():
         if residual_reads(module.loop) is not None:
             return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store,
                               span_exchange=span_exchange, **inputs)
@@ -978,12 +978,12 @@ def _part(model, x, *, decode: bool, **stack):
     """`model.stack(x, decode=decode, **stack)`, one part of a looped decoder's walk (its prelude, a pass of a
     block, its coda after the last pass or a pass's exit, a piece of a walk run piece by piece), its like
     layers one scan and a period of unlike layers repeated (a hybrid's) one scan of its period where the run
-    names no layer scan (`decoder_stages.LOOPED`): unrolled, a looped decoder's step traced, lowered and
-    compiled every layer of every part, and of every pass again (rows 16223, 16551). A decode's layers run as
-    its store holds them (`decoder_stages.scanned`)."""
-    from .decoder_stages import LOOPED
+    names no layer scan (`decoder_stages.walking_a_loop`): unrolled, a looped decoder's step traced, lowered
+    and compiled every layer of every part, and of every pass again (rows 16223, 16551). A decode's layers run
+    as its store holds them (`decoder_stages.scanned`)."""
+    from .decoder_stages import walking_a_loop
 
-    with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
+    with contextlib.nullcontext() if decode else walking_a_loop():
         return model.stack(x, decode=decode, **stack)
 
 

@@ -1846,7 +1846,7 @@ def _at_default(variable: contextvars.ContextVar, held: Hashable) -> bool:
     return variable in _cache.DEFAULTED and stated(_cache.DEFAULTED[variable]) == held
 
 
-def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceContext:
+def trace_context(*, facts_apart: bool = False, launch: bool = False, ambient: bool = True) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
     contexts, and Dew's contexts but the launches and routes a trace records, `_cache.unrecorded`); the
@@ -1865,7 +1865,9 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`):
     its holding asks each fact again where it is taken. With `launch`, the key of a launch's trace
     (`launch_context`), outer trace state registered in `_cache.OUTSIDE_LAUNCH` (parameter storage and
-    serving cache staging/reach), which no launch's trace reads, leaves it too."""
+    serving cache staging/reach), which no launch's trace reads, leaves it too. With `ambient` False, the
+    traced values a model's layers read from its own call (`_cache.traced_ambient`) leave it: a key that
+    states them itself, by their types (a marked span's, `dew.nn.derivatives._span_key`)."""
     import decimal
     import os
 
@@ -1880,7 +1882,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | (_cache.OUTSIDE_LAUNCH if launch else set()))
+             | (_cache.OUTSIDE_LAUNCH if launch else set())
+             | (set() if ambient else set(_cache.TRACED_AMBIENT)))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)
