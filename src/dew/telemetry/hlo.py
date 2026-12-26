@@ -68,6 +68,9 @@ class NativeModule(Protocol):
     @property
     def name(self) -> str: ...
 
+    @property
+    def frontend_attributes(self) -> Mapping[str, str]: ...
+
     def as_serialized_hlo_module_proto(self) -> bytes: ...
 
 
@@ -291,7 +294,7 @@ class Module:
     XLA's schedule runs them (`schedule`, by computation id: none for a module XLA did not schedule), which
     entry parameters its outputs alias (`input_output_alias`, an `xla.HloInputOutputAliasProto`) and which
     its caller donates (`buffer_donor`, an `xla.HloBufferDonorProto`); and the bindings' module it was read
-    from (`native`), whose readers state what no proto does alike (`collective_groups`)."""
+    from (`native`), which also holds the module's own frontend attributes."""
 
     name: str
     computations: tuple[Computation, ...]

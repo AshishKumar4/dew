@@ -23,6 +23,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
+from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES
 from jax import ad_checkpoint
 from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
@@ -30,7 +31,7 @@ from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
 from dew._cache import uncached
 from dew.nn.kernels import generation
 from dew.telemetry import hlo
-from dew.telemetry.instrumentation import hlo_module
+from dew.telemetry.instrumentation import hlo_module, kernel_launch
 from dew.training.live_buffers import live_intervals, peak_live
 from dew.training.memory import LiveSet
 
@@ -448,7 +449,7 @@ def _launch_intervals(fn, specs, **chosen) -> list:
     module = hlo.walk(hlo_module(compiled))
     launches = {instruction.name for computation in module.computations
                 for instruction in computation.instructions if instruction.opcode == "custom-call"
-                and instruction.custom_call_target.startswith(("mosaic_gpu", "__rime$kernel"))}
+                and kernel_launch(instruction.custom_call_target)}
     made = [interval for interval in intervals if interval.instruction in launches]
     assert made, sorted(launches)
     return made
@@ -531,6 +532,37 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions
                 if "output_dims" in instruction.frontend_attributes.map]
+
+
+@COMPILES_ON_CPU
+@RIME_LAUNCHES
+def test_a_product_fused_after_partitioning_states_its_work_and_its_output_axes():
+    """An ordinary dot lowered without a composite gets both statements from Rime's HLO pass."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry.instrumentation import custom_call_kind, step_flops
+
+    rows, depth, width = 128, 256, 256
+
+    def project(x, weight, bias):
+        product = jax.lax.dot(x, weight, preferred_element_type=jnp.float32)
+        activation = jax.nn.silu(product + bias.astype(jnp.float32)).astype(jnp.bfloat16)
+        return jnp.sum(activation.astype(jnp.float32), axis=-1)
+
+    specs = [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+             for shape in ((rows, depth), (depth, width), (width,))]
+    with hlo.modules_held():
+        compiled = lowered_for(project, specs, "sm103").compile()
+        flops = step_flops(compiled)
+        intervals = live_intervals(compiled)
+        launches = {op.name for op in hlo.instructions(hlo_module(compiled))
+                    if op.custom_call_target and custom_call_kind(op.custom_call_target) == "rime"}
+    work = 2 * rows * depth * width
+    assert flops is not None and flops.model == flops.hardware == work
+    assert not flops.unsized and not flops.declined
+    assert intervals is not None
+    products = [held for held in intervals if held.instruction in launches and held.shape == (rows, width)]
+    assert products and all(held.scales(frozenset({(0, 0)})) for held in products)
 
 
 def test_a_launchs_stated_output_it_updates_in_place_is_what_it_states():
