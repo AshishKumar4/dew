@@ -161,19 +161,22 @@ def runtime_probe(call: str, device: Device, element: str
                   ) -> tuple[jax.stages.Compiled, tuple[jax.Array, ...]]:
     """Compile a library call on one GPU before admission. Force the requested product family
     through XLA. A floating-point triangular solve additionally covers ordinary cuBLAS on GPUs
-    whose products always use Lt. The caller checks the actual family before dispatch."""
+    whose products always use Lt. The caller checks the actual family before dispatch. Its operands are
+    the host's arrays put on the GPU, which compiles nothing (a broadcast made on the device compiled two
+    programs a probe, in a run whose every program was compiled ahead)."""
     import contextlib
 
     import jax
     import jax.numpy as jnp
+    import numpy as np
 
     dtype = jnp.dtype(_PROBE_DTYPES[element])
     with jax.enable_x64(new_val=True) if dtype.itemsize == 8 else contextlib.nullcontext():
         if call == "__cudnn$conv":
-            operands = (jax.device_put(jnp.ones((1, 8, 32, 32), jnp.float32), device),
-                        jax.device_put(jnp.ones((8, 8, 3, 3), jnp.float32), device))
+            operands = (jax.device_put(np.ones((1, 8, 32, 32), np.float32), device),
+                        jax.device_put(np.ones((8, 8, 3, 3), np.float32), device))
         else:
-            square = jax.device_put(jnp.ones((256, 256), dtype), device)
+            square = jax.device_put(np.ones((256, 256), dtype), device)
             operands = (square, square)
         return _library_program(call, element, operands), operands
 

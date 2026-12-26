@@ -217,6 +217,12 @@ class Program:
     def called(self) -> str:
         return called_name(self.name)
 
+    @property
+    def built(self) -> bool:
+        """Whether it is a backend compile XLA made here, not a program JAX's persistent cache served
+        (`cache` "loaded"), whose backend event JAX times alike: what a run compiled ahead makes none of."""
+        return self.kind == "compiled" and self.cache != "loaded"
+
 
 BACKEND = "/jax/core/compile/backend_compile_duration"
 EVENTS: Mapping[str, str] = {"/jax/core/compile/jaxpr_trace_duration": "traced",
