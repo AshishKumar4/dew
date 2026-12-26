@@ -38,7 +38,7 @@ from jax.sharding import NamedSharding, is_single_device_sharding, make_single_d
 
 from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, under
 from dew.nn.host_memory import whole_bank
-from dew.nn.kernels.options import collected, program
+from dew.nn.kernels.options import answering, collected
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
 from dew.quantization import QUANTIZATION, Quantization, QuantizedClass
 
@@ -235,15 +235,16 @@ class Members:
 def _concatenated(leaves: Sequence[_Array | jax.ShapeDtypeStruct]) -> _Array:
     """`leaves` concatenated on their last axis where they are: a compiled call's arrays in it, device
     arrays by a program of Dew's compile point (`_last_joined`), which a run's warm-up compiles over their
-    shapes before its preview places a borrowed store (`_packed_leaf`), host arrays on the host, and a group
-    of host and device members on the host, its device members read there, so the packed leaf is placed
-    once where its caller places it (row 10822)."""
+    shapes before its preview places a borrowed store (`_packed_leaf`) and a process started again runs as
+    an earlier one traced it, as it does the server or generation placing the store (`options.answering`),
+    host arrays on the host, and a group of host and device members on the host, its device members read
+    there, so the packed leaf is placed once where its caller places it (row 10822)."""
     if any(isinstance(leaf, np.ndarray) for leaf in leaves):
         return np.concatenate([np.asarray(leaf) for leaf in leaves], axis=-1)
     return _last_joined(list(leaves))
 
 
-@program
+@answering
 def _last_joined(leaves: list[jax.Array]) -> jax.Array:
     return jnp.concatenate(leaves, axis=-1)
 
