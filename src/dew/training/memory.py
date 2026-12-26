@@ -46,7 +46,7 @@ from dew._records import JSON, integer, integers, json_value, listed, record, sc
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import LogicalAxes, logical_spec, mesh_axes
+from dew.mesh import DILOCO_AXIS, LogicalAxes, logical_spec, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
@@ -414,6 +414,8 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
         if shape is None and (tokens := objective.row_tokens(micro)) is not None:
             shape = rows_of(micro), tokens
         if shape is not None and all(shape):
+            # DiLoCo maps the step over groups first. The model's logical axes only see one group.
+            shape = shape[0] // mesh.shape.get(DILOCO_AXIS, 1), shape[1]
             spec = logical_spec(RESIDUAL[:2], shape, mesh=mesh)
             rows, length = NamedSharding(mesh, spec).shard_shape(shape)
             local = rows, length

@@ -112,6 +112,7 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
         "sm80": None, "sm89": 0, "sm90": None, "sm100": 0}
     assert merger("sm89", (2, 128)) != merger("sm89", (4, 64)) == merger("sm89", (8, 32))
     assert merger("sm89", (1, 128), "sequence") == merger("sm89", (2, 64)) != merger("sm89", (2, 128))
+    assert merger("sm89", (8, 32), "diloco") == merger("sm89", (8, 32)) != merger("sm89", (16, 32))
 
     limit = "xla_gpu_experimental_parallel_collective_overlap_limit"
 
