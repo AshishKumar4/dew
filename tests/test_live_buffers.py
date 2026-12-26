@@ -512,8 +512,21 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     expected_groups = _rime.codegen_plan_row_launch(
         "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1,
     )["persistent_ctas"]
-    assert isinstance(expected_groups, int) and expected_groups > 128, expected_groups
-    assert found[(1024, 512)] is True and found[(expected_groups, 512)] is not True, found
+    assert expected_groups == 528 and found[(1024, 512)] is True and found[(528, 512)] is not True, found
+    # Same-SM targets with distinct SM counts (132 vs 114 SMs on H100) get distinct persistent CTA counts
+    # both in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` keeps catalog facts.
+    h100_114 = generation.gpu_target("sm90").replace(multiprocessors=114)
+    with generation.assumed(h100_114):
+        _, dw_114 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+        assert dw_114.shape == (456, 512), dw_114.shape
+        with composites.planned("sm_90a"):
+            _, dw_planned_same = jax.eval_shape(
+                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+            assert dw_planned_same.shape == (456, 512), dw_planned_same.shape
+        with composites.planned("sm_103a"):
+            _, dw_planned_b300 = jax.eval_shape(
+                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+            assert dw_planned_b300.shape == (640, 512), dw_planned_b300.shape
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for

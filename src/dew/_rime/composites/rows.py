@@ -29,11 +29,12 @@ from .common import (
 
 
 @functools.lru_cache(maxsize=512)
-def _planned_norm_bwd_groups(sm: str, rows: int, cols: int, io_tag: str,
-                             weight_period: int, gated: bool) -> int:
+def _planned_norm_bwd_groups(sm: str, sm_count: int, smem_limit: int, rows: int, cols: int,
+                             io_tag: str, weight_period: int, gated: bool) -> int:
     plan = _rime.codegen_plan_row_launch(
         sm, io_tag, width_hint=cols, staged_rows_count=1, gated=gated,
         rows=rows, weight_period=weight_period,
+        sm_count=sm_count, smem_per_block_optin=smem_limit,
     )
     persistent_ctas = plan["persistent_ctas"]
     assert isinstance(persistent_ctas, int) and persistent_ctas > 0, plan
@@ -46,17 +47,19 @@ def _norm_bwd_groups(rows: int, cols: int, io_dtype: jnp.dtype, *,
     period = max(1, int(weight_period))
     if rows <= 0 or cols <= 0:
         return period
-    from dew._rime.rows_dispatch import io_dtype_tag, target_sm
+    from dew._rime.rows_dispatch import io_dtype_tag, target_facts, target_sm
 
-    sm = planning_target()
-    if sm is None:
-        sm = target_sm()
+    planned_sm = planning_target()
+    ambient_sm = target_sm()
+    sm = planned_sm if planned_sm is not None else ambient_sm
     if sm is None:
         return period
     io_tag = io_dtype_tag(io_dtype)
     if io_tag is None:
         return period
-    return _planned_norm_bwd_groups(sm, int(rows), int(cols), io_tag, period, bool(gated))
+    sm_count, smem_limit = target_facts() if (planned_sm is None or planned_sm == ambient_sm) else (0, 0)
+    return _planned_norm_bwd_groups(sm, sm_count, smem_limit, int(rows), int(cols), io_tag, period,
+                                    bool(gated))
 
 
 def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1) -> jax.Array:
