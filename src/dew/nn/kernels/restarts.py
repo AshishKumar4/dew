@@ -430,10 +430,12 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     (`OuterProgram.key_of`) and the code that traces it: Dew's whole package and the releases it runs on. A
     call on this process's own devices is one with another process's on its own, as each process of a run may
     serve by itself. Unnamed (`Restart.key`), and lowered as it is traced, where a value of the call's is the
-    user's own code, or one no statement names; for one that a mesh over several places and nothing of its own
-    does, which names no process it runs on; for another target than this process's own; and where JAX reads a
-    program's executables over several processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX
-    keeps no executables here either, or in a run that `measured` the launches of its traces."""
+    user's own code, or one no statement names; for one that a mesh over several places and nothing of its
+    own does, which names no process it runs on; and where JAX reads a program's executables over several
+    processes unagreed. Named and kept nowhere (`Restart.kept`) where JAX keeps no executables here either,
+    in a run that `measured` the launches of its traces, and for another target than this process's own
+    (`generation.assumption`: a build compiled ahead for it), which lowers through the export that target's
+    process lowers, so the program a file hands it is the very module it looks for."""
     from .options import compiler_policy, unlaid
 
     _, dynamic, named = program._arguments(args, kwargs)
@@ -457,8 +459,7 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
     restart = Restart(
         program, args, kwargs, processes, jax.export.default_export_platform()
         if first.platform == jax.default_backend() else first.platform, _digest(alike))
-    if (unplaced or generation.assumption() is not None or not (alone or _agreeing(processes))
-            or (releases := _releases()) is None):
+    if unplaced or not (alone or _agreeing(processes)) or (releases := _releases()) is None:
         return restart
     try:
         call = _stated.stated(
@@ -471,7 +472,7 @@ def place(program: "OuterProgram", args: tuple, kwargs: dict, *, measured: bool)
         _log.info("%s is traced again by each process: %s", program.called, str(unstated))
         return restart
     return dataclasses.replace(
-        restart, kept=None if measured else kept_here(),
+        restart, kept=None if measured or generation.assumption() is not None else kept_here(),
         key=_digest(call, _code.whole_digest(), releases, generation.target_key(),
                     os.environ.get("XLA_FLAGS", "")))
 

@@ -644,9 +644,11 @@ import sys
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels import norm_swiglu
+from dew.kernels import use
+from dew.nn.kernels import recurrence_selective
 from dew.nn.kernels.generation import compile_only_gpus, device_generation
 from dew.nn.kernels.templates import compiling, refusals, report
+from dew.nn.mixers.mamba import selective_scan
 
 stated = []
 compile_ = jax.stages.Lowered.compile
@@ -663,19 +665,19 @@ def recorded(lowered, compiler_options=None, *args, **kwargs):
 jax.stages.Lowered.compile = recorded
 device = jax.devices("gpu")[0] if sys.argv[1] == "here" else compile_only_gpus(device_generation())[0]
 placed = jax.sharding.NamedSharding(jax.sharding.Mesh([device], ("x",)), jax.sharding.PartitionSpec())
-x = jax.ShapeDtypeStruct((96, 256), jnp.bfloat16, sharding=placed)
-scale = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
+rows = jax.ShapeDtypeStruct((1, 64, 256), jnp.bfloat16, sharding=placed)
+rates = jax.ShapeDtypeStruct((256, 16), jnp.float32, sharding=placed)
+states = jax.ShapeDtypeStruct((1, 64, 16), jnp.bfloat16, sharding=placed)
+skip = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
 
 
-def plain(x, scale):
-    wide = x.astype(jnp.float32)
-    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+def scanned(x, dt, A, B, C, D):
+    return recurrence_selective.selective_scan(x, dt, A, B, C, D, None, None, portable=selective_scan)[0]
 
 
-# A Mosaic launch's certification: a row norm's warpgroup launch, its rows a power of two wide.
-with refusals.certifying(device):
-    jax.jit(lambda x, scale: norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False,
-                                                  after_cast=False, portable=plain)).lower(x, scale)
+# A Mosaic launch's certification: the recurrence template's selective scan, two warpgroups of channels.
+with refusals.certifying(device), use(selective_scan="mosaic_gpu"):
+    jax.jit(scanned).lower(rows, rows, rates, states, states, skip)
 # Each distinct set of options a certification compiled under.
 print(json.dumps(sorted({json.dumps(each, sort_keys=True) for each in stated})))
 """
@@ -691,7 +693,10 @@ def test_a_certification_compiles_alike_on_this_gpu_and_a_compile_only_one_of_it
     in a process of its own: in one, the second reads the first's certification, keyed by its generation
     alone, and compiles none (row 9608). Each reads and writes a compilation cache of its own too, beside
     which its verdicts are stored (`verdict_store.store_verdict`, by generation, `report.verdict_target`): in
-    one they share, the second reads the first's verdict and compiles nothing to compare (row 10104)."""
+    one they share, the second reads the first's verdict and compiles nothing to compare (row 10104). The
+    launch is the recurrence template's selective scan, the last Mosaic launch Dew certifies since the row
+    norm's went (#8531): once the recurrence templates go, no Mosaic launch certifies, and this test goes
+    with report's Mosaic certification."""
     (tmp_path / "certified.py").write_text(CERTIFIED)
     environment = environment_of(tmp_path)
 
