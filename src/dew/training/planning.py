@@ -270,6 +270,8 @@ class Probe:
     """Resident, additional and temporary bytes of the program that determined the fit."""
     commit: int | None = None
     """The separate optimizer commit's headroom. Both it and the step must fit."""
+    prepare: int | None = None
+    """The batch preparation's headroom (`Candidate.prepare`), compiled where its step fit. Both must fit."""
     weight_gathers: Mapping[str, float] | None = None
     """Weight bytes gathered per microbatch by phase on the offline frontier."""
 
@@ -1118,7 +1120,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             judged = None if self.sampled is None else self.sampled.executable
             if not fit:
                 self.sampled = None
-        self.prepare = None
+        self.prepare, prep_room = None, None
         if fit and candidate.prepare is not None:
             if ahead is not None and ahead.prepare is not None:
                 with handed(ahead):
@@ -1155,7 +1157,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         probe = Probe.read(split, candidate, self.current(), fit, headroom, judged, self.held(candidate),
                            gathers=self.gathers(executable))
         probe = dataclasses.replace(probe, ahead=taken, compile_seconds=seconds,
-                                    admitted=admitted, commit=commit_room)
+                                    admitted=admitted, commit=commit_room, prepare=prep_room)
         return options, candidate, executable, probe, judged
 
     def _taken(self, key: ExecutableKey | None) -> jax.stages.Compiled | None:

@@ -140,18 +140,18 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release
 
 
 WIDE = 8192
-"""The vocabulary a device-side preparation scores each token over (`Scored`): its temporary, a microbatch's
-tokens by `WIDE` columns in float32, dwarfs a tiny decoder's state and its step's temporaries."""
+"""The scores a device-side preparation sorts for each token (`Scored`): its temporaries, the batch's tokens
+by `WIDE` columns in float32 sorted, dwarf a tiny decoder's state and its step's temporaries."""
 
 
 class Scored(DeviceStep):
-    """A batch's preparation on its devices holding a wide temporary: each token's one-hot row over `WIDE`
-    columns read back through a product, as a device-side scorer's is."""
+    """A batch's preparation on its devices holding wide temporaries: each token's `WIDE` scores sorted, its
+    tokens kept where the best of them is in range, as every one is (a sine's), as a device-side filter's."""
 
     def __call__(self, batch):
         text = batch["text"]
-        hot = jax.nn.one_hot(text, WIDE, dtype=jnp.float32)
-        return {**batch, "text": (hot @ jnp.arange(WIDE, dtype=jnp.float32)).astype(text.dtype)}
+        scores = jnp.sin(text[..., None].astype(jnp.float32) * jnp.arange(WIDE, dtype=jnp.float32))
+        return {**batch, "text": jnp.where(jnp.sort(scores, axis=-1)[..., -1] > 2, 0, text)}
 
 
 def test_a_preparation_short_by_less_than_its_copies_bank_trains_without_them(tmp_path, monkeypatch):
@@ -162,17 +162,6 @@ def test_a_preparation_short_by_less_than_its_copies_bank_trains_without_them(tm
     asks the release and trains without them (row 20352: the step's live set, holding no update casts,
     priced the release at nothing for the preparation's miss, and the search never asked it)."""
     from dew.nn.kernels.generation import chosen
-    from dew.training.planning import FitSearch
-
-    rooms: list[tuple[str, int | None]] = []
-    fitting = FitSearch.fitting
-
-    def heard(self, executable, candidate, options=None, *, role="step"):
-        found = fitting(self, executable, candidate, options, role=role)
-        rooms.append((role, found[1]))
-        return found
-
-    monkeypatch.setattr(FitSearch, "fitting", heard)
 
     def prepared(limit: int) -> Trainer:
         model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
@@ -183,14 +172,14 @@ def test_a_preparation_short_by_less_than_its_copies_bank_trains_without_them(tm
         return trainer
 
     def needs(copies: str) -> dict[str, int]:
-        # Each program's need on a roomy device, as its admission read it: the limit less its room.
-        rooms.clear()
+        # The step's and its preparation's needs on a roomy device, as their admissions read them: the limit
+        # less each one's room.
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"needs-{copies}"))
         trainer = prepared(ROOMY)
         with chosen(narrow_copies=copies):
-            planned(trainer, HEAVY_TEXT)
+            (probe, *_) = planned(trainer, HEAVY_TEXT)["probes"]
         limit = trainer.plan["pool"]["limit"]
-        return {role: limit - room for role, room in rooms if room is not None}
+        return {"step": limit - probe["headroom"], "prepare": limit - probe["prepare"]}
 
     kept, released = needs("on"), needs("off")
     assert released["prepare"] < kept["prepare"], (kept, released)
@@ -271,6 +260,9 @@ def refused_at_closest(refused) -> None:
     effort)."""
     asked, jump = refused.probes, refused.jump
     assert jump["closest"] and "missed_by" in jump and not any(probe.fits for probe in asked), (asked, jump)
+    # The start's copy-free twin, where its schedule priced their release at nothing, asked after them, last,
+    # before the search refuses (`FitSearch.unproven`, row 20352).
+    asked = asked[:-1] if asked[-1].rung == {**asked[0].rung, "narrow": False} else asked
     assert all(asked[1].rung.get(key) == asked[0].rung.get(key)
                for key in ("pipelined", "xla_defaults")), asked
     twins = jump.get("defaults", [])

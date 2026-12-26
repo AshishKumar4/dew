@@ -116,7 +116,7 @@ def test_a_program_calling_a_library_its_runtime_could_not_make_ahead_is_refused
 def test_a_programs_library_calls_are_read_with_the_types_they_read():
     """Read the actual library targets and operand types, including variant spellings."""
     from dew.nn.kernels import generation
-    from dew.runtime_calls import _library_program, program_calls
+    from dew.runtime_calls import _library_program, _probe, program_calls
 
     module = """HloModule calls
 
@@ -143,7 +143,8 @@ ENTRY main {
     square = jax.ShapeDtypeStruct((256, 256), jax.numpy.bfloat16,
                                  sharding=jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()))
     with generation.assumed("sm103"), jax.set_mesh(mesh):
-        probe = _library_program("__cublas$lt$matmul", "bf16", (square, square))
+        function, _, options = _probe("__cublas$lt$matmul", "bf16", mesh.devices.flat[0])
+        probe = _library_program(function, options, (square, square))
         assert program_calls(probe) == {"__cublas$lt$matmul": ("bf16",)}
 
 

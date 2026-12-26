@@ -244,12 +244,16 @@ def _probe_types(call: str, stated: Sequence[str], device: Device) -> list[str]:
 
 
 def _attends(device: Device) -> bool:
-    """Whether `device` takes cuDNN's fused attention: a CUDA GPU of the compute capability it needs
-    (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`)."""
+    """Whether a probe on `device` takes cuDNN's fused attention: a CUDA GPU of the compute capability it
+    needs (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`), in a process whose CUDA plugin loads cuDNN,
+    which its trace reads (`dew._cache.cuda_libraries`; a build host loading none probes by a convolution,
+    which it keeps none of, `compiling.left_at_run`, and the run compiles its own)."""
+    from dew import _cache
     from dew.nn.attention_kernels import CUDNN_ATTENTION_LEAST
 
     _, capability = _lowering_target(device)
-    return capability is not None and tuple(map(int, capability.split("."))) >= CUDNN_ATTENTION_LEAST
+    return (capability is not None and tuple(map(int, capability.split("."))) >= CUDNN_ATTENTION_LEAST
+            and dict(_cache.cuda_libraries()).get("cudnn") is not None)
 
 
 def _probe(call: str, element: str, device: Device
