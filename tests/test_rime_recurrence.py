@@ -692,7 +692,8 @@ def test_selective_row_gradients_round_after_the_channel_sum(layout):
         if layout == 'manual':
             channels = P(None, None, 'tensor')
             values = jax.sharding.reshard(values, channels)
-            total = jax.shard_map(total, mesh=mesh, in_specs=(channels, P(), P()), out_specs=P(), check_vma=True)
+            total = jax.shard_map(total, mesh=mesh, in_specs=(channels, P(), P()),
+                                  out_specs=P(), check_vma=True)
         gradients = jax.jit(jax.grad(total, argnums=(1, 2)))(values, row, row)
     expected = np.sum(x, axis=-1, dtype=np.float32).astype(jnp.bfloat16)
     for gradient in gradients:
