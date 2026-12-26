@@ -35,8 +35,8 @@ _PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
 and answers is made of them."""
 
 
-def _plain(items: tuple) -> bool:
-    return all(type(item) in _PLAIN for item in items)
+def _plain(members: tuple) -> bool:
+    return all(type(member) in _PLAIN for member in members)
 
 
 def stated(value) -> Hashable:
@@ -65,8 +65,7 @@ def stated(value) -> Hashable:
         kind = type(value)
         if kind in _PLAIN:
             return value
-        sequence = kind is tuple or kind is list
-        if not sequence and kind is not dict:
+        if kind not in (tuple, list, dict):
             if isinstance(value, jax.Array):
                 return Same(value)
             if isinstance(value, GpuTarget):
@@ -79,19 +78,19 @@ def stated(value) -> Hashable:
             return Same(value) if held[1] is None else Again(held[1])
         position = len(first)
         first[at] = (value, None)
-        if kind is dict or (not sequence and isinstance(value, Mapping)):
+        if isinstance(value, Mapping):
             # Sort before numbering the parts, independently of insertion order.
-            result = tuple((key, state(answer)) for key, answer in sorted(
+            statement = tuple((key, state(answer)) for key, answer in sorted(
                 value.items(), key=lambda entry: repr(entry[0])))
-        elif sequence or isinstance(value, list | tuple):
-            result = tuple(map(state, value))
+        elif isinstance(value, list | tuple):
+            statement = tuple(map(state, value))
         elif isinstance(value, set | frozenset):
-            result = frozenset(map(state, sorted(value, key=repr)))
+            statement = frozenset(map(state, sorted(value, key=repr)))
         else:
             fields = dataclasses.fields(value)
-            result = kind, tuple(state(getattr(value, field.name)) for field in fields)
+            statement = kind, tuple(state(getattr(value, field.name)) for field in fields)
         first[at] = (value, position)
-        return result
+        return statement
 
     return state(value)
 
