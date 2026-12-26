@@ -667,3 +667,14 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
         report.kept(lowered, relower=lambda: next(replacements), pool_gather=pooled, read=lambda _: [])
         held = {(identity, config): kernels for identity, config, kernels in refusals.refusal_snapshot()}
         assert all(refusal in held[key] for key in aliases | {initial})
+
+    # A pinned tile still spills when its caller installs a fresh opaque context on every trace.
+    # The second lowering has new aliases, but the same physical launches, so keep the first.
+    with refusals.scope():
+        retraces = iter((separated, second))
+        kept = []
+        report.kept(first, relower=lambda: next(retraces), pool_gather=beside(local),
+                    read=lambda _: [], kept_from=kept)
+        assert kept == [first]
+        assert not refusals.refusal_snapshot()
+        assert {sending, *aliases} <= refusals._kept()
