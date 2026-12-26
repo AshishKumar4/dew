@@ -784,7 +784,9 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
 
     if (disabled := kernel_options.rime_passes_disabled(
             xla_choice=_requirements(lowered).xla_choice)) is not None:
-        options = kernel_options.without_pass(options, disabled)
+        embedded = overrides(lowered, None).get(kernel_options.DISABLED_PASSES)
+        base = {kernel_options.DISABLED_PASSES: embedded} if isinstance(embedded, str) and embedded else None
+        options = kernel_options.without_pass(kernel_options.merged(base, options), disabled)
     if xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))

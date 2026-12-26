@@ -351,11 +351,12 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
 
     # Call-scoped `kernels.use(grouped_matmul="xla")` inside a traced function expires before compile;
     # the lowered module carries the mark so `targeted()` still turns off Stage 5 while keeping explicit
-    # `rime.*` composites active, and an inner override back to `"rime"` lifts the mark.
+    # `rime.*` composites active, preserves embedded `xla_disable_hlo_passes` on the jit, and an inner
+    # override back to `"rime"` lifts the mark.
     def inner_xla_mixed(a, b, s):
         rime_out = gemm.gemm(a, b, s, out_dtype=jnp.bfloat16)
         with kernels.use(grouped_matmul="xla"):
-            xla_out = a @ a
+            xla_out = gemm.gemm(a, a, out_dtype=jnp.bfloat16)
         return rime_out, xla_out
 
     def inner_overridden(a, b):
@@ -366,6 +367,11 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
         inner_lowered = jax.jit(inner_xla_mixed).lower(x, w, sizes)
         inner_opts = compiling.targeted(inner_lowered, options.compiler_options())
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
+        embedded_lowered = jax.jit(
+            inner_xla_mixed,
+            compiler_options=options.without_pass(None, options.RIME_REWRITER_PASS),
+        ).lower(x, w, sizes)
+        embedded_opts = compiling.targeted(embedded_lowered, None)
         override_lowered = jax.jit(inner_overridden).lower(x, x)
         override_opts = compiling.targeted(override_lowered, options.compiler_options())
     assert inner_opts is not None
@@ -375,5 +381,9 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     (inner_mod,) = hlo.compiled_modules(inner_compiled)
     inner_rime_calls = [op for op in hlo.instructions(inner_mod) if op.custom_call_target == "__rime$kernel"]
     assert len(inner_rime_calls) == 1, inner_rime_calls
+    assert embedded_opts is not None
+    embedded_disabled = set(str(embedded_opts[options.DISABLED_PASSES]).split(","))
+    assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS,
+            options.RIME_COMPOSITE_PASS} <= embedded_disabled, embedded_opts
     override_disabled = set(str((override_opts or {}).get(options.DISABLED_PASSES, "")).split(","))
     assert options.RIME_FUSION_PASS not in override_disabled, override_opts

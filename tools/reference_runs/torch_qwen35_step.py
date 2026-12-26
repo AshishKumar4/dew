@@ -61,28 +61,25 @@ KINDS = ("gemm", "attention", "gdn", "elementwise", "reduce", "layout", "optimiz
 def _rime_cuda_requirements() -> tuple[list[str], str]:
     """Read Dew's pinned Linux `rime==<version>` and package index lines from `constraints.txt` so the
     CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
-    from packaging.requirements import Requirement
-
     constraints = Path(__file__).resolve().parents[2] / "constraints.txt"
     indexes: list[str] = []
     rime_version: str | None = None
     for raw in constraints.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
             continue
         if line.startswith("--extra-index-url "):
             indexes.append(line)
             continue
-        if line.startswith("-"):
+        spec, sep, marker = line.partition(";")
+        if sep and re.search(r"sys_platform\s*!=\s*['\"]linux['\"]", marker):
             continue
-        req = Requirement(line)
-        if req.name != "rime":
-            continue
-        if req.marker is not None and not req.marker.evaluate({"sys_platform": "linux"}):
-            continue
-        pinned = [spec.version for spec in req.specifier if spec.operator == "=="]
-        if len(pinned) == 1:
-            rime_version = pinned[0]
+        spec = spec.strip()
+        if spec.startswith("rime=="):
+            version = spec.removeprefix("rime==").strip()
+            if not version or any(ch.isspace() for ch in version) or ";" in version:
+                raise RuntimeError(f"constraints.txt ({constraints}) has malformed rime pin: {raw!r}")
+            rime_version = version
     if not indexes or rime_version is None:
         raise RuntimeError(f"constraints.txt ({constraints}) does not pin rime and Dew's package index")
     return indexes, rime_version
