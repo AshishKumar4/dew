@@ -94,7 +94,7 @@ Pushing Qwen3-0.6B in bfloat16 (1.1 GiB) from three RTX 3090s to a fourth took a
 
 **`NCCLPush`.** Start vLLM with `--weight-transfer-config '{"backend": "nccl"}'` and `VLLM_SERVER_DEV_MODE=1`. `library` is the engine's own `libnccl.so.2`, because NCCL refuses a peer of another version. For a vLLM installed with pip it is `<venv>/lib/python3.12/site-packages/nvidia/nccl/lib/libnccl.so.2`. The trainer does not need torch.
 
-Both were checked with vLLM 0.30.0.
+Both were checked with vLLM 0.35.0, on one GPU and split over two.
 
 ### Agent harnesses
 

@@ -3,7 +3,7 @@
 `SafetensorsReload` writes the policy to disk and every engine reads it back.
 `NCCLPush` sends the same tensors, `Pretrained.export`'s in the source layout,
 from one trainer GPU into each replica's GPUs over an NCCL group the two sides
-open together. vLLM (checked against v0.30.0) serves that group when launched
+open together. vLLM (checked against v0.35.0) serves that group when launched
 with `--weight-transfer-config '{"backend": "nccl"}'` and
 `VLLM_SERVER_DEV_MODE=1`: its workers join a group of `1 + world size` ranks at
 `rank_offset=1` and receive each tensor by broadcast from rank 0, in the order
@@ -253,7 +253,7 @@ def _read_along(exported: Mapping[str, np.ndarray], chunks: Sequence[Sequence[st
 class NCCLPush:
     """Publishes a policy version to vLLM replicas by NCCL broadcast from a trainer GPU.
 
-    The replicas run vLLM (checked against v0.30.0) launched with
+    The replicas run vLLM (checked against v0.35.0) launched with
     `--weight-transfer-config '{"backend": "nccl"}'` and
     `VLLM_SERVER_DEV_MODE=1`. The module docstring of `dew.inference.nccl`
     describes the handshake and the push in full.

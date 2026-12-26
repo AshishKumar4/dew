@@ -738,7 +738,7 @@ class SafetensorsReload:
     is not true. Both engines report some failures as a 200 with
     `{"success": false}`.
 
-    For vLLM (`engine="vllm"`, v0.30.0, `VLLM_SERVER_DEV_MODE=1`), the push
+    For vLLM (`engine="vllm"`, v0.35.0, `VLLM_SERVER_DEV_MODE=1`), the push
     reloads the directory through `/collective_rpc` inside the publication
     lifecycle it shares with `NCCLPush`: every replica pauses with
     `mode=wait`, takes the weights, resets its prefix cache, sets the weight
@@ -826,7 +826,7 @@ def _refused(version: int, engines: Sequence[str], failures: Mapping[str, BaseEx
 
 def _vllm_publication(engines: Sequence[str], version: int, timeout: float,
                       deliver: Callable[[], Mapping[str, BaseException]], *, stamped: bool = False) -> None:
-    """Publish `version` to vLLM replicas (v0.30.0, `VLLM_SERVER_DEV_MODE=1`) around a transport's `deliver`.
+    """Publish `version` to vLLM replicas (v0.35.0, `VLLM_SERVER_DEV_MODE=1`) around a transport's `deliver`.
 
     Every replica pauses with `mode=wait`, so its in-flight draws finish on
     the old weights and no new one starts. `deliver` then loads the weights
