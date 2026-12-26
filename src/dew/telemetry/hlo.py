@@ -29,6 +29,7 @@ default pool does not meet it. A module is read through XLA's bindings, each ins
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import importlib
@@ -43,7 +44,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 
+from dew import _cache
 from dew._devices import RIME_PLATFORMS
+from dew._records import scoped
 
 if TYPE_CHECKING:
     from google.protobuf.descriptor_pool import DescriptorPool
@@ -441,18 +444,34 @@ def scheduled(module: NativeModule | Module | bytes) -> dict[str, tuple[str, ...
 def compiled_modules(compiled: jax.stages.Compiled) -> tuple[NativeModule, ...]:
     """The optimized HLO modules of `compiled`'s executable, none where its compile holds no executable (a
     compile-only one's) or Rime compiled it (`rime_compiled`): every reader's, of a program of any size
-    (`walk`). Read once an executable, as long as it lives: its FLOP count, its buffers' walk, its kernels'
-    and its convolutions' checks each read a compiled step, and each read took its modules from XLA again
-    (eight reads of a frontier step compiled ahead for eight sm103 GPUs, 2.1 s of its start, row 16049)."""
-    if compiled not in _MODULES:
-        executable = compiled.runtime_executable()
-        _MODULES[compiled] = (() if executable is None or rime_compiled(compiled)
-                              else tuple(executable.hlo_modules()))
-    return _MODULES[compiled]
+    (`walk`). Each read takes them from XLA's client, which hands a module copy of its own to each (a PJRT
+    plugin's executable deserializes it), so none is kept beside an executable that lives on; within
+    `modules_held`, a program's are read once."""
+    held = _HELD_MODULES.get()
+    if held is not None and compiled in held:
+        return held[compiled]
+    executable = compiled.runtime_executable()
+    modules = () if executable is None or rime_compiled(compiled) else tuple(executable.hlo_modules())
+    if held is not None:
+        held[compiled] = modules
+    return modules
 
 
-_MODULES: weakref.WeakKeyDictionary[jax.stages.Compiled, tuple[NativeModule, ...]] = (
-    weakref.WeakKeyDictionary())
+type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, tuple[NativeModule, ...]]
+
+_HELD_MODULES: contextvars.ContextVar[_Held | None] = _cache.untraced(
+    contextvars.ContextVar("dew_held_modules", default=None))
+
+
+def modules_held() -> contextlib.AbstractContextManager[None]:
+    """Within the block, each compiled program's modules read once (`compiled_modules`), and let go past it,
+    the block's outermost: a plan's and a compile ahead's readers (its FLOP count, its buffers' walk, its
+    kernels' and convolutions' checks) each read the programs it compiles, eight reads of a frontier step
+    compiled ahead for eight sm103 GPUs, 2.1 s of its start (row 16049), while the copies a trainer's or a
+    server's live programs would hold are a module each for as long as they run (row 20292). Held by the
+    program's weak key, so a probe a fit search drops within the block frees its modules with it."""
+    return (contextlib.nullcontext() if _HELD_MODULES.get() is not None
+            else scoped(_HELD_MODULES, weakref.WeakKeyDictionary()))
 
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:

@@ -104,6 +104,7 @@ from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.sharding import Link
 from dew.telemetry.compiles import Ledger, measured
+from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
 from dew.training.memory import unlimited
 from dew.training.profiling import pgle_runs
@@ -2098,7 +2099,7 @@ def _compiled_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: B
     planning's seconds by their parts (`AheadOfTime.planned_parts`)."""
     from dew.training.distributed import START_PROGRAM
 
-    with Ledger(None) as work, stepping_whole():
+    with Ledger(None) as work, stepping_whole(), modules_held():
         ahead = _planned_ahead(trainer, batch, frontier=frontier, plan=plan, topology=topology, known=known,
                                resume=resume)
     parts = {"start": 0.}

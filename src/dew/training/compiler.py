@@ -57,6 +57,7 @@ from dew.state import (
     together,
 )
 from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
+from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training import kept_steps
 from dew.training._candidates import (
@@ -1446,7 +1447,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         executable, `compile_ahead`), with `frontier` the rungs above it (`FitSearch.above`), its rung
         recorded (`keep_rung`); `placed`, the variables as placed, where `state` holds their shapes alone
         (`_plan`)."""
-        planned, compiled, keep = self._plan(stepping, state, batch, trials, frontier, placed=placed)
+        with modules_held():
+            planned, compiled, keep = self._plan(stepping, state, batch, trials, frontier, placed=placed)
         keep()
         return planned, compiled
 
