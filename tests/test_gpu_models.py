@@ -16,8 +16,8 @@ of its own, run through it in one process (`gpu_flow`), each cell its own file's
 - The paged BF16 decode kernel's value and derivatives are the gathered attention's, every width, window,
   softcap and sink, and a softcapped model decodes a paged cache on par with its compact one, one flow on
   sm80 or later (test_kv_cache).
-- A VAE encoder and its VJP, and a strided convolution's every linearization, compiled for the GPU are on
-  par with its host's (test_models: a device whose compiler is not the host's, which a CPU lane is not).
+- A VAE encoder and its VJP on par with Diffusers on the host, and a strided convolution's every
+  linearization on par with the host compiler's (test_models).
 - The MoE router's launch (Rime's) chooses and weighs on par with XLA's router, its gradients too, every
   cell of the GPU's generation (router_matrix).
 - The MoE routed sums on the rows' launches gather and combine a token's routes on par with XLA's, their
@@ -83,8 +83,8 @@ def test_the_models_keep_their_hosts_precision_on_the_gpu(without_deterministic_
     the host's, under the suite's XLA flags as the test above (`without_deterministic_ops`, row 5491): a VAE
     encoder and its VJP at two batches, and a strided convolution's every linearization (row 12439)."""
     run_cells([
-        *(Cell(f"a VAE encoder keeps its host's precision: batch {batch}, {'vjp' if backward else 'encode'}",
-               functools.partial(models.a_vae_encoder_keeps_the_host_reference_precision, batch, backward))
+        *(Cell(f"VAE encoder against Diffusers: batch {batch}, {'vjp' if backward else 'encode'}",
+               functools.partial(models.test_a_vae_encoder_is_as_exact_as_diffusers, batch, backward))
           for batch in (1, 4) for backward in (False, True)),
         *(Cell(f"a strided convolution's {transform} keeps its host's precision",
                functools.partial(models.strided_convolution_linearizations_keep_host_precision, transform))

@@ -2422,7 +2422,7 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
     from dew.state import apart, taken, together
     from dew.training._windows import allocated_window
     from dew.training._written import saved_programs
-    from dew.training.interval import added_tokens, book_shapes, booked, bookkeep, copied, latest, streak_of
+    from dew.training.interval import book_shapes, booked, bookkeep, copied, latest, streak_of
 
     candidate, split = planned.candidate, planned.split
     placed = placed_shapes(start.abstract, start.shardings)
@@ -2449,7 +2449,6 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
             streak_of(counted)
             if committed is not None and committed.inspected is not None:
                 latest((committed.count, committed.inspected), (committed.count, committed.inspected))
-            added_tokens(counted.tokens, counted.tokens)
             with _collected(programs, _arguments):
                 copied(together(moving, frozen))
     returned = together(compiled_output_shapes(planned.executable)[0], frozen)

@@ -1946,7 +1946,7 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
         source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
         with generation.probing():
             consumes = norm_swiglu.consumes_supplied_total(
-                norm.norm.implementation, source, norm.scale, norm.norm.dtype or dtype,
+                norm.norm.implementation, source, norm.scale, norm.norm.result_dtype(dtype),
                 fp32_statistics=True)
         if not consumes:
             # Only a supplied-total norm consumer uses the GEMM sum-of-squares epilogue.

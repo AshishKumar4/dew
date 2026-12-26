@@ -538,12 +538,12 @@ class BoundedNorm(Protocol):
     """A norm whose derivatives in its input a curvature bound through it reads (a damped in-context
     step's under a head transform, `CausalTransformer.head_bounds`): `spread(x)`, per row the root mean
     square its statistic reads (of `x` centered for a layer norm, the least of its groups' for a grouped
-    RMS norm), and `derivative_bounds(width)`, its bounds at a floor of that spread (`NormBounds`). A norm
+    RMS norm), and `derivative_bounds(width, dtype=x.dtype)`, its bounds at a floor of that spread. A norm
     that bounds none of its derivatives declares neither, and a bound through it is refused."""
 
     def spread(self, x: jax.Array) -> jax.Array: ...
 
-    def derivative_bounds(self, width: int) -> NormBounds: ...
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds: ...
 
 
 @runtime_checkable
