@@ -350,6 +350,15 @@ def environment_of(tmp_path: Path) -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": paths}
 
 
+def cold(environment: dict[str, str], cache: Path) -> dict[str, str]:
+    """`environment` with a compilation cache of its own at `cache`, empty: a run handed its programs compiled
+    ahead compiles every other it runs, as a fresh node would, so a program its file does not hand is a
+    compile it counts (`Program.built`, `compiled_in`), where an earlier process's cache served it unseen
+    (row 20319)."""
+    cache.mkdir()
+    return {**environment, "JAX_COMPILATION_CACHE_DIR": str(cache)}
+
+
 def computing_otherwise(environment: dict[str, str]) -> dict[str, str]:
     """`environment` with `COMPUTING` among its XLA flags."""
     return {**environment, "XLA_FLAGS": f"{environment.get('XLA_FLAGS', '')} {COMPUTING}".strip()}
@@ -394,11 +403,11 @@ def test_programs_built_with_no_gpu_run_on_this_gpu_with_nothing_compiled_bit_fo
                     str(tmp_path / "arguments.pkl"), str(tmp_path / "here.pkl")], env=environment, check=True)
     here = pickle.loads((tmp_path / "here.pkl").read_bytes())
     subprocess.run(build, env=deviceless, check=True)
-    # Loaded and run in a fresh process whose compilers' dumps must stay empty; refused in one whose XLA
-    # computes otherwise.
+    # Loaded and run in a fresh process over an empty cache (`cold`) whose compilers' dumps must stay empty;
+    # refused in one whose XLA computes otherwise.
     run = [sys.executable, str(tmp_path / "run.py"), str(tmp_path / "programs.dew-aot"),
            str(tmp_path / "arguments.pkl"), str(tmp_path / "outputs.pkl")]
-    subprocess.run(run, env=dumps(tmp_path / "dumps", environment), check=True)
+    subprocess.run(run, env=dumps(tmp_path / "dumps", cold(environment, tmp_path / "run-cache")), check=True)
     assert compiled_in(tmp_path / "dumps") == []
     subprocess.run([sys.executable, str(tmp_path / "refused.py"), str(tmp_path / "programs.dew-aot")],
                    env=computing_otherwise(environment), check=True)
@@ -440,7 +449,8 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
     arms = {}
     for arm in ("ahead", "resumed", "plain"):
         subprocess.run([sys.executable, str(tmp_path / "fine_tune.py"), arm, str(tmp_path),
-                        str(tmp_path / "step.dew-aot")], env=environment, check=True)
+                        str(tmp_path / "step.dew-aot")], env=cold(environment, tmp_path / f"{arm}-cache"),
+                       check=True)
         arms[arm] = json.loads((tmp_path / f"{arm}.json").read_text())
     ahead, resumed, plain = arms["ahead"], arms["resumed"], arms["plain"]
     # The run handed its programs compiled ahead, and the one resuming it from its sixth step's save, compile
@@ -478,7 +488,7 @@ def test_a_sampled_run_compiled_ahead_for_this_gpu_compiles_none_of_its_counts_o
              str(pool_share())]
     subprocess.run(build, env={**environment, "CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu"}, check=True)
     subprocess.run([sys.executable, str(tmp_path / "sampled.py"), str(tmp_path / "step.dew-aot")],
-                   env=environment, check=True)
+                   env=cold(environment, tmp_path / "run-cache"), check=True)
 
 
 PICKS_READ = """
