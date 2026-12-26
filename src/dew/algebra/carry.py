@@ -7,7 +7,7 @@ rulesets, `PriceSchedule::Carry`) with zero Python e-graph rules or callbacks.""
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -16,7 +16,7 @@ import rime as _rime
 
 from dew._cache import ALGEBRA
 from dew._rime import cost, pricing, terms
-from dew._rime.algebra import TypedJobBuilder
+from dew._rime.algebra import TypedJobBuilder, iter_subterms
 from dew._rime.terms import Term
 from dew.algebra import engine, extract, forms, rules, walks
 from dew.algebra.forms import Refused
@@ -46,9 +46,9 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     declared = {1 + index: bound for index, bound in (ranges or {}).items()}
     region = terms.region(closed, declared if state_range is None else {**declared, 0: state_range})
     first = len(closed.jaxpr.constvars)
-    reading = {first}
+    state_term = Term.leaf(first)
     for opaque in region.opaque:
-        if any(term is not None and _reads(term, reading) for term in opaque.inputs):
+        if any(state_term in terms.subterms(term) for term in opaque.inputs if term is not None):
             raise Refused(f"{opaque.equation.primitive.name}: an equation outside the language reads the "
                           "carried state")
     outputs = list(region.outputs)
@@ -67,7 +67,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     emit_roots = tuple(roots[index] for index in emitted_indices)
     sequential = Term.bundle(carry_roots)
     others = Term.bundle(emit_roots)
-    builder.emit_set("reads", (Term.leaf(first),), 1)
+    builder.emit_set("reads", (state_term,), 1)
     builder.emit_root("carry", sequential)
     builder.emit_root("emit", others)
     nodes, seeds, root_bindings = builder.build()
@@ -118,48 +118,64 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     after = sequential["valued"] + parallel["valued"]
     derivations.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
 
-    return _build_split_callables(region, list(closed.consts), first, reading, carry_forms, emit_forms)
+    return _build_split_callables(region, list(closed.consts), state_term, carry_forms, emit_forms)
 
 
 def _build_split_callables(
     region: terms.Region,
     consts: list,
-    first: int,
-    reading: set[int],
+    state: Term,
     carry_forms: list[Term],
     emit_forms: list[Term],
 ) -> Split:
     """Builds the `(prepare, carry, emit)` callables from extracted carry and emit forms."""
-    prepared = list({terms.key(term): term for form in (*carry_forms, *emit_forms)
-                     for term in _free(form, reading)}.values())
-    emitted = {terms.key(term) for form in emit_forms for term in _free(form, reading)}
+    roots = (*carry_forms, *emit_forms)
+    reads = {state}
+    for term in iter_subterms(roots):
+        if isinstance(term, Term) and any(arg in reads for arg in term.args if isinstance(arg, Term)):
+            reads.add(term)
 
-    def operand(term: Term) -> bool:
-        return terms.args_of(term, Term.leaf) is not None
+    def independent(forms: Sequence[Term]) -> dict[Term, None]:
+        # Stop at each largest state-free operand. Keep the caller's order across roots.
+        found = {}
+        seen = set()
+        pending = list(reversed(forms))
+        while pending:
+            term = pending.pop()
+            if term in seen:
+                continue
+            seen.add(term)
+            if term in reads:
+                pending.extend(arg for arg in reversed(term.args) if isinstance(arg, Term))
+            elif term.op != terms.ref(Term.literal):
+                found[term] = None
+        return found
+
+    emitted = independent(emit_forms)
+    prepared = tuple(independent(carry_forms) | emitted)
 
     def prepare(*values, issue=None):
         leaves = [*consts, None, *values]
 
-        def evaluated(term: Term):
-            role = EMIT_ROLES[1] if terms.key(term) in emitted else CARRY_ROLES[1]
-
+        def evaluate(role):
             def named(left: Term, right: Term) -> str:
-                return "scores" if role == EMIT_ROLES[1] and operand(left) and operand(right) else role
+                if role == EMIT_ROLES[1] and left.op == right.op == terms.ref(Term.leaf):
+                    return "scores"
+                return role
+            return walks.evaluator(region, leaves, {}, product=issue, named=None if issue is None else named)
 
-            naming = None if issue is None else named
-            return walks.evaluator(region, leaves, {}, product=issue, named=naming)(term)
-
-        return tuple(evaluated(term) for term in prepared)
-
-    state_key = terms.key(Term.leaf(first))
+        # Products are named by side. Share results within a side, or across both with no custom issuer.
+        carry = evaluate(CARRY_ROLES[1])
+        emit = carry if issue is None else evaluate(EMIT_ROLES[1])
+        return tuple((emit if term in emitted else carry)(term) for term in prepared)
 
     def reading_forms(chosen: list[Term], roles: tuple[str, str]) -> Callable:
         def named(left: Term, right: Term) -> str:
-            return roles[0] if state_key in (terms.key(left), terms.key(right)) else roles[1]
+            return roles[0] if state in (left, right) else roles[1]
 
         def run(given: tuple, h, issue=None) -> tuple:
-            known = {terms.key(term): value for term, value in zip(prepared, given, strict=True)}
-            leaves = [*([None] * first), h]
+            known = dict(zip(prepared, given, strict=True))
+            leaves = [*([None] * len(consts)), h]
             value = walks.evaluator(region, leaves, known, product=issue,
                                     named=None if issue is None else named)
             return tuple(value(form) for form in chosen)
@@ -204,42 +220,3 @@ def _emit_carry_products(builder: TypedJobBuilder, region: terms.Region) -> None
         builder.emit_set("mode_power", (made,), slack)
         builder.emit_set("plain_of", (index,), made)
         builder.emit_set("swap_of", (index,), swapped)
-
-
-def _reads(term: Term, reading: set[int]) -> bool:
-    """Whether `term` reads one of the `reading` leaves."""
-    return any((args := terms.args_of(sub, Term.leaf)) is not None and terms.integer(args[0])
-               in reading for sub in terms.subterms(term))
-
-
-def _free(form: Term, reading: set[int]) -> list[Term]:
-    """`form`'s largest terms that read none of the `reading` leaves, but its literals, in its order."""
-    operands: dict[Hashable, list[Term]] = {}
-    reads_map: dict[Hashable, bool] = {}
-    pending: list[tuple[Term, bool]] = [(form, False)]
-    while pending:
-        term, ready = pending.pop()
-        named = terms.key(term)
-        if ready:
-            leaf = terms.args_of(term, Term.leaf)
-            reads_map[named] = (leaf is not None and terms.integer(leaf[0]) in reading) or any(
-                reads_map[terms.key(operand)] for operand in operands[named])
-            continue
-        if named in operands:
-            continue
-        operands[named] = [arg for arg in terms.args_of(term, terms.LANGUAGE_REFS) or ()
-                           if isinstance(arg, Term)]
-        pending.append((term, True))
-        pending.extend((operand, False) for operand in operands[named])
-    found: dict[Hashable, Term] = {}
-    walked, below = set(), [form]
-    while below:
-        term = below.pop()
-        if (named := terms.key(term)) in walked:
-            continue
-        walked.add(named)
-        if reads_map[named]:
-            below.extend(reversed(operands[named]))
-        elif terms.args_of(term, Term.literal) is None:
-            found.setdefault(named, term)
-    return list(found.values())
