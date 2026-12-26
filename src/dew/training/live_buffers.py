@@ -33,10 +33,12 @@ import dataclasses
 import functools
 import itertools
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Protocol, TypedDict
 
 import jax
+import jax.numpy as jnp
 from jax._src import ad_checkpoint
 
 from dew._pool import RIME_PLATFORMS
@@ -980,8 +982,34 @@ def _projected(made, index: tuple[int, ...], instructions, computations, *, ente
             if namer is None and not index and (found := _result_name(made, ())):
                 named, namer = found, made
             made, index = instructions[made.operand_ids[0]], (made.tuple_index, *index)
+        elif _anchored(made) and not _result_name(made, index):
+            # JAX's anchor over a residual's producer passes its value on as it is: its operand's name.
+            made = instructions[made.operand_ids[0]]
         else:
             return made, index, named, namer
+
+
+def _anchored(made) -> bool:
+    """Whether `made` is the reduce-precision JAX's remat writes over each residual's producer at its own
+    type's whole precision (`jax._src.ad_checkpoint._insert_reduce_precision`: its exponent and mantissa
+    bits the type's `finfo`), which passes that value on as it is. XLA fuses it into the producer's fusion,
+    its root over the named value (an Ampere GPU's GEMM fusion of a scan's residual, its epilogue the named
+    tanh): the value is its operand's, and so is the name."""
+    return (made.opcode == "reduce-precision"
+            and _precision(made.shape.element_type) == (made.exponent_bits, made.mantissa_bits))
+
+
+@functools.cache
+def _precision(element_type: int) -> tuple[int, int] | None:
+    """The exponent and mantissa bits of XLA's floating type `element_type` (its dtype's `finfo`: `f32`'s
+    float32, `bf16`'s bfloat16, `f8e4m3fn`'s float8_e4m3fn), None for any other type."""
+    name = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number[element_type].name.lower()
+    floating = re.fullmatch(r"(b?)f(\d+)(\w*)", name)
+    if floating is None:
+        return None
+    brain, bits, form = floating.groups()
+    precision = jnp.finfo(jnp.dtype(f"{brain}float{bits}" + (f"_{form}" if form else "")))
+    return precision.nexp, precision.nmant
 
 
 def _cublas(maker) -> bool:
