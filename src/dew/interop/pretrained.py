@@ -1325,8 +1325,8 @@ class _Options:
             if codec is None:
                 raise ValueError("packed_weights serves a quantized source's weights as their codes; "
                                  "this source states no quantization")
-            names = decoders.wrapper_route(routed.route.wrapper) if isinstance(routed.route, WrapperRoute) else None
-            quantized_loads.refuse_unrounded(headers, codec, self.dtype, route=names)
+            slots = partial(_expert_slots, routed.config, routed.route)
+            quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
 
 
 class RecordedBundle(NamedTuple):
@@ -2225,6 +2225,21 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
                               description.tokenizer_folder, **description.fields)
 
 
+def _expert_slots(config: Mapping[str, object], route: SourceRoute, tensors: Mapping[str, unread.Stored]
+                  ) -> decoders.ExpertSlots | None:
+    """The decoder reader's expert projection bindings, for headers and values alike."""
+    match route:
+        case DecoderRoute(record=record):
+            return decoders.expert_slots(record, _records.text(config["model_type"], "model_type"))
+        case WrapperRoute(wrapper=wrapper):
+            return decoders.expert_slots(wrapper["text"], decoders.language_family(wrapper), wrapper=wrapper)
+        case VerifiedRoute(verified=verified):
+            family = verified.entry(config, tensors.keys())
+            return decoders.expert_slots(verified.record(config, family), family)
+        case _:
+            return None
+
+
 class _Translated(NamedTuple):
     """A native source translated (`_translated`): its model bound, and what `save` needs to write a
     quantized source back (`_decoded`)."""
@@ -2253,9 +2268,8 @@ def _translated(config: Mapping[str, object],
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         from dew.interop.quantized_weights import source_aliases
 
-        names = decoders.wrapper_route(route.wrapper) if isinstance(route, WrapperRoute) else None
-        quantized_loads.refuse_unrounded(lambda: tensors, codec, options.dtype, route=names)
-        packing, banks, compared = quantized_loads.packed_banks(tensors, codec, route=names)
+        packing, banks, compared = quantized_loads.packed_banks(
+            tensors, codec, slots=_expert_slots(config, route, tensors), dtype=options.dtype)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
         # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
         aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute),

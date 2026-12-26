@@ -57,6 +57,7 @@ from dew.interop.decoder_parts import (
     WrapperFields,
     _unread,
     decoder_tensors,
+    expert_slot,
     folder_config,
     held_parts,
     modeling_overrides,
@@ -1213,6 +1214,31 @@ def validate_source_aliases(names: Collection[str], read: Callable[[str], Compar
         return _text_aliases(names, read, fields, _tied_names(family, fields, names))
     tied = _text_aliases(text, lambda name: read(text[name]), fields)
     return aliases + tuple((text[a], text[b]) for a, b in tied)
+
+
+type ExpertSlots = Callable[[str], tuple[tuple[str, ...], int] | None]
+
+
+def expert_slots(record: DecoderFields, model_type: str | DecoderFamily | None = None, *,
+                 wrapper: WrapperFields | None = None) -> ExpertSlots:
+    """Resolve each stored expert matrix to its stacked kernel and index.
+    Use the same family and local names as the decoder reader. Fused weights
+    and wrapper components outside the language model have no such slot.
+    """
+    family = _family_for_config(record) if model_type is None else family_entry(model_type)
+    route = None if wrapper is None else wrapper_route(wrapper)
+
+    def member(name: str) -> tuple[tuple[str, ...], int] | None:
+        if route is not None:
+            component, name = route(name)
+            if component != "language_model":
+                return None
+        binding = family.routes.read(name, record)
+        if binding is None or binding.path is None or binding.path[-1] != "kernel":
+            return None
+        return expert_slot(binding.path)
+
+    return member
 
 
 def source_depths(record: DecoderFields, model_type: str | DecoderFamily | None = None

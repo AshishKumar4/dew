@@ -390,6 +390,8 @@ class PackedWeight:
     shape: tuple[int, ...]
     bank: Callable[[], PackedBank]
     rows: DecodedRows
+    requires_stack: bool = False
+    """An individual projection served in this format only as a member of a routed expert bank."""
 
 
 def _paired_bank(pairs: Stored, scales: Stored, scale: Stored, *, signed_zeros: bool) -> PackedBank:
@@ -428,7 +430,8 @@ def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows
             or exponents.shape != (*codes.shape[:-1], codes.shape[-1] // GROUP)):
         raise ValueError(f"{name} is MXFP8, F8_E4M3 values under one exponent per {GROUP}, got {codes.dtype} "
                          f"{codes.shape} under {exponents.shape}")
-    return PackedWeight(tuple(codes.shape), partial(_mxfp8_bank, codes, exponents), rows)
+    return PackedWeight(tuple(codes.shape), partial(_mxfp8_bank, codes, exponents), rows,
+                        requires_stack=codes.ndim == 2)
 
 
 @dataclass(frozen=True)
@@ -1006,8 +1009,6 @@ def _fp8_as_packed(tensors: Mapping[str, Stored], name: str, *, mxfp8: bool) -> 
     call."""
     if not mxfp8:
         return "its scales are no powers of two over 32 inputs of a row"
-    if _ROUTED.search(name) is None:
-        return "it is no routed expert's, and its layer multiplies a decoded matrix"
     codes, scales = unread.held(tensors[name]), unread.held(tensors[name + SCALE_SUFFIX])
     if codes.dtype != ml_dtypes.float8_e4m3fn or codes.shape[-1] % GROUP:
         return f"its {codes.dtype} rows of {codes.shape[-1]} are no whole blocks of F8_E4M3 values"
