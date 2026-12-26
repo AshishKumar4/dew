@@ -77,7 +77,7 @@ class Reduction:
     exponent: Literal[2, "e"] = "e"
     ranges: Mapping[str, float | tuple[float, float]] = dataclasses.field(default_factory=dict)
     exact: bool = False
-    """Whether its forms are extracted exactly (`extract.cheapest`): a declaration whose greedy extraction the
+    """Whether Rime extracts its forms exactly: a declaration whose greedy extraction the
     test suite's oracle finds dearer than the optimum (`dew._cache.Passes.checked`)."""
     exponential: Callable[..., jax.Array] | None = None
     """The implementation of its exponential (`exponent`'s base), `exponential(x, scale=1.0)`, `exp(x scale)`
@@ -347,8 +347,7 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
     (none where it reads and writes none). Under the extractor's oracle (`Passes.checked`, which `context`
     keys) an entry is one a derivation the oracle held wrote, keyed by the oracle's own inputs too
     (`extract.oracle`): its verdict, a function of the e-graph the key derives and of those, is the same
-    evidence read as derived; a derivation it refuses (`extract.Dearer`, a solve HiGHS ends short) writes
-    none."""
+    evidence read as derived. A refusal (`rime.GreedyDearerError` or an incomplete solve) writes none."""
     declaration, names, shapes = tile.declaration, tile.names, tile.shapes
     # Stored across processes, keyed by everything the forms read (`stored.key`), its sets by their names
     # where the source registers them all (`rules.sourced`). Both derive from the one live set of rules.
@@ -454,7 +453,6 @@ def _derived_on(
     merge_handles = [builder.bind(term) for term in merge_terms]
     _flush(session, builder)
 
-    schedule = cost.walk(tile.target)
     floors = _floors(session, builder, region, reductions)
     leaves_payload, params_payload = cost.region_payload(region, tile.target)
     primary_root_terms = [
@@ -467,7 +465,6 @@ def _derived_on(
     states_contract = cost.region_states(region, reductions)
     checked = ALGEBRA.value.checked
     builtin, extra = engine.split_native_rulesets(admitted)
-    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
     planned = session.run_derivation_plan(
         plan.rescaled, plan.rescaled, plan.moments,
         builtin,
@@ -478,19 +475,15 @@ def _derived_on(
         exact=tile.declaration.exact, checked=checked, literals=literals_contract,
         expected_roots=expected_roots,
         states=states_contract, rescaled_ops=sorted(tile.rescaled),
-        oracle_options=list(ALGEBRA.value.oracle),
-        verdict_writable_dir=writable_dir,
-        verdict_fallback_dirs=fallback_dirs,
+        **extract.oracle_inputs(),
     )
-    chosen_bundle, _, total_work, _, total_extra = extract.resolve_native_outcome(
-        planned["extraction"]
-    )
+    chosen_bundle, levels, *_ = extract.resolve_native_outcome(planned["extraction"])
     chosen = engine.extract_bundle_forms(chosen_bundle)
-    after = cost.Seconds(total_work, schedule, total_extra)
+    after = levels[0]["valued"]
 
     accumulated, added, merged = _unpack_held_forms(planned, chosen[len(roots):], len(reductions))
     chosen = chosen[:len(roots)]
-    if not math.isfinite(after.value):
+    if not math.isfinite(after):
         unwritten = next(
             root
             for root, form in zip(roots, chosen, strict=True)
@@ -500,7 +493,7 @@ def _derived_on(
             f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
             "monoid or a decoupled exponent"
         )
-    report = engine.report_from_rust(planned["report"], tile.began, after=after.value)
+    report = engine.report_from_rust(planned["report"], tile.began, after=after)
     count = len(reductions)
     steps, merges, finished = chosen[:count], chosen[count:2 * count], iter(chosen[2 * count:])
     finishes = tuple(

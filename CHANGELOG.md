@@ -21,6 +21,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   encoded from the values trained, not from their cast.
 - A profile captured under Rime's PJRT plugin says where it lacks its GPUs' kernels, and keeps as many of them
   as one under XLA's client. It was reported whole with none at all, which reads as an idle GPU.
+- A run whose layers trained in part loads again under a layout that keeps what is frozen whole
+  (`Layout.frozen_whole`): a decode stacks like layers only where they lie alike, and runs the others one by
+  one. The load was refused.
+- A scan holds no more layers than `CausalTransformer.bank_layers` says, a decode's, a trainer's and a looped
+  pass's reads' alike. The bound was dropped wherever a decoder's layers lay on its devices.
 - `dew.jit` compiles a plain JAX or Flax program as written, through Dew's compile point. It no longer rewrites
   the program's matrix products and attention onto Dew's kernel templates, which are retired, and the algebra's
   compile-time passes (fusion, recognition and their hooks) are deleted. The Dew layers a program calls take

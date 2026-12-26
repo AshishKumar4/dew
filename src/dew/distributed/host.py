@@ -277,9 +277,26 @@ class HostPlacement:
             tree = jax.tree.map(lambda leaf: leaf, tree)
         if self.mesh is None:
             return onto_default_device(tree, cast)
+        return stream(tree, self._resolved(self.mesh, tree, dtypes), cast=cast)
+
+    def laid(self, tree: Variables, *, dtypes: Callable[[KeyPath, np.dtype], np.dtype]) -> Variables:
+        """The shapes of `tree` as `place` lays it, each at the dtype it is cast to and, over a mesh, where it
+        lies: what plans a store by its placement (`dew.nn.backbones.layer_names.placements`) reads of host
+        weights not placed yet, or placed in another layout."""
+        shardings = None if self.mesh is None else self._resolved(self.mesh, tree, dtypes)
+
+        def at(path: KeyPath, leaf: Leaf) -> jax.ShapeDtypeStruct:
+            placed = None if shardings is None else target(shardings, path)
+            return jax.ShapeDtypeStruct(np.shape(leaf), dtypes(path, np.dtype(leaf.dtype)),
+                                        sharding=placed if isinstance(placed, Sharding) else None)
+        return jax.tree_util.tree_map_with_path(at, tree)
+
+    def _resolved(self, mesh: Mesh, tree: Variables,
+                  dtypes: Callable[[KeyPath, np.dtype], np.dtype] | None) -> Variables:
+        """Each leaf of `tree`'s placement over `mesh`, resolved and checked where the step was read
+        (`Checkpoints.placement`), at its own paths, else by `layout` at the dtype the leaf is cast to."""
         if self.shardings is not None:
-            # Resolved and checked where the step was read (`Checkpoints.placement`), at its own paths.
-            return stream(tree, self.shardings, cast=cast)
+            return self.shardings
         layout = Layout() if self.layout is None else self.layout
 
         def shaped(path: KeyPath, leaf: Leaf) -> Leaf | jax.ShapeDtypeStruct:
@@ -288,9 +305,9 @@ class HostPlacement:
                     else leaf)
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
-        shardings = layout.shardings(self.mesh, shapes)
-        layout.check(shapes, shardings, self.mesh)
-        return stream(tree, shardings, cast=cast)
+        shardings = layout.shardings(mesh, shapes)
+        layout.check(shapes, shardings, mesh)
+        return shardings
 
 
 def target(placement, path: KeyPath) -> Sharding | Format:

@@ -87,16 +87,19 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[..., Value], *, wr
         return run(streams)
 
 
-def read_over[Model: nn.Module, Read](model: Model, store: Mapping, read: Callable[[Model], Read]) -> Read:
-    """`read` of `model` bound to the shapes of the variables `store`: through its own `apply`, which an
-    adapted model runs under its interceptor, so what it reads of its layers is what its forward meets (a run
-    split where its adapter's targets differ, `CausalTransformer.scanned_like`, `depth_like`), a model within
-    it at the path the forward runs it at; of a model already bound, as it is. It comes back as `read` returns
-    it: Flax types `apply`'s result as anything or a pair."""
+def read_over[Model: nn.Module, Read](model: Model, store: Mapping, read: Callable[[Model], Read], *,
+                                      placed: bool = False) -> Read:
+    """`read` of `model` bound to the shapes of the variables `store` through its
+    own `apply`, which an adapted model runs under its interceptor, so what it reads of its layers is what its
+    forward meets (a run split where its adapter's targets differ, `CausalTransformer.scanned_like`,
+    `depth_like`), a model within it at the path the forward runs it at; of a model already bound, as it is.
+    A stage stacks rows where they lie (`placed`). A host bank brings every row to one destination,
+    so the frozen and trainable rows' source placements play no part in its grouping."""
     if model.scope is not None:
         return read(model)
     found: list[Read] = []
-    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(jnp.shape(x), jnp.result_type(x)), store)
+    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(
+        jnp.shape(x), jnp.result_type(x), sharding=getattr(x, 'sharding', None) if placed else None), store)
     model.apply(shapes, method=lambda bound: found.append(read(bound)))
     (held,) = found
     return held

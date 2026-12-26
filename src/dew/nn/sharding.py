@@ -2348,7 +2348,7 @@ def declared_dispatch(path) -> str:
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.
 _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_launch(
     contextvars.ContextVar("stored_at", default=()))
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.read_as_fact(
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int], ...]] = _cache.read_as_fact(
     _cache.outside_launch(contextvars.ContextVar("scanned_runs", default=())))
 """The decoder's scanned runs the trace is inside (`scanned_run`), read only as facts (`within_scanned_run`,
 `stored_names`): a span that asks neither keys alike in every run, where each run's name keyed it apart."""
@@ -2364,16 +2364,16 @@ def stored_at(*names: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
+def scanned_run(path: Suffix, first: int) -> Iterator[None]:
     """Within the block, the module at scope `path` is a decoder's scanned run (`dew.nn.backbones.
-    decoder_stack`) whose iterations each run the layers of one repeat of its `period`, its first repeat
+    decoder_stack`) whose iterations each run the layers of one repeat of its period, its first repeat
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
     read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`) are kept from the
     recordings around it (`_facts.answering`): a trace held around the run (a server's step) reads the run
     the block sets itself, never its caller's, so it is taken again under its caller's own, where recorded it
     was traced again at every call."""
-    runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period))
+    runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first))
     with _facts.answering(within_scanned_run, stored_names), _records.scoped(_SCANNED_RUNS, runs):
         yield
 
@@ -2409,14 +2409,16 @@ def stored_names(names: Suffix, at: Suffix) -> Suffix:
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
     tail = (*at, *names[1:])
-    for run, first, period in _SCANNED_RUNS.get():
+    for run, first in _SCANNED_RUNS.get():
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
         rest = tail[len(run):]
-        repeat = group_layers(rest[0]) if period > 1 else None
-        position = 0 if repeat is None else repeat.start
-        tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
+        # A periodic body's scope includes its position even when it repeats a single layer. A flat
+        # scan has the same stride but its projections live directly under the run.
+        if (position := group_layers(rest[0])) is not None:
+            first, rest = first + position.start, rest[1:]
+        tail = (*run[:-1], f"{LAYERS}{first}", *rest)
         break
     return (names[0], *tail)
 

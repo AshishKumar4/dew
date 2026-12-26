@@ -17,7 +17,7 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.kernels import generation
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.pass_rules import ResidualReads, TimeReads
-from dew.nn.programs import equations
+from dew.nn.programs import equations, scan_counts
 from dew.nn.residuals import Residual
 
 WINDOW_READS = ResidualReads(block_size=3, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
@@ -110,10 +110,17 @@ def _step(model, *, scan: str | None = None, forward: bool = False):
     return run
 
 
-def _histories(program, shape: tuple[int, ...]) -> int:
-    """The most values of `shape` one scan of `program` stacks."""
-    return max((sum(getattr(out.aval, "shape", None) == shape for out in equation.outvars)
-                for equation in equations(program) if equation.primitive is jax.lax.scan_p), default=0)
+def _endpoint_rows(program, passes: int, stream: tuple[int, ...]) -> int:
+    """The most endpoint rows one scan saves per pass, counting both whole banks and runs saved beside
+    them. The entry stream has one row and a chunk's internal endpoints have an extra axis."""
+    def rows(scan):
+        _, carried = scan_counts(scan)
+        saved = scan.outvars[carried:]
+        return sum(shape[1] for out in saved if (shape := getattr(out.aval, "shape", ()))[2:] == stream
+                   and shape[1] > 1)
+
+    return max((rows(eqn) for eqn in equations(program)
+                if eqn.primitive is jax.lax.scan_p and eqn.params["length"] == passes), default=0)
 
 
 def _manual_step(model, draw, *, passes: int) -> jax.Array:
@@ -218,36 +225,39 @@ CHUNKED = dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_lo
 """A rung under which a span's reverse recomputes its sub-blocks, two at once."""
 
 
-def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="float32", **fields):
-    """A decoder of experts looping six of its eight layers six passes, its gradient cut to the last four, its
+def _window(*, remat: bool, exits: bool = False, gathered: bool = False, dtype="float32", blocks=2, **fields):
+    """A decoder of experts looping its middle sub-blocks six passes, its gradient cut to the last four, its
     passes recomputed under `CHUNKED` where `remat`, else keeping what they save."""
     from test_loop import tiny
 
-    loop = Loop(6, layers=(1, 7), step_norm=False, remat=remat, backprop_steps=4, sampler="exp", exits=exits,
-                gathered=gathered, rule=WINDOW_READS)
-    return tiny(**{"num_layers": 8, "dtype": dtype, "loop": loop, "remat": CHUNKED if remat else None,
+    end = 1 + blocks * WINDOW_READS.block_size
+    loop = Loop(6, layers=(1, end), step_norm=False, remat=remat, backprop_steps=4, sampler="exp",
+                exits=exits, gathered=gathered, rule=WINDOW_READS)
+    return tiny(**{"num_layers": end + 1, "dtype": dtype, "loop": loop, "remat": CHUNKED if remat else None,
                    "mixture": Mixture(experts=4, top_k=2), **fields})
 
 
-def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does():
+@pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
+def test_a_cut_residual_read_window_computes_what_keeping_its_residuals_does(blocks):
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts
     (`loop_window._dedup_window_passes`) computes what the window keeping its residuals does, at counts of 2,
     4 and 6 passes: its loss, logits, routers' scores and gradients, and its derivative forward."""
-    recomputed, kept = _window(remat=True), _window(remat=False)
+    recomputed, kept = (_window(remat=remat, blocks=blocks, bank_layers=6) for remat in (True, False))
     assert_as_exact(_each(_step(recomputed, forward=True)), dew_path(_each(_step(kept))),
                     _windows(_draws(kept), lambda place: (2, 4, 6)[place % 3]),
                     "a window's one history of endpoints",
                     seeds=8, terms=False, truth_fn=_each(_step(kept.clone(dtype=jnp.float64))), examples=True)
 
 
-def test_a_cut_residual_read_window_keeps_one_history_of_endpoints():
+@pytest.mark.parametrize("blocks", [2, 4], ids=["one run", "two runs"])
+def test_a_cut_residual_read_window_keeps_one_history_of_endpoints(blocks):
     """A cut window whose recomputed passes read their residuals over grouped sub-blocks of experts stacks one
     `[passes, sub-blocks, ...]` history of its passes' endpoints, each pass's end the next one's start, where
     two adjacent banks a pass kept them twice: traced, never compiled."""
-    recomputed = _window(remat=True)
-    variables, tokens, *rest = jax.eval_shape(lambda: _first_window(_draws(_window(remat=False))))
+    recomputed = _window(remat=True, blocks=blocks, bank_layers=6)
+    variables, tokens, *rest = jax.eval_shape(lambda: _first_window(_draws(recomputed)))
     program = jax.make_jaxpr(_step(recomputed))(variables, tokens, *rest, jnp.int32(6)).jaxpr
-    assert _histories(program, (4, 2, *tokens.shape, recomputed.emb_features)) == 1
+    assert _endpoint_rows(program, 4, (*tokens.shape, recomputed.emb_features)) == blocks
 
 
 def _gathering(model, **objective):
@@ -288,7 +298,7 @@ def test_a_gathered_window_trains_on_one_history_of_endpoints():
         state = run.place()[0]
         _, loss, *_ = run.compile(state, batch)(state, batch)
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
-    assert _histories(run._compiled.planned.candidate.traced, (4, 2, 4, 12, 32)) == 1
+    assert _endpoint_rows(run._compiled.planned.candidate.traced, 4, (4, 12, 32)) == 2
 
 
 @pytest.mark.mesh(devices=2)
@@ -429,7 +439,7 @@ def test_a_later_pass_without_loop_remat_at_six_passes_is_its_references_functio
                          theirs, "saved later-pass pullbacks at six passes")
     variables, tokens, *rest = draw(0)
     program = jax.make_jaxpr(_step(saved, scan="scanned"))(variables, tokens, *rest, jnp.int32(6)).jaxpr
-    assert not _histories(program, (2, 2, *tokens.shape, saved.emb_features))
+    assert not _endpoint_rows(program, 2, (*tokens.shape, saved.emb_features))
 
 
 def test_a_residual_read_span_its_mesh_stacks_as_no_run_reads_each_sub_block_apart():

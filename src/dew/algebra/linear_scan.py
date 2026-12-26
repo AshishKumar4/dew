@@ -63,7 +63,6 @@ import numpy as np
 import rime as _rime
 from jax.extend import core as jcore
 
-from dew._cache import ALGEBRA
 from dew._rime import cost, op_work as _rime_op_work, terms
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
 from dew.algebra import engine, extract
@@ -604,7 +603,6 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     dot_arith, dot_tpu_preset, precision_names, asks_default = _rime_op_work._dot_mode_inputs(
         precision, jnp.float32, jnp.float32
     )
-    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
     raw = _rime.native_algebra_derive_scan_chunk(
         corrects,
         extents.values_read,
@@ -630,9 +628,7 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         growth=saturation.growth,
         iter_depth=saturation.depth,
         checked=checked,
-        oracle_options=list(ALGEBRA.value.oracle),
-        verdict_writable_dir=writable_dir,
-        verdict_fallback_dirs=fallback_dirs,
+        **extract.oracle_inputs(),
     )
     extracted, critical_work = extract.resolve_native_chunk_outcome(raw)
     parts = terms.args_of(extracted, Chunk.pair)

@@ -688,22 +688,17 @@ class Schedule(Protocol):            # how a chosen DAG's composed work becomes 
     def __call__(self, done: Work) -> float: ...              # the larger of its pieces and its span
     def tiebreak(self, done: Work) -> float: ...              # what tells two works of one time apart
     def unpriced(self, done: Work) -> tuple[float, ...]: ...  # work at a rate its target states none of
-def fused(facts: GpuTarget) -> Fused: ...  # the compile-time pass: XLA's fusion
-def walk(facts: GpuTarget) -> Walk: ...    # a template's interface: the tile walk
-
-def saturate_and_extract_native(nodes, seeds, roots, region, admitted, target, schedule, ...,
-                                *, exact=False, checked=False): ...  # engine.py: Rime saturates, prices and extracts
+# Fused(facts) prices XLA fusion. Walk(facts) prices a template's tile walk.
 ```
 
-Cached forms share a target's pricing facts (`cost.pricing_key`), excluding only the allocator's memory
+Cached forms share a target's pricing facts (`targets.pricing_key`), excluding only the allocator's memory
 capacity. Bandwidth, on-chip limits, and every other hardware fact remain part of the price key. The
 actual capacity still governs which compiler and training plans fit; it is not changed while tracing.
 
-- A cost model gives a node's work alone. Extraction composes it over the chosen DAG: bytes and FLOPs add up
-  with each shared e-class counted once, and a span is the largest any chosen node states (`extract.Level`'s
-  peak), extraction's composition being additive; a derivation that prices a path's length composes it itself
-  (`linear_scan`'s candidates, their critical path). Seconds are computed once from the composed work, as
-  `dew._rime.facts` combines a launch's, so a span stays a latency and never becomes a count.
+- Each node states its own work. Rime sums bytes and FLOPs across the chosen DAG, counting each shared
+  e-class once. The peak of a cost level is the largest span of any chosen node. When the length of a path
+  matters, the derivation computes that length (the critical path of a `linear_scan` candidate).
+  Converting the combined work to seconds once keeps the span in units of time.
 - A candidate is admitted at compile time where every rule set it drew on is (§6.4). At dev time
   `tools.algebra.error.choose` proposes candidates cheapest first (the form as written, the cheapest and the most
   stable extractions, and each root's variants) and takes the first its caller's `admits(candidate,
@@ -745,7 +740,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   time, so greedy stays the default. The test suite holds each derivation's greedy choice to the exact optimum
   (`dew._cache.Passes.checked`); a declaration greedy prices dearer is refused there until it is extracted
   exactly (`derive.Reduction.exact`).
-- A price states itself as levels compared in order (`extract.Linear`). Each level is the larger of its
+- Rime compares the levels of an `ExactCost` in order. Each level is the larger of its
   pieces, each a sum over the chosen nodes, and its nodes' largest peak (a span), plus what the nodes add
   beside it. A schedule's seconds are exactly such a level (`Schedule.pieces`, `spanned`), and its tiebreak
   the next. Each level is solved in turn with the ones before it held at their optimum; a level whose
@@ -801,9 +796,8 @@ actual capacity still governs which compiler and training plans fit; it is not c
     | a row's sum, then a column sum of it; a row's sum and x's column sum; a row's max, then a column sum of x less it | 2 | 2 |
     | a row's sum, a product by it, a row sum of that | 3 | 3 |
     | the row means of x and of x·x, both outputs | 2 | 3 (kInput, kLoop, kLoop) |
-  - The template's tile walk (`cost.walk`, `dew._rime.facts.walked`), for a form a template's algebra interface
-    takes (`derive`). A tile's work runs on its program with its units overlapped, the longest
-    unit's time. Its operands are staged by the walk, so its device bytes are the launch's.
+  - `cost.Walk` prices a tile using `dew._rime.facts.walked`. Its units run concurrently, so the
+    slowest unit determines the time. The launch accounts for staging the tile's operands.
 - Either schedule's time is the work-span model's (Brent's): the larger of a form's work at its units'
   rates and its span, its critical path's dependent steps, at one step's latency. On XLA's path a step is
   an iteration of a loop XLA lowers, its launches and its predicate (`GpuTarget.step_seconds`, each GPU's
@@ -811,7 +805,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   and a substitution's rows are a step each. On the template's path a step is a dependent reduction inside a
   program, measured as one (`GpuTarget.kernel_step_seconds`: a Pallas program's 128-lane reduction read by the
   next, its receipt beside it). The algebra's terms state no span of their own, extraction composing a span as
-  its largest node's (`extract.Level`), so a derived tile form's span is the derivation's to state. A whole
+  its largest node's (the level's peak), so a derived tile form's span is the derivation's to state. A whole
   launch's step, its tile's load and products where its ring does not hide them, is the launch model's (row
   4123).
 - Every rule is the pass's own, applied wherever its cost model prices the rewrite cheaper (today: wherever a
@@ -839,11 +833,11 @@ actual capacity still governs which compiler and training plans fit; it is not c
 
 ### 6.6 Saturation
 
-The engine's e-graph is one module (`dew.algebra.engine`): its graph made fresh for each saturation, a
-region's terms and facts stated in it, its sets run to their limits and its forms extracted, each saturation's
-report (`AlgebraReport`) beside them. The derivations (§6.9) saturate through it, and it imports neither them
-nor the kernels' report (`dew.telemetry.derivations` holds what the algebra
-records, §6.8).
+Rime makes a fresh e-graph for each saturation. Dew supplies the terms, facts and rule sets.
+Rime saturates the graph within the limits below, prices the forms and extracts them.
+`dew.algebra.engine` records the result of each saturation in an `AlgebraReport`
+(`dew.telemetry.derivations`, §6.8). Runtime derivations and dev-time proposals
+(`tools.algebra.error.proposed`) use the same engine.
 
 ```python
 @dataclass(frozen=True)
@@ -904,7 +898,7 @@ maxima. The derivation's readings (`Term.stepped`, `merged`, `finished`, `held`)
 under its rules (`decoupled`). At a walked reduction a monoid's identity holds, a sum that scales with a maximum
 rescaled by `exp(k_carried - k_new)` first. A carried state is `Term.state(index, side)`. The engine's sets the
 numerics admit saturate in the same e-graph, so a form is extracted from the language and the engine's rewrites
-together, under the tile walk's cost (`cost.walk`: a kernel's mainloop, not an XLA program's fusions; a scan's
+together, under the tile walk's cost (`cost.Walk`: a kernel's mainloop, not an XLA program's fusions; a scan's
 chunk and carry are priced as the program, `cost.fused`). The readings cost without bound: a value no rule rewrites leaves its form
 unpriced, and the declaration is refused. Each tile shape's rewrite joins the kernel report (§6.8).
 
