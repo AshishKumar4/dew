@@ -2396,18 +2396,19 @@ def stored_path(path) -> tuple:
     missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
     another's declaration. Read at the module's own scope, the map asked for each weight on its widest
     dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
-    return tuple(jax.tree_util.DictKey(name) for name in stored_names(parameter_path(path)))
+    return tuple(jax.tree_util.DictKey(name) for name in stored_names(parameter_path(path), _STORED_AT.get()))
 
 
 @_facts.traced_fact
-def stored_names(names: Suffix) -> Suffix:
+def stored_names(names: Suffix, at: Suffix) -> Suffix:
     """`stored_path` by names: the stored path of the parameter at `names` (`parameter_path`'s, its
-    collection first), read as a fact of the scanned runs and stored locations in context, its question and
-    answer names alone, which a held program's record states for a restart to ask again
-    (`dew.nn.kernels.restarts.facts_told`)."""
+    collection first) of a module applied apart at `at` (`stored_at`, which a trace may set itself: the
+    question's own, so a trace held around it holds where its caller takes it), read as a fact of the scanned
+    runs in context, its question and answer names alone, which a held program's record states for a restart
+    to ask again (`dew.nn.kernels.restarts.facts_told`)."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
-    tail = (*_STORED_AT.get(), *names[1:])
+    tail = (*at, *names[1:])
     for run, first, period in _SCANNED_RUNS.get():
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.

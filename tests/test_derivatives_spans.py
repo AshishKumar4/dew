@@ -280,3 +280,17 @@ def test_a_trace_held_around_a_scanned_run_holds_where_its_caller_takes_it():
         assert sharding.within_scanned_run()
         assert sharding.stored_path(path)[1].key == "layers_4"
     assert _facts.still(reads), dict(reads)
+
+
+def test_a_trace_held_around_a_module_stored_apart_holds_where_its_caller_takes_it():
+    """A trace made where a module applied apart from its tree is stored elsewhere (`sharding.stored_at`, a
+    decision model's backbone, set inside its trace) reads its parameters' stored paths there
+    (`sharding.stored_path`): what it holds (`_facts.recording`) holds again where its caller, at no such
+    location, takes it (`_facts.still`), the location its question's own."""
+    from dew import _facts
+    from dew.nn import sharding
+
+    path = tuple(jax.tree_util.DictKey(name) for name in ("params", "mlp", "kernel"))
+    with _facts.recording() as reads, sharding.stored_at("backbone"):
+        assert [key.key for key in sharding.stored_path(path)] == ["params", "backbone", "mlp", "kernel"]
+    assert _facts.still(reads), dict(reads)
