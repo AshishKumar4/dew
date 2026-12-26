@@ -91,8 +91,7 @@ def choose(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, accu
     price apart, one ordering of a product in range where another is not)."""
     written, candidates = proposed(function, operands, saturation=saturation, equal=equal, linear=linear,
                                    laws=laws, variants=variants)
-    return _chosen(written, candidates, admits=admits, accurate=accurate, in_range=in_range,
-                   baseline=baseline)
+    return select(written, candidates, admits=admits, accurate=accurate, in_range=in_range, baseline=baseline)
 
 
 def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, saturation: engine.Saturation,
@@ -165,9 +164,9 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     return written, candidates
 
 
-def _chosen(written: Candidate, candidates: list[Candidate], *, admits: Callable[[Callable, Callable], bool],
-            accurate: bool, in_range: Callable[[Callable], bool] | None,
-            baseline: Callable | None = None) -> Choice:
+def select(written: Candidate, candidates: list[Candidate], *, admits: Callable[[Callable, Callable], bool],
+           accurate: bool, in_range: Callable[[Callable], bool] | None,
+           baseline: Callable | None = None) -> Choice:
     """`choose`'s choice among `candidates`, `written` the form as written (`choose`'s `baseline` the
     reference in its place where given). Each candidate's range and admission are judged once, as the choice
     first needs them: under the default numerics none after the one chosen."""

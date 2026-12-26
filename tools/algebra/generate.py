@@ -404,43 +404,22 @@ def admits(function: Callable, operands: tuple[jax.ShapeDtypeStruct, ...], cases
     from dew.nn.kernels import options
 
     truth = options.owned_program(function if truth is None else truth)
-    # What no candidate changes at a draw: its values and its truth's, computed once whatever reference a
-    # candidate is held against, and each reference's value, once for every candidate held against it
-    # (`error.choose` asks of each in turn).
-    fixed: dict[tuple[str, int], tuple] = {}
-    referenced: dict[tuple[Callable, str, int], object] = {}
-    # Each form compiled once, however many forms it is held against or held as the reference of: under
-    # the accurate numerics `error.choose` holds each admitted candidate against every other.
-    compiled: dict[Callable, Callable] = {}
+    program = functools.cache(options.owned_program)
 
-    def program(form: Callable) -> Callable:
-        if (held := compiled.get(form)) is None:
-            held = compiled[form] = options.owned_program(form)
-        return held
+    def sample(drawn: Draw, seed: int):
+        values = drawn(seed, operands)
+        with jax.enable_x64(new_val=True):
+            return values, truth(*map(_widened, values))
+
+    # Every family keeps its own draws, including any additional seeds a close comparison requires.
+    checks = [parity.comparisons(functools.partial(sample, drawn), cases.seeds, f"{label}, {family}")
+              for family, drawn in cases.judged()]
 
     def admitted(candidate: Callable, reference: Callable) -> bool:
         ours, theirs = program(candidate), program(reference)
-
-        # Each form computed as it is, as the gate holds it for a reference and the truth.
-        def judged(family: str, drawn: Draw) -> Callable[[int], tuple]:
-            def draw(seed: int):
-                if (found := fixed.get((family, seed))) is None:
-                    values = drawn(seed, operands)
-                    with jax.enable_x64(new_val=True):
-                        true = truth(*map(_widened, values))
-                    found = fixed[family, seed] = (values, true)
-                values, true = found
-                if (other := referenced.get((reference, family, seed))) is None:
-                    other = referenced[reference, family, seed] = theirs(*values)
-                mine = ours(*values)
-                return mine, other, true
-            return draw
-
-        # On each family apart, as the gate judges a rule's (`rules.Drawn.adversarial`): one family's
-        # errors are no other's population.
         try:
-            for family, drawn in cases.judged():
-                parity.judge(judged(family, drawn), cases.seeds, f"{label}, {family}")
+            for check in checks:
+                check(ours, theirs)
         except parity.GateFailure:
             return False
         return True
@@ -856,10 +835,6 @@ class _TangentCase:
                          truth=tangents.with_transpose(self.truth, len(self.primals), len(self.values)))
         wide = any(jnp.dtype(operand.dtype) == jnp.float64 for operand in self.operands)
 
-        # Each candidate's transpose and its transposability read once, however many forms it is held
-        # against: the gate compiles a form once by the function it is given (`admits`).
-        both = functools.cache(self.both)
-
         @functools.cache
         def transposes(candidate: Callable) -> bool:
             return self.transposable(candidate, policy, label)
@@ -867,10 +842,10 @@ class _TangentCase:
         def gate(candidate: Callable, reference: Callable) -> bool:
             # A float64 case is held in range alone (`own`): check 1 judges no float64 form, its truth of
             # its own precision, where a ratio of two forms' roundings decides nothing. A reference JAX does
-            # not transpose (one never admitted, `error._chosen`'s `bars`) holds no candidate against it.
+            # not transpose (one never admitted, `error.select`'s `bars`) holds no candidate against it.
             if not transposes(candidate):
                 return False
-            return wide or (transposes(reference) and checked(both(candidate), both(reference)))
+            return wide or (transposes(reference) and checked(self.both(candidate), self.both(reference)))
 
         # The accurate numerics' float64 case keeps every normal value of its truth (`in_range`'s `kept`).
         kept = wide and policy == "accurate"
@@ -885,23 +860,17 @@ class _TangentCase:
             with self.standing(policy, candidate):
                 return held(candidate, kept=kept)
 
-        def chose(held: Callable) -> error.Choice:
-            # A float64 case chosen with 64-bit values on, its operands' dtype (its form the engine's, where a
-            # float64 call's tangent would otherwise be the meaning's own derivative, `tangents._truth`).
-            with jax.enable_x64(new_val=wide):
-                return _chosen_case(held)
+        # The strict and excused checks use the same traced candidates, prices and transpose rules.
+        with _generating(policy, target), self.standing(policy, self.function), jax.enable_x64(new_val=wide):
+            proposals = error.proposed(
+                self.whole, self.operands, saturation=algebra.SATURATION, equal=self.equal,
+                linear=range(len(self.primals), 2 * len(self.primals)),
+                laws=unit_norm.laws(self.form.meaning, self.primals), variants=TANGENT_VARIANTS)
 
-        def _chosen_case(held: Callable) -> error.Choice:
-            return error.choose(self.whole, self.operands, accurate=policy == "accurate",
-                                saturation=algebra.SATURATION, admits=gate,
-                                in_range=functools.partial(own, held=held), baseline=self.outgoing,
-                                equal=self.equal,
-                                linear=range(len(self.primals), 2 * len(self.primals)),
-                                laws=unit_norm.laws(self.form.meaning, self.primals),
-                                variants=TANGENT_VARIANTS)
+            def chose(held: Callable) -> error.Choice:
+                return error.select(*proposals, accurate=policy == "accurate", admits=gate,
+                                    in_range=functools.partial(own, held=held), baseline=self.outgoing)
 
-        # Anywhere else the site is differentiated while its form is chosen, the form as written stands in.
-        with _generating(policy, target), self.standing(policy, self.function):
             try:
                 choice = chose(self.strict)
             except error.OutOfRange as strictly:
