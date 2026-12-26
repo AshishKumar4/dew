@@ -20,7 +20,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
 from dew._rime.composites.attention import LOG2E
-from dew._rime.rows_dispatch import accepts, target_sm
+from dew._rime.rows_dispatch import accepts, target_facts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
 from dew.nn.kv_formats import KVDtype, format_of
@@ -384,7 +384,6 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
     return min(queries, plan["block_q"] // plan["gqa_group_tile"]) if plan["uses_tensor_core"] else queries
 
 
-@functools.lru_cache(maxsize=512)
 def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
                    spans: bool, sources: bool = False, in_key: bool = False,
@@ -395,6 +394,21 @@ def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_h
     their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
     The planner is asked of the launches themselves, traced abstractly on no mesh, as a device runs them
     (`composites.declined`): a kernel for these heads may take one of those forms and not another."""
+    return _decode_planned(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim,
+                           value_dim, dtype, page_size, softcap=softcap, sinks=sinks, accurate=accurate,
+                           spans=spans, sources=sources, in_key=in_key, quantized=quantized,
+                           query_sinks=query_sinks)
+
+
+@functools.lru_cache(maxsize=512)
+def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
+                    kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, *,
+                    softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
+                    quantized: KVDtype | None, query_sinks: bool) -> bool:
+    """`decode_planned`'s verdict held by the device it is planned for: `sm` and its `facts`
+    (`rows_dispatch.target_facts`, its multiprocessors and the shared memory a block opts into), which its
+    composites' plans read (`composites.common._plan_of`), so no device's verdict serves another of its tag
+    (row 20162)."""
     if page_size:
         pages = keys // page_size
         lead, owner = (kv_heads, rows * pages, page_size), (rows, pages)

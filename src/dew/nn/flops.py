@@ -10,7 +10,7 @@ call an interceptor owns, run on each distinct input: `joined.members_apart`).
 
 import collections
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self
 
@@ -75,7 +75,7 @@ COUNTED = 256
 """The counts a process keeps of the modules and length signatures it last counted (`_declared`): a run's
 batches repeat a few signatures, a packed window's rows filling it alike, so each is counted once."""
 
-_counts: collections.OrderedDict[tuple[str, int, bytes], Held[tuple[object, float]]] = (
+_counts: collections.OrderedDict[Hashable, Held[tuple[object, float]]] = (
     collections.OrderedDict())
 """Each module's counted work by its lengths' signature, the module held beside it (`_declared`, through
 `_cache.holding`)."""

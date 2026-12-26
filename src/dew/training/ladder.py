@@ -5,7 +5,7 @@ what a place frees of a start's measured schedule (`kept_at`, `priced`, `predict
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from flax import linen as nn
@@ -16,7 +16,7 @@ from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
 from dew.training.live_buffers import Fused
-from dew.training.memory import Held, LiveProfile, rung_record
+from dew.training.memory import Held, LiveProfile, LiveSet, rung_record
 
 if TYPE_CHECKING:
     from dew.objectives.base import Objective
@@ -207,6 +207,23 @@ def _replayed(profile: LiveProfile, recomputed: Callable[[Held], bool], ratio: i
         for layer in layers:
             held[layer] = held.get(layer, 0) + -(-size // len(layers))
     return max(held.values(), default=0)
+
+
+def released(probes: Sequence, live: Mapping[tuple[str, int], LiveSet], rung: str
+             ) -> list[tuple[int, int]] | None:
+    """What releasing `rung`'s narrow copies frees of each of its measured misses' peaks (`probes`, their live
+    sets `live`), beside what that miss was short by: the casts its update makes them by (`COPIES_SCOPE`)
+    alone, their resident bank going and the step reading each master through a cast of its own in their
+    place (`NARROW_READ`), which XLA hoists out of the layers' loop and holds whole, the bank's bytes again
+    among the temporaries. None where a split of it fit or read no memory."""
+    found = []
+    for probe in probes:
+        if probe.rung_key == rung:
+            held = live.get((rung, probe.split))
+            if held is None or probe.headroom is None or probe.fits:
+                return None
+            found.append((sum(size for size, op, _, _ in held.made if COPIES_SCOPE in op), -probe.headroom))
+    return found
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:

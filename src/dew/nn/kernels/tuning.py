@@ -1113,7 +1113,7 @@ class _Held:
     named: tuple
     caller: str | None = None
     identity: bytes | None = None
-    called: collections.OrderedDict[str | None, Held[Callable]] = dataclasses.field(
+    called: collections.OrderedDict[Hashable, Held[Callable]] = dataclasses.field(
         default_factory=collections.OrderedDict)
 
     def bound(self, launched: str | None) -> Callable:

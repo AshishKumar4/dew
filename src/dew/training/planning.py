@@ -36,7 +36,7 @@ from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
 from dew.nn.kernels.templates import assembled, compiling, refusals
-from dew.nn.protocols import COPIES_SCOPE, Looped
+from dew.nn.protocols import Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
@@ -58,7 +58,7 @@ from dew.training.candidate import (
 )
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.ladder import Ladder, Rung, Tiled, predicted_short, priced
+from dew.training.ladder import Ladder, Rung, Tiled, predicted_short, priced, released
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
@@ -2003,26 +2003,25 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return None
 
     def copies_short(self, rung: str) -> bool:
-        """Would every measured split of this rung still miss after releasing its narrow copies?
-        Dropped, they free the casts its update makes them by (`COPIES_SCOPE`) alone: their resident bank
-        goes, and the step reads each master through a cast of its own in their place (`NARROW_READ`), which
-        XLA hoists out of the layers' loop and holds whole, the bank's bytes again among the temporaries."""
-        seen = False
-        for probe in self.probes:
-            if probe.rung_key != rung:
-                continue
-            live = self.live.get((rung, probe.split))
-            if live is None or probe.headroom is None or probe.fits:
-                return False
-            if sum(size for size, op, _, _ in live.made if COPIES_SCOPE in op) >= -probe.headroom:
-                return False
-            seen = True
-        return seen
+        """Whether every measured split of this rung misses still, its narrow copies released (`released`)."""
+        found = released(self.probes, self.live, rung)
+        return bool(found) and all(freed < short for freed, short in found)
+
+    def copies_measured(self, rung: str) -> bool:
+        """Whether a GPU's step at `rung` releasing its narrow copies frees none of its measured peaks on any
+        process (`released`): it casts its weights whole without them, its miss measuring the release."""
+        found = released(self.probes, self.live, rung)
+        gpu = is_gpu(self.mesh.devices.flat[0].platform)
+        return all(self.gather(gpu and bool(found) and not any(freed for freed, _ in found)))
 
     def without_copies(self, start: Rung, named: list[str], ask: Callable[[Rung, str], int | None],
                        parted: Parted) -> tuple[int | None, bool]:
-        """Try the copy-only release once. Its measured benefit decides whether later rungs keep copies."""
+        """Try the copy-only release once. Its measured benefit decides whether later rungs keep copies; one
+        the start's miss measured (`copies_measured`) is asked none."""
         dropped = dataclasses.replace(start, narrow=False)
+        if dropped not in self.asked and self.copies_measured(named[0]):
+            _log.warning("the step's narrow copies free nothing at its peak: it keeps them and climbs on")
+            return None, True
         split = None if dropped in self.asked else ask(
             dropped, "the step does not fit the devices with its narrow copies; compiling it again without "
             "them (%s)")
@@ -2254,8 +2253,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # so a second jump that reads no place keeps the first's miss.
         missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         ladder = self.ladder(start, narrow, ns_group, remat_set=self.remat_set, defaults=self.own_defaults())
-        # Each place once where the step reads no copies (`placed`, row 14129).
+        # Each place once where the step reads no copies (`placed`, row 14129); none the source's copy-free
+        # twin at any options where its miss measured their release (`copies_measured`).
         places = self.placed(start, [rung for places in ladder for rung in places], self.copies)
+        if start.narrow and self.copies_measured(begun):
+            places = [place for place in places if place.narrow or dataclasses.replace(
+                place, narrow=True, xla_defaults=start.xla_defaults, pipelined=start.pipelined) != start]
         profiles = {split: live.profile for (rung, split), live in self.live.items()
                     if rung == begun and live.profile is not None}
         quotes, nearest = self.quoted(start, places, profiles, candidates, begun)
@@ -2446,7 +2449,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         held: dict[str, int] = {}
         for size, _, names, _ in () if live is None else live.made:
             held[",".join(names) or "-"] = held.get(",".join(names) or "-", 0) + size
-        _log.warning("the place priced to free %d of the %d bytes the start missed by missed by %d: XLA "
+        _log.warning("the place priced to free %d of the %d bytes the start missed by fell short by %d: XLA "
                      "scheduled its peak otherwise, which holds by name %s", predicted, short, missed,
                      json.dumps(dict(sorted(held.items(), key=lambda named: -named[1])[:8])))
 

@@ -18,7 +18,7 @@ from xml.etree import ElementTree
 import jax
 import pytest
 import test_sd3_source
-from lane_environment import users_process
+from lane_environment import configured, users_process
 from process_support import relayed
 from tool_support import load
 
@@ -47,6 +47,14 @@ FLOW_SECONDS = 1200.0
 """What a flow's child process has before it is aborted for its stacks (`process_support.relayed`): below
 CI's task deadline (tools/armada/session.py's `DEADLINE`), so a flow that hangs fails here with what it
 wrote, not as a task cut short."""
+
+
+def test_the_suite_on_rimes_plugin_runs_as_a_gpu_lane():
+    """The suite named on Rime's plugin is set up as it is on XLA's CUDA client: one host device a GPU, steps
+    repeatable to the bit. Set up as a CPU's, its exact comparisons failed on an H100."""
+    on = {name: configured({"JAX_PLATFORMS": f"{name},cpu", "CUDA_VISIBLE_DEVICES": "0"})
+          for name in ("cuda", "rime_cuda")}
+    assert on["rime_cuda"] == {**on["cuda"], "JAX_PLATFORMS": "rime_cuda,cpu"}
 
 
 @pytest.mark.skipif(jax.default_backend() != "cpu", reason="a user's CPU path, which the CPU lane runs")
