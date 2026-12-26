@@ -2099,3 +2099,22 @@ def test_deterministic_ops_ask_rimes_products_to_sum_their_depth_in_one_part(mon
     first, again = (jax.jit(products)(x, w, a, b, offsets) for _ in range(2))
     for made, remade in zip(first, again, strict=True):
         np.testing.assert_array_equal(np.asarray(made), np.asarray(remade))
+
+
+def test_a_paged_decodes_plan_is_its_devices_own_not_another_of_its_tag():
+    """A paged decode step on two GPUs of one SM tag (row 20162), the second's blocks opting into less shared
+    memory than a decode tile of its heads takes: the paged selector takes Rime's decode on the first and
+    refuses it on the second, each plan made for its device whole (its tag, multiprocessors and opt-in shared
+    memory, `rows_dispatch.target_facts`), never the first's held for their tag."""
+    from dew.nn.kernels import generation, selection
+    from dew.nn.kv_cache import PAGED, PagedCase
+
+    case = PagedCase(heads=8, kv_heads=2, head_dim=128, value_dim=128, dtype=jnp.bfloat16, pool=jnp.bfloat16,
+                     page_size=64, quantized=None, groups=1, head_shards=1, softcap=None, arithmetic=False,
+                     named="auto", rows=2, queries=1, keys=256, windowed=False, sinks=False,
+                     query_sinks=False, biased=False)
+    with generation.assumed("sm90"):
+        assert selection.select(PAGED, case, "rime").kernel == "rime"
+    with (generation.assumed(generation.gpu_target("sm90").replace(shared_limit=1024)),
+          pytest.raises(selection.KernelRefused)):
+        selection.select(PAGED, case, "rime")
