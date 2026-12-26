@@ -70,7 +70,8 @@ def fresh(script: str | Path, *arguments: str, cache_dir=None, flags: str | None
         command = [str(script)] if isinstance(script, Path) else ["-c", script]
         run = subprocess.run([sys.executable, *command, *arguments], env=environment, check=False,
                              capture_output=True, text=True, cwd=cwd)
-    assert run.returncode == 0, run.stderr[-3000:]
+    # Whole: XLA puts the stack of the program it refused after the reason it gives.
+    assert run.returncode == 0, run.stderr
     return json.loads(run.stdout.splitlines()[-1])
 
 
