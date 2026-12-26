@@ -400,7 +400,7 @@ def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
 def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     """Content digest tying stored calibration timings to `op_type`'s native lowering code, the
     analytical quote engine (`dew._rime.triton`), the installed JAX/jaxlib/CUDA/libtpu build and
-    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.named`
+    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.triton`
     on GPU, `_builds.tpu_compiler_identity` on TPU), excluding stale binary timings while leaving stored
     picks readable. Returns `None` when the installation or backend compiler cannot be sealed."""
     from dew import _builds, _code
@@ -416,7 +416,7 @@ def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     def stated() -> tuple | None:
         backend = jax.default_backend()
         if backend == "gpu":
-            if (compiler := assemblers.named(("mosaic_gpu", "triton"))) is None:
+            if (compiler := assemblers.triton()) is None:
                 return None
         elif backend == "tpu":
             if (compiler := _builds.tpu_compiler_identity()) is None:
@@ -1577,7 +1577,7 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     return Tuned(lowered, reached)
 
 
-TUNED_COMPILERS = ("triton", "mosaic_gpu", "mosaic_tpu")
+TUNED_COMPILERS = ("triton", "mosaic_tpu")
 """The kernel compilers whose launches the tuner times (`tune`): a GPU's Triton and Mosaic GPU, a TPU's
 Mosaic TPU."""
 

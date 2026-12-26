@@ -108,23 +108,6 @@ def test_a_switch_over_triton_launches_counts_its_costliest_branch(generation):
     assert counted is not None and (counted.hardware, counted.unsized) == (21, 0), counted
 
 
-def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_name():
-    """A Mosaic GPU call's kernel name and launch (`lowered._kernel_name`) from its location's name stack
-    wherever the location nests it: its own, a call site's callee's, a fused location's part (a rewrite
-    that merged operations); a location that carries no name gives none, and the report names the call by
-    its hash."""
-    from jax.extend.mlir import ir
-
-    from dew.nn.kernels import lowered
-
-    with ir.Context():
-        named = ir.Location.name("jit(step)/attention_forward__l0123456789/mpmd_map")
-        source = ir.Location.file("model.py", 1, 1)
-        for location in (named, ir.Location.callsite(named, [source]), ir.Location.fused([source, named])):
-            assert lowered._kernel_name(location) == ("attention_forward", "0123456789")
-        assert lowered._kernel_name(ir.Location.fused([source])) is None
-
-
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""

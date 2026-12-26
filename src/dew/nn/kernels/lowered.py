@@ -9,7 +9,7 @@ import dataclasses
 import json
 import math
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -168,7 +168,7 @@ class _Functions:
             if name == "stablehlo.custom_call":
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
                 kind = custom_call_kind(target)
-                if kind in ("mosaic_gpu", "triton"):
+                if kind == "triton":
                     return stated_flops(ir.DictAttr(op.attributes["mhlo.backend_config"])) or 0.0
                 if kind == "mosaic_tpu":
                     return _tpu_config(op.attributes).get("cost_estimate", {}).get("flops") or 0.0
@@ -417,14 +417,6 @@ def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> Kern
                           f"warps={ir.IntegerAttr(config['num_warps']).value} "
                           f"stages={ir.IntegerAttr(config['num_stages']).value}", stated_flops(config),
                           model_flops=_model_flops(metadata))
-    if kind == "mosaic_gpu":
-        config = ir.DictAttr(attributes["mhlo.backend_config"])
-        hashed = ir.StringAttr(config["kernel_hash"]).value_bytes.hex()[:16]
-        named = _kernel_name(operation.location)
-        # A call whose location names no kernel is named by its kernel's hash, apart from every other.
-        return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
-                          hashed, stated_flops(config), named[1] if named else None, _model_flops(metadata),
-                          bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
     if kind == "rime":
         config = str(attributes["backend_config"]) if "backend_config" in attributes else ""
         hardware, model = _rime_work(metadata)
@@ -463,37 +455,6 @@ def _rime_work(attributes) -> tuple[float | None, float | None]:
     return float(attributes[HARDWARE_FLOPS]), float(attributes[MODEL_FLOPS])
 
 
-def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:
-    """A Mosaic GPU call's kernel name and the launch it carries (`kernel_names.kernel_of`): its location's
-    name stack (`_named`) ends `<kernel>/mpmd_map`; None where its location carries no name."""
-    named = _named(location)
-    if named is None:
-        return None
-    stack = named.split("/")
-    # Less the launch the kernel's name carries (`launch_names.named`), so a kernel reads as itself in every
-    # call.
-    return kernel_names.kernel_of(stack[-2] if len(stack) > 1 and stack[-1] == "mpmd_map" else stack[-1])[:2]
-
-
-def _named(location: ir.Location) -> str | None:
-    """The name a location carries, as JAX lowers an equation's (`mlir._source_info_to_location`): a name
-    location's own (its name stack), its child's where it is an equation's primitive label (`<primitive>:`,
-    which JAX wraps the name stack in), a call site's callee's, or a fused location's first part that
-    carries one; None where it carries none."""
-    if location.typeid == ir.NameLoc.static_typeid:
-        named = ir.NameLoc(location)
-        if named.name_str.endswith(":") and named.child_loc.typeid == ir.NameLoc.static_typeid:
-            return _named(named.child_loc)
-        return named.name_str
-    if location.typeid == ir.CallSiteLoc.static_typeid:
-        return _named(ir.CallSiteLoc(location).callee)
-    if location.typeid == ir.FusedLoc.static_typeid:
-        # Its parts are locations, which the bindings' stubs type as objects.
-        parts = (part for part in ir.FusedLoc(location).locations if isinstance(part, ir.Location))
-        return next(filter(None, map(_named, parts)), None)
-    return None
-
-
 def triton_calls(lowered: jax.stages.Lowered) -> list[KernelCall]:
     """The Pallas-Triton calls of `kernel_calls`."""
     return [call for call in kernel_calls(lowered) if call.kind == "triton"]
@@ -505,46 +466,8 @@ def triton_kernels(lowered: jax.stages.Lowered) -> dict[str, int]:
     return dict(sorted(Counter(call.name for call in triton_calls(lowered)).items()))
 
 
-class KernelsOfOneName(ValueError):
-    """Two kernels of one name and launch (`kernel_bodies`), whose evidence would be one's."""
-
-
-def kernel_bodies(calls: Iterable[KernelCall]) -> dict[str, KernelCall]:
-    """Each kernel call by its kernel's name and launch (`launch_name`), the key every record of a kernel's
-    evidence reads (its module, binary, PTX and register model): two calls of one name and launch whose
-    kernels differ (`_kernel`) raise, as each record would hold one kernel's evidence for both.
-    Dew names a kernel where it launches it (`named`: the name it is given, its launch's digest beside), so
-    two forms of one launch given one name share it whatever their kernels; each form must be named apart
-    where Dew names it, and this refuses one that is not."""
-    found: dict[str, KernelCall] = {}
-    for call in calls:
-        name = kernel_names.launch_name(call.name, call.launch)
-        if _kernel(found.setdefault(name, call)) != _kernel(call):
-            raise KernelsOfOneName(f"{name} names two kernels: its evidence would be one's")
-    return found
-
-
-def kernel_callers(calls: Iterable[KernelCall]) -> dict[str, dict[str, str]]:
-    """Each Mosaic body's calling launches and their module hashes, in program order.
-    A binary shared by several callers must be checked against every caller's model."""
-    owners: dict[str, dict[str, str]] = {}
-    for call in calls:
-        if call.kind == "mosaic_gpu" and call.caller is not None:
-            name = kernel_names.launch_name(call.name, call.launch)
-            owners.setdefault(name, {})[call.caller] = call.config
-    return owners
-
-
-def _kernel(call: KernelCall) -> Hashable:
-    """A call's kernel as its compiler tells kernels apart: a Mosaic GPU kernel's hash (`KernelCall.config`,
-    which Mosaic takes of its module without debug information), any other's IR and config."""
-    return call.config if call.kind == "mosaic_gpu" else (call.ir, call.config)
-
-
 TRITON_TARGET = "__gpu$xla.gpu.triton"
 """The custom call target of a Pallas-Triton kernel, whose backend config names it."""
-MOSAIC_CALL = kernel_names.MOSAIC_TARGET.decode()
-"""The custom call target of a Mosaic GPU kernel (`MOSAIC_TARGET`), as a lowered module names it."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -584,7 +507,7 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         # Unlike a launch report, clone indices follow definition order, independent of calls.
         if operation.name == "stablehlo.custom_call":
             target = ir.StringAttr(operation.attributes["call_target_name"]).value
-            if target in (TRITON_TARGET, MOSAIC_CALL):
+            if target == TRITON_TARGET:
                 called = kernel_call(target, operation)
                 if called is not None and wanted(called):
                     operations.setdefault(called, operation)
@@ -592,11 +515,8 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
 
     with module.context:
         module.operation.walk(select, ir.WalkOrder.PRE_ORDER)
-    # A Mosaic name identifies one body. XLA assigns Triton indices only at compile time,
-    # so clone each distinct call here even when several shapes share the same name.
-    bodies = kernel_bodies(call for call in operations if call.kind == "mosaic_gpu")
-    bodies.update({f"triton:{i}:{call.name}": call for i, call in enumerate(operations)
-                   if call.kind == "triton"})
+    # XLA assigns indices at compile time. Preserve each distinct call sharing a kernel name.
+    bodies = {f"triton:{i}:{call.name}": call for i, call in enumerate(operations)}
     calls = {name: operations[call] for name, call in bodies.items()}
     for call in calls.values():
         config = ir.DictAttr(call.attributes["mhlo.backend_config"])

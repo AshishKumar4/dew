@@ -824,7 +824,7 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
                 needs.convolution = True
             case "stablehlo.custom_call":
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
-                needs.reads_binaries |= custom_call_kind(target) in ("mosaic_gpu", "triton")
+                needs.reads_binaries |= custom_call_kind(target) == "triton"
             case "stablehlo.dot_general" if not needs.ieee:
                 types = [ir.RankedTensorType(arg.type).element_type for arg in list(op.operands)[:2]]
                 needs.int8 |= any(isinstance(t, ir.IntegerType) and ir.IntegerType(t).width == 8
@@ -950,7 +950,7 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
         return
     computations = hlo.computations_held(module)
     ahead = [(each, places) for computation in computations for each in computation.instructions
-             if each.opcode == "custom-call" and each.custom_call_target == "mosaic_gpu_v2"
+             if each.opcode == "custom-call"
              and (places := dict(each.frontend_attributes.map).get(SETTLED))]
     instructions = {each.id: each for computation in computations for each in computation.instructions}
     within = {each.id: computation.id for computation in computations for each in computation.instructions}
