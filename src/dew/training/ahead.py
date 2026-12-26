@@ -667,8 +667,8 @@ def autotune_digest(devices: Sequence) -> str:
     tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
     parts: list[object] = [tuned]
     if tuned and (path := xla_flag("xla_gpu_load_autotune_results")):
-        with Path(path).open("rb") as results:
-            digest = hashlib.file_digest(results, "sha256").hexdigest()
+        with Path(path).open("rb") as picks:
+            digest = hashlib.file_digest(picks, "sha256").hexdigest()
             parts.append(("--xla_gpu_load_autotune_results", digest))
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
