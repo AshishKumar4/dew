@@ -269,6 +269,10 @@ among them, stays within a prepare group's bound beside the join matrix's (rows 
 JOIN_PARTS = 2
 """The join matrix's parts (`in_parts`), so each part's prepare stays within a prepare group's bound."""
 
+GEMM_PARTS = 3
+"""The GEMM matrix's parts (`in_parts`), so each part's cells, their first lifts on an emulated GPU among
+them, end within a part's bound."""
+
 
 @in_parts(KERNEL_PARTS)
 @pytest.mark.generations("sm90", "sm100", *gate_generations(), beside=True)
@@ -303,11 +307,12 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
     ]), part, KERNEL_PARTS))
 
 
+@in_parts(GEMM_PARTS)
 @kernel_matrix.on_its_gpus("gemm")
-def test_the_gemm_matrix_holds_on_this_gpu():
+def test_the_gemm_matrix_holds_on_this_gpu(part):
     """GEMM's check-1 matrix (`gemm_matrix`): Rime's launches' training step on par with the reference
-    path's, XLA's ragged dot, every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("gemm", "gpu"))
+    path's, XLA's ragged dot, every cell on its own GPU, a part of them each (`GEMM_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("gemm", "gpu"), part, GEMM_PARTS))
 
 
 @kernel_matrix.on_its_gpus("fused_gemm")

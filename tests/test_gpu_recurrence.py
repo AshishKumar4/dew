@@ -61,7 +61,7 @@ import test_recurrence_template_stability as template_stability
 import test_selective_template as selective_template
 import test_supported_products as supported_products
 from delta_rule_support import fused_step
-from gpu_flow import Cell, covering, run_cells
+from gpu_flow import Cell, covering, in_parts, parted, run_cells
 from jax.sharding import NamedSharding, PartitionSpec
 from model_support import decode_through
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -78,6 +78,13 @@ from dew.training import MeshSpec
 pytestmark = pytest.mark.gpu(reason="each recurrence route's native kernel no model flow reaches: the ports, "
                                     "the template at its edges")
 
+
+RECURRENCE_PARTS = 3
+"""The recurrence matrix's parts (`in_parts`), so each part's cells, their first lifts on an emulated GPU
+among them, end within a part's bound."""
+
+SHORT_CONV_PARTS = 2
+"""The short conv matrix's parts (`in_parts`), as the recurrence matrix's (`RECURRENCE_PARTS`)."""
 
 PORT_KERNELS = {
     "fla": ("fla_gdn: kkt_solve, recompute_w_u, chunk_fwd_h, chunk_fwd_o, chunk_bwd_dv_local, chunk_bwd_dhu, "
@@ -599,12 +606,13 @@ def test_a_layer_choosing_the_fused_step_decodes_on_two_gpus_as_on_one(axis):
     a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis)
 
 
+@in_parts(RECURRENCE_PARTS)
 @kernel_matrix.on_its_gpus("recurrence")
-def test_the_recurrence_matrix_holds_on_this_gpu():
+def test_the_recurrence_matrix_holds_on_this_gpu(part):
     """The recurrence's check-1 matrix (`recurrence_matrix`): the chunked op's training step, its kernel
     named, on par with its form's port's, or the portable math's where no port takes it, every cell on
-    its own GPU."""
-    run_cells(kernel_matrix.cells_on("recurrence", "gpu"))
+    its own GPU, a part of them each (`RECURRENCE_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("recurrence", "gpu"), part, RECURRENCE_PARTS))
 
 
 @pytest.mark.gpu(reason="a Mosaic launch's exp2 flushes a subnormal natively; interpreted it keeps it anyway")
@@ -630,11 +638,12 @@ def test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal():
     assert (held > 0).all() and (held < np.finfo(np.float32).tiny).all(), held.min()
 
 
+@in_parts(SHORT_CONV_PARTS)
 @kernel_matrix.on_its_gpus("short_conv")
-def test_the_short_conv_matrix_holds_on_this_gpu():
+def test_the_short_conv_matrix_holds_on_this_gpu(part):
     """The short conv's check-1 matrix (`short_conv_matrix`): a delta net's conv at its training shapes on the
-    kernels, on par with XLA's conv, every cell on its own GPU."""
-    run_cells(kernel_matrix.cells_on("short_conv", "gpu"))
+    kernels, on par with XLA's conv, every cell on its own GPU, a part of them each (`SHORT_CONV_PARTS`)."""
+    run_cells(parted(kernel_matrix.cells_on("short_conv", "gpu"), part, SHORT_CONV_PARTS))
 
 
 @kernel_matrix.on_its_gpus("selective_scan")
