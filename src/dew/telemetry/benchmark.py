@@ -400,14 +400,16 @@ class DeviceTime:
         from dew.telemetry.profile import active_profile
 
         if (capture := active_profile()) is not None:
+            self._attached = False
             raise CuptiHeld(f"this process's profile capture ({capture.directory}) holds CUPTI's one "
                             "subscription: read device time outside it, or read the capture's kernels")
-        # Even a call that raises can attach CUPTI. A refused subscription leaves ownership unchanged.
-        attached, self._attached = self._attached, True
+        # A failed call can attach CUPTI. A refused subscription belongs to another profiler, even
+        # when this session successfully timed an earlier call.
+        self._attached = True
         try:
             _, read = self._cupti.measure(fn, aggregate=False)(*args)
         except self._held_error as error:
-            self._attached = attached
+            self._attached = False
             raise CuptiHeld(str(error)) from error
         if not read:
             raise NoKernels(f"{fn} launched no kernel CUPTI timed, so it has no device time")

@@ -264,32 +264,35 @@ def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatc
     from dew.telemetry.benchmark import UNGRAPHED_FLAG, CuptiHeld, NoKernels, device_time
 
     class Subscriber:
-        attached = False
+        owner = None
 
         def __init__(self, *, finalize=True):
             self.finalize = finalize
 
         def measure(self, fn, *, aggregate):
             def read():
-                if Subscriber.attached:
+                if Subscriber.owner is not None:
                     raise profiler.CuptiHeldError()
-                Subscriber.attached = not self.finalize
-                return fn(), None
+                if not self.finalize:
+                    Subscriber.owner = self
+                return None, fn()
             return read
 
         @staticmethod
         def finalize_process():
-            Subscriber.attached = False
+            Subscriber.owner = None
 
     monkeypatch.setattr(profiler, "Cupti", Subscriber)
     monkeypatch.setenv("XLA_FLAGS", UNGRAPHED_FLAG)
     with pytest.raises(NoKernels), device_time() as timing:
         timing.seconds(lambda: None)
-    assert not Subscriber.attached
-    Subscriber.attached = True
+    assert Subscriber.owner is None
+    other = object()
     with pytest.raises(CuptiHeld), device_time() as timing:
+        assert timing.seconds(lambda: [("kernel", 1.0)]) == 0.001
+        Subscriber.owner = other
         timing.seconds(lambda: None)
-    assert Subscriber.attached
+    assert Subscriber.owner is other
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)
