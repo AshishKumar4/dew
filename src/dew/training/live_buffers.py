@@ -43,7 +43,7 @@ from jax._src import ad_checkpoint
 
 from dew._pool import RIME_PLATFORMS
 from dew.telemetry import hlo
-from dew.telemetry.instrumentation import array_bytes, call_scratch, kernel_launch, xla_gemm
+from dew.telemetry.instrumentation import array_bytes, call_scratch, element_type, kernel_launch, xla_gemm
 
 
 @dataclasses.dataclass(frozen=True)
@@ -861,7 +861,7 @@ class Assignment:
             op_name, carried = self.passed_on(instruction, index)
             named = named or carried
         return {"bytes": buffer.size, "shape": tuple(shape.dimensions),
-                "dtype": self.types.values_by_number[shape.element_type].name.lower(), "kind": kind,
+                "dtype": element_type(shape), "kind": kind,
                 "instruction": instruction.name, "op_name": op_name,
                 "source": f"{metadata.source_file}:{metadata.source_line}",
                 "names": named,
@@ -996,14 +996,13 @@ def _anchored(made) -> bool:
     its root over the named value (an Ampere GPU's GEMM fusion of a scan's residual, its epilogue the named
     tanh): the value is its operand's, and so is the name."""
     return (made.opcode == "reduce-precision"
-            and _precision(made.shape.element_type) == (made.exponent_bits, made.mantissa_bits))
+            and _precision(element_type(made.shape)) == (made.exponent_bits, made.mantissa_bits))
 
 
 @functools.cache
-def _precision(element_type: int) -> tuple[int, int] | None:
-    """The exponent and mantissa bits of XLA's floating type `element_type` (its dtype's `finfo`: `f32`'s
-    float32, `bf16`'s bfloat16, `f8e4m3fn`'s float8_e4m3fn), None for any other type."""
-    name = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number[element_type].name.lower()
+def _precision(name: str) -> tuple[int, int] | None:
+    """The exponent and mantissa bits of XLA's floating type `name` (`element_type`; its dtype's `finfo`:
+    `f32`'s float32, `bf16`'s bfloat16, `f8e4m3fn`'s float8_e4m3fn), None for any other type."""
     floating = re.fullmatch(r"(b?)f(\d+)(\w*)", name)
     if floating is None:
         return None

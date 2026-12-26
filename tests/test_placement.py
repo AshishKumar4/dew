@@ -76,7 +76,7 @@ from dew.quantization import QUANTIZATION, _resident_window, bf16_windows
 from dew.sampling.decoding import nucleus_kept, top_k_kept, top_k_top_p_kept
 from dew.telemetry import hlo
 from dew.telemetry.compiles import Compiles
-from dew.telemetry.instrumentation import _element, hlo_instructions
+from dew.telemetry.instrumentation import element_type, hlo_instructions
 from dew.training import Trainer, TrainerAdvanced
 from dew.training.diloco import on_groups, shared_by_groups
 from dew.training.distributed import ruled, start_compiled
@@ -584,7 +584,7 @@ def test_a_b200s_fp8_codes_are_stored_as_packed_words(over):
         compiled = jax.jit(fp8_codes).lower(shaped(mesh, P("fsdp", None, **over), 4, 16)).compile()
     [module] = compiled.runtime_executable().hlo_modules()
     instructions = list(hlo.instructions(module))
-    fused = {(_element(held.proto.shape), math.prod(held.proto.shape.dimensions))
+    fused = {(element_type(held.proto.shape), math.prod(held.proto.shape.dimensions))
              for held in instructions if held.entry and held.opcode == "fusion"}
     assert ("u32", 8) in fused and "f8e4m3fn" not in {element for element, _ in fused}, fused
     assert any(held.opcode == "all-reduce" for held in instructions) is ("unreduced" in over)
