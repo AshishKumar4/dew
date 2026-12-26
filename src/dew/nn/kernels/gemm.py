@@ -881,7 +881,7 @@ def _nvfp4_read(*, grouped: bool) -> str:
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(NVFP4_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e4m3fn)
     return rime_hooks.program(read, 1, [(tile, axes)], ('rows', 'depth'), jnp.float32, (jnp.bfloat16,),
-                              unsigned=(0,))
+                              unsigned=(0,)).text
 
 
 def rime_read(rows: jax.Array, words: jax.Array, sizes: jax.Array, *sides: jax.Array, read: RimeRead,
@@ -933,7 +933,7 @@ def _mxfp8_read(*, grouped: bool) -> str:
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(MXFP8_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.uint8)
     return rime_hooks.program(lambda code, scale: code * bits.e8m0_decoded(scale), 1, [(tile, axes)],
-                              ('rows', 'depth'), jnp.float32, (jnp.bfloat16,))
+                              ('rows', 'depth'), jnp.float32, (jnp.bfloat16,)).text
 
 
 MXFP8_READ = RimeRead(None, _mxfp8_read)
@@ -1285,7 +1285,7 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
     (`grouped_matmul.epilogue_program`), beside the sides of a launch's that its launch passes (those the
-    epilogue reads, `grouped_matmul.read_sides`); None and no sides where it has none, or where Rime's
+    epilogue reads, `rime_hooks.Program.operands`); None and no sides where it has none, or where Rime's
     programs do not say it (a formed output, a next product's quantized rows, `quantized.QuantizedRows`),
     and then why: its selector's `STEP_SCALED_SUMS` route stores the launch's fp32 sums, and XLA takes the
     epilogue on them (`_finished`)."""
@@ -1300,7 +1300,7 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
         program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
     except rime_hooks.Untranslatable as untranslatable:
         return *NO_PROGRAM, str(untranslatable)
-    return program, functools.partial(grouped_matmul.read_sides, hooks, 'epilogue', dtype=jnp.float32), None
+    return program.text, functools.partial(program.operands, axes_of=axes), None
 
 
 def _scaled_stored(program: str | None, epilogue: Callable | None, dtypes: tuple) -> jnp.dtype:

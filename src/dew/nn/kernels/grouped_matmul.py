@@ -20,6 +20,7 @@ import jax.numpy as jnp
 
 from dew import _cache
 from dew._rime import composites as _rime_composites, rows_dispatch
+from dew._rime.hooks import Program
 from dew._rime.op_work import eight
 
 from . import gemm_xla, generation, selection, targets
@@ -86,7 +87,7 @@ class GroupedCase:
         return _rime_admitted(self)
 
     @functools.cached_property
-    def programs(self) -> tuple[str | None, str | None] | str:
+    def programs(self) -> tuple[Program | None, Program | None] | str:
         """Its hooks as Rime's element programs, or the reason Rime's programs do not say one of them
         (`_rime_programs`), asked once."""
         return _rime_programs(self)
@@ -200,7 +201,7 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     return None
 
 
-def _rime_epilogue(case: GroupedCase) -> str | None:
+def _rime_epilogue(case: GroupedCase) -> Program | None:
     """`case`'s epilogue hook as Rime's element program (`dew._rime.hooks.program`: its accumulators the
     lanes, its side operands the call's epilogue operands over the output's rows and columns, its outputs the
     call's), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say it (a
@@ -227,23 +228,20 @@ def _epilogue_operands(case: GroupedCase) -> tuple:
     return tuple(args[4])
 
 
-def epilogue_program(hooks: Hooks, sides: tuple, out_dtype) -> str | None:
+def epilogue_program(hooks: Hooks, sides: tuple, out_dtype) -> Program:
     """`hooks`' epilogue as Rime's element program on a product's fp32 sums (`dew._rime.hooks.program`: its
     accumulators the lanes, its side operands `sides` over the output's rows and columns, its outputs
-    `hooks.out_dtypes`, else one in `out_dtype`), or None where it has none; `hooks.Untranslatable` where
+    `hooks.out_dtypes`, else one in `out_dtype`). `hooks.Untranslatable` where
     Rime's programs do not say it (a broadcast or formed output, or an operation they lack)."""
     from dew._rime import hooks as rime_hooks
 
-    epilogue = hooks.after()
-    if epilogue is None:
-        return None
     if hooks.out_forms is not None:
         raise rime_hooks.Untranslatable("an epilogue storing formed outputs")
-    return rime_hooks.program(epilogue, hooks.accumulators, _side_tiles(hooks, 'epilogue', sides),
+    return rime_hooks.program(hooks.after(), hooks.accumulators, _side_tiles(hooks, 'epilogue', sides),
                               ('rows', 'columns'), jnp.float32, hooks.out_dtypes or (out_dtype,))
 
 
-def _rime_prologue(case: GroupedCase) -> str | None:
+def _rime_prologue(case: GroupedCase) -> Program | None:
     """`case`'s prologue hook as Rime's element program on its rows (`prologue_a`: each element of A widened,
     its side operands the call's prologue operands over its rows and depth, its one output the element the
     product multiplies), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say
@@ -287,22 +285,7 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple) -> list:
     return list(zip(tiles, stored, strict=True))
 
 
-def read_sides(hooks: Hooks, name: str, sides: tuple, dtype) -> tuple:
-    """The operands `hooks`' `name` hook ('epilogue' over fp32 sums, or 'prologue' over elements of
-    `dtype`) reads of its `sides`, in order, which every launch of its element program passes: each side as
-    it lies, a side held whole laid flat once an entry (`rime_hooks.side_operands`), but an entry the hook
-    does not read (`rime_hooks.sides_read`, of `_side_tiles`), which its program declares none of."""
-    from dew._rime import hooks as rime_hooks
-
-    fn, lanes = (hooks.after(), hooks.accumulators) if name == 'epilogue' else (hooks.before(), 1)
-    if fn is None:
-        return ()
-    read = rime_hooks.sides_read(fn, lanes, _side_tiles(hooks, name, sides), dtype)
-    operands = rime_hooks.side_operands(sides, getattr(hooks, name + '_axes'))
-    return tuple(operand for operand, kept in zip(operands, read, strict=True) if kept)
-
-
-def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
+def _rime_programs(case: GroupedCase) -> tuple[Program | None, Program | None] | str:
     """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's
     programs do not say one of them, which its refusal states under its own code (`RIME`'s 'program')."""
     from dew._rime import hooks as rime_hooks
@@ -365,13 +348,12 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     # Its hooks as programs, their sides the call's epilogue then prologue operands after the product's own.
     if isinstance(case.programs, str):
         raise ValueError(f"a launch of a call whose hook Rime's programs do not say: {case.programs}")
-    hook, prologue_a = case.programs
+    epilogue, prologue = case.programs
     hooks = options['hooks']
-    epilogue_sides = (read_sides(hooks, 'epilogue', _epilogue_operands(case), jnp.float32)
-                      if hook is not None else ())
-    prologue_sides = (read_sides(hooks, 'prologue', args[3], jnp.dtype(args[0].dtype))
-                      if prologue_a is not None else ())
-    sides = (*epilogue_sides, *prologue_sides)
+    hook = epilogue.text if epilogue is not None else None
+    prologue_a = prologue.text if prologue is not None else None
+    sides = (*(epilogue.operands(_epilogue_operands(case), hooks.epilogue_axes) if epilogue else ()),
+             *(prologue.operands(args[3], hooks.prologue_axes) if prologue else ()))
     several = bool(hooks.out_dtypes)
 
     def as_stated(made):

@@ -366,7 +366,7 @@ def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
         return jax.jvp(fn, (rows,), (jnp.ones_like(rows),))[1]
 
     def made(each: Callable, tile: tuple[int, int]) -> str:
-        return hooks.program(each, 1, (), ("rows", "columns"), jnp.float32, (jnp.float32,), tile=tile)
+        return hooks.program(each, 1, (), ("rows", "columns"), jnp.float32, (jnp.float32,), tile=tile).text
 
     try:
         programs, elsewhere = ((made(fn, tile), made(slope, tile)) for tile in (hooks.TILE, (5, 7)))

@@ -36,6 +36,7 @@ from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
+from dew.nn import derivatives
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
 from dew.nn.backbones.layer_names import DEPTHS, group_layers, layer_index
 from dew.nn.block_draft import CheckedPasses
@@ -52,7 +53,7 @@ from dew.nn.kernels.options import (
     compiler_options,
     compiling_together,
 )
-from dew.nn.kernels.templates import bodies, compiling
+from dew.nn.kernels.templates import compiling
 from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
     LAYERS_ALIKE,
@@ -795,7 +796,7 @@ def _prefilled_apart(model: nn.Module, params: Variables, pad_id: int, placement
     prompts over a fresh cache, as a dense admission's are (`rows_prefilled`), and pieces going on from what
     the decoding mesh `lent` of their rows (`lent_rows`, `placement.continuing`; none, each starts). Over
     pages, the rows' own make the pool the pieces read and write, and of it only those they wrote go back."""
-    with bodies.settled(*(jax.tree.leaves(params) if settled else ())):
+    with derivatives.settled(*(jax.tree.leaves(params) if settled else ())):
         if isinstance(placement, Dense):
             if lent is None:
                 left, real = rows_prefilled(model, params, pad_id, admission, placement.plan, placement.prng,
@@ -1359,14 +1360,14 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
     as JAX raises the last of several (`checkify.check_error`), so the host
     reads the earliest failure.
 
-    With `settled` the step states its weights settled (`bodies.settled`): no launch of it or of the
+    With `settled` the step states its weights settled (`derivatives.settled`): no launch of it or of the
     step before it writes them, so a dependent launch reads its matrix ahead of its wait
     (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     Every read of the cache takes each row's first `placement.reach` slots (`reaching`), the bucket of the
     slots its rows hold once it runs. A placement that admits `alone` runs no iteration and draws None. One
     that runs `placement.rows` of each group draws those rows' alone, `[steps, groups * rows, emitted]`.
     """
-    with bodies.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
+    with derivatives.settled(*(jax.tree.leaves(params) if settled else ())), reaching(placement.reach):
 
         def advanced(state: Slots, admission: Admission | None) -> tuple[checkify.Error, tuple[Slots, Draws]]:
             def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
@@ -1642,7 +1643,7 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
                        settling: Settling | None = None) -> tuple[jax.stages.Compiled, bool]:
     """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
     `arguments` (`_stepped`'s), stating its weights settled
-    (`bodies.settled`: each kernel reading one as its matrix copies its first stages before its launch's
+    (`derivatives.settled`: each kernel reading one as its matrix copies its first stages before its launch's
     wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none, as does each of its kind the server

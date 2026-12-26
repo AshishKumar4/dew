@@ -139,10 +139,23 @@ def side_operands(sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | N
     return tuple(operands)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class Program:
+    """One translation of a hook. Each live side entry corresponds to one operand of the emitted program."""
+
+    text: str
+    read: tuple[bool, ...]
+
+    def operands(self, sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | None]]) -> tuple:
+        """The entries the launch passes in the same order as the builder declared them."""
+        entries = side_operands(sides, axes_of)
+        return tuple(side for side, live in zip(entries, self.read, strict=True) if live)
+
+
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
-            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> str:
-    """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`; those
+            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> Program:
+    """The program and live sides of `fn` over `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
     tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
@@ -164,35 +177,25 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
         raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
 
 
-def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtypes: Sequence) -> str:
+def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtypes: Sequence) -> Program:
     """`program`'s canonical text of `traced` (its lanes, then each entry of its sides, `_entries`), built by
     Rime's builder."""
     builder = _rime.HookBuilder(lanes, list(unsigned))
     env: dict = {}
     for lane, var in enumerate(traced.jaxpr.invars[:lanes]):
         env[var] = builder.lane(lane)
-    # An entry `fn` does not read is no operand of the program (`sides_read`), its launch passing it none.
-    read = _read_vars(traced.jaxpr)
-    for (tile, place), var in zip(entries, traced.jaxpr.invars[lanes:], strict=True):
-        if var in read:
+    used = _read_vars(traced.jaxpr)
+    variables = traced.jaxpr.invars[lanes:]
+    read = tuple(var in used for var in variables)
+    for (tile, place), var, live in zip(entries, variables, read, strict=True):
+        if live:
             env[var] = builder.side(tag(tile.dtype), *place)
     for var, value in zip(traced.jaxpr.constvars, traced.consts, strict=True):
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
     for var, dtype in zip(traced.jaxpr.outvars, out_dtypes, strict=True):
         builder.output(_read(builder, env, var), tag(dtype))
-    return builder.finish()
-
-
-def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
-               tile_dtype, *, unsigned: Sequence[int] = ()) -> tuple[bool, ...]:
-    """Whether `fn` reads each of `sides` (`program`'s arguments), each entry of a side held whole its own
-    (`_entries`, as `side_operands` lays them): a hook need not read every side its call holds (a cotangent's
-    term a constant folds away), and its element program declares only those it reads, so a launch passes
-    only those, in order."""
-    jaxpr = _traced(fn, lanes, sides, tile_dtype, unsigned).jaxpr
-    read = _read_vars(jaxpr)
-    return tuple(var in read for var in jaxpr.invars[lanes:])
+    return Program(builder.finish(), read)
 
 
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],

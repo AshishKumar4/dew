@@ -122,8 +122,9 @@ def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None)
              *((mask, ("rows",)) for mask in masks)]
     out_dtypes = [each.dtype for each in floating[1:]] if packed is None else [packed.dtype] * parts
     # Traced where a launch would run it: operands a map places apart trace no common program.
-    program = _program(hook, sides, out_dtypes) if whole or spec is not None else None
-    read = hooks.sides_read(hook, 0, sides, jnp.float32) if isinstance(program, str) else (True,) * len(sides)
+    built = _program(hook, sides, out_dtypes) if whole or spec is not None else None
+    program = built.text if isinstance(built, hooks.Program) else built
+    read = built.read if isinstance(built, hooks.Program) else (True,) * len(sides)
     laid = (floating[0], *(floating[1:] if packed is None else (packed,) * parts), *masks)
     kept = [each for each, taken in zip(laid, read, strict=True) if taken]
     # As the launch takes them: each shard's own where a map runs it.
@@ -146,7 +147,7 @@ def _row_mask_type(group_sizes, rows: int):
     return typed
 
 
-def _program(hook: PulledPrologue, sides: list, out_dtypes: list) -> str | hooks.Untranslatable:
+def _program(hook: PulledPrologue, sides: list, out_dtypes: list) -> hooks.Program | hooks.Untranslatable:
     """The pullback's element program (`hooks.program`, no lanes, every operand a side); where none of
     Rime's states it, why (its selector's refusal)."""
     try:

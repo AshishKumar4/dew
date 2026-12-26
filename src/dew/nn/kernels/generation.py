@@ -762,15 +762,23 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
     itself (multiprocessors, shared memory, clocks and L2, `runtime_facts`), or, within `assumed`, the
     assumed part's; else a named part's, by generation ('sm90'), device kind ('NVIDIA H100 80GB HBM3') or
     alias ('a100'). Raises `ValueError` for a call placed on no GPU and for a part Dew knows nothing of."""
-    from dew.nn.kernels.templates import bundles
-
     if part is None and assumption() is None and not is_gpu((placed := placed_device()).platform):
         raise ValueError(f"the device a call is placed on is a {placed.platform}, not a GPU; "
                          f"name a part to read its facts")
     target = gpu_target(part)
     if capability(target.generation) is None:
         raise ValueError(f"Dew knows no GPU named {part!r}")
-    resources = target.architecture.multiprocessor
+    device = target.architecture
+    resources = device.multiprocessor
+    # The ordinary bf16 launch keeps its accumulator in registers. The tensor-memory issuer
+    # requires a scoped launch. WGMMA offers both producer and consumer-fed rings.
+    issuer = next((name for name in device.issuers if name != "tcgen05"), None)
+    bundles = ()
+    if issuer is not None:
+        if device.wgmma:
+            bundles = (issuer, issuer + ".fed")
+        else:
+            bundles = (issuer + ".fed" if device.tma else issuer,)
     return GpuFacts(
         part=target.device_kind, generation=target.generation, capability=capability(target.generation),
         multiprocessors=target.multiprocessors, clock_hz=target.clock_hz,
@@ -781,8 +789,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
         dense_peaks=MappingProxyType(dict(target.peaks)),
-        instruction_families=target.architecture.issuers,
-        bundles=tuple(bundle.name for bundle in bundles.layouts(target.generation, 'bfloat16')))
+        instruction_families=device.issuers, bundles=bundles)
 
 
 @functools.lru_cache(maxsize=64)
