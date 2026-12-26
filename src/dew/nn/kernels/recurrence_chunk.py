@@ -923,7 +923,8 @@ GATED_DELTA: Op[PortCase] = Op(
              'benchmark_recurrence qwen3-next-gdn'),
             ('sm86', 'NVIDIA A10', (1, 4096), (32, 32, 128), True, (None,), ('forward', 'training'),
              'benchmark_recurrence kimi-linear-kda'),
-            ('sm90', 'NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), False, (None, 7), ('training',), 'GDN'))
+            ('sm90', 'NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), False, (None, 7),
+             ('training',), 'GDN'))
         for bound in bounds for product in products
     })
 """The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
