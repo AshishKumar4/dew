@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import types
 
 import jax
 import jax.numpy as jnp
@@ -1997,24 +1998,49 @@ def test_a_verdict_is_taken_again_only_where_the_facts_its_trace_read_answer_ali
     from dew._rime import rows_dispatch
     from dew.nn.kernels import generation
 
-    stated = {"quantized": False}
+    # The process's state the fact reads, and the traces' log: objects of this test's alone, which a launch's
+    # key holds by identity (`composites.verdict_key`), so its fact alone tells a quantized layer's call.
+    stated = types.SimpleNamespace(quantized=False)
+    log = types.SimpleNamespace(traced=[])
 
     @_facts.traced_fact
     def quantized() -> bool:
-        return stated["quantized"]
-
-    traced = []
+        return stated.quantized
 
     def launch(logits):
         # The launch a quantized layer makes is another Sinkhorn's: its fact read as its launch is traced.
-        traced.append(quantized())
-        return rows_dispatch.rime_sinkhorn_fwd(logits, 4, 8 if traced[-1] else 4, 1e-6)
+        log.traced.append(quantized())
+        return rows_dispatch.rime_sinkhorn_fwd(logits, 4, 8 if log.traced[-1] else 4, 1e-6)
 
     logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
     verdicts = []
     with generation.assumed("sm90"):
         for each in (False, False, True, True, False):
-            stated["quantized"] = each
-            # The launch its own key: a function of this test's, which no other call asks of.
+            stated.quantized = each
             verdicts.append(composites.verdict("sm_90a", launch, launch, logits))
-    assert verdicts == [None] * 5 and traced == [False, True], (verdicts, traced)
+    assert verdicts == [None] * 5 and log.traced == [False, True], (verdicts, log.traced)
+
+
+def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
+    """A launch a call builds anew, a closure over its statics (a GEMM's, an attention call's), is keyed by
+    what it computes, its code and what it closes over (`composites.verdict_key`): a second call alike takes
+    the first's verdict, its launch traced once, and a call closing over another static asks afresh."""
+    from dew._rime import rows_dispatch
+    from dew.nn.kernels import generation
+
+    # The traces' log an object of this test's alone, keyed by its identity: no other call's launch closes
+    # over it.
+    log = types.SimpleNamespace(traced=[])
+
+    def launch_of(iters: int):
+        def launch(logits):
+            log.traced.append(iters)
+            return rows_dispatch.rime_sinkhorn_fwd(logits, 4, iters, 1e-6)
+        return launch
+
+    logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
+    with generation.assumed("sm90"):
+        verdicts = [composites.verdict("sm_90a", launch, launch, logits)
+                    for launch in (launch_of(4), launch_of(4), launch_of(8))]
+    assert verdicts == [None] * 3 and log.traced == [4, 8], (verdicts, log.traced)
+

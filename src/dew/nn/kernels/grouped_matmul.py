@@ -317,7 +317,7 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
     """`case`'s one Rime launch, or the refusal of Rime's GEMMs: the decode GEMV (`_rime_gemv`,
     `_rime_gemv_launch`, which reads no target), or the GEMM `_rime_launch` makes of it at the target where
     it carries nothing Rime's launch does not take (`_rime_unfit`) and Rime's own planner takes that launch
-    at its operands (`composites.declined`, as XLA's pass plans it), its verdicts the refusal
+    at its operands (`composites.verdict`, as XLA's pass plans it), its verdicts the refusal
     (`rows_dispatch.plan_refused`: a decline under the row tracking the GEMM's plan). Asked once a call
     (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer (row
     19505)."""
@@ -331,7 +331,7 @@ def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
 
     def declined(sm: str) -> str | None:
         launch, operands = _rime_launch(case, plan, sm)
-        reason = _rime_composites.declined(sm, launch, *operands)
+        reason = _rime_composites.verdict(sm, launch, launch, *operands)
         if reason is None:
             taken.append(RimeLaunch(plan, launch, operands))
         return reason

@@ -186,7 +186,7 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool, pla
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
                         None if plan is None else plan.local,
-                        lambda sm, *local: rime.declined(sm, launch, *_abstract(*local)),
+                        lambda sm, *local: rime.verdict(sm, launch, launch, *_abstract(*local)),
                         form.beyond(bias_taken=bias is not None))
     return selection.decided(LINEAR_CE_OP, case)
 

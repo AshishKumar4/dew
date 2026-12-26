@@ -500,13 +500,13 @@ def _hooked_output(output_hook: Hook | None, fill) -> bool:
 def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dropout: bool, filled: bool,
                    in_key: bool, prologues, output_hook: Hook | None,
                    **operands) -> Callable[[str], str | None]:
-    """Why Rime's planner on a target declines a call's own launches (`composites.verdict`), asked once for
-    every call alike: `rime_attention` of its operands as its dispatch hands Rime's route them (its prologues
-    kept for the launch, `_prologues_kept`; a route bias as its band; the output hook the dispatch hands the
-    launch, whose gate it takes; a fill's statics and a dropping call's at an abstract seed and its places),
-    forward and, for operands of one batch, reverse, traced abstractly in the call's own mesh context, so
-    that each device's launches are planned at its shard's shapes and its target's facts. None where the
-    planner takes every one."""
+    """Why Rime's planner on a target declines a call's own launches (`composites.verdict`, keyed by the
+    launch itself: what it closes over), asked once for every call alike: `rime_attention` of its operands
+    as its dispatch hands Rime's route them (its prologues kept for the launch, `_prologues_kept`; a route
+    bias as its band; the output hook the dispatch hands the launch, whose gate it takes; a fill's statics
+    and a dropping call's at an abstract seed and its places), forward and, for operands of one batch,
+    reverse, traced abstractly in the call's own mesh context, so that each device's launches are planned at
+    its shard's shapes and its target's facts. None where the planner takes every one."""
     from dew._rime import composites
 
     fill = 0.0 if filled else None
@@ -530,8 +530,7 @@ def _rime_declined(query, key, value, *, causal: bool, sliding_window, bias, dro
         out, pull = jax.vjp(attended, query, key, value)
         return out, pull(out)
 
-    asked = (causal, sliding_window, bias, fill, in_key, prologues, output, tuple(sorted(operands.items())))
-    return lambda sm: composites.verdict(sm, asked, step, query, key, value, seed)
+    return lambda sm: composites.verdict(sm, step, step, query, key, value, seed)
 
 
 def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, softcap, segment_ids,

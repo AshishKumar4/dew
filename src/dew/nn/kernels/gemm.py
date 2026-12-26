@@ -1288,10 +1288,11 @@ class ScaledCase:
 
 def _rime_declined(launch: Callable, *operands) -> Callable[[str], str | None]:
     """Why Rime's planner on an SM declines `launch` at `operands` (abstract, `_abstract`), asked when called
-    (`ScaledCase.declined`, `composites.declined`); None where it takes it."""
+    (`ScaledCase.declined`, `composites.verdict`, keyed by the launch itself: every layer's call alike asks
+    once); None where it takes it."""
     from dew._rime import composites as rime
 
-    return lambda sm: rime.declined(sm, launch, *operands)
+    return lambda sm: rime.verdict(sm, launch, launch, *operands)
 
 
 def _rime_takes(product: str, kind: str = 'capability', *, summed: bool = False
