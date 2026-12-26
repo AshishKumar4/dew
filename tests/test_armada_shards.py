@@ -1789,27 +1789,35 @@ time.sleep(600)
 
 def test_a_launched_rank_that_crashes_is_read_though_it_let_another_trace_it(tmp_path):
     """A rank of `dew launch` lets the reader it starts trace it and no other (`dew._faults.answers_stacks`),
-    and the collector still reads its stacks as it crashes. The capture leaves no file once its process
-    ends."""
+    and the collector still reads its stacks as it crashes, the frame of the function that ends it among
+    them. The capture leaves no file once its process ends."""
     import signal
     import subprocess
 
     from dew.clusters import PROCESS_ID
 
+    rank = tmp_path / "rank.py"
+    rank.write_text("""import os
+from dew import _faults
+def aborts_as_a_rank():
+    os.abort()
+_faults.owned()
+aborts_as_a_rank()
+""")
     crash = """import json, os, subprocess, sys
 from pathlib import Path
 import natives
 capture = natives.Capture(Path(sys.executable).with_name("py-spy"))
 try:
-    rank = subprocess.run(
-        [sys.executable, "-c", "import os; from dew import _faults; _faults.owned(); os.abort()"],
-        env={**os.environ, **capture.variables}, stdout=sys.stderr, check=False)
+    rank = subprocess.run([sys.executable, sys.argv[1]], env={**os.environ, **capture.variables},
+                          stdout=sys.stderr, check=False)
 finally:
     stacks = capture.stacks()
-print(json.dumps([rank.returncode, capture.evidence(), natives.HELD in stacks]))
+print(json.dumps([rank.returncode, capture.evidence(), "aborts_as_a_rank" in stacks]))
 """
-    done = subprocess.run([sys.executable, "-c", crash], capture_output=True, text=True, check=False, env={
-        **os.environ, "PYTHONPATH": str(ROOT / "tools/armada"), "TMPDIR": str(tmp_path), PROCESS_ID: "0"})
+    done = subprocess.run(
+        [sys.executable, "-c", crash, str(rank)], capture_output=True, text=True, check=False, env={
+            **os.environ, "PYTHONPATH": str(ROOT / "tools/armada"), "TMPDIR": str(tmp_path), PROCESS_ID: "0"})
     assert done.stdout and json.loads(done.stdout) == [
         -signal.SIGABRT, {"capture": "armed", "natives": "read"}, True], done.stdout + done.stderr
     assert not [*tmp_path.glob("dew-natives-*"), *tmp_path.glob("dew-capture-*")]
