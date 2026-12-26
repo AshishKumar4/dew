@@ -9,6 +9,13 @@ import numpy as np
 import pytest
 
 
+def _held_since(before: set) -> dict:
+    """The marked spans' programs held since `before` (`derivatives._SPANS`'s keys then), by their keys."""
+    from dew.nn import derivatives
+
+    return {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+
+
 def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike():
     """A marked span reading the axes a run's table boxes one parameter in (`sharding.declared_axes`, a
     traced fact, `sharding.boxed_at`) is traced once under a table and held under another boxing that
@@ -121,7 +128,7 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
     with derivations.scope():
         assert (run(), run()) == ([2.0] * 4, [2.0] * 4)
         assert derivations.spans() == {}, derivations.spans()
-    held = [derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before]
+    held = list(_held_since(before).values())
     assert held and all(entry is not None for entry in held), held
 
 
@@ -187,22 +194,62 @@ def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_re
 
     before = set(derivatives._SPANS.held)
     alone = float(jax.jit(lambda value: spans[0](value))(x)[0])
-    made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    made = _held_since(before)
     with _facts.recording() as around:
         first = run(1.0)
     second = run(3.0)
     assert (alone, first, second) == (2.0, [2.0, 1.0], [2.0, 3.0])
-    taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    taken = _held_since(before)
     assert len(made) == 1 and all(taken[key] is entry for key, entry in made.items()), (made, taken)
     assert sorted(entry is None for entry in taken.values()) == [False, True], taken
     assert not _facts.of(_cache.ambient_types, around), dict(around)
 
 
+def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_a_fact():
+    """A context of Dew's read only as a fact (`_cache.FactContext`: a decoder stack's tie at a layer,
+    `sharding.tied_at_layer`) keys a marked span only where its trace reads it, a program held for each
+    answer it read (`_cache.holding`): one reading none, traced outside a tied layer, is taken within one; one
+    reading it is traced once untied and once tied, each taken again where the tie answers as it read,
+    computing by it. A recording around the tie holds none of the answers the tie alone gave."""
+    from dew import _cache, _facts
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    def plain(x):
+        return x * 2.0
+
+    def reading(x):
+        return x * (3.0 if _cache.TIED_AT_LAYER.value else 1.0)
+
+    spans = derivatives.marked(Algebra(), plain), derivatives.marked(Algebra(), reading)
+    x = jnp.ones((4,), jnp.float32)
+
+    def run() -> list[float]:
+        # A new function at each run, which no trace of JAX's holds: the spans' held programs alone.
+        return [float(each[0]) for each in jax.jit(lambda value: (spans[0](value), spans[1](value)))(x)]
+
+    before = set(derivatives._SPANS.held)
+    untied = run()
+    made = _held_since(before)
+    with _facts.recording() as around, sharding.tied_at_layer():
+        tied = run()
+    both = _held_since(before)
+    untied_again = run()
+    with sharding.tied_at_layer():
+        tied_again = run()
+    assert (untied, tied, untied_again, tied_again) == ([2.0, 1.0], [2.0, 3.0], [2.0, 1.0], [2.0, 3.0])
+    after = _held_since(before)
+    assert (len(made), len(both)) == (2, 3) and after.keys() == both.keys(), (made, both, after)
+    assert all(both[key] is entry for key, entry in made.items()), (made, both)
+    assert all(after[key] is entry for key, entry in both.items()), (both, after)
+    assert not _facts.of(_cache.context_value, around), dict(around)
+
+
 def test_a_marked_span_asking_nothing_of_a_looped_walk_is_held_inside_and_outside_one():
     """A marked span traced inside a looped decoder's walk (`decoder_stages.walking_a_loop`, read only as a
     fact, `decoder_stages.looped`) keys alike outside one: one that never asks is taken there, its first
-    program; one that asks holds the answer it read, traced again where it answers otherwise, computing by
-    it."""
+    program; one that asks holds a program for each answer it read (`_cache.holding`), traced once where it
+    answers otherwise and taken again at each later walk and outside, computing by it."""
     import contextlib
 
     from dew.nn import derivatives
@@ -225,12 +272,15 @@ def test_a_marked_span_asking_nothing_of_a_looped_walk_is_held_inside_and_outsid
 
     before = set(derivatives._SPANS.held)
     outside = run(looped=False)
-    made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    made = _held_since(before)
     inside = run(looped=True)
-    taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
-    assert (outside, inside) == ([2.0, 5.0], [2.0, 3.0])
-    assert taken.keys() == made.keys() and len(made) == 2, (made, taken)
-    assert sorted(taken[key] is entry for key, entry in made.items()) == [False, True], (made, taken)
+    both = _held_since(before)
+    again = run(looped=False), run(looped=True)
+    assert (outside, inside, *again) == ([2.0, 5.0], [2.0, 3.0], [2.0, 5.0], [2.0, 3.0])
+    after = _held_since(before)
+    assert (len(made), len(both)) == (2, 3) and after.keys() == both.keys(), (made, both, after)
+    assert all(both[key] is entry for key, entry in made.items()), (made, both)
+    assert all(after[key] is entry for key, entry in both.items()), (both, after)
 
 
 
@@ -238,8 +288,8 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs():
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
     alike in another run: one that never asks, or asks only whether it is inside one
     (`sharding.within_scanned_run`), is taken there, its first program; one reading a parameter's stored path
-    (`sharding.stored_path`), which its run names, holds the answer it read, traced again where the next run
-    answers otherwise, computing by it."""
+    (`sharding.stored_path`), which its run names, holds a program for each answer it read (`_cache.holding`),
+    traced once where the next run answers otherwise and taken again at each later run, computing by it."""
     from dew.nn import derivatives, sharding
     from dew.nn.derivative_kinds import Algebra
 
@@ -264,12 +314,15 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs():
 
     before = set(derivatives._SPANS.held)
     fourth = run("layers_4_6", 4)
-    made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    made = _held_since(before)
     fifth = run("layers_5_6", 5)
-    taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
-    assert (fourth, fifth) == ([2.0, 3.0, 7.0], [2.0, 3.0, 11.0])
-    assert taken.keys() == made.keys() and len(made) == 3, (made, taken)
-    assert sorted(taken[key] is entry for key, entry in made.items()) == [False, True, True], (made, taken)
+    taken = _held_since(before)
+    again = run("layers_4_6", 4), run("layers_5_6", 5)
+    assert (fourth, fifth, *again) == ([2.0, 3.0, 7.0], [2.0, 3.0, 11.0], [2.0, 3.0, 7.0], [2.0, 3.0, 11.0])
+    after = _held_since(before)
+    assert (len(made), len(taken)) == (3, 4) and after.keys() == taken.keys(), (made, taken, after)
+    assert all(taken[key] is entry for key, entry in made.items()), (made, taken)
+    assert all(after[key] is entry for key, entry in taken.items()), (taken, after)
 
 
 def test_a_trace_held_around_a_scanned_run_holds_where_its_caller_takes_it():

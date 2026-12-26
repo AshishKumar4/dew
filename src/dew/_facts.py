@@ -142,6 +142,18 @@ def still(reads: Facts) -> bool:
     return all(asked() == answer for asked, answer in copied(reads).values())
 
 
+def answered(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
+    """Each fact of `reads` (a `recording`'s) by its question with what it answers now: where a value made
+    under other answers is held apart (`dew._cache.holding`), and held still where these are `recorded`'s."""
+    return frozenset((question, asked()) for question, (asked, _) in copied(reads).items())
+
+
+def recorded(reads: Facts) -> frozenset[tuple[Hashable, Hashable]]:
+    """Each fact of `reads` (a `recording`'s) by its question with the answer it was read with: `answered`'s
+    where every one answers alike (`still`)."""
+    return frozenset((question, answer) for question, (_, answer) in copied(reads).items())
+
+
 def of(fact: Callable, reads: Facts) -> Facts:
     """The facts of `reads` that `fact`, a declared fact (`traced_fact`), answered: what a holder judges
     of a value by one fact alone (a program's executables by the refusals of the launches its trace read,

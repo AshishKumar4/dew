@@ -55,11 +55,34 @@ def _normalize_attr(value: AttrInput) -> bool | int | float | str | tuple[int, .
     raise TypeError(f"Unsupported Rime composite attribute type: {type(value).__name__}")
 
 
-_PLANNING: contextvars.ContextVar[tuple[str, list[tuple[str, str | None]]] | None] = _cache.unheld_while(
-    contextvars.ContextVar("rime_planning", default=None))
-"""A planner's target and the verdicts each composite traced within it adds (`planned`): no marked span is
-held or taken from the held ones while it is set, so every launch a planned call makes is traced, and
-asked."""
+@dataclasses.dataclass
+class _Planning:
+    """An open planner (`planned`): the target it plans for and the verdict each composite traced within it
+    adds, `(name, None)` where the planner takes the call, else `(name, its reason)`."""
+
+    target_sm: str
+    verdicts: list[tuple[str, str | None]] = dataclasses.field(default_factory=list)
+
+
+def _planning_apart(planning: _Planning) -> _Planning:
+    """A fresh planner for the same target: what a trace collecting apart within one holds (`_PLANNING`)."""
+    return _Planning(planning.target_sm)
+
+
+_PLANNING: contextvars.ContextVar[_Planning | None] = _cache.collecting(
+    _cache.untraced(contextvars.ContextVar("rime_planning", default=None)), "verdicts", apart=_planning_apart)
+"""The open planner (`planned`), a collection a trace adds verdicts to (`_cache.collecting`): a marked span
+traced within it collects apart and adds its composites' verdicts again wherever it is taken
+(`dew.nn.derivatives.Recorded.replay`), held for the target it read (`planning_target`)."""
+
+
+@_facts.traced_fact
+def planning_target() -> str | None:
+    """The target the open planner plans for (`planned`), None outside one: a fact a composite reads as it
+    asks the planner of itself (`_emitted`), so a span held with the verdicts it collected for one target is
+    taken for another's planner only once traced again there."""
+    planning = _PLANNING.get()
+    return None if planning is None else planning.target_sm
 
 
 @contextlib.contextmanager
@@ -67,13 +90,16 @@ def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
     """Rime's own planner's verdict on each composite traced within, as XLA's pass plans it at its operands
     (`codegen_plan_xla_composite`): `(name, None)` where it takes the call, else `(name, its reason)`. Each
     composite traces its decomposition alone, so a caller asks the planner by tracing its launch abstractly
-    (`jax.eval_shape`) with the very operands and attributes it would emit."""
-    verdicts: list[tuple[str, str | None]] = []
-    token = _PLANNING.set((target_sm, verdicts))
-    try:
-        yield verdicts
-    finally:
-        _PLANNING.reset(token)
+    (`jax.eval_shape`) with the very operands and attributes it would emit. The block's own answers of
+    `planning_target` are kept from the recordings around it (`_facts.answering`): a value held around an ask
+    (a verdict, `verdict`) holds where its caller takes it, outside any planner."""
+    planning = _Planning(target_sm)
+    with _facts.answering(planning_target):
+        token = _PLANNING.set(planning)
+        try:
+            yield planning.verdicts
+        finally:
+            _PLANNING.reset(token)
 
 
 def declined(target_sm: str, launch: Callable, *operands) -> str | None:
@@ -230,10 +256,11 @@ class CompositeDeclined(RuntimeError):
         super().__init__(f"{name} declined on {target_sm}: {reason}")
 
 
-_MEANING: contextvars.ContextVar[bool | None] = _cache.unheld_while(
-    contextvars.ContextVar("rime_meaning", default=None))
+_MEANING: contextvars.ContextVar[bool | None] = contextvars.ContextVar("rime_meaning", default=None)
 """Whether `_emitted` runs each composite's portable decomposition directly (`meaning`): explicit routes
-such as `attention_kernels.BLOCKWISE` that deliberately walk a declined composite's meaning in XLA."""
+such as `attention_kernels.BLOCKWISE` that deliberately walk a declined composite's meaning in XLA. A trace's
+key states it (`dew.nn.kernels.options.trace_context`), so a marked span traced within it is held apart
+from one traced outside."""
 
 
 @contextlib.contextmanager
@@ -324,11 +351,13 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     if _makes_nothing(decomposition, args, clean):
         # Nothing to make (a grouped product of no rows): no launch, every planner taking it.
         if planning is not None:
-            planning[1].append((name, None))
+            planning.verdicts.append((name, None))
         return decomposition(*args, **clean)
     if planning is not None:
-        planned_sm, verdicts = planning
-        verdicts.append((name, _verdict(composite_plan(planned_sm, name, decomposition, clean, args))))
+        # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
+        planning_target()
+        plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
+        planning.verdicts.append((name, _verdict(plan)))
         return decomposition(*args, **clean)
     if _MEANING.get():
         return decomposition(*args, **clean)
