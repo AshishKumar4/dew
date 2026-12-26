@@ -182,8 +182,14 @@ def test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_m
         ci, tmp_path, monkeypatch, cache_worker):
     """A lane seeing two GPUs (two emulated H100s, a node's pair) is answered a line for each by nvidia-smi,
     and XLA takes a process's fraction of each: a file's share is of the GPU holding less, 40 GiB here, its
-    10-GiB arena a quarter of it beside another file. The same file alone has the lane's whole share, its pool
-    growing."""
+    10-GiB arena a quarter of it beside another file, as a run that held 10 GiB on each says. The same file
+    alone has the lane's whole share, its pool growing."""
+    from types import SimpleNamespace
+
+    import jax
+
+    from tools.armada import followed
+
     url, stored, _ = cache_worker
     names = gpu_lane_at(tmp_path, monkeypatch, url, 2)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
@@ -193,10 +199,14 @@ def test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_m
     interpreter(tmp_path, "3.12")
     fetcher(tmp_path)
     gib = 2 ** 30
+    stats = [{"peak_bytes_in_use": used, "peak_pool_bytes": 10 * gib} for used in (gib, gib // 2)]
+    devices = [SimpleNamespace(memory_stats=lambda said=said: said) for said in stats]
+    monkeypatch.setattr(jax, "local_devices", lambda backend: devices)
+    arena, peak = followed.gpu_memory()
     for name in names:
         key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0,
-                                        "arena": 10 * gib}).encode()
+        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": peak, "shares": 0, "pools": 0,
+                                        "arena": arena}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 15 * gib] for name in names}))
     out = tmp_path / "verdict.json"
     assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
