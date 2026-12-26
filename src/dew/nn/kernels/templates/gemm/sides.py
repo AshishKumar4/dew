@@ -203,27 +203,3 @@ def _held(axes: tuple) -> tuple[bool, bool]:
     side of its groups alone its group's value over the tile's rows)."""
     held = side_axes_of.hook_axes(axes, selected=True)
     return 'rows' in held or held == (GROUPS,), 'columns' in held
-
-
-def matrix_sides(sides: tuple[Side, ...], shape: tuple[int, ...]) -> tuple[tuple, tuple] | None:
-    """A matrix's cotangent's sides (`Side(array, dims)`, `dims` the dimensions of the matrix of `shape`,
-    `[depth, width]` or `[groups, depth, width]`, it spans in order; none, a scalar's) as its kernel
-    gradient's epilogue reads them (`gradient_sides`' arrays and axes, `GRADIENT_AXES` by the matrix's
-    dimensions, a scalar a value each column, a predicate's or an integer's as int32 and a narrow float's as
-    fp32, which a launch stages: `hooks.MatrixCotangent` casts each back); None where one spans other
-    dimensions or other extents."""
-    names = GRADIENT_AXES[len(GRADIENT_AXES) - len(shape):]
-    arrays, axes_of = [], []
-    for side in sides:
-        dims = tuple(side.axes)
-        if not dims and side.value.ndim == 0:
-            staged = jnp.float32 if jnp.issubdtype(side.value.dtype, jnp.floating) else jnp.int32
-            arrays.append(jnp.broadcast_to(side.value.astype(staged), (shape[-1],)))
-            axes_of.append(('columns',))
-            continue
-        if (list(dims) != sorted(set(dims)) or any(dim not in range(len(shape)) for dim in dims)
-                or tuple(side.value.shape) != tuple(shape[dim] for dim in dims)):
-            return None
-        arrays.append(side.value)
-        axes_of.append(tuple(names[dim] for dim in dims))
-    return tuple(arrays), tuple(axes_of)

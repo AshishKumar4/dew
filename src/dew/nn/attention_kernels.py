@@ -20,7 +20,7 @@ from dew._rime.rows_dispatch import rime_ready, target_sm
 
 from .kernels import generation
 from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
-from .kernels.selection import Kernel, Op, Requirement
+from .kernels.selection import Kernel, Op, Refusal, Requirement, analysed
 from .kernels.targets import capability
 from .precision import FP32_PRODUCTS, wide_cpu_arithmetic
 from .precision_values import precision_names
@@ -506,11 +506,6 @@ def _plan_refusal(case: AttentionCase) -> str | None:
     return case.declined(sm)
 
 
-def _rime_planned(case: AttentionCase) -> bool:
-    """Whether Rime's planner takes `case`'s own launches (`_plan_refusal`)."""
-    return _plan_refusal(case) is None
-
-
 RIME_DTYPES = (jnp.float32, jnp.bfloat16, jnp.float16)
 """The dtypes Rime's attention takes its operands in, one a call."""
 
@@ -536,40 +531,46 @@ _RIME_OPERANDS = (
 its forms and an unsplit sequence."""
 
 
-def _unplanned(case: AttentionCase) -> str:
-    return (f"Rime's plan declines the attention of {case.heads} heads over {case.kv_heads}, "
+def _planned(refusal: Callable[[AttentionCase], str | None], what: str) -> Requirement[AttentionCase]:
+    """The requirement Rime's planner takes a call's launches (`refusal`, why it declines them, None where it
+    takes them): a limit its planner lifts, so a GPU's claim on its route stays while it holds
+    (`tests/model_flows.claimed`), under the row tracking its `what`'s plan."""
+    def refused(case: AttentionCase) -> Refusal | None:
+        reason = refusal(case)
+        return None if reason is None else Refusal('plan', (
+            f"Rime's plan declines the {what} of {case.heads} heads over {case.kv_heads}, "
             f"{case.head_dim} wide"
             f"{'' if case.value_dim == case.head_dim else f', its values {case.value_dim}'}, in {case.dtype} "
-            f"on this GPU: {_plan_refusal(case)}")
+            f"on this GPU: {reason}"))
+
+    return analysed('plan', refused, f"roadmap: Rime's {what} plan")
 
 
-RIME_SUPPORTS = (*_RIME_OPERANDS, _Need('plan', _rime_planned, _unplanned, row=INHERENT), _ARITHMETIC)
+RIME_SUPPORTS = (*_RIME_OPERANDS, _planned(_plan_refusal, "attention"), _ARITHMETIC)
 """What Rime's attention needs of a call (`attention_rime.attend`): its operands' (`_RIME_OPERANDS`) and its
 plan's admission."""
 
 
-def _rime_decode_planned(case: AttentionCase) -> bool:
-    """Whether Rime's plan admits a device's part of `case`'s step on the GPU it targets: its decode launches'
+def _decode_refusal(case: AttentionCase) -> str | None:
+    """Why Rime's plan declines a device's part of `case`'s step on the GPU it targets: its decode launches'
     (`attention_rime.decode_planned`, the call's keys a dense cache), a quantized model's its quantized
-    launch's (`_rime_planned`); a host targeting none runs the launches' meaning, which takes any."""
+    launch's (`_plan_refusal`); None where it takes them, or where a host targets none and runs the
+    launches' meaning, which takes any."""
     if case.quantized is not None:
-        return _rime_planned(case)
+        return _plan_refusal(case)
     if (sm := target_sm()) is None:
-        return True
+        return None
     from . import attention_rime
 
     rows, heads, kv_heads = case.launched
-    return attention_rime.decode_planned(
+    planned = attention_rime.decode_planned(
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
         query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key)
+    return None if planned else f"no decode of {case.queries} queries over {case.keys} keys"
 
 
-RIME_DECODE_SUPPORTS = (
-    *_RIME_OPERANDS,
-    _Need('plan', _rime_decode_planned, _unplanned, row=INHERENT),
-    _ARITHMETIC,
-)
+RIME_DECODE_SUPPORTS = (*_RIME_OPERANDS, _planned(_decode_refusal, "decode"), _ARITHMETIC)
 """What Rime's decode needs of a decode step (`attention_rime.decode`, `DECODE`): its operands'
 (`_RIME_OPERANDS`) and its plan's admission, a head's sinks or each query's own alike."""
 

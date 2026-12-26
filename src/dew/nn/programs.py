@@ -549,14 +549,27 @@ def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: C
     return max(peak, sum(held.values()) + sum(map(weight, returned)))
 
 
-def working_set(program: jcore.Jaxpr) -> tuple[int, int]:
-    """The bytes `program`'s operands hold and the most bytes its own values hold live at once beside them
-    (`held_bytes`, each call within it run in place, `flattened`): what a call of it reads, and what it
-    makes to run."""
+def working_set(program: jcore.Jaxpr, kept: Collection[int] = ()) -> tuple[int, int]:
+    """The bytes `program`'s operands hold on a device and the most bytes its own values hold live there at
+    once beside them (`held_bytes`, each call within it run in place, `flattened`; each value's shard's,
+    `_device_bytes`): what a call of it reads, and what it makes to run, its outputs at the places `kept`
+    aside (those its caller holds whole however it calls it: a loop's rows rejoined)."""
     flat, _, _ = flattened(program)
-    given = frozenset((*flat.invars, *flat.constvars))
-    made = held_bytes(flat, flat.eqns, weight=lambda var: 0 if var in given else _nbytes(var))
-    return sum(map(_nbytes, flat.invars)), made
+    given = frozenset((*flat.invars, *flat.constvars, *(flat.outvars[at] for at in kept)))
+    made = held_bytes(flat, flat.eqns, weight=lambda var: 0 if var in given else _device_bytes(var))
+    return sum(map(_device_bytes, flat.invars)), made
+
+
+def _device_bytes(var: jcore.Var) -> int:
+    """`var`'s bytes on one device: an array's over the shards its type splits it in (an Explicit mesh's axes
+    its sharding names; a Manual map's value is its shard already)."""
+    aval = var.aval
+    if not isinstance(aval, ShapedArray):
+        return 0
+    mesh = aval.sharding.mesh
+    axes = [name for entry in aval.sharding.spec if entry is not None
+            for name in (entry if isinstance(entry, tuple) else (entry,))]
+    return _nbytes(var) // math.prod(mesh.shape[name] for name in axes)
 
 
 def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None

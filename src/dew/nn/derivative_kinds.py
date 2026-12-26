@@ -123,15 +123,6 @@ class KernelGlue:
     operands: tuple = dataclasses.field(default=(), compare=False)
     kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
     read: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
-    hooked: Callable | None = dataclasses.field(default=None, compare=False)
-    """A launch's pullback span's call with a hook on its first result before its store
-    (`dew.nn.derivatives.Realization.hooked`), which its caller fills; None for any other span."""
-    hooked_operands: tuple[int, ...] = dataclasses.field(default=(0,), compare=False)
-    """The operands whose cotangent its hook may take (`dew.nn.derivatives.Realization.hooked_operands`):
-    the first, a product's matrix too, whose kernel gradient its launch forms."""
-    hooked_scalars: tuple[int, ...] = dataclasses.field(default=(), compare=False)
-    """The operands of `hooked_operands` whose hook takes a scalar as a side of no dimension
-    (`Realization.hooked_scalars`); any other's takes a broadcast of one at its cotangent's shape."""
 
     def given(self, types: Sequence) -> tuple[int, ...] | None:
         """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:

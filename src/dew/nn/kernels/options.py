@@ -103,8 +103,13 @@ def _run_passes() -> dict[str, Option]:
 
 
 def rime_rewriter_disabled(*, has_rime_composite: bool = False) -> bool:
-    """Whether the current compile context disables `RIME_REWRITER_PASS`: on any explicit `xla` kernel
-    choice, never when the lowered module already holds a `rime.*` composite."""
+    """Whether the current compile context disables `RIME_REWRITER_PASS`: where a block open here compiles as
+    XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`, a reference arm's), so a program
+    built before the block opened and compiled within it compiles without the rewriter too, its options its
+    own; else on any explicit `xla` kernel choice, never when the lowered module already holds a `rime.*`
+    composite."""
+    if RIME_REWRITER_PASS in str(compiler_options().get(DISABLED_PASSES, "")).split(","):
+        return True
     if has_rime_composite:
         return False
     return any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value)

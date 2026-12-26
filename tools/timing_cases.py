@@ -364,19 +364,15 @@ def stepped(cell: dict, implementation: str) -> tuple:
 
 @contextlib.contextmanager
 def _algebra_arm(implementation: str):
-    """Keep the normal rule sets, leave one out, or add only the named development set."""
-    import dataclasses
-
-    from dew._cache import ALGEBRA
-    from dew.algebra.rules import enabling_dev
+    """Keep the normal rule sets ("every"), leave the named one out ("without <set>"), or add the named
+    development set ("with <set>"), each named as registered (`rules.leaving_out`, `rules.enabling_dev`)."""
+    from dew.algebra.rules import enabling_dev, leaving_out
 
     if implementation.startswith("with "):
         with enabling_dev(implementation.removeprefix("with ")):
             yield
         return
-    left = implementation.removeprefix("without ")
-    without = frozenset() if implementation == "every" else frozenset({left})
-    with ALGEBRA(dataclasses.replace(ALGEBRA.value, without=without)):
+    with leaving_out(*(() if implementation == "every" else (implementation.removeprefix("without "),))):
         yield
 
 

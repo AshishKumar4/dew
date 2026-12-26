@@ -20,7 +20,7 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
-from dew._keys import typed_key
+from dew._keys import compact, typed_key
 
 type Magnitude = int
 type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended
@@ -129,13 +129,22 @@ def _host_array(value) -> np.ndarray | None:
     return np.asarray(value)
 
 
+def _held_values(value) -> np.ndarray | None:
+    """A host constant's values each once, its rank kept (`compact`): what its facts read
+    (`_magnitude`, `_constant_apart`), a broadcast view's or a filled array's values once, never each entry
+    (a written-out attention's `[8, 8, 512, 512]` mask, 384 MB a read); None for one no fact reads (a traced
+    value, a key, an opaque dtype)."""
+    array = _host_array(value)
+    return None if array is None or is_opaque_dtype(array.dtype) else compact(array)
+
+
 def _log2(value: float) -> int:
     return int(_rime.algebra_log2_ceil(float(value)))
 
 
 def _magnitude(value) -> Magnitude | None:
-    array = _host_array(value)
-    if array is None or is_opaque_dtype(array.dtype):
+    array = _held_values(value)
+    if array is None:
         return None
     if not (jnp.issubdtype(array.dtype, jnp.number) or array.dtype == bool):
         return None
@@ -157,8 +166,8 @@ def _held_apart(apart: Apart, dtype: ProofDType) -> Apart:
 
 
 def _constant_apart(value) -> Apart:
-    array = _host_array(value)
-    if array is None or is_opaque_dtype(array.dtype):
+    array = _held_values(value)
+    if array is None:
         return NOWHERE
     is_float = jnp.issubdtype(array.dtype, jnp.floating)
     is_int = jnp.issubdtype(array.dtype, jnp.integer)

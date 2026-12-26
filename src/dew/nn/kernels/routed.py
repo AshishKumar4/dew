@@ -23,19 +23,16 @@ class RoutedCase:
     """A routed sum as its selector reads it (`ROUTED`): whether the target's generation is a CUDA GPU of
     sm80 or later, which the rows' launches lower for (`placed`, an interpreted check's assumed one among
     them), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a token's
-    table reads its rows across one), and the floating types it reads and writes."""
+    table reads its rows across one), the floating types it reads and writes, whether a dot's operands share
+    a dtype and a sum's initial is its output's (`matching_dtypes`, as Rime's launch reads them), and its
+    launch as Rime's planner is asked of it (`launch`: `gather_sum`'s or `gather_dot`'s)."""
 
     placed: bool
     whole: bool
     dtypes: frozenset[jnp.dtype]
     pull: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct, jnp.dtype] | None = None
-    routes: int = 0
-    rows_dtype: jnp.dtype | None = None
-    has_weights: bool = False
-    has_initial: bool = False
-    is_dot: bool = False
     matching_dtypes: bool = False
-    out_dtype: jnp.dtype | None = None
+    launch: _rime_composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -50,23 +47,12 @@ ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('dtype', lambda case: case.dtypes <= ROUTED_DTYPES,
                 lambda case: f"the launches require bf16, fp16 or fp32 rows, got {case.dtypes}", row=INHERENT,
                 kind='handoff'),
+    Requirement('operands', lambda case: case.matching_dtypes,
+                "Rime's launch reads a dot's two operands in one dtype and a sum's initial in its output's",
+                row=INHERENT, kind='handoff'),
 )
 """What the routed sums' launches need of a call: routes a mesh splits, and rows of another dtype (a float64
 truth's), handed to XLA's sums even where the launches are named."""
-
-
-def _rime_routed_plan(case: RoutedCase, sm: str) -> bool:
-    if not case.matching_dtypes or case.rows_dtype is None or case.routes < 1:
-        return False
-    tag = _rime_rows.io_dtype_tag(case.rows_dtype)
-    out = _rime_rows.io_dtype_tag(case.rows_dtype if case.out_dtype is None else case.out_dtype)
-    if tag is None or out is None:
-        return False
-    kind = "gather_dot" if case.is_dot else "gather_sum"
-    return _rime_rows.gather_row_planned(
-        sm, tag, kind, case.routes,
-        False if case.is_dot else case.has_weights,
-        False if case.is_dot else case.has_initial, out)
 
 
 def _preferred(case: RoutedCase) -> str:
@@ -79,7 +65,8 @@ def _preferred(case: RoutedCase) -> str:
     target = generation.gpu_target()
     values, table, out = case.pull
     tokens, count = table.shape
-    if not target.multiprocessors or not tokens or not _rime_rows.rime_planned(case, _rime_routed_plan):
+    if (not target.multiprocessors or not tokens
+            or not _rime_rows.rime_planned(case, _rime_rows.launch_declined)):
         return 'xla'
     column_bytes = count * values.dtype.itemsize + out.itemsize
     token_bytes = values.shape[1] * column_bytes + count * table.dtype.itemsize
@@ -87,11 +74,8 @@ def _preferred(case: RoutedCase) -> str:
     return 'rime' if scheduled <= generation.PARITY * tokens * token_bytes else 'xla'
 
 
-RIME_ROUTED = _rime_rows.rime_kernel(
-    ROUTED_SUPPORTS, _rime_routed_plan,
-    "rime.gather_row reads a dot's operands in one dtype and a sum's initial in its output's, the rows' and "
-    "output's dtypes admitted by the native planner",
-    kind='handoff')
+RIME_ROUTED = _rime_rows.rime_kernel(ROUTED_SUPPORTS, _rime_rows.launch_declined, "routed sum",
+                                     kind='handoff')
 
 ROUTED: Op[RoutedCase] = Op(
     generation.Choice.ROUTED_SUM, (RIME_ROUTED, Kernel('xla', (), generic=True, portable=True)), _preferred)
@@ -112,18 +96,15 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     if output is not None:
         dtypes.add(jnp.dtype(output))
     out_dt = rows_dt if output is None else jnp.dtype(output)
-    is_dot = against is not None
-    # Rime's launches read a dot's `against` as its rows and a sum's initial as its output; the planner
-    # admits the rows' and the output's dtypes (`_rime_routed_plan`).
-    if is_dot:
+    # Rime's launches read a dot's `against` as its rows and a sum's initial as its output.
+    if against is not None:
         matching = jnp.dtype(against.dtype) == rows_dt
+        launch = _rime_composites.launch(gather_dot, rows, table, against, dtype=output)
     else:
         matching = initial is None or jnp.dtype(initial.dtype) == out_dt
-    routes = int(table.shape[-1]) if table.ndim >= 1 else 0
+        launch = _rime_composites.launch(gather_sum, rows, table, weights, initial=initial, dtype=output)
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, table, *extras),
-                      frozenset(dtypes), pull, routes=routes, rows_dtype=rows_dt,
-                      has_weights=weights is not None, has_initial=initial is not None,
-                      is_dot=is_dot, matching_dtypes=matching, out_dtype=out_dt)
+                      frozenset(dtypes), pull, matching_dtypes=matching, launch=launch)
     return select(ROUTED, case).kernel
 
 

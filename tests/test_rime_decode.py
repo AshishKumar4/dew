@@ -278,10 +278,10 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
         sk4 = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
         sk12 = jax.ShapeDtypeStruct((8, 12, 12), jnp.float32)
         sk_bad = jax.ShapeDtypeStruct((8, 4, 8), jnp.float32)
-        assert norm_swiglu.sinkhorn_kernel("auto", sk_bad, 4) != "rime"
+        assert norm_swiglu.sinkhorn_kernel("auto", sk_bad, 4, 1e-6) != "rime"
         if supported:
-            assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4) == "rime"
-            assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4) == "rime"
+            assert norm_swiglu.sinkhorn_kernel("rime", sk4, 4, 1e-6) == "rime"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk12, 4, 1e-6) == "rime"
             narrow_conv = short_conv.ConvCase(
                 whole=True, shape=(2, 16, 24), dtype=np.dtype(jnp.bfloat16), out=np.dtype(jnp.bfloat16),
                 taps=4, taps_dtype=np.dtype(jnp.float32), parts=((24, None),))

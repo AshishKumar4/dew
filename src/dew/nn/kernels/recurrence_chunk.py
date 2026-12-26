@@ -33,6 +33,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import PartitionSpec as P
 
+from dew._rime import composites as _rime_composites
 from dew._rime.rows_dispatch import rime_kernel
 from dew.algebra import setting
 from dew.nn import norms
@@ -1145,31 +1146,33 @@ RIME_SUPPORTS: tuple[Requirement[PortCase], ...] = (
 )
 """What Rime's chunked delta rule needs of a call (`rime_delta.rule`): products at the run's declared
 precision under its fast forms, the form its launches compute and an output in the tokens' dtype; Rime's own
-planner admits the rest at the call's operands (`_rime_delta_plan`)."""
+planner admits the rest at the call's operands (`_rime_delta_declined`)."""
 
 
-def _rime_delta_plan(case: PortCase, sm: str) -> bool:
-    """Whether Rime's own planner takes every launch of the call's product at its shard's operands
-    (`composites.planned`, as XLA's pass plans them): the forward's, and the backward's where it trains; a
-    turned call's queries and keys a value head's each (`_turned_or_plain`)."""
-    _, value_heads, width = case.heads
-    heads = (value_heads, value_heads, width) if case.turns else case.heads
-    return _rime_delta_planned(case.dtype, case.key_width, heads, case.tokens, case.segments,
-                               per_key=case.per_key if case.decayed else None,
-                               reads=case.delta and case.erase in ('read', 'untied'),
-                               training=case.product == 'training', slots=case.slots, delta=case.delta, sm=sm,
-                               state_read=case.state_read)
+def _delta_launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries, *,
+                    key_width: int, held: int, delta: bool, state_read: tuple[str, int], training: bool):
+    """The chunked rule's launches as its dispatch makes them on a shard (`rime_delta.local_rule`): the
+    forward's, and the backward's where it trains."""
+    def ruled(query, key, value, g, beta, state, reads, entries):
+        return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads, stores,
+                                     entries, scale=key_width ** -0.5, held=held, delta=delta,
+                                     readout=state_read)
+
+    operands = (query, key, value, g, beta, state, reads, entries)
+    if not training:
+        return ruled(*operands)
+    return jax.vjp(ruled, *operands)[1](ruled(*operands))
 
 
-@functools.lru_cache(maxsize=256)
-def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
-                        segments: int | None, *, per_key: bool | None, reads: bool, training: bool,
-                        slots: tuple[int, int, int, bool] | None, delta: bool, sm: str,
-                        state_read: tuple[str, int] = ('after', 1)) -> bool:
-    """`_rime_delta_plan` of a call's shapes, a forked call's table of memories its `slots`, the delta rule's
-    or the linear rule's (`delta`), each query reading the state `state_read` names."""
-    from dew._rime import composites as _rime_composites
-
+def _delta_launch(dtype, key_width: int, heads: tuple[int, int, int], tokens: tuple[int, int],
+                  segments: int | None, *, per_key: bool | None, reads: bool, training: bool,
+                  slots: tuple[int, int, int, bool] | None, delta: bool,
+                  state_read: tuple[str, int] = ('after', 1)) -> _rime_composites.Launch:
+    """The chunked rule's launches of a shard's call as Rime's planner is asked of them (`_delta_launches`):
+    its queries and keys of `heads`' key heads, its values of their value heads and widths, over `tokens`,
+    a decay a head's or a key's each (`per_key`, None for none), a forked call's table of memories its
+    `slots`, the delta rule's or the linear rule's (`delta`), each query reading the state `state_read`
+    names."""
     (key_heads, value_heads, value_width), (batch, length) = heads, tokens
     keys = jax.ShapeDtypeStruct((batch, length, key_heads, key_width), dtype)
     values = jax.ShapeDtypeStruct((batch, length, value_heads, value_width), dtype)
@@ -1184,25 +1187,25 @@ def _rime_delta_planned(dtype, key_width: int, heads: tuple[int, int, int], toke
     # A forked call's documents' entry writes, where it gives them: its forks table's third column and the
     # writes' own operand (`rime_delta.local_rule`'s `entries`).
     entries = jax.ShapeDtypeStruct((batch, documents, *memory), jnp.float32) if entered else None
-
-    def launches(query, key, value, g, beta, state, starts, reads, firsts, loads, stores, entries):
-        def ruled(query, key, value, g, beta, state, reads, entries):
-            return rime_delta.local_rule(query, key, value, g, beta, state, starts, reads, firsts, loads,
-                                         stores, entries, scale=key_width ** -0.5, held=held, delta=delta,
-                                         readout=state_read)
-        operands = (query, key, value, g, beta, state, reads, entries)
-        if not training:
-            return ruled(*operands)
-        return jax.vjp(ruled, *operands)[1](ruled(*operands))
-
-    with _rime_composites.planned(sm) as verdicts:
-        jax.eval_shape(launches, keys, keys, values, g, scalars, state, starts, keys if reads else None,
-                       forks, forks, forks, entries)
-    return bool(verdicts) and all(reason is None for _, reason in verdicts)
+    return _rime_composites.launch(
+        _delta_launches, keys, keys, values, g, scalars, state, starts, keys if reads else None, forks, forks,
+        forks, entries, key_width=key_width, held=held, delta=delta, state_read=state_read, training=training)
 
 
-RIME_DELTA = rime_kernel(RIME_SUPPORTS, _rime_delta_plan,
-                         "Rime's chunked launches' planner refuses the call on this target")
+def _rime_delta_declined(case: PortCase, sm: str) -> str | None:
+    """Why Rime's own planner declines a launch of the call's product at its shard's operands on `sm`
+    (`_delta_launch`, as XLA's pass plans them): the forward's, and the backward's where it trains; a turned
+    call's queries and keys a value head's each (`_turned_or_plain`)."""
+    _, value_heads, width = case.heads
+    heads = (value_heads, value_heads, width) if case.turns else case.heads
+    return _delta_launch(case.dtype, case.key_width, heads, case.tokens, case.segments,
+                         per_key=case.per_key if case.decayed else None,
+                         reads=case.delta and case.erase in ('read', 'untied'),
+                         training=case.product == 'training', slots=case.slots, delta=case.delta,
+                         state_read=case.state_read).declined(sm)
+
+
+RIME_DELTA = rime_kernel(RIME_SUPPORTS, _rime_delta_declined, "chunked delta rule")
 
 GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
                                (RIME_DELTA, MOSAIC, FLA_PORT, TPU_PORT,
@@ -2148,14 +2151,14 @@ SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
 
-def _rime_scan_plan(case: ScanCase, sm: str) -> bool:
-    """Whether Rime's own planner takes the linear rule's launches of the rated scan's shard
-    (`_rime_delta_plan`'s of the delta rule): its decay a head's, its write gate the step, the forward's and
+def _rime_scan_declined(case: ScanCase, sm: str) -> str | None:
+    """Why Rime's own planner declines the linear rule's launches of the rated scan's shard on `sm`
+    (`_delta_launch`, the delta rule's alike): its decay a head's, its write gate the step, the forward's and
     the backward's where it trains."""
     rows, tokens, key_width, heads = case.shard
-    return _rime_delta_planned(case.dtype, key_width, heads, (rows, tokens), case.segments,
-                               per_key=False, reads=False, training=case.product == 'training',
-                               slots=case.slots, delta=False, sm=sm)
+    return _delta_launch(case.dtype, key_width, heads, (rows, tokens), case.segments, per_key=False,
+                         reads=False, training=case.product == 'training', slots=case.slots,
+                         delta=False).declined(sm)
 
 
 RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
@@ -2172,10 +2175,9 @@ RIME_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 )
 """What Rime's linear rule needs of a rated scan (`RIME_SUPPORTS`' of the delta rule's call): products at the
 run's declared precision under its fast forms, a readout after the update and an output in the tokens' dtype;
-Rime's own planner admits the rest at the scan's shard (`_rime_scan_plan`)."""
+Rime's own planner admits the rest at the scan's shard (`_rime_scan_declined`)."""
 
-RIME_SCAN = rime_kernel(RIME_SCAN_SUPPORTS, _rime_scan_plan,
-                        "Rime's chunked launches' planner refuses the rated scan on this target")
+RIME_SCAN = rime_kernel(RIME_SCAN_SUPPORTS, _rime_scan_declined, "rated scan")
 """Rime's chunked launches of the linear rule for the rated scan (`rime_delta.rule` without the delta rule:
 its values `x`, keys `B`, queries `C`, write gate the step and its decay the rate's), the skip added after."""
 

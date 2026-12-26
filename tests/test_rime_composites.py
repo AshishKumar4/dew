@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import types
 
 import jax
 import jax.numpy as jnp
@@ -583,7 +584,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
         with generation.assumed("sm100"), generation.routes() as fallen:
             assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "xla"
             assert norm_swiglu.swiglu_kernel("auto", g, u) == "xla"
-            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "xla"
+            assert norm_swiglu.sinkhorn_kernel("auto", sk, 4, 1e-6) == "xla"
             plain = router.RouterCase(whole=True, plain=True, experts=8, top_k=2, dtype=np.dtype(np.float32))
             assert selection.select(router.ROUTER, plain).kernel == "xla"
             assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "xla"
@@ -1986,3 +1987,60 @@ def test_routes_sum_in_fp32_and_store_the_token_dtype_directly():
     got = routed.gather_sum(values, table, dtype=jnp.bfloat16)
     expected = jnp.broadcast_to(jnp.array([0.5, 258.], jnp.bfloat16)[:, None], got.shape)
     np.testing.assert_array_equal(got, expected, strict=True)
+
+
+def test_a_verdict_is_taken_again_only_where_the_facts_its_trace_read_answer_alike():
+    """Rime's planner's verdict on a call's launches (`composites.verdict`) is one trace a key in a process,
+    held beside the facts its trace read (`_facts.traced_fact`, a quantized model's rule at the layer among
+    them): a second call alike takes it, its launches traced no more; a call whose fact answers otherwise
+    asks the planner afresh and holds its own; the first answer again takes the first (row 20275)."""
+    from dew import _facts
+    from dew._rime import rows_dispatch
+    from dew.nn.kernels import generation
+
+    # The process's state the fact reads, and the traces' log: objects of this test's alone, which a launch's
+    # key holds by identity (`composites.verdict_key`), so its fact alone tells a quantized layer's call.
+    stated = types.SimpleNamespace(quantized=False)
+    log = types.SimpleNamespace(traced=[])
+
+    @_facts.traced_fact
+    def quantized() -> bool:
+        return stated.quantized
+
+    def launch(logits):
+        # The launch a quantized layer makes is another Sinkhorn's: its fact read as its launch is traced.
+        log.traced.append(quantized())
+        return rows_dispatch.rime_sinkhorn_fwd(logits, 4, 8 if log.traced[-1] else 4, 1e-6)
+
+    logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
+    verdicts = []
+    with generation.assumed("sm90"):
+        for each in (False, False, True, True, False):
+            stated.quantized = each
+            verdicts.append(composites.verdict("sm_90a", launch, launch, logits))
+    assert verdicts == [None] * 5 and log.traced == [False, True], (verdicts, log.traced)
+
+
+def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
+    """A launch a call builds anew, a closure over its statics (a GEMM's, an attention call's), is keyed by
+    what it computes, its code and what it closes over (`composites.verdict_key`): a second call alike takes
+    the first's verdict, its launch traced once, and a call closing over another static asks afresh."""
+    from dew._rime import rows_dispatch
+    from dew.nn.kernels import generation
+
+    # The traces' log an object of this test's alone, keyed by its identity: no other call's launch closes
+    # over it.
+    log = types.SimpleNamespace(traced=[])
+
+    def launch_of(iters: int):
+        def launch(logits):
+            log.traced.append(iters)
+            return rows_dispatch.rime_sinkhorn_fwd(logits, 4, iters, 1e-6)
+        return launch
+
+    logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
+    with generation.assumed("sm90"):
+        verdicts = [composites.verdict("sm_90a", launch, launch, logits)
+                    for launch in (launch_of(4), launch_of(4), launch_of(8))]
+    assert verdicts == [None] * 3 and log.traced == [4, 8], (verdicts, log.traced)
+

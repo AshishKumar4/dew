@@ -18,11 +18,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import composites
+from dew._rime import composites, rows_dispatch
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
-from dew.nn.kernels.selection import Kernel, Op, Requirement, select
+from dew.nn.kernels.selection import Kernel, Op, Requirement, analysed, select
 from dew.nn.kernels.templates.product import MXFP8
 from dew.nn.sharding import launched_whole
 
@@ -58,7 +58,9 @@ class QuantizeCase:
 def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
     """What a quantization launch of `format`'s blocks needs (this one's, `nvfp4_quantize`'s): a GPU with
     E4M3 converts that Rime targets, a 16- or 32-bit float source, whole blocks along its blocks' axis
-    (neither axis empty), the source whole, and Rime's planner taking the launch (`declined`)."""
+    (neither axis empty), the source whole, and Rime's planner taking the launch (`declined`,
+    `rows_dispatch.plan_refused`: a decline Rime's own reason under the row tracking the quantization's
+    plan)."""
     block = {"mxfp8": MXFP8.depth, "nvfp4": 16}[format]
 
     def fit(case: QuantizeCase) -> bool:
@@ -75,22 +77,24 @@ def supports(format: str) -> tuple[Requirement[QuantizeCase], ...]:
                     row=INHERENT),
         Requirement('placement', lambda case: case.whole,
                     "a mesh axis splits the source, which the launch reads whole", row='ledger 1306'),
-        Requirement('rime_plan', lambda case: declined(case, format) is None,
-                    lambda case: f"Rime's launch does not take the quantization: {declined(case, format)}",
-                    row=INHERENT),
+        analysed('rime_plan', lambda case: rows_dispatch.plan_refused(
+            functools.partial(declined, case, format), f"{format} quantization"), INHERENT),
     )
 
 
-@functools.lru_cache(maxsize=256)
-def declined(case: QuantizeCase, format: str) -> str | None:
-    """Why Rime does not run `format`'s quantization of `case`'s source (`composites.declined_here`, at a
-    `[rows, depth]` source of its dtype, an NVFP4 one's tensor scale beside it); None where it runs."""
-    def launch(x, *scale):
-        return composites.block_quantize(x, format=format, transpose=case.transpose,
-                                         tensor_scale_buf=scale[0] if scale else None)
+def _quantized(x, *scale, format: str, transpose: bool):
+    """A source's quantization as its launch makes it (`rime.block_quantize`), an NVFP4 one's tensor scale
+    beside it."""
+    return composites.block_quantize(x, format=format, transpose=transpose,
+                                     tensor_scale_buf=scale[0] if scale else None)
 
+
+def declined(case: QuantizeCase, format: str, sm: str) -> str | None:
+    """Why Rime's planner on `sm` declines `format`'s quantization of `case`'s source, a `[rows, depth]`
+    source of its dtype (`composites.Launch.declined`); None where it takes it."""
     scale = (jax.ShapeDtypeStruct((), jnp.float32),) if format == "nvfp4" else ()
-    return composites.declined_here(launch, jax.ShapeDtypeStruct((case.rows, case.depth), case.dtype), *scale)
+    return composites.launch(_quantized, jax.ShapeDtypeStruct((case.rows, case.depth), case.dtype), *scale,
+                             format=format, transpose=case.transpose).declined(sm)
 
 
 SUPPORTS = supports("mxfp8")

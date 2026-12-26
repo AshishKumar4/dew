@@ -45,12 +45,15 @@ from .common import (
     SCAN_TILE_ELEMS,
     CompositeDeclined,
     CompositeOut,
+    Launch,
     declined,
     declined_here,
     in_meaning,
+    launch,
     meaning,
     planned,
     rime_composites_supported,
+    verdict,
 )
 from .gemm import (
     gemm,
@@ -105,6 +108,7 @@ __all__ = [
     "DecodeCache",
     "Dropping",
     "Gate",
+    "Launch",
     "Prologue",
     "Rotary",
     "Spans",
@@ -129,6 +133,7 @@ __all__ = [
     "grouped_tgmm",
     "in_meaning",
     "initial_gradients",
+    "launch",
     "linear_ce",
     "linear_ce_merge",
     "meaning",
@@ -161,4 +166,5 @@ __all__ = [
     "syrk",
     "tgmm_parts",
     "top_k_mask",
+    "verdict",
 ]

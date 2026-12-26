@@ -32,7 +32,7 @@ import numpy as np
 from jax.custom_derivatives import SymbolicZero
 from jax.extend import core
 
-from dew._rime import rows_dispatch as _rime_rows
+from dew._rime import composites, rows_dispatch as _rime_rows
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
 
@@ -187,9 +187,10 @@ class NormCase:
     feature axis); whether its weight is a vector over the features (`scale_fits`), a
     residual branch is the input's shape and adds in its dtype (`branch_fits`) and a gate its shape
     (`gate_fits`), and its operands' mesh placement fits (`placed`); whether its statistics are fp32's, a
-    gated norm's `activation` (None for a plain one), and the launch Rime's planner is asked for
-    (`rime_desc`: its dtypes, form, activation after it and supplied total; None for one it takes no rows
-    of); every gated form (`GATED_FORMS`) the kernels take alike."""
+    gated norm's `activation` (None for a plain one), and its launches as Rime's planner is asked of them
+    (`launch`: its forward and reverse as its dispatch makes them, `_norm_launches`; None where the activation
+    after it is no element program of its entry, which Rime's norm cannot run); every gated form
+    (`GATED_FORMS`) the kernels take alike."""
     dtypes: tuple[np.dtype, ...]
     empty: bool
     scale_fits: bool
@@ -198,7 +199,7 @@ class NormCase:
     placed: bool
     fp32_statistics: bool
     activation: str | None
-    rime_desc: _rime_rows.RowNormDesc | None = None
+    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
     collapsed: bool = False
     """Whether its rows are a hyper-connection's streams it reads collapsed (`collapsed_rms_norm`)."""
     untranslated: str | None = None
@@ -239,11 +240,39 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         fp32_statistics=fp32_statistics, activation=activation,
         collapsed=branch is None and inject is not None,
         untranslated=None if epilogue is None else _rime_rows.epilogue_programs(epilogue).untranslated,
-        rime_desc=_rime_rows.norm_rime_desc(
-            x, scale, dtype, branch, gate, epilogue, inject, activation=activation,
-            gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'),
-            weight_offset=weight_offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
-            weight_first=weight_first, has_total=supplied_total))
+        launch=_norm_launch(x, scale, dtype, branch, gate, epilogue, inject, activation=activation, form=form,
+                            weight_offset=weight_offset, after_cast=after_cast,
+                            inverse_rounded=inverse_rounded, weight_first=weight_first,
+                            supplied_total=supplied_total))
+
+
+def _norm_launch(x, scale, dtype, branch, gate, epilogue, inject, *, activation, form: str,
+                 weight_offset: bool, after_cast: bool, inverse_rounded: bool, weight_first: bool,
+                 supplied_total: bool) -> composites.Launch | None:
+    """A norm call's launches as Rime's planner is asked of them (`NormCase.launch`, `_norm_launches`), its
+    epsilon, an attribute no plan reads, fp32's; None where the activation after it is no element program
+    of its entry (`rows_dispatch.norm_rime_desc`)."""
+    if _rime_rows.norm_rime_desc(x, scale, branch, gate, epilogue, inject) is None:
+        return None
+    norm = _norm(float(jnp.finfo(jnp.float32).eps), dtype, weight_offset, after_cast, scale,
+                 'silu' if activation is None else activation)._replace(
+        inverse_rounded=inverse_rounded, weight_first=weight_first, epilogue=epilogue,
+        gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'))
+    total = jax.ShapeDtypeStruct((*x.shape[:-1], 1), jnp.float32) if supplied_total else None
+    return composites.launch(_norm_launches, x, branch, scale, gate, inject, total, norm=norm)
+
+
+def _norm_launches(x, branch, scale, gate, inject, total, *, norm: "_Norm"):
+    """A norm's launches as its dispatch makes them, forward then reverse, every cotangent given: a
+    hyper-connection's collapsed read's (`collapsed_rms_norm`), a seam's (`stream_rms_norm`, an injected
+    branch's included) or a plain, projected or gated one's (`_normed`)."""
+    if branch is None and inject is not None:
+        weights = collapsed_weights(x, inject)
+        (read, y), mean_square = _collapsed_with_mean_square(x, weights, scale, norm)
+        return _collapsed_backward_call(x, weights, scale, mean_square, y, read, norm)
+    (stream, y), mean_square = _rms_with_mean_square(x, branch, scale, gate, norm, inject=inject, total=total)
+    return _rms_backward_call(stream, scale, gate, mean_square, y, None if branch is None else stream, norm,
+                              branch=None if inject is None else branch)
 
 
 def _branch_fits(x, branch, inject) -> bool:
@@ -294,8 +323,7 @@ RIME_NORM = _rime_rows.rime_kernel(
      Requirement('program', lambda case: case.untranslated is None,
                  lambda case: f"Rime's element programs state no program of the activation after the norm, "
                               f"so the norm runs with it in XLA: {case.untranslated}", row='ledger 19967')),
-    _rime_rows.plan_norm_case,
-    "rime.row_norm's planner declines these rows: their dtypes, form or supplied total")
+    _rime_rows.launch_declined, "row norm")
 
 NORM: Op[NormCase] = Op(
     Choice.RMS_NORM, (RIME_NORM, Kernel('xla', (), generic=True, portable=True)),
@@ -344,11 +372,13 @@ def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str
 @dataclasses.dataclass(frozen=True)
 class SwigluCase:
     """A SiLU product as the SwiGLU selector reads it (`SWIGLU`): its operands' `dtypes`, whether they share a
-    shape the kernel reads (`shape_fits`) and whether their mesh placement fits (`placed`)."""
+    shape the kernel reads (`shape_fits`) and whether their mesh placement fits (`placed`), and its launches
+    as Rime's planner is asked of them (`launch`, `_swiglu_launches`)."""
     dtypes: tuple[np.dtype, ...]
     shape_fits: bool
     placed: bool
     packed: bool = False
+    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
@@ -360,12 +390,18 @@ SWIGLU_SUPPORTS: tuple[Requirement[SwigluCase], ...] = (
                 "a mesh splits SwiGLU's operands by automatic axes the caller does not name", row=INHERENT),
 )
 """The fused SiLU products' requirements: fp32, bf16 or fp16 operands of one shape (mixed ones apart, their
-product promoted), apart or packed, placed as the kernel reads them (`plan_swiglu_case`)."""
+product promoted), apart or packed, placed as the kernel reads them; Rime's planner the rest
+(`_swiglu_launches`)."""
 
 
-RIME_SWIGLU = _rime_rows.rime_kernel(
-    SWIGLU_SUPPORTS, _rime_rows.plan_swiglu_case,
-    "rime.swiglu's native planner admits no launch of these gate and up dtypes")
+def _swiglu_launches(gate, up):
+    """A SiLU product's launches as its dispatch makes them over its rows (`swiglu`, `packed_swiglu`: a
+    packed `[rows, 2 * H]` pair where `up` is None), forward then reverse."""
+    out = _rime_rows.rime_swiglu_fwd(gate, up)
+    return _rime_rows.rime_swiglu_bwd(gate, up, out)
+
+
+RIME_SWIGLU = _rime_rows.rime_kernel(SWIGLU_SUPPORTS, _rime_rows.launch_declined, "SwiGLU")
 
 SWIGLU: Op[SwigluCase] = Op(
     Choice.SWIGLU, (RIME_SWIGLU, Kernel('xla', (), generic=True, portable=True)),
@@ -378,10 +414,12 @@ route."""
 def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     """Resolve the SiLU product (`rime` or `xla`)."""
     dts = (jnp.dtype(gate.dtype), jnp.dtype(up.dtype))
-    case = SwigluCase(dtypes=dts,
-                      shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=rows_placed((gate, up), shard_spec(axes, gate)),
-                      packed=False)
+    shape_fits = gate.shape == up.shape and bool(gate.shape) and gate.size > 0
+    rows = (math.prod(gate.shape[:-1]), gate.shape[-1]) if shape_fits else None
+    case = SwigluCase(dtypes=dts, shape_fits=shape_fits,
+                      placed=rows_placed((gate, up), shard_spec(axes, gate)), packed=False,
+                      launch=None if rows is None else composites.launch(
+                          _swiglu_launches, *(jax.ShapeDtypeStruct(rows, each) for each in dts)))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -392,10 +430,11 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
 
 def _packed_choice(implementation, gate_up, specs) -> str:
     dt = jnp.dtype(gate_up.dtype)
-    case = SwigluCase(dtypes=(dt,),
-                      shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
-                      placed=rows_placed((gate_up,), None if specs is None else specs[0]),
-                      packed=True)
+    shape_fits = gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0
+    rows = jax.ShapeDtypeStruct((math.prod(gate_up.shape[:-2]), 2 * gate_up.shape[-1]), dt)
+    case = SwigluCase(dtypes=(dt,), shape_fits=shape_fits,
+                      placed=rows_placed((gate_up,), None if specs is None else specs[0]), packed=True,
+                      launch=composites.launch(_swiglu_launches, rows, None) if shape_fits else None)
     return _selected(SWIGLU, case, implementation)
 
 
@@ -604,6 +643,13 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                       _norm_whole(x, scale, inject))
 
 
+def collapsed_weights(streams, pre):
+    """The weights a collapsed norm's launch reads (`collapsed_rms_norm`), a stream's a token, as its rows
+    lie: `pre` `[..., H]` over `streams` `[..., H, D]`, weights every token shares broadcast over them, as
+    `hyper_connections.collapse_by` reads them."""
+    return jnp.broadcast_to(pre, streams.shape[:-1])
+
+
 def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool, after_cast: bool,
                        portable, *, axes=None, weight_first: bool = False, epilogue=None):
     """A hyper-connection's read and its norm fused: `(read, y)`, Rime's launches."""
@@ -743,13 +789,15 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
 @dataclasses.dataclass(frozen=True)
 class SinkhornCase:
     """A softmax normalized by Sinkhorn's alternating sums as its selector reads it (`SINKHORN`): its logits'
-    `dtypes`, whether they hold nonempty `size` x `size` matrices (`square`), its alternations (`iters`) and
-    whether their mesh placement fits (`placed`)."""
+    `dtypes`, whether they hold nonempty `size` x `size` matrices (`square`), its alternations (`iters`),
+    whether their mesh placement fits (`placed`), and its launches as Rime's planner is asked of them
+    (`launch`, `_sinkhorn_launches`)."""
     dtypes: tuple[np.dtype, ...]
     placed: bool
     square: bool = False
     size: int = 0
     iters: int = 0
+    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
@@ -759,9 +807,14 @@ SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
     Requirement('placement', lambda case: case.placed,
                 "a mesh splits the Sinkhorn logits by automatic axes the caller does not name", row=INHERENT),
 )
-RIME_SINKHORN = _rime_rows.rime_kernel(
-    SINKHORN_SUPPORTS, _rime_rows.plan_sinkhorn_case,
-    lambda case: f"rime.sinkhorn declined [{case.size}, {case.size}] at {case.iters} iters")
+def _sinkhorn_launches(logits, *, size: int, iters: int, eps: float):
+    """A Sinkhorn normalization's launches as its dispatch makes them (`softmax_sinkhorn`), forward then
+    reverse."""
+    out = _rime_rows.rime_sinkhorn_fwd(logits, size, iters, eps)
+    return _rime_rows.rime_sinkhorn_bwd(logits, out, size, iters, eps)
+
+
+RIME_SINKHORN = _rime_rows.rime_kernel(SINKHORN_SUPPORTS, _rime_rows.launch_declined, "Sinkhorn")
 SINKHORN: Op[SinkhornCase] = Op(
     Choice.SINKHORN, (RIME_SINKHORN, Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
@@ -770,13 +823,15 @@ launch refuses (its planner's, or a jaxlib lowering no Rime composite) XLA's wit
 route."""
 
 
-def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> str:
-    """Resolve Sinkhorn normalization (`rime` or `xla`)."""
+def sinkhorn_kernel(implementation: str, logits, iters: int, eps: float, *, axes=None) -> str:
+    """Resolve Sinkhorn normalization (`rime` or `xla`) of `logits` at `iters` alternations and `eps`."""
     size = logits.shape[-1] if logits.ndim >= 2 else 0
+    square = logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
-                        placed=rows_placed((logits,), shard_spec(axes, logits)),
-                        square=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0,
-                        size=size, iters=iters)
+                        placed=rows_placed((logits,), shard_spec(axes, logits)), square=square,
+                        size=size, iters=iters,
+                        launch=composites.launch(_sinkhorn_launches, logits, size=size, iters=iters,
+                                                 eps=float(eps)) if square else None)
     return _selected(SINKHORN, case, implementation)
 
 
@@ -803,12 +858,13 @@ def softmax_sinkhorn(logits, iters: int, eps: float, portable, *, axes=None):
 @dataclasses.dataclass(frozen=True)
 class BlendCase:
     """A cross-pass memory's blend as its selector reads it (`MEMORY_BLEND`): the `dtypes` it reads, whether
-    its operands are laid as the launch reads them (`shape_fits`), whether their mesh placement fits, and its
-    lanes (`size`)."""
+    its operands are laid as the launch reads them (`shape_fits`), whether their mesh placement fits, its
+    lanes (`size`), and its launches as Rime's planner is asked of them (`launch`, `_blend_launches`)."""
     dtypes: tuple[np.dtype, ...]
     shape_fits: bool
     placed: bool
     size: int = 0
+    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
@@ -820,9 +876,15 @@ BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
                 "a mesh splits the memory blend's operands by automatic axes the caller does not name",
                 row=INHERENT),
 )
-RIME_BLEND = _rime_rows.rime_kernel(
-    BLEND_SUPPORTS, _rime_rows.plan_blend_case,
-    "rime.mhc_stream_mix requires its lanes' and total's dtypes admitted by the native planner")
+def _blend_launches(lanes, mixing, rate, total):
+    """A memory blend's launches as its dispatch makes them (`memory_blend`), forward then reverse."""
+    size, width = lanes.shape[0], total.shape[-1]
+    out = _rime_rows.rime_memory_blend_fwd(lanes, mixing, rate, total)
+    return _rime_rows.rime_memory_blend_bwd(mixing.reshape(-1, size * size), rate.reshape(-1, size),
+                                            out.reshape(size, -1, width), size, lanes.dtype, total.dtype)
+
+
+RIME_BLEND = _rime_rows.rime_kernel(BLEND_SUPPORTS, _rime_rows.launch_declined, "memory blend")
 MEMORY_BLEND: Op[BlendCase] = Op(
     Choice.MEMORY_BLEND, (RIME_BLEND, Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if _rime_rows.target_sm() is not None else 'xla')
@@ -833,11 +895,13 @@ call Rime's planner declines XLA's with that refusal on its route."""
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
     """Resolve cross-pass memory blend (`rime` or `xla`)."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
+    shape_fits = (size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
+                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:])
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
-                     shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
-                                 and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
-                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)),
-                     size=size)
+                     shape_fits=shape_fits,
+                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)), size=size,
+                     launch=(composites.launch(_blend_launches, lanes, mixing, rate, total) if shape_fits
+                             else None))
     return _selected(MEMORY_BLEND, case, implementation)
 
 

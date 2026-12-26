@@ -1039,24 +1039,23 @@ def literal_key(atom: jcore.Literal) -> Hashable:
 
 
 def repeats(value: np.ndarray, axis: int) -> bool:
-    """Whether every entry of `value` along `axis` holds the same bits, by which -0.0 and 0.0 are two values.
-    Its first two entries tell most values that do not repeat; the rest are read whole, as bytes, which NumPy
-    compares many at once."""
+    """Whether every entry of `value` along `axis` holds the same bits, by which -0.0 and 0.0 are two values:
+    each entry read as its bytes (a view, no copy), each slice along the axis against the first, one at a
+    time (a value that does not repeat told by its second), so no read holds more than a slice's comparison
+    beside the value."""
+    held = value.view(np.dtype((np.void, value.dtype.itemsize)))
     along = (slice(None),) * axis
-    for part in (value[(*along, slice(2))], value):
-        held = np.ascontiguousarray(part)
-        bits = held.view(np.uint8).reshape(*held.shape, held.itemsize)
-        if not np.array_equal(bits[(*along, slice(1, None))], bits[(*along, slice(None, -1))]):
-            return False
-    return True
+    first = held[(*along, 0)]
+    return all(np.array_equal(held[(*along, at)], first) for at in range(1, value.shape[axis]))
 
 
 def compact(value: np.ndarray) -> np.ndarray:
     """`value` with each axis along which every entry holds the same bits one element long: the values it
     holds, each once, in its rank, which with its shape is the value (a broadcast of it). One form whatever
     holds the value, a broadcast's view or every entry written (a folded mask or fill): what a literal is
-    keyed by (`literal_key`) and folded arithmetic computes over. The axes a view repeats are read off its
-    strides; every other is compared, bit for bit, over what is left."""
+    keyed by (`literal_key`), folded arithmetic computes over and a constant's facts read
+    (`dew._rime.algebra_proofs._held_values`). The axes a view repeats are read off its strides; every other
+    is compared, bit for bit, over what is left."""
     value = np.asarray(value)
 
     def first(held: np.ndarray, axis: int) -> np.ndarray:

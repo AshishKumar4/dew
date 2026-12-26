@@ -30,6 +30,7 @@ from typing import NamedTuple
 import jax
 import jax.extend.core as jcore
 import jax.numpy as jnp
+from jax.core import eval_jaxpr
 
 from dew._rime import composites, rows_dispatch
 from dew.nn import programs
@@ -240,18 +241,23 @@ def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
     """`pull(rowed) -> (summed, per_row)` over `rowed`, a tree of arrays sharing a leading axis of rows,
     `tile` rows a trip where given (a grouped read's one group a trip, its rows tiled within it), else as many
     as hold a trip's working set within its operands' own bytes (`fitting_tile`): one call where they hold
-    every row's, else a scan over the whole tiles and one call over the rows left. `summed` added over the
-    trips, from zeros varying as its sums do (`sharding.varying_like`: a map's manual axes its operands
-    vary over), and `per_row` (each leaf's leading axis the trip's rows) rejoined over every row: no
-    operand padded, no row held past its trip's."""
+    every row's (the program the tile was read from, run as traced: `pull` traced once), else a scan over
+    the whole tiles and one call over the rows left. `summed` added over the trips, from zeros varying as
+    its sums do (`sharding.varying_like`: a map's manual axes its operands vary over), and `per_row` (each
+    leaf's leading axis the trip's rows) rejoined over every row: no operand padded, no row held past its
+    trip's."""
     rows = jax.tree.leaves(rowed)[0].shape[0]
     if tile is None:
         whole = jax.make_jaxpr(pull, return_shape=True)(rowed)
-        tile = fitting_tile(whole[0], rows)
+        tile = fitting_tile(whole[0], rows, len(jax.tree.leaves(whole[1][0])))
     else:
         whole = None
     if tile >= rows:
-        return pull(rowed)
+        if whole is None:
+            return pull(rowed)
+        closed, shapes = whole
+        return jax.tree.unflatten(jax.tree.structure(shapes),
+                                  eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(rowed)))
     blocks, rem = divmod(rows, tile)
     full = blocks * tile
     head = jax.tree.map(lambda leaf: leaf[:full].reshape(blocks, tile, *leaf.shape[1:]), rowed)
@@ -276,13 +282,14 @@ def over_row_tiles(pull: Callable, rowed, tile: int | None = None):
                          joined, per_row))
 
 
-def fitting_tile(traced: jcore.Jaxpr, rows: int) -> int:
+def fitting_tile(traced: jcore.Jaxpr, rows: int, summed: int) -> int:
     """The rows a trip of a loop over a read's `rows` rows spans (`over_row_tiles`), from `traced`, one call's
-    program over every row (`programs.working_set`): every row where the call's working set beside its
+    program over every row, whose outputs after its first `summed` are its rows' own, held whole whatever a
+    trip spans (`programs.working_set`'s `kept`): every row where the call's working set beside its
     operands fits within those operands' own bytes, so a read's pullback holds at most twice what the read
     holds already; else as many rows as hold it there, a trip's working set its rows' share. A wave of the
     GPU a trip ran a B300's 65,536-token adapted read's reverse as 16 scan trips of twenty-odd kernels."""
-    operands, made = programs.working_set(traced)
+    operands, made = programs.working_set(traced, range(summed, len(traced.outvars)))
     return rows if made <= operands else max(1, rows * operands // made)
 
 

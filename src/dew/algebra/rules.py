@@ -574,6 +574,17 @@ def enabling_dev(*names: str) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def leaving_out(*names: str) -> Iterator[None]:
+    """Within the block, every derivation without the named registered rule sets (`Passes.without`, a timing
+    arm's), refused for a name no set is registered under; none named, every set."""
+    unknown = [name for name in names if name not in RULES]
+    if unknown:
+        raise ValueError(f"no rule sets registered as {unknown}: they are {sorted(RULES)}")
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, without=frozenset(names))):
+        yield
+
+
 def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tuple[Rules, ...]:
     """The numerics' admitted rule sets, minus sets excluded by `ALGEBRA.value.without`."""
     enabled = ALGEBRA.value.dev if post_ad else ()

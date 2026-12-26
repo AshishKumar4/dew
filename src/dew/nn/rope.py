@@ -482,31 +482,6 @@ class _RotatedRows(FieldHook):
         return turned if self.after is None else turned * self.after
 
 
-@dataclasses.dataclass(frozen=True)
-class RotaryPullback:
-    """Linear inverse-rotary and scale pullback extracted from a `_RotatedRows` prologue hook
-    (`rotary_pullback`) for fusion into an attention backward store."""
-
-    pairs: int
-    span: Literal['leading', 'trailing']
-    scale: float
-    cos: jax.Array
-    sin: jax.Array
-
-
-def rotary_pullback(hook: "Hook", *, angles_live: bool = False) -> RotaryPullback | None:
-    """Return the linear rotary+scale pullback for `hook` when it is a `_RotatedRows` hook whose angle
-    tables are not differentiated (`not angles_live`), else None."""
-    fn = hook.fn
-    if angles_live or not isinstance(fn, _RotatedRows) or fn.count <= 0 or len(hook.sides) < 2:
-        return None
-    cos, sin = hook.sides[-2].value, hook.sides[-1].value
-    if (cos.ndim != 4 or sin.shape != cos.shape or cos.shape[2] != 1 or cos.shape[3] != fn.count):
-        return None
-    scale = (1.0 if fn.scale is None else float(fn.scale)) * (1.0 if fn.after is None else float(fn.after))
-    return RotaryPullback(fn.count, fn.span, scale, cos, sin)
-
-
 class RimePrologued(NamedTuple):
     """A call's operands and prologues as Rime's launch takes them (`rime_prologues`): its queries and keys,
     each prologue step the launch computes none of applied before it; the queries' `composites.Prologue`

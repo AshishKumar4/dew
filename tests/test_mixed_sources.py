@@ -522,7 +522,7 @@ def test_a_loop_over_rows_holds_a_trip_within_its_operands_bytes_and_reads_as_on
     """`mixed_sources.over_row_tiles` of a pull whose working set is several times its operands' bytes (each
     bf16 row widened and multiplied beside itself): as many rows a trip as hold it within those bytes
     (`fitting_tile`), a scan over whole tiles and its tail one call, its rows and sums as one call's; a pull
-    within them one call."""
+    within them, its rows' own outputs aside, one call."""
     # Small integers: every sum exact in f32 whatever order a tile's reduction takes.
     x = jnp.asarray(np.random.default_rng(19914).integers(-3, 4, size=(1000, 64)), jnp.bfloat16)
 
@@ -534,11 +534,14 @@ def test_a_loop_over_rows_holds_a_trip_within_its_operands_bytes_and_reads_as_on
     def tiled(rowed):
         return mixed_sources.over_row_tiles(pull, rowed)
 
-    assert 1 < mixed_sources.fitting_tile(jax.make_jaxpr(pull)(x), 1000) < 1000
+    assert 1 < mixed_sources.fitting_tile(jax.make_jaxpr(pull)(x), 1000, 1) < 1000
     assert [eqn.primitive.name for eqn in jax.make_jaxpr(tiled)(x).eqns].count("scan") == 1
     for got, want in zip(jax.tree.leaves(tiled(x)), jax.tree.leaves(pull(x)), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    assert mixed_sources.fitting_tile(jax.make_jaxpr(lambda rowed: ((), rowed + 1))(x), 1000) == 1000
+    # Rows the pull makes its rows' own, held whole whatever a trip spans, are no trip's working set: its rows
+    # widened twice its operands' bytes read as one call.
+    widened = jax.make_jaxpr(lambda rowed: ((), rowed.astype(jnp.float32)))(x)
+    assert mixed_sources.fitting_tile(widened, 1000, 0) == 1000
 
 
 def test_an_adapted_reads_reverse_over_a_b300s_tokens_walks_them_in_a_few_trips():

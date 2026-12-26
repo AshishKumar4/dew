@@ -51,13 +51,13 @@ PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float
 """The rows the launch reads."""
 
 
-def _planned(case: PulledCase, sm: str) -> bool:
-    """Whether Rime's planner takes the pullback's row map at its operands (`composites.declined`): none
-    where no program states it."""
+def _declined(case: PulledCase, sm: str) -> str | None:
+    """Why Rime's planner declines the pullback's row map at its operands on `sm`
+    (`composites.Launch.declined`); one that states no program makes no launch."""
     if not isinstance(case.program, str):
-        return False
-    launch = functools.partial(composites.row_map, program=case.program, outputs=case.outputs)
-    return composites.declined(sm, launch, *case.operands) is None
+        return "the pullback states no element program"
+    return composites.launch(composites.row_map, *case.operands, program=case.program,
+                             outputs=case.outputs).declined(sm)
 
 
 PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
@@ -71,7 +71,7 @@ PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
         Requirement('program', lambda case: not isinstance(case.program, hooks.Untranslatable),
                     lambda case: f"the pullback is none of Rime's element programs: {case.program}",
                     row=INHERENT)),
-        _planned, "Rime's plan declines the pullback's row map"),
+        _declined, "pullback row map"),
     Kernel('xla', (), generic=True, portable=True)))
 """The pullback's selector: Rime's row map, each element's cotangents from its own entries, read and written
 once (a B200's XLA fusion of a SwiGLU's pullback ran at a third of the part's bandwidth: 605 us of a 973 us

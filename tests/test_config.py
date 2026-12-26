@@ -285,7 +285,7 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     with generation.assumed("sm90"), loaded.traced(), generation.routes() as routes:
         selection.select(router.ROUTER, case)
         norm_swiglu.swiglu_kernel("auto", rows, rows)
-        norm_swiglu.sinkhorn_kernel("auto", logits, 4)
+        norm_swiglu.sinkhorn_kernel("auto", logits, 4, 1e-6)
     chosen = {route.choice: route.forced for route in routes}
     assert {chosen.get(choice, "unrouted") for choice in (router.ROUTER.choice, generation.Choice.SWIGLU,
                                                           generation.Choice.SINKHORN)} == {None}, routes

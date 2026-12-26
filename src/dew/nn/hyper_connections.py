@@ -234,7 +234,7 @@ def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
     def portable(logits):
         return sinkhorn(jax.nn.softmax(logits, axis=-1) + eps, iters, eps)
 
-    if norm_swiglu.sinkhorn_kernel('auto', logits, iters, axes=axes) == 'rime':
+    if norm_swiglu.sinkhorn_kernel('auto', logits, iters, eps, axes=axes) == 'rime':
         return norm_swiglu.softmax_sinkhorn(logits, iters, eps, portable, axes=axes)
     return portable(logits)
 

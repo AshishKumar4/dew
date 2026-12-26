@@ -1479,13 +1479,17 @@ class DecodeCase:
     hooks: recurrence.Hooks = STEP
 
 
-def _rime_decode_plan(case: DecodeCase, sm: str) -> bool:
-    """Whether Rime steps the decode tokens of `case` between its caller's conv and norm on `sm`: the staged
-    step of its call's tokens where it plans one (`recurrence.rime_token_plan`, a verify's last state kept),
-    else `rime.recurrence_step` of a call's one token (`recurrence._launched`'s order)."""
-    return (recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype, tokens=case.tokens)
-            or (case.tokens == 1
-                and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm)))
+def _rime_decode_declined(case: DecodeCase, sm: str) -> str | None:
+    """Why Rime does not step the decode tokens of `case` between its caller's conv and norm on `sm`; None
+    where it does: the staged step of its call's tokens where it plans one (`recurrence.rime_token_plan`, a
+    verify's last state kept), else `rime.recurrence_step` of a call's one token (`recurrence._launched`'s
+    order)."""
+    if recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype, tokens=case.tokens):
+        return None
+    if case.tokens == 1 and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm):
+        return None
+    return (f"neither the staged step of {case.tokens} tokens nor the step of one plans a {case.dtype} "
+            f"state {case.shape}")
 
 
 def _step_fits(case: DecodeCase, *, fused: bool) -> bool:
@@ -1540,15 +1544,12 @@ def _decode_preferred(case: DecodeCase) -> str:
         sms = generation.gpu_target().multiprocessors
         if case.tokens > 1 or (sms and rows * heads <= sms):
             return 'fused'
-    if _rime_rows.rime_planned(case, _rime_decode_plan):
+    if _rime_rows.rime_planned(case, _rime_decode_declined):
         return 'rime'
     return 'step'
 
 
-RIME_DECODE = _rime_rows.rime_kernel(
-    (), _rime_decode_plan,
-    "Rime's decode step (rime.recurrence_step_staged of the call's tokens, or rime.recurrence_step) "
-    "admitted by its native planner")
+RIME_DECODE = _rime_rows.rime_kernel((), _rime_decode_declined, "recurrence step")
 
 DELTA_DECODE: Op[DecodeCase] = Op(Choice.DELTA_DECODE, (
     Kernel('fused', (*_LAUNCH, _widths(fused=True),

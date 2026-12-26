@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
+import enum
 import functools
 import json
 import logging
 import math
-from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, NamedTuple
+import types
+from collections.abc import Callable, Hashable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import rime as _rime
 from jax import lax
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew import _cache
+from dew import _cache, _facts
 
 if TYPE_CHECKING:
     from rime._rime import XlaCompositePlanDict
@@ -84,17 +88,126 @@ def declined(target_sm: str, launch: Callable, *operands) -> str | None:
     return None if verdicts and not reasons else "; ".join(reasons) or "no composite"
 
 
+@dataclasses.dataclass(frozen=True)
+class Launch:
+    """A call's launches as Rime's planner is asked of them (`verdict`): `run`, a function of the module
+    making them, at the call's `operands` (each array's shape and dtype, `launch`) and its static `attrs`. A
+    call's case holds it, so its selector asks the planner of the very launches its dispatch makes
+    (`rows_dispatch.rime_kernel`)."""
+
+    run: Callable
+    operands: tuple
+    attrs: tuple[tuple[str, Any], ...] = ()
+
+    def declined(self, sm: str) -> str | None:
+        """Why Rime's planner declines the launches on `sm` (`verdict`); None where it takes them."""
+        return verdict(sm, (self.run, self.attrs), functools.partial(self.run, **dict(self.attrs)),
+                       *self.operands)
+
+
+def launch(run: Callable, *operands, **attrs) -> Launch:
+    """`run(*operands, **attrs)`'s launches as Rime's planner is asked of them (`Launch`), each array operand
+    (a tracer, an abstract value) at its shape and dtype alone: a dispatch launches a shard's whole rows each
+    (a rows family's map), whose launches a planner reads at their rows' widths and dtypes, so they are
+    planned unplaced, never traced under a mesh's placement of the call's (an Explicit axis splitting its
+    rows, which a launch's flattening of them cannot keep)."""
+    def unplaced(operand):
+        return (jax.ShapeDtypeStruct(operand.shape, operand.dtype)
+                if isinstance(operand, (*_ARRAYS, jax.ShapeDtypeStruct)) else operand)
+
+    return Launch(run, tuple(unplaced(operand) for operand in operands), tuple(sorted(attrs.items())))
+
+
+def verdict(sm: str, asked, launch: Callable, *operands) -> str | None:
+    """Why Rime's planner declines on `sm` the composites `launch` makes at `operands` (`declined`), None
+    where it takes them: one trace of a call's launches for every call alike in a process (a model's layers
+    of one shape, its forward and its dispatch's own route; row 20216), by its key (`verdict_key`: `sm`, the
+    context a trace reads, `asked` and the operands' types), held beside the facts its trace read
+    (`_facts.recording`, a quantized model's rule at the layer among them), so it is taken again only where
+    each answers as it did (`_facts.still`, row 20275), and those facts read again where it is
+    (`_facts.replay`). The probe's routes are its own (`generation.routes(alone=True)`): its decisions (a
+    prologue's norm) no caller runs. The one cache of the planner's verdicts (row 20276)."""
+    from dew.nn.kernels import generation
+
+    place, held = verdict_key(sm, (asked, operands))
+    for reason, reads, _ in _VERDICTS.get(place, ()):
+        if _facts.still(reads):
+            _facts.replay(reads)
+            return reason
+    with _facts.recording() as reads, generation.routes(alone=True):
+        reason = declined(sm, launch, *operands)
+    _VERDICTS.setdefault(place, []).append((reason, _facts.copied(reads), held))
+    return reason
+
+
+_VERDICTS: dict[Hashable, list[tuple[str | None, _facts.Facts, tuple]]] = {}
+"""Rime's planner's verdicts by their key (`verdict`), each beside the facts its trace read and the objects
+its key names by identity, which the entry holds so that no other takes their ids."""
+
+
+def verdict_key(sm: str, asked) -> tuple[Hashable, tuple]:
+    """The key of Rime's planner's verdict on a call (`verdict`): its target `sm`, the context a trace reads
+    (`options.trace_context`, a launch's: the GPU assumed, the mesh, the run's numerics among it), and what
+    the planner traces of the call (`asked`) as a hook's trace is keyed (`tuning.held_key`: a field hook by
+    its fields), each array in it by its type (a tracer's, its placement among it), each scalar and abstract
+    value as it is, a function by what it computes (its code, its defaults and what it closes over, each
+    keyed so: a launch a call builds anew, closing over its statics, keyed alike for every call alike), a
+    partial by its function and arguments, and any other leaf by its identity; the objects keyed by identity
+    returned apart."""
+    from dew.nn.kernels import options, tuning
+
+    held: list = []
+    functions: dict[int, Hashable] = {}
+
+    def function(leaf: types.FunctionType | functools.partial) -> Hashable:
+        at = id(leaf)
+        if at in functions:
+            return functions[at]
+        # A function reaching itself (a recursive closure) is keyed there by its identity.
+        functions[at] = "callable", leaf
+        if isinstance(leaf, functools.partial):
+            named, parts = abstract(leaf.func), (leaf.args, leaf.keywords)
+        else:
+            cells = tuple(cell.cell_contents for cell in leaf.__closure__ or ())
+            named, parts = leaf.__code__, (leaf.__defaults__, leaf.__kwdefaults__, cells)
+        # Its parts' structure (a dict's keys among it) beside each leaf's key.
+        leaves, shape = jax.tree.flatten(parts)
+        functions[at] = "function", named, shape, tuple(abstract(each) for each in leaves)
+        return functions[at]
+
+    def abstract(leaf):
+        if isinstance(leaf, _ARRAYS):
+            return jax.typeof(leaf)
+        if isinstance(leaf, (types.FunctionType, functools.partial)):
+            return function(leaf)
+        if isinstance(leaf, _PLAIN) or callable(leaf):
+            return leaf
+        held.append(leaf)
+        return "held", id(leaf)
+
+    keyed = tuning.held_key(jax.tree.map(abstract, asked), held)
+    return (sm, options.trace_context(launch=True), keyed), tuple(held)
+
+
+_ARRAYS = (jax.Array, np.ndarray)
+"""The leaves a verdict's key holds by their type (`verdict_key`): arrays, a tracer among them."""
+
+_PLAIN = (jax.ShapeDtypeStruct, np.generic, np.dtype, bool, int, float, complex, str, bytes, enum.Enum)
+"""The leaves a verdict's key holds as they are (`verdict_key`): an abstract value, a scalar, a dtype, a
+name."""
+
+
 def declined_here(launch: Callable, *operands) -> str | None:
     """Why Rime does not run `launch`'s composites at `operands` (abstract) where the call is traced: the
     active JAX lowers no Rime composite, no target names Rime's GPU, or its planner declines them
-    (`declined`); None where they run."""
+    (`verdict`, keyed by the launch itself); None where they run."""
     from dew._rime.rows_dispatch import target_sm
 
     if not rime_composites_supported():
         return "the active JAX build does not lower Rime composites"
     if (sm := target_sm()) is None:
         return "no target names Rime's GPU"
-    return declined(sm, launch, *operands)
+    return verdict(sm, launch, launch, *operands)
 
 
 class CompositeDeclined(RuntimeError):

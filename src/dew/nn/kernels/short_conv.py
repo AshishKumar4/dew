@@ -20,7 +20,6 @@ sigmoid's quotient and the norm's root and inverse each rounded once (the compos
 """
 
 import dataclasses
-import functools
 from collections.abc import Sequence
 
 import jax
@@ -82,35 +81,26 @@ def conv_pieces_form(parts: Sequence[tuple[int, int | None]], dtype) -> tuple[tu
     return tuple((width, head or 0, name) for width, head in parts)
 
 
-def _rime_conv_plan(case: ConvCase, sm: str) -> bool:
-    """Whether Rime's own planner takes the conv's forward and backward launches at its operands
-    (`composites.planned`, as XLA's pass plans them), under the run's numerics."""
-    return _rime_conv_planned(case, sm, generation.numerics().forms == "accurate")
+def _conv_launches(x, taps, bias, valid, documents, *, parts, activation, out):
+    """A conv's launches as its dispatch makes them, forward then reverse."""
+    made = _forward(x, taps, bias, valid, documents, parts, activation, L2NORM_EPS, out)
+    return _backward(x, taps, bias, valid, documents, made, parts, activation, L2NORM_EPS, out)
 
 
-@functools.lru_cache(maxsize=512)
-def _rime_conv_planned(case: ConvCase, sm: str, accurate: bool) -> bool:
-    """`_rime_conv_plan` under `accurate` forms (the launches read the run's numerics themselves)."""
-    del accurate
+def _rime_conv_declined(case: ConvCase, sm: str) -> str | None:
+    """Why Rime's own planner declines the conv's forward and backward launches at its operands on `sm`
+    (`composites.Launch.declined`, as XLA's pass plans them), under the run's numerics."""
     batch, seq_len, channels = case.shape
     masks = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32)
     operands = (jax.ShapeDtypeStruct(case.shape, case.dtype),
                 jax.ShapeDtypeStruct((channels, case.taps), case.taps_dtype),
                 None if case.bias is None else jax.ShapeDtypeStruct((channels,), case.bias),
                 masks if case.valid else None, masks if case.documents else None)
-
-    def launches(x, taps, bias, valid, documents):
-        out = _forward(x, taps, bias, valid, documents, case.parts, case.activation, L2NORM_EPS, case.out)
-        return _backward(x, taps, bias, valid, documents, out, case.parts, case.activation, L2NORM_EPS,
-                         case.out)
-
-    with _rime_composites.planned(sm) as verdicts:
-        jax.eval_shape(launches, *operands)
-    return bool(verdicts) and all(reason is None for _, reason in verdicts)
+    return _rime_composites.launch(_conv_launches, *operands, parts=case.parts, activation=case.activation,
+                                   out=case.out).declined(sm)
 
 
-RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_plan,
-                                   "rime.depthwise_conv1d's planner refuses the conv on this target")
+RIME_CONV = _rime_rows.rime_kernel(SUPPORTS, _rime_conv_declined, "short conv")
 
 CONV: Op[ConvCase] = Op(
     Choice.SHORT_CONV,

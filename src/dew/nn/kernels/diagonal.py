@@ -71,13 +71,16 @@ SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
 (`manual_map`); its planner admits the rest on the device's target (`RIME_DIAGONAL`)."""
 
 
-def _rime_diagonal_plan(case: DiagonalCase, sm: str) -> bool:
+def _rime_diagonal_declined(case: DiagonalCase, sm: str) -> str | None:
+    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_planned`); None where it
+    takes it."""
     walk = case.walk(sm)
-    return walk is not None and _rime_rows.diagonal_planned(*walk)
+    if walk is None:
+        return f"the walk reads no {case.shape} rows of {case.dtype} writes and {case.gate_dtype} gates"
+    return None if _rime_rows.diagonal_planned(*walk) else f"the channel walk declines {case.shape} rows"
 
 
-RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_plan,
-                                       "rime.diagonal_scan's planner refuses the walk on this target")
+RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_declined, "diagonal scan")
 
 DIAGONAL_SCAN: Op[DiagonalCase] = Op(
     Choice.DIAGONAL_SCAN, (RIME_DIAGONAL, Kernel('xla', (), generic=True, portable=True)))

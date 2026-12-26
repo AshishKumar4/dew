@@ -845,3 +845,16 @@ def test_each_rule_holds_at_its_admitted_shapes(name):
     all_rules = [rule for family in group["families"] for rule in family["rules"]]
     for index, rule in enumerate(all_rules):
         _check_rule(name, index, rule)
+
+
+def test_a_timing_arm_leaves_out_a_registered_rule_set_by_name_and_refuses_any_other_name():
+    """A timing arm leaving a rule set out (`rules.leaving_out`, `tools/timing_cases._algebra_arm`'s
+    "without <set>") admits every set but it, and refuses a name no set is registered under, which left out
+    would leave every set in and time the arm as "every"."""
+    name = next(iter(rules.RULES))
+    with rules.leaving_out(name):
+        admitted = {group.name for group in rules.RULES.values() if rules.admits(group)}
+    assert admitted == set(rules.RULES) - {name}, admitted
+    with pytest.raises(ValueError), rules.leaving_out(f"{name} misspelled"):
+        pass
+
