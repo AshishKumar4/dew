@@ -24,6 +24,7 @@ import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cache, newton_schulz
+from dew._records import scoped
 from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
@@ -347,14 +348,14 @@ def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowere
     asks again; the one it leaves counted its caller's, where one keeps the steps it makes too. A step
     another thread kept at one of its keys since (an equal trainer's compile) is that thread's to keep."""
     made: _Made = []
-    token, last = _MADE.set(made), None
+    last = None
     try:
-        value = make()
-        last = kept(value)
+        with scoped(_MADE, made):
+            value = make()
+            last = kept(value)
         return value
     finally:
-        # Every step it made let go where it raised.
-        _MADE.reset(token)
+        # Every step it made let go where it raised, past its block: an outer one's (`_MADE`) takes the last.
         with _KEEPING:
             for key, published in made:
                 held = _CANDIDATES.get(key)
