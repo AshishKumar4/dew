@@ -28,9 +28,10 @@ NATIVE = "sm86"
 
 
 def gpus(item) -> set[str]:
-    """The GPUs a GPU tier runs `item` on, by its marks: `any` one; those of each generation it is pinned to
-    (`generations`; `NATIVE`'s one is `any`'s), two or as many as its `mesh` takes, alone or, where the mark says `beside=True`, beside
-    any one's; and, pinned to none, as many H100s as its mesh takes, which no one GPU runs."""
+    """The GPUs a GPU tier runs `item` on, by its marks: `any` one; those of each generation it is pinned
+    to (`generations`; `NATIVE`'s one is `any`'s), two or as many as its `mesh` takes, alone or, where the
+    mark says `beside=True`, beside any one's; and, pinned to none, as many H100s as its mesh takes, which
+    no one GPU runs."""
     mesh = item.get_closest_marker("mesh")
     devices = mesh.kwargs.get("devices", host.lane_environment().MESH_DEVICES) if mesh else 1
     pinned = list(item.iter_markers("generations"))
