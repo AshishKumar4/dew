@@ -758,3 +758,25 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         assert sess.check_rel(rel_id("local"), [tb.handle_of(red)]) is True
         assert sess.lookup_i64(func_id("walked"), [tb.handle_of(red)]) == 1
         assert sess.lookup_i64_vec(func_id("shape"), [tb.handle_of(leaf)]) == [16, 32]
+
+
+def test_a_broadcast_constants_facts_are_read_over_its_values_once():
+    """A written-out attention's fill, one value broadcast `[8, 8, 512, 512]`, has its magnitude and its
+    sign and size facts read over that value, its rank kept (`algebra_proofs._held_values`): as a
+    `[1, 1, 1, 1]` array of it reads, and no read allocates its every entry (256 MB and 128 MB a read
+    where each read it whole)."""
+    import tracemalloc
+
+    from dew._rime import algebra_proofs
+
+    fill = np.broadcast_to(np.float32(-3.0), (8, 8, 512, 512))
+    tracemalloc.start()
+    try:
+        facts = algebra_proofs._magnitude(fill), algebra_proofs._constant_apart(fill)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    one = np.full((1, 1, 1, 1), -3.0, np.float32)
+    assert facts == (algebra_proofs._magnitude(one), algebra_proofs._constant_apart(one)), facts
+    assert peak < fill.nbytes // 64, peak
+

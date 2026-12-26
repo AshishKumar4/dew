@@ -1055,8 +1055,9 @@ def compact(value: np.ndarray) -> np.ndarray:
     """`value` with each axis along which every entry holds the same bits one element long: the values it
     holds, each once, in its rank, which with its shape is the value (a broadcast of it). One form whatever
     holds the value, a broadcast's view or every entry written (a folded mask or fill): what a literal is
-    keyed by (`literal_key`) and folded arithmetic computes over. The axes a view repeats are read off its
-    strides; every other is compared, bit for bit, over what is left."""
+    keyed by (`literal_key`), folded arithmetic computes over and a constant's facts read
+    (`dew._rime.algebra_proofs._held_values`). The axes a view repeats are read off its strides; every other
+    is compared, bit for bit, over what is left."""
     value = np.asarray(value)
 
     def first(held: np.ndarray, axis: int) -> np.ndarray:
