@@ -348,7 +348,9 @@ def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
                      swiglu_limit=limit, use_bias=bias, dtype=jnp.bfloat16)
     x = jax.ShapeDtypeStruct((2, 64, FEATURES), jnp.bfloat16)
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
-    with (generation.assumed(generation_name), generation.chosen(gated_mlp="fused"),
+    with (generation.assumed(generation_name),
+          jax.default_device(generation.compile_only_gpus(generation_name)[0]),
+          generation.chosen(gated_mlp="fused"),
           generation.routes() as routes):
         lowered = jax.jit(layer.apply).lower(params, x)
     assert ("gated_mlp", "fused") in {(route.choice.value, route.kernel) for route in routes}

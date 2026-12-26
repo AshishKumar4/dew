@@ -1799,13 +1799,13 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
         lambda x, w, c: gemm.gemm(x, w, epilogue=Hook(add_bias, (Side(c, ('columns',)),)),
                                   transpose_rhs=True, out_dtype=jnp.bfloat16))
 
-    with generation.assumed("sm90"):
+    with (generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0])):
         plain_lowered = jax.jit(plain_fn).lower(a, b)
         shared_lowered = jax.jit(shared_bias_fn).lower(a, b[0])
         mapped_lowered = jax.jit(mapped_bias_fn).lower(a, b, bias_each)
-    assert "batched_gemm" in {call.name for call in kernel_calls(plain_lowered) if call.kind == "rime"}
-    assert "gemm" in {call.name for call in kernel_calls(shared_lowered) if call.kind == "rime"}
-    assert "grouped_gmm" in {call.name for call in kernel_calls(mapped_lowered) if call.kind == "rime"}
+    assert "batched_gemm" in {call.name.split("__")[0] for call in kernel_calls(plain_lowered) if call.kind == "rime"}
+    assert "gemm" in {call.name.split("__")[0] for call in kernel_calls(shared_lowered) if call.kind == "rime"}
+    assert "grouped_gmm" in {call.name.split("__")[0] for call in kernel_calls(mapped_lowered) if call.kind == "rime"}
 
     with generation.assumed("sm90", interpreted=True):
         got_plain = plain_fn(a, b)
