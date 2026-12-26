@@ -97,9 +97,7 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
 
 def _prim_type(name: str) -> int:
     """XLA's `PrimitiveType` enum integer for `name` (derived from XLA's protobuf, not hardcoded)."""
-    from jax._src.lib import xla_extension
-
-    return int(getattr(xla_extension.PrimitiveType, name))
+    return int(hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_name[name].number)
 
 
 def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:

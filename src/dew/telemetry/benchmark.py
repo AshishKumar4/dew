@@ -406,11 +406,12 @@ class DeviceTime:
             raise CuptiHeld(f"this process's profile capture ({capture.directory}) holds CUPTI's one "
                             "subscription: read device time outside it, or read the capture's kernels")
         # Each read subscribes CUPTI, which only a finalizing read detaches from the process (`_detach`),
-        # whether this one reads, launches nothing or fails.
+        # whether this one reads, launches nothing or fails (unless another subscriber already held CUPTI).
         self._subscribed = True
         try:
             _, read = self._cupti.measure(fn, aggregate=False)(*args)
         except profiler.CuptiHeldError as error:
+            self._subscribed = False
             raise CuptiHeld(str(error)) from error
         if not read:
             raise NoKernels(f"{fn} launched no kernel CUPTI timed, so it has no device time")
@@ -424,10 +425,8 @@ class DeviceTime:
 
         if not self._subscribed:
             return
-        try:
-            profiler.Cupti().measure(_nothing, aggregate=False)()
-        except profiler.CuptiHeldError:
-            pass
+        self._subscribed = False
+        profiler.Cupti().measure(_nothing, aggregate=False)()
 
 
 def _nothing() -> None:

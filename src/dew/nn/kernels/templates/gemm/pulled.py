@@ -7,6 +7,7 @@ there."""
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -119,6 +120,7 @@ def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None)
                           emit_operand=False)
     typed = [programs.typed(each.aval, weak=True) for each in floating]
     masks = [] if group_sizes is None else [programs.typed(_row_mask_type(group_sizes, floating[0].shape[0]))]
+    traced_fn: Callable
     if packed is None:
         traced_fn = hook
         sides: list[tuple[hooks.SideTile, hooks.Placing]] = [

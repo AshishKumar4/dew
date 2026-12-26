@@ -879,6 +879,10 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     (packed,) = [each for each in reads if each[0][-1] == 2 * up.shape[-1]]
     assert outputs == (packed,), pulled
 
+    from jax._src.lib.mlir import ir
+
+    from dew.nn.kernels.lowered import read_operations
+
     def row_map_aliases(op):
         if op.name != "stablehlo.composite":
             return None
