@@ -1,7 +1,5 @@
 """Native JAX cache reuse across fresh interpreters."""
 
-import importlib.util
-
 import pytest
 
 
@@ -252,8 +250,6 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
-@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
-                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
 @pytest.mark.parametrize("script", [TRITON_LOWERED, FREE_LOWERED], ids=["a launch's", "no launch's"])
 def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(
         tmp_path, script):
@@ -319,8 +315,6 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
-@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
-                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
 def test_a_free_kernels_lowering_is_kept_by_its_blocks_index_maps_too(tmp_path):
     """A kernel no launch names, kept by its own body (`kept_lowerings.body_identity`), is kept by the index
     maps its blocks are read at too: the same body over the same blocks of the same grid, its rows read in
