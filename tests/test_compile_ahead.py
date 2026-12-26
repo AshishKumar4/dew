@@ -223,7 +223,8 @@ def test_a_fit_compiled_ahead_that_saves_compiles_its_saves_programs_with_its_st
 def test_a_fit_compiling_its_own_programs_compiles_none_on_its_loop_past_its_second_step(tmp_path):
     """A fine-tune compiling its own programs, logged every second step, evaluated, previewed and saved every
     third (`previewing_fit`), compiles nothing on its loop's thread past its second step: its later logs'
-    token sum and its saves' check and cut compiled as its first step ended (`Trainer._warmed`), its
+    token counts taken from its step counters, its saves' check and cut compiled as its first step ended
+    (`Trainer._warmed`), its
     previews' placement of their weights beside its evaluations' programs on the warm-up's thread
     (`_packed_leaf`), as the GPU tier's fine-tune asks of its plain run."""
     import threading
@@ -1756,8 +1757,7 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed experts'
     feed-forward under RMS norms and SwiGLU, compiled ahead for two compile-only GPUs of `generation` over an
     FSDP mesh: every native route it runs (attention's and the gated delta rule's Rime launches) derives,
-    lowers and compiles there, one generation of those whose launches take the same
-    bundles at the same shared memory (`gate_generations`' `by_facts`), whose templates compile alike: no
+    lowers and compiles there, one target per distinct set of issuers and shared memory limit: no
     kernel's own gate composes them under an FSDP mesh in the memory each leaves the others. A derivation, a
     selector or a rewrite that computes a constant eagerly under the step's mesh places it on devices that run
     nothing here and fails the compile ("'Executable' has no 'local_devices'": the balanced tail's walk,
@@ -1768,8 +1768,7 @@ def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus
 
 
 @pytest.mark.usefixtures("libtpu_shared")
-@pytest.mark.parametrize("generation", gate_generations(
-    scoped=True, tpu=True, needs=lambda family, architecture: family.issues_in_consumers))
+@pytest.mark.parametrize("generation", gate_generations())
 def test_a_step_compiled_ahead_with_no_gpu_attached_runs_the_attention_its_gpu_runs(generation):
     """A bf16 training step, its heads 64 wide, compiled ahead for a compile-only GPU of `generation` on this
     host, which has no GPU attached: its attention the route the GPU takes (FlashAttention where the cell

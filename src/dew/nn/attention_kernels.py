@@ -97,6 +97,12 @@ SPLASH_BLOCK = 1024
 SPLASH_LANES = 128
 SPLASH_DTYPES = (jnp.bfloat16, jnp.float32)
 SPLASH_MIN_LENGTH = 512
+"""Measured crossover for automatic selection on v6e. An explicit Splash call needs only lane alignment."""
+
+
+def splash_takes(queries: int, keys: int, *, bias: bool, query_sinks: bool) -> bool:
+    """Splash takes masks and per-head sinks on lane-aligned tiles."""
+    return not (bias or query_sinks or queries % SPLASH_LANES or keys % SPLASH_LANES)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,7 +135,6 @@ class AttentionCase:
     arithmetic: bool
     narrows: bool
     dropout: bool
-    splash_mask: bool
     shards: int
     form: str = "fast"
     rows: int = 1
@@ -161,6 +166,10 @@ class AttentionCase:
     products: str = "default"
     """The launch's product precision (`attention.products_precision`), resolved from the call and run
     at the same point as the arithmetic requirement. Its planner takes that precision too."""
+
+    @property
+    def splash_mask(self) -> bool:
+        return splash_takes(self.queries, self.keys, bias=self.bias, query_sinks=self.query_sinks)
 
     @property
     def fp32_products(self) -> bool:
@@ -342,11 +351,8 @@ TPU_BACKEND = _Need('backend', lambda case: generation.backend() == 'tpu', "it r
                     kind='measured')
 
 def _flash_case(case: AttentionCase) -> bool:
-    """Whether the TPU kernel takes the call on its pallas flash kernel whatever its lengths
-    (`attention_tpu.pallas_flash_attention`): a separable bias written out, a mask of the call's own data
-    (block groups, key validity, counted places) or a query's own sinks, one more key of no value, none of
-    which splash's descriptor describes."""
-    return case.separable_bias or case.spans_only or case.query_sinks
+    """Cases where the selector prefers TPU Flash for a bias, per-query sinks or dynamic visibility."""
+    return case.separable_bias or case.query_sinks or (case.spans_only and not case.splash_mask)
 
 
 TPU_SUPPORTS = (
@@ -358,14 +364,7 @@ TPU_SUPPORTS = (
     _Need('bias', lambda case: not case.bias or case.separable_bias,
           "splash takes no bias; flash adds a dense one beside the scores, which XLA's attention adds alike",
           row=INHERENT, kind='measured'),
-    _Need('key_lengths', lambda case: not (case.lengths or case.starts) or _flash_case(case),
-          "splash takes key lengths and starts only as a mask it cannot describe", row=INHERENT,
-          kind='measured'),
-    # Named, the tpu path takes the documents' mask on its pallas flash kernel (`_attention_kernel`).
-    _Need('aligned', lambda case: not case.aligned or _flash_case(case),
-          "splash aligns causality to the first key, not a cache call's last",
-          row='roadmap: splash over cache documents', kind='measured'),
-    _Need('softcap', lambda case: case.softcap is None or not _flash_case(case),
+    _Need('softcap', lambda case: case.softcap is None or case.splash_mask,
           "flash, which takes the call where splash's descriptor cannot, has no softcap", row=INHERENT),
     _Need('flash_fits', lambda case: not _flash_case(case) or _dense_fits(case),
           lambda case: f"flash adds the call's bias and mask as one [B, H, Q, K] array beside its gradient, "
@@ -376,8 +375,7 @@ TPU_SUPPORTS = (
         ('shards', lambda case: case.shards == 1,
          "an automatic sequence axis gathers the keys, and a pallas call would gather the queries back"),
         ('tiles', lambda case: _flash_case(case) or (
-            case.queries % SPLASH_LANES == 0 and case.keys % SPLASH_LANES == 0
-            and min(case.queries, case.keys) >= SPLASH_MIN_LENGTH and case.splash_mask),
+            min(case.queries, case.keys) >= SPLASH_MIN_LENGTH and case.splash_mask),
          "splash's blocking does not tile the lengths, or its descriptor cannot describe the mask"),
     )),
     _Need('dropout', lambda case: not case.dropout, "splash and flash take no probability dropout",
@@ -661,7 +659,7 @@ ATTENTION = Op[AttentionCase](Choice.ATTENTION, (
     FLASH,
     Kernel[AttentionCase]('triton', TRITON_SUPPORTS, reverse_only=True),
     CUDNN,
-    Kernel[AttentionCase]('tpu', TPU_SUPPORTS, reverse_only=True),
+    Kernel[AttentionCase]('tpu', TPU_SUPPORTS),
     XLA,
     BLOCKWISE,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),

@@ -1,21 +1,7 @@
-"""Certification's Mosaic GPU lowerings made by processes of their own beside this one (`shipped`).
-
-A cold step's certification lowers each launch's Mosaic GPU kernels in Python (Pallas's lowering to Mosaic
-GPU, its layout inference and its dialect lowering) on threads sharing one interpreter lock with its trace:
-57 s of a cold sm103 hybrid step's 171 s, which its trace waited 23 s on as it settled. A block certifying
-`STARTING` launches or more makes this process's lowering workers (`_Workers`, at most as many as its share
-of its host compiles programs at once and holds in memory, started as launches find none idle): processes
-started afresh, never forked (this process may hold CUDA), on the CPU (`JAX_PLATFORMS=cpu`, no GPU
-visible), each lowering the launches it is sent (`Recipe`: the launch, the GPU and placement it is
-certified at, the states its trace reads, and what its lowering reads of this process) over compile-only
-devices standing for that GPU (`Placement.mesh`), and sending back the lowerings JAX's provider was handed
-(`kept_lowerings.Made`), which this process's provider holds as it receives them
-(`kept_lowerings.received`): its certification of the launch then reads each (`awaited`), and compiles them
-here as before. A worker's lowering is read only under the full key this process asks it by
-(`kept_lowerings.Keyed`): one of another key costs a lowering here and is told with the parts the
-two keys differ in (`kept_lowerings.SHIPPED`), never read. A launch no worker can rebuild (a hook closing
-over a function of its own, which pickle carries by name only) is lowered here as before, and told
-(`tally`)."""
+"""Lower Triton kernels in CPU workers beside the caller's trace. Each worker reconstructs
+the launch's placement on compile-only devices, records the provider's artifacts and returns
+them to the parent. The parent accepts a lowering only under its own full request key.
+"""
 
 import atexit
 import collections
@@ -46,7 +32,6 @@ from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
     import tokamax
-    from jax.experimental.mosaic.gpu.lowering_inputs import LoweringInputs
 
     from dew.nn.kernels.targets import GpuTarget
 
@@ -57,7 +42,7 @@ STARTING = 4
 here (a unit's single launch and its gradient), where a worker's start, its imports of JAX and Dew (about
 2 s), costs about what lowering two or three of them here does."""
 
-_EVENTS = "/dew/mosaic_gpu/workers/"
+_EVENTS = "/dew/triton/workers/"
 """The prefix of the events this module records in JAX's monitoring, each a count `tally` holds too: `shipped`
 (a launch sent to a worker), `unshipped` (one no worker can rebuild, lowered here), `lowered` (a lowering a
 worker made, received), `read` (one it read, made before or kept by another process), `unkeyed` (one it keyed
@@ -155,7 +140,7 @@ class _Array:
     """An array operand of a launch as its recipe carries it, by its shape, its dtype's name, its manual
     axis type in its call's map (the axes it varies over, reduced or unreduced along), whether its type is
     `weak` and whether it is settled (`derivatives.settled`): a lowering reads no traced operand's
-    values (`tuning.KernelOp.lowering`), but a kernel's name reads each of these (`tuning.lowered_once`)."""
+    values (`tuning.KernelOp.lowering`)."""
 
     shape: tuple[int, ...]
     dtype: str
@@ -182,20 +167,17 @@ class Recipe:
     `_Array` states it, a host constant itself), its config and mode, the GPU it is certified for and where
     (`Placement`), the states its trace reads (`_cache.trace_states`, each JAX setting by name and each of
     Dew's contexts by its place, Flax's logical axis rules, and each context variable of `_PACKAGES` by its
-    module and name, each value pickled apart, so one no pickle carries is left out alone), what its lowering
-    reads of this process (`lowering_inputs`, but the mesh, its worker's own), and the directory this process
+    module and name, each value pickled apart), and the directory this process
     keeps lowerings in, which the worker reads (None where it keeps none)."""
 
     op: "tokamax.Op"
     arguments: dict
     config: Hashable
-    reverse: bool
     target: "GpuTarget"
     placement: Placement
     states: tuple[tuple[str, str | int, bytes], ...]
     variables: tuple[tuple[str, str, bytes], ...]
     axes: Sequence
-    inputs: dict | None
     directory: str | None
 
 
@@ -209,13 +191,11 @@ class _Taken:
     op: "tokamax.Op"
     arguments: "tokamax.BoundArguments"
     config: Hashable
-    reverse: bool
     target: "GpuTarget"
     placement: Certifying
     states: tuple
     context: contextvars.Context
     axes: Sequence
-    inputs: "LoweringInputs | None"
     settled: tuple[int, ...] = ()
 
 
@@ -264,7 +244,7 @@ def tally() -> dict[str, int]:
         return dict(_TALLY)
 
 
-def shipped(op, arguments, config: Hashable, reverse: bool, target,
+def shipped(op, arguments, config: Hashable, target,
             placement: Certifying, asked: int) -> Future | None:
     """Send the launch certification asks for (`report.certified`), of the `arguments` this process lowers it
     of, to this process's lowering workers, the `asked`th of its block, started here at a block's
@@ -272,16 +252,14 @@ def shipped(op, arguments, config: Hashable, reverse: bool, target,
     lowers it (`awaited`); None where it is lowered here alone (a block's first launches, before any worker
     started; a process whose every worker ended)."""
     from flax import linen as nn
-    from jax._src.pallas.mosaic_gpu import lowering
 
     from dew.nn import derivatives
 
     workers = _workers(asked)
     if workers is None:
         return None
-    taken = _Taken(op, arguments, config, reverse, target, placement, _cache.trace_states(),
+    taken = _Taken(op, arguments, config, target, placement, _cache.trace_states(),
                    contextvars.copy_context(), nn.get_logical_axis_rules(),
-                   lowering.lowering_inputs(placement[0]),
                    derivatives.settled_places(jax.tree.leaves(dict(arguments.arguments))))
     future: Future = Future()
     future.set_running_or_notify_cancel()
@@ -391,7 +369,7 @@ class _Workers:
                     lowered = _sent(held, taken)
                 except _isolated.IsolatedFailure as ended:
                     _told("failed")
-                    _log.warning("a Mosaic GPU lowering worker ended: %s", str(ended))
+                    _log.warning("a Triton lowering worker ended: %s", str(ended))
                     future.set_exception(NotLowered(f"its worker ended: {ended}"))
                     lost, held = held, None
                     lost.__exit__(RuntimeError, None, None)
@@ -496,7 +474,7 @@ def _started() -> _isolated.Isolated | None:
     try:
         return _isolated.Isolated(_ON_THE_CPU)
     except OSError as failed:
-        _log.warning("a Mosaic GPU lowering worker cannot start: %s", str(failed))
+        _log.warning("a Triton lowering worker cannot start: %s", str(failed))
         return None
 
 
@@ -525,11 +503,11 @@ def _sent(worker: _isolated.Isolated, taken: _Taken) -> Lowered:
         _TALLY["peak"] = max(_TALLY["peak"], lowered.peak)
     if lowered.unkeyed:
         _told("unkeyed", len(lowered.unkeyed))
-        _log.warning("a Mosaic GPU lowering worker keyed none of %s, lowered here; its keying logged:\n%s",
+        _log.warning("a Triton lowering worker keyed none of %s, lowered here; its keying logged:\n%s",
                      lowered.unkeyed, "\n".join(lowered.notes))
     if lowered.error is not None:
         _told("failed")
-        _log.warning("a Mosaic GPU lowering worker raised lowering a %s launch, lowered here:\n%s",
+        _log.warning("a Triton lowering worker raised lowering a %s launch, lowered here:\n%s",
                      type(taken.op).__name__, lowered.error)
         raise NotLowered(lowered.error)
     return lowered
@@ -558,16 +536,13 @@ def _recipe(taken: _Taken) -> Recipe:
     for variable, value in taken.context.items():
         if variable not in _cache.UNTRACED and (named := names.get(variable)) is not None:
             _kept(variables, named, value, placed)
-    inputs = None if taken.inputs is None else {
-        field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
-        if field.name != "mesh"}
     # A host constant (a call's stated group sizes) ships as itself, which no array's type states.
     leaves, structure = jax.tree.flatten(dict(taken.arguments.arguments))
     arguments = jax.tree.unflatten(structure, [
         _Array.of(leaf, settled=place in taken.settled) if tuning.traced_operand(leaf) else leaf
         for place, leaf in enumerate(leaves)])
-    return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
-                  tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
+    return Recipe(taken.op, arguments, taken.config, taken.target, placement, tuple(states),
+                  tuple(variables), taken.axes, kept_lowerings.installed_directory())
 
 
 class _Unpicklable(Exception):
@@ -687,11 +662,9 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             stack.enter_context(generation.assumed(recipe.target) if restored is None
                                 else generation.as_target(recipe.target))
             stack.enter_context(derivatives.settled(*settled))
-            report.lowered_launch(recipe.op, arguments, recipe.config, placed, recipe.reverse,
-                                  _facts(recipe.inputs, mesh))
+            report.lowered_launch(recipe.op, arguments, recipe.config, placed)
 
     noted = _Noted()
-    # Held past the trace's install of this process's own store at its first kernel (`mosaic.kernel`).
     with noted.held(), kept_lowerings.holding(provider):
         contextvars.copy_context().run(lower)
     return Lowered(tuple(provider.made), provider.read, time.perf_counter() - began,
@@ -732,24 +705,6 @@ class _Noted(logging.Handler):
 
 
 _NOTES = 40
-
-
-@contextlib.contextmanager
-def _facts(inputs: dict | None, mesh: jax.sharding.Mesh) -> Iterator[None]:
-    """Within the block, a lowering reads its parent's facts (`Recipe.inputs`) of its process: past its trace,
-    which reads none of them and keys its kernels as its parent's does. Its shared memory's bound as the
-    request's key reads it too (`lowering.lowering_inputs` reads Mosaic GPU's bound, not `using`'s). Its
-    inputs no price states (`_cache.outside_pricing`): a request's key reads them as their own parts, and a
-    kernel named within them was keyed none."""
-    from jax.experimental.mosaic.gpu import core as mgpu_core, lowering_inputs
-
-    if inputs is None:
-        yield
-        return
-    _cache.outside_pricing(lowering_inputs._current)
-    with (lowering_inputs.using(lowering_inputs.LoweringInputs(**inputs, mesh=mesh)),
-          mgpu_core.artificial_shared_memory_limit(inputs["smem_size_bound"])):
-        yield
 
 
 def _unplaced(value, devices: dict):

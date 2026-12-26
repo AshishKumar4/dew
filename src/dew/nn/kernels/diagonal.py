@@ -39,10 +39,9 @@ DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16
 
 
 @dataclasses.dataclass(frozen=True)
-class DiagonalCase:
-    """A diagonal recurrence's call as its selector reads it (`DIAGONAL_SCAN`): whether its operands vary over
-    a mesh's manual axes, `x`'s shape `[B, T, C]` and dtype, `g`'s dtype, the channels a log decay serves
-    (`group`), and whether it packs documents."""
+class ChannelCase:
+    """A diagonal recurrence or normalized walk. The two token tensors are the writes and log decays
+    (a decay per `group` channels), or WKV4's keys and values, one of each per channel."""
 
     varying: bool
     shape: tuple[int, ...]
@@ -50,50 +49,62 @@ class DiagonalCase:
     gate_dtype: np.dtype
     group: int
     starts: bool
+    wkv4: bool = False
 
-    def walk(self, sm: str) -> tuple | None:
-        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_declined`, `diagonal_span`) on
-        `sm`'s device of the target's multiprocessors (`rows_dispatch.target_facts`), None where a dtype is
-        none Rime's walk reads."""
-        tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
-        if None in tags or len(self.shape) != 3 or 0 in self.shape:
+    def walk(self, sm: str) -> _rime_rows.ChannelWalk | None:
+        """The channel walk for this shard on the target device."""
+        io, gate = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
+        if io is None or gate is None or len(self.shape) != 3 or 0 in self.shape:
             return None
-        return (sm, _rime_rows.target_facts()[0], *self.shape, *tags, self.group, self.starts)
+        return _rime_rows.ChannelWalk(sm=sm, multiprocessors=_rime_rows.target_facts()[0], shape=self.shape,
+                                      io_dtype=io, gate_dtype=gate, group=self.group, starts=self.starts,
+                                      wkv4=self.wkv4)
 
 
-SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
+SUPPORTS: tuple[Requirement[ChannelCase], ...] = (
     _varying(),
     Requirement('dtype', lambda case: case.dtype in DTYPES and case.gate_dtype in DTYPES,
-                lambda case: f"{case.dtype} writes and {case.gate_dtype} gates; the walk takes 16-bit and "
+                lambda case: f"{case.dtype} and {case.gate_dtype} operands; the walk takes 16-bit and "
                              "fp32 ones", row=INHERENT),
 )
 """What Rime's walk needs of a call: operands in dtypes it reads, walked a shard of rows at a time on a mesh
-(`manual_map`); its planner admits the rest on the device's target (`RIME_DIAGONAL`)."""
+(`manual_map`). The planner admits the rest on the device's target."""
 
 
-def _rime_diagonal_declined(case: DiagonalCase, sm: str) -> str | None:
-    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_declined`, its planner's
+def _declined(case: ChannelCase, sm: str) -> str | None:
+    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.ChannelWalk.declined`, its planner's
     reason); None where it takes it."""
     walk = case.walk(sm)
     if walk is None:
-        return f"the walk reads no {case.shape} rows of {case.dtype} writes and {case.gate_dtype} gates"
-    return _rime_rows.diagonal_declined(*walk)
+        return f"the walk reads no {case.shape} rows of {case.dtype} and {case.gate_dtype} operands"
+    return walk.declined()
 
 
-RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_declined, "diagonal scan")
+def channel_op(choice: Choice) -> Op[ChannelCase]:
+    """Choose a native channel walk where both directions fit on the target."""
+    walk = _rime_rows.rime_kernel(SUPPORTS, _declined, choice.value)
+    return Op(choice, (walk, Kernel('xla', (), generic=True, portable=True)))
 
-DIAGONAL_SCAN: Op[DiagonalCase] = Op(
-    Choice.DIAGONAL_SCAN, (RIME_DIAGONAL, Kernel('xla', (), generic=True, portable=True)))
+DIAGONAL_SCAN = channel_op(Choice.DIAGONAL_SCAN)
 
 
-def _case(x, g, *operands, starts=None) -> DiagonalCase:
-    return DiagonalCase(bool(varying(x, g, *operands)), x.shape, jnp.dtype(x.dtype),
-                        jnp.dtype(g.dtype), x.shape[-1] // g.shape[-1], starts is not None)
+def channel_case(x, g, *operands, starts=None, wkv4=False) -> ChannelCase:
+    """The call before selection or a shard's own call after partitioning."""
+    return ChannelCase(bool(varying(x, g, *operands)), x.shape, jnp.dtype(x.dtype),
+                       jnp.dtype(g.dtype), x.shape[-1] // g.shape[-1], starts is not None, wkv4)
 
 
 def diagonal_kernel(x, g, *operands, starts=None) -> str:
     """The kernel `DIAGONAL_SCAN` gives a call of `x` and `g` (`operands` the rest it reads)."""
-    return select(DIAGONAL_SCAN, _case(x, g, *operands, starts=starts)).kernel
+    return select(DIAGONAL_SCAN, channel_case(x, g, *operands, starts=starts)).kernel
+
+
+def checkpoint_stride(case: ChannelCase) -> int:
+    """Number of tokens between checkpoints on this shard of an admitted walk."""
+    sm = _rime_rows.target_sm()
+    walk = None if sm is None else case.walk(sm)
+    assert walk is not None, "a native walk requires a target and a plan for this shard"
+    return walk.span()
 
 
 def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None):
@@ -112,12 +123,9 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         return x, jnp.zeros((x.shape[0], x.shape[-1]), wide) if state is None else state.astype(wide)
 
     def walked(x, g, state, *given):
-        # A shard's rows whole, its walk's span planned at their shape (`rows_dispatch.diagonal_span`).
+        # A shard's rows whole, its walk's span planned at their shape (`rows_dispatch.ChannelWalk.span`).
         starts = jnp.asarray(given[0], jnp.int32) if given else None
-        sm = _rime_rows.target_sm()
-        walk = None if sm is None else _case(x, g, starts=starts).walk(sm)
-        assert walk is not None, "Rime's walk runs where its planner admitted the call (`RIME_DIAGONAL`)"
-        return _rime_scan(x, g, state, starts, _rime_rows.diagonal_span(*walk))
+        return _rime_scan(x, g, state, starts, checkpoint_stride(channel_case(x, g, starts=starts)))
 
     def run(kernel, x, g, state, starts):
         if kernel != 'rime':
@@ -140,7 +148,7 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
     """`diagonal_scan` on Rime's walk, its reverse Rime's backward walk (`rime.diagonal_scan_bwd`) from the
     forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
     `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
-    (`rows_dispatch.diagonal_span`). The walk sums each decay's gradient over its group's channels."""
+    (`rows_dispatch.ChannelWalk.span`). The walk sums each decay's gradient over its group's channels."""
 
     def value(x, g, state, starts):
         return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])

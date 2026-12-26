@@ -41,11 +41,11 @@ class Kernels:
                        'rime', 'tpu', 'triton', 'xla'] | None = None
     blockwise_fp8: Literal['rime', 'rime_sums', 'xla'] | None = None
     decode: Literal['cudnn', 'reference', 'rime', 'xla'] | None = None
-    delta_decode: Literal['fused', 'rime', 'step', 'xla'] | None = None
+    delta_decode: Literal['fused', 'rime', 'xla'] | None = None
     delta_gates: Literal['apart', 'joined'] | None = None
     diagonal_scan: Literal['rime', 'xla'] | None = None
     gate_up: Literal['apart', 'joined'] | None = None
-    gated_delta_rule: Literal['fla', 'mosaic_gpu', 'rime', 'tpu', 'xla'] | None = None
+    gated_delta_rule: Literal['fla', 'rime', 'tpu', 'xla'] | None = None
     gated_mlp: Literal['apart', 'fused', 'wide'] | None = None
     # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
     gated_read: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
@@ -72,14 +72,14 @@ class Kernels:
     routed_sum: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     router: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selected_bits: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
+    selective_scan: Literal['rime', 'xla'] | None = None
     short_conv: Literal['rime', 'xla'] | None = None
     sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['rime', 'xla'] | None = None
-    ssd: Literal['mosaic_gpu', 'pallas', 'rime', 'tpu', 'xla'] | None = None
+    ssd: Literal['pallas', 'rime', 'tpu', 'xla'] | None = None
     swiglu: Literal['rime', 'xla'] | None = None
     top_k: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    wkv4: Literal['mosaic_gpu', 'xla'] | None = None
+    wkv4: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     # End of the kernel choices.
 
     def named(self) -> dict[str, str]:

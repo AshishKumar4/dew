@@ -10,16 +10,12 @@ from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 from test_recurrence_chunk import (
     ADDITIVE,
     CHUNK,
-    FORKED_TEMPLATE_FORMS,
     HOOKS,
     chunk_on,
     entered_draw,
     entering_documents,
-    the_templates_forked_documents_are_as_exact_as_each_alone,
     transitioned,
 )
-
-FORMS = dict(FORKED_TEMPLATE_FORMS)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
@@ -62,20 +58,3 @@ def test_a_forked_call_on_an_explicit_row_axis_is_the_call_whole(hooks):
         (outputs, gradients), pushed = jax.eval_shape(split, *drawn(0))
     for placed in (*outputs, gradients.value, *pushed):
         assert jax.typeof(placed).sharding.spec[0] == 'data'
-
-
-@pytest.mark.parametrize(('hooks', 'added'), [
-    pytest.param(FORMS['gated-delta'], False, id='gated-delta',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
-    pytest.param(FORMS['mamba2-ssd'], False, id='mamba2-ssd',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
-    pytest.param(FORMS['kimi-delta'], True, id='kimi-delta-adding-a-slot',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=2)),
-    pytest.param(FORMS['turned'], True, id='turned-adding-a-slot',
-                 marks=pytest.mark.check1_shards(seeds=8, per_task=4)),
-])
-def test_the_templates_forked_documents_are_as_exact_as_each_alone_interpreted(hooks, added):
-    """`the_templates_forked_documents_are_as_exact_as_each_alone` on each form; where `added`, each row's
-    last document adding a second table slot (`ADDS`), whose two slots both take its entering memory's
-    gradient through a load rotation, its earlier documents adding none, as a call adding none takes them."""
-    the_templates_forked_documents_are_as_exact_as_each_alone(hooks, added=added)

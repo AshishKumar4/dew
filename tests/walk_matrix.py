@@ -1,5 +1,4 @@
-"""The channel walks' check-1 matrix (tests/kernel_matrix.py): the recurrence template's walks
-(`templates.recurrence.walks`, RWKV4's) and Rime's diagonal one on par with their ops' portable math.
+"""Rime's diagonal and normalized channel walks held to their portable math (check 1).
 
 Its cells run generation.CHOICES' `diagonal_scan` and `wkv4`, each op's kernel named (`generation.chosen`):
 HGRN's diagonal scan (`kernels.diagonal.diagonal_scan`) and RWKV4's WKV (`kernels.rwkv4.wkv4`), over 16-bit or
@@ -28,13 +27,13 @@ CHOICES = frozenset(OPS)
 KERNELS = {choice: frozenset(kernel.name for kernel in op.kernels if not kernel.generic)
            for choice, op in OPS.items()}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: Rime's diagonal walk, the recurrence template's WKV walk."""
+one each is held to."""
 
 KERNEL = {choice: kernel for choice, (kernel,) in KERNELS.items()}
 """The kernel each op's cells hold to the portable math, its selector's one walk."""
 
 LENGTH = 300
-"""A cell's tokens: several spans a row at every generation's facts (`walks.walk`)."""
+"""A cell's tokens: several spans a row at every generation's facts."""
 
 SEEDS = 8
 """A cell's declared draws against the portable math (check 1)."""
@@ -44,7 +43,7 @@ ROWS = 2
 """A draw's rows."""
 
 WIDE = 128
-"""An RWKV4 draw's channels: a warpgroup's, a channel a thread (`templates.recurrence.wkv4`)."""
+"""An RWKV4 draw's channels: a warpgroup's, a channel a thread."""
 
 CHANNELS = 256
 """An HGRN draw's channels."""

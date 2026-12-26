@@ -41,7 +41,7 @@ _PROBE_REPEATS = 3
 ORACLE_LOG_SIGMA = 0.05
 """Default log-standard-deviation (~5% MAPE) assigned to `nvgpu-lean` timed-mode cycle readings."""
 
-_ORACLE_CUSTOM_CALLS = ("mosaic_gpu", "mosaic_gpu_v2", "__gpu$xla.gpu.triton", "__rime$kernel", "rime_ffi")
+_ORACLE_CUSTOM_CALLS = ("__gpu$xla.gpu.triton", "__rime$kernel", "rime_ffi")
 """Pallas/Rime custom-call targets allowed through `jax.export` when serializing off-GPU finalists."""
 
 
@@ -355,8 +355,6 @@ def _export_candidate(
                 )
             )
             if generation.capability(resolved.generation) is not None and resolved.shared_limit is not None:
-                from jax.experimental.mosaic.gpu import core as mgpu_core
-
                 mesh = generation.gpu_mesh(jax.sharding.AbstractMesh((1,), ("launch",)), resolved)
                 sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
                 placed_specs = tuple(
@@ -377,7 +375,6 @@ def _export_candidate(
                     )
                     stack.enter_context(generation.assumed(resolved, portable=portable))
                 stack.enter_context(jax.sharding.use_abstract_mesh(mesh))
-                stack.enter_context(mgpu_core.artificial_shared_memory_limit(resolved.shared_limit))
         exported = jax.export.export(
             options.owned_program(timed)._jitted(),
             platforms=export_platforms,

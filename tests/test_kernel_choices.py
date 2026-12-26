@@ -37,12 +37,13 @@ def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_h
     scope) holds that choice and its kernel's name alone, what it reads: an identity states it (a marked
     span's key, `dew._stated`) whatever the op's declared cells hold, one no statement holds among them, where
     it walked every cell at each span (the grouped GEMM's 0.26 s a span: 29 of a ternary product's 53 s, and
-    143 of a wide MLP contract's 167 s). The selective scan's selector is one that declares cells."""
+    143 of a wide MLP contract's 167 s). The selective scan's selector, given cells declaring its portable
+    kernel on an H100, one keyed by a kind no statement holds."""
     from dew._stated import stated
     from dew.nn.kernels.recurrence_selective import SELECTIVE
 
-    (scope, _), cell = next(iter(SELECTIVE.declared.items()))
-    op = dataclasses.replace(SELECTIVE, declared={**SELECTIVE.declared, (scope, object()): cell})
+    cell = (SELECTIVE.kernels[-1], "a receipt")
+    op = dataclasses.replace(SELECTIVE, declared={("sm90", "forward"): cell, ("sm90", object()): cell})
 
     def doubled(x):
         return 2 * x

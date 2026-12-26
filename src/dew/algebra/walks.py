@@ -8,9 +8,7 @@ entry."""
 from __future__ import annotations
 
 import collections
-import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -38,18 +36,6 @@ def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
     if batch != ((), ()) or len(left) != 1 or ranks != (2, 2):
         return None
     return left[0] == 0, right[0] == 1
-
-
-class Operand[T](NamedTuple):
-    """A leaf's value given by its type and the call that acquires it (`load`), which an evaluation calls
-    where a form first reads the leaf (`evaluator`): a mainloop's operand whose acquisition waits on its
-    pipeline (a Mosaic step's value slot, its partner's turn) is acquired after what the form computes
-    before it (a step's weights). `T` the value as the mainloop's products take it: an array, a tile in
-    memory, or an fp32 tile's parts."""
-
-    shape: tuple[int, ...]
-    dtype: object
-    load: Callable[[], T]
 
 
 def _scaled(operand: terms.Term, value: Callable[[terms.Term], jax.Array]) -> tuple:
@@ -94,8 +80,6 @@ def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, j
             inputs = [literal if term is None else value(picked.get(terms.key(term), term))
                       for term, literal in zip(opaque.inputs, opaque.literals, strict=True)]
             given.update(zip(opaque.outputs, bound(opaque.equation, inputs), strict=True))
-        if isinstance(given[index], Operand):
-            given[index] = given[index].load()
         return given[index]
 
     def unbroadcast(term: terms.Term) -> tuple[jax.Array, tuple[int, ...]]:
@@ -147,27 +131,17 @@ def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, j
             made = jnp.broadcast_to(quotient(numerator, denominator),
                                     jnp.broadcast_shapes(jnp.shape(numerator), broadcast))
         else:
-            # Every leaf is read above.
-            made = value_of(term, value, region, ())
+            made = value_of(term, value, region)
         values[key] = made
         return made
 
     return value
 
 
-def evaluated(region: terms.Region, form: terms.Term, leaves: Sequence,
-              known: Mapping[Hashable, jax.Array]) -> jax.Array:
-    """A form's value (`evaluator`'s)."""
-    return evaluator(region, leaves, known)(form)
-
-
-def value_of(term: Term, value: Callable[[Term], jax.Array], region_: terms.Region,
-             leaves: Sequence) -> jax.Array:
+def value_of(term: Term, value: Callable[[Term], jax.Array], region_: terms.Region) -> jax.Array:
     """One term's value, its operands' from `value`, each equation of several operands bound over them aligned
     as the lax function it came from aligns them (`jax_core.auto_insert_reshard`): a literal or a constant
     beside a value a checked `shard_map`'s manual axes vary varies as it does."""
-    if (args := terms.args_of(term, Term.leaf)) is not None:
-        return leaves[terms.integer(args[0])]
     if (args := terms.args_of(term, Term.literal)) is not None:
         return region_.literals[terms.integer(args[0])]
 
@@ -175,8 +149,6 @@ def value_of(term: Term, value: Callable[[Term], jax.Array], region_: terms.Regi
         primitive, given = region_.params[terms.integer(index)]
         return primitive.bind(*jax_core.auto_insert_reshard(value(left), value(right)), **given)
 
-    if (args := terms.args_of(term, Term.dot)) is not None:
-        return bound(args[0], args[1], args[2])
     for constructor in (Term.binary, Term.compare):
         if (args := terms.args_of(term, constructor)) is not None:
             # An operation's name stands between its two operands.
@@ -237,12 +209,13 @@ def _parts_of(value: Callable, accumulated, added) -> Accumulated | Added | None
     return None
 
 
-def _identity(reduction: Term, dtype) -> float:
-    """A walked reduction's empty value, its monoid's identity: a sum's zero; a maximum's -inf (its dtype's
-    least value where it has no infinity). A correction never reads it unshifted (`least`)."""
-    if derivation._role(reduction) != "max":
-        return 0.0
-    return -math.inf if jnp.issubdtype(dtype, jnp.floating) else float(jnp.iinfo(dtype).min)
+def _initial(region: terms.Region, reduction: Term, floor: float | None) -> jax.Array:
+    """Initialize the carried value at the type of the traced reduction, without tracing its inputs again."""
+    dtype, shape = region.dtypes[terms.key(reduction)], region.shape(reduction)
+    if floor is None and derivation._role(reduction) == "max":
+        # A reduction over no rows gives JAX's identity, including boolean and finite-only dtypes.
+        return jax.lax.reduce_max(jnp.empty((0, *shape), dtype), axes=(0,))
+    return jnp.full(shape, 0 if floor is None else floor, dtype)
 
 
 def _numerics(declaration: derivation.Reduction) -> dict:
@@ -315,14 +288,8 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
 
     def init(shapes):
         made = forms(shapes)
-        avals = [jax.ShapeDtypeStruct(*shapes[name]) for name in names]
-        slot_terms, slot_floors = made.reductions, made.floors
-        typed = jax.eval_shape(lambda *values: tuple(evaluated(made.region, reduction,
-                                                               [*made.consts, *values], {})
-                                                     for reduction in slot_terms), *avals)
-        return tuple(jnp.full(aval.shape, _identity(reduction, aval.dtype) if floor is None else floor,
-                              aval.dtype)
-                     for reduction, aval, floor in zip(slot_terms, typed, slot_floors, strict=True))
+        return tuple(_initial(made.region, term, floor)
+                     for term, floor in zip(made.reductions, made.floors, strict=True))
 
     def carried(made: derivation._Forms, *states) -> dict:
         return {terms.key(Term.state(index, side)): state[index]

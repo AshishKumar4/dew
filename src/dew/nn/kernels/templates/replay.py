@@ -126,18 +126,15 @@ def typed_map(run, avals: Sequence, mesh: jax.sharding.Mesh, manual: frozenset, 
     return TypedMap(program, arguments, mesh, checked)
 
 
-def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages.Lowered:
+def replayed(closed, placed: Certifying, name: str) -> jax.stages.Lowered:
     """A captured launch (`capture`) lowered alone where its call was taken (`placed`: on its mesh, JAX's
     concrete one only where its call's trace held it so, checking variance as its call's map recorded it),
     inside a shard_map of the manual axes its program typed it over, each operand of its type there
-    (`typed_map`), as a gradient-free call runs it or, `reverse`, as reverse mode does on a device's own
-    values (`report.reversed_run`), as a worker's certification builds it (`report.lowered_launch`), named
-    `name`."""
+    (`typed_map`), as the worker builds it (`report.lowered_launch`)."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
 
     from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.templates import report
     from dew.nn.programs import meshless
 
     # Its constants (a hook's closed-over operand) its arguments, a closed program of none (`type(closed)`).
@@ -147,12 +144,11 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
     manual = frozenset(axis for aval in _avals(closed) if getattr(aval, "sharding", None) is not None
                        for axis in aval.sharding.mesh.manual_axes)
 
-    run = report.reversed_run(launch) if reverse else launch
     if manual:
-        typed = typed_map(run, operands, mesh, manual, placed.checked)
+        typed = typed_map(launch, operands, mesh, manual, placed.checked)
         program, specs = typed.program, typed.arguments
     else:
-        program = run
+        program = launch
         specs = [jax.ShapeDtypeStruct(
             aval.shape, aval.dtype, weak_type=aval.weak_type, sharding=NamedSharding(
                 mesh, PartitionSpec() if getattr(aval, "sharding", None) is None else aval.sharding.spec))

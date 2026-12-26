@@ -71,6 +71,7 @@ class Statics(NamedTuple):
     fp32 products, `composites.attention_surface`'s), forward, delta and backward alike."""
 
     mask: str
+    window_size: int
     scale: float
     softcap: float | None
     fill: float | None
@@ -121,41 +122,39 @@ class Parts(NamedTuple):
         return statics.prologue._replace(norm=norm, angles=self.angles[0])
 
     def rotary(self, statics: Statics) -> composites.Rotary | None:
-        """The rotations the backward takes the queries' and keys' gradients back through: each side's where
-        its rotation is its prologue's last step, None where neither's is."""
+        """Rime's backward has one rotary layout. Keys need it there. A query's last rotation
+        can share its pairing, span, table rows and width. The rest stays in `_query_pulled`."""
+        query, key = self.angles
         prologue = statics.prologue
-        queries = (prologue is not None and self.angles[0] is not None
-                   and (not statics.queries_normed or prologue.order == "norm_rope"))
-        if prologue is not None:
-            rope, span = prologue.rope, prologue.span
-        elif statics.key_rope is not None:
-            rope, span = statics.key_rope
-        else:
-            return None
-        keys = statics.key_rope is not None
-        if not (queries or keys):
-            return None
-        return composites.Rotary(self.angles[0] if queries else None, self.angles[1] if keys else None, rope,
-                                 span)
+        if (query is not None and prologue is not None
+                and (not statics.queries_normed or prologue.order == "norm_rope")):
+            geometry = (prologue.rope, prologue.span)
+            # Tables [batch or 1, sequence, pairs] may differ only in sequence length.
+            if key is None or (geometry == statics.key_rope and query[0].shape[::2] == key[0].shape[::2]):
+                return composites.Rotary(query, key, *geometry)
+        return None if statics.key_rope is None else composites.Rotary(None, key, *statics.key_rope)
 
     def gate(self, statics: Statics, values: jax.Array | None) -> composites.Gate | None:
         """The call's output gate over its `values`, None without one."""
         return None if statics.gate is None or values is None else composites.Gate(values, *statics.gate)
 
 
-def rime_spans(spans: KeySpans) -> tuple[str, composites.Spans | None]:
-    """A call's visibility as Rime's static mask and its spans: causality alone the static mask's, every
-    other narrowing each query's key runs (int32 `[B, Q]` or `[B, Q, R]`), document ids and packed key
-    bits."""
+def rime_spans(spans: KeySpans) -> tuple[str, int, composites.Spans | None]:
+    """Preserve static tile bounds even when IDs or per-query intervals narrow them further."""
+    left, right = spans.reached
+    if spans.form == "sliding_window":
+        return spans.form, left + 1, None
     if spans.form != "spans":
-        return spans.form, None
+        return spans.form, 0, None
+    mask = "full" if right != 0 else "causal" if left < 0 else "sliding_window"
     held = spans.per_query()
 
     def words(each: jax.Array | None) -> jax.Array | None:
         return None if each is None else each.astype(jnp.int32)
 
-    return "full", composites.Spans(held.start.astype(jnp.int32), held.end.astype(jnp.int32),
-                                    words(held.query_ids), words(held.key_ids), words(held.bits))
+    return mask, left + 1 if mask == "sliding_window" else 0, composites.Spans(
+        held.start.astype(jnp.int32), held.end.astype(jnp.int32),
+        words(held.query_ids), words(held.key_ids), words(held.bits))
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: KeySpans, *,
@@ -177,8 +176,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     caller rounds the output to the queries' dtype
     as it returns it, nothing between (`dew.nn.attention.rime_attention`'s cast), so its cotangent reaches the
     launch in that dtype, which a 16-bit call's launches take."""
-    mask, held = rime_spans(spans)
-    statics = Statics(mask, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
+    mask, window, held = rime_spans(spans)
+    statics = Statics(mask, window, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
                       None if bias is None else bias.form, value_dim, spans.excluded,
                       None if dropout is None else float(dropout.rate),
                       None if gate is None else (gate.activation, float(gate.scale)),
@@ -223,7 +222,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
     prologue = parts.prologue(statics, norm)
     with (composites.meaning() if statics.meaning else contextlib.nullcontext()):
         found = composites.attention_surface(
-            query, key, value, scale=statics.scale, mask=statics.mask, softcap=statics.softcap,
+            query, key, value, scale=statics.scale, mask=statics.mask, window_size=statics.window_size,
+            softcap=statics.softcap,
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
@@ -290,7 +290,7 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     output, or with sinks or dropout from its keys' weights (`attention_surface_delta`, a natural
     log-sum-exp's cotangent among its terms, a gate's cotangent and gradient beside it), then its backward
     from the base-2 log-sum-exp and that's tail and that `D`, the
-    queries' and keys' gradients rotated back in it where rotation is their last step (`Parts.rotary`); the
+    keys and any compatible queries rotated back in it (`Parts.rotary`); the
     queries' then pulled back through the rest of their prologue (`_query_pulled`), and a sink's gradient
     formed from the rows' statistics and `D` (`initial_gradients`) at the cotangent through the gate."""
     query, prologued, keys, value, gate, terms, sinks, norm, parts, ungated, lse2, tail = residuals
@@ -302,7 +302,8 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # one, so Rime's plan admits its reverse only where its launches take an f32 dO.
     if statics.gate is None and statics.rounded:
         dout = dout.astype(prologued.dtype)
-    given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
+    given = {"scale": statics.scale, "mask": statics.mask, "window_size": statics.window_size,
+             "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
              "accurate": statics.accurate, "precision": statics.precision, "reads": statics.reads,

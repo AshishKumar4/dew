@@ -24,7 +24,7 @@ from dew.config.diffusion import DEFAULT_MODEL_CONFIG, DiffusionRunConfig
 from dew.data import presets
 from dew.data.sources.tokens import TokenFiles
 from dew.decision import Decide
-from dew.decision.config import DecisionRunConfig
+from dew.decision.config import DecisionRunConfig, RowBudgets
 from dew.inference import TextToImage
 from dew.inference.tasks import SavedRun
 from dew.interop.pretrained import Pretrained, load_diffusion_source
@@ -101,9 +101,22 @@ def native_release_run(tmp_path_factory):
     decoder = Path(__file__).parent / "fixtures" / "hf" / "qwen38-moe-tiny"
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("XDG_CACHE_HOME", str(root / "cache"))
-        first = dataclasses.replace(decision(root, drawn=False), pretrained=str(decoder))
+        # A ticket and all three options fit in one short row. The step-specific calibration test
+        # below fits temperatures, which neither native-release round trip uses.
+        first = dataclasses.replace(decision(root, drawn=False), pretrained=str(decoder),
+                                    rows=RowBudgets(max_len=256), validation=None, calibrate=False)
         state, _ = trained(first, root, "first", trainer={"checkpoint_final": True})
     return root, first, root / "runs" / "first", state
+
+
+def continue_native(run, root, source, state):
+    """Read the native weights once. Check the start of the very run that takes the next step."""
+    trainer = dataclasses.replace(DecisionRunConfig.load(str(source)).trainer, name="second",
+                                  checkpoint_dir=str(root / "runs"))
+    prepared = dataclasses.replace(run, trainer=trainer).prepare()
+    leaves_alike(prepared.objective.init(jax.random.key(0))["params"], state.variables["params"])
+    second = prepared.train("second")
+    assert int(second.step) == 1
 
 
 @pytest.mark.shared_setup("native_release_run")
@@ -128,9 +141,7 @@ def test_a_decision_run_whose_head_holds_no_backbone_of_its_family_exports_as_it
     shapes = Pretrained.load(str(source), weights=False)
     assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(shapes.variables))
     run = DecisionRunConfig.cli(["--pretrained", str(source), "--source.step", "latest"], default=first)
-    leaves_alike(started(run)["params"], state.variables["params"])
-    second, _ = trained(run, root, "second", trainer={"checkpoint_final": True})
-    assert int(second.step) == 1
+    continue_native(run, root, source, state)
     recorded = DecisionRunConfig.load(str(root / "runs" / "second"))
     assert recorded.pretrained == str(source) and recorded.source.step == SavedRun.pinned(str(source)).step
     team = Choice("Which team?", {"billing": "payments", "technical": "outages", "sales": "pricing"})
@@ -464,9 +475,7 @@ def test_a_decision_run_of_a_decoder_subclass_continues_from_its_native_release(
     with pytest.raises(ValueError):
         loaded.export()
     continued = DecisionRunConfig.cli(["--pretrained", str(release)], default=first)
-    leaves_alike(continued.prepare().objective.init(jax.random.key(0))["params"], state.variables["params"])
-    second, _ = trained(continued, tmp_path, "second", trainer={"checkpoint_final": True})
-    assert int(second.step) == 1
+    continue_native(continued, tmp_path, source, state)
     # Asked for as another kind of source, it is refused off its record: no weight is left here to read.
     for weights in release.glob("*.safetensors"):
         weights.unlink()

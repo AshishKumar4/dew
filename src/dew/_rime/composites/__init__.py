@@ -67,13 +67,7 @@ from .gemm import (
     syrk,
     tgmm_parts,
 )
-from .recurrence import (
-    depthwise_conv1d_bwd,
-    depthwise_conv1d_fwd,
-    recurrence,
-    recurrence_step,
-    recurrence_step_staged,
-)
+from .recurrence import depthwise_conv1d_bwd, depthwise_conv1d_fwd, recurrence_step, recurrence_step_staged
 from .rows import (
     block_quantize,
     chunked_prefix_scan,
@@ -94,7 +88,15 @@ from .rows import (
     swiglu,
     top_k_mask,
 )
-from .walks import diagonal_scan, diagonal_scan_bwd
+from .walks import (
+    diagonal_scan,
+    diagonal_scan_bwd,
+    selective_scan,
+    selective_scan_bwd,
+    wkv4,
+    wkv4_bwd,
+    wkv4_meaning,
+)
 
 __all__ = [
     "COMPOSITE_VERSION",
@@ -146,7 +148,6 @@ __all__ = [
     "packed_slot_bits",
     "packing",
     "planned",
-    "recurrence",
     "recurrence_chunk_bwd_dq_dh",
     "recurrence_chunk_bwd_wy_key",
     "recurrence_chunk_h",
@@ -162,6 +163,8 @@ __all__ = [
     "row_map",
     "row_norm_bwd",
     "row_norm_fwd",
+    "selective_scan",
+    "selective_scan_bwd",
     "sinkhorn",
     "splitk_gemv",
     "swiglu",
@@ -169,4 +172,7 @@ __all__ = [
     "tgmm_parts",
     "top_k_mask",
     "verdict",
+    "wkv4",
+    "wkv4_bwd",
+    "wkv4_meaning",
 ]

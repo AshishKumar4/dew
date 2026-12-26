@@ -171,9 +171,8 @@ def rime_quantized(x: jax.Array, *sides: jax.Array, **attrs) -> tuple[jax.Array,
     """`composites.block_quantize`'s outputs over `x` (`[..., rows, depth]`) at `attrs`, laid as Dew reads
     them: the launch takes a matrix or a batch of them (`[B, rows, depth]`, `x`'s leading axes one), each
     output laid back at `x`'s leading axes, and a batch's scales in their block-scale tiles (`tiled_scales`,
-    `tiled_scales_col`; the launch's 512 bytes a tile, in their order) as `mosaic_sm100.scales_tiled`'s
+    `tiled_scales_col`; the launch's 512 bytes a tile, in their order) as `formats.scales_tiled`'s
     `[..., rows / 128, depth / 128, 32, 16]`."""
-    from dew.nn.kernels.templates import mosaic_sm100
 
     lead = x.shape[:-2]
     batch = x.reshape(-1, *x.shape[-2:]) if len(lead) > 1 else x
@@ -184,7 +183,7 @@ def rime_quantized(x: jax.Array, *sides: jax.Array, **attrs) -> tuple[jax.Array,
     def laid(at: int, each: jax.Array) -> jax.Array:
         if not lead:
             return each
-        tail = (*each.shape[1:-1], *mosaic_sm100.SCALE_TILE) if at in tiled else each.shape[1:]
+        tail = (*each.shape[1:-1], *formats.scale_tile().shape) if at in tiled else each.shape[1:]
         return each.reshape(*lead, *tail)
 
     return tuple(laid(at, each) for at, each in enumerate(made))
@@ -202,7 +201,7 @@ def launch(x: jax.Array, *, transpose: bool, live: jax.Array | None = None, roun
     `[..., depth, rows]` and `[..., depth, rows / 32]`. `live`, an int32 scalar: each group's rows from it
     on read as zeros, every row read where None. `rounded_to`, a dtype each value is rounded to as it is
     read (a wider master's compute values), none where None. `tiled`, the scales stored in their block-scale
-    tiles (`mosaic_sm100.scales_tiled`'s shape) as the products read them."""
+    tiles (`formats.scales_tiled`'s shape) as the products read them."""
     codes, scales = rime_quantized(x, format="mxfp8", transpose=transpose, tiled_scales=tiled, live=live,
                                    rounded_to=rounded_to, accurate=_accurate())
     return codes, _scaled(scales)

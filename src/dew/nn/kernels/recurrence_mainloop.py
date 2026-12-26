@@ -86,7 +86,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
                  forked: Forked | None = None, reads: Reads = 'after', own=None, group: int = 1,
                  correction=None, erase_left=None, across=None, values_read: bool = False, coupled=None,
                  readout_stride: int = 1):
-    """The recurrence template's plain-JAX mainloop: the recurrence over `config.chunk`-token chunks by the
+    """The plain-JAX mainloop: the recurrence over `config.chunk`-token chunks by the
     forms derived from its token update (`dew.algebra.scan`, the compact
     WY form and its prefix derived, not written; each chunk's work that reads no memory at once, the memory's
     carry alone in sequence): each value head's update `h = D h - beta k (k^T D h) + beta
@@ -105,7 +105,7 @@ def xla_mainloop(config: Tiles, query, key, value, g, beta, state=None, starts=N
     `reads` is 'before' (`recurrence.Hooks.reads`), or after its decay apart from every write of its `group`
     where 'apart' (`scan.Scan.group`: Mamba-3's ranks), and `own` `[Hv, Dk]`, where given, weighs the token's
     own write in it (`Hooks.own_weight`), each head's given every chunk. A turned call's turns are its
-    wrapper's (`templates.recurrence.turned`), which launches this unturned. `correction` `[B, S, Hv, Dk]`,
+    wrapper's (`recurrence_turned`), which launches this unturned. `correction` `[B, S, Hv, Dk]`,
     where given, reads each token's correction of the decayed memory in place of its keys, `h = D h + beta k
     (v + c^T D h)^T` (an untied erase's laid tokens, `_erases_laid`), or with `erase_left` `[B, S, Hv, Dk]`
     each token's erase along it of the memory it enters beside its write, `h = D h + a (c^T h)^T + beta k v^T`
@@ -360,7 +360,7 @@ def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0,
     adjoint from the memory entering it. That memory is the backward's one checkpoint a chunk, kept but where
     the block's remat rung recomputes the delta rule's memory (`recomputed`, `recomputed_memory`, read as the
     call is traced: a scan differentiates its body's custom rules after the block's trace has left it), where
-    the adjoint forms it again, as the port and the template drop theirs.
+    the adjoint forms it again, as the port drops its own.
 
     A forked call's walk (`h` `(given [S', Dk, Dv], loads, stores and documents [chunks, C], entry?)`,
     `Forked.tokens`) walks its documents in place and holds a table of `held` stored memories beside the

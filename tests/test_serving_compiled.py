@@ -3,8 +3,8 @@ weights, and which stored picks and refusals they take."""
 
 import collections
 import contextlib
+import contextvars
 import dataclasses
-import itertools
 import math
 
 import jax
@@ -16,7 +16,7 @@ from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
 from serving_support import MESHES, placed
 
-from dew import _cache
+from dew import _cache, _records
 from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -28,6 +28,7 @@ from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
 from dew.sampling import Sampling
 from dew.telemetry import hlo
+from dew.telemetry.instrumentation import element_type
 
 GREEDY = Sampling(temperature=0, pad_token_id=0)
 
@@ -95,22 +96,40 @@ def step_compiled(server: Server, target: str, *, admitting: bool = True) -> jax
     return compiled
 
 
-def _prim_type(name: str) -> int:
-    """XLA's `PrimitiveType` enum integer for `name` (derived from XLA's protobuf, not hardcoded)."""
-    return int(hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_name[name].number)
+def _merged_partials(read, launches, instructions) -> bool:
+    """One merge of both fp32 partials from this read, collapsing the split axis."""
+    parts = read.shape.tuple_shapes
+    if len(parts) != 2 or any(element_type(part) != "f32" for part in parts):
+        return False
+    values, sums = (tuple(part.dimensions) for part in parts)
+    if len(values) != 4 or values[:-1] != sums or sums[-1] <= 1:
+        return False
+    merged = (sums[:-1] + values[-1:], sums[:-1])
+    outputs = {op.id: op.tuple_index for op in instructions.values()
+               if op.opcode == "get-tuple-element" and op.operand_ids[0] == read.id}
+    return any({outputs[key] for key in launch.operand_ids if key in outputs} == {0, 1}
+               and tuple(tuple(part.dimensions) for part in launch.shape.tuple_shapes) == merged
+               for launch in launches)
 
 
-def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
-    """Whether a Rime launch of `compiled` takes the pool's table (`S32` of `rows_pages`: its work list's
-    items and each one's row's pages) as an operand."""
+def _reads_its_table(compiled, rows_pages: tuple[int | None, int], *, codes: str | None = None,
+                    split: bool = False) -> bool:
+    """A Rime launch reads the pool's table of pages per item, beside the pool's `codes` where specified.
+    With `split`, its partials must feed another launch in the same compiled computation."""
+    rows, pages = rows_pages
     (module,) = hlo.compiled_modules(compiled)
-    ops = list(hlo.instructions(module))
-    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
-             for each in ops}
-    s32 = _prim_type("S32")
-    launches = [call for call in ops if call.custom_call_target == "__rime$kernel"]
-    return any((s32, rows_pages) in [shape[call.computation, at] for at in call.operands]
-               for call in launches)
+    for computation in hlo.computations_held(module):
+        instructions = {op.id: op for op in computation.instructions}
+        launches = [op for op in computation.instructions if op.custom_call_target == "__rime$kernel"]
+        for read in launches:
+            operands = [instructions[key].shape for key in read.operand_ids]
+            if codes is not None and not any(element_type(arg) == codes for arg in operands):
+                continue
+            table = any(element_type(arg) == "s32" and len(arg.dimensions) == 2 and arg.dimensions[1] == pages
+                        and (rows is None or arg.dimensions[0] == rows) for arg in operands)
+            if table and (not split or _merged_partials(read, launches, instructions)):
+                return True
+    return False
 
 
 @pytest.mark.parametrize("target, width, mesh, admitting, items", [
@@ -119,20 +138,12 @@ def _reads_its_table(compiled, rows_pages: tuple[int, int]) -> bool:
     pytest.param("sm90", 96, "tensor", False, 2, marks=pytest.mark.mesh(devices=4))])
 def test_a_servers_mixed_admitting_step_over_short_pages_reads_the_pool_through_its_table(
         target, width, mesh, admitting, items):
-    """A server's admitting step of a prompt piece of 128 tokens beside its four decoding rows, a span a
-    query, over 16-key pages, compiled for `target`: its attention reads the pool through its table, Rime's
-    launch over each row's pages where they lie, none gathered out of the pool (row 19742's step). A tile of
-    the launch's takes 32 queries of four heads over a key head: an item a row and four the piece, no row's
-    one query padded to the piece's length. On a mesh that splits two groups of rows and the heads each
-    device's launch reads its own group's, two rows and a piece (row 20132: any mesh sent the step to a copy
-    of every row's pages), and so does the step that only draws, its two rows'; under heads 96 wide, which
-    the row's slots are no multiple of (a launch whose meaning pads them is none on a mesh). It scores a token
-    a slot over the vocabulary, the piece's end in its slot's place: scored beside them, it was a second tile
-    of rows through the output head."""
+    """With 16-key pages the launch reads one work item per decoding row and four for a 128-token prompt
+    (32 queries per tile). Each shard sees its two rows and, on admission, the prompt. Width 96 exercises
+    uneven slots. Only one token per slot reaches the vocabulary head, the prompt's end replacing its slot."""
     model = wide_decoder(vocab_size=640, emb_features=1024, head_dim=width, max_seq_len=1024)
     server = bf16_server(model, 4, mesh=mesh, capacity=1024, admission=2,
                          cache=PagedKV(page_size=16, prefix_cache=True))
-    # The launch reading the pool through its table takes each item's row's pages, 1024 slots of 16 a row.
     step = step_compiled(server, target, admitting=admitting)
     assert _reads_its_table(step, (items, 1024 // 16)), target
     if mesh is None:
@@ -179,9 +190,7 @@ def test_a_servers_speculative_step_copies_no_rows_pages_to_verify_a_block(targe
 
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
 def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on_rimes_launch(admitting):
-    """A four-layer server with three prediction depths drafting and verifying blocks of four over FP8 pages
-    of 64 keys (`quantized="float8_e4m3fn"`), its step compiled for a B300 (sm103), admitting a prompt piece
-    or not: its attention reads the pool's codes through its rows' table on Rime's launch."""
+    """A B300 drafting and verifying blocks of four reads both the FP8 codes and their page table."""
     from dew.sampling import Speculative
 
     decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_layers=4,
@@ -192,27 +201,17 @@ def test_a_b300_servers_speculative_step_over_fp8_pages_of_64_keys_reads_them_on
     server = Server.from_task(TextGeneration(decoder, params, sampling=policy), slots=4, capacity=1024,
                               cache=PagedKV(layout=KVCache(page_size=64, quantized="float8_e4m3fn"),
                                             prefix_cache=False))
-    (module,) = hlo.compiled_modules(step_compiled(server, "sm103", admitting=admitting))
-    ops = list(hlo.instructions(module))
-    shape = {(each.computation, each.name): (each.proto.shape.element_type, (*each.proto.shape.dimensions,))
-             for each in ops}
-    s32, f8e4m3 = _prim_type("S32"), _prim_type("F8E4M3FN")
-    read = [[shape[call.computation, at] for at in call.operands] for call in ops
-            if call.custom_call_target == "__rime$kernel"]
-    tabled = [operands for operands in read if any(kind == s32 and dims[-1:] == (1024 // 64,)
-                                                   for kind, dims in operands)
-              and any(kind == f8e4m3 for kind, _ in operands)]
-    assert tabled, read
+    step = step_compiled(server, "sm103", admitting=admitting)
+    assert _reads_its_table(step, (None, 1024 // 64), codes="f8e4m3fn")
 
 
 def test_a_two_gpu_servers_decode_step_launches_rimes_split_kv():
-    """A server over two compile-only B300s (a data-sharded mesh) decoding over 64-key pages: SPMD preserves
-    `rime.attention_decode_split_kv`'s composite mark so each device launches Rime's split decode reading its
-    rows' page table rather than inlining the portable decomposition."""
+    """After data sharding over two B300s each device reads its two rows and merges a split decode."""
     decoder = wide_decoder(vocab_size=512, emb_features=1024, max_seq_len=1024, num_layers=2)
     server = bf16_server(decoder, 4, mesh="groups", capacity=1024,
                          cache=PagedKV(page_size=64, prefix_cache=False))
-    assert _reads_its_table(step_compiled(server, "sm103", admitting=False), (2, 1024 // 64))
+    step = step_compiled(server, "sm103", admitting=False)
+    assert _reads_its_table(step, (2, 1024 // 64), split=True)
 
 
 def launched_alike(every: list[hlo.Instruction], steps: int) -> list[str] | None:
@@ -332,7 +331,6 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
               if math.prod(part.dimensions) in layers]
     assert not copied, copied
     if not depths:  # Each depth keeps a cursor and a table of its own.
-        prim_names = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number
         alike = {
             (f"{'s' if np.issubdtype(leaf.dtype, np.signedinteger) else 'u'}{leaf.dtype.itemsize * 8}", shape)
             for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)
@@ -343,7 +341,7 @@ def test_a_scanned_servers_step_reads_each_layers_pages_where_the_pool_holds_the
         assert bodies and alike
         written = [each.name for each in every if each.computation in bodies and each.opcode == "fusion"
                    for part in each.proto.shape.tuple_shapes or [each.proto.shape]
-                   if (prim_names[part.element_type].name.lower(), tuple(part.dimensions)) in alike]
+                   if (element_type(part), tuple(part.dimensions)) in alike]
         assert not written, written
 
 
@@ -585,23 +583,61 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     state = next(launch for launch in traced(64) if isinstance(launch.op, mamba_ssd.ChunkState))
     other = picked(state)
 
-    def twice(*given):
-        own = step()(*given)
-        with tuning.pinned({mamba_ssd.ChunkState: other}):
-            return own, step()(*given)
+    opaque = contextvars.ContextVar("serving_client")
 
-    lowered = lowered_for(twice, _shapes(64), "sm80")
-    spilled = next(first for first, second in itertools.permutations(refusals._launches(lowered), 2)
-                   if first[0] == second[0])
-    vote = [spilled[0], tuning.encoded(spilled[1]), "kernel", ["consumer"]]
+    def lowered_spill(*, split=False):
+        def twice(*given):
+            own = step()(*given)
+            with tuning.pinned({mamba_ssd.ChunkState: other}):
+                first = step()(*given)
+                with _records.scoped(opaque, object()) if split else contextlib.nullcontext():
+                    return own, first, step()(-given[0], *given[1:])
+
+        program = lowered_for(twice, _shapes(64), "sm80")
+        launches = refusals._launches(program)
+        identities = {key for key, config in launches if config != other}
+        return program, next((key, cfg) for key, cfg in launches if cfg == other and key in identities)
+
+    with jax.default_matmul_precision("default"):
+        lowered, spilled = lowered_spill()
+    with jax.default_matmul_precision("highest"):
+        changed, different = lowered_spill()
+    assert different[0] != spilled[0]
+
+    # A caller's opaque context may differ on every rank. Exchange its launch by site in
+    # the common program, resolving the refusal to the matching config of the local launch.
+    with _records.scoped(opaque, object()):
+        first, sending = lowered_spill()
+        separated, partial = lowered_spill(split=True)
+    with _records.scoped(opaque, object()):
+        second, receiving = lowered_spill()
+    assert sending[0] != receiving[0]
 
     def beside(peer, lost=False):
         """A pool of this process and one that votes `peer`, and says whether it `lost` a launch."""
         return lambda ours: [ours, peer if isinstance(ours, list) else lost]
 
     monkeypatch.setattr(jax, "process_count", lambda: 2)
-    assert report._agreed_refusals([], lowered, beside([vote])) == [(spilled, ("kernel", ("consumer",)))]
+    refusal = ("kernel", ("consumer",))
+
+    def sent(program, key):
+        votes = []
+
+        def gathered(ours):
+            if isinstance(ours, list):
+                votes.extend(ours)
+            return [ours]
+
+        assert report._agreed_refusals([(key, refusal)], program, gathered) == [(key, refusal)]
+        return votes
+
+    portable, local = sent(lowered, spilled), sent(first, sending)
     assert report._agreed_refusals([], lowered, None) == []
-    for pool in (beside([["another launch", *vote[1:]]]), beside([vote], lost=True)):
+    for program, key, votes in ((lowered, spilled, portable), (second, receiving, local),
+                                (lowered, spilled, local), (first, sending, portable)):
+        assert report._agreed_refusals([], program, beside(votes)) == [(key, refusal)]
+    split_vote = sent(separated, partial)
+    for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True)),
+                          (first, beside(split_vote)), (separated, beside(local))):
         with pytest.raises(RuntimeError):
-            report._agreed_refusals([], lowered, pool)
+            report._agreed_refusals([], program, pool)

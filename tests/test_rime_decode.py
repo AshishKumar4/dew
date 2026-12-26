@@ -301,12 +301,11 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
         state64 = jax.ShapeDtypeStruct((2, 2, 64, 64), jnp.float32)
         if supported:
             with generation.chosen(delta_decode="rime"):
-                assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
-                assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
-                # A verify's tokens step in Rime's staged launch, its last state kept (`rime_token_declined`).
-                assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) == "rime"
+                assert linear.decode_kernel(state64, groups=2) == "rime"
+                # A verify's tokens step in one staged launch, keeping its last state.
+                assert linear.decode_kernel(state64, groups=2, tokens=4) == "rime"
         else:
-            assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
+            assert linear.decode_kernel(state64, groups=2) == "xla"
 
     _check_gdn64_model_decode(supported)
     _check_recurrence_step_and_blend(supported, monkeypatch)

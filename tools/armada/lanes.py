@@ -452,16 +452,17 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     cache reruns only those whose inputs changed (no CI run reached the published
     checkpoints' parity tests).
 
-    A file's process is given the share its last run on this GPU's class measured, green or red (a group
-    the tier cut, the most any run of its file on the class did), and files start heaviest first while
-    what they hold with their children (`gpu_needs`) fits the share this process was given
+    A file that shares the lane with none, the only one or one at a time (`processes`), takes its whole
+    share. Else a file's process is given the share its last run on this GPU's class measured, green or
+    red (a group the tier cut, the most any run of its file on the class did), and files start heaviest
+    first while what they hold with their children (`gpu_needs`) fits the share this process was given
     (`XLA_PYTHON_CLIENT_MEM_FRACTION`, as gpu-run sets it), at most `processes` at once. A file that runs
     out of a measured share is red: it took more than its last run, whose peak its next run is given. A
     file no run on this class measured borrows its share from the largest any other GPU class's last run
     measured (`borrowed`), so a first lane on a class packs its files as a measured one does; one red
-    under it is red, run once, as every red is (a red under sharing is a red), and its
-    measured peak is the next lane's. A file given the lane's whole share (measured on no class, measured
-    that large, or with a child the lane did not follow, as the fla reference's in another environment's
+    under it is red, run once, as every red is (a red under sharing is a red), and its measured peak is
+    the next lane's. A file given the lane's whole share (alone, measured on no class, measured that
+    large, or with a child the lane did not follow, as the fla reference's in another environment's
     Python) grows its pool as it uses it rather than taking the share at its first GPU op
     (`XLA_PYTHON_CLIENT_PREALLOCATE`), so such a child has what the file has not yet taken; a file that
     grows to the whole share still leaves its child none. Each file's process takes its share of the CPUs
@@ -515,7 +516,11 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
             unstarted_why,
         )
     tests = [name for name in tests if name not in unheld]
-    needed = {name: ci.gpu_needs(measures[name], budget, max(prepared.get(name, 0.0), floors[name][0]))
+    # Alone, a file takes the whole share: its last peak and headroom, 4.7 GB of a free A10's 24, left no
+    # block of the 2.5 GiB its next run asked for.
+    alone = processes == 1 or len(tests) == 1
+    needed = {name: (budget, budget) if alone else
+              ci.gpu_needs(measures[name], budget, max(prepared.get(name, 0.0), floors[name][0]))
               for name in tests}
     shares = {name: share for name, (share, _) in needed.items()}
     holds = {name: max(hold, floors[name][1]) for name, (_, hold) in needed.items()}

@@ -226,7 +226,13 @@ def _tree_summed(count: int, partial: Callable[[jax.Array], jax.Array]) -> jax.A
     def step(waiting: jax.Array, block: jax.Array) -> tuple[jax.Array, None]:
         # The trailing ones of `block`: the lowest clear bit's power of two, less one, counted.
         ones = jax.lax.population_count((~block & (block + 1)) - 1)
-        value = jax.lax.fori_loop(0, ones, lambda level, value: waiting[level] + value, partial(block))
+
+        # A transpose of the linear convolution transposes this loop directly. Its depth is static,
+        # even though the levels carrying a sum depend on the block.
+        def carry(level, value):
+            return jax.lax.cond(level < ones, lambda: waiting[level] + value, lambda: value)
+
+        value = jax.lax.fori_loop(0, levels, carry, partial(block))
         return waiting.at[ones].set(value), None
 
     waiting, _ = jax.lax.scan(step, jnp.stack([first, *(zero,) * levels]),

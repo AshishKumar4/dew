@@ -3,7 +3,6 @@ afresh at the next, what the run keeps the program lowered then; a program of no
 compiles as jit does."""
 
 
-import collections
 import contextlib
 import contextvars
 import dataclasses
@@ -20,9 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
-from lane_environment import DETERMINISTIC_OPS
 from generation_support import lowers
 from jax.experimental import pallas as pl
 from jax.experimental.layout import Format, Layout
@@ -30,12 +27,11 @@ from jax.experimental.pallas import triton as pltriton
 from jax.sharding import NamedSharding, PartitionSpec
 from kernel_compile import _device
 from model_support import attending
-from process_support import fresh, keeping_picks
 
 from dew import _devices
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.generation import compile_only_gpus, routes
+from dew.nn.kernels.generation import routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
 from dew.nn.numerics import Numerics
@@ -69,85 +65,6 @@ compiles (rows 8246, 8247, 8252, 8259, 8260, 8302)."""
 def fresh_compilation_nonce() -> float:
     """A value no earlier run's step was compiled with (`Experts.nonce`)."""
     return float(time.time_ns() % 10**9) / 10**12
-
-
-def recurrent_ahead(kind: str) -> dict:
-    """Qwen3.5-4B's gated delta net layer on the recurrence template compiled ahead in a fresh process
-    (`RECURRENT_AHEAD`) for the compile-only GPU `kind` names: each program it lowered, each Mosaic GPU kernel
-    lowered afresh, the device kind, and whether each certification read its stored verdict."""
-    import hashlib
-
-    from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
-    from test_certified_capture import lowering_events
-    from token_support import token_rows
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.generation import chosen
-    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-    from dew.training import MeshSpec, Trainer
-    from dew.training.ahead import compile_ahead
-
-    modules = []
-    # The unpipelined entry recurses to install the provider's lowering inputs.
-    # Count the actual module builder once per execution, including repeated builds of the same body.
-    afresh = pallas_lowering.lower_jaxpr_to_module
-
-    def lowered_afresh(*args, **kwargs):
-        lowered = afresh(*args, **kwargs)
-        modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
-        return lowered
-
-    pallas_lowering.lower_jaxpr_to_module = lowered_afresh
-    # Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 4,096
-    # tokens (a row of 12,288 certifies the same launches and steps the same config down).
-    model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
-                              mlp_features=512, max_seq_len=4096, dtype="bfloat16",
-                              mixer=GatedDeltaNetMixer())
-    devices = compile_only_gpus(kind, 1, 80 * 2**30)
-    trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec().build(devices))
-    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's, on
-    # the recurrence template (Mosaic GPU's kernels, which it lowers and certifies; Rime's launches take the
-    # rule where no call names a kernel).
-    with (chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla",
-                 gated_delta_rule="mosaic_gpu"),
-          lowering_events() as (events, reused, _)):
-        compile_ahead(trainer, token_rows(64, 1, 4097))
-    return {"events": events, "modules": modules, "reused": reused, "kind": devices[0].device_kind,
-            "stored": [certification.stored for certification in report.certifications()]}
-
-
-RECURRENT_AHEAD = """
-import json, sys
-from test_kernel_spills import recurrent_ahead
-print(json.dumps(recurrent_ahead(sys.argv[1])))
-"""
-"""`recurrent_ahead` in a process of its own, for the compile-only GPU argv[1] names."""
-
-
-@COMPILE_ONLY
-@lowers("sm90")
-def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
-    """Cold, the step is lowered once and each launch's configs certified once; warm, over the same cache
-    (a GH200's process), the stored verdicts are read and nothing certified (rows 6717, 7308, 7322)."""
-    cache = tmp_path / "cache"
-    flags = f"{keeping_picks()} {DETERMINISTIC_OPS}"
-    warm_on = "NVIDIA GH200 480GB"
-    runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in ("sm90", warm_on)]
-    cold, warm = (run["events"] for run in runs)
-    modules = runs[0]["modules"]
-    assert modules and len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
-    assert [run.count("jit(step)") for run in (cold, warm)] == [1, 1], (cold, warm)
-    assert "jit(step)" in runs[0]["reused"], runs[0]["reused"]
-    certified = [name for name in cold if name.startswith("jit(certified_")]
-    assert certified and len(set(certified)) == len(certified), certified
-    assert not [name for name in warm if name.startswith("jit(certified_")], warm
-    # Certification's verdicts are the compile target's (`report.verdict_target`): the warm start reads each
-    # the cold one compiled, another kind of sm90 (a compile-only GH200) the H100's (rows 6717, 7322: a
-    # GH200's run read none of a compile-only H100's verdicts and certified each launch again).
-    assert runs[0]["kind"] != runs[1]["kind"] == warm_on, [run["kind"] for run in runs]
-    assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
-    assert runs[1]["stored"] and all(runs[1]["stored"]), runs[1]["stored"]
 
 
 @ALIKE_ON_EVERY_BACKEND
@@ -430,50 +347,6 @@ def test_a_program_is_its_jit_within_another_trace_and_keys_its_statics_as_jit_d
     np.testing.assert_array_equal(drawn(jax.random.key(0)), jax.random.normal(jax.random.key(0), (2,)))
 
 
-def _field(number: int, value: bytes | int) -> bytes:
-    """One protobuf field: a varint, or bytes length-delimited."""
-    def varint(n: int) -> bytes:
-        out = b""
-        while True:
-            out += bytes([(n & 0x7F) | (0x80 if n > 0x7F else 0)])
-            n >>= 7
-            if not n:
-                return out
-
-    if isinstance(value, int):
-        return varint(number << 3) + varint(value)
-    return varint(number << 3 | 2) + varint(len(value)) + value
-
-
-def _cubin(registers: int, frame: int) -> bytes:
-    """An ELF holding one `.nv.info` section stating a kernel's registers and stack frame, as a cubin does."""
-    import struct
-
-    names = b"\0.shstrtab\0.nv.info\0"
-    info = b"".join(struct.pack("<BBHII", 0x04, attribute, 8, 0, value)
-                    for attribute, value in ((0x2F, registers), (0x11, frame)))
-    sections_at = 64 + len(names) + len(info)
-    header = (b"\x7fELF\x02\x01\x01" + b"\0" * 9
-              + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, sections_at, 0, 64, 0, 0, 64, 3, 1))
-    sections = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-                struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, 64, len(names), 0, 0, 1, 0),
-                struct.pack("<IIQQQQIIQQ", 11, 0x70000000, 0, 0, 64 + len(names), len(info), 0, 0, 4, 0)]
-    return header + names + info + b"".join(sections)
-
-
-def _kernel_proto(name: str, registers: int, frame: int) -> bytes:
-    """MosaicGpuKernelProto wire fixture (jaxlib/mosaic/gpu/mosaic_gpu.proto). The reader accepts
-    the same record on builds with a Python descriptor and ones exposing only a native reader."""
-    return (_field(1, 4) + _field(8, _cubin(registers, frame))
-            + _field(9, f"{name}_mosaic_gpu_kernel".encode()) + _field(10, 1024))
-
-
-def _thunk(calls: int, kernels: list[bytes]) -> bytes:
-    """A thunk's proto naming `calls` Mosaic GPU custom calls, each kernel proto in a message of its own."""
-    return b"".join(_field(2, _field(1, b"mosaic_gpu_v2")) for _ in range(calls)) + b"".join(
-        _field(3, _field(5, kernel)) for kernel in kernels)
-
-
 def _templated(**fields):
     """A one-layer decoder in bfloat16, its attention the template's under its tests (`attending`): its
     forward selects and reports kernels, a draw's premise."""
@@ -550,18 +423,6 @@ def test_a_draw_within_a_draw_takes_the_draws_program():
         warm = draw(jnp.arange(3.0))
     assert not again.programs, again.programs
     np.testing.assert_array_equal(np.asarray(warm), np.asarray(cold))
-
-
-def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill(capfd):
-    """A valid envelope carries binary bytes in field five. No native UTF-8 parser should read them."""
-    kernels = [_kernel_proto("dew_gmm__l0123456789", 168, 0), _kernel_proto("dew_tgmm", 255, 344)]
-    both = assembled.carried_entries([("", _thunk(2, kernels))])
-    errors = capfd.readouterr().err
-    assert not errors, errors
-    read = [(k.kernel, k.launch, k.registers, k.frame, k.shared) for k, _ in both]
-    assert read == [("dew_gmm", "0123456789", 168, 0, 1024), ("dew_tgmm", None, 255, 344, 1024)]
-    with pytest.raises(ValueError):
-        assembled.carried_entries([("", _thunk(2, [_kernel_proto("dew_gmm", 168, 0)]))])
 
 
 @COMPILE_ONLY
@@ -726,27 +587,27 @@ def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
 @COMPILE_ONLY
 @lowers("sm90")
 @pytest.mark.parametrize("constant", [False, True], ids=["no-constant", "a-constant"])
-def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(constant):
+def test_an_executable_carries_each_triton_kernel_binary_once(constant):
     """An XLA fusion's cubin is unrelated to either Pallas launch, even beside a constant."""
-    from kernel_compile import lowered_for, staged_copy
+    from kernel_compile import lowered_for, triton_kernel
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
 
-    copy = staged_copy((128, 128), jnp.float32)
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    doubled = triton_kernel(lambda x: x * 2, shape, "dew_doubled__l0123456789")
     table = np.arange(128 * 128, dtype=np.float32).reshape(128, 128) if constant else 0
 
     def program(x, y):
         launched = pl.pallas_call(added, out_shape=shape, grid=(1,), name="dew_added__l0123456789",
                                   compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=1))(x, y)
-        return jnp.concatenate([copy(launched), jnp.sin(x) + table]).sum(axis=1)
+        return jnp.concatenate([doubled(launched), jnp.sin(x) + table]).sum(axis=1)
 
     compiled = lowered_for(program, (shape, shape), "sm90").compile()
     found = assembled.binaries(compiled)
     assert len(found) == 2 and all(binary.registers > 0 and not binary.spills for binary in found)
     launched = [(binary.kernel, binary.launch) for binary in found if binary.launch]
-    assert launched == [("dew_added", "0123456789")]
+    assert set(launched) == {("dew_added", "0123456789"), ("dew_doubled", "0123456789")}
 
 
 @ALIKE_ON_EVERY_BACKEND
@@ -889,10 +750,8 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     import kernel_compile as kc
 
     assert _devices.nvdisasm() is not None
-    unread = assembled.Binary("gemm_mosaic_gpu_kernel", None, 168, 0, "mosaic_gpu", 1024, sass=None)
-    (found,) = kc.reports({}, [unread])
-    assert "machine code" in found.unread
-    assert found.failure(232448, 0) is not None
+    unread = assembled.Binary("product", None, 168, 0, "triton", 1024, sass=None, uses_tmem=False)
+    assert kc.resource_failures([unread], 232448)
 
 
 def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp_path, monkeypatch):

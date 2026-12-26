@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""The recurrence template's scoreboard: each real recurrent shape's chunked forward and forward plus
+"""The recurrences' scoreboard: each real recurrent shape's chunked forward and forward plus
 backward, timed in one GPU session for every arm that computes it, and one markdown row a shape.
 
 Arms, each on the same operands:
 
-- `template`: `recurrence_chunk.chunk`, its route as the GPU's row picks it (the short conv's is `hand`'s,
-  `linear.causal_conv1d`, the template's conv; log-linear attention's `log_linear.log_linear_attention`);
-- `mosaic`: the same call with the recurrence template named (`generation.chosen`), on the cells whose route
-  takes another kernel (a measured cell, `recurrence_selective.PORTABLE_CELLS`) as on the rest;
-- `hand`: the kernel the template replaces, called directly: the delta rule's port (`fla_rule`,
+- `dew`: `recurrence_chunk.chunk`, its route as the GPU's selectors pick it (Rime's launches where its
+  planner takes the call; the short conv's is `hand`'s, `linear.causal_conv1d`; log-linear attention's
+  `log_linear.log_linear_attention`);
+- `hand`: a kernel the route may take, called directly: the delta rule's port (`fla_rule`,
   `fla_gdn` or `fla_kda`), mamba_ssm's port (`mamba_ssd.ssd_scan`, a refusal where it does not take
   the shape), the short conv's kernel (`linear.causal_conv1d`);
 - `xla`: the portable math in XLA (`chunk` with `generation.chosen`'s 'xla', `short_conv.xla_conv1d`);
@@ -31,7 +30,7 @@ GPU; `row` mode reads their JSON lines and prints the markdown rows. Each time i
 `--repeats` calls after `--warmup`, in milliseconds, each call's kernels' device time summed on
 either side (JAX's by CUPTI, `dew.telemetry.benchmark.device_time`; torch's by its profiler's CUDA events), so
 no host dispatch enters either: a JAX arm timed by the host's clock around one call carried its dispatch,
-which put the short conv's template behind fla's forward where its kernels ran ahead of fla's. Forward
+which put the short conv's kernel behind fla's forward where its kernels ran ahead of fla's. Forward
 plus backward is one call returning the outputs and their VJP
 under the cotangents `do` and `dfinal`, as torch's backward runs after its forward.
 
@@ -108,14 +107,14 @@ SHAPES = {
 }
 """The real shapes. Dory 1.0 4B has none: its layers are attention and MLP (its config.json)."""
 
-ARMS = {'gdn': ('template', 'mosaic', 'hand', 'xla', 'fla', 'flashqla'),
-        'kda': ('template', 'mosaic', 'hand', 'xla', 'fla'),
-        'ssd': ('template', 'mosaic', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
-        'loglinear': ('template', 'mosaic', 'xla', 'fla'), 'lightning': ('template', 'mosaic', 'xla', 'fla'),
-        'mamba3': ('template', 'mosaic', 'xla'),
-        'selective': ('template', 'mosaic', 'xla', 'mamba_ssm')}
+ARMS = {'gdn': ('dew', 'hand', 'xla', 'fla', 'flashqla'),
+        'kda': ('dew', 'hand', 'xla', 'fla'),
+        'ssd': ('dew', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
+        'loglinear': ('dew', 'xla', 'fla'), 'lightning': ('dew', 'xla', 'fla'),
+        'mamba3': ('dew', 'xla'),
+        'selective': ('dew', 'xla', 'mamba_ssm')}
 
-JAX_ARMS = ('template', 'mosaic', 'hand', 'xla', 'native')
+JAX_ARMS = ('dew', 'hand', 'xla', 'native')
 """The arms `jax` mode runs (`jax_arms`), each on the shapes whose `ARMS` list it."""
 
 TORCH_ARMS = ('fla', 'flashqla', 'mamba_ssm')
@@ -252,17 +251,17 @@ def _levels(length: int) -> int:
 def _grouped_conv(x, taps):
     """The short conv with SiLU by XLA's own depthwise conv (`jax.lax.conv_general_dilated`, a group a
     channel, `K - 1` zeros before the tokens), in fp32, rounded once to `x`'s dtype (row 15445). It is no
-    kernel of Dew's: a reference whose general depthwise conv the template's forward and gradient
-    outrun on Qwen3.5-27B's and 9B's convs."""
+    kernel of Dew's: a reference whose general depthwise conv Dew's conv's forward and gradient outrun on
+    Qwen3.5-27B's and 9B's convs."""
     import jax
 
     from dew.nn.activations import silu
 
-    channels, width = taps.shape
+    channels, _, width = taps.shape
     convolved = jax.lax.conv_general_dilated(
-        x.astype(np.float32), taps.astype(np.float32).T[:, None, :], window_strides=(1,),
-        padding=((width - 1, 0),), dimension_numbers=('NWC', 'WIO', 'NWC'), feature_group_count=channels,
-        precision=jax.lax.Precision.HIGHEST, preferred_element_type=np.float32)
+        x.astype(np.float32), taps.astype(np.float32), window_strides=(1,),
+        padding=((width - 1, 0),), dimension_numbers=('NWC', 'OIW', 'NWC'), feature_group_count=channels,
+        preferred_element_type=np.float32)
     return silu(convolved).astype(x.dtype)
 
 
@@ -280,7 +279,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
     bf16 = jnp.bfloat16
     refusals = {}
     if shape.kind == 'conv':
-        x, taps = given['x'].astype(bf16), given['taps'].astype(bf16)
+        x, taps = given['x'].astype(bf16), given['taps'][:, None].astype(bf16)
         arms = {'hand': lambda x, taps: linear.causal_conv1d(x, taps),
                 'xla': lambda x, taps: short_conv.xla_conv1d(x, taps, activation=True),
                 'native': _grouped_conv}
@@ -288,24 +287,18 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
     else:
         builder = {'ssd': _ssd_parts, 'loglinear': _loglinear_parts, 'lightning': _lightning_parts,
                    'mamba3': _mamba3_parts, 'selective': _selective_parts}.get(shape.kind, _gated_parts)
-        inputs, template, hands, refusals, cotangents = builder(shape, given)
+        inputs, routed, hands, refusals, cotangents = builder(shape, given)
 
         def xla(*args):
             with generation.chosen(gated_delta_rule='xla', ssd='xla', selective_scan='xla'):
-                return template(*args)
+                return routed(*args)
 
-        def mosaic(*args):
-            # The template named, on the cells its route gives another kernel.
-            with generation.chosen(gated_delta_rule='mosaic_gpu', ssd='mosaic_gpu',
-                                   selective_scan='mosaic_gpu'):
-                return template(*args)
-
-        arms = {'template': template, 'mosaic': mosaic, **hands, 'xla': xla}
+        arms = {'dew': routed, **hands, 'xla': xla}
     return arms, refusals, inputs, cotangents
 
 
 def _ssd_parts(shape: Shape, given: dict) -> tuple:
-    """An SSD shape's inputs, template, hand kernels, refusals and cotangents (`jax_parts`)."""
+    """An SSD shape's inputs, routed call, hand kernels, refusals and cotangents (`jax_parts`)."""
     import jax.numpy as jnp
 
     from dew.nn.kernels import mamba_ssd
@@ -316,7 +309,7 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
     inputs = (x, given['dt'], given['A'], B, C, given['D'])
     state = jnp.zeros((shape.batch, shape.value_heads, shape.value_width, shape.key_width))
 
-    def template(x, dt, A, B, C, D):
+    def routed(x, dt, A, B, C, D):
         # The output in x's dtype, as the Mamba-2 layer (`mamba2._ssd`) and mamba_ssm's kernels return it.
         out, final = chunk(SSD, Chunk(C, B, x, beta=dt, rate=A, skip=D), chunk_size=shape.chunk,
                            dtype=x.dtype)
@@ -331,9 +324,10 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
 
     # What the kernels take, whatever this GPU's row prefers, the call on one device (its `shard` the whole
     # call's: rows, tokens, the keys' width, and the key heads beside the values' heads and width).
-    case = scan_case(x, B, shape.chunk, (*x.shape[:2], B.shape[-1], (B.shape[-2], *x.shape[-2:])))
+    case = scan_case(x, B, shape.chunk, (*x.shape[:2], B.shape[-1], (B.shape[-2], *x.shape[-2:])),
+                     padded=True)
     refusals = {'hand': '; '.join(refusal.detail for refusal in SCAN.kernel('pallas').refusals(case))}
-    return inputs, template, {'hand': hand}, refusals, (given['dy'].astype(jnp.bfloat16), given['dfinal'])
+    return inputs, routed, {'hand': hand}, refusals, (given['dy'].astype(jnp.bfloat16), given['dfinal'])
 
 
 def _selective_parts(shape: Shape, given: dict) -> tuple:
@@ -354,15 +348,15 @@ def _selective_parts(shape: Shape, given: dict) -> tuple:
               given['C'].astype(bf16), given['D'])
     portable = functools.partial(mamba.selective_scan, chunk_size=shape.chunk)
 
-    def template(x, dt, A, B, C, D):
+    def routed(x, dt, A, B, C, D):
         out, _ = recurrence_selective.selective_scan(x, dt, A, B, C, D, None, None, portable=portable)
         return (out,)
 
-    return inputs, template, {}, {}, (given['dy'].astype(bf16),)
+    return inputs, routed, {}, {}, (given['dy'].astype(bf16),)
 
 
 def _loglinear_parts(shape: Shape, given: dict) -> tuple:
-    """A log-linear shape's (`_ssd_parts`'s): no kernel of its own beside the template's."""
+    """A log-linear shape's (`_ssd_parts`'s): no kernel of its own beside its route's."""
     import jax.numpy as jnp
 
     from dew.nn.kernels import log_linear
@@ -371,20 +365,19 @@ def _loglinear_parts(shape: Shape, given: dict) -> tuple:
     inputs = (*(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v')), given['g'],
               given['scales'].astype(jnp.bfloat16))
 
-    def template(q, k, v, g, scales):
+    def routed(q, k, v, g, scales):
         # Scaled by one, as fla's kernel is unscaled.
         return (log_linear.log_linear_attention(q, k, v, g, scales, scale=1.0),)
 
-    return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16),)
+    return inputs, routed, {}, {}, (given['do'].astype(jnp.bfloat16),)
 
 
 def _mamba3_parts(shape: Shape, given: dict) -> tuple:
     """A Mamba-3 shape's (`_ssd_parts`'s): its recurrence as its layer calls it (`mamba3.chunk_mamba3`, its
     state's key pairs turned a token, `Hooks.turns`), `x`, `B` and `C` in bf16 and the rest fp32, its output
-    (fp32, as the call returns it) and final state differentiated. No kernel of its own beside the
-    template's, which the delta rule's selector routes it to on a GPU (`recurrence_chunk.GATED_DELTA`), and
-    on a TPU its training (row 17160), its forward alone the TPU's Pallas scan's (`recurrence_chunk.TPU_PORT`,
-    row 7940)."""
+    (fp32, as the call returns it) and final state differentiated. No kernel of its own beside its route's,
+    the delta rule's selector's (`recurrence_chunk.GATED_DELTA`: Rime's launches on a GPU, the TPU's Pallas
+    scan on a TPU, `recurrence_chunk.TPU_PORT`, row 7940)."""
     import jax.numpy as jnp
 
     from dew.nn.mixers.mamba3 import chunk_mamba3
@@ -393,18 +386,18 @@ def _mamba3_parts(shape: Shape, given: dict) -> tuple:
     inputs = (given['x'].astype(bf16), given['dt'], given['A'], given['B'].astype(bf16),
               given['C'].astype(bf16), given['lam'], given['theta'])
 
-    def template(x, dt, A, B, C, lam, theta):
+    def routed(x, dt, A, B, C, lam, theta):
         out, carried = chunk_mamba3(x, dt, A, B, C, lam, theta, chunk_size=shape.chunk)
         return out, carried.state
 
-    return inputs, template, {}, {}, (given['dy'], given['dfinal'])
+    return inputs, routed, {}, {}, (given['dy'], given['dfinal'])
 
 
 def _lightning_parts(shape: Shape, given: dict) -> tuple:
-    """A lightning shape's (`_ssd_parts`'s): no kernel of its own beside the template's, fla's port taking no
+    """A lightning shape's (`_ssd_parts`'s): no kernel of its own beside its route's, fla's port taking no
     form without the delta rule. Its decay a constant of the call, as the layer's slopes are
-    (`dew.nn.mixers.lightning`) and fla's `g_gamma`: no gradient reaches it (differentiated, the template's
-    arm formed a decay gradient fla's never does)."""
+    (`dew.nn.mixers.lightning`) and fla's `g_gamma`: no gradient reaches it (differentiated, the routed arm
+    formed a decay gradient fla's never does)."""
     import jax.numpy as jnp
 
     from dew.nn.kernels.recurrence_chunk import Chunk, chunk
@@ -413,10 +406,10 @@ def _lightning_parts(shape: Shape, given: dict) -> tuple:
     inputs = tuple(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v'))
     decay = given['slope']
 
-    def template(q, k, v):
+    def routed(q, k, v):
         return chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=shape.chunk)
 
-    return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
+    return inputs, routed, {}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
 
 
 def gated_hooks(shape: Shape):
@@ -450,13 +443,13 @@ def _gated_parts(shape: Shape, given: dict) -> tuple:
     inputs = (*(given[key].astype(jnp.bfloat16) for key in ('q', 'k', 'v')), given['g'],
               given['beta'].astype(jnp.bfloat16))
 
-    def template(q, k, v, g, beta):
+    def routed(q, k, v, g, beta):
         return chunk(hooks, Chunk(q, k, v, log_decay=g, beta=beta), chunk_size=shape.chunk)
 
     def hand(q, k, v, g, beta):
         return fla_rule(q, k, v, g, beta, scale=shape.key_width ** -0.5)
 
-    return inputs, template, {'hand': hand}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
+    return inputs, routed, {'hand': hand}, {}, (given['do'].astype(jnp.bfloat16), given['dfinal'])
 
 
 def forward_backward(fn):

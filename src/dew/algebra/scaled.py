@@ -22,10 +22,8 @@ flushed landing's too), holds a zero's sign."""
 from __future__ import annotations
 
 import dataclasses
-import enum
 import math
-import types
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from functools import partial
 
 import jax
@@ -40,7 +38,7 @@ from dew import _facts
 from dew.algebra.forms import Refused
 from dew.nn import float_bits
 from dew.nn.float_bits import exact_power2
-from dew.nn.precision import power2, two_product, two_sum
+from dew.nn.precision import power2, two_product
 from dew.nn.programs import register_entrywise
 from dew.nn.sharding import varied_alike, varying as sharding_varying  # the union; `varying` types by it
 
@@ -141,72 +139,6 @@ def _split_value(x: jax.Array) -> tuple[jax.Array, jax.Array]:
             jnp.where(fraction == 0, 0, exponent - 1).astype(jnp.int32))
 
 
-def _valued(parameter) -> bool:
-    """Whether a primitive's `parameter` compares and hashes by its value, one key for every call that means
-    it: a scalar, a string, an enum's member, a dtype or a type, None, a tuple of such, a frozen dataclass's
-    instance, or a module's function (one object a process). A partial, a closure, a function made inside
-    another or a mutable container is a new key at each call that makes it."""
-    if parameter is None or isinstance(parameter, (bool, int, float, complex, str, enum.Enum, np.generic,
-                                                   np.dtype, type)):
-        return True
-    if isinstance(parameter, tuple):
-        return all(map(_valued, parameter))
-    if dataclasses.is_dataclass(parameter):
-        # The parameters `dataclasses` kept on the nearest class it made, beside its fields; each field a
-        # value too.
-        frozen = next(vars(made)["__dataclass_params__"] for made in type(parameter).__mro__
-                      if "__dataclass_params__" in vars(made)).frozen
-        fields = dataclasses.fields(parameter)
-        return frozen and all(_valued(getattr(parameter, field.name)) for field in fields)
-    return isinstance(parameter, types.FunctionType) and "<locals>" not in parameter.__qualname__
-
-
-class _Primitive(core.Primitive):
-    """A primitive of the construct's (`primitive`), its parameters each a value (`_valued`), held at bind:
-    JAX keys an eager call's compiled program and a trace's caches on a primitive's parameters, so a
-    parameter made fresh at each call (a partial of the call's own state) compiles every call again and
-    holds every executable (eager merges grew without bound, until CI's containers ran out of memory)."""
-
-    def bind(self, *arguments, **parameters):
-        made = [name for name, parameter in parameters.items() if not _valued(parameter)]
-        if made:
-            raise TypeError(f"{self.name}: its parameters {made} are no values (`scaled._valued`): each "
-                            f"would key a compiled program of its own at every call; pass a module's "
-                            f"function or a frozen dataclass's instance")
-        return super().bind(*arguments, **parameters)
-
-
-MADE: dict[core.Primitive, tuple[Callable, bool]] = {}
-"""Every operation of the construct's own (`primitive`): its value, the function its default lowering runs,
-and whether it returns several values, by the primitive, so a lowering of a launch that runs the construct's
-functions (a kernel template's) holds each as it is made. Read whole through `made`."""
-_TRITON_REGISTERED: set[core.Primitive] = set()
-
-
-def made() -> Mapping[core.Primitive, tuple[Callable, bool]]:
-    """Every operation of the construct's own (`MADE`). A kernel registers their lowerings from it at its
-    first launch (`dew.nn.kernels.launches`), every one a later kernel reaches among them, so no registry a
-    lowering is keyed by changes once a kernel has lowered (the Pallas Mosaic GPU lowering cache's identity,
-    made again and read by thread timing where a rule was registered at a later launch: row 13752)."""
-    return MADE
-
-
-def triton_lowerings() -> None:
-    """Register Pallas Triton lowerings for every primitive of the construct (`made`) not yet registered (row
-    9794). Called lazily on Pallas launch (`dew.nn.kernels.launches.pallas_call`) so importing `scaled` loads
-    no Pallas Triton lowering machinery."""
-    operations = made()
-    if len(_TRITON_REGISTERED) == len(operations):
-        return
-    from jax._src.pallas.triton import lowering as triton_lowering
-
-    for operation, (value, several) in operations.items():
-        if operation not in _TRITON_REGISTERED:
-            triton_lowering.register_lowering(operation)(triton_lowering.lower_fun(value,
-                                                                                   multiple_results=several))
-            _TRITON_REGISTERED.add(operation)
-
-
 def _alike(value: Callable) -> Callable:
     """`value` (a primitive's computation, `primitive`'s) over its operands made to vary alike: each made to
     vary along every manual axis (`jax.shard_map`'s) any of them varies along (`jax.lax.pcast`), as JAX's own
@@ -226,37 +158,23 @@ def _alike(value: Callable) -> Callable:
     return computed
 
 
-def primitive(name: str, value: Callable, typed: Callable, batched: Callable | None = None, *,
-              several: bool = False) -> core.Primitive:
-    """An operation of its own of the construct's (`split_p`, `applied_p`): computed by `value` (its
-    lowering, and eagerly one dispatch of it, as JAX's own primitives run), typed by `typed`, batched by
-    `batched` (entrywise, by broadcasting, where none is named), returning `several` values. Its parameters
-    are values, held at bind (`_Primitive`); it is recorded with its value (`MADE`)."""
-    operation = _Primitive(name)
+def _primitive(name: str, value: Callable, *, several: bool = False) -> core.Primitive:
+    """A value-only operation, with no static parameters and no derivative rule."""
+    operation = core.Primitive(name)
     operation.multiple_results = several
     operation.def_impl(partial(dispatch.apply_primitive, operation))
-    operation.def_abstract_eval(typed)
     mlir.register_lowering(operation, mlir.lower_fun(_alike(value), multiple_results=several))
-    if batched is None:
-        batching.defbroadcasting(operation)
-        register_entrywise(operation)
-    else:
-        batching.primitive_batchers[operation] = batched
-    MADE[operation] = (value, several)
     return operation
 
 
-split_p = primitive(
-    "scaled_split", _split_value,
-    lambda x: (x.update(), x.update(dtype=np.dtype(np.int32), weak_type=False)),
-    # Entrywise: a batch's significands and exponents are its entries', along its own batch axis.
-    lambda arguments, dimensions: (split_p.bind(*arguments), (dimensions[0], dimensions[0])), several=True)
+split_p = _primitive("scaled_split", _split_value, several=True)
 """A float array's significands and exponents (`_split_value`), an operation of its own, a value's alone (the
 module's account)."""
 
 
-def _split(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    return split_p.bind(x)
+split_p.def_abstract_eval(lambda x: (x.update(), x.update(dtype=np.dtype(np.int32), weak_type=False)))
+batching.primitive_batchers[split_p] = lambda arguments, dimensions: (
+    split_p.bind(*arguments), (dimensions[0], dimensions[0]))
 
 
 def _float(x: jax.typing.ArrayLike) -> jax.Array:
@@ -269,14 +187,14 @@ def scaled(x: jax.typing.ArrayLike) -> Scaled:
     """`x`, a float array, as a scaled value of its format (`Scaled`, `_float`), exact: a subnormal `x` read
     from its bits (`_split_value`)."""
     x = _float(x)
-    significand, exponent = _split(x)
+    significand, exponent = split_p.bind(x)
     return Scaled(significand, exponent, format_of(x.dtype).reach)
 
 
 def normalized(significand: jax.Array, exponent: jax.Array, reach: int) -> Scaled:
     """`significand * 2**exponent` with its significand moved back into [1, 2) (exact: a power of two), its
     exponent bound `reach`."""
-    moved, by = _split(significand)
+    moved, by = split_p.bind(significand)
     # A zero's exponent 0: no power a product or its transpose applies to it passes the range (`_chain`).
     return Scaled(moved, jnp.where(moved == 0, 0, exponent + by), _held(reach))
 
@@ -313,11 +231,6 @@ def mul(a: Scaled, b: Scaled) -> Scaled:
     return normalized(a.significand * b.significand, a.exponent + b.exponent, a.reach + b.reach + 2)
 
 
-def neg(a: Scaled) -> Scaled:
-    """`-a`."""
-    return Scaled(-a.significand, a.exponent, a.reach)
-
-
 def where(condition: jax.Array, a: Scaled, b: Scaled) -> Scaled:
     """`a` where `condition`, else `b`."""
     return Scaled(jnp.where(condition, a.significand, b.significand),
@@ -340,11 +253,6 @@ def add(a: Scaled, b: Scaled) -> Scaled:
                          jnp.where(b.significand == 0, a.exponent, jnp.maximum(a.exponent, b.exponent)))
     return normalized(_aligned(a, exponent) + _aligned(b, exponent), exponent,
                        max(a.reach, b.reach) + a.format.shift + a.format.mantissa + 2)
-
-
-def sub(a: Scaled, b: Scaled) -> Scaled:
-    """`a - b` (`add`)."""
-    return add(a, neg(b))
 
 
 def applied(x: jax.typing.ArrayLike, a: Scaled) -> jax.Array:
@@ -378,23 +286,22 @@ def _chain(x: jax.Array, significand: jax.Array, exponent: jax.Array) -> jax.Arr
     return jnp.where(product == 0, jnp.zeros_like(product), product)
 
 
-applied_p = primitive(
-    "scaled_applied", _chain,
-    lambda x, significand, exponent: entrywise(x, significand, integers=(exponent,)))
+applied_p = _primitive("scaled_applied", _chain)
 """`x * significand * 2^exponent` entrywise (`_chain`), an operation of its own, a value's alone (the
 module's account)."""
 
 
-def entrywise(x, *others, integers=()):
-    """An entrywise operation's result type over operands of `x`'s rank (`applied_p`'s), float operands
-    `others` and integer ones `integers` (an exponent): their broadcast shape (a batch leaves an operand it
-    does not map of unit axes, `batching.defbroadcasting`), `x`'s dtype, sharding and memory, varying along
-    every manual axis any operand varies along, an exponent's among them (`varying`: a product of
-    replicated values by each device's own exponent was typed as replicated), weak
-    where every float operand is, as JAX's own entrywise operations type theirs."""
-    typed = x.update(shape=jnp.broadcast_shapes(*(operand.shape for operand in (x, *others, *integers))),
-                     weak_type=all(operand.weak_type for operand in (x, *others)))
-    return varying(typed, x, *others, *integers)
+def _applied_type(x, significand, exponent):
+    """A batch may leave replicated operands with singleton axes. All three inputs contribute
+    to the result's variation, and only the two floating inputs contribute its weak type."""
+    shape = jnp.broadcast_shapes(x.shape, significand.shape, exponent.shape)
+    typed = x.update(shape=shape, weak_type=x.weak_type and significand.weak_type)
+    return varying(typed, x, significand, exponent)
+
+
+applied_p.def_abstract_eval(_applied_type)
+batching.defbroadcasting(applied_p)
+register_entrywise(applied_p)
 
 
 def varying(typed, *read):
@@ -411,38 +318,3 @@ def varying(typed, *read):
         mesh = next(operand.sharding.mesh for operand in read if operand.mat.varying)
         typed = typed.update(sharding=typed.sharding.update(mesh=mesh))
     return typed.update(manual_axis_type=typed.mat.update(varying=axes))
-
-
-def compensated_pair(a: jax.Array, a_error: jax.Array, b: jax.Array, b_error: jax.Array
-                     ) -> tuple[jax.Array, jax.Array]:
-    """One step of a compensated sum's cascade: two partial sums added exactly (`precision.two_sum`), the
-    rounded sum and its error carried with the halves' errors, `error + a_error + b_error` in that order."""
-    summed, error = two_sum(a, b)
-    return summed, error + a_error + b_error
-
-
-def compensated(terms: Sequence[jax.Array]) -> tuple[jax.Array, jax.Array]:
-    """`terms`' sum (each an array of one shape), compensated, in pairs: a tree over their order, each
-    pair's sum exact (`precision.two_sum`, a span the algebra keeps as written) and its error carried
-    with its halves' errors, so a sum of `n` terms is `log2 n` dependent steps (a kernel's program, the
-    decode merge's: a slice order's `n` steps were its span, measured on a GH200) and the
-    rounded sum and its partial sums' exact errors' sum, added once, are within `u |sum|` and the rounding
-    of the errors' own sum of the exact sum of `terms` (Sum2's bound, which holds in any order of its
-    additions). Linear in `terms`: a tangent's sum transposes through it. The terms are materialized first
-    (`lax.optimization_barrier`), so a compiled sum does not add a product unrounded beside its rounded
-    opposite. An infinite partial sum, which only terms of one sign summing past the format make, leaves the
-    errors NaN; a sum of values reads them where the sum is finite. Given apart, never
-    stacked: a kernel's body (Pallas Triton's) stacks no more than two arrays."""
-    parts = list(lax.optimization_barrier(tuple(terms)))
-    errors = [jnp.zeros_like(parts[0])] * len(parts)
-    while len(parts) > 1:
-        paired, carried = [], []
-        for at in range(0, len(parts) - 1, 2):
-            summed, error = compensated_pair(parts[at], errors[at], parts[at + 1], errors[at + 1])
-            paired.append(summed)
-            carried.append(error)
-        if len(parts) % 2:
-            paired.append(parts[-1])
-            carried.append(errors[-1])
-        parts, errors = paired, carried
-    return parts[0], errors[0]

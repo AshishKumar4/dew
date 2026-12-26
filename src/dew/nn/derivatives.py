@@ -47,7 +47,7 @@ from jax._src.api import VJP
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
-from jax.core import ShapedArray, Tracer, eval_context, eval_jaxpr
+from jax.core import ShapedArray, Tracer, eval_context
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
 
@@ -1351,16 +1351,6 @@ def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed:
 def _array(leaf):
     """A span's operand of `leaf`: a forward's primal's array (`CustomVJPPrimal.value`), else the leaf."""
     return leaf.value if isinstance(leaf, CustomVJPPrimal) else leaf
-
-
-@functools.cache
-def triton_lowerings() -> None:
-    """Register `marked_call_p`'s Pallas Triton lowering lazily (`dew.nn.kernels.launches.pallas_call`,
-    row 9794) so importing `derivatives` loads no Pallas Triton machinery."""
-    from jax._src.pallas.triton import lowering as triton_lowering
-
-    triton_lowering.register_lowering(marked_call_p)(triton_lowering.lower_fun(
-        lambda *args, call_jaxpr, **_: eval_jaxpr(call_jaxpr, (), *args), multiple_results=True))
 
 
 def _evaluating() -> bool:

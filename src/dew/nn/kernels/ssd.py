@@ -21,8 +21,8 @@ The backward is the hand-written reverse recurrence, `dS_n = exp(acs_C-1)
 dS_n+1 + dy^T (C exp(acs))`, since autodiff would keep every chunk's
 intermediates. The XLA path is the oracle and the scan for CPU and refused
 geometries; a GPU runs what the scan's selector routes it to
-(`recurrence_chunk.SCAN`: the recurrence template, or the port of mamba_ssm's
-kernels where a cell declares it). tests/test_ssd_kernel.py holds the kernel to
+(`recurrence_chunk.SCAN`: Rime's linear rule, or the port of mamba_ssm's
+kernels). tests/test_ssd_kernel.py holds the kernel to
 `chunk_ssd` and its `jax.grad`.
 """
 
@@ -41,7 +41,7 @@ from dew.nn.kernels import launches
 from dew.nn.precision import accurate_exp, vanishing
 
 from . import generation
-from .templates.recurrence.table import TURN_LOAD_SCALE
+from .chunked_launch import TURN_LOAD_SCALE
 
 MIN_WIDTH = 8
 """The narrowest chunk, head width or state width the kernel is chosen for.

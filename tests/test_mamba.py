@@ -2,6 +2,7 @@
 
 import functools
 
+import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -86,19 +87,27 @@ def test_a_rate_past_float32s_range_scans_as_the_recurrence(chunk, case):
                     seeds=FEWEST_SEEDS, truth_fn=exact)
 
 
+@pytest.mark.parametrize("kernel", ["xla", "rime"])
 @pytest.mark.parametrize("layout", list(LAYOUTS))
-def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
+def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout, kernel):
     """The Mamba layer over forks (`dew.layout.Forks`) gives each document's tokens, and the gradients through
     them, what its own row of its ancestors and itself gives (check 1; `forks_support`): its selective scan
-    enters each document's own state (`recurrence_selective.selective_scan`'s `entered`). Over 32 rows, where
-    JAX's own fp32 sum of its skip's gradient parted the arms (`D` 1.63 to 1.78 times its own rows' error),
-    which Dew's one broadcast sums alike (`precision.broadcast_summed`, row 14320); at widths whose step
-    projection's gradient check 1 resolves at its declared seeds under the gate's switch (its kernel `[2, 16]`
-    sized 128 to over 512 seeds there, `[8, 32]` 32)."""
+    enters each document's own state (`recurrence_selective.selective_scan`'s `entered`), on the portable math
+    and on Rime's walk (`kernel`; its forked walk, one span a row through its forks table, planned for an sm90
+    and lowered to its composites' meaning off a GPU). Over 32 rows, where JAX's own fp32 sum of its skip's
+    gradient parted the arms (`D` 1.63 to 1.78 times its own rows' error), which Dew's one broadcast sums
+    alike (`precision.broadcast_summed`, row 14320); at widths whose step projection's gradient check 1
+    resolves at its declared seeds under the gate's switch (its kernel `[2, 16]` sized 128 to over 512 seeds
+    there, `[8, 32]` 32)."""
+    from generation_support import interprets
+
+    from dew.nn.kernels import generation
+
     mixer = Mamba(emb_features=16, intermediate_size=32, state_size=4, time_step_rank=8, chunk_size=4)
     variables = jax.jit(mixer.init)(jax.random.key(0), jnp.ones((1, 4, 16), jnp.float32))
-    assert_forks_as_own_rows(mixer, variables, 16, layout, "Mamba", rows=32,
-                             gradient_seeds=64)
+    with generation.assumed("sm90" if kernel == "rime" and interprets() else None, interpreted=False):
+        assert_forks_as_own_rows(mixer, variables, 16, layout, "Mamba", rows=32, gradient_seeds=64,
+                                 selective_scan=kernel)
 
 
 def test_a_step_formed_in_the_scan_is_the_step_formed_before_it():
@@ -130,3 +139,29 @@ def test_a_step_formed_in_the_scan_is_the_step_formed_before_it():
 
     for found, expected in zip(pulled(stepped), pulled(formed), strict=True):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
+@generation_support.RIME_LAUNCHES
+def test_a_reverse_group_preserves_the_resets_and_adds_each_rows_parameter_gradients():
+    """Three different rows share parameters. The device fills on one row so the reverse can reuse its
+    checkpoint space. With unit decay and dyadic inputs the direct recurrence sums exactly."""
+    from dew.nn.kernels import generation
+
+    rows, length, channels, states = 3, 13, 32, 16
+    x = jnp.broadcast_to(jnp.arange(1, rows + 1, dtype=jnp.float32)[:, None, None], (rows, length, channels))
+    b = jnp.full((rows, length, states), 0.25, jnp.float32)
+    state = jnp.ones((rows, channels, states), jnp.float32)
+    args = (x, jnp.full_like(x, 0.5), jnp.zeros((channels, states), x.dtype), b, b,
+            jnp.ones((channels,), x.dtype), state)
+    starts = jnp.arange(length)[None, :] == jnp.array([0, 7, -1])[:, None]
+
+    def pull(fn):
+        _, vjp = jax.vjp(lambda *given: fn(*given, starts), *args)
+        return vjp((x, state))
+
+    scan = functools.partial(recurrence_selective.selective_scan, portable=selective_scan)
+    target = generation.gpu_target('sm90').replace(multiprocessors=2)
+    with generation.assumed(target, interpreted=True, rime=True), generation.chosen(selective_scan='rime'):
+        gradients = pull(scan)
+    for found, expected in zip(gradients, pull(stepwise), strict=True):
+        np.testing.assert_array_equal(found, expected)

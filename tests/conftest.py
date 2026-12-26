@@ -14,7 +14,6 @@ import urllib.parse
 from pathlib import Path
 
 import lane_environment
-import apart_records
 import check1_wire
 import rare_collection
 import tier_wire
@@ -95,12 +94,6 @@ def pytest_runtestloop(session):
         jax.jit(lambda x: x + 1)(0).block_until_ready()
         gc.collect()
         gc.freeze()
-
-
-def pytest_runtest_logreport(report):
-    """In a compile gate's process of its own, each test's outcome beside its records
-    (`apart_records.reported`)."""
-    apart_records.reported(report)
 
 
 _COMPILE_MARK = pytest.StashKey[tuple[int, int]]()
@@ -430,7 +423,7 @@ def compiled_ahead(request):
 @pytest.fixture(autouse=True)
 def exact_oracle(request):
     """Each template derivation's greedy extraction held to the exact optimum (`dew._cache.Passes.checked`):
-    a declaration greedy prices dearer is refused (`dew.algebra.extract.Dearer`) until it is extracted
+    a declaration greedy prices dearer is refused (`rime.GreedyDearerError`) until it is extracted
     exactly (`dew.algebra.derive.Reduction.exact`). A test marked `greedy_extraction` extracts greedily, as
     a run does: one of fitting or memory, whose derivations are the templates' own, which their tests and
     tests/test_algebra_laws.py hold exact, and solved again took a cold case's seconds."""

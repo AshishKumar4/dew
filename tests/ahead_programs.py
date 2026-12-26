@@ -16,18 +16,15 @@ def attention(q, k, v):
 
 
 def scanned(x, dt, rates, B, C, skip):
-    """The recurrence template's selective scan through its Mosaic launch, two warpgroups of channels: a
-    launch its compile certifies (`report.certified`), which a run handed the program compiled ahead runs as
-    built, certifying nothing. Its steps positive and its rates negative, as a model's are."""
-    with use(selective_scan="mosaic_gpu"):
+    """Rime's selective walk with positive steps and negative rates, as in Mamba."""
+    with use(selective_scan="rime"):
         return recurrence_selective.selective_scan(x, jax.nn.softplus(dt), -jnp.exp(rates), B, C, skip, None,
                                                    None, portable=selective_scan)[0]
 
 
 def programs(generation: str) -> dict:
     """Each program's function and argument shapes, by its name, for a GPU of `generation`: a product, the
-    selective scan's Mosaic launch (`scanned`), and the attention template's forward on Hopper alone, where it
-    is Mosaic GPU's, the route the pilot ran ahead."""
+    selective walk (`scanned`) and, on Hopper, the attention forward."""
     square = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     rows, states = (jax.ShapeDtypeStruct((1, 64, width), jnp.bfloat16) for width in (256, 16))
     rates, skip = jax.ShapeDtypeStruct((256, 16), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)

@@ -507,36 +507,30 @@ def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, decay_refs, dht_ref, do_ref, dv_r
             slot = jnp.where(r > 0, base + n + 1, left)
             for i in range(slices):
                 dh_ref[slot, pl.ds(i * 64, 64), :] = grad[i].astype(dh_ref.dtype)
-            # The chunk's tokens last first (an exchange of rows, its products exact: one nonzero term
-            # a row, bf16x6's three parts of an fp32 value its 24 bits, which one product of IEEE
-            # fp32 would compile to FMA loops on sm80): the readout's terms summed from the chunk's
-            # last token, the smallest first, as the portable math sums them
-            # (`recurrence_algebra.remembered`), where summed from the first the initial memory's
-            # gradient loses its precision (tests/test_fla_kda.py).
-            index = jnp.arange(chunk)
-            exchange = (index[:, None] + index[None, :] == chunk - 1).astype(jnp.float32)
+            # The readout sums from the last token, smallest terms first.
+            # Address those rows directly so the reversal costs no matrix product.
+            index = chunk - 1 - jnp.arange(chunk)
+            at = begin + (index if aligned else jnp.minimum(index, taken - 1))
 
-            def reversed_rows(x):
-                return _exactly(x.T, exchange, exact).T
+            def last_first(ref, *rest):
+                rows = ref[(at, *rest)]
+                return rows if aligned else jnp.where((index < taken)[:, None], rows, 0)
 
-            out_grad = read(do_ref)
+            out_grad = last_first(do_ref)
             dv = sum(_dot(read(k_ref, pl.ds(i * 64, 64)), grad[i].astype(k_ref.dtype), exact=exact)
                      for i in range(slices))
             final = begin + taken - 1
-            queries = [read(q_ref, pl.ds(i * 64, 64)) for i in range(slices)]
-            last_first = reversed_rows(out_grad)
+            queries = [last_first(q_ref, pl.ds(i * 64, 64)) for i in range(slices)]
             if per_key:
                 dv = dv + read(dv_ref).astype(jnp.float32)
                 kept = _kept_rows(g_ref, gl_ref, final, slices)
-                read_out = [_dot(reversed_rows(query).astype(query.dtype).T, last_first.astype(query.dtype),
-                                 exact=exact) for query in queries]
+                read_out = [_dot(query.T, out_grad.astype(query.dtype), exact=exact) for query in queries]
             else:
                 gate, last = _scalar_gates(g_ref, gl_ref, begin, taken, chunk)
                 dv = dv * _between(last, gate)[:, None] + read(dv_ref).astype(jnp.float32)
-                decay = _raised(*gate)[:, None]
+                decay = _raised(g_ref[at], None if gl_ref is None else gl_ref[at])[:, None]
                 kept = [_raised(*last)] * slices
-                read_out = [_split_dot(reversed_rows(query.astype(jnp.float32) * decay).T,
-                                       last_first.astype(out_grad.dtype), exact=exact)
+                read_out = [_split_dot((query.astype(jnp.float32) * decay).T, out_grad, exact=exact)
                             for query in queries]
             write_rows(_rows(dv2_ref, begin, chunk), taken, dv)
 
@@ -555,13 +549,13 @@ def _dhu_kernel(span_ref, q_ref, k_ref, w_ref, decay_refs, dht_ref, do_ref, dv_r
 class ChunkBwdDhu(_Launch):
     """`chunk_bwd_dhu`'s launch (tuning.KernelOp)."""
 
-    revision: int = 2
+    revision: int = 3
 
     NAME = "chunk_bwd_dhu"
     KEYS, VALUES = 'k', 'do'
     # 0/64/4/3 the fastest on an A100 and an H100 at Qwen3.5-0.8B's shape. One stage for fp32, three
     # overflowing an A100's block; fla's blocks for 99 KB devices (chunk_delta_h.py:352-353).
-    PICKS = _picks(Tiles(0, 64, 4, 3), small=Tiles(0, 64, 4, 1), wide_fp32=Tiles(0, 64, 4, 1),
+    PICKS = _picks(Tiles(0, 64, 4, 3), small=Tiles(0, 32, 8, 1), wide_fp32=Tiles(0, 64, 4, 1),
                    small_fp32=Tiles(0, 32, 4, 1))
     WIDE_KEYS_PICK = Tiles(0, 64, 4, 1)
     """The heuristic past `WIDEST` keys: the memory gradient is held a 64-key slice at a time, so
@@ -1110,20 +1104,64 @@ class KeyDecay:
     key_grad: Callable
 
 
-def prefix_limbs(g, dtype, chunk: int, decay_bound: float | None = None) -> int:
-    """The fp32 words a port call's decay prefix takes, the template's rule for its call
-    (`mainloop.prefix_limbs` over `g`'s decay a head or a key dimension, its least log decay a token
-    `decay_bound`, `chunk` and the operands' `dtype`, rounded as the call takes the run's fast forms' numbers,
-    `fast_rounding`): one, fla's one fp32 word (its chunk_local_cumsum); two, compensated, where a steep
-    token's rounded prefix would lose the mild decays after it. Every kernel's decay is its prefix
-    difference's exp2 where the call takes the fast forms' numbers, as fla's; else of the prefix's words
-    separated (`algebra.separated`), a whole part and a fraction, the fraction the kernels' low operand beside
-    it (row 17525). A decay a key dimension's one word is clamped where no bound holds it
-    (`mainloop.clamps`, `recurrence_chunk.fla_rule`)."""
-    from dew.nn.kernels.recurrence_chunk import fast_rounding
-    from dew.nn.kernels.templates.recurrence import mainloop
+ROUNDED_PREFIX_REACH = 2.0 ** 10
+"""The largest base-2 prefix a chunk's decays reach where a decay a key dimension's rounded sum alone stands
+for its compensated pair in any call (`prefix_limbs`): half an ulp there, 2^-14, a pair's decay's relative
+1e-5, below a bf16 product's rounding; check 1 held it against fla at every Kimi delta attention cell and
+stability regime."""
 
-    return mainloop.prefix_limbs(g.ndim == 4, decay_bound, chunk, dtype, rounded=fast_rounding(dtype))
+LOG2_DECAY_FLOOR = -160.0
+"""The least base-2 log decay a token a decay a key dimension's rounded prefix takes where no bound holds its
+chunk within `ROUNDED_PREFIX_REACH` (`clamps`): below fp32's least subnormal, 2^-149, so a pair across a token
+at it decays to zero, and its gradient through it is zero, as below it. Its chunk's prefix then within
+64 x 160, half an ulp there 2^-11, a pair's decay's relative 3.4e-4, inside a 16-bit call's rounding, where
+the prefix unclamped (a log decay of -2^26) rounded a later pair's -1 to zero, its decay one where it is
+exp(-1) (row 12067)."""
+
+DECAY_FLOOR = LOG2_DECAY_FLOOR / algebra.LOG2_E
+"""`LOG2_DECAY_FLOOR` as a natural log decay, the operands' (`clamped`)."""
+
+
+def bounded_prefix(decay_bound: float | None, chunk: int) -> bool:
+    """Whether decays bounded below by `decay_bound` a token hold a chunk of `chunk` tokens' base-2 prefix
+    within `ROUNDED_PREFIX_REACH`."""
+    return decay_bound is not None and chunk * -decay_bound * algebra.LOG2_E <= ROUNDED_PREFIX_REACH
+
+
+def prefix_limbs(g, dtype, chunk: int, decay_bound: float | None = None) -> int:
+    """The fp32 words a port call's decay prefix takes over `g`'s decay a head or a key dimension, its least
+    log decay a token `decay_bound`, `chunk` and the operands' `dtype`, rounded as the call takes the run's
+    fast forms' numbers (`fast_rounding`): one, fla's one fp32 word (its chunk_local_cumsum); two,
+    compensated, where a steep token's rounded prefix would lose the mild decays after it. A decay a head's
+    takes one where the call is rounded, as fla's chunk_local_cumsum sums it; a decay a key dimension's takes
+    one where the call is rounded, where its layer's bound holds a chunk's prefix within
+    `ROUNDED_PREFIX_REACH` (Kimi delta attention's -5 a token: 461) or where its operands are 16-bit, its
+    decays then clamped where no bound holds them (`clamps`). Every kernel's decay is its prefix difference's
+    exp2 where the call takes the fast forms' numbers, as fla's; else of the prefix's words separated
+    (`algebra.separated`), a whole part and a fraction, the fraction the kernels' low operand beside it (row
+    17525)."""
+    from dew.nn.kernels.recurrence_chunk import fast_rounding
+
+    rounded = fast_rounding(dtype)
+    if g.ndim != 4:
+        return 1 if rounded else 2
+    if rounded or bounded_prefix(decay_bound, chunk):
+        return 1
+    return 1 if jnp.dtype(dtype).itemsize == 2 else 2
+
+
+def clamps(g, dtype, chunk: int, decay_bound: float | None = None) -> bool:
+    """Whether a port call's log decays are clamped at `DECAY_FLOOR` before their prefix is summed
+    (`clamped`): a decay a key dimension's one-word prefix (`prefix_limbs`) that no bound holds within
+    `ROUNDED_PREFIX_REACH`, so a steep token's prefix keeps the mild decays after it."""
+    return (g.ndim == 4 and prefix_limbs(g, dtype, chunk, decay_bound) == 1
+            and not bounded_prefix(decay_bound, chunk))
+
+
+def clamped(decays: jax.Array) -> jax.Array:
+    """`decays`, natural log decays, at least `DECAY_FLOOR` (`clamps`' calls): a decay below it raised to it,
+    one at it kept, so the clamp's derivative is zero below the floor and one at it and above."""
+    return jnp.where(decays < DECAY_FLOOR, DECAY_FLOOR, decays)
 
 
 def bind_port(keyed: KeyDecay | None = None):
@@ -1151,8 +1189,7 @@ def bind_port(keyed: KeyDecay | None = None):
         words, rounded = prefix_limbs(g, q.dtype, chunk, decay_bound), fast_rounding(q.dtype)
         # Where the call takes the fast forms' numbers its prefix is one word summed and scaled in fp32
         # (`prefix_limbs`), its decays each one fp32 exponent of the prefix's differences, as fla's; else its
-        # words separated, each exponent exact (`algebra.decay_form`, the template's
-        # `mainloop.Call.plain_decays`), one word's too.
+        # words separated, each exponent exact (`algebra.decay_form`), one word's too.
         form = "fp32" if rounded else "compensated" if words == 2 else "float64"
         prefix = checkpoint_name(recurrence.cumulated(g, scale=RCP_LN2, chunk=chunk, spans=spans, form=form,
                                                       interpret=interpret),

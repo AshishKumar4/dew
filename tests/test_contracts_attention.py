@@ -177,37 +177,58 @@ def test_a_quantized_attention_holds_its_reverse_orders():
                           truth_fn=plain_causal, plain_fn=plain_causal, without=REVERSE_ONLY)
 
 
+def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
+    pytest.importorskip("qwix")
+    from dew.quantization import Quantization
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, value, causal):
+            zeros = jnp.zeros_like(value)
+            return attention.scaled_dot_product_attention(
+                zeros, zeros, value, implementation="rime", causal=causal, mask_fill=0.0 if causal else None)
+
+    model = Quantization(dtype="int8").apply(Model())
+    value = jnp.eye(16, dtype=jnp.bfloat16)[None, :, None, :]
+    variables = model.init(jax.random.key(0), value, causal=False)
+
+    def run(*, causal):
+        out, pull = jax.vjp(lambda x: model.apply(variables, x, causal), value)
+        return out, *pull(jnp.ones_like(out).at[:, 1:].set(0))
+
+    # Every logit is zero. A zero fill therefore gives exactly the unmasked scores.
+    for actual, expected in zip(run(causal=True), run(causal=False), strict=True):
+        np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+def _gated_attention(implementation, cos, sin, **options):
+    from dew.nn.kernels.templates.hooks import Hook, Kind, Side
+    from dew.nn.mixers.attention import _gate_of
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rotation_prologue
+
+    def call(query, key, value, gate, query_weight, key_weight):
+        _, tokens, _, width = query.shape
+        rotate = functools.partial(rotation_prologue, cos, sin, width, tokens,
+                                   norm=RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False))
+        return attention.scaled_dot_product_attention(
+            query, key, value, implementation=implementation, causal=True,
+            query_prologue=rotate(weight=query_weight), key_prologue=rotate(weight=key_weight),
+            output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)), **options)
+
+    return with_gradients(call)
 
 
 @pytest.mark.parametrize("dropping", [False, True], ids=["plain", "dropping"])
 def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_launch(dropping):
-    """A model's gated attention, its queries and keys RMS-normed then rotated (`rotation_prologue`, the
-    mixer's `_gated_hook`), on Rime's launch: one `rime.attention` forward stating its gate and its queries'
-    norm and rotation, a delta stating the gate (a dropping call's taken apart from its dropping `D`'s, which
-    states no gate), and a backward rotating the queries' and keys' gradients back; its output and the
-    gradients of the queries, keys, values, gate and both norms' weights on par with XLA's path (check 1), a
-    dropping call's with the reference path's, which draws its keys as Rime's launch does."""
-    from dew.nn.kernels.templates.hooks import Hook, Kind, Side
-    from dew.nn.mixers.attention import _gate_of
-    from dew.nn.norms import RowNorm
-    from dew.nn.programs import equations
-    from dew.nn.rope import rotary_freqs, rotation_prologue
+    """Check the gated launch and its six gradients, including a separate delta under dropout."""
+    from dew.nn.rope import rotary_freqs
 
     tokens, heads, width = 64, 4, 64
     cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
     dropped = ({"dropout_rate": 0.25, "dropout_rng": jax.random.key(3), "deterministic": False} if dropping
                else {})
-    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
-
-    def gated(implementation):
-        def call(query, key, value, gate, query_weight, key_weight):
-            prologues = (rotation_prologue(cos, sin, width, tokens, norm=norm, weight=query_weight),
-                         rotation_prologue(cos, sin, width, tokens, norm=norm, weight=key_weight))
-            return attention.scaled_dot_product_attention(
-                query, key, value, implementation=implementation, causal=True, query_prologue=prologues[0],
-                key_prologue=prologues[1], output_hook=Hook(_gate_of("sigmoid"), (Side(gate, Kind.OUTPUT),)),
-                **dropped)
-        return with_gradients(call)
+    gated = functools.partial(_gated_attention, cos=cos, sin=sin, **dropped)
 
     def draw(seed):
         shape = (1, tokens, heads, width)
@@ -216,10 +237,7 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
         weights = [1.0 + 0.1 * jax.random.normal(each, (width,)) for each in keys[4:6]]
         return (*operands, *weights, jax.random.normal(keys[6], shape).astype(jnp.bfloat16))
 
-    program = jax.make_jaxpr(gated("rime"))(*draw(0))
-    stated = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
-              for each in equations(program.jaxpr) if each.primitive.name == "composite"
-              and each.params["name"] == "rime.attention"]
+    stated = _composites(jax.make_jaxpr(gated("rime"))(*draw(0)))
     by_direction = {each["direction"]: each for each in stated}
     assert {"forward", "delta", "backward"} <= set(by_direction), stated
     forward, backward = by_direction["forward"], by_direction["backward"]
@@ -234,11 +252,7 @@ def test_a_gated_call_normed_and_rotated_takes_its_prologue_and_gate_in_rimes_la
 
 
 def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
-    """A call a CPU process places on a compile-only GPU (`jax.default_device`: a step compiled ahead on a CPU
-    host) reads that GPU's generation (`generation.device_generation`, the one it lowers for), as every
-    selector does: Rime's launch, its planner asked for that GPU, cuDNN's widest head and the route it
-    reports."""
-    query = jnp.zeros((1, 64, 4, 64), jnp.bfloat16)
+    query = jax.ShapeDtypeStruct((1, 64, 4, 64), jnp.bfloat16)
     with jax.default_device(generation.compile_only_gpus("sm90", 1)[0]), generation.routes() as taken:
         assert generation.device_generation() == generation.lowering_generation() == "sm90"
         assert attention.resolve_implementation("auto", query, query, published=False).kernel == "rime"
@@ -248,8 +262,6 @@ def test_a_call_placed_on_a_compile_only_gpu_chooses_its_kernels_for_that_gpu():
 
 
 def _routed(implementation: str, query, key, **facts) -> str:
-    """The kernel a call's route takes (`attention.resolve_implementation`, reported nowhere), or the one a
-    host without that kernel's library refuses to lower for the assumed GPU (`selection.Unlowerable`)."""
     from dew.nn.kernels.selection import Unlowerable
 
     try:
@@ -264,11 +276,6 @@ def _routed(implementation: str, query, key, **facts) -> str:
 ], ids=["h100 bf16", "b200 bf16", "a100 bf16", "h100 decode"])
 def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_reference(target, dtype, rows,
                                                                                         queries, width):
-    """Row 20185: at shapes the retired templates' receipts sent to a reference (an H100's bf16 calls to
-    FlashAttention-3, its fp32 decode steps to xla, a B200's bf16 grid to cuDNN, an A100's to
-    FlashAttention-2), 32 query heads over 8, causal (a decode step over 4096 keys of its lengths), traced
-    for that GPU, 'auto' takes Rime's launch, its planner asked of the call's own launches: those receipts
-    timed the template Rime replaced, not Rime."""
     query = jax.ShapeDtypeStruct((rows, queries, 32, width), dtype)
     keys = 4096 if queries == 1 else queries
     key = jax.ShapeDtypeStruct((rows, keys, 8, width), dtype)
@@ -280,38 +287,48 @@ def test_auto_attention_takes_rimes_launch_where_a_retired_receipt_routed_a_refe
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_bf16_attention_training_steps_launches_are_each_rimes_own(target):
-    """A causal bf16 attention's training step under 'auto' (32 query heads over 8, 128 wide), traced for an
-    H100 and a B200: its forward, its delta and its backward are each a `rime.attention` launch Rime's
-    planner takes (`composites.planned`), none declined for XLA to inline in its place; its output's
-    cotangent reaches the delta and the backward in the call's dtype, as their dO is (an f32 one had every
-    16-bit call's backward declined)."""
+    """A plain step passes bf16 dO. A Qwen3.5-4B packed step passes the gate's fp32 dO to the
+    backward, which must fit both that gradient and its partial RoPE pullback on each GPU."""
     from dew._rime import rows_dispatch
     from dew._rime.composites import common
 
-    query = jax.ShapeDtypeStruct((2, 512, 32, 128), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, 512, 8, 128), jnp.bfloat16)
+    def packed(query, key, value, gate, qw, kw, cos, sin, segments, dout):
+        return _gated_attention("auto", cos, sin, segment_ids=segments, max_segments=17)(
+            query, key, value, gate, qw, kw, dout)
 
     def step(query, key, value):
         out, pull = jax.vjp(functools.partial(attention.scaled_dot_product_attention, causal=True),
                             query, key, value)
         return pull(out)
 
+    shape = jax.ShapeDtypeStruct
+    q, k = (shape((2, 512, heads, 128), jnp.bfloat16) for heads in (32, 8))
+    wide, kv = (shape((4, 6144, heads, 256), jnp.bfloat16) for heads in (16, 4))
+    weight, angles = shape((256,), jnp.float32), shape((4, 6144, 32), jnp.float32)
     with generation.assumed(target):
         sm = rows_dispatch.target_sm()
         assert sm is not None
         with common.planned(sm) as verdicts:
-            jax.eval_shape(step, query, key, key)
-    assert [verdict for name, verdict in verdicts if name == "rime.attention"] == [None] * 3, verdicts
+            jax.eval_shape(lambda *xs: step(*xs), q, k, k)
+        assert [why for name, why in verdicts if name == "rime.attention"] == [None] * 3, verdicts
+        plain = jax.make_jaxpr(step)(q, k, k)
+    with generation.assumed(target, rime=True), generation.routes() as taken:
+        gated = jax.make_jaxpr(packed)(wide, kv, kv, wide, weight, weight, angles, angles,
+                                      shape((4, 6144), jnp.int32), wide)
+    for graph, dtype in ((plain, jnp.bfloat16), (gated, jnp.float32)):
+        launches = _composites(graph)
+        phases = {each["direction"]: each for each in launches}
+        assert len(launches) == 3 and set(phases) == {"forward", "delta", "backward"}, (dtype, *taken)
+        assert phases["backward"]["inputs"][3].dtype == dtype
+        if graph is gated:
+            assert phases["delta"]["gate"] == "sigmoid"
+            backward = phases["backward"]
+            assert backward["spans"] and backward["ids"] and backward["rotary_dim"] == 64
+            assert backward["query_rope"] and backward["key_rope"]
 
 
 def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_call_is_routed():
-    """Row 20183: the attention selector asks Rime's planner of the call's own launches, forward and reverse,
-    at the target's own facts (`AttentionCase.declined`, `rows_dispatch.target_facts`), never a launch
-    shape's at its catalog part's: on an H100 stated with 4 KiB of shared memory a block, which no launch's
-    tiles of 128-wide heads fit, 'auto' routes a causal bf16 call past Rime's launch and a call naming
-    Rime's is refused with the planner's reason (`KernelRefused`, its `plan`), where the catalog H100's
-    launches take it; a launch the planner declines is XLA's inlining of its decomposition only where the
-    call's whole scores fit no GPU's memory, its route saying so (`blockwise`)."""
+    """Use the actual shared memory and capacity when selecting or explicitly requesting Rime."""
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.targets import GpuTarget
 
@@ -346,17 +363,12 @@ def test_a_launch_rimes_planner_declines_at_its_gpus_facts_is_refused_where_the_
 
 
 def _scaled_output(out, scale):
-    """An output hook declared entrywise that is no gate: the output scaled by its side."""
     return out * scale
 
 
 def test_a_call_on_rimes_launch_takes_an_entrywise_output_hook_that_is_no_gate_past_its_launch():
-    """An output hook declared entrywise (`hooks.epilogue_hook`) that is no gate (`activations.Gated`), the
-    output scaled by a side, on Rime's launch: the launch states no gate, and its output takes the hook past
-    it, once; the output and the gradients of the queries, keys, values and scale on par with XLA's path
-    (check 1)."""
+    """Apply an ungated scaling hook once after the Rime launch and compare all four gradients with XLA."""
     from dew.nn.kernels.templates.hooks import Hook, Kind, Side, epilogue_hook
-    from dew.nn.programs import equations
 
     hook = epilogue_hook(_scaled_output)
 
@@ -368,36 +380,34 @@ def test_a_call_on_rimes_launch_takes_an_entrywise_output_hook_that_is_no_gate_p
         return with_gradients(call)
 
     def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 5)
-        operands = [jax.random.normal(each, (1, 64, 4, 64)).astype(jnp.bfloat16) for each in keys[:4]]
-        return (*operands, jax.random.normal(keys[4], (1, 64, 4, 64)).astype(jnp.bfloat16))
+        return tuple(jax.random.normal(each, (1, 64, 4, 64)).astype(jnp.bfloat16)
+                     for each in jax.random.split(jax.random.key(seed), 5))
 
-    program = jax.make_jaxpr(hooked("rime"))(*draw(0))
-    stated = [{key: leaves[0] for key, leaves, _ in each.params["attributes"]}
-              for each in equations(program.jaxpr) if each.primitive.name == "composite"
-              and each.params["name"] == "rime.attention"]
+    stated = _composites(jax.make_jaxpr(hooked("rime"))(*draw(0)))
     assert stated and not any(each.get("gate") for each in stated), stated
     assert_as_exact(jax.jit(hooked("rime")), jax.jit(hooked("xla")), draw, "rime under a scaling output hook",
                     seeds=FEWEST_SEEDS)
 
 
-def _composites(program, prefix: str = "rime.attention") -> list[dict]:
-    """The attributes each composite of `program` whose name starts with `prefix` states, its name among
-    them."""
+def _composites(program, *, include_decode=False) -> list[dict]:
     from dew.nn.programs import equations
 
-    return [{"name": each.params["name"], **{key: leaves[0] for key, leaves, _ in each.params["attributes"]}}
-            for each in equations(program.jaxpr) if each.primitive.name == "composite"
-            and each.params["name"].startswith(prefix)]
+    launches = [{"name": each.params["name"], "inputs": [var.aval for var in each.invars],
+                 **{key: leaves[0] for key, leaves, _ in each.params["attributes"]}}
+                for each in equations(program.jaxpr) if each.primitive.name == "composite"
+                and each.params["name"].startswith("rime.attention")]
+    if not include_decode:
+        assert all(call["name"] == "rime.attention" for call in launches), launches
+    return launches
 
 
 def test_a_call_on_rimes_launch_in_a_run_of_accurate_forms_states_them_forward_and_back():
-    """A bf16 call on Rime's launch in a run of accurate forms (`Numerics(forms="accurate")`, the forms
-    Rime's plan admitted it in): its forward, its delta and its backward each state the accurate form."""
+    """A static causal window stays in every phase of accurate attention."""
     from dew.nn.numerics import Numerics
 
     def loss(query, key, value):
-        out = attention.scaled_dot_product_attention(query, key, value, implementation="rime", causal=True)
+        out = attention.scaled_dot_product_attention(query, key, value, implementation="rime",
+                                                     causal=True, sliding_window=7)
         return jnp.sum(out.astype(jnp.float32) ** 2)
 
     draw = jax.random.normal(jax.random.key(0), (3, 1, 16, 2, 16)).astype(jnp.bfloat16)
@@ -405,6 +415,7 @@ def test_a_call_on_rimes_launch_in_a_run_of_accurate_forms_states_them_forward_a
         stated = _composites(jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*draw))
     assert {each["direction"] for each in stated} >= {"forward", "delta", "backward"}, stated
     assert all(each["accurate"] for each in stated), stated
+    assert all(each.get("window_size") == 7 and not each.get("spans") for each in stated), stated
 
 
 def _doubled(tile, positions):
@@ -412,74 +423,92 @@ def _doubled(tile, positions):
     return tile * 2
 
 
-@pytest.mark.parametrize("sites", ["query", "key", "another"])
+@pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths", "rows", "sine"])
 def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
-    """Rime's route of a call whose queries alone, or keys alone, carry a normed rotation
-    (`rotation_prologue`), the other site none (`NO_HOOK`), or whose queries carry a hook of another
-    function, which runs before the launch (`rope.rime_prologues`): its output and gradients on par with
-    XLA's route, which takes every prologue before its call (check 1)."""
     from dew.nn.kernels.templates.hooks import Hook
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotary_freqs, rotation_prologue
 
-    tokens, heads, width = 32, 2, 32
-    cos, sin = rotary_freqs(jnp.arange(tokens), width, 10000.0, dtype=jnp.float32)
-    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False)
+    mixed = sites in ("spans", "widths", "rows", "sine")
+    tokens, heads, width = (64, 4, 64) if mixed else (32, 2, 32)
+    batch = 2 if sites in ("rows", "sine") else 1
+    positions = jnp.arange(tokens)
+    full = sites in ("query", "key", "widths")
+    angles = rotary_freqs(positions, width if full else 32, 10000.0, dtype=jnp.float32)
+    norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False) if full else None
+    key_positions = jnp.stack((positions, positions + 1)) if batch == 2 else positions
+    cos, sin = rotary_freqs(key_positions, 32, 10000.0, dtype=jnp.float32)
 
     def routed(implementation):
         def call(query, key, value, weight):
-            rotated = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
-            hooks = {"query": (rotated, None), "key": (None, rotated),
-                     "another": (Hook(_doubled), None)}[sites]
-            return attention.scaled_dot_product_attention(
-                query, key, value, implementation=implementation, causal=True, query_prologue=hooks[0],
-                key_prologue=hooks[1])
+            rotated = rotation_prologue(*angles, width, tokens, norm=norm, weight=weight)
+            q, k = {"key": (None, rotated), "another": (Hook(_doubled), None)}.get(sites, (rotated, None))
+            if mixed:
+                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, width, tokens,
+                                      span="trailing" if sites == "spans" else "leading")
+            return attention.scaled_dot_product_attention(query, key, value, implementation=implementation,
+                                                           causal=True, query_prologue=q, key_prologue=k)
         return with_gradients(call)
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 5)
-        shape = (1, tokens, heads, width)
-        operands = [jax.random.normal(each, shape).astype(jnp.bfloat16) for each in keys[:3]]
-        cotangent = jax.random.normal(keys[4], shape).astype(jnp.bfloat16)
-        return (*operands, 1.0 + 0.1 * jax.random.normal(keys[3], (width,)), cotangent)
+        shape = (batch, tokens, heads, width)
+        x = [jax.random.normal(keys[i], shape).astype(jnp.bfloat16) for i in (0, 1, 2, 4)]
+        return (*x[:3], 1.0 + 0.1 * jax.random.normal(keys[3], (width,)), x[3])
 
-    assert _composites(jax.make_jaxpr(routed("rime"))(*draw(0)))
+    with generation.assumed("sm90" if mixed else None):
+        stated = _composites(jax.make_jaxpr(routed("rime"))(*draw(0)))
     assert_as_exact(jax.jit(routed("rime")), jax.jit(routed("xla")), draw,
                     f"rime's route, prologues: {sites}", seeds=FEWEST_SEEDS)
+    backward, = [each for each in stated if each["direction"] == "backward"]
+    if mixed:
+        assert backward["key_rope"] and not backward["query_rope"] and backward["rotary_dim"] == 32
 
 
-def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them():
-    """Qwen3's query norm in bf16 (`RowNorm.scale_after_cast`), which weighs the rows its cast rounded, a
-    cast Rime's prologue does not take: the queries Rime's launch reads, its prologue applied
-    (`rope.rime_prologues`, `composites.Prologue.applied`), are bitwise the model's own (the norm's module
-    call, `_RotatedRows.whole`), at angles of no turn, which rotate them exactly."""
+@pytest.mark.parametrize("case", ["narrow", "master", "weightless", "offset", "retyped"])
+def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them(case):
+    """At zero angles each scale gives exactly the model's bf16 rows. If a norm changes dtype,
+    both sides must round before rotation and apply the rotation and scaling only once."""
     from dew.nn.kernels.templates.hooks import NO_HOOK
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rime_prologues, rotary_freqs, rotation_prologue
 
     tokens, width = 16, 32
-    cos, sin = rotary_freqs(jnp.zeros(tokens), width, 10000.0, dtype=jnp.float32)
-    norm = RowNorm(1e-6, "bfloat16", scale_offset=False, scale_after_cast=True)
-    keys = jax.random.split(jax.random.key(0), 3)
-    query, key = (jax.random.normal(each, (2, tokens, 2, width)).astype(jnp.bfloat16) for each in keys[:2])
-    weight = (1.0 + 0.1 * jax.random.normal(keys[2], (width,))).astype(jnp.bfloat16)
-    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
-    launched = rime_prologues(hook, NO_HOOK, query, key)
+    changed = case == "retyped"
+    cos, sin = rotary_freqs(jnp.arange(tokens) if changed else jnp.zeros(tokens), width, 10000.0,
+                            dtype=jnp.float32)
+    a, b, c = jax.random.split(jax.random.key(0), 3)
+    dtype = jnp.float32 if changed else jnp.bfloat16
+    query, key = (jax.random.normal(seed, (2, tokens, 2, width)).astype(dtype) for seed in (a, b))
+    scale = 1.0 + 0.1 * jax.random.normal(c, (width,))
+    offset = case in ("weightless", "offset")
+    norm = RowNorm(1e-6, None if case == "master" else "bfloat16", offset, case in ("narrow", "master"))
+    weight = {"weightless": None, "offset": (scale - 1).astype(jnp.bfloat16),
+              "master": scale}.get(case, scale.astype(jnp.bfloat16))
+    scaling = {"scale": 0.5, "after": 1.5} if changed else {}
+    hook = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight, **scaling)
+    launched = rime_prologues(hook, hook if changed else NO_HOOK, query, key)
     taken = launched.query if launched.prologue is None else launched.prologue.applied(launched.query)
-    eager = hook.fn.whole(query, *(side.value for side in hook.sides))
-    assert taken.dtype == eager.dtype == jnp.bfloat16
-    np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(eager, np.float32))
+    sides = [side.value for side in hook.sides]
+    eager = hook.fn.whole(query, *sides)
+    if changed:
+        eager = eager.astype(dtype)
+    assert taken.dtype == eager.dtype == query.dtype
+    np.testing.assert_array_equal(taken * launched.factor, eager, strict=True)
+    if changed:
+        np.testing.assert_array_equal(launched.key, hook.fn.whole(key, *sides).astype(dtype), strict=True)
+        assert launched.key_angles is None and not launched.keys_as_given
+    else:
+        gain = 1 + weight if offset and weight is not None else weight
+        plain = dataclasses.replace(norm, scale_offset=False)
+        np.testing.assert_array_equal(eager, plain(query, gain), strict=True)
 
 
 @pytest.mark.parametrize(("heads", "kv_heads"), [(2, 2), (32, 8), (48, 1)],
                          ids=["heads", "grouped heads", "one key head"])
 def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its_keys(heads, kv_heads):
-    """A step of one query a row over its keys' lengths (`attention_kernels.decodes`: an H100's), its query
-    heads its key heads' or grouped over them past what XLA's folded attention takes (`FOLDED_PAIRS`), or over
-    one key head as StarCoder's (routed as the call holds its heads, not as query positions), the decode
-    selector naming Rime's (`generation.chosen(decode="rime")`): Rime's decode launches over its keys
-    as a dense cache (`attention_rime.decode`), none of its prefill's launch, its output on par with XLA's
-    decode (check 1)."""
+    """A one-query step over a dense cache uses only the selected decode launches.
+    Compare its output with XLA for equal heads, grouped queries and a single key head."""
     with ahead_on_the_host(wherever=True):
         lengths = jnp.asarray([9, 32], jnp.int32)
 
@@ -497,7 +526,8 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
                                                     strict=True))
 
     with generation.routes() as taken:
-        names = {each["name"] for each in _composites(jax.make_jaxpr(stepped("rime"))(*draw(0)))}
+        direct = jax.make_jaxpr(stepped("rime"))(*draw(0))
+        names = {each["name"] for each in _composites(direct, include_decode=True)}
     assert {route.choice for route in taken if route.kernel == "rime"} == {generation.Choice.DECODE}, taken
     assert names and all(name.startswith("rime.attention_decode") for name in names), names
     assert_as_exact(jax.jit(stepped("rime")), jax.jit(stepped("xla")), draw, "rime's decode of a dense step",
@@ -514,7 +544,7 @@ def test_a_decode_step_the_decode_selector_gives_rime_runs_rimes_decode_over_its
         program = jax.make_jaxpr(filled)(*draw(0))
     choices = {route.choice for route in routes if route.kernel == "rime"}
     assert choices == {generation.Choice.ATTENTION}, routes
-    assert {each["name"] for each in _composites(program)} == {"rime.attention"}, _composites(program)
+    assert {each["name"] for each in _composites(program, include_decode=True)} == {"rime.attention"}
 
 
 MIXER_TOKENS = 64
@@ -529,6 +559,8 @@ MIXER_LAYERS = {
     "qwen3": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_after_cast=True)),
     "gemma": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True,
                                                     attention_scale=24.0 ** -0.5, rope_theta=1e6)),
+    "weightless": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True),
+                                              qk_norm_weight=False),
     "qwen3.5": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True, output_gate=True,
                                                       partial_rotary_factor=0.25,
                                                       partial_rotary_type="default")),
@@ -548,9 +580,9 @@ output hook: Qwen3's, Gemma's, Qwen3.5's (a quarter of each head rotated), QSA's
 
 @pytest.mark.parametrize("family", MIXER_LAYERS)
 def test_a_prologued_mixer_on_rimes_route_is_on_par_with_its_heads_taken_before_it(family):
-    """A mixer of `MIXER_LAYERS` on Rime's route and on XLA's (`generation.chosen(attention=...)`): its output
-    and every gradient on par with the same layer probed for its QK logits (`QK`), which takes its heads'
-    norm and rotation before the call (check 1, against the layer in float64)."""
+    """Compare each mixer and its gradients with the same layer applying its QK hooks before attention."""
+    from model_support import attending
+
     layer = MIXER_LAYERS[family]()
     x = jnp.zeros((2, MIXER_TOKENS, 128), jnp.bfloat16)
     params = nn.unbox(layer.init(jax.random.key(0), x))
@@ -564,15 +596,8 @@ def test_a_prologued_mixer_on_rimes_route_is_on_par_with_its_heads_taken_before_
         return layer.apply(params, x, mutable=[QK])[0]
 
     def on_routes(fn):
-        taken = with_gradients(fn)
-
-        def call(*args):
-            out = {}
-            for route in routes:
-                with generation.chosen(attention=route):
-                    out[route] = taken(*args)
-            return out
-        return call
+        calls = {route: attending(route)(with_gradients(fn)) for route in routes}
+        return lambda *args: {route: run(*args) for route, run in calls.items()}
 
     wide = layer.clone(dtype=jnp.float64) if family == "latent" else layer.clone(
         ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))

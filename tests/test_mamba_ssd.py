@@ -7,8 +7,6 @@ Triton kernels. The port's distance from float64 against mamba_ssm's own at trai
 gate (docs/performance.md, "The Mamba-2 SSD scan").
 """
 
-import contextlib
-import dataclasses
 import functools
 from pathlib import Path
 
@@ -16,8 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, interprets, lowers
-from map_judge import marked_seeds
+from generation_support import interprets
 from port_support import row_names_port
 from reference_error import (
     PRECISION,
@@ -32,16 +29,11 @@ from reference_error import (
 )
 from sharded import assert_runs_per_shard
 from ssd_support import mamba_ssd_draw, mamba_ssd_xla, ssd_value_and_grad
-from test_recurrence_chunk import formed, on_route
-from tool_support import load
 from tuned import configs_by_kernel
 
 from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.kernels import generation, mamba_ssd, tuning
-from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import refusals
-from dew.nn.kernels.templates.recurrence import template
 from dew.nn.mixers.mamba2 import Mamba2, chunk_ssd
 
 pytestmark = pytest.mark.kernel
@@ -56,11 +48,6 @@ SHARDED_SEEDS = 256
 by `seeds_for` on the port (2026-10-21, on armada): the fewest for which one device compared with itself
 resolves the factor, its final state's leaf the last to."""
 
-SKIPPED = (1, 64, 4, 16, 2, 16)
-"""The packed skip site's rows, tokens, heads, head width, groups and state width: a row of documents whose
-laid chunks, as many as its worst case, are more than its sequences take."""
-SKIPPED_SEEDS = 8
-"""The packed skip site's declared draws, sized by `seeds_for` on armada, paired."""
 
 SHARDED = (4, 80, 8, 16, 2, 16)
 """The per-shard site's rows, tokens, heads, head width, groups and state width: the final state needs the
@@ -193,249 +180,6 @@ def _port_holds_check_1(case):
                     truth_fn=as_given(lambda *args: (truth(*args),) * count))
 
 
-def the_template_is_as_exact_as_mamba_ssm():
-    """The SSD on the recurrence template under the run's fast forms (`chunk_ssd` with the scan's selector
-    named 'mosaic_gpu'), whose 16-bit numbers are mamba_ssm's (`chunk_forward.prepared`): every output and
-    gradient on par with recorded mamba_ssm on its bf16 case's declared draws, mamba_ssm's own distance from
-    float64 at the same inputs the bound (check 1), the truth Dew's float64 path as the port's test takes
-    it. A GPU cell (tests/test_gpu_recurrence.py): interpreted, the template's training at the case's shape
-    outlasts a test's budget. Its fp32 cases are the accurate forms' bar's
-    (test_recurrence_template_stability)."""
-    case = "bf16"
-    stored = recording(SEEDED)
-    stored.pop(PRECISION, None)
-    seeds = declared_seeds(SEEDED)[case]
-    shape, chunk, dtype, documents = seeded_case(case, stored)
-    draw, reference, truth = indexed_recording(
-        stored, case, seeds, inputs_of=lambda seed: mamba_ssd_draw(seed, shape, dtype, documents),
-        truth_fn=jax.jit(lambda inputs: mamba_ssd_xla(inputs, chunk)))
-
-    def run(index, arrays):
-        del index
-        with generation.chosen(ssd="mosaic_gpu"):
-            return mamba_ssd_xla(arrays, chunk, dtype)
-
-    # Dew's arm the gate's to compile, a GPU tier's prepare ahead of its run, beside the recording's
-    # reference and truth as it gives them, which a prepare reads and never runs (row 8497; wrapped run as
-    # given, the prepare ran the truth's program and the run compiled Dew's on its GPU).
-    assert_as_exact(jax.jit(run), reference, draw, f"the template against mamba_ssm, {case}", seeds=seeds,
-                    truth_fn=truth)
-
-
-def receipt_shape(name: str) -> tuple[tuple[int, ...], int]:
-    """An SSD receipt's shape (tools/benchmark_recurrence.py's `SHAPES[name]`, the one statement of a
-    receipt's geometry) as `mamba_ssd_draw` takes it, `(rows, tokens, heads, head width, groups, state
-    width)`, and its chunk."""
-    shape = load("benchmark_recurrence").SHAPES[name]
-    return ((shape.batch, shape.length, shape.value_heads, shape.value_width, shape.key_heads,
-             shape.key_width), shape.chunk)
-
-
-SSD_HEAD_AXES = {"x": 2, "dy": 2, "dt": 2, "a": 2, "A": 0, "D": 0, "dt_bias": 0, "h0": 1, "dfinal": 1, "y": 2,
-                 "final": 1}
-"""Each SSD draw's array's and each of `mamba_ssd_xla`'s outputs' heads axis; B's and C's groups are their
-third."""
-
-
-def one_group(arrays: dict, group) -> dict:
-    """An SSD draw, or its outputs and gradients (`mamba_ssd_xla`'s), at group `group`'s heads and states
-    alone (an int32 scalar, traced or not): the group's computation whole, every head of it reading only its
-    group's B and C, so the call over the group alone gives them (heads a group's in order, `ssd_orbit`
-    permuting heads within groups)."""
-    heads = arrays["x"].shape[2] // arrays["B"].shape[2]
-    taken = {name: jax.lax.dynamic_slice_in_dim(value, group * heads, heads, axis=SSD_HEAD_AXES[name])
-             for name, value in arrays.items() if name in SSD_HEAD_AXES}
-    groups = {name: jax.lax.dynamic_slice_in_dim(arrays[name], group, 1, axis=2) for name in ("B", "C")}
-    return {**arrays, **taken, **groups}
-
-
-def the_template_at_nemotron_h_30bs_widths_is_as_exact_natively_as_interpreted_on_an_a100():
-    """The cutover's native check: an A100's Nemotron-H 30B SSD training moved onto the template, its port
-    cell retired, so the template's native
-    launches at the receipt's production widths and geometry (`receipt_shape`: one row of 4096 tokens, 64
-    heads of 64, eight groups of 128-wide states, chunks of 128; bf16, no documents), its output, final state
-    and every gradient at one group's heads (`one_group`, each draw's its seed's of the eight), on par with
-    the same template interpreted at the A100's route on the host over that group alone
-    (`generation.assumed("sm80", interpreted=True)` under the CPU's placement: on the GPU an interpreted
-    assumption still issues native launches, `generation.backend` reading the placement) and
-    run as given, outside the gate's GPU programs, from float64 (check 1, Dew's XLA path in float64 the
-    truth), over eight draws; the host's lowering, once in its own context, launching no Mosaic GPU kernel.
-    One group interpreted, the eighth of the receipt's heads: the whole call interpreted on the host holds
-    the cell's GPU allocation idle for as long as the interpreter runs, which one group bounds. A GPU cell
-    (tests/test_gpu_recurrence.py, the native arm forcing the template): the interpreter cannot see a native
-    compilation's defects."""
-    shape, chunk = receipt_shape("nemotron-h-30b-ssd")
-    host = jax.devices("cpu")[0]
-
-    def native(arrays, group):
-        with generation.chosen(ssd="mosaic_gpu"):
-            return one_group(mamba_ssd_xla(arrays, chunk, jnp.bfloat16), group)
-
-    # One compilation on the host, in the reference's own context at its first draw, every draw's after.
-    hosted = jax.jit(lambda arrays: mamba_ssd_xla(arrays, chunk, jnp.bfloat16))
-    compiled = []
-
-    def interpreted(arrays, group):
-        with _host_interpreted(host):
-            placed = jax.device_put(one_group(arrays, group), host)
-            if not compiled:
-                lowered = hosted.lower(placed)
-                # The reference's launches the interpreter's, none a Mosaic GPU kernel; the native arm forces
-                # the template (`chosen`), the cell's `native` metadata classifying it for the GPU tier.
-                assert not [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
-                compiled.append(lowered.compile())
-            return compiled[0](placed)
-
-    # The reference runs as it is given (`as_given`), on the host, outside the gate's GPU programs.
-    def draw(seed: int):
-        # Each draw's compared group its own, the seed's of the receipt's eight.
-        return mamba_ssd_draw(seed, shape, jnp.bfloat16, documents=False), np.int32(seed % shape[4])
-
-    assert_as_exact(jax.jit(native), as_given(interpreted), draw,
-                    "the template natively against interpreted at Nemotron-H 30B's widths, an A100", seeds=8,
-                    truth_fn=jax.jit(lambda arrays, group: mamba_ssd_xla(one_group(arrays, group), chunk)))
-
-
-@contextlib.contextmanager
-def _host_interpreted(host):
-    """The template interpreted at an A100's route under the host's placement, where its launches are the
-    interpreter's (the A100 cutover cell's reference)."""
-    with jax.default_device(host), generation.assumed("sm80", interpreted=True), \
-            generation.chosen(ssd="mosaic_gpu"):
-        yield
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_a_packed_calls_skip_gradient_on_the_template_is_as_exact_as_on_mamba_ssms_port():
-    """A bf16 SSD over packed documents on the recurrence template under the fast forms, its skip in the
-    template's own walk (`recurrence_chunk._rated_scan`'s `fused`), interpreted at the interpreter's route:
-    the skip's gradient on par with the port of mamba_ssm's kernels' (check 1; the portable math's sums it
-    exactly). Summed over every laid row, it read the rows of chunks no sequence takes, which the walk never
-    writes: not finite on every draw, natively on an H100 and interpreted. Its eight
-    draws (`SKIPPED_SEEDS`) two map tasks, as one ran past a group's bound (row 12096)."""
-    def skip_gradient(kernel):
-        def run(arrays):
-            with generation.chosen(ssd=kernel):
-                return mamba_ssd_xla(arrays, 16, jnp.bfloat16)["D"]
-
-        return formed("fast", run)
-
-    def draw(seed):
-        return (mamba_ssd_draw(seed, SKIPPED, jnp.bfloat16, documents=True),)
-
-    def truth(arrays):
-        # The portable math over the draw's own operands, uncast: float64 in the truth, where it sums the
-        # skip's gradient exactly.
-        with generation.chosen(ssd="xla"):
-            return mamba_ssd_xla(arrays, 16)["D"]
-
-    assert_as_exact(jax.jit(skip_gradient("mosaic_gpu")), jax.jit(skip_gradient("pallas")), draw,
-                    "the packed skip's gradient on the template", seeds=SKIPPED_SEEDS,
-                    truth_fn=jax.jit(truth))
-
-
-RATED = (1, 512, 2, 80, 1, 128)
-"""The rate site's rows, tokens, heads, head width, groups and state width: Nemotron-H 4B's widths (heads of
-80, a state of 128) over two heads of one group and two of its chunks (`RATED_CHUNK`), across which the
-template's chunks cross more boundaries than the port's one."""
-RATED_CHUNK = 256
-"""Nemotron-H 4B's chunk (tools/benchmark_recurrence.py's `nemotron-h-4b-ssd`), the port's."""
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_the_templates_ssd_training_at_the_4bs_widths_is_as_exact_as_the_ports(request):
-    """Mamba-2's SSD training at Nemotron-H 4B's widths and chunk (`RATED`) on the recurrence template under
-    the run's fast forms, interpreted on an A100's route (mma.sync's bundle at its facts): every output and
-    gradient on par with the port of mamba_ssm's kernels' (check 1), the truth the portable math's in
-    float64. Its chunk boundaries at one bf16 limb throughout put the rate's gradient `dA` past the port's
-    distance from float64, interpreted and natively, every other leaf on par; its default schedule's gated
-    keys in two limbs (`mainloop.Tiles.rate_boundary` 'keys') hold it within it. Its declared draws
-    (`seeds_for` on armada, paired) its mark's, eight as map tasks of four and a judge, the redraw its second
-    stage's tasks where the first leaves a leaf unresolved: in one process the site exceeds a task's budget
-    (row 14234)."""
-    def on(kernel):
-        def run(arrays):
-            with generation.chosen(ssd=kernel):
-                return mamba_ssd_xla(arrays, RATED_CHUNK, jnp.bfloat16)
-
-        return formed("fast", run)
-
-    def draw(seed):
-        return (mamba_ssd_draw(seed, RATED, jnp.bfloat16, documents=False),)
-
-    def truth(arrays):
-        with generation.chosen(ssd="xla"):
-            return mamba_ssd_xla(arrays, RATED_CHUNK)
-
-    with on_route("sm80"):
-        assert_as_exact(jax.jit(on("mosaic_gpu")), jax.jit(on("pallas")), draw,
-                        "Nemotron-H 4B's SSD training on the template", seeds=marked_seeds(request),
-                        truth_fn=jax.jit(truth))
-
-
-
-@pytest.mark.parametrize('form', ['grouped-dB-dC', 'fused-score'])
-def test_a_readout_apart_from_its_own_write_has_no_diagonal_gradient_on_a_measured_read(form):
-    """A readout apart from its token's own write (`apart`, Mamba-3's) on the reads its measured cells take,
-    the grouped SSD dB/dC and the fused Lightning score gradient, both of which keep the scores' diagonal: a
-    write at token 0 and token 64, each a unit key and value, read at 64 by a unit query, reads the first
-    alone, so the query's gradient there is 1 and the token's own key's 0, as the readout reads it, where a
-    kept diagonal makes them 2 and 1 (row 15195)."""
-    from dew.nn.kernels.templates.recurrence import mainloop, template
-
-    grouped = form == 'grouped-dB-dC'
-    heads = 2 if grouped else 1
-    x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
-    k = x.at[0, (0, 64), 0, 0].set(1.)
-    v = jnp.repeat(x.at[0, (0, 64), 0, 0].set(1.), heads, axis=2)
-    q = x.at[0, 64, 0, 0].set(1.)
-    beta = jnp.ones(v.shape[:-1], jnp.float32)
-    g = jnp.zeros_like(beta)
-    tiles = (mainloop.Tiles(16, 1, chunk=64, rate_boundary='keys', grouped_read=True) if grouped
-             else mainloop.Tiles(16, 1, chunk=64, local_scores=True))
-
-    def read(q, k):
-        out = template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1., apart=1,
-                                   tiles=tiles, decayed=grouped, unit_write=not grouped)[0]
-        return out[0, 64, 0, 0].astype(jnp.float32)
-
-    with on_route('sm80'):
-        out, (dq, dk) = jax.jit(jax.value_and_grad(read, argnums=(0, 1)))(q, k)
-    np.testing.assert_array_equal(out, 1.)
-    np.testing.assert_array_equal(dq[0, 64, 0, 0], 1.)
-    np.testing.assert_array_equal(dk[0, (0, 64), 0, 0], [1., 0.])
-
-
-@pytest.mark.parametrize('grouped', [False, True], ids=['local', 'grouped-dB-dC'])
-def test_an_ssds_limbed_memories_keep_their_low_limb_for_dA(grouped):
-    """A memory of `1 + 2^-8` (a bf16 midpoint, its low limb `2^-8`) entering a chunk read at its token 64:
-    every limb kept (`mainloop.Tiles.rate_boundary` 'both') the rate's gradient there reads the memory whole,
-    `1 + 2^-8`, and the default schedule's (gated keys alone in two limbs, 'keys', its dB/dC read grouped
-    or not) reads the same output, its forward the memories' leading limbs either way."""
-    from test_recurrence_chunk import on_route
-
-    from dew.nn.kernels.templates.recurrence import mainloop, template
-
-    x = jnp.zeros((1, 128, 1, 64), jnp.bfloat16)
-    k = x.at[0, 0, 0, 0].set(1.).at[0, 1, 0, 0].set(2. ** -8)
-    v = jnp.repeat(x.at[0, :2, 0, 0].set(1.), 2, axis=2)
-    q = x.at[0, 64, 0, 0].set(1.)
-    beta = jnp.ones(v.shape[:-1], jnp.float32)
-
-    def read(mode, g):
-        tiles = mainloop.Tiles(16, 1, chunk=64, rate_boundary=mode, grouped_read=grouped and mode == 'keys')
-        return template.mosaic_rule(q, k, v, g, beta, rounded=True, delta=False, scale=1.,
-                                    tiles=tiles)[0][0, 64, 0, 0].astype(jnp.float32)
-
-    with on_route('sm80'):
-        def run(mode):
-            return jax.jit(jax.value_and_grad(functools.partial(read, mode)))(jnp.zeros_like(beta))
-        whole, rate = run('both')
-        default, _ = run('keys')
-    np.testing.assert_array_equal(rate[0, 64, 0], 1. + 2. ** -8)
-    np.testing.assert_array_equal(default, whole)
-
-
 def test_the_port_takes_widths_padded_to_powers_of_two():
     """A scan whose head and state widths are no powers of two (Nemotron-H 4B's 80-wide heads) runs on the
     port over its operands padded with zero columns (`recurrence_chunk._rated_scan`): its output, final
@@ -551,105 +295,3 @@ def test_the_port_keeps_the_kernel_contract_on_a_mesh(axis, split):
 
     assert_runs_per_shard(ported, draw, specs, mesh, f"ssd split over {axis}", seeds=SHARDED_SEEDS,
                           truth_fn=exact)
-
-
-@COMPILES_ON_CPU
-@lowers("sm80")
-def test_the_seeded_bf16_ssd_training_step_compiles_for_an_a100():
-    """The seeded bf16 SSD training step (`the_template_is_as_exact_as_mamba_ssm`'s) compiled for a
-    compile-only A100: its query/key launch, which spills at its derived value block, narrows that block and
-    holds, where it once refused the call (rows 14261, 14264)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    shape, chunk, dtype, documents = seeded_case("bf16")
-    arrays = mamba_ssd_draw(0, shape, dtype, documents=documents)
-    shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), arrays)
-
-    def step(inputs):
-        with generation.chosen(ssd="mosaic_gpu"):
-            return mamba_ssd_xla(inputs, chunk, dtype)
-
-    records = compile_mosaic_kernels([KernelCase("seeded-bf16-ssd", lambda: (step, (shapes,)))], "sm80")
-    assert mosaic_failures(records) == [], records
-
-
-QUERY_KEY = "recurrence_query_key"
-"""The SSD's query/key gradients' launch."""
-
-
-def _ssd_bound(batch: int, length: int, heads: int, value_width: int, groups: int, key_width: int, *,
-               dtype: jnp.dtype, documents: bool):
-    q = k = jax.ShapeDtypeStruct((batch, length, groups, key_width), dtype)
-    v = jax.ShapeDtypeStruct((batch, length, heads, value_width), dtype)
-    g = jax.ShapeDtypeStruct((batch, length, heads), jnp.float32)
-    beta = jax.ShapeDtypeStruct((batch, length, heads), jnp.float32)
-    starts = jax.ShapeDtypeStruct((batch, length), jnp.bool_) if documents else None
-    return template.MOSAIC.bind(q, k, v, g, beta, None, starts, delta=False, rounded=True)
-
-
-def test_a_spilled_query_key_launch_narrows_its_own_block_alone():
-    """The seeded bf16 SSD's training on an A100 whose query/key launch a compile spills with no producer or
-    residency rung left (rows 14261, 14264): the call derives legal tiles that walk a narrower value block in
-    that launch, and every other launch as it was."""
-    shape, _, dtype, documents = seeded_case("bf16")
-    target = generation.gpu_target("sm80")
-    bound = _ssd_bound(*shape, dtype=dtype, documents=documents)
-
-    def launches() -> tuple:
-        tiles = template.MOSAIC.derived(bound, target)
-        assert tiles is not None and template.MOSAIC.legal(bound, tiles, target), tiles
-        return tiles, {launch.name: launch
-                       for launch in template.MOSAIC.launches(bound, tiles, target, backward=True)}
-
-    with refusals.scope(), generation.assumed(target):
-        tiles, before = launches()
-        refusals.refuse_launch(template.MOSAIC, bound, tiles, {QUERY_KEY})
-        _, after = launches()
-    spilled, narrowed = before.pop(QUERY_KEY), after.pop(QUERY_KEY)
-    assert narrowed.block < spilled.block and spilled.block % narrowed.block == 0, (spilled, narrowed)
-    assert after == before
-
-
-def test_a_refused_keys_split_derives_its_unsplit_tiles():
-    """Nemotron-H 4B's bf16 SSD on an sm80 under the fast forms, whose walk takes its key head's blocks in
-    programs apart past one wave (`template.Mosaic._split`, row 15695): with the split tiles refused (a
-    compile past their rungs, `_chunked`'s round), the derivation takes the unsplit tiles it allowed, at the
-    same value block, never offering the refused split again (row 15746: each round rebuilt it from the
-    unsplit tiles). A round refuses the training call's tiles as its derivation gives them, the joined
-    tiles less a forward alone's own (`Tiles.forward`).
-
-    The same call in fp16, whose forward the template takes and whose gradient the port trains
-    (`recurrence_chunk.SCAN`, `Mosaic.trains`), derives its tiles at its forward's price, tracing no backward
-    the template refuses (row 16126's review: its derivation raised `mosaic_rule`'s refusal).
-
-    Its chunks, 64 and 128 both legal, are priced by their launches under the caller's FSDP mesh, its axis
-    automatic: traced as each device's launch runs inside its `manual_map` (`launches.priced_trace`), never
-    under that mesh, whose automatic axes a launch refuses (`sharding.per_shard`: a gated delta net's step
-    over eight compile-only H100s raised there)."""
-    sm80 = generation.gpu_target("sm80")
-    bound = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.bfloat16, documents=False)
-    fast = dataclasses.replace(generation.numerics(), forms="fast")
-    fsdp = jax.sharding.AbstractMesh((2,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,))
-    with refusals.scope(), generation.assumed(sm80), generation.run_precision(fast):
-        with jax.sharding.use_abstract_mesh(fsdp):
-            split = template.MOSAIC.derived(bound, sm80)
-        assert split is not None and split.split_keys, split
-        half = _ssd_bound(1, 4096, 96, 80, 8, 128, dtype=jnp.float16, documents=False)
-        assert template.MOSAIC.derived(half, sm80) is not None and not template.MOSAIC.trains(half, sm80)
-        trained = dataclasses.replace(split, forward=None)
-        unsplit = template.MOSAIC._derive(bound, sm80, split.chunk, training=True, refused={trained})
-        assert unsplit is not None and not unsplit.split_keys and unsplit.block_v == split.block_v, unsplit
-
-        # Spill the short chunk's query/key walk down to its narrowest block. A compile's refusal of
-        # every such launch does not exhaust the device's resources at the next chunk length.
-        seen = set()
-        offered = split
-        while offered is not None and offered.chunk == split.chunk:
-            assert offered not in seen, offered
-            seen.add(offered)
-            refusals.refuse_launch(template.MOSAIC, bound, offered, {QUERY_KEY})
-            for rung in template.MOSAIC.rungs(bound, offered):
-                refusals.refuse_launch(template.MOSAIC, bound, rung, {QUERY_KEY})
-            offered = template.MOSAIC.derived(bound, sm80)
-        assert offered is not None and offered.chunk > split.chunk, seen

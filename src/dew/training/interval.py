@@ -77,9 +77,9 @@ class Book(NamedTuple):
 
     `loss` sums the loss since the last checkpoint. `bad_run` is the current
     streak of non-finite losses and `worst_bad_run` the longest since the last
-    check. `training` and `tokens` sum the objective's analytical training FLOPs
-    and real tokens, and `norms` and `commits` the committed gradient norms
-    and their count, since the last log. `scored` sums the real tokens every step
+    check. `tokens` sums real tokens committed since the fit began. `training`,
+    `norms` and `commits` sum the analytical FLOPs, gradient norms and commit
+    count since the last log. `scored` sums the real tokens every step
     since the last log scored, committed or not: the steps' share of the tokens
     they computed (`Interval.computed`) is that.
     """
@@ -226,8 +226,9 @@ class Interval:
     the log is queued (`Taken`), never blocking the step loop on a result.
     The first step places them where its loss is, and `fresh` keeps them at
     zero there, for a counter's restart to reuse rather than build again.
-    `tokens_before_log` is the real tokens of the runs before this fit and
-    `logged_tokens` those of its logged intervals, on the devices.
+    `tokens_before_log` is the real tokens of the runs before this fit.
+    `book.tokens` counts the fit's commits across intervals. `logged_tokens`
+    holds that count at the previous log, so no log dispatches a sum.
     `steps` counts since the last checkpoint, the rest since the last log.
     The records and FLOPs are summed per step rather than taken off the
     dataset's batch, so a ramped interval reports the records it read and
@@ -464,10 +465,9 @@ class Interval:
     def clocked(self, pending: jax.Array | None) -> tuple[int, int]:
         """The lifetime real tokens (`real_tokens`) and the tokens an update's open window holds
         (`pending`, `TrainState.pending_tokens`; 0 for none), in one read off the devices."""
-        counted = [tokens for tokens in (self.logged_tokens, self.book.tokens if self.tokens_counted and
-                                         self.book is not None else None) if tokens is not None]
+        counted = self.book.tokens if self.tokens_counted and self.book is not None else self.logged_tokens
         read, held = jax.device_get((counted, pending))
-        return (self.tokens_before_log + sum(Count.host(tokens) for tokens in read),
+        return (self.tokens_before_log + (0 if read is None else Count.host(read)),
                 0 if held is None else Count.host(held))
 
     def take(self, step: int, loss: jax.Array, aux: Mapping[str, jax.Array], accepted: jax.Array,
@@ -480,11 +480,12 @@ class Interval:
         they stand at the step."""
         streak, book = self.streak(), self.book
         rate, scale = copies
+        counted = book if self.tokens_counted else None
         reading = Reading(loss, aux, accepted, streak, rate, scale, rollout,
                           None if book is None else (book.norms, book.commits),
                           book.training if self.model_counted and book is not None else None,
-                          book.tokens if self.tokens_counted and book is not None else None, statistics,
-                          self.inspected, book.scored if self.tokens_counted and book is not None else None,
+                          None if counted is None else (counted.tokens, self.logged_tokens),
+                          statistics, self.inspected, None if counted is None else counted.scored,
                           (book.closed, book.closed_commits, book.closed_training, book.closed_scored)
                           if self.tallies and book is not None else None)
         # The copies to the host begin now, so the log's read waits on nothing but the step itself.
@@ -503,9 +504,8 @@ class Interval:
         taken = Taken(step, self, dataclasses.replace(self), reading, done, tuple(self.tallies),
                       self.watch.handed if self.watching is not None else -1)
         self.tallies = []
-        if self.tokens_counted and book is not None:
-            self.logged_tokens = book.tokens if self.logged_tokens is None else added_tokens(
-                self.logged_tokens, book.tokens)
+        if counted is not None:
+            self.logged_tokens = counted.tokens
         self.since_log, self.samples, self.computed = 0, 0, 0
         self.flops, self.rollout_seconds, self.waited, self.compiling = NO_FLOPS, 0.0, 0.0, 0.0
         self.rollout_copied = 0
@@ -513,7 +513,7 @@ class Interval:
         self.inspected = None
         if book is not None and self.fresh is not None:
             fresh = self.fresh
-            self.book = book._replace(training=fresh.training, tokens=fresh.tokens, norms=fresh.norms,
+            self.book = book._replace(training=fresh.training, norms=fresh.norms,
                                       commits=fresh.commits, scored=fresh.scored, closed=fresh.closed,
                                       closed_commits=fresh.closed_commits,
                                       closed_training=fresh.closed_training,
@@ -580,11 +580,6 @@ def latest(sampled: tuple[jax.Array, Summaries], kept: tuple[jax.Array, Summarie
     return jax.tree.map(lambda new, old: jnp.where(fresh, new, old), sampled, kept)
 
 
-@program
-def added_tokens(left: jax.Array, right: jax.Array) -> jax.Array:
-    return Count.add(left, right)
-
-
 @functools.partial(program, static_argnames="grouped")
 def held(rate: jax.typing.ArrayLike | None, scale: jax.Array | None,
          grouped: bool = False) -> tuple[jax.Array | None, jax.Array | None]:
@@ -631,7 +626,8 @@ class Reading(NamedTuple):
     rollout: Mapping[str, Number | float]
     committed: tuple[Number, Number] | None
     training: Number | None
-    tokens: Number | None
+    tokens: tuple[Number, Number | None] | None
+    """The fit's committed counts at this log and its predecessor, absent before the first."""
     statistics: Mapping[str, float]
     inspected: tuple[Number, Summaries] | None = None
     """The latest sampled commit since the last log, its commit count and summaries, or None."""
@@ -852,7 +848,9 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
         # The tokens the interval's committed updates trained on, a token budget's count: an interval that
         # cuts an accumulation window holds a share of its commits' tokens that its steps did not read
         # alone, so the steps' rates read the tokens they scored (`throughput`).
-        scalars["train/committed_tokens"] = float(Count.host(read.tokens))
+        end, start = read.tokens
+        committed = Count.host(end) - (0 if start is None else Count.host(start))
+        scalars["train/committed_tokens"] = float(committed)
     scalars["train/accepted"] = float(read.accepted)
     if read.committed is not None:
         norms, commits = read.committed

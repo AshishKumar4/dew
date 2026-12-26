@@ -28,7 +28,6 @@ from .dense import Dense
 from .derivative_kinds import FieldHook
 from .derivatives import Realization, Statement, bind
 from .precision import (
-    activation_and_slope,
     at_least_fp32,
     float32_dot_general,
     rms_of_total,
@@ -82,6 +81,16 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
                           static_argnums=static_argnums)
 
 
+def _offset_gain(scale: jax.Array, dtype=None) -> jax.Array:
+    """RMS adds one in storage precision. Offset layer norm casts to its activation precision first."""
+    return 1.0 + jnp.asarray(scale, dtype)
+
+
+def rms_gain(scale: jax.Array | None, offset: bool) -> jax.Array | None:
+    """Apply the offset to a stored scale in its own dtype. A weightless norm has no offset."""
+    return _offset_gain(scale) if offset and scale is not None else scale
+
+
 def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
               fp32_statistics: bool, activation=None, weight_first: bool = False,
               rounding: Callable = rounded_to, *, inverse=None):
@@ -98,9 +107,7 @@ def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_c
     on the result before its last cast to `dtype`, as `GroupNorm`'s does.
     """
     activated = (lambda y: y) if activation is None else activation
-    # A pure normalization has no learned weight, as Gemma 4 norms its values
-    # (modeling_gemma4.py, Gemma4RMSNorm with_scale=False).
-    weight = None if scale is None else (1.0 + scale) if scale_offset else scale
+    weight = rms_gain(scale, scale_offset)
     if fp32_statistics:
         x = x.astype(at_least_fp32(x.dtype))
         if inverse is None:
@@ -469,13 +476,18 @@ class RowNorm(FieldHook):
     axes: LogicalAxes | None = None
     """The rows' logical axes, which its module's call places its kernel by and constrains its output to."""
 
+    def result_dtype(self, row_dtype) -> jnp.dtype:
+        """The rows' own dtype unless the norm declares one, independent of its scale's dtype."""
+        return jnp.dtype(row_dtype if self.dtype is None else self.dtype)
+
     def __call__(self, x: jax.Array, weight: jax.Array | None = None, *, inverse=None) -> jax.Array:
-        return _rms_body(x, weight, self.epsilon, self.dtype or x.dtype, self.scale_offset,
+        return _rms_body(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
                          self.scale_after_cast, fp32_statistics=True, rounding=_cast_through, inverse=inverse)
 
     def whole(self, x: jax.Array, weight: jax.Array | None = None) -> jax.Array:
-        normed = rms_normalized(x, weight, self.epsilon, self.dtype, self.scale_offset, self.scale_after_cast,
-                                fp32_statistics=True, implementation=self.implementation, axes=self.axes)
+        normed = rms_normalized(x, weight, self.epsilon, self.result_dtype(x.dtype), self.scale_offset,
+                                self.scale_after_cast, fp32_statistics=True,
+                                implementation=self.implementation, axes=self.axes)
         return normed if self.axes is None else constrain(normed, self.axes)
 
 
@@ -576,7 +588,7 @@ class RMSNorm(nn.Module):
         grouped = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], self.groups, -1)
         return jnp.min(jnp.sqrt(jnp.mean(jnp.square(grouped), axis=-1)), axis=-1)
 
-    def derivative_bounds(self, width: int) -> NormBounds:
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
         """Its derivative bounds over `width` features (`NormBounds`), its weight read from the bound norm:
         |w|, or |1 + w| stored as its offset (`scale_offset`), one without a weight. An activation on the
         norm adds derivatives these do not bound: refused."""
@@ -771,19 +783,19 @@ class LayerNorm(nn.remat(_Shifted, policy=jax.checkpoint_policies.save_only_thes
                              f"this one reduces {self.reduction_axes}")
         return _centered_spread(x)
 
-    def derivative_bounds(self, width: int) -> NormBounds:
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
         """Its derivative bounds over `width` features (`NormBounds`), its weight |w| read from the bound
         norm, one without a weight."""
         return NormBounds(_gain_of(self, offset=False), self.epsilon, width)
 
 
-def _gain_of(norm: nn.Module, *, offset: bool) -> jax.Array:
-    """The largest of `norm`'s weight's gains, |w| or |1 + w| where it stores its offset, one without a
-    weight (`NormBounds.gain`)."""
-    scale = norm.variables.get("params", {}).get("scale")
+def _gain_of(norm: nn.Module, *, offset: bool, dtype=None) -> jax.Array:
+    """Maximum absolute applied gain, including the layer norm's cast before its offset."""
+    scale = nn.unbox(norm.get_variable("params", "scale"))
     if scale is None:
-        return jnp.ones((), jnp.float32)
-    return jnp.max(jnp.abs(jnp.asarray(scale, jnp.float32) + (1 if offset else 0)))
+        return jnp.float32(1.0)
+    gain = _offset_gain(scale, dtype) if offset else scale
+    return jnp.max(jnp.abs(gain.astype(at_least_fp32(gain.dtype))))
 
 
 class OffsetLayerNorm(nn.Module):
@@ -801,7 +813,7 @@ class OffsetLayerNorm(nn.Module):
         normed = LayerNorm(epsilon=self.epsilon, use_scale=False, use_bias=False, dtype=self.dtype,
                            name="normalized")(x)
         scale = self.param("scale", nn.initializers.zeros, (x.shape[-1],), jnp.float32)
-        y = normed * (1 + scale.astype(normed.dtype))
+        y = normed * _offset_gain(scale, normed.dtype)
         if self.use_bias:
             y = y + self.param("bias", nn.initializers.zeros, (x.shape[-1],), jnp.float32).astype(y.dtype)
         return y
@@ -810,10 +822,10 @@ class OffsetLayerNorm(nn.Module):
         """Per row, the root mean square of `x` centered, its statistic (`dew.nn.protocols.BoundedNorm`)."""
         return _centered_spread(x)
 
-    def derivative_bounds(self, width: int) -> NormBounds:
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
         """Its derivative bounds over `width` features (`NormBounds`), its weight |1 + w| read from the
         bound norm."""
-        return NormBounds(_gain_of(self, offset=True), self.epsilon, width)
+        return NormBounds(_gain_of(self, offset=True, dtype=self.dtype or dtype), self.epsilon, width)
 
 
 DecoderNorm = RMSNorm | GatedRMSNorm | LayerNorm | OffsetLayerNorm
@@ -905,64 +917,14 @@ def gated_norm_rows(norm: OutputNorm, rows, inverse, gate, weight, dtype, *, act
     return normed.astype(dtype)
 
 
-@dataclasses.dataclass(frozen=True)
-class _NormStatistic:
-    """An output norm's row statistic (`templates.hooks.RowHook.statistic`): a block's gated rows' sums of
-    squares, its gate activated as a kernel's body activates it (`activation_and_slope`)."""
-    norm: OutputNorm
-
-    def __call__(self, block, *sides):
-        # The gate read where it comes first alone (`norm_row_hook`'s `reads`).
-        rows = block * self._activate(sides[0].astype(block.dtype)) if self.norm.gate_first else block
-        return jnp.sum(rows * rows, axis=-1)
-
-    def _activate(self, gate):
-        return activation_and_slope(gate, self.norm.activation)[0]
-
-
-@dataclasses.dataclass(frozen=True)
-class _NormApplied(_NormStatistic):
-    """An output norm applied to a block past the walk (`templates.hooks.RowHook.fn`): its inverse RMS over
-    the head's `width` values from the rows' `total` (`precision.rms_of_total`), then `gated_norm_rows` in
-    `dtype`."""
-    width: int = 0
-    dtype: str = 'float32'
-
-    def __call__(self, block, *sides):
-        total, gate, weight = sides
-        gate = gate.astype(block.dtype)
-        rows = gated_rows(self.norm, block, gate, activate=self._activate)
-        _, inverse = rms_of_total(total, self.width, self.norm.epsilon)
-        return gated_norm_rows(self.norm, rows, inverse[:, None], gate, weight[None, :].astype(block.dtype),
-                               jnp.dtype(self.dtype), activate=self._activate)
-
-
-def norm_row_hook(norm: OutputNorm, width: int, dtype, gate, weight):
-    """`norm` as a launch's row epilogue (`templates.hooks.RowHook`): its statistic and its application to the
-    head's `width` values in `dtype`, its gate `[rows, heads, columns]` and weight `[columns]` (every head's)
-    its sides, the statistic reading the gate where it comes first alone. A norm whose group spans several
-    heads (`OutputNorm.heads`) its statistic alone, emitted, its gate its one side where it comes first: the
-    launch writes each head's totals, which `grouped_finished` takes up."""
-    from .kernels.templates.hooks import RowHook, Side
-
-    gated = (Side(gate, ('rows', 'heads', 'columns')),)
-    reads = (0,) if norm.gate_first else ()
-    if norm.heads > 1:
-        return RowHook(_NormStatistic(norm), None, gated if norm.gate_first else (), reads=reads)
-    sides = (*gated, Side(weight, ('columns',)))
-    return RowHook(_NormStatistic(norm), _NormApplied(norm, width, jnp.dtype(dtype).name), sides, reads=reads)
-
-
 def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
     """An output `[..., Hv, Dv]` through the epilogue's gated RMS norm `norm`, in `dtype`: the layers' one
     gated norm (`gated_rms_normalized`, its fused kernel where its selector gives it, else its arithmetic in
     XLA), the output first read back in `OutputNorm.read_in`, `axes` its logical axes where a mesh places the
-    kernel's rows (a chunked call's `[B, S, Hv, Dv]`, `dew.nn.sharding.HEADS`). The recurrence template's
-    output launch computes it in its epilogue, and takes its gradient here
-    (`kernels.templates.recurrence.template.mosaic_rule`). Its statistics and gate at least in the
-    recurrence's `work`: a read-back narrower than it (a float64 recurrence's fp32 `read_in`) is the
-    read-back's rounding alone, widened again before the norm, where the norm's own working dtype from it took
-    a sigmoid gate of -100 to zero (train 1461's review)."""
+    kernel's rows (a chunked call's `[B, S, Hv, Dv]`, `dew.nn.sharding.HEADS`). Its statistics and gate at
+    least in the recurrence's `work`: a read-back narrower than it (a float64 recurrence's fp32 `read_in`) is
+    the read-back's rounding alone, widened again before the norm, where the norm's own working dtype from it
+    took a sigmoid gate of -100 to zero."""
     if norm.read_in is not None:
         out = out.astype(norm.read_in)
         out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
@@ -970,18 +932,6 @@ def output_normed(norm: OutputNorm, out, z, weight, dtype, work, *, axes=None):
         return _grouped(norm, out, None, z, weight, dtype)
     return gated_rms_normalized(out, z, weight, norm.epsilon, dtype, norm.activation, axes=axes,
                                 form=norm.form)
-
-
-def grouped_finished(norm: OutputNorm, out, totals, z, weight, dtype, work):
-    """An output `[..., Hv, Dv]` through `norm`, a norm whose group spans several heads (`OutputNorm.heads`),
-    in `dtype`, from each head's squares' `totals` `[..., Hv]` its output launch emitted (`norm_row_hook`):
-    the group's totals summed and their inverse RMS over the group's values, then `gated_norm_rows` in XLA,
-    one pass over the output and its gate (`output_normed`'s arithmetic, the statistics the launch's). Its
-    weight `[Dv]` (every head's) or `[Hv, Dv]`."""
-    if norm.read_in is not None:
-        out = out.astype(norm.read_in)
-        out = out if at_least_fp32(out.dtype) == jnp.dtype(work) else out.astype(work)
-    return _grouped(norm, out, totals, z, weight, dtype)
 
 
 def _cuts_groups(x, axis: int, groups: int) -> bool:

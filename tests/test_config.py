@@ -241,10 +241,11 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     run's batches apart from its updates at any (row 19499: it loaded as committed updates whatever its run
     counted; row 19531: as committed updates where one batch made an update), and saves as it loaded. Its
     kernel pins an earlier Dew saved of kernels since retired from their choices (the router's 'fused',
-    Sinkhorn's, SwiGLU's and the norm's 'pallas', the short conv's and diagonal scan's 'mosaic_gpu', the
-    grouped product's 'cutlass', and the retired symmetric product's choice whole, and the unrolled layer loop
-    a run named, which a live run's config refuses, `_records.RETIRED_KERNELS`) load as no pin, every other
-    pin as written:
+    Sinkhorn's, SwiGLU's and the norm's 'pallas', the recurrences' 'mosaic_gpu' (the short conv's, the
+    diagonal and selective scans', RWKV4's, the delta rule's and the rated scan's), the decode's 'step',
+    the grouped product's 'cutlass', the retired symmetric product's choice and the unrolled
+    layer loop a run named, which a live run's config refuses, `_records.RETIRED_KERNELS`) load as no pin,
+    every other pin as written:
     the loaded run's selectors choose as an unpinned run's (no route forced), so where Rime refuses a call (a
     jaxlib lowering no Rime composite, an aarch64 host's) its route states the refusal and takes XLA's, where
     a pin read as Rime's launch forced it and refused the call."""
@@ -274,12 +275,13 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     held = pins(pinned)
     assert held is not None, pinned
     held.update(router="fused", sinkhorn="pallas", swiglu="pallas", rms_norm="pallas",
-                short_conv="mosaic_gpu", diagonal_scan="mosaic_gpu", grouped_matmul="cutlass", syrk="mosaic",
-                layer_scan="plain")
+                short_conv="mosaic_gpu", diagonal_scan="mosaic_gpu", selective_scan="mosaic_gpu",
+                gated_delta_rule="mosaic_gpu", ssd="mosaic_gpu", delta_decode="step", wkv4="mosaic_gpu",
+                grouped_matmul="cutlass", syrk="mosaic", layer_scan="plain")
     (tmp_path / "pinned" / "run.json").write_text(json.dumps(pinned))
     loaded = LMRunConfig.load(str(tmp_path / "pinned"))
     assert loaded.diagnostics.kernels == Kernels(attention="xla")
-    case = router.RouterCase(whole=True, plain=True, experts=8, top_k=2, dtype=np.dtype(np.float32))
+    case = router.RouterCase(whole=True, own=True, dtype=np.dtype(np.float32))
     rows = jax.ShapeDtypeStruct((8, 128), jnp.bfloat16)
     logits = jax.ShapeDtypeStruct((8, 4, 4), jnp.float32)
     with generation.assumed("sm90"), loaded.traced(), generation.routes() as routes:

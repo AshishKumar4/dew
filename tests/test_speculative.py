@@ -199,12 +199,18 @@ def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kin
     convolution window, a Mamba-2 branch's beside attention, and a fused token's verify, its state written
     once and its accepted tokens folded at the commit (row 19341), over a conv of four taps or of one, whose
     history is none."""
+    from delta_decode_matrix import REFERENCES
+    from generation_support import interprets
+
     fused = kind.startswith("fused")
     if fused and not generation.xla_lowers():
         pytest.skip("it names a kernel in one of XLA's languages, none of which Rime's plugin compiles")
     model = predictor(mixer=delta_net(1 if "one-tap" in kind else 4)) if fused else predictor(kind)
     prompts, steps = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32), 8
-    with generation.chosen(delta_decode="fused") if fused else contextlib.nullcontext():
+    # A fused token is Rime's staged step, at an H100 assumed off a GPU, where its launch lowers to its
+    # composite's meaning; the other choices a token reaches at their references, as the decode matrix's.
+    with (generation.assumed("sm90" if fused and interprets() else None),
+          generation.chosen(**({"delta_decode": "fused", **REFERENCES} if fused else {}))):
         # Moved, so a token hangs on the state and not on the token before it alone.
         params = moved(initialized(model, prompts), jax.random.key(1), 0.3)
         walk = checked(lambda prompts: drawn(model, params, prompts, GREEDY, steps + BLOCK.block))(prompts)
@@ -234,13 +240,22 @@ def kimi_delta(taps: int = 4, heads: int = 4):
     return KimiDeltaAttentionMixer(linear_num_heads=heads, linear_head_dim=128, linear_conv_kernel_dim=taps)
 
 
+def mamba2(taps: int = 4, heads: int = 4):
+    """Mamba-2 at a head's widths Rime's staged step takes (its state 128 wide, its values 64), one group of B
+    and C, its conv of `taps`."""
+    from dew.nn.mixers.mamba2 import Mamba2Mixer
+
+    return Mamba2Mixer(num_heads=heads, head_dim=64, state_size=128, n_groups=1, conv_kernel=taps)
+
+
 @attending("reference")
-@pytest.mark.parametrize("mixer", [delta_net, kimi_delta], ids=["gated delta net", "kimi delta attention"])
+@pytest.mark.parametrize("mixer", [delta_net, kimi_delta, mamba2],
+                         ids=["gated delta net", "kimi delta attention", "mamba-2"])
 def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(mixer):
-    """A gated delta net and Kimi delta attention decoding with Rime's decode named (`delta_decode` 'rime',
-    its conv and norm beside the staged step, `linear.SteppedToken`) on an H100: a speculative block's one
-    verify steps its tokens in one staged launch a layer over the whole block (not a launch a token, nor the
-    chunked op), and so does the commit's fold of the rows keeping a part of them; every row of a block
+    """A gated delta net, Kimi delta attention and Mamba-2 decoding with Rime's decode named (`delta_decode`
+    'rime', its conv and norm beside the staged step, `linear.SteppedToken`) on an H100: a speculative block's
+    one verify steps its tokens in one staged launch a layer over the whole block (not a launch a token, nor
+    the chunked op), and so does the commit's fold of the rows keeping a part of them; every row of a block
     decode emits the greedy walk."""
     from dew.nn.kernels.lowered import kernel_launches, reached_calls
 
@@ -252,7 +267,8 @@ def test_a_verify_with_rimes_decode_named_steps_its_tokens_on_rimes_staged_step(
         after, *_ = staged_verify(model, params, state, tokens)
         return decode_ops(model, params, 0, None).commit(state, after, kept).cache
 
-    with generation.assumed("sm90"), generation.chosen(delta_decode="rime", gated_delta_rule="xla"):
+    named = {"delta_decode": "rime", "gated_delta_rule": "xla", "ssd": "xla"}
+    with generation.assumed("sm90"), generation.chosen(**named):
         params = moved(initialized(model, prompts), jax.random.key(1), 0.3)
         walk = checked(lambda prompts: drawn(model, params, prompts, GREEDY, steps + BLOCK.block))(prompts)
         policy = Sampling(temperature=0.0, strategy=BLOCK)
@@ -812,7 +828,7 @@ def test_a_held_convs_history_after_each_token_is_the_one_its_tokens_up_to_it_le
 
     rng = np.random.default_rng(17421)
     x, held, taps = (jnp.asarray(rng.standard_normal(shape), jnp.float32)
-                     for shape in ((2, 5, 3), (2, 3, 3), (3, 4)))
+                     for shape in ((2, 5, 3), (2, 3, 3), (3, 1, 4)))
     valid = None if valid is None else jnp.asarray(valid, bool)
     segments = None if segments is None else jnp.asarray(segments, jnp.int32)
     _, each = held_conv1d(x, taps, valid, held, segments=segments, each=True)

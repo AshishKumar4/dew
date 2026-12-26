@@ -9,7 +9,7 @@ complex number turned by `dt_t theta_t` a token,
 `(2j, 2j + 1)` the complex number `v_2j + i v_2j+1` and the pairs past `theta`'s width real (mamba_ssm's
 kernels' convention, `ops/triton/mamba3/mamba3_siso_fwd.py`, and its `rope_fraction`).
 
-On the recurrence template's chunked op (`recurrence_chunk.chunk`), no new kernel
+On the recurrence's chunked op (`recurrence_chunk.chunk`), no new kernel
 (docs/design/kernel-templates.md, "Mamba1, Mamba3 and Gated Oja"), as mamba_ssm's kernels take it: each
 token's `B` and `C` turned by its angle `phi_t`, `dt theta` summed over its document (`rotated`), so the
 state's turn between two tokens is their angles' difference, and the previous token's write folded into each
@@ -58,7 +58,7 @@ CHUNK_SIZE = 64
 """mamba_ssm's Mamba-3 `chunk_size` for a single input and output."""
 
 MAMBA3 = Hooks(decay='scalar', delta=False, write_gate=True, scale=1.0, reads='apart')
-"""Mamba-3's chunked form on the recurrence template: a decay a head (`dt A`), no delta rule, an explicit
+"""Mamba-3's chunked form on the recurrence's chunked op: a decay a head (`dt A`), no delta rule, an explicit
 write gate (each token's folded trapezoid weight, `chunk_mamba3`), its readout apart from its token's own
 writes, a rank an op token each (`Hooks.ranks`, a call's), which `_rank_terms` weighs at the token's own
 gate (mamba_ssm's strictly lower scores and `gamma q . k` apart, `mamba3_siso_fwd.py`, and its MIMO's `i //
@@ -138,7 +138,7 @@ def _stepped(x, dt, B, C, lam, valid):
 
 def chunk_mamba3(x, dt, A, B, C, lam, theta, carried: Carried | None = None, starts=None, valid=None,
                  chunk_size: int | None = None):
-    """Mamba-3's recurrence over a sequence on the recurrence template's chunked op (`MAMBA3`), of `R` inputs
+    """Mamba-3's recurrence over a sequence on the recurrence's chunked op (`MAMBA3`), of `R` inputs
     and outputs a token (mamba_ssm's MIMO; one, its SISO).
 
     `x` `[B, S, R, H, P]`, `dt` `[B, S, H]` (positive, through its softplus), `A` `[B, S, H]` or `[H]`
@@ -195,10 +195,9 @@ def _turned_chunk(x, dt, A, B, C, lam, turn, unturned, following, state, starts,
     `starts` `[B, S]` each document's first token, its readout apart from each token's own writes, and the
     token's own at `gamma` (`_rank_terms`). A forked call's `forked` is `(loads, stores, held, entries)`,
     `entries(keys)` its documents' entry writes from the keys (`Chunk.entry_key`). A bf16 call's op output in
-    bf16, as mamba_ssm's kernels store `y`, its gradient read so, which the template's fast backward trains
-    (`mainloop_backward.fast_backward_form`): asked in fp32, its training fell to the portable math (row
-    16681). Another call's in `work`: an fp16 one trains on no template form, and its reads grow past fp16's
-    range where its decays keep them (a repeated token's over a slow decay). Returns `(output, final state,
+    bf16, as mamba_ssm's kernels store `y`, its gradient read so (row 16681). Another call's in `work`: an
+    fp16 call's reads grow past fp16's range where its decays keep them (a repeated token's over a slow
+    decay). Returns `(output, final state,
     keys)`."""
     batch, length, rank, heads, _ = x.shape
     # The op turns its state each token (`Hooks.turns`), a token's turn on its first rank's.

@@ -543,9 +543,18 @@ def test_a_cpu_blocks_a_float32_convolutions_contraction_and_a_16_bit_one_sums_i
     # Four blocks the contraction asks for, three channels to block: a count of blocks the tree sums whole,
     # the third channel's ones (a 9x9 window's 81 taps) in its sum.
     third = jnp.zeros((9, 9, 3, 1), jnp.float32).at[:, :, 2, 0].set(1.0)
-    lit = jnp.zeros((1, 9, 9, 3), jnp.float32).at[..., 2].set(1.0)
-    thirds = _conv_general_dilated(lit, third, (1, 1), "VALID", dimension_numbers=numbers)
+    lit = jnp.ones((1, 9, 9, 3), jnp.float32)
+
+    def whole(rows, taps):
+        return _conv_general_dilated(rows, taps, (1, 1), "VALID", dimension_numbers=numbers)
+
+    thirds = whole(lit, third)
     assert np.asarray(thirds).tolist() == [[[[81.0]]]]
+    # With one output position the transpose in either operand is the other, in its own layout.
+    (dx,) = jax.linear_transpose(lambda x: whole(x, third), lit)(jnp.ones_like(thirds))
+    (dw,) = jax.linear_transpose(lambda w: whole(lit, w), third)(jnp.ones_like(thirds))
+    np.testing.assert_array_equal(dx, jnp.moveaxis(third, -1, 0))
+    np.testing.assert_array_equal(dw, jnp.moveaxis(lit, 0, -1))
 
 
 @pytest.mark.mesh(devices=4)

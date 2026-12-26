@@ -74,12 +74,6 @@ FOREIGN |= {"dew.registry": (
     "dew.optim")}
 # A model's quantization, which loading, adapters and serving read, starts no trainer; the conditioning inputs
 # read no release's storage, the encoders that bind a released checkpoint dew.interop's (row 5996).
-# A Dense layer's projection routes its launch by its selector, which imports the template toolkit where a
-# launch runs, not as it loads: an edit to the toolkit re-runs none of a Dense layer's tests (the test cache's
-# executed units; train 1108 re-ran 3,891 rows for one, 518 of 759 files loading the toolkit).
-FOREIGN |= {"dew.nn.dense": tuple(f"dew.nn.kernels.templates.{name}" for name in (
-    "mosaic", "bundles", "fed", "rings", "bodies", "mosaic_sm80", "mosaic_sm90", "mosaic_sm100", "mosaic_tpu",
-    "gemm.mosaic_gpu"))}
 FOREIGN |= {"dew.quantization": ("dew.training",),
             **dict.fromkeys(("dew.inputs.condition", "dew.inputs.diffusion", "dew.inputs.encoders",
                              "dew.inputs.spec"), ("dew.interop",))}
@@ -92,24 +86,21 @@ FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kern
 # Native Rust hardware facts and pricing (`dew._rime.facts`) stay JAX-free and independent of kernel
 # dispatch or templates; equation work and product modes (`dew._rime.op_work`) stay independent of the
 # counter, precision seams, division closures, and template emitters.
-FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation", "dew.nn.kernels.templates.resources",
+FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation",
                                 "dew.nn.kernels.templates", "dew.nn.kernels.tuning"),
-            "dew._rime.op_work": ("dew.nn.kernels.templates.emission", "dew.nn.kernels.generation",
+            "dew._rime.op_work": ("dew.nn.kernels.generation",
                                   "dew.nn.division", "dew.nn.derivatives", "dew.nn.precision",
                                   "dew.nn.kernels.templates.product"),
             "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.derivatives"),
             "dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels")}
-# A marked span's kinds and its primitive (`dew.nn.derivative_kinds`) and the placements a walk reads as the
-# identity (`templates.placements`) are leaves of their own, read without the declarations or layout rules.
-FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels"),
-            "dew.nn.kernels.templates.placements": ("dew.nn.kernels.templates.layout", "dew.nn.derivatives",
-                                                    "dew.nn.programs", "dew.nn.kernels.generation")}
+# Reading the kind of a marked span does not load its derivative bindings.
+FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels")}
 
 # A launch's base, its derivations, its kernels' naming, Dew's program runner and a step's lowering load no
 # kernel certification (`report`: a launch's kernels compiled alone), no reader of their binaries
 # (`assembled`), and no opt-in tuning run (`tuning_run`), each loaded where a launch is certified, a binary is
 # read or a run is tuned: an edit to any re-runs none of a model's tests.
-FOREIGN |= dict.fromkeys(("dew.nn.kernels.tuning", "dew.nn.kernels.templates.base", "dew.nn.kernels.options",
+FOREIGN |= dict.fromkeys(("dew.nn.kernels.tuning", "dew.nn.kernels.options",
                           "dew.nn.kernels.templates.refusals", "dew.nn.kernels.templates.compiling",
                           "dew.nn.kernels.templates.launch_names", "dew.nn.kernels.lowered",
                           "dew.training._lowering"),
@@ -122,24 +113,6 @@ FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.templates.assembled",)
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).
 FOREIGN |= {"dew.nn.activations": ("dew.nn.kernels",)}
-# Attention routing and its caches load no GPU template mainloop or ring machinery on import: Rime's
-# attention is a composite, and the toolkit loads where a template derives or launches (FS-IMPORT-CHAIN).
-_ATTENTION_MAINLOOPS = (
-    "dew.nn.kernels.templates.mosaic",
-    "dew.nn.kernels.templates.bundles",
-    "dew.nn.kernels.templates.rings",
-    "dew.nn.kernels.templates.bodies",
-)
-FOREIGN |= dict.fromkeys(
-    ("dew.nn.attention", "dew.nn.attention_kernels", "dew.nn.attention_rime", "dew.nn.kv_cache"),
-    _ATTENTION_MAINLOOPS,
-)
-
-
-# The bundles a GPU launch composes load no TPU toolkit: Mosaic TPU's bundle loads where a TPU launch composes
-# it, so a TPU template's edit re-keys none of the GPU and CPU tests that compose a GPU bundle (2,592 of them
-# in train 1126's cache keys).
-FOREIGN |= {"dew.nn.kernels.templates.bundles": ("dew.nn.kernels.templates.mosaic_tpu",)}
 
 
 @pytest.mark.parametrize("module", sorted(FOREIGN))
@@ -171,7 +144,7 @@ import json, sys
 import {module}
 from jax.extend.core import Primitive
 from jax._src.pallas.triton import lowering
-# Each primitive a Dew module holds, by itself or in a table of them (`dew.algebra.scaled.MADE`).
+# Include primitives registered through a table as well as module globals.
 owned = {{id(value): f"{{loaded}}.{{value.name}}" for loaded, held in list(sys.modules.items())
           if loaded.startswith("dew") for each in list(vars(held).values())
           for value in (each.values() if isinstance(each, dict) else (each,))

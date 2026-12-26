@@ -10,7 +10,7 @@ takes: the queries and keys normalised before the rule, the log decay per key di
 before it, beta given, fla's varlen sequences, 64-token chunks and fla's default `safe_gate=False`. It
 is fla's gated delta rule (`fla_gdn`) with a decay per key dimension, and shares that port's memory
 kernels, whose USE_GK branch it takes (`fla_gdn.chunk_fwd_h`, `fla_gdn.chunk_bwd_dhu`), its forward
-substitution and its dot helpers, the recurrence template's decay prefix (`recurrence.cumulated`),
+substitution and its dot helpers, the recurrence's decay prefix (`recurrence.cumulated`),
 and the chunked launches' token spans (`Sequences`) and base (`chunked_launch._Launch`, a
 `tuning.KernelOp`); the kernels here are KDA's own. Each names its fla origin.
 `dew.nn.kernels.recurrence_chunk.chunk_gated_delta_rule` runs it for a decay per key dimension.

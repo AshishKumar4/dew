@@ -153,7 +153,7 @@ class KeyBits:
 @dataclasses.dataclass(frozen=True)
 class KeySpans:
     """Per-query key visibility intervals `[start, end)` (`[B, Q]` or `[B, Q, R]`), optional document IDs,
-    static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag;
+    static `keys` and mask or span `form`, `per_span` grouping, and `excluded` flag;
     `bits`, a call whose keys come packed (`dew.nn.attention_masks.KeyBits`), its words `[B, W, Q]` within
     each query's interval already, which every walk reads in place of runs; `lengths`, a call whose key
     lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, each at
@@ -345,7 +345,7 @@ def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array
         return lambda: jax.lax.fori_loop(0, steps, step, (lo, hi), unroll=launched)[0]
 
     # Unrolled into one program where a loop's trips are launches of their own (`generation.by_trips`, a
-    # GPU's: `dew.nn.documents._searched`), a loop elsewhere: unrolled on a CPU, its steps' shared selects and
+    # GPU's: `documents.searched_rows`), a loop elsewhere: unrolled on a CPU, its steps' shared selects and
     # shifts sent XLA:CPU's LLVM loop vectorizer into a recursion exponential in them (VPlan's
     # `onlyFirstLaneUsed`, a walk of each value's users with no visited set; LLVM 7a1922aff makes it a
     # worklist, past stock jaxlib's LLVM), its compile of a prefix run's step unfinished past 900 s (rolled
@@ -446,9 +446,10 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if starts is not None:
         start = jnp.maximum(start, starts.astype(jnp.int32).reshape(-1, *(1,) * (start.ndim - 1)))
     blocks = True if causal and (block_groups is not None or image_groups is not None) else None
-    others = (sliding_window, chunk, segment_ids, starts, blocks, valid, runs, slots)
-    form = ("spans" if lengths is not None or any(narrowing is not None for narrowing in others)
-            else "causal" if causal else "full")
+    other = any(x is not None for x in (chunk, segment_ids, starts, blocks, valid, runs, slots))
+    windowed = sliding_window is not None
+    form = ("spans" if other or lengths is not None or (windowed and (not causal or positions is not None))
+            else "sliding_window" if windowed else "causal" if causal else "full")
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
     # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
@@ -466,7 +467,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         # ids beside them, a padding query's interval already empty.
         query_ids = key_ids = None
     # The call's lengths as given where they alone bound its keys, each at most `keys` (`KeySpans.lengths`).
-    alone = (lengths is not None and not causal and all(x is None for x in others)
+    alone = (lengths is not None and not causal and not other and sliding_window is None
              and positions is None and block_groups is None and image_groups is None)
     given = jnp.asarray(lengths, jnp.int32).reshape(-1) if alone else None
     return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits, lengths=given,
@@ -679,6 +680,22 @@ def worded(bits: jax.Array, words: int) -> jax.Array:
     return bits[:, :words] if held > words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
+def visibility_rows(*, segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None,
+                    block_groups=None, image_groups=None, key_valid=None, key_runs=None, places=None,
+                    query_slots=None) -> int:
+    """The batch shared by the visibility coordinates. Only a rank-four run list has a batch axis."""
+    query_ids = segment_ids.query if isinstance(segment_ids, CrossDocuments) else segment_ids
+    places = places if isinstance(places, tuple) else (places,)
+    rowed = (query_ids, block_groups, image_groups, key_valid, query_slots, *places)
+    batches = [jnp.shape(x)[:1] for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
+    batches.extend(jnp.shape(x)[:1] for x in rowed if x is not None and jnp.ndim(x) >= 2)
+    if isinstance(key_runs, KeyBits):
+        batches.append(key_runs.words.shape[:1])
+    elif key_runs is not None and jnp.ndim(key_runs) == 4:
+        batches.append(jnp.shape(key_runs)[:1])
+    return int(np.broadcast_shapes(*batches, (1,))[0])
+
+
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
               segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *, block_groups=None,
               image_groups=None, key_valid=None, key_runs=None, places=None, chunk: int | None = None,
@@ -713,16 +730,10 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
             raise ValueError(f"key_runs of shape {shape} and dtype {key_runs.dtype} is none of the integer "
                              f"[B, Q, R, 2], [Q, R, 2] or [R, 2] over the call's {query_length} queries")
     if rows is None:
-        # The batch the coordinates broadcast to: a row's lengths and starts `[B]`, every other one's
-        # leading axis where it has a row axis.
-        rowed = [None if segment_ids is None else document_ids(segment_ids)[0], block_groups, image_groups,
-                 key_valid, pair[0], query_slots]
-        batches = [(jnp.shape(x)[0],) for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
-        batches += [(jnp.shape(x)[0],) for x in rowed if x is not None and jnp.ndim(x) >= 2]
-        runs_rows = (key_runs.words.shape[0] if packed else jnp.shape(key_runs)[0]
-                     if key_runs is not None and jnp.ndim(key_runs) == 4 else None)
-        batches += [] if runs_rows is None else [(runs_rows,)]
-        rows = int(np.broadcast_shapes(*batches, (1,))[0])
+        rows = visibility_rows(segment_ids=segment_ids, key_value_seq_lengths=key_value_seq_lengths,
+                               key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
+                               image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+                               places=places, query_slots=query_slots)
     lengths, starts = (None if x is None else jnp.asarray(x, jnp.int32)
                        for x in (key_value_seq_lengths, key_value_seq_starts))
     positions = None

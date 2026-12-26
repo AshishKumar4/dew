@@ -860,7 +860,7 @@ def _split(declaration: Scan, names: Sequence[str], chunk: Mapping, affine, form
     """The chunk function's split (`carry.split`) at its operand types, its decays, tokens and the form's
     values that read no state (`held`, prepared), its operands bounded as the declaration ranges them
     (`_ranges`), a solve's inverse by its bound."""
-    if linear_scan.looped((form.outputs, form.state)):
+    if form.looped:
         return _looped_split(form, held, affine.values_read, affine.base2)
     ranges = _ranges(declaration, names, chunk, affine, chunk_size)
     bound = ranges.pop("inverse", None)
@@ -983,9 +983,8 @@ def _prepared(form: linear_scan.Form, tokens: Mapping, decays: _Decays, issue: C
     """The form's largest values that read no state but its tokens and decays (a solve's inverse, a gram,
     a token decayed), by node, evaluated, each product `issue`'s (`_evaluated`)."""
     known: dict = {}
-    nodes = linear_scan.prepared((form.outputs, form.state))
     return {node: _evaluated(node, tokens, decays, None, known, issue, readout_stride=form.readout_stride)
-            for node in nodes}
+            for node in form.prepared}
 
 
 def _evaluated(node, tokens: Mapping, decays: _Decays, h, known: dict, issue: Callable | None = None, *,

@@ -11,6 +11,7 @@ has no program: `Untranslatable` names what it read, and its call keeps XLA's ro
 route is chosen."""
 
 import dataclasses
+import functools
 import math
 from collections.abc import Callable, Sequence
 
@@ -488,9 +489,7 @@ _JNP_BINARY = {
     "min": jnp.minimum, "lt": jnp.less, "le": jnp.less_equal, "gt": jnp.greater, "ge": jnp.greater_equal,
     "eq": jnp.equal, "ne": jnp.not_equal, "and": jnp.logical_and, "or": jnp.logical_or,
 }
-_JNP_TYPES = {"f32": jnp.float32, "bf16": jnp.bfloat16, "f16": jnp.float16, "f8e4m3": jnp.float8_e4m3fn,
-              "f8e5m2": jnp.float8_e5m2, "f8e8m0": jnp.float8_e8m0fnu, "pred": jnp.bool_,
-              "u8": jnp.uint8, "u32": jnp.uint32}
+_JNP_TYPES = {name: dtype for dtype, name in _TAGS.items()}
 _SIDE_TYPES = {"pred": jnp.bool_, "u8": jnp.uint32, "u32": jnp.uint32}
 """The type a side of each tag is read as: a predicate's, a word's; every other's FP32."""
 _JNP_BITS = {
@@ -512,116 +511,116 @@ _JNP_CONVERT = {
 }
 
 
-def _spanned(index: jax.Array, axis: str, length: int) -> jax.Array | None:
-    """Where a side spanning a coordinate as `axis` (its canonical tag), its dimension `length` long, reads at
-    `index`: none for one value for all, `index` for each, `index // span` for a block's, `index % period`
-    for a period's, slot `at` whatever the coordinate (`#at/count`), and `index` in part `at` of `count`
-    parts of the dimension (`+at/count`)."""
-    if axis == "-":
-        return None
-    if axis == "*":
-        return index
-    if axis[0] == "/":
-        return index // int(axis[1:])
-    if axis[0] == "%":
-        return index % int(axis[1:])
-    at, count = (int(field) for field in axis[1:].split("/"))
-    if axis[0] == "#":
-        return jnp.broadcast_to(np.int32(at), index.shape)
-    return index + at * (length // count)
+type Axis = tuple[str, int, int, int]
+"""Rime's axis kind, span, entry index and entry count."""
 
 
-def output_dtypes(text: str) -> list[jnp.dtype]:
-    """The dtypes the program whose canonical text is `text` stores its outputs in, in order."""
-    statements = (statement.split(" ") for statement in text.split(";"))
-    return [jnp.dtype(_JNP_TYPES[fields[2]]) for fields in statements if fields[0] == "o"]
+@functools.cache
+def info(text: str):
+    """Rime decodes each canonical program once for all its launch and decomposition readers."""
+    return _rime.hook_program_info(text)
+
+
+def _side(value: jax.Array, placement, entry: int, rows, cols, groups) -> jax.Array:
+    """Read one side at the program's coordinates, including the two dimensions of a packed member."""
+    dtype, grouped, row, col = placement
+    indices = [groups] if grouped else []
+    for index, (kind, span, at, count) in ((rows, row), (cols, col)):
+        if kind == "broadcast":
+            continue
+        if kind in ("block", "member"):
+            indices.append(index if span == 1 else index // span)
+            if kind == "member":
+                indices.append(at)
+        elif kind == "periodic":
+            indices.append(index % span)
+        elif kind in ("slot", "slots"):
+            indices.append(entry if kind == "slots" else at)
+        elif kind in ("part", "parts"):
+            offset = entry if kind == "parts" else at
+            indices.append(index + offset * (value.shape[len(indices)] // count))
+        else:
+            raise ValueError(f"unknown Rime hook axis {kind!r}")
+    side = value.astype(_SIDE_TYPES.get(dtype, jnp.float32))
+    return side[tuple(indices)] if indices else side
+
+
+def output_dtypes(text: str) -> tuple[jnp.dtype, ...]:
+    """Storage types in program output order."""
+    return tuple(_JNP_TYPES[dtype] for _, dtype, _ in info(text)["outputs"])
 
 
 def extent(text: str, sides: Sequence[jax.Array]) -> tuple[int, int]:
-    """The rows and columns of the places a program of no lanes (a row map's, whose canonical text is `text`)
-    runs at over its `sides`: the rows of a side spanning them (`[rows, ...]`), the columns of a side spanning
-    them or of one part of a side's (`+at/count`)."""
-    declared = (statement.split(" ") for statement in text.split(";") if statement.startswith("s "))
-    placed = [(fields[2], fields[3], side) for fields, side in zip(declared, sides, strict=True)]
-    rows = next(side.shape[0] for row, _, side in placed if row == "*")
-    cols = next(side.shape[-1] // (int(col.split("/")[1]) if col[0] == "+" else 1)
-                for _, col, side in placed if col == "*" or col[0] == "+")
-    return rows, cols
+    """Rows and columns of a lane-free row map, from its sides that cover those axes."""
+    def covers(axis: Axis, length: int) -> int | None:
+        kind, span, _, count = axis
+        if kind == "block" and span == 1:
+            return length
+        return length // count if kind in ("part", "parts") else None
+
+    rows = cols = None
+    for (_, grouped, row, col), side in zip(info(text)["sides"], sides, strict=True):
+        if rows is None and row[0] != "broadcast":
+            rows = covers(row, side.shape[int(grouped)])
+        if cols is None and col[0] != "broadcast":
+            cols = covers(col, side.shape[-1])
+        if rows is not None and cols is not None:
+            return rows, cols
+    raise ValueError("a row map needs sides spanning its rows and columns")
 
 
 def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, rows: jax.Array,
           cols: jax.Array, groups: jax.Array | None = None) -> list[jax.Array]:
-    """The program whose canonical text is `text` at every element, as XLA computes it: `lanes` the site's
-    `[rows, cols]` tiles, each side read at the element's place (`rows`, `cols`, `groups`: each element's
-    coordinates, broadcast to the tile), each output in FP32 (a predicate's as a bool), rounded where the
-    program rounds. A composite's decomposition: Rime's kernel runs the same program."""
-    statements = text.split(";")
-    # Its unsigned lanes (`h1 lN uA,B`), a packed operand's codes, read as words; the rest as FP32.
-    opening = statements[0].split(" u")
-    unsigned = {int(lane) for lane in opening[1].split(",")} if len(opening) > 1 else set()
+    """Evaluate Rime's typed nodes in JAX. A summed output stores each run's sum with rows last."""
+    program = info(text)
+    places = program["sides"]
+    coordinates = {"row": rows, "col": cols, "group": groups}
     values: list[jax.Array] = []
-    side_index = 0
-    side_values: list[jax.Array | tuple[jax.Array, bool, str, str]] = []
-    outputs: list[jax.Array] = []
-
-    def indexed(side: jax.Array, grouped: bool, row: str, col: str) -> jax.Array:
-        lengths = iter(side.shape[int(grouped):])
-        indices = (groups if grouped else None,
-                   *(None if axis == "-" else _spanned(index, axis, next(lengths))
-                     for index, axis in ((rows, row), (cols, col))))
-        at = tuple(index for index in indices if index is not None)
-        return side[at] if at else jnp.broadcast_to(side, jnp.broadcast_shapes(rows.shape, cols.shape))
-
-    for statement in statements[1:]:
-        fields = statement.split(" ")
-        head = fields[0]
-        if head == "s":
-            dtype, row, col = fields[1], fields[2], fields[3]
-            grouped = row.startswith("g")
-            row = row[1:] if grouped else row
-            side = sides[side_index].astype(_SIDE_TYPES.get(dtype, jnp.float32))
-            if row.startswith(("#*/", "+*/")) or col.startswith(("#*/", "+*/")):
-                side_values.append((side, grouped, row, col))
+    for op, args, tag_name in program["nodes"]:
+        if op == "lane":
+            lane = args[0]
+            made = lanes[lane].astype(jnp.uint32 if lane in program["unsigned"] else jnp.float32)
+        elif op in ("side", "entry"):
+            side = args[0]
+            made = _side(sides[side], places[side], args[1] if op == "entry" else 0, rows, cols, groups)
+        elif tag_name is not None:
+            # The native node carries a tag only for a round's dtype or a coordinate's axis.
+            if op == "round":
+                made = values[args[0]].astype(_JNP_TYPES[tag_name]).astype(jnp.float32)
             else:
-                side_values.append(indexed(side, grouped, row, col))
-            side_index += 1
-            continue
-        if head == "o":
-            outputs.append(values[int(fields[1])])
-            continue
-        if head == "lane":
-            lane = int(fields[1])
-            made = lanes[lane].astype(jnp.uint32 if lane in unsigned else jnp.float32)
-        elif head == "side":
-            resolved = side_values[int(fields[1])]
-            assert isinstance(resolved, jax.Array)
-            made = resolved
-        elif head == "entry":
-            deferred = side_values[int(fields[1])]
-            assert isinstance(deferred, tuple)
-            side, grouped, row, col = deferred
-            at = fields[2]
-            made = indexed(side, grouped, row.replace("*/", f"{at}/"), col.replace("*/", f"{at}/"))
-        elif head in ("coord", "at"):
-            made = {"row": rows, "col": cols, "group": groups}[fields[1]]
-            made = made.astype(jnp.float32 if head == "coord" else jnp.uint32)
-        elif head == "const":
-            made = jnp.float32(np.uint32(int(fields[1], 16)).view(np.float32))
-        elif head == "int":
-            made = jnp.uint32(int(fields[1], 16))
-        elif head == "not":
-            made = jnp.logical_not(values[int(fields[1])])
-        elif head == "select":
-            made = jnp.where(values[int(fields[1])], values[int(fields[2])], values[int(fields[3])])
-        elif head == "round":
-            made = values[int(fields[2])].astype(_JNP_TYPES[fields[1]]).astype(jnp.float32)
-        elif head in _JNP_CONVERT:
-            made = _JNP_CONVERT[head](values[int(fields[1])])
-        elif len(fields) == 2:
-            made = _JNP_UNARY[head](values[int(fields[1])])
-        elif head in _JNP_BITS:
-            made = _JNP_BITS[head](values[int(fields[1])], values[int(fields[2])]).astype(jnp.uint32)
+                position = coordinates[tag_name]
+                if position is None:
+                    raise ValueError("a group coordinate needs a grouped launch")
+                made = position.astype(jnp.float32 if op == "coord" else jnp.uint32)
+        elif op == "const":
+            made = jnp.float32(np.uint32(args[0]).view(np.float32))
+        elif op == "int":
+            made = jnp.uint32(args[0])
+        elif op == "not":
+            made = jnp.logical_not(values[args[0]])
+        elif op == "select":
+            made = jnp.where(values[args[0]], values[args[1]], values[args[2]])
+        elif op in _JNP_CONVERT:
+            made = _JNP_CONVERT[op](values[args[0]])
+        elif op in _JNP_UNARY:
+            made = _JNP_UNARY[op](values[args[0]])
+        elif op in _JNP_BITS:
+            made = _JNP_BITS[op](values[args[0]], values[args[1]]).astype(jnp.uint32)
         else:
-            made = _JNP_BINARY[head](values[int(fields[1])], values[int(fields[2])])
+            made = _JNP_BINARY[op](values[args[0]], values[args[1]])
         values.append(made)
+
+    # Batch axes may live only on the lanes. Every output, including a scalar or a side alone,
+    # occupies the whole tile before any column runs are summed.
+    shape = jnp.broadcast_shapes(*(x.shape for x in (*lanes, rows, cols, groups) if x is not None))
+    outputs = []
+    for var, _, span in program["outputs"]:
+        value = jnp.broadcast_to(values[var], shape)
+        if span is not None:
+            # Rime counts a final partial run in ceil(columns / span).
+            window = (1,) * (value.ndim - 1) + (span,)
+            padding = ((0, 0),) * (value.ndim - 1) + ((0, -shape[-1] % span),)
+            runs = jax.lax.reduce_window(value, np.float32(0), jax.lax.add, window, window, padding)
+            value = jnp.swapaxes(runs, -2, -1)
+        outputs.append(value)
     return outputs

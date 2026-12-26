@@ -1,57 +1,19 @@
-"""What assembles a launch's kernels (`report`'s verdict keys): a Mosaic GPU kernel's assembler as Mosaic GPU
-names it (`mosaic`), a Pallas-Triton kernel's, XLA's, by its ptxas build and the nvJitLink it may load instead
-(`triton`), each kind's (`named`). Another assembler's spills and serialized products are another verdict
-(row 10782), so a key names each (row 7309)."""
+"""Identify XLA's ptxas build and its nvJitLink libraries for reusable Triton certificates."""
 
 import contextlib
 import functools
-import importlib
 import importlib.metadata
 import logging
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
 from dew import _builds
 
 _log = logging.getLogger(__name__)
-
-
-def named(kinds: Iterable[str]) -> list[tuple[str, ...]] | None:
-    """What assembles a launch's kernels of `kinds`, each kind's as its assembler is named: a Mosaic GPU
-    kernel's (`mosaic`) and a Pallas-Triton kernel's, XLA's (`triton`), which differ where JAX gives XLA a
-    CUDA directory Mosaic GPU does not search. A relock or a system CUDA that moves
-    either certifies again, where the seal, which holds the CUDA plugins alone, kept a verdict another
-    assembler judged (row 7309). None where one is unknown: its verdict is not stored."""
-    found = []
-    for kind in sorted(set(kinds)):
-        if (assembler := (mosaic if kind == "mosaic_gpu" else triton)()) is None:
-            return None
-        found.append(assembler)
-    return found
-
-
-@functools.cache
-def mosaic() -> tuple[str, ...] | None:
-    """Mosaic's assembly provider and, for subprocess ptxas, its build (not its host-specific path).
-    Mosaic finds its own executable; do not substitute the one on PATH."""
-    # JAX's own module of the extension, which loads it from whichever build provides it: its native
-    # attributes are read off the module, which no stub states.
-    extension = importlib.import_module("jax._src.lib.mosaic_gpu")._mosaic_gpu_ext
-    provider = extension._get_assembler()
-    kind = provider.split("(", 1)[0]
-    if "ptxas" not in provider:
-        return (kind,)
-    # The ptxas's path runs to the nvlink the provider names after it, or to the name's end.
-    if (ptxas := re.fullmatch(r"[^(]*\(ptxas: (.*?)(?:, nvlink: .*)?\)", provider)) is None:
-        _log.warning("certification stores no verdict: no ptxas path read in %s", provider)
-        return None
-    identity = ptxas_identity(Path(ptxas.group(1)).resolve())
-    return None if identity is None else (kind, identity.build)
 
 
 @functools.cache

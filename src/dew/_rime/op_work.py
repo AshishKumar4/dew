@@ -16,7 +16,6 @@ import numpy as np
 import rime as _rime
 from jax import lax
 from jax._src import ad_util, core as jax_core
-from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
 from dew._rime.algebra_proofs import dtype_name_and_bytes, equation_terms
 from dew._rime.facts import IEEE_DIVISION, Work
@@ -236,49 +235,6 @@ def operation_work(
     )
 
 
-def laid_reduction(
-    layout: fragments.TiledLayout,
-    value,
-    axes: Sequence[int],
-    threads: int,
-    primitive,
-    capability: tuple[int, int] | None,
-) -> Work | None:
-    """Prices a tiled FragmentedArray warp-shuffle reduction exclusively in Rust `rime-facts`."""
-    shape = tuple(value.shape)
-    untiled = len(shape) - len(layout.base_tile_shape)
-    kept = tuple(size for axis, size in enumerate(shape) if axis not in axes)
-    if not kept or any(axis < untiled for axis in axes):
-        return None
-    reduced = layout.reduce(tuple(axis - untiled for axis in axes))
-
-    def spread_reps(dims) -> int:
-        return math.prod(dim.times for dim in dims if isinstance(dim, fragments.Replicated))
-
-    every_lane = all(
-        isinstance(target_dim, fragments.Replicated) and not isinstance(source_dim, fragments.Replicated)
-        for source_dim, target_dim in zip(layout.lane_dims, reduced.lane_dims, strict=True)
-    )
-    kept_regs = math.prod(reduced.registers_shape(kept))
-    given_elements = math.prod(layout.registers_shape(shape)) * layout.vector_length
-    kept_elements = kept_regs * reduced.vector_length
-    return _rime.facts_laid_reduction(
-        str(primitive.name),
-        str(jnp.dtype(value.dtype)),
-        capability,
-        spread_reps(layout.warp_dims),
-        spread_reps(reduced.warp_dims),
-        spread_reps(layout.lane_dims),
-        spread_reps(reduced.lane_dims),
-        every_lane,
-        given_elements,
-        kept_elements,
-        kept_regs,
-        reduced.vector_length,
-        threads,
-    )
-
-
 __all__ = [
     "ACCURATE_FORMS",
     "APPROXIMATED",
@@ -293,7 +249,6 @@ __all__ = [
     "eight",
     "elements_of",
     "is_free_primitive",
-    "laid_reduction",
     "operation_work",
     "product_mode",
     "reduced_precision",

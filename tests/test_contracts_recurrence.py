@@ -1,5 +1,5 @@
-"""Float-range and nested-derivative contracts of the recurrences' seams: the chunked delta rule, its ports
-and template, the decode step, the SSD port and the TPU scan, the short convolution, and the chunk forms
+"""Float-range and nested-derivative contracts of the recurrences' seams: the chunked delta rule and its
+ports, the decode step, the SSD port and the TPU scan, the short convolution, and the chunk forms
 `dew.algebra.scan` derives (ledger 2641; the harness is tests/contract_support.py)."""
 
 
@@ -26,7 +26,7 @@ from contract_support import (
     normal_draw,
     order_set,
 )
-from generation_support import assert_pulled_as_formed, interprets, pulled_across_forms
+from generation_support import interprets
 from map_judge import marked_seeds, sharded
 from ssd_support import stepwise_scan
 
@@ -40,10 +40,10 @@ from dew.nn.kernels import (
     recurrence_inner,
     recurrence_mainloop,
     recurrence_selective,
+    recurrence_turned,
     rwkv4,
     ssd,
 )
-from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
 from dew.nn.programs import equations, high_expansion, scan_counts
@@ -61,7 +61,7 @@ def draw_stream(salt: int, seed: int, at: int, *, fixture: int | None = None) ->
     fixture's (`fixture`, by default `salt + at`: the cell's own inputs, their streams as its contract was
     measured), a later seed's `[salt, seed, at]` (`SeedSequence` entropy), each of the cell's draws a stream
     of its own, where `salt + at + 4096 seed` gave two of a cell's draws one: the KDA port's query direction
-    and cotangent, the template's, the turned call's turns and primals (row 8449)."""
+    and cotangent, the turned call's turns and primals (row 8449)."""
     if seed == 0:
         return salt + at if fixture is None else fixture
     return [salt, seed, at]
@@ -286,7 +286,7 @@ def test_a_split_convs_bias_holds_its_orders(taken):
 
     valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
     mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8))
-    taps, bias = normal_draw(2170, (8, 4), (8,))
+    taps, bias = normal_draw(2170, (8, 1, 4), (8,))
     mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
 
     def split(mixed, bias):
@@ -303,37 +303,6 @@ def test_a_split_convs_bias_holds_its_orders(taken):
                         "a split conv's bias", truth_fn=whole, plain_fn=whole, taking=ORDER_SETS[taken])
 
 
-TEMPLATE_ORDER_SETS = {"primal and jvp": ("primal", "jvp"), "vjp": ("vjp",),
-                       **{name: held for name, held in ORDER_SETS.items() if name != "first orders"}}
-"""The template rule's order sets: `ORDER_SETS`' with its first orders two cases, the primal and its forward
-derivative, and its reverse one, whose interpreted launches compile apart: together at normal draws they
-exceed a task's budget (row 9776)."""
-
-
-@pytest.mark.parametrize("taken", list(TEMPLATE_ORDER_SETS))
-def test_the_template_rule_holds_its_orders(taken):
-    """Train a bounded bf16 delta rule on the template at the least normal edge, every order: the witness of
-    the realization every op bound per product shares (`recurrence_chunk._per_product`), whose others run its
-    own orders alone (`contract_support.PRODUCT_ORDER_SETS`)."""
-    edge = "near the least normal"
-
-    def draw(seed, scale):
-        (query, key, value, g, beta), direction, _ = delta_rule_draw(
-            2664, seed, scale, key_heads=1, value_heads=1, width=64, length=64, per_key=False,
-            unit_keys=True, memory=False)
-        primals = (query.astype(jnp.bfloat16), key.astype(jnp.bfloat16), value.astype(jnp.bfloat16), g,
-                   beta.astype(jnp.bfloat16))
-        direction = tuple(along.astype(operand.dtype)
-                          for along, operand in zip(direction, primals, strict=True))
-        return primals, direction, normal_draw(draw_stream(2664, seed, 3, fixture=2665), value.shape)[0]
-
-    rule, recurrent = _delta_arms("mosaic_gpu")
-    assert_drawn_contract(rule, draw, SCALES[edge], f"the template rule {edge}",
-                          truth_fn=recurrent, plain_fn=recurrent,
-                          taking=order_set(taken, INTERPRETED_REMAT, TEMPLATE_ORDER_SETS),
-                          without=INTERPRETED_REMAT)
-
-
 def _selective_order(taken):
     ident = taken.replace(",", "").replace(" ", "-")
     site = f"test_the_selective_scan_holds_its_orders[{ident}]"
@@ -342,13 +311,14 @@ def _selective_order(taken):
 
 @pytest.mark.parametrize("taken", [_selective_order(taken) for taken in PRODUCT_ORDER_SETS])
 def test_the_selective_scan_holds_its_orders(taken, request):
-    """Mamba's selective scan and the portable scan from the same empty state."""
+    """Mamba's selective scan on Rime's walk and the portable scan from the same empty state, its step
+    biased (`dt_bias`, the step `softplus(pre + bias)`) over two packed documents."""
     edge = "normal"
 
     def draw(seed, scale):
-        x, dt, a, b, c, skip = normal_draw(2977 + 4096 * seed, (1, 64, 128), (1, 64, 128), (128, 16),
-                                           (1, 64, 16), (1, 64, 16), (128,))
-        primals = (x * scale, jax.nn.softplus(dt - 3.0), -jnp.exp(0.5 * a), b, c, skip)
+        x, pre, a, b, c, skip, bias = normal_draw(2977 + 4096 * seed, (1, 64, 128), (1, 64, 128), (128, 16),
+                                                  (1, 64, 16), (1, 64, 16), (128,), (128,))
+        primals = (x * scale, pre - 3.0, -jnp.exp(0.5 * a), b, c, skip, bias)
         drawn = normal_draw(2978 + 4096 * seed, *(operand.shape for operand in primals))
         return primals, (drawn[0] * scale, *drawn[1:]), normal_draw(2979 + 4096 * seed, x.shape)[0]
 
@@ -361,40 +331,41 @@ def test_the_selective_scan_holds_its_orders(taken, request):
 
 @functools.cache
 def _delta_arms(kernel: str):
-    """The bounded template and the two ports share a token oracle. The ports take a zero seed,
-    the template exercises the call without one."""
-    template = kernel == "mosaic_gpu"
-    state = None if template else jnp.zeros((1, 2, 64, 64), jnp.float32)
+    """The delta rule on `kernel` from a zero memory and its token oracle."""
+    state = jnp.zeros((1, 2, 64, 64), jnp.float32)
 
     def run(*operands):
         with generation.chosen(gated_delta_rule=kernel):
-            return recurrence_chunk.chunk_gated_delta_rule(
-                *operands, state, write_bound=1.0 if template else None)[0]
+            return recurrence_chunk.chunk_gated_delta_rule(*operands, state)[0]
 
     def recurrent(*operands):
-        if template:
-            operands = tuple(x.astype(jnp.promote_types(x.dtype, jnp.float32)) for x in operands)
-        query = operands[0]
-        memory = (jnp.zeros((1, query.shape[2], 64, 64), query.dtype) if state is None
-                  else state.astype(query.dtype))
-        return delta_rule_support.recurrence(*operands, memory)[0]
+        return delta_rule_support.recurrence(*operands, state.astype(operands[0].dtype))[0]
 
     return jax.jit(run), jax.jit(recurrent)
 
 
 @functools.cache
 def _selective_arms() -> tuple:
-    """Reuse the scan and its reference across order sets."""
+    """Rime's selective walk (planned for an sm90 and lowered to its composites' meaning off a GPU) and the
+    portable scan of the same step, its documents' starts the draw's constant, reused across order sets. The
+    walk's arm unjitted, as the Rime delta rule's is (`_rime_delta_arms`): a derivative traces it through its
+    Python, its training launches selected within the target it assumes, where a jitted arm's jaxpr would
+    select them after the assumption has closed."""
+    from dew.nn.kernels.recurrence_algebra import selective_step
     from dew.nn.mixers.mamba import selective_scan as portable
 
-    def scanned(*operands):
-        with generation.chosen(selective_scan="mosaic_gpu"):
-            return recurrence_selective.selective_scan(*operands, None, None, portable=portable)[0]
+    starts = jnp.zeros((1, 64), bool).at[0, 23].set(True)
 
-    def plain(*operands):
-        return portable(*operands, None, None, chunk_size=32)[0]
+    def scanned(x, pre, a, b, c, skip, bias):
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=False),
+              generation.chosen(selective_scan="rime")):
+            return recurrence_selective.selective_scan(x, pre, a, b, c, skip, None, starts, portable=portable,
+                                                       dt_bias=bias)[0]
 
-    return jax.jit(scanned), jax.jit(plain)
+    def plain(x, pre, a, b, c, skip, bias):
+        return portable(x, selective_step(pre, bias), a, b, c, skip, None, starts, chunk_size=32)[0]
+
+    return scanned, jax.jit(plain)
 
 
 def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
@@ -418,7 +389,7 @@ def test_the_short_conv_holds_every_order():
     at inputs and taps whose products near float32's ends. Two rows, which a mesh's data axis splits as the
     layer launches the kernels per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
+        x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 1, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)
         direction = tuple(along * (scale if at != 1 else 1.0) for at, along in enumerate(drawn))
@@ -439,10 +410,10 @@ def _short_conv_kernel(x, taps, bias):
 
 def _short_conv_plain(x, taps, bias):
     """The causal depthwise conv as its definition sums it, with its bias and silu (`_short_conv_kernel`'s
-    plain arm and truth)."""
-    width = taps.shape[1]
+    plain arm and truth), its taps `[D, 1, K]` as their module stores them."""
+    width = taps.shape[-1]
     padded = jnp.pad(x, ((0, 0), (width - 1, 0), (0, 0)))
-    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, tap] for tap in range(width)) + bias
+    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, 0, tap] for tap in range(width)) + bias
     return jax.nn.silu(summed)
 
 
@@ -468,14 +439,9 @@ WKV4_SEEDS = {"jvp of grad": 256}
 sized 256 on the mesh."""
 
 
-@pytest.mark.parametrize("taken, forms", [*((taken, "fast") for taken in PRODUCT_ORDER_SETS),
-                                           ("first orders", "accurate")])
-def test_the_wkv4_scan_holds_its_orders(taken, forms, request):
-    """RWKV4's WKV from a given carry. The matrix also checks the joins across spans; its first orders under
-    the run's accurate forms too, whose spans sum `w`'s and `u`'s gradients compensated (`wkv4._added`)."""
-    if forms == "accurate":
-        request.getfixturevalue("accurate_forms")
-
+@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
+def test_the_wkv4_scan_holds_its_orders(taken):
+    """RWKV4's normalized walk from a given carry, held to its associative scan and its token oracle."""
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
@@ -485,47 +451,37 @@ def test_the_wkv4_scan_holds_its_orders(taken, forms, request):
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    kernel, plain = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "mosaic_gpu")
-    assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=plain,
-                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
+    kernel, truth = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "rime")
+    assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=truth,
+                          plain_fn=_joined_carry(rwkv4.scanned),
+                          taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 
 
-
-def test_the_wkv4_scans_pullback_sums_as_its_primals_forms():
-    """RWKV4's WKV pulled back wherever a program calls its pullback: its spans' sums of `w`'s and `u`'s
-    gradients compensated where its primal ran under the run's accurate forms, in fp32 where under the fast
-    forms (`wkv4._added`), whichever forms the call stands in (`generation_support.pulled_across_forms`)."""
-    decay, bonus, key, value, numerator, beta, top = normal_draw(
-        1455, (128,), (128,), (2, 64, 128), (2, 64, 128), (2, 128), (2, 128), (2, 128))
-    state = jnp.stack([numerator, jnp.exp(beta), top], axis=1)
-    kernel, _ = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "mosaic_gpu")
-    cotangent = normal_draw(1457, (2, 67, 128))[0]
-    assert_pulled_as_formed(pulled_across_forms(kernel, (decay, bonus, 2.0 * key, value, state), cotangent))
-
-@functools.cache
-def _channel_arms(scan_fn, choice, named: str):
-    """The channel walks share the native matrix's token oracles, each walk its `named` kernel (Rime's
-    diagonal walk, planned for an sm90 and lowered to its composites' meaning off a GPU; the template's WKV
-    walk, interpreted). Include each final state in the same loss as the outputs, one token per field of
-    the carry."""
-    from walk_matrix import TRUTHS
-
-    interpreted = INTERPRETED and named != "rime"
-
-    def joined(out, final):
+def _joined_carry(scan_fn):
+    """`scan_fn`'s output and final carry in one array, one token per field of the carry, so one loss holds
+    both."""
+    def joined(*operands):
+        out, final = scan_fn(*operands)
         carry = final.reshape(out.shape[0], -1, out.shape[-1]).astype(out.dtype)
         return jnp.concatenate([out, carry], axis=1)
 
-    def kernel(*operands):
-        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=interpreted),
+    return joined
+
+
+@functools.cache
+def _channel_arms(scan_fn, choice, named: str):
+    """A channel walk on its `named` kernel (Rime's walks, planned for an sm90 and lowered to each
+    composites' meaning off a GPU) and its token oracle (`walk_matrix.TRUTHS`), each output beside its final
+    carry (`_joined_carry`)."""
+    from walk_matrix import TRUTHS
+
+    def walked(*operands):
+        with (generation.assumed("sm90" if INTERPRETED else None, interpreted=False),
               generation.chosen(**{choice: named})):
-            return joined(*scan_fn(*operands))
+            return scan_fn(*operands)
 
-    def plain(*operands):
-        return joined(*TRUTHS[choice](*operands, None))
-
-    return kernel, plain
+    return _joined_carry(walked), _joined_carry(lambda *operands: TRUTHS[choice](*operands, None))
 
 
 def _gated(h, q, k, v, g, beta):
@@ -684,11 +640,11 @@ def _turned_plainly(query, key, value, turn):
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-def test_a_turned_template_call_holds_every_order(taken):
-    """A turned call on the template (`templates.recurrence.turned.call`: its keys and queries in their
-    documents' frames, its turns' gradient in the crossing form) over a plain launch of the template's
-    arithmetic (`_framed_scores`), its keys, queries and values at `edge` and its turns of up to 3 radians:
-    every order finite where the plain formula's is (`_turned_plainly`, its float64 the truth; row 7419),
+def test_a_turned_call_holds_every_order(taken):
+    """A turned call (`recurrence_turned.call`: its keys and queries in their documents' frames, its turns'
+    gradient in the crossing form) over a plain launch of an unturned call's arithmetic (`_framed_scores`),
+    its keys, queries and values at `edge` and its turns of up to 3 radians: every order finite where the
+    plain formula's is (`_turned_plainly`, its float64 the truth; row 7419),
     forward mode through its launch's own tangent (row 8573), an order set a case (`ORDER_SETS`)."""
     shapes = ((1, 40, 1, 6),) * 2 + ((1, 40, 1, 2),)
     def draw(seed, scale):
@@ -699,13 +655,13 @@ def test_a_turned_template_call_holds_every_order(taken):
         return ((*operands, turn), direction,
                 normal_draw(draw_stream(7419, seed, 3, fixture=7421), (1, 40, 1, 2), (1, 1, 6, 2)))
     rule, plainly = _turned_arms()
-    assert_drawn_contract(rule, draw, 1.0, "a turned template call",
+    assert_drawn_contract(rule, draw, 1.0, "a turned call",
                           truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @functools.cache
 def _turned_arms() -> tuple:
-    """`test_a_turned_template_call_holds_every_order`'s arms, `(rule, plainly)`, each jitted once a
+    """`test_a_turned_call_holds_every_order`'s arms, `(rule, plainly)`, each jitted once a
     process, so the order programs `contract_support` makes once a function (`_mesh_program`) serve every
     edge and order set."""
     ones, decays = jnp.ones((1, 40, 1), jnp.float32), jnp.full((1, 40, 1), -0.05, jnp.float32)
@@ -715,8 +671,8 @@ def _turned_arms() -> tuple:
         return _framed_scores(query, key, value, TURNED_STARTS)
 
     def rule(query, key, value, turn):
-        return turned.call(launch, query, key, value, decays, ones, None, None, turn, TURNED_STARTS,
-                           scale=1.0, group=1)
+        return recurrence_turned.call(launch, query, key, value, decays, ones, None, None, turn,
+                                      TURNED_STARTS, scale=1.0, group=1)
 
     return jax.jit(rule), jax.jit(_turned_plainly)
 

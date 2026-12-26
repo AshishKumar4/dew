@@ -105,11 +105,12 @@ class ShortConvSite(nn.Module):
 
     @nn.nowrap
     def _dynamic(self, x, taps, projected, tokens, history, each: bool = False):
-        """`x` convolved by `taps` `[features, kernel]` plus each token's own (`projected`, the `dynamic`
-        projection of the dynamic input, a head's shared by its channels), in at least fp32, and the history
-        the next call holds, or with `each` the one after each token. Its windows are the static
-        convolution's (`conv_windows`, `held_conv1d`'s stream), so they read padding, gaps, packed documents
-        and the held history by its rules, and its history is the one that route keeps."""
+        """`x` convolved by `taps` `[features, 1, kernel]` (as `DepthwiseConv1d` stores them) plus each
+        token's own (`projected`, the `dynamic` projection of the dynamic input, a head's shared by its
+        channels), in at least fp32, and the history the next call holds, or with `each` the one after each
+        token. Its windows are the static convolution's (`conv_windows`, `held_conv1d`'s stream), so they read
+        padding, gaps, packed documents and the held history by its rules, and its history is the one that
+        route keeps."""
         batch, length, features = x.shape
         heads, k = self.dynamic_heads, self.kernel
         assert heads is not None, "dynamic taps are a dynamic site's"
