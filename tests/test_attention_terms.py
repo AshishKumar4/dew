@@ -281,7 +281,7 @@ def _paged_band_steps(spec):
     from dew.nn.kv_cache import KVCache
 
     ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=2, head_dim=64, max_seq_len=1024,
-                       qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(page_size=64))
+                       qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(page_size=64, documents=False))
     layer = CausalSelfAttention(ctx, nope=True, relative_bias=spec)
 
     def step(variables, x):

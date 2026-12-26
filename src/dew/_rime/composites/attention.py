@@ -1351,9 +1351,9 @@ def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans
 
 
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
-                            spans: Spans | None = None, bias: Bias | None = None, sinks: jax.Array | None = None,
-                            carried: Carried | None = None, softcap: float | None = None,
-                            accurate: bool = False, precision: str = "default",
+                            spans: Spans | None = None, bias: Bias | None = None,
+                            sinks: jax.Array | None = None, carried: Carried | None = None,
+                            softcap: float | None = None, accurate: bool = False, precision: str = "default",
                             uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_direct`, one launch: `q` `[B, T, H, D]` over each batch row's first
     `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`

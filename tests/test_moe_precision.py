@@ -313,7 +313,7 @@ def test_an_untied_heads_table_gradient_is_its_products_fp32_sum_however_the_hea
         def score(params, cache):
             return model.apply({"params": params, **cache}, hidden[:, :1], method="head_logits")
 
-        assert score(weights, cache).shape == (tokens[0], 1, width)
+        assert jnp.shape(score(weights, cache)) == (tokens[0], 1, width)
         np.testing.assert_array_equal(score(weights, cache), score(weights, {}))
         decoded = jax.make_jaxpr(score)(weights, cache)
         cuts = [eq for eq in programs.equations(decoded.jaxpr)

@@ -1769,21 +1769,17 @@ class CausalSelfAttention(nn.Module):
         return self._ordinary(masking) and queries * self.qsa.kept_keys <= masking.key.shape[-3]
 
     def _lists(self, masking: _Masking, store: KVStore, metadata: AttentionMetadata | None) -> bool:
-        """Whether a cached call's queries, each over its row's one document up to its own slot, run as a
-        mixed step's rows do (`_one_work_list`), each row's keys read where they lie (`_spanned`): a
-        speculative block's verify (`staged`, a few queries a row), whose forward read a dense copy of every
-        row's pages a layer and found by a sort of each slot's document which its queries see; over a pool any
-        queries of a row that one tile of the launch takes, as a prediction depth's over the block a row
-        keeps, which reads a row's pages once, as a copy of them does; and any call under a relative bias, a
-        decode step's one query or an admission's prompts, where the launch adds the bias
-        (`KVStore.attends_rows`' `band_width`), which wrote its bias out over every slot of the cache and turned
-        every row's keys and values over to read them."""
-        queries, softcap = masking.query.shape[1], self.ctx.attn_logit_softcap
+        """Read a single-document cache by spans when planning admits the work list.
+
+        A relative band scores each query near its slot, including a single-token decode.
+        Otherwise the list is for speculative verification or a prompt that fits a tile.
+        """
+        queries = masking.query.shape[1]
         sinks = self.sinks if not self.projected_sinks else jax.ShapeDtypeStruct(
             masking.query.shape[:3], jnp.float32)
-        few = is_staged() or (store.layout.page_size is not None
-                              and store.tile(masking.query, softcap, sinks) == queries)
-        if self.relative_bias is None and not (queries > 1 and few):
+        if self.relative_bias is None and (queries <= 1 or not (is_staged() or (
+                store.layout.page_size is not None
+                and store.tile(masking.query, self.ctx.attn_logit_softcap, sinks) == queries))):
             return False
         ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
         width = None if self.relative_bias is None else band.band_width(self.relative_bias.extent)
@@ -2236,10 +2232,9 @@ class CausalSelfAttention(nn.Module):
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
                  window: int | None, sinks: jax.Array | None, bias=None) -> jax.Array:
-        """`query` `[B, T, heads, width]`, each at its slot of `slots` `[B, T]` (-1 a padding one's, which
-        reads no key), over the keys of its row of `sources`, its own where None, up to it, under its `window`,
-        a head's `sinks` and a relative bias's `BandBias` where given: read where they lie in one launch
-        (`KVStore.attend_rows`), no copy of the rows' keys made."""
+        """Read each query's row up to its slot, optionally with a window, sinks and logit bias.
+        Negative slots are padding and have no keys.
+        """
         from dew.nn.attention_masks import KeySpans
 
         ends = jnp.maximum(slots + 1, 0)

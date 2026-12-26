@@ -434,19 +434,20 @@ def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, k
         lead, owner = (rows, keys, kv_heads), (rows,)
     held, whole = jax.ShapeDtypeStruct, functools.partial(jax.ShapeDtypeStruct, dtype=jnp.int32)
     form = None if quantized is None else format_of(quantized)
-    pools = [(*lead, width) for width in (head_dim, value_dim)]
+    pools = [(*lead, width) for width in ((head_dim,) if in_key else (head_dim, value_dim))]
     scales = () if form is None else tuple(
         held(form.scale_shape(pool, paged=page_size > 0), form.scale_dtype) for pool in pools)
     band = (() if band_width is None else
             (held((rows, heads, queries, band_width), jnp.float32), whole((rows, queries))))
     operands = (held((rows, queries, heads, head_dim), dtype),
-                *(held(pool, dtype if form is None else form.code_dtype) for pool in pools), whole(owner),
+                tuple(held(pool, dtype if form is None else form.code_dtype) for pool in pools),
+                whole(owner) if page_size or sources else None,
                 whole((rows, queries)), whole((rows, queries)), whole((rows,)),
                 held((rows, queries, heads) if query_sinks else (heads,), jnp.float32), scales, band)
 
-    def launch(query, key, value, owner, start, end, lengths, sink, scales, band):
+    def launch(query, pools, owner, start, end, lengths, sink, scales, band):
         bias = None if not band else composites.Bias("band", (band[0],), band[1])
-        cache = composites.DecodeCache(key, None if in_key else value, table=owner if page_size else None,
+        cache = composites.DecodeCache(*pools, table=owner if page_size else None,
                                        sources=owner if sources else None, scales=scales or None,
                                        value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
@@ -487,8 +488,8 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
 
 
 def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
-             *, sinks: jax.Array | None, softcap: float | None, scale: float | None,
-             reach: jax.Array | None = None, precision: str, bias: composites.Bias | None = None) -> jax.Array:
+             *, sinks: jax.Array | None, softcap: float | None, scale: float | None, precision: str,
+             reach: jax.Array | None = None, bias: composites.Bias | None = None) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast,
     their products at `precision`."""
     held = spans.per_query()
