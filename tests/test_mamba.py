@@ -2,6 +2,7 @@
 
 import functools
 
+import generation_support
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -130,3 +131,29 @@ def test_a_step_formed_in_the_scan_is_the_step_formed_before_it():
 
     for found, expected in zip(pulled(stepped), pulled(formed), strict=True):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
+@generation_support.RIME_LAUNCHES
+def test_a_reverse_group_preserves_the_resets_and_adds_each_rows_parameter_gradients():
+    """Three different rows share parameters. The device fills on one row so the reverse can reuse its
+    checkpoint space. With unit decay and dyadic inputs the direct recurrence sums exactly."""
+    from dew.nn.kernels import generation
+
+    rows, length, channels, states = 3, 13, 32, 16
+    x = jnp.broadcast_to(jnp.arange(1, rows + 1, dtype=jnp.float32)[:, None, None], (rows, length, channels))
+    b = jnp.full((rows, length, states), 0.25, jnp.float32)
+    state = jnp.ones((rows, channels, states), jnp.float32)
+    args = (x, jnp.full_like(x, 0.5), jnp.zeros((channels, states), x.dtype), b, b,
+            jnp.ones((channels,), x.dtype), state)
+    starts = jnp.arange(length)[None, :] == jnp.array([0, 7, -1])[:, None]
+
+    def pull(fn):
+        _, vjp = jax.vjp(lambda *given: fn(*given, starts), *args)
+        return vjp((x, state))
+
+    scan = functools.partial(recurrence_selective.selective_scan, portable=selective_scan)
+    target = generation.gpu_target('sm90').replace(multiprocessors=2)
+    with generation.assumed(target, interpreted=True, rime=True), generation.chosen(selective_scan='rime'):
+        gradients = pull(scan)
+    for found, expected in zip(gradients, pull(stepwise), strict=True):
+        np.testing.assert_array_equal(found, expected)

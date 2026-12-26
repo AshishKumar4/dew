@@ -7,9 +7,6 @@ from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
-from jax import lax
-
-from dew.nn.sharding import varying_like
 
 from .common import AttrInput, CompositeOut, _emit, _take_optional
 
@@ -52,93 +49,6 @@ def recurrence_step_staged(*operands: jax.Array, meaning: Callable[..., tuple[ja
     state written over the one it reads where `inplace`. Its decomposition is its caller's `meaning`, the
     decode step's own arithmetic (`dew.nn.kernels.recurrence.steps`)."""
     return _emit("rime.recurrence_step_staged", meaning, *operands, **attrs)
-
-
-def _chunks(x: jax.Array, nchunks: int, work) -> jax.Array:
-    """`x` `[BH, T, ...]` in `work`, its tokens cut into `nchunks` chunks, `[BH, NC, C, ...]`."""
-    return x.astype(work).reshape(x.shape[0], nchunks, x.shape[1] // nchunks, *x.shape[2:])
-
-
-def _causal_decays(gc: jax.Array, *, strict: bool = False) -> jax.Array:
-    """`2^(g_i - g_j)` of each chunk's pairs `[BH, NC, C, C, 1 | Dk]` where `j <= i` (`j < i` where
-    `strict`), else zero."""
-    rows = jnp.arange(gc.shape[2])
-    causal = ((rows[:, None] > rows[None, :]) if strict else (rows[:, None] >= rows[None, :]))[..., None]
-    relative = gc[:, :, :, None, :] - gc[:, :, None, :, :]
-    return jnp.where(causal, jnp.exp2(jnp.where(causal, relative, 0)), 0)
-
-
-def _recurrence_decomp(*operands: jax.Array, stage: str, decay: str, delta_rule: bool,
-                       chunk_size: int = 64, uses_pdl: bool = False) -> jax.Array:
-    del uses_pdl
-    # Matches `rime-ptx/src/codegen/recurrence/mod.rs`:
-    # operands = (op0 [BH, T, Dk], op1 [BH, T_or_NC*Dk, Bv], g [BH, NC, C[, Dk]], [beta [BH, NC, C]])
-    op0, op1, g = operands[0], operands[1], operands[2]
-    bh, seq, dk = op0.shape
-    bv = op1.shape[2]
-    nchunks = seq // chunk_size
-    c0 = op0.astype(jnp.float32).reshape(bh, nchunks, chunk_size, dk)
-    gc = g.astype(jnp.float32)
-    if stage == "intra_chunk_solve":
-        # Each chunk's `(I + A)^-1`, `A` strictly lower `A[r, c] = beta_r sum_d K[r, d] K[c, d] 2^(g[r, d] -
-        # g[c, d])` (rime-ptx `recurrence/mod.rs`'s solve, fla's `solve_tril`), in at least fp32.
-        # A key dimension's decay inside the keys' sum, its relative exponent each pair's; a head's (or
-        # none) a factor of each pair's whole product, taken after it.
-        work = jnp.promote_types(op0.dtype, jnp.float32)
-        keys = _chunks(op0, nchunks, work)
-        if decay == "per_key_dim":
-            gram = jnp.sum(keys[:, :, :, None, :] * keys[:, :, None, :, :]
-                           * _causal_decays(g.astype(work), strict=True), axis=-1)
-        else:
-            decays = (jnp.zeros((*keys.shape[:3], 1), work) if decay == "none"
-                      else g.astype(work)[..., None])
-            gram = jnp.einsum("bctk,bcsk->bcts", keys, keys) * _causal_decays(decays, strict=True)[..., 0]
-        if delta_rule:  # Each row's write gate, `[BH, NC, C]`.
-            gram = gram * operands[3].astype(work)[..., None]
-        # The unit-diagonal solve reads the strictly lower `A` alone, the diagonal ones its own.
-        eye = jnp.broadcast_to(jnp.eye(chunk_size, dtype=work), gram.shape)
-        return jax.scipy.linalg.solve_triangular(gram, eye, lower=True, unit_diagonal=True)
-    if stage == "inter_chunk_state":
-        vc = op1.astype(jnp.float32).reshape(bh, nchunks, chunk_size, bv)
-        if decay == "per_head":
-            g_end = gc[:, :, -1:]
-            k_dec = c0 * jnp.exp2(g_end[:, :, :, None] - gc[:, :, :, None])
-            c_decay = jnp.exp2(g_end[:, :, 0])[:, :, None, None]
-        elif decay == "per_key_dim":
-            g_end = gc[:, :, -1:, :]
-            k_dec = c0 * jnp.exp2(g_end - gc)
-            c_decay = jnp.exp2(g_end[:, :, 0, :])[:, :, :, None]
-        else:
-            k_dec = c0
-            c_decay = jnp.ones((bh, nchunks, 1, 1), dtype=jnp.float32)
-        upd = jnp.einsum("bctk,bctv->bckv", k_dec, vc)
-
-        def step_h(h: jax.Array, xs: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-            d_c, u_c = xs
-            h_next = h * d_c + u_c
-            return h_next, h_next
-
-        # The carry varies over every manual axis the chunks it reads do (a checked map's rows).
-        entering = varying_like(jnp.zeros((bh, dk, bv), jnp.float32), c_decay, upd)
-        _, states = lax.scan(step_h, entering, (c_decay.swapaxes(0, 1), upd.swapaxes(0, 1)))
-        return states.swapaxes(0, 1)
-    # chunk_output: op0 = Q [BH, T, Dk], op1 = H_in [BH, NC*Dk, Bv] -> [BH, NC, C, Bv]
-    h_in = op1.astype(jnp.float32).reshape(bh, nchunks, dk, bv)
-    if decay == "per_head":
-        q_dec = c0 * jnp.exp2(gc[:, :, :, None])
-    elif decay == "per_key_dim":
-        q_dec = c0 * jnp.exp2(gc)
-    else:
-        q_dec = c0
-    return jnp.einsum("bctk,bckv->bctv", q_dec, h_in)
-
-
-def recurrence(*operands: jax.Array, stage: str = "inter_chunk_state", decay: str = "per_head",
-               delta_rule: bool = True, chunk_size: int = 64, uses_pdl: bool = False) -> jax.Array:
-    """Emit `rime.recurrence` chunked forward stage."""
-    return _emit(
-        "rime.recurrence", _recurrence_decomp, *operands,
-        stage=stage, decay=decay, delta_rule=delta_rule, chunk_size=chunk_size, uses_pdl=uses_pdl)
 
 
 type ConvPieces = tuple[tuple[int, int, str], ...]

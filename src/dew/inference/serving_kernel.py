@@ -30,6 +30,7 @@ from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
+from dew._cache import donated_state
 from dew.batch import Variables
 from dew.inference.pages import NULL_PAGE
 from dew.inference.tasks import merge_sized
@@ -54,7 +55,6 @@ from dew.nn.kernels.options import (
     compiling_together,
 )
 from dew.nn.kernels.templates import compiling
-from dew.nn.kernels.templates.recurrence.step import donated_state
 from dew.nn.kv_cache import (
     LAYERS_ALIKE,
     POOLED,

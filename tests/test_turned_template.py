@@ -1,7 +1,7 @@
-"""The recurrence template's turned calls (`recurrence.Hooks.turns`, Mamba-3's rotating basis) as a GPU
+"""The chunked op's turned calls (`recurrence.Hooks.turns`, Mamba-3's rotating basis) as a GPU
 compiles them and over forked calls adding a second table slot (`Chunk.adds`, row 8284): a forked call's
 load rotation placed on a mesh, its added-slot walks and crossing gradients, and a forward-only call's
-temporaries (`templates.recurrence.turned`). Their other numbers are the turned sites'
+temporaries (`recurrence_turned`). Their other numbers are the turned sites'
 (tests/test_recurrence_chunk.py, tests/test_recurrence_stability.py)."""
 
 
@@ -30,7 +30,6 @@ from test_recurrence_chunk import (
 )
 
 from dew.algebra import scan
-from dew.nn.kernels import generation
 from dew.nn.kernels.recurrence_chunk import Chunk
 
 
@@ -45,7 +44,7 @@ def test_turned_halves_shares_one_pair_score_pass_with_block_isolation(group):
        token 37 so the root bisection level carries both valid and masked pairs."""
     from reference_error import assert_as_exact
 
-    from dew.nn.kernels.templates.recurrence import turned
+    from dew.nn.kernels import recurrence_turned as turned
 
     rows, heads, chunks, length, keys, values, pairs = 1, 2, 1, 64, 16, 24, 8
     scale = 0.5
@@ -128,7 +127,7 @@ def test_turned_halves_keeps_overflowing_tangents_isolated_by_block():
     """Sol Pass 1 F1 witness (row 7672): an overflowing key tangent in block 15 (key 60, rotated by +pi/4
     into midpoint 61) must not contaminate an unrelated earlier token (token 2) with NaN via off-block zeros
     under forward-mode differentiation."""
-    from dew.nn.kernels.templates.recurrence import turned
+    from dew.nn.kernels import recurrence_turned as turned
 
     rows, heads, chunks, length, keys, values, pairs = 1, 1, 1, 64, 2, 2, 1
     q = jnp.ones((rows, heads, chunks, length, keys), jnp.float32)
@@ -156,13 +155,13 @@ def test_turned_halves_keeps_overflowing_tangents_isolated_by_block():
     assert np.all(np.isfinite(tok2)) and np.all(tok2 == 0.0), tok2
 
 
-@pytest.mark.parametrize("kernel", ["xla", "mosaic_gpu"])
-def test_turned_forked_adds_large_slots_stay_finite_under_first_decay(kernel):
+def test_turned_forked_adds_large_slots_stay_finite_under_first_decay():
     """Two-token turned document adding two `[M/2, M/2]` given slots (`M = 3 * 2^126`) with no writes,
-    turns `(0, pi/4)` and decays `(1/4, 1)` on both public routes: rotating the opening sum into the
-    document's last-token frame produces `sqrt(2) * M > FLT_MAX` before the walk applies the decay unless
-    the rotated load carries a power-of-two scale (`table.Taking.before`, `recurrence_forked._opened_scaled`).
-    Both routes stay finite and match float64 `document_by_document` under check 1."""
+    turns `(0, pi/4)` and decays `(1/4, 1)` on the portable route (Rime's launches take no added slot):
+    rotating the opening sum into the document's last-token frame produces `sqrt(2) * M > FLT_MAX` before
+    the walk applies the decay unless the rotated load carries a power-of-two scale
+    (`chunked_launch.TURN_LOAD_SCALE`, `recurrence_forked._opened_scaled`). It stays finite and matches
+    float64 `document_by_document` under check 1."""
     base = narrowed_draw(TURNED, 0)[0]
     assert base.state is not None and base.turn is not None
     assert base.log_decay is not None and base.beta is not None
@@ -186,7 +185,7 @@ def test_turned_forked_adds_large_slots_stay_finite_under_first_decay(kernel):
                      skip=skip, turn=turn)
 
     def ours(op):
-        return chunk_on(kernel, TURNED,
+        return chunk_on('xla', TURNED,
                         entering_documents(op, documents=docs, loads=loads, stores=stores, adds=adds),
                         chunk_size=CHUNK)
 
@@ -209,7 +208,7 @@ def test_turned_forked_adds_large_slots_stay_finite_under_first_decay(kernel):
         return (build(mag, q_vals),)
 
     assert_as_exact(jax.jit(ours), jax.jit(truth), draw,
-                    f"turned forked adds rotated load scale ({kernel})", seeds=8, truth_fn=jax.jit(truth))
+                    "turned forked adds rotated load scale", seeds=8, truth_fn=jax.jit(truth))
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["one", "packed"])
@@ -270,24 +269,10 @@ def test_a_16_bit_turned_calls_first_turn_turns_the_memory_it_enters(length):
                     seeds=8)
 
 
-def test_a_turned_forked_call_adding_a_slot_lowers_with_gradient_under_a_mesh():
-    """A turned forked call adding a second table slot (`Chunk.adds`, row 8284) with entry writes lowers both
-    its forward and its gradient on the template for an H100 under a mesh (`_turned_launch`,
-    `_template_launch`)."""
-    operands, seeded = entered_draw(TURNED, 0, entries=True)
-    operands = entering_documents(operands, added=True)
-    mesh = generation.gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), "sm90")
-    with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
-        jax.jit(lambda given: chunk_on('mosaic_gpu', TURNED, given)).trace(operands).lower(
-            lowering_platforms=("cuda",))
-        jax.jit(with_gradients(lambda given: chunk_on('mosaic_gpu', TURNED, given))).trace(
-            operands, seeded).lower(lowering_platforms=("cuda",))
-
-
-def test_turned_forked_adds_cancelling_given_slots_do_not_overflow_on_template():
+def test_turned_forked_adds_cancelling_given_slots_do_not_overflow():
     """Two given slots `[M, M]` and `[-M, -M]` (`M = 3 * 2^126`) summed under a `-pi/4` load rotation cancel
-    to exact zero on the interpreted Mosaic template (`table.Taking.before` sums both slots before rotating;
-    rotating each slot first overflowed to `inf + -inf = NaN`)."""
+    to exact zero on the portable route, both slots summed before the rotation (rotating each slot first
+    overflowed to `inf + -inf = NaN`)."""
     operands = narrowed_draw(TURNED, 0)[0]
     assert operands.state is not None and operands.turn is not None
     assert operands.log_decay is not None and operands.beta is not None
@@ -311,7 +296,7 @@ def test_turned_forked_adds_cancelling_given_slots_do_not_overflow_on_template()
         turn=turn,
     )
     out, final = jax.jit(
-        lambda op: chunk_on('mosaic_gpu', TURNED,
+        lambda op: chunk_on('xla', TURNED,
                             entering_documents(op, loads=loads, stores=stores, adds=adds),
                             chunk_size=CHUNK))(cancelling)
     assert np.all(np.isfinite(np.asarray(out))) and np.all(np.isfinite(np.asarray(final)))
@@ -362,7 +347,7 @@ def test_turned_forked_adds_large_state_keeps_gradients_finite():
     power-of-two scale guard) and a one-token consumer loading and adding the same stored slot with a
     `3 * 2^126` readout cotangent (so adding it twice overflows fp32 without `_gather_slot`'s scale guard):
     every output and gradient stays finite and the storing document's turn gradient matches float64."""
-    from dew.nn.kernels.templates.recurrence import turned
+    from dew.nn.kernels import recurrence_turned as turned
 
     loads, stores, adds = ((1, 1, 2), (1, 1, 2)), ((1, 0, 0), (1, 0, 0)), ((1, 1, 1), (1, 1, 2))
     operands, seeded = entered_draw(TURNED, 0)

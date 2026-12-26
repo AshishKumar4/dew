@@ -13,10 +13,8 @@ import contextlib
 import importlib.util
 import os
 from pathlib import Path
-from typing import NamedTuple
 
 import jax
-import jax.numpy as jnp
 import pytest
 import tier_wire
 from flax.linen.dtypes import canonicalize_dtype
@@ -195,62 +193,6 @@ def cublas_compiled(fn, call: str):
     from truths_ahead import library_arm
 
     return library_arm(without_ynn(fn, compiler_options=CUBLAS), call)
-
-
-ONE_MULTIPROCESSOR = generation.gpu_target("sm90").replace(multiprocessors=1)
-"""An H100's facts on one multiprocessor (`generation.assumed`, interpreted): a persistent launch's programs
-as many as one multiprocessor holds, fewer than a call's tiles, each walking several in turn
-(`templates.recurrence.mainloop._persisted`)."""
-
-PRODUCTION = ("qwen3.5-27b-gdn", "kimi-linear-kda")
-"""The geometries whose 16-bit calls the recurrence resource gate requires to derive tiles on every family,
-Dew's production cells (tests/test_recurrence_mosaic.py's `production_refusals`)."""
-
-class Refusal(NamedTuple):
-    """A declared refusal of a production geometry's 16-bit training (`FAST_BACKWARD_REFUSED`): the open row
-    tracking it, and the launches whose spill it covers (`spills`: a derivation refused when every config's
-    compile spilled one of them, `refusals.refused_at`), or none for its fast backward refused by its model
-    (`template.backward_holds`)."""
-
-    row: int
-    spills: frozenset[str] = frozenset()
-
-
-FAST_BACKWARD_REFUSED: dict[tuple[str, str, bool], Refusal] = {}
-"""The production geometries' 16-bit training refused on a target, over packed documents or one row
-(`bool`), its gradient the port's or the portable math's there, each as declared (`Refusal`). The gate fails
-a refusal not declared here, one past its declaration (a backward's model where it declares spills, a spill
-of a launch it does not name), and a declared one that holds again, so a declaration retires with its row
-(`production_refusals`). Qwen3.5-27B's packed training on an sm120, whose keys' backward spilled 8 bytes at
-255 registers, retired with its key block narrowed (`template.Mosaic._narrowed`, row 13064)."""
-
-
-def production_refusals(target, group: tuple, refused: list[str], spilled: set[str]) -> list[str]:
-    """The recurrence resource gate's failures of `group` (`GATE_GROUPS`') on `target` over the calls it
-    refused (`refused`) and the kernels its step-down refused for spilling (`spilled`): a production
-    geometry's 16-bit call that derived no tiles, or whose fast backward was refused, past what
-    `FAST_BACKWARD_REFUSED` declares of it; and, where it declares a refusal, a training group at its derived
-    tiles that refused nothing."""
-    name, dtype, training, packed, variant = group
-    if name not in PRODUCTION or dtype != jnp.bfloat16:
-        return []
-    declared = FAST_BACKWARD_REFUSED.get((name, str(target), bool(packed))) if training else None
-    if declared is not None and not isinstance(variant, int) and not refused:
-        return [f"{name}{' packed' if packed else ''} on {target}: its training holds; strike it from "
-                f"FAST_BACKWARD_REFUSED (row {declared.row})"]
-
-    def covered(case: str) -> bool:
-        if declared is None:
-            return False
-        if "fast backward" in case:
-            return not declared.spills
-        # A launch's kernel its name, or its name and a variant's suffix (`name__...`).
-        return bool(spilled) and all(any(kernel == launch or kernel.startswith(launch + "__")
-                                         for launch in declared.spills) for kernel in spilled)
-
-    return [f"{case}: its fast backward does not hold, no open row declaring it" if "fast backward" in case
-            else f"{case}: no tiles derived (spilled: {sorted(spilled)})"
-            for case in refused if not covered(case)]
 
 
 def on_the_host():

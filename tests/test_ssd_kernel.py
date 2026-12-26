@@ -400,19 +400,13 @@ def documents_as_selected(x, b, c, a, given, key, value, weight, added: bool = F
     return out, jnp.swapaxes(final, -1, -2)
 
 
-def _forward() -> str:
-    """The kernel a rated scan's forward alone takes on this TPU: the template where its forward led the
-    portable math's (`recurrence_chunk.FORWARD_TPUS`), else the portable math."""
-    return "mosaic_gpu" if generation.device_generation() in recurrence_chunk.FORWARD_TPUS else "xla"
-
-
 @on_device
 @pytest.mark.usefixtures("accurate_forms")
 def test_documents_entry_writes_of_cancelling_levels_take_the_selected_tpu_scan():
     """`test_documents_entry_writes_of_cancelling_levels_are_exact_on_the_kernel`'s call as a TPU runs it
     through the rated scan's selector (`documents_as_selected`): its forked documents and entry writes
-    forwarded to the Pallas scan its training takes (its forward alone the template's or the portable
-    math's, `_forward`, which the forward's selection reports), each leaf held as on the kernel (rows 9463,
+    forwarded to the Pallas scan its training takes (its forward alone the portable math's, which the
+    forward's selection reports), each leaf held as on the kernel (rows 9463,
     9464)."""
     truth = jax.jit(_entry_arm(documents_one_by_one))
     with generation.routes() as found:
@@ -421,7 +415,7 @@ def test_documents_entry_writes_of_cancelling_levels_take_the_selected_tpu_scan(
                         seeds=LEVELS_SEEDS,
                         truth_fn=truth)
     scanned = {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice}
-    assert scanned == {_forward(), 'tpu'}
+    assert scanned == {'xla', 'tpu'}
 
 
 @on_device
@@ -433,13 +427,13 @@ def test_a_forked_call_through_the_tpu_route_holds_every_order():
     portable chunked op's (`recurrence_chunk._per_product`, row 9698). Off a TPU the route is the portable
     op's at every order, which no routing of the kernel's reaches; its ten orders there, each a case,
     exceed a task's budget on a CPU. Its first-order reverse mode the Pallas scan's, its forward alone
-    `_forward`'s, both reported."""
+    the portable math's, both reported."""
     operands, seeded = levels_documents_draw(0)
     with generation.routes() as found:
         assert_contract(documents_as_selected, operands, operands, seeded, "the route's forked call",
                         truth_fn=documents_one_by_one)
     scanned = {taken.kernel for taken in found if taken.choice == recurrence_chunk.SCAN.choice}
-    assert scanned == {_forward(), 'tpu'}
+    assert scanned == {'xla', 'tpu'}
 
 
 @pytest.mark.parametrize(("key", "value", "weight", "final", "cancelled", "paired"),
@@ -869,9 +863,8 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
 def test_oversized_forked_entry_tables_route_off_tpu_ssd():
     """Forked calls whose dense `_whole` entry/table windows exceed a v5e's program share of its scoped VMEM
     (`ssd.program_words`; e.g. 576 one-token documents at C=64, P=64, N=1024, whose entry table alone is
-    144 MiB) are refused by TPU admission, their training routed to the template (whose table walk reads
-    its slots from HBM, row 16585), while small forked calls train on `tpu`; a forward alone runs on the
-    template, which led the portable math's on a v5e (`recurrence_chunk.FORWARD_TPUS`)."""
+    144 MiB) are refused by TPU admission, their training routed to the portable math, while small forked
+    calls train on `tpu`; a forward alone runs on the portable math, faster than the TPU's scan there."""
     from dew.nn.kernels.recurrence_chunk import Forked, scan_kernel
     from dew.nn.kernels.ssd import forked_tables, ssd_kernel_runs
 
@@ -914,17 +907,14 @@ def test_oversized_forked_entry_tables_route_off_tpu_ssd():
             jax.eval_shape(probe, *shapes)
         return routed
 
-    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "mosaic_gpu", "training": "mosaic_gpu"}
-    assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "mosaic_gpu", "training": "tpu"}
+    assert route_for(576, 64, 1024, 576, 1, 0) == {"forward": "xla", "training": "xla"}
+    assert route_for(128, 16, 16, 3, 3, 2) == {"forward": "xla", "training": "tpu"}
 
 
 def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
     """A rated scan whose chunk is shorter than `ssd.MIN_CHUNK` on a v5e, the TPU scan's chunk a measured
     preference (`recurrence_chunk.TPU_SCAN_SUPPORTS`' 'chunk'): the automatic route trains it on the
-    template, which takes the training calls the TPU scan does not (`TPU_RATED`, each of the scan's
-    requirements read: row 16596, its geometry's alone sent it to XLA), and its forward alone too, the
-    template having led the portable math's forward on a v5e (`FORWARD_TPUS`); a call naming the TPU scan its
-    launch."""
+    portable math, and its forward alone too; a call naming the TPU scan its launch."""
     from dew.nn.kernels.recurrence_chunk import scan_kernel
     from dew.nn.kernels.ssd import MIN_CHUNK
 
@@ -944,7 +934,7 @@ def test_a_tpu_scan_shorter_than_its_preferred_chunk_runs_where_named():
             jax.eval_shape(probe, *shapes)
         return routed[0]
 
-    assert route() == route("training") == "mosaic_gpu"
+    assert route() == route("training") == "xla"
     assert route(ssd="tpu") == "tpu"
 
 
@@ -1014,7 +1004,7 @@ def _turned_zero_chunk():
     return hooks, zeros4, zeros3, turn0
 
 
-@pytest.mark.parametrize('route', ['xla', 'tpu', 'mosaic_gpu'])
+@pytest.mark.parametrize('route', ['xla', 'tpu'])
 def test_a_turned_fork_decays_the_sum_of_two_large_slots_without_overflow(route):
     from test_recurrence_chunk import chunk_on
 

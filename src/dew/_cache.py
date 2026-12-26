@@ -986,8 +986,22 @@ program traced on either side traces again on the other."""
 
 DONATED_STATE = _context(0)
 """1 where this thread traces a program that owns and donates the recurrent states it steps
-(`dew.nn.kernels.templates.recurrence.step.donated_state`), else 0, keyed on as `DRAWING` is: its steps
-update their states in place, so its trace is never a keeping caller's, nor theirs its."""
+(`donated_state`), else 0, keyed on as `DRAWING` is: its steps update their states in place, so its trace is
+never a keeping caller's, nor theirs its."""
+
+
+@contextlib.contextmanager
+def donated_state():
+    """Within it the program being traced owns the recurrent states it steps and donates them (a serving
+    step's cache, `dew.inference.serving_kernel`): each step updates its state in place, one operand its
+    launch reads and writes, so the donated buffer is the next state's. Returned as an output of its own, the
+    launch wrote the next state apart, which the donated cache then copied back, 4 MiB a layer a step (row
+    14174: an LM_HYBRID B8 decode's 12). Outside it, a caller that keeps its state (a state not donated, which
+    an in-place update would have XLA copy first) takes the state's own output. JAX keys its trace and
+    compile caches on it (`DONATED_STATE`): a jitted function traced on one side of it traces again on the
+    other."""
+    with DONATED_STATE(1):
+        yield
 
 DRAWING = _context(0)
 """1 where this thread traces a draw of a model's variables (`dew.nn.kernels.generation.drawing`), else 0,

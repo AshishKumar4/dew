@@ -15,17 +15,17 @@ chunk the output is the "attention" `(C B^T * L) x` with
 next through one decayed rank-N write.
 
 dew computes transformers 5.16.1's `mamba2_chunk_scan` (modeling_mamba2.py:254-357)
-as the recurrence template's chunked op (`chunk_ssd`, `recurrence_chunk.chunk`): no
+as the recurrence's chunked op (`chunk_ssd`, `recurrence_chunk.chunk`): no
 delta rule, a rated decay `A dt`, the `D` skip added in fp32, and the whole scan
 in at least fp32 as the reference casts its operands. The decode step is
 `mamba2_selective_state_update` (192-251, `recurrent_ssd`). tests/test_mamba2.py
 holds both to the reference's numbers.
 
-On a GPU whose target row names it the chunked scan is mamba_ssm's own
-kernels (`dew.nn.kernels.mamba_ssd`, `recurrence_chunk.SCAN` names where not),
+On a GPU the chunked scan is Rime's linear rule where its planner takes it, else
+mamba_ssm's own kernels (`dew.nn.kernels.mamba_ssd`, `recurrence_chunk.SCAN`),
 which multiply `x`, `B` and `C` in their own dtype into fp32 sums as
 mamba_ssm does; on a TPU whose tiling covers the geometry `dew.nn.kernels.ssd`'s
-Pallas kernel; elsewhere the template's portable math, chosen at trace time.
+Pallas kernel; elsewhere the portable math, chosen at trace time.
 Decoding stays on the recurrent form
 either way. The conv sums in at least fp32 and hands the scan its output in
 the model's compute dtype, as mamba_ssm's `causal_conv1d_fn` hands its scan
@@ -100,8 +100,8 @@ CHUNK_SIZE = 256
 chunked and the recurrent form agree at any size."""
 
 def chunk_ssd(x, dt, A, B, C, D, state=None, chunk_size: int = CHUNK_SIZE, starts=None):
-    """The chunked SSD scan, `mamba2_chunk_scan` (modeling_mamba2.py:254-357), as the recurrence
-    template's chunked op (`recurrence_chunk.chunk`): no delta rule, a rated decay `A dt` with `dt`
+    """The chunked SSD scan, `mamba2_chunk_scan` (modeling_mamba2.py:254-357), as the recurrence's
+    chunked op (`recurrence_chunk.chunk`): no delta rule, a rated decay `A dt` with `dt`
     the write gate, `x` the values, `B` the keys, `C` the queries and the skip `D x`.
 
     `x` `[B, S, H, P]`, `dt` `[B, S, H]` through softplus and the limit, `A` `[H]`, `B` and `C`
@@ -125,8 +125,7 @@ def _chunked(x, dt, A, B, C, D, held=None, chunk_size: int = CHUNK_SIZE, starts=
     (`at_least_fp32` of the operands' where None). A forked call's documents from its table (`forked` its
     `(loads, stores, held)`, `held` its given states `[B, S', H, N, P]`, `recurrence_chunk.Chunk.loads`).
     With `normed`, the output leaves through the gated norm over `gate` `[B, S, H, P]` and `weight` `[H, P]`
-    (`recurrence.Hooks.output`): in the template's output launch where it runs the scan
-    (`Mamba2._in_scan`)."""
+    (`recurrence.Hooks.output`, `Mamba2._in_scan`)."""
     operand = jnp.result_type(x, B, C)
     work = at_least_fp32(operand)
     x, B, C = (jnp.asarray(t, operand) for t in (x, B, C))
@@ -140,7 +139,7 @@ def _chunked(x, dt, A, B, C, D, held=None, chunk_size: int = CHUNK_SIZE, starts=
 
 
 SSD = Hooks(decay='scalar', rated=True, delta=False, skip=True)
-"""The SSD as the recurrence template's form: a rated decay a head, no delta rule, the skip."""
+"""The SSD as the recurrence's form: a rated decay a head, no delta rule, the skip."""
 
 
 def recurrent_ssd(x, dt, A, B, C, D, state=None, starts=None):
@@ -159,7 +158,7 @@ def recurrent_ssd(x, dt, A, B, C, D, state=None, starts=None):
 
     def one_token(s, step):
         x_t, dt_t, B_t, C_t, start = step                   # [B, H, P], [B, H], [B, G, N], [B]
-        # `C` the query, `B` the key (a group's heads reading it, the template's prologue), `x` the
+        # `C` the query, `B` the key (a group's heads reading it), `x` the
         # value, `dt` the write and `A dt` the log decay (`Hooks.rated`), `D` the skip; a document's
         # first token enters a zero memory.
         s = jnp.where(start[:, None, None, None], jnp.zeros((), s.dtype), s)
@@ -476,12 +475,15 @@ class Mamba2(nn.Module):
             return self.out_proj(self._gated(out, gate).astype(gate.dtype))
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
-        # An initialization runs the general path, where the layer makes its parameters.
+        # An initialization runs the general path, where the layer makes its parameters. Rime's staged step
+        # takes the conv and the step in its launch (the fused token, its form as its launch would take it).
         fed = decode_tokens(decode, length, forks=tokens.forks, admitted=admitted)
-        if fed and not self.is_initializing() and decode_kernel(
-                jax.ShapeDtypeStruct((batch if admitted is None else admitted.rows, *state), wide),
-                groups=self.n_groups, fuses=True, normed=False, tokens=fed, hooks=SSD) == 'fused':
-            token = self._fused_token(taps, bias, compute)
+        if fed and not self.is_initializing():
+            form = self._fused_token(taps, bias, compute)(dt, None, None).form(compute, wide)
+            held = jax.ShapeDtypeStruct((batch if admitted is None else admitted.rows, *state), wide)
+            if decode_kernel(held, groups=self.n_groups, fused=form, normed=False, tokens=fed,
+                             hooks=SSD) == 'fused':
+                token = self._fused_token(taps, bias, compute)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training
         # step of more than a token, which the chunked scan's output launch takes, no forks, no decode or

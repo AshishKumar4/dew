@@ -33,13 +33,11 @@ def triton_rules() -> dict:
     from jax._src.pallas.triton import lowering
 
     from dew._rime.op_work import reduced_precision
-    from dew.algebra import scaled
     from dew.nn import derivatives, division
 
     with _REGISTERING:
         derivatives.triton_lowerings()
         division.triton_lowerings()
-        scaled.triton_lowerings()
         if jax.lax.reduce_precision_p not in lowering.triton_lowering_rules:
             lowering.register_lowering(jax.lax.reduce_precision_p)(
                 lowering.lower_fun(reduced_precision, multiple_results=False))
@@ -71,14 +69,11 @@ def mosaic_gpu_rules() -> dict:
     from jax._src.pallas.mosaic_gpu import core, lowering
 
     from dew._rime.op_work import reduced_precision
-    from dew.algebra import scaled
     from dew.nn import division
 
     with _REGISTERING:
         _register_mosaic_gpu(jax.lax.reduce_precision_p, reduced_precision)
         _register_mosaic_gpu(division.correctly_rounded_divide_p, division.software_divide)
-        for made, (value, _) in scaled.made().items():
-            _register_mosaic_gpu(made, value)
         return lowering.mosaic_lowering_rules[core.WGxWG_SEMANTICS]
 
 

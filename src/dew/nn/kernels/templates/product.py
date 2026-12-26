@@ -158,7 +158,7 @@ def stepped_sum(lhs: jax.Array, rhs: jax.Array, acc: jax.Array | None = None) ->
     (`mosaic.Issuer.products` off a GPU): its contraction in the instruction's steps of `STEP_BYTES` of the
     wider operand, each step's products summed in float64 (exactly, of 8- and 16-bit operands) and rounded
     once to fp32 (the instruction's own sum), the steps added into the accumulator in order, an fp32 add each.
-    XLA:CPU's dot sums in an order it chooses by shape, instruction set and flags: the recurrence template's
+    XLA:CPU's dot sums in an order it chooses by shape, instruction set and flags: a recurrence launch's
     initial memory's gradient, its products' sums over a chunk's tokens, read 2.32 times the portable math's
     distance from float64 under XLA's own dot (`import dew`'s policy, JAX 0.12.1.post6) and 1.41 times under
     YNNPACK's, 0.93 times so stated (scratch jsf10-probe3, the pin's last red). A nested program

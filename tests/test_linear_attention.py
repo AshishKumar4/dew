@@ -22,8 +22,6 @@ import numpy as np
 import pytest
 from delta_rule_support import fused_step, recurrence, through
 from flax import linen as nn
-from generation_support import COMPILES_ON_CPU
-from kernel_compile import gate_generations
 from model_support import as_stepped, decode_through, float64_twin
 from reference_error import as_given, assert_as_exact, widened, without_ynn
 
@@ -335,7 +333,7 @@ def test_the_decode_step_keeps_the_kernel_contract_on_a_mesh(form, axis, split):
 
     from dew.nn.linear import decode_gated_delta_rule, stepped_per_shard
 
-    # A model's 128 keys and values a head, as the template's step takes them (a thread a value column).
+    # A model's 128 keys and values a head.
     rows, heads, groups, width = 4, 4, 2, 128
     hooks = DECODE_FORMS[form]
     rated = hooks.rated
@@ -495,69 +493,36 @@ def test_the_fused_decode_step_computes_the_layers_token(computed, held):
     assert state.dtype == held
 
 
+def gated_form(heads: tuple[int, int, int], width: int = 128):
+    """A bf16 gated delta net's fused decode token's form (`linear.FusedForm`, `FusedToken.form`): its silu
+    conv of four taps over its queries', keys' and values' channels, the queries' and keys' l2 norm, the
+    gates from their bf16 pre-activations, the delta rule and the silu-gated norm read back in bf16, its
+    history and output bf16, its taps and norm weight fp32."""
+    from dew.nn.linear import FusedForm
+
+    bf16, f32 = np.dtype(jnp.bfloat16), np.dtype(np.float32)
+    layer = GatedDeltaNet(emb_features=(2 * heads[0] + heads[2]) * width, num_k_heads=heads[0],
+                          num_v_heads=heads[2], head_k_dim=width, head_v_dim=width, dtype=jnp.bfloat16)
+    return FusedForm(layer._fused_hooks(jnp.bfloat16), heads, (width,) * 3, 4, bf16, bf16, f32, None, bf16,
+                     bf16, bf16, f32, bf16)
+
+
 def test_gated_decode_fuses_only_while_the_local_heads_fit_one_wave():
-    """A decode token over a bf16 state on a B300 fuses its conv, gates and norm in one launch while its
-    heads fit a wave, else steps alone between them: on Rime's staged step of the one token where Rime runs
-    (`recurrence.rime_token_declined`), else the template's."""
+    """A decode token over a bf16 state on a B300 takes Rime's staged step with its conv, gates and norm in
+    one launch (the fused token, `linear.FUSED_DECODE`) while its heads fit a wave, else Rime's step alone
+    between them, where Rime's planner takes each (`recurrence.rime_staged_declined`, `rime_step_declined`); a
+    caller with no fused token steps alone; without Rime, the portable step."""
     from dew._rime import composites as rime_composites
     from dew.nn.linear import decode_kernel
 
-    alone = "rime" if rime_composites.rime_composites_supported() else "step"
+    rime = rime_composites.rime_composites_supported()
+    form = gated_form((8, 8, 16))
     with generation.assumed("sm103"):
         state = jax.ShapeDtypeStruct((1, 16, 128, 128), jnp.bfloat16)
-        assert decode_kernel(state, groups=8, fuses=True) == "fused"
-        assert decode_kernel(state, groups=8, fuses=False) == alone
-        assert decode_kernel(state.update(shape=(32, 16, 128, 128)), groups=8, fuses=True) == alone
-        with generation.chosen(delta_decode="step"):
-            assert decode_kernel(state, groups=8, fuses=True) == "step"
-
-
-def _widths_draw(rows: int, heads: int, key_width: int, value_width: int):
-    """`decode_operands` at `key_width` keys and `value_width` values a head, by seed."""
-    def draw(seed):
-        rng = np.random.default_rng(5 + seed)
-        query, key, value, g, beta, state = decode_operands(rng, rows, heads, max(key_width, value_width))
-        return (query[..., :key_width] / jnp.linalg.norm(query[..., :key_width], axis=-1, keepdims=True),
-                key[..., :key_width] / jnp.linalg.norm(key[..., :key_width], axis=-1, keepdims=True),
-                value[..., :value_width], g, beta, state[..., :key_width, :value_width])
-    return draw
-
-
-def _stepped(kernel: str):
-    """A decode token `[B, 1, H, D]` through `linear.decode_step`, which asks the decode selector for its
-    kernel (`decode_kernel`, a caller with nothing to fuse), `kernel` named (`generation.chosen`)."""
-    from dew.nn.linear import STEP, decode_step
-
-    def decoded(query, key, value, g, beta, state):
-        query, key, value = (x[:, 0] for x in (query, key, value))
-        with generation.chosen(delta_decode=kernel):
-            out, final = decode_step(STEP, state, query * key.shape[-1] ** -0.5, key, value, g[:, 0],
-                                     beta[:, 0], None)
-        return out[:, None], final
-    return decoded
-
-
-@as_given
-def _widths_exact(query, key, value, g, beta, state):
-    """The recurrence one token on in float64 (`recurrent_gated_delta_rule`)."""
-    out, final = recurrent_gated_delta_rule(query, key, value, g, beta, state)
-    return np.asarray(out), np.asarray(final)
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=4)
-@pytest.mark.parametrize("value_width", [512, 64])
-def test_a_gated_delta_nets_decode_token_runs_the_step_at_fla_value_widths(value_width):
-    """A gated delta net's decode token, its conv, gates and gated norm the fused step's to take, on an
-    H100's route with the step named (`generation.chosen`, interpreted), at fla's default value heads of 512
-    and of 64 over keys of 128 (two value heads over one key head): on par with the portable token (check 1,
-    the layer in float64 the truth), the step's own widths holding where the fused step's (a value head a
-    warpgroup, its norm reading a head whole) do not (`delta_decode_matrix.on_par`)."""
-    import delta_decode_matrix
-
-    layer = delta_decode_matrix.initialized("gated delta net", num_k_heads=1, num_v_heads=2,
-                                            head_v_dim=value_width)
-    with generation.assumed("sm90", interpreted=True):
-        delta_decode_matrix.on_par(("sm90", "gated delta net", "step", "bfloat16"), layer)
+        assert decode_kernel(state, groups=8, fused=form) == ("fused" if rime else "xla")
+        assert decode_kernel(state, groups=8) == ("rime" if rime else "xla")
+        assert decode_kernel(state.update(shape=(32, 16, 128, 128)), groups=8, fused=form) == (
+            "rime" if rime else "xla")
 
 
 def staged_form(form: str, rng, rows: int, tokens: int) -> tuple:
@@ -629,78 +594,5 @@ def test_a_staged_calls_tokens_are_its_decode_steps(form, held):
                                       np.asarray(theirs.astype(jnp.float32)), err_msg=name)
     np.testing.assert_array_equal(np.asarray(found[2][1, 1]), np.asarray(found[2][0, 1]))
     assert not np.any(np.asarray(found[0][1, 1]))
-
-
-@pytest.mark.check1_shards(seeds=8, per_task=8)
-@pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("value_heads", [4, 2])
-def test_a_decode_token_over_a_tensor_mesh_runs_the_step_where_each_shards_heads_fit_it(value_heads):
-    """A decode token of 64-wide value heads over keys of 128 on an H100's route (interpreted), its heads
-    split over a two-way tensor mesh (`stepped_per_shard`), the step named: the step's programs take two
-    such heads each (`step.fits` on each shard's state), so a shard of two runs it per shard on par with the
-    recurrence (`sharded.assert_runs_per_shard`), and a shard of one, no launch of the step's, refuses it."""
-    from jax.sharding import Mesh, PartitionSpec
-    from sharded import assert_runs_per_shard
-
-    from dew.nn.kernels.selection import KernelRefused
-
-    stepped = _stepped("step")
-    heads = PartitionSpec(None, None, "tensor", None)
-    specs = [heads] * 3 + [PartitionSpec(None, None, "tensor")] * 2 + [
-        PartitionSpec(None, "tensor", None, None)]
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",))
-    draw = _widths_draw(2, value_heads, 128, 64)
-    with generation.assumed("sm90", interpreted=True):
-        if value_heads == 2:
-            placed = jax.device_put(draw(0), tuple(jax.NamedSharding(mesh, spec) for spec in specs))
-            with pytest.raises(KernelRefused), jax.set_mesh(mesh):
-                jax.jit(stepped)(*placed)
-            return
-        assert_runs_per_shard(stepped, draw, specs, mesh, "64-wide heads split over tensor",
-                              seeds=SHARDED_SEEDS, truth_fn=_widths_exact, donate=(5,))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("target", gate_generations(scoped=True))
-def test_the_fused_step_compiles_within_each_gpus_resources(target):
-    """The fused decode step, the recurrence template's step on Mosaic GPU, at Qwen3.5-0.8B's widths (16
-    value heads over 16 key heads of 128, a conv of 4 taps over an fp32 history, a bf16 state) and at
-    Qwen3.5-9B's value heads over half as many key heads, a token and a staged call's three keeping the last
-    state alone (`recurrence.steps`, a verify's, which it serves) named onto it (`kernel` 'step': Rime's
-    staged step takes them where Rime runs, `recurrence._rime_staged`, a launch Rime's emitter certifies),
-    lowered for each GPU on this CPU and compiled by its compiler spill-free within its block
-    (`kernel_compile.mosaic_failures`)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    def case(key_heads, value_heads, staged):
-        rows, width = 8, 128
-        channels = (2 * key_heads + value_heads) * width
-        # A token's own operands lead with the rows, then a staged call's tokens.
-        own = (rows, *staged)
-        specs = (jax.ShapeDtypeStruct((*own, channels), jnp.bfloat16),
-                 jax.ShapeDtypeStruct((rows, 3, channels), jnp.float32),
-                 jax.ShapeDtypeStruct((channels, 4), jnp.bfloat16),
-                 *(jax.ShapeDtypeStruct((*own, value_heads), jnp.bfloat16),) * 2,
-                 *(jax.ShapeDtypeStruct((value_heads,), jnp.float32),) * 2,
-                 jax.ShapeDtypeStruct((*own, value_heads, width), jnp.bfloat16),
-                 jax.ShapeDtypeStruct((width,), jnp.float32),
-                 jax.ShapeDtypeStruct((rows, value_heads, width, width), jnp.bfloat16))
-
-        # The 9B's layer computing in bf16, its fused token's form (`_fused_hooks`).
-        layer = GatedDeltaNet(emb_features=channels, num_k_heads=key_heads, num_v_heads=value_heads,
-                              head_k_dim=width, head_v_dim=width, dtype=jnp.bfloat16)
-        hooks = layer._fused_hooks(jnp.bfloat16)
-
-        def run(*operands):
-            return fused_step(hooks, *operands, dtype=jnp.bfloat16, several=bool(staged), kernel="step",
-                              **({"last": True} if staged else {}))
-        return run, specs
-
-    cases = [KernelCase(f"fused/{key}x{value}{staged}",
-                        lambda key=key, value=value, staged=staged: case(key, value, staged))
-             for key, value in ((16, 16), (16, 32)) for staged in ((), (3,))]
-    found = compile_mosaic_kernels(cases, target)
-    assert found and not mosaic_failures(found), "\n".join(mosaic_failures(found))
 
 

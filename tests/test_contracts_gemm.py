@@ -280,7 +280,7 @@ through the weighted mean, and that mean past range beside an expert no probabil
 
 def categorical_probabilities():
     """`categorical.probabilities`, the softmax every one of Dew's is differentiated as (a router's bound to
-    it, `moe.expert_softmax`)."""
+    it, `router.expert_softmax`)."""
     from dew.nn import categorical
 
     return categorical.probabilities
@@ -1186,15 +1186,13 @@ def test_a_routers_differentiation_report_holds_every_order():
 
 
 def test_an_expert_softmax_holds_every_order():
-    """`moe.expert_softmax`, a custom derivative: each exponential over their sum (`precision.fp32_sum`),
+    """`router.expert_softmax`, a custom derivative: each exponential over their sum (`precision.fp32_sum`),
     its tangent a softmax's (`categorical.softmax_tangent`)."""
-    from dew.nn import moe
-
     def plain(logits):
         return jax.nn.softmax(logits, axis=-1)
 
     # A seed's router logits over eight experts and their direction, and a cotangent.
-    assert_drawn_contract(moe.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), 1.0,
+    assert_drawn_contract(router.expert_softmax, contract_draw(14084, ((3, 8),), (3, 8)), 1.0,
                           "an expert softmax", truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
 
 
@@ -1659,34 +1657,48 @@ def test_an_overflowing_expert_exchange_holds_every_order(exchange):
 
 
 def test_the_fused_router_holds_every_order():
-    """`kernels.router.routed`, tangent from the kernel's outputs (`categorical.softmax_tangent`); local:
-    a mesh falls to XLA (`kernels.router.RouterCase.whole`), `test_an_expert_softmax_holds_every_order`."""
+    """`kernels.router.routed`, tangent from the kernel's outputs (the router's own arithmetic at its
+    choices, `RouterForm.weighed`): a softmax's top 3 renormalized and as scored, and DeepSeek's form, a
+    sigmoid's chosen on its balancing bias inside the better of two expert groups by their best expert,
+    weighed by its score and the bias over their sum; local: a mesh falls to XLA
+    (`kernels.router.RouterCase.whole`), `test_an_expert_softmax_holds_every_order`."""
     # Natively the target in effect stays, a GPU tier part's prepare's among them.
     interpreted = interprets()
+    deepseek = router.RouterForm(3, 'sigmoid', biased=True, bias_in_weights=True, expert_groups=2,
+                                 group_score='max')
+    bias = jnp.linspace(-0.2, 0.2, 8, dtype=jnp.float32)
 
     def fused(logits):
         with generation.assumed("sm90", interpreted=True) if interpreted else contextlib.nullcontext():
-            renormalized, _, scores = router.routed(logits, top_k=3, normalized=True)
-            scored, _, _ = router.routed(logits, top_k=3, normalized=False)
-        return jnp.concatenate([renormalized.ravel(), scored.ravel(), scores.ravel()])
+            renormalized, _, scores = router.routed(logits, form=router.RouterForm(3))
+            scored, _, _ = router.routed(logits, form=router.RouterForm(3, normalized=False))
+            grouped, _, sigmoids = router.routed(logits, bias, form=deepseek)
+        return jnp.concatenate([leaf.ravel() for leaf in (renormalized, scored, scores, grouped, sigmoids)])
 
     def plain(logits):
         scores = jax.nn.softmax(logits, axis=-1)
         _, indices = jax.lax.top_k(scores, 3)
-        chosen = (jax.nn.softmax(jnp.take_along_axis(logits, indices, axis=-1), axis=-1),
-                  jnp.take_along_axis(scores, indices, axis=-1), scores)
-        return jnp.concatenate([leaf.ravel() for leaf in chosen])
+        sigmoids = jax.nn.sigmoid(logits)
+        selection = (sigmoids + bias).reshape(3, 2, 4)
+        best = jnp.argmax(jnp.max(selection, axis=-1), axis=-1)
+        kept = jnp.repeat(jax.nn.one_hot(best, 2, dtype=bool), 4, axis=-1)
+        _, chosen = jax.lax.top_k(jnp.where(kept, selection.reshape(3, 8), -jnp.inf), 3)
+        gated = jnp.take_along_axis(sigmoids + bias, chosen, axis=-1)
+        leaves = (jax.nn.softmax(jnp.take_along_axis(logits, indices, axis=-1), axis=-1),
+                  jnp.take_along_axis(scores, indices, axis=-1), scores,
+                  gated / (jnp.sum(gated, axis=-1, keepdims=True) + router.WEIGHT_SUM_EPSILON), sigmoids)
+        return jnp.concatenate([leaf.ravel() for leaf in leaves])
 
     # A seed's logits of three tokens over eight experts and their direction, and a cotangent of
-    # the three outputs flattened.
-    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8),)), 1.0,
+    # the five outputs flattened.
+    assert_drawn_contract(fused, contract_draw(14176, ((3, 8),), (3 * (3 + 3 + 8 + 3 + 8),)), 1.0,
                           "the fused router", truth_fn=plain, plain_fn=plain,
                           without=INTERPRETED_REMAT, placement="local", taking=BOUND_ORDERS)
 
 
 @pytest.mark.parametrize("point", EXTREME_COTANGENTS)
 def test_a_softmaxs_pullback_of_a_cotangent_near_the_largest_holds_every_order(point):
-    """`categorical.softmax_tangent`, `categorical.probabilities`'; `moe.expert_softmax` is bound to it.
+    """`categorical.softmax_tangent`, `categorical.probabilities`'; `router.expert_softmax` is bound to it.
     A where's unselected `-inf` made reverse over forward NaN where the plain formula's is finite
     (row 14098). Cotangents at float32's end are the accurate forms' guarantee (its pivoted form), the
     default's PyTorch's backward (row 16500)."""

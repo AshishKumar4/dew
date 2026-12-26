@@ -125,14 +125,14 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "recurrence": {
         "generation": ("sm90", "sm80"),
         "form": ("gated delta net", "kimi delta attention", "write gate", "rated scan"),
-        "kernel": ("mosaic_gpu", "xla", "fla", "pallas"),
+        "kernel": ("xla", "fla", "pallas"),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },
     "recurrence_tpu": {
         "generation": ("v6e", "v5e"),
         "form": ("gated delta net", "kimi delta attention", "rated scan"),
-        "kernel": ("tpu", "mosaic_gpu"),
+        "kernel": ("tpu",),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },
@@ -144,7 +144,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "channel_walk": {
         "generation": ("sm90", "sm80"),
-        "op": ("diagonal_scan", "wkv4"),
+        "op": ("diagonal_scan",),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },
@@ -156,7 +156,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "delta_decode": {
         "generation": ("sm90", "sm80"),
         "layer": ("gated delta net", "kimi delta attention", "mamba2"),
-        "kernel": ("fused", "step"),
+        "kernel": ("fused", "rime"),
         "state": ("float32", "bfloat16"),
     },
     "norm_swiglu": {
@@ -263,11 +263,9 @@ SEEDED: dict[str, tuple[tuple[int, tuple[str, ...]], ...]] = {
         (5415, ("sm90", "128", "1", "float32", "none")),
     ),
     "recurrence": (
-        (5330, ("sm90", "gated delta net", "mosaic_gpu", "bfloat16", "one")),
         (5330, ("sm90", "rated scan", "pallas", "bfloat16", "packed")),
         (5409, ("sm80", "gated delta net", "fla", "bfloat16", "packed")),
         (5409, ("sm80", "rated scan", "pallas", "bfloat16", "one")),
-        (5409, ("sm80", "rated scan", "mosaic_gpu", "bfloat16", "one")),
     ),
     "short_conv": (
         (5411, ("sm80", "0.8b", "bfloat16", "packed")),

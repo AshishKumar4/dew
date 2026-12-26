@@ -862,29 +862,13 @@ def block_quantize(x: jax.Array, *sides: jax.Array, format: str = "mxfp8",
         accurate=accurate, uses_pdl=uses_pdl)
 
 
-def _router_decomp(logits: jax.Array, *, top_k: int, renormalize: bool, emit_counts: bool,
-                   accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
-    del accurate, uses_pdl
-    lf = logits.astype(jnp.float32)
-    scores = jax.nn.softmax(lf, axis=-1)
-    _, indices = lax.top_k(_f32_order_keys(scores), top_k)
-    if renormalize:
-        chosen_logits = jnp.take_along_axis(lf, indices, axis=-1)
-        weights = jax.nn.softmax(chosen_logits, axis=-1)
-    else:
-        weights = jnp.take_along_axis(scores, indices, axis=-1)
-    indices_i32 = indices.astype(jnp.int32)
-    if emit_counts:
-        counts = jnp.zeros((logits.shape[1],), dtype=jnp.int32).at[indices_i32.reshape(-1)].add(jnp.int32(1))
-        return weights, indices_i32, scores, counts
-    return weights, indices_i32, scores
-
-
-def router(logits: jax.Array, *, top_k: int, renormalize: bool, emit_counts: bool = False,
-           accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.router` over `[T, E]` float32 gate logits."""
-    return _emit("rime.router", _router_decomp, logits, top_k=top_k, renormalize=renormalize,
-                 emit_counts=emit_counts, accurate=accurate, uses_pdl=uses_pdl)
+def router(logits: jax.Array, *bias: jax.Array, meaning: Callable[..., tuple[jax.Array, ...]],
+           **attrs: AttrInput) -> tuple[jax.Array, ...]:
+    """Emit `rime.router` over `[T, E]` float32 gate logits and, where `attrs` state one (`has_bias`), the
+    balancing bias `[E]` float32: its results the chosen weights and experts `[T, top_k]`, the scores `[T,
+    E]` and with `emit_counts` each expert's count of the chosen slots `[E]` int32. Its decomposition is its
+    caller's `meaning`, the router's own arithmetic (`dew.nn.kernels.router.RouterForm`)."""
+    return _emit("rime.router", meaning, logits, *bias, **attrs)
 
 
 def _gather_row_decomp(*operands: jax.Array, kind: str, routes: int, has_weights: bool,

@@ -179,34 +179,68 @@ def io_dtype_tag(dtype: DTypeLike) -> str | None:
     return _IO_DTYPE_TAGS.get(jnp.dtype(dtype))
 
 
-@functools.lru_cache(maxsize=512)
-def _diagonal_walk(sm: str, sm_count: int, batch: int, seq_len: int, channels: int, io_dtype: str,
-                   gate_dtype: str, gate_group: int, has_starts: bool, *, backward: bool):
-    """Rime's plan of the diagonal recurrence's channel walk (`rime.diagonal_scan`, or `_bwd`) on `sm`'s part
-    of `sm_count` multiprocessors (`target_facts`), a log decay serving `gate_group` channels: its verdict
-    (`codegen_plan_channel_walk`'s `admitted` and a decline's `reason`) and an admitted walk's layout."""
-    return _rime.codegen_plan_channel_walk(sm, batch, seq_len, channels, io_dtype=io_dtype,
-                                           gate_dtype=gate_dtype, gate_group=gate_group,
-                                           has_starts=has_starts, backward=backward, sm_count=sm_count)
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ChannelWalk:
+    """One shard's diagonal or selective scan. Admission, the forward's checkpoint shape and the
+    backward all read the same plan for the device that will execute the scan."""
+
+    sm: str
+    multiprocessors: int
+    shape: tuple[int, ...]
+    io_dtype: str
+    gate_dtype: str
+    starts: bool
+    group: int = 1
+    states: int = 0
+    rows_dtype: str | None = None
+    biased: bool = False
+    slots: tuple[int, int] | None = None
+
+    def declined(self) -> str | None:
+        """The planner's first reason for declining either direction."""
+        return _channel_plan(self, backward=False)["reason"] or _channel_plan(self, backward=True)["reason"]
+
+    def span(self) -> int:
+        """Number of tokens between the entering states the forward hands to its backward."""
+        plan = _channel_plan(self, backward=False)
+        if plan["reason"] is not None:
+            raise ValueError(plan["reason"])
+        return plan["layout"]["tokens"]
+
+    def reverse_group(self, operand_bytes: int) -> ChannelWalk:
+        """Size a reverse launch so its checkpoints and partials fit beside one copy of the token operands.
+
+        Rows are independent. Schedule whole groups, leaving the device enough programs to fill it. Use
+        the group's span for both directions so its backward reads exactly the forward's checkpoints.
+        """
+        rows, length, channels = self.shape
+        if sum(_channel_plan(self, backward=True)["scratch"]) <= operand_bytes:
+            return self
+        # A smaller launch can require more spans per row. Use its actual footprint
+        # and grid. Where no whole group fits, take the smallest that fills the device.
+        smallest = self
+        for size in range(rows // 2, 0, -1):
+            if rows % size:
+                continue
+            group = dataclasses.replace(self, shape=(size, length, channels))
+            plan = _channel_plan(group, backward=True)
+            layout = plan["layout"]
+            if size * layout["blocks"] * layout["spans"] >= self.multiprocessors:
+                smallest = group
+                if sum(plan["scratch"]) <= operand_bytes:
+                    return group
+        return smallest
 
 
-def diagonal_declined(*walk: str | int | bool) -> str | None:
-    """Why Rime's channel walk declines the diagonal recurrence's forward or backward of `walk`
-    (`_diagonal_walk`'s arguments): its planner's reason, None where it plans both."""
-    for backward in (False, True):
-        if not (verdict := _diagonal_walk(*walk, backward=backward))["admitted"]:
-            return verdict["reason"]
-    return None
-
-
-def diagonal_span(*walk: str | int | bool) -> int:
-    """The tokens of a span of Rime's channel walk of `walk` (`_diagonal_walk`'s arguments; its layout's, as
-    many spans as fill the device's multiprocessors), at which the forward returns each span's entering
-    state: the composites' `span_tokens`. Only a walk its planner admits (`diagonal_declined`) has one."""
-    verdict = _diagonal_walk(*walk, backward=False)
-    if not verdict["admitted"]:
-        raise ValueError(f"Rime's channel walk declines the call it is asked to span: {verdict['reason']}")
-    return int(verdict["layout"]["tokens"])
+@functools.lru_cache
+def _channel_plan(walk: ChannelWalk, *, backward: bool):
+    batch, length, channels = walk.shape
+    given, held = walk.slots or (0, 0)
+    return _rime.codegen_plan_channel_walk(
+        walk.sm, batch, length, channels, io_dtype=walk.io_dtype, gate_dtype=walk.gate_dtype,
+        gate_group=walk.group, states=walk.states, rows_dtype=walk.rows_dtype, biased=walk.biased,
+        has_starts=walk.starts, backward=backward, sm_count=walk.multiprocessors,
+        slots_given=given, slots_held=held)
 
 
 @functools.lru_cache(maxsize=512)
@@ -421,8 +455,9 @@ def rime_planned[C](case: C, declined: Callable[[C, str], str | None]) -> bool:
 
 def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, str], str | None],
                    family: str, *, skip: tuple[str, ...] = ("capability",),
-                   kind: str = "capability") -> Kernel[C]:
-    """A selector's `Kernel('rime', ...)`: the call's own requirements (`supports`, those coded in `skip`
+                   kind: str = "capability", name: str = "rime") -> Kernel[C]:
+    """A selector's `Kernel(name, ...)`, 'rime' unless an op names two of Rime's launches apart (the decode's
+    fused step, `linear.FUSED_DECODE`): the call's own requirements (`supports`, those coded in `skip`
     aside), a CUDA target and a JAX lowering Rime's composites, and Rime's planner taking the call's launches
     on that target (`declined`, why it declines them, None where it takes them: `launch_declined` of the
     launches a case states). A decline is a limit Rime's planner lifts, its refusal Rime's own reason under
@@ -430,7 +465,7 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, 
     (`tests/model_flows.claimed`, row 20260)."""
     shared = tuple(req for req in supports if req.code not in skip)
     return Kernel[C](
-        "rime",
+        name,
         (
             *shared,
             Requirement(
