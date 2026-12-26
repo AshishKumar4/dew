@@ -437,7 +437,8 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     assert not lowered_mod.reached_operations(inner_lowered, lowered_mod.rime_launch)
     assert instrumentation._rime_launched(inner_lowered.compiler_ir("stablehlo")) is None
     failures = {
-        name: [op.name for op in hlo.instructions(hlo.compiled_modules(compiled)[0])
+        name: [(op.computation, op.name, str(op.proto.backend_config)[:160])
+               for op in hlo.instructions(hlo.compiled_modules(compiled)[0])
                if op.custom_call_target == "__rime$kernel"]
         for name, compiled in xla_only_arms.items()
     }
