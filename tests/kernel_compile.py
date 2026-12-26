@@ -27,13 +27,12 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import apart_records
 import compile_evidence
 import compile_records
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax.experimental.mosaic.gpu import SharedMemoryExceeded, core as mgpu_core
 from jax.extend import mosaic_gpu as mosaic_gpu_records
@@ -48,7 +47,7 @@ from dew.nn.kernels import verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, resources, sass
+from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, sass
 
 LOSSES = assembled.SERIALIZED | {assembled.IGNORED_RAISE}
 """ptxas's notes of a performance loss the gate fails a kernel for, as assembled.py states them: its
@@ -96,7 +95,7 @@ class Report:
 
     Mosaic bodies have a launch plan and the scratch their lowering states. Each Triton entry, including an
     XLA uniquification, has its own cubin instead. The launch digest names the body. A distinct caller
-    (`launched`) supplies its model. A missing field is never a zero.
+    (`launched`) supplies its configuration. A missing field is never a zero.
     """
     kernel: str
     shared: int | None
@@ -684,29 +683,16 @@ def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> li
     return [call for call, _ in reading._read_calls(lowered, read, unrun=True, weighted=False)]
 
 
-def gate_generations(dtype=jnp.bfloat16, *, stated: bool = False, scoped: bool = False, tpu: bool = False,
-                     needs: Callable[[Any, Any], bool] | None = None,
-                     by_facts: bool = False) -> tuple[str, ...]:
-    """The generations a compile gate's cells take for a template's launches of `dtype` (its launch's
-    `stated`, `scoped` and `tpu`, as it asks `bundles.of`): one for each CUDA architecture Dew names a device
-    of whose bundles serve the launch (`bundles.of` not None), the earliest named, so its launches are
-    compiled on every family they run on (each architecture's multiprocessor and issuers,
-    `targets.architecture`), never on a typed list (a recurrence gate of sm80 and sm90 alone left seven
-    sm100 launches unseen). `needs(family, architecture)` is the
-    typed fact a cell that is one family's by nature needs of it (an issuer, an instruction); every family's
-    where None. `by_facts` keeps one of the architectures whose launches of `dtype` take the same bundle at
-    the same shared memory (an L4's and an A10's 16-bit ones: Ada's FP8 cores serve no 16-bit launch)."""
-    from dew.nn.kernels import targets
-    from dew.nn.kernels.templates import bundles
-
-    found: list[tuple[Any, str]] = []
-    for name in sorted((name for name in TARGETS if capability(name) is not None), key=capability):
-        architecture = targets.architecture(name)
-        family = bundles.of(name, dtype, stated=stated, scoped=scoped, tpu=tpu)
-        if family is None:
+def gate_generations(*, by_facts: bool = False) -> tuple[str, ...]:
+    """One CUDA target per architecture, optionally sharing a compile between devices
+    with identical issuers and per-block memory."""
+    found = []
+    for name, target in sorted(TARGETS.items(), key=lambda pair: capability(pair[0]) or ()):
+        if capability(name) is None or not target.architecture.issuers:
             continue
-        key = (type(family), family.name, TARGETS[name].shared_limit) if by_facts else architecture
-        if not any(key == seen for seen, _ in found) and (needs is None or needs(family, architecture)):
+        device = target.architecture
+        key = (device.issuers, target.shared_limit) if by_facts else device
+        if not any(key == seen for seen, _ in found):
             found.append((key, name))
     return tuple(name for _, name in found)
 
@@ -979,7 +965,7 @@ def _compiled_here(cases, generation: str, builds: tuple[str, ...] | None = None
                 scope = contextlib.nullcontext() if reuse else _compiling_case(build, generation, judge)
                 with scope as directory:
                     if first is not None and alike is not None:
-                        local = {"name", "builds", "build", "kernels", "stated_models", "certifications"}
+                        local = {"name", "builds", "build", "kernels", "certifications"}
                         run.update({k: v for k, v in first.items() if k not in local})
                         run.update(same=first["name"], certifications=_certifications_read(alike))
                     else:
@@ -1062,10 +1048,8 @@ def _judged_alike(first: dict, certified: tuple, judge: "_Rebuilt") -> list | No
 
 
 def _header(case, generation: str) -> dict:
-    """A case's record before it compiles: its name, generation, block limit and the models it states."""
-    models = getattr(case, "models", None) or {}
-    return {"name": case.name, "generation": generation, "limit": gpu_target(generation).shared_limit,
-            "models": {name: model.record() for name, model in models.items()}}
+    """One declared case before compilation."""
+    return {"name": case.name, "generation": generation, "limit": gpu_target(generation).shared_limit}
 
 
 @contextlib.contextmanager
@@ -1078,13 +1062,15 @@ def _compiling_case(build: str, generation: str, judge: report.Judge) -> Iterato
 
 
 def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge) -> None:
-    """Associate each judged body with every caller's model, even on a reused executable."""
+    """Attach cubin and PTX evidence to the launch that produced it."""
+    import rime
+
     target = gpu_target(generation)
     modules = record.get("modules") or {}
     binaries = _judged_binaries(record, modules, judge)
     entries = reports(record.get("scratch", {}), binaries, modules, allocated=record.get("allocated"))
     compiled = _compiled_reports(modules, generation, build, binaries=binaries, judge=judge)
-    models, kernels = {}, []
+    kernels = []
     with assumed(target):
         for entry in entries:
             kernel = inherited(dataclasses.asdict(entry), compiled, generation)
@@ -1092,17 +1078,12 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
             if entry.planned:
                 callers = record.get("callers", {}).get(entry.traced, [entry.launched])
                 kernel["launched"] = callers[0] if len(callers) == 1 else None
-                stated = models[entry.traced] = []
-                for caller in callers:
-                    launch = refusals.traced(caller) if caller else None
-                    model = None if launch is None else launch.kernels.get(entry.kernel)
-                    stated.append(None if model is None else model.record())
             kernel["dumped"] = bool(ptx) or not entry.planned
             programs = int(held[1]) if (held := PROGRAMS.search(ptx)) else 1
             kernel["cap"] = (entry.raised if entry.raised is not None else None if entry.threads is None
-                             else resources.thread_share(entry.threads, programs))
+                             else rime.schedule_thread_share(target, entry.threads, programs))
             kernels.append(kernel)
-    record.update(build=build, kernels=kernels, stated_models=models, tmem_limit=target.tmem_columns or 0)
+    record.update(build=build, kernels=kernels, tmem_limit=target.tmem_columns or 0)
 
 
 def each_build(generation: str) -> Iterator[str]:
@@ -1349,20 +1330,13 @@ def failing_runs(record: dict) -> list[dict]:
     return [run for run in runs([record]) if _run_failures(run)]
 
 
-def mosaic_failures(found: list[dict], *, traced_models: bool = False) -> list[str]:
-    """Compile errors, spills, missing or excessive shared/TMEM allocations, a launch its lowering did not
-    certify (`report.certified`), and a producer its schedule lowers to other registers than its model
-    states (`setmaxnreg.dec` against `RegisterModel.producer`: a launch's plan and its emission one fact).
-    Whether a launch's registers hold is its certification's alone: the gate judges no register model. A
-    kernel's planned shared bytes are its case's model's, or with `traced_models`, where its case states
-    none, its launch's as it traced (a case settled as a call takes its tile, `KernelOp.lowering` at None).
-    Each run of a case is held to them (`runs`): its own, and each build's whose derivations selected another
-    program (row 10766)."""
-    return [failure for run in runs(found) for failure in _run_failures(run, traced_models=traced_models)]
+def mosaic_failures(found: list[dict]) -> list[str]:
+    """Each compiled configuration must fit on the target and pass certification."""
+    return [failure for run in runs(found) for failure in _run_failures(run)]
 
 
-def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
-    """Judge each entry once, against the case and every calling launch."""
+def _run_failures(record: dict) -> list[str]:
+    """Judge each compiled entry once."""
     failed = failures([record]) + _unjudged(record)
     name = record["name"]
     check = not refused(record)
@@ -1377,28 +1351,6 @@ def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
             failed.append(f"{where}: {record.get('build')}'s ptxas does not compile it: {raw['unassembled']}")
         if check and (why := kernel.failure(record["limit"], record["tmem_limit"])) is not None:
             failed.append(f"{where}: {why}")
-        if not kernel.planned:
-            continue
-        case = record.get("models", {}).get(kernel.kernel)
-        plans = record.get("stated_models", {}).get(kernel.traced) or [None]
-        for stated in plans:
-            model = stated or case
-            if model is not None and model["producer"]:
-                # Its producer's move one way or the other (`handoffs.Schedule.run`: raised past the entry
-                # share where its warps hold more), or none where its roles move none.
-                moving = model.get("moves", True)
-                if (moving and model["producer"] not in (kernel.moved or ())) or (
-                        not moving and kernel.moved):
-                    failed.append(f"{where}: producer moves to none of {kernel.moved}, expected "
-                                  f"{model['producer'] if moving else None}")
-        if check:
-            for model in ([case] if case is not None else plans if traced_models else []):
-                shared = None if model is None else model["shared"]
-                if traced_models and shared is None:
-                    failed.append(f"{where} states no traced model's shared bytes")
-                elif shared not in (None, kernel.shared):
-                    failed.append(f"{where}: its planner sized {shared} bytes of shared memory, "
-                                  f"the kernel asks for {kernel.shared}")
     return failed
 
 

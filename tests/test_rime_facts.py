@@ -396,105 +396,72 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     )
 
 
-def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
-    """Primitive category tables and zero-cost classification are owned exclusively by Rust.
-    Verifies single-source category derivation, qualifies a real traced Blackwell SM100
-    accumulator read (`plgpu.async_load_tmem`)."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
+def test_triton_pricing_reads_the_executed_grid_and_live_tiles():
+    """Price a launch with no auxiliary template count, as a tuning sweep does."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
 
+    from dew._rime import triton
     from dew.nn import programs
-    from dew.nn.kernels.templates import emission
+    from dew.nn.kernels import tuning_run
 
-    assert not op_work.is_free_primitive(jax.lax.add_p)
-    assert not op_work.is_free_primitive(jax.lax.dot_general_p)
+    def price(warps, width, blocks=1):
+        spec = jax.ShapeDtypeStruct((blocks, width), jnp.float32)
+        tile = pl.BlockSpec((1, width), lambda i: (i, 0))
 
-    # Qualify a REAL traced Blackwell SM100 accumulator read (`plgpu.async_load_tmem`, whose
-    # primitive `.name` is `"async_load"`) through `emission.emitted` so it never hits `Unpriced`.
-    def _tmem_body(_in_ref, _out_ref, tmem_ref):
-        val = plgpu.async_load_tmem(tmem_ref, layout=plgpu.Layout.TCGEN05)
-        plgpu.wait_load_tmem()
-        plgpu.async_store_tmem(tmem_ref, val)
+        def chain(x, y):
+            value = x[...]
+            for _ in range(64):
+                value = value * value + 1.0
+            y[...] = value
 
-    tile_spec = jax.ShapeDtypeStruct((128, 64), jnp.float32)
-    tmem_kernel = plgpu.kernel(
-        _tmem_body,
-        out_type=tile_spec,
-        num_threads=1,
-        thread_name="wg",
-        scratch_types=[plgpu.TMEM((128, 64), jnp.float32)],
-    )
-    with generation.assumed("sm100"):
-        traced_tmem = jax.make_jaxpr(tmem_kernel)(tile_spec)
-        [native_eqn] = [
-            eq for eq in programs.equations(traced_tmem.jaxpr) if eq.primitive in programs.NATIVE_KERNELS
-        ]
-        body = emission._body(native_eqn)
-        assert any(eq.primitive.name == "async_load" for eq in programs.equations(body))
-        assert emission.priced(body, op_work.APPROXIMATE_FORMS)
-        counted = emission.emitted(body, 1, "wg", forms=op_work.APPROXIMATE_FORMS)
-        assert counted.fixed.unpriced_operations == 0.0
-        assert counted.tiled.unpriced_operations == 0.0
+        run = pl.pallas_call(chain, out_shape=spec, grid=(blocks,), in_specs=(tile,), out_specs=tile,
+                             compiler_params=pltriton.CompilerParams(num_warps=warps))
+        traced = jax.make_jaxpr(run)(spec)
+        kernel, = (eq for eq in traced.jaxpr.eqns if eq.primitive in programs.NATIVE_KERNELS)
+        target = generation.gpu_target()
+        launch = triton.launch(kernel, target)
+        assert launch is not None
+        priced = tuning_run._priced(run, (spec,))
+        assert priced is not None and priced.native_seconds == facts.quote_emitted([launch], target).seconds
+        return priced.seconds, launch
+
+    with generation.assumed("sm90"):
+        one, narrow = price(1, 1024)
+        eight, wide = price(8, 1024)
+        _, doubled = price(8, 2048)
+        _, grid = price(8, 1024, blocks=3)
+    assert one > eight > 0 and narrow.resident > wide.resident
+    assert doubled.live[0] == 2 * wide.live[0] > 0
+    assert grid.work.device_bytes == 3 * wide.work.device_bytes == 2 * 3 * 1024 * 4
+    assert grid.work.operations == 3 * wide.work.operations > 0
 
 
-def test_a_tpus_shifted_rows_are_right_and_priced_free() -> None:
-    """A TPU bundle's rows shifted within their period (`row_shifted`): the rows a shift brings in are zero,
-    the rest the tile's, and its `roll` costs nothing."""
-    import numpy as np
-    from generation_support import on_the_host
-    from jax.experimental.pallas import tpu as pltpu
-
+def test_triton_charges_only_the_slices_each_mamba_chunk_reads():
+    """The chunks partition all three input streams. Only the head rates are read by every chunk."""
+    from dew._rime import triton
     from dew.nn import programs
-    from dew.nn.kernels.templates import bundles, emission, swizzling
+    from dew.nn.kernels import mamba_ssd
 
-    tpu_family = bundles.of("v5e", jnp.bfloat16, tpu=True)
-    assert tpu_family is not None
-    tile = np.arange(32 * 128, dtype=np.float32).reshape(32, 128)
+    heads, chunk = 32, 64
+    config = mamba_ssd.Tiles(16, 0, 0, 4, 3)
 
-    def _roll_body(x_hbm, out_hbm):
-        shifted = tpu_family.row_shifted(tpu_family.tile_of(x_hbm), 3, period=16, interpret=True)
+    def backward(*arrays):
+        return mamba_ssd.ChunkCumsumBwd()._fwd(*arrays, chunk=chunk, config=config,
+                                                 interpret=False, exact_sums=False)[0]
 
-        def _write(held):
-            held[...] = shifted
-            pltpu.sync_copy(held, out_hbm)
-
-        swizzling.run_scoped(_write, pltpu.VMEM(tile.shape, jnp.float32))
-
-    with generation.assumed("v5e"):
-        traced_shift = jax.make_jaxpr(
-            lambda x: tpu_family.row_shifted(x, 3, period=16, interpret=True)
-        )(jax.ShapeDtypeStruct(tile.shape, jnp.float32))
-        roll_eqns = [eq for eq in programs.equations(traced_shift.jaxpr) if eq.primitive.name == "roll"]
-        assert roll_eqns, "expected real TPU MxuIssuer.row_shifted to emit `roll`"
-        v5e = targets.TARGETS["v5e"]
-        for eq in roll_eqns:
-            assert op_work.is_free_primitive(eq.primitive)
-            assert (
-                op_work.operation_work(
-                    eq.primitive,
-                    [v.aval for v in eq.invars],
-                    [v.aval for v in eq.outvars],
-                    eq.params,
-                    v5e,
-                )
-                == facts.Work()
-            )
-        assert emission.priced(traced_shift.jaxpr, op_work.APPROXIMATE_FORMS)
-    with on_the_host():
-        tpu_shifted = np.asarray(
-            tpu_family.kernel(
-                _roll_body,
-                out_type=jax.ShapeDtypeStruct(tile.shape, jnp.float32),
-                grid=(1,),
-                grid_names=("programs",),
-                consumers=1,
-                interpret=True,
-                name="row_shift",
-            )(tile)
-        )
-    rows = np.arange(32)
-    kept = (rows % 16 - 3 >= 0) & (rows % 16 - 3 < 16)
-    np.testing.assert_array_equal(tpu_shifted[kept], tile[rows[kept] - 3])
-    np.testing.assert_array_equal(tpu_shifted[~kept], 0.0)
+    with generation.assumed("sm90"):
+        for length in (512, 4096):
+            first = jax.ShapeDtypeStruct((1, heads, length), jnp.float32)
+            rows = jax.ShapeDtypeStruct((1, length, heads), jnp.float32)
+            rates = jax.ShapeDtypeStruct((heads,), jnp.float32)
+            traced = jax.make_jaxpr(backward)(first, first, rows, rates)
+            kernel, = (eq for eq in programs.equations(traced.jaxpr)
+                       if eq.primitive in programs.NATIVE_KERNELS)
+            launch = triton.launch(kernel, generation.gpu_target())
+            assert launch is not None
+            assert launch.work.l2_bytes == (length // chunk - 1) * heads * 4
+            assert launch.work.device_bytes == (4 * length + 1 + length // chunk) * heads * 4
 
 
 def test_a_target_pickled_by_fields_loads_as_the_handle_backed_one() -> None:
@@ -917,3 +884,46 @@ def test_an_fp32_product_on_a_tpu_is_its_matrix_units_bf16_passes(target_name):
     bf16 = work(jnp.bfloat16, None)
     assert [work(jnp.float32, precision) for precision in ("default", "high", "highest")] == [
         bf16, 3 * bf16, 6 * bf16]
+
+
+def test_tpu_prices_device_rereads_at_memory_rate():
+    """A TPU has no L2 cache: `facts.rates` prices `Work.l2_bytes` rereads at `target.memory_rate`."""
+    for name in ("v5e", "v6e"):
+        target = targets.TARGETS[name]
+        assert target.memory_rate is not None
+        reread = facts.units(facts.Work(l2_bytes=1 << 20), facts.rates(target, device=True))[0].device
+        compulsory = facts.units(facts.Work(device_bytes=1 << 20), facts.rates(target, device=True))[0].device
+        assert reread == compulsory > 0.0, (name, reread, compulsory)
+
+
+def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
+    """A TPU core's copies from its HBM run beside its compute (`facts.overlapped`): of two programs of one
+    vector work, the one copying for half its compute's time costs a v5e, a v6e and an H100 no more than the
+    one copying a twentieth; a program waiting on a copy with nothing beside it (`Chain.exposed`) costs a TPU
+    core that wait the more; and a TPU core's vector and transcendental work add, one sequencer issuing
+    both."""
+    def priced(target, **work) -> float:
+        return facts.launch_seconds(facts.Work(operations=1 << 30, **work), 1, target)
+
+    for name in ("v5e", "v6e", "sm90"):
+        target = targets.TARGETS[name]
+        at = facts.rates(target, device=True)
+        computed = (1 << 30) / at.cuda
+        lean, rich = (priced(target, device_bytes=int(share * computed * at.device)) for share in (0.05, 0.5))
+        assert lean == rich, (name, lean, rich)
+        if targets.tpu(target):
+            waiting = [priced(target, chains=(facts.Chain(exposed=share * computed),))
+                       for share in (0.25, 0.5)]
+            assert priced(target) < waiting[0] < waiting[1], (name, waiting)
+            assert priced(target) < priced(target, exponentials=int(0.5 * computed * at.special)), name
+
+
+def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():
+    """An algebra walk's pieces on a TPU core (`dew._rime.cost.Walk.pieces`), whose longest the exact
+    extraction and its oracle minimize, are its tile's units as `facts.walked` prices them: its vector and
+    transcendental work one piece, which a softmax tile takes both of, so both extractions read the greedy
+    one's price."""
+    work = facts.Work(operations=1 << 24, exponentials=1 << 22)
+    for name in ("v5e", "v6e", "sm90"):
+        target = targets.TARGETS[name]
+        assert max(algebra_cost.Walk(target).pieces(work)) == facts.walked(work, target), name

@@ -39,10 +39,10 @@ if TYPE_CHECKING:
 
     from dew.nn.kernels import targets
     from dew.nn.kernels.lowered import KernelCall
+    from dew.nn.kernels.options import KernelContext, PriceContext
     from dew.nn.kernels.templates.assembled import Binary, BlockNeed
     from dew.nn.kernels.templates.launch_names import _Pending
     from dew.nn.kernels.templates.report import _AsideLaunch
-    from dew.nn.kernels.templates.resources import RegisterModel
 
 _log = logging.getLogger("dew.kernels")
 
@@ -56,52 +56,18 @@ class Launch:
     op: str
     config: Hashable
     padded: float | None = None
-    kernels: dict[str, RegisterModel] = dataclasses.field(default_factory=dict, compare=False)
-    """Register model each kernel the launch traced stated when named (`named`'s `model`), keyed by its name
-    less the launch's suffix (`kernel_of`'s): the launch's stated register allocation, whose producer the
-    compile gate checks its emission lowers to."""
-    emitted: Callable[[Hashable, str], Hashable] | None = dataclasses.field(default=None, compare=False)
-    """What each kernel's emission reads of a config it is emitted at (`config`, or a level of it the launch
-    runs a call at, `forming`'s `at`), by its name (`tuning.KernelOp.emitted`)."""
-    reverse: bool = dataclasses.field(default=False, compare=False)
-    """Whether it traced as reverse mode runs it (`pulled`), the form its certification compiles
-    (`certified`): a kernel's own entry (`named`) its trace's, the launch's its first trace's."""
+    context: PriceContext | None = None
+    """The portable context under which the call traced its kernels."""
     provenance: frozenset[str] | None = dataclasses.field(default=None, compare=False)
     """The modules of Dew's whose code its records key on (`_provenance`), None for the whole package's."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
     contextvars.ContextVar("tracing_launch", default=None))
-"""The pending launch whose Mosaic kernels acquire their digest through `named`. Untraced so
-`options.trace_context` leaves it out: kernels it names are keyed by their launch's identity wherever a
-trace is held (`tuning.lowered_once`), and a held `_Pending` would pin its launch's arguments."""
-
-
-_BODY: contextvars.ContextVar[str | None] = _cache.outside_pricing(
-    contextvars.ContextVar("held_body", default=None))
-"""The body a held trace traces (`held_body`), which a kernel whose call carries its launch is named by."""
-
-
-_FORM: contextvars.ContextVar[tuple[Hashable, Hashable]] = contextvars.ContextVar("kernel_form",
-                                                                               default=((), None))
-"""The form of the kernel tracing and the config it is emitted at (`forming`)."""
-
-
-@contextlib.contextmanager
-def forming(form: Hashable, at: Hashable = None) -> Iterator[None]:
-    """Within the block, the kernels traced are of `form`, what their emission reads beside their launch's
-    config (`tuning.lowered_once`: static arguments the config does not carry, a forward's keeping its
-    inverses for a backward or not), emitted `at` a config, the launch's own where None or a level of it
-    a call runs at (a training config's forward tiles): their names hold what their emission reads of it
-    (`named`), so a launch tracing one kernel at two levels of its config names two."""
-    with _records.scoped(_FORM, (form, at)):
-        yield
-
+"""The pending launch. Its bound operands are private to this trace."""
 
 _LAUNCHES: dict[str, Launch] = {}
-"""Each launch this process traced, by its digest, for the process's life: a program's compile (`compiled`)
-and a pullback's trace (`relaunched`) read launches whenever they come, and JAX hands a cached trace back
-without tracing it again, so no trace states when its launches are read last."""
+"""Launches named by this process. A cached program may compile long after its trace ends."""
 
 
 Refused = tuple[str, tuple[str, ...] | None]
@@ -115,6 +81,7 @@ record of both, a kernel once (`_record` joins its roles), so whatever keys, cop
 class _Registry:
     """Each (launch identity, config) a compile refused (`compiled`: its kernel spilled), by its kernels that
     spilled with their roles (`Refused`), and each miss, the latest `RECORDS_HELD`."""
+    contexts: set[KernelContext] = dataclasses.field(default_factory=set)
     refused: dict[tuple[str, Hashable], frozenset[Refused]] = dataclasses.field(default_factory=dict)
     missed: collections.deque[Miss] = dataclasses.field(
         default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
@@ -219,8 +186,6 @@ class Miss:
     serialized: tuple[str, ...] = ()
     """The codes of ptxas's notes of its warpgroup MMAs serialized (`SERIALIZED`), a reason it was refused
     beside a spill (`spilled`)."""
-    modelled: int | None = None
-    """The proposed consumer live set. The binary reports the allocation across all roles."""
 
     @property
     def reason(self) -> str:
@@ -232,8 +197,9 @@ class Miss:
         return " and ".join(reasons) or "is refused"
 
 
-def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget | None) -> str:
-    """A launch's identity apart from its config, the same in every process: its op as its picks name it
+def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget | None, *,
+              context: KernelContext | None = None) -> str:
+    """A launch's identity apart from its config, portable where its caller is: its op as its picks name it
     (`tuning._identity`) and its arguments exactly, its arrays by shape, dtype and a host one's values (no key
     bucket's: two launches a key shares compile two kernels), its hooks, the op's and its arguments', by what
     they compute (`tuning.KernelOp.identified`: every launch reads it, so it traces nothing), and the
@@ -252,18 +218,20 @@ def _identity(op, arguments: tokamax.BoundArguments, target: targets.GpuTarget |
         return jax.tree.map(lambda leaf: tuning.Stated.of(leaf) if isinstance(leaf, np.ndarray)
                             else (tuple(leaf.shape), str(leaf.dtype)) if hasattr(leaf, "dtype")
                             and hasattr(leaf, "shape") else leaf, value)
-    # The tuner imports this module: read at a call.
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import options, tuning
 
+    # A refused tile belongs only to the program that spilled. The portable
+    # context already normalizes the devices and omits pins and recording scopes.
+    key = (options.kernel_context() if context is None else context).key
     hardware = _hardware(target)
     given = arguments.arguments
-    return tuning.once_a_call(given, ("launch identity", id(op), hardware), lambda: repr((
+    return tuning.once_a_call(given, ("launch identity", id(op), hardware, key), lambda: repr((
         hardware, tuning._identity(op), tuple((name, described(name, value)) for name, value in sorted(
-            given.items())))), recorded=False)
+            given.items())), key)), recorded=False)
 
 
 def _hardware(target: targets.GpuTarget | None) -> tuple:
-    """The capacities of `target` that size a launch's generated program (`_identity`, `held_body`): its
+    """The capacities of `target` that size a launch's generated program (`_identity`): its
     generation, multiprocessors and shared memory; the device's generation for no GPU's."""
     return ((generation.device_generation(),) if target is None else
             (target.generation, target.multiprocessors, target.shared_limit))
@@ -271,14 +239,6 @@ def _hardware(target: targets.GpuTarget | None) -> tuple:
 
 def _digest(text: str) -> str:
     return hashlib.blake2b(text.encode(), digest_size=5).hexdigest()
-
-
-def staged() -> int | None:
-    """The scratch memory a program of the launch tracing (`launching`) stages at its config, as its template
-    states it (`Template.staged_bytes`) on the target in effect: what a TPU kernel scopes its VMEM to
-    (`mosaic_tpu.VmemRings.kernel`). None where no launch traces or its template states none."""
-    pending = _TRACING.get()
-    return None if pending is None else pending.staged
 
 
 def launch_tracing() -> bool:
@@ -431,33 +391,6 @@ _TARGETED: contextvars.ContextVar = contextvars.ContextVar("certified_target", d
 """The mesh a run targets (`targeting`), whose GPU a trace of the run outside any mesh certifies on."""
 
 
-_PULLED: contextvars.ContextVar = contextvars.ContextVar("certified_pulled", default=False)
-"""Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
-
-
-def pulling() -> bool:
-    """Whether a launch traced here runs as reverse mode runs it (`pulled`)."""
-    return _PULLED.get()
-
-
-def _reversed(op) -> bool:
-    """Whether `op`'s launch runs, and is certified and named, as reverse mode runs it: traced in a
-    gradient's product (`pulled`) or a pulled op (`tuning.KernelOp.pulled`, its tuner's candidates certified
-    outside a gradient's trace in `tuning_run._candidates`), of an op whose call carries its derivative."""
-    return (_PULLED.get() or op.pulled) and op.CARRIES_DERIVATIVE
-
-
-@contextlib.contextmanager
-def pulled() -> Iterator[None]:
-    """Within the block, a gradient's product is traced: a launch whose call carries its own derivative
-    (`tuning.KernelOp.CARRIES_DERIVATIVE`) is certified as reverse mode runs it, forward and pullback
-    (`certified`), the kernels a gradient runs where they are not its call's without one
-    (`recurrence_chunk._per_product`). A launch whose derivative is its caller's (a port's raw launch
-    inside its rule's custom VJP) is certified as it is called."""
-    with _records.scoped(_PULLED, value=True):
-        yield
-
-
 @contextlib.contextmanager
 def certifying(device) -> Iterator[None]:
     """Within the block, launches' derived configs are certified on `device` (`certified`): a compile-only
@@ -470,11 +403,9 @@ def certifying(device) -> Iterator[None]:
 class Aside:
     """The launches a block certified aside (`certifying_aside`), by `report.certified`'s key, compiling on
     its pool (`report._submitted`, opened at the first launch it certifies, so a block capturing none reads
-    no CPU quota and starts no thread); and each whose call the block's trace has not reached yet
-    (`awaiting`), by its launch's digest (`launch_names.launch_digest`) and mode: its `pending` key."""
+    no CPU quota and starts no thread)."""
     opened: ThreadPoolExecutor | None = None
     pending: dict[tuple, _AsideLaunch] = dataclasses.field(default_factory=dict)
-    awaiting: dict[tuple[str, bool], tuple] = dataclasses.field(default_factory=dict)
     closed: bool = False
     """Whether its block has ended (`_aside_block`), its pool shut: a launch submitted after (a settle's past
     the block, `lowered_aside`) is certified on the submitting thread."""
@@ -536,8 +467,6 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     settlement = _SETTLING.get()
     assert settlement is not None
     if not aside.pending:
-        # No launch certified aside, whose awaited calls go with it: certification's own settle is never read.
-        aside.awaiting.clear()
         return frozenset()
     from dew.nn.kernels.templates import report
 
@@ -559,11 +488,9 @@ def settled_trace[T](trace: Callable[[], T], retrace: Callable[[], T]) -> T:
     Each trace runs in the caller's context, which JAX's trace cache keys on, so a program compiled ahead is
     found by its trace (row 11766); an abandoned trace's routes are withdrawn (`generation.withdrawn`), a
     nested program retraces past the refusal (`options.OuterProgram._nested`, row 11783), and a failed trace
-    keeps the routes it reported. Outside such a block, or within a launch's held trace (`held_body`, whose
-    caller's trace or compile settles the block: settled here, its config a static of the trace, its retrace
-    stepped nothing and its settle recorded each miss unstepped), `trace()`'s."""
+    keeps the routes it reported."""
     aside = _ASIDE.get()
-    if aside is None or _BODY.get() is not None:
+    if aside is None:
         return trace()
     with settling():
         marks = generation.route_marks()
@@ -584,7 +511,7 @@ def lowered_aside[T](lower: Callable[[], T], relower: Callable[[], T],
     by its own certifications or another caller's committed after its trace took it, each refused launch's
     derivation stepping past its config to certify the next. A relowering relaunching a config refused
     before is its compile's to read (`settled`). Every lowering a compile point settles lowers through it."""
-    with settling():
+    with settling() as settlement:
         # An abandoned lowering's routes withdrawn before the next (`settled_trace`'s: a prepare checks the
         # routes its programs report).
         marks = generation.route_marks()
@@ -599,6 +526,10 @@ def lowered_aside[T](lower: Callable[[], T], relower: Callable[[], T],
             with _aside_block() as aside:
                 value = relower()
             _settled_aside(aside)
+        if lowered is not None and settlement.contexts:
+            from dew.nn.kernels.options import retain_contexts
+
+            retain_contexts(lowered, settlement.contexts)
     return value
 
 
@@ -609,6 +540,7 @@ class _Settlement:
     scope either way (row 11786)."""
 
     scope: tuple
+    contexts: set[KernelContext] = dataclasses.field(default_factory=set)
     deferred: list[tuple[tuple, Launch, tuple[Binary, ...], tuple]] = dataclasses.field(
         default_factory=list)
 
@@ -655,18 +587,18 @@ _SETTLING: contextvars.ContextVar[_Settlement | None] = _cache.untraced(
 
 
 @contextlib.contextmanager
-def settling() -> Iterator[None]:
+def settling() -> Iterator[_Settlement]:
     """A settle of blocks certifying aside and its retries (`_Settlement`), its misses recorded as it ends,
     even where it raises; within another of the same scope, the enclosing one's."""
     scope = (id(_registry()), *map(id, _RECORDING.get()))
     enclosing = _SETTLING.get()
     if enclosing is not None and enclosing.scope == scope:
-        yield
+        yield enclosing
         return
     settlement = _Settlement(scope)
     try:
         with _records.scoped(_SETTLING, settlement):
-            yield
+            yield settlement
     finally:
         settlement.record()
 
@@ -680,21 +612,21 @@ def targeting(mesh: jax.sharding.Mesh) -> Iterator[None]:
         yield
 
 
-def _certification_name(op: str, identity: str, config: Hashable, reverse: bool) -> str:
+def _certification_name(op: str, identity: str, config: Hashable) -> str:
     """A certification's program's name in JAX's trace, lowering and compile events, so a start's receipt
     tells each certification's program apart: its op, its launch's identity and its config, digested."""
-    return f"certified_{op}_l{_digest(identity)}_c{_digest(repr(config))}{'_reverse' if reverse else ''}"
+    return f"certified_{op}_l{_digest(identity)}_c{_digest(repr(config))}"
 
 
 def is_certification(called: str) -> bool:
     """Recognize the whole launch and configuration identity in a JAX program name."""
-    return re.fullmatch(r"certified_\w+_l[0-9a-f]{10}_c[0-9a-f]{10}(?:_reverse)?", called) is not None
+    return re.fullmatch(r"certified_\w+_l[0-9a-f]{10}_c[0-9a-f]{10}", called) is not None
 
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """Named certification options a price can state, beside a compile's (`compiling.price_settings`).
     Individual launch refusals are facts instead."""
-    return _CERTIFYING, _TARGETED, _PULLED, _FORM
+    return _CERTIFYING, _TARGETED
 
 
 @_facts.traced_fact
@@ -737,7 +669,7 @@ def refusals_held(begun: tuple, read: Reading, program: jax_core.Jaxpr
 
 def _launched_in(program: jax_core.Jaxpr) -> set[tuple[str, Hashable]]:
     """A traced program's `_launches`, each launch its kernels name, its identity and config (`traced`): a
-    Mosaic GPU call's by the launch its call carries (`launch_declared`), any other's by its kernel's name
+    Mosaic GPU call's by the launch its call carries (`KernelCall.caller`), any other's by its kernel's name
     (`named`); none within a kernel's body."""
     from jax._src.pallas.mosaic_gpu import core as gpu_core
 
@@ -893,13 +825,17 @@ def _entered(refusal: tuple[str, Hashable], kernels: frozenset[Refused]) -> bool
     return False
 
 
-def _launches(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
-    """Each launch `program` makes, its identity and config (`called`): every call JAX compiles, a branch's
-    no run takes among them (a forward's scaled op's)."""
+def _program_calls(program: jax.stages.Lowered) -> Iterator[tuple[int, KernelCall, Launch]]:
+    """The program's launch sites in lowered order, including branches no run took."""
     from dew.nn.kernels.lowered import kernel_calls
 
-    return {(launch.identity, launch.config) for call in kernel_calls(program, unrun=True)
-            if (launch := called(call)) is not None}
+    for index, call in enumerate(kernel_calls(program, unrun=True)):
+        if (launch := called(call)) is not None:
+            yield index, call, launch
+
+
+def _launches(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:
+    return {(launch.identity, launch.config) for _, _, launch in _program_calls(program)}
 
 
 def refused_in(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:

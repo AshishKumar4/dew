@@ -71,6 +71,7 @@ class Statics(NamedTuple):
     fp32 products, `composites.attention_surface`'s), forward, delta and backward alike."""
 
     mask: str
+    window_size: int
     scale: float
     softcap: float | None
     fill: float | None
@@ -138,19 +139,22 @@ class Parts(NamedTuple):
         return None if statics.gate is None or values is None else composites.Gate(values, *statics.gate)
 
 
-def rime_spans(spans: KeySpans) -> tuple[str, composites.Spans | None]:
-    """A call's visibility as Rime's static mask and its spans: causality alone the static mask's, every
-    other narrowing each query's key runs (int32 `[B, Q]` or `[B, Q, R]`), document ids and packed key
-    bits."""
+def rime_spans(spans: KeySpans) -> tuple[str, int, composites.Spans | None]:
+    """Preserve static tile bounds even when IDs or per-query intervals narrow them further."""
+    left, right = spans.reached
+    if spans.form == "sliding_window":
+        return spans.form, left + 1, None
     if spans.form != "spans":
-        return spans.form, None
+        return spans.form, 0, None
+    mask = "full" if right != 0 else "causal" if left < 0 else "sliding_window"
     held = spans.per_query()
 
     def words(each: jax.Array | None) -> jax.Array | None:
         return None if each is None else each.astype(jnp.int32)
 
-    return "full", composites.Spans(held.start.astype(jnp.int32), held.end.astype(jnp.int32),
-                                    words(held.query_ids), words(held.key_ids), words(held.bits))
+    return mask, left + 1 if mask == "sliding_window" else 0, composites.Spans(
+        held.start.astype(jnp.int32), held.end.astype(jnp.int32),
+        words(held.query_ids), words(held.key_ids), words(held.bits))
 
 
 def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: KeySpans, *,
@@ -172,8 +176,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     caller rounds the output to the queries' dtype
     as it returns it, nothing between (`dew.nn.attention.rime_attention`'s cast), so its cotangent reaches the
     launch in that dtype, which a 16-bit call's launches take."""
-    mask, held = rime_spans(spans)
-    statics = Statics(mask, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
+    mask, window, held = rime_spans(spans)
+    statics = Statics(mask, window, float(query.shape[-1] ** -0.5 if scale is None else scale), softcap, fill,
                       None if bias is None else bias.form, value_dim, spans.excluded,
                       None if dropout is None else float(dropout.rate),
                       None if gate is None else (gate.activation, float(gate.scale)),
@@ -218,7 +222,8 @@ def _launch(statics: Statics, query, key, value, gate, terms, sinks, norm, parts
     prologue = parts.prologue(statics, norm)
     with (composites.meaning() if statics.meaning else contextlib.nullcontext()):
         found = composites.attention_surface(
-            query, key, value, scale=statics.scale, mask=statics.mask, softcap=statics.softcap,
+            query, key, value, scale=statics.scale, mask=statics.mask, window_size=statics.window_size,
+            softcap=statics.softcap,
             spans=parts.spans, bias=_bias(statics, terms, parts), fill=statics.fill,
             dropout=parts.dropping(statics), sinks=sinks, value_dim=statics.value_dim,
             gate=parts.gate(statics, gate), keeps_ungated=kept, prologue=prologue, keeps_prologued=kept,
@@ -297,7 +302,8 @@ def _attend_backward(statics: Statics, residuals, cotangents):
     # one, so Rime's plan admits its reverse only where its launches take an f32 dO.
     if statics.gate is None and statics.rounded:
         dout = dout.astype(prologued.dtype)
-    given = {"scale": statics.scale, "mask": statics.mask, "softcap": statics.softcap, "spans": parts.spans,
+    given = {"scale": statics.scale, "mask": statics.mask, "window_size": statics.window_size,
+             "softcap": statics.softcap, "spans": parts.spans,
              "bias": _bias(statics, terms, parts), "fill": statics.fill, "dropout": parts.dropping(statics),
              "value_dim": statics.value_dim, "deterministic": deterministic_ops_requested(),
              "accurate": statics.accurate, "precision": statics.precision, "reads": statics.reads,

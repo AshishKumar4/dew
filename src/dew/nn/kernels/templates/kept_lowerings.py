@@ -194,11 +194,8 @@ def _operand(value) -> Hashable:
         # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
         # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
         return structural((type(value).__name__, _flat_fields(value)))
-    # A mark's class (a subclass's own, a `Rare`'s) and an effect's are the key's
-    # already (`_keys.parameter_key`'s "object" part names its class): its instance adds nothing a lowering
-    # reads. An exact type's test refused a subclass, its kernel's lowering kept by none (row 17564).
-    if isinstance(value, (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, gpu.MemoryEffect,
-                          gpu.PdlEffect, gpu._WGMMAPipelineEffect)):
+    # Parameter keys already distinguish a mark or effect by its class, including subclasses.
+    if isinstance(value, (marks.Algebra, gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect)):
         return ()
     if isinstance(value, (state.ReadEffect, state.WriteEffect, state.AccumEffect)):
         # The owning equation records the operand positions below in canonical order.
@@ -326,12 +323,8 @@ def _hook_key(body) -> tuple[Hashable, bool]:
 
 
 def _named(fn) -> str:
-    """`fn`'s module and qualified name, its form's body's for a `inline_forms.RegisterForm`, a callable
-    object's type's."""
-    from dew.nn.kernels.templates import inline_forms
-
-    named = fn.body if isinstance(fn, inline_forms.RegisterForm) else fn
-    held = named if inspect.isfunction(named) else type(named)
+    """Module and qualified name of the inline function or callable object's type."""
+    held = fn if inspect.isfunction(fn) else type(fn)
     return f"{held.__module__}.{held.__qualname__}"
 
 
@@ -639,8 +632,7 @@ def body_identity(request) -> str | None:
 
 
 _LOWERING_RULES = "dew.nn.kernels.launches"
-"""The module whose rules lower Dew's own primitives within a kernel's body (`launches.triton_rules`,
-`launches.mosaic_gpu_rules`): code a body's lowering runs that the body names only by its primitives."""
+"""Dew's primitive lowerings run by Pallas Triton (`launches._register_triton`)."""
 
 
 class Keyed(NamedTuple):

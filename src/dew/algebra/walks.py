@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -37,18 +36,6 @@ def _oriented(numbers, ranks: tuple[int, int]) -> tuple[bool, bool] | None:
     if batch != ((), ()) or len(left) != 1 or ranks != (2, 2):
         return None
     return left[0] == 0, right[0] == 1
-
-
-class Operand[T](NamedTuple):
-    """A leaf's value given by its type and the call that acquires it (`load`), which an evaluation calls
-    where a form first reads the leaf (`evaluator`): a mainloop's operand whose acquisition waits on its
-    pipeline (a Mosaic step's value slot, its partner's turn) is acquired after what the form computes
-    before it (a step's weights). `T` the value as the mainloop's products take it: an array, a tile in
-    memory, or an fp32 tile's parts."""
-
-    shape: tuple[int, ...]
-    dtype: object
-    load: Callable[[], T]
 
 
 def _scaled(operand: terms.Term, value: Callable[[terms.Term], jax.Array]) -> tuple:
@@ -93,8 +80,6 @@ def evaluator(region: terms.Region, leaves: Sequence, known: Mapping[Hashable, j
             inputs = [literal if term is None else value(picked.get(terms.key(term), term))
                       for term, literal in zip(opaque.inputs, opaque.literals, strict=True)]
             given.update(zip(opaque.outputs, bound(opaque.equation, inputs), strict=True))
-        if isinstance(given[index], Operand):
-            given[index] = given[index].load()
         return given[index]
 
     def unbroadcast(term: terms.Term) -> tuple[jax.Array, tuple[int, ...]]:

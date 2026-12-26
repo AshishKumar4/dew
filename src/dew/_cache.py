@@ -1127,8 +1127,7 @@ def carried() -> Carried:
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()
 OUTSIDE_LAUNCH: set[contextvars.ContextVar] = set()
-"""Outer trace state that neither a kernel's portable price (`OUTSIDE_PRICING`) nor its in-process held
-trace (`options.launch_context`) reads (such as parameter storage and serving `kv_cache` reach/staging)."""
+"""Outer trace state outside a kernel's price and, for OUTSIDE_LAUNCH, its Rime plan."""
 
 
 def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
@@ -1139,8 +1138,7 @@ def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Var
 
 
 def outside_launch[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
-    """Outer trace state read by neither a kernel's price (`outside_pricing`) nor a launch's held trace
-    (`options.launch_context`)."""
+    """State outside both the portable price and a Rime launch verdict (`composites.verdict_key`)."""
     OUTSIDE_LAUNCH.add(variable)
     return outside_pricing(variable)
 

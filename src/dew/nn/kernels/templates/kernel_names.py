@@ -1,6 +1,6 @@
 """The identity each kernel's name states in this process (`launch_names.named`): what the body a launch
 traced under that name is traced from, which keys the lowerings and counts a run keeps of it
-(`launch_names.kernel_identity`, `launch_names.named_here`), and the pricing traces whose names yield to a
+(`launch_names.kernel_identity`), and the pricing traces whose names yield to a
 run's (`pricing`)."""
 
 import contextlib

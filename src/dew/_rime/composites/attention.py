@@ -1294,13 +1294,12 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
         taken = Spans(start, end, query_ids, key_ids, words)
     kv_lens, at = operands[at], at + 1
     (table, rows), at = _take_optional(operands, at, page_size > 0, sources)
-    (sink,), at = _take_optional(operands, at, sinks is not None)
+    (k_scale, v_scale, sink), at = _take_optional(
+        operands, at, kv_scales is not None, kv_scales is not None and not in_key, sinks is not None)
     carried = None
     if initial is not None:
         acc = operands[at + 2] if initial == "carried_values" else None
         carried, at = Carried(operands[at], operands[at + 1], acc), at + (3 if acc is not None else 2)
-    (k_scale, v_scale), at = _take_optional(operands, at, kv_scales is not None,
-                                            kv_scales is not None and not in_key)
     del codes
     cache = DecodeCache(k, v, rows, table, kv_head_major_pages, None, value_dim)
     keys = cache.rows(k, k_scale)
@@ -1329,10 +1328,9 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
 def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans: Spans | None,
                      sinks: jax.Array | None, carried: Carried | None) -> list[jax.Array]:
     """A direct or split decode's operands in `rime.attention_decode_*`'s order: the query, the cache's keys
-    and values, the spans, the lengths, the table or sources, the sinks, the carried state, the scales."""
-    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(),
-            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried)),
-            *(cache.scales or ())]
+    and values, the spans, the lengths, the table or sources, the scales, sinks and carried state."""
+    return [q, *cache.operands(), *_taken(spans), kv_lens, *cache.reads(), *(cache.scales or ()),
+            *(() if sinks is None else (sinks,)), *(() if carried is None else _present(carried))]
 
 
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,

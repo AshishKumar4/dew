@@ -1,10 +1,9 @@
 """What a marked span of a program is (`Kind`), read as an object, never a name, and the call primitive that
 marks one (`marked_call_p`): to the algebra, a span it keeps (`Protected`), rewrites freely (`Algebra`,
-`KernelGlue`, `Surrogate`) or ends a region at (`Activation`); to a kernel's count of its work, a walk's
-step, a tile's visit, a streamed step, an issued product or a rare span (`templates.emission`).
+`KernelGlue`, `Surrogate`) or ends a region at (`Activation`).
 
 A leaf: the kinds and the primitive alone, so a reader of a program's spans (the algebra's forms and normal
-form, a kernel's count) reads them without `dew.nn.derivatives`, whose bindings declare the spans and
+form) reads them without `dew.nn.derivatives`, whose bindings declare the spans and
 register the primitive's rules (`programs.register_call` there), and a derivation's code digest holds these
 and not the declarations' (`dew._code`)."""
 
@@ -155,34 +154,6 @@ class Algebra:
 
 
 @dataclasses.dataclass(frozen=True)
-class WalkStep:
-    """A kernel walk's step (`dew.nn.kernels.templates.mosaic.stepped`): its index through a marked call,
-    which a count of the kernel's work by emission reads as one step (`templates.emission`), whatever loop
-    or unrolled rotation holds it; inlined, it lowers to its index."""
-
-
-class TileVisit:
-    """A persistent kernel's visit of an output tile (`dew.nn.kernels.templates.persistent.tiled`): its
-    counter through a marked call, which a count of the kernel's work by emission reads as one tile, a role's
-    work in a trip of no walk step its tile's (`templates.emission`); inlined, it lowers to its counter."""
-
-
-class Streamed:
-    """A producer's load of one step of the stream its consumers share (`dew.nn.kernels.templates.rings.
-    streamed`): its index through a marked call, which a count of the kernel's work by emission reads as one
-    streamed step, a walking consumer's share of the steps its launch states (`templates.emission`); inlined,
-    it lowers to its index."""
-
-
-class Issued:
-    """Whether a consumer's share of a tile issues its products (`Issuer.issued_unless` in
-    `dew.nn.kernels.templates.mosaic`: none past its group's rows), through a marked call, which a count of
-    the kernel's work by emission reads as the predicate its launch states the steps of
-    (`cost.Stated.issued`): the work under it counted at those steps (`templates.emission`); inlined, it
-    lowers to its value."""
-
-
-@dataclasses.dataclass(frozen=True)
 class Activation:
     """An activation's region (`dew.nn.activations`): `name`'s activation of its operand, or where `gated` a
     gated product's, the activation of its gate times its up projection, its operands gate then up. Inlined,
@@ -203,24 +174,6 @@ class RowWeights:
 
 
 @dataclasses.dataclass(frozen=True)
-class Taken:
-    """A predicate its launch knows the share of its walk's steps it holds at (`share`: a walk's first step
-    its store, the rest each an add into it, `(steps - 1) / steps`), through a marked call, which a count of
-    the kernel's work by emission reads as that share of its arms, the arm it holds in at it and the other at
-    the rest (`templates.emission`), where both were charged each step; its negation the rest; inlined, it
-    lowers to its value."""
-
-    share: float
-
-
-class Rare:
-    """A kernel's verdict a rare span of it runs by (a role's own move of its sums at a step:
-    `templates.after_walk.Stepwise`), through a marked call, which a count of the kernel's work
-    by emission reads as its common value, False (`templates.emission`): its launch states its common walk's
-    work, as a rare call's scaled launch states none; inlined, it lowers to its value."""
-
-
-@dataclasses.dataclass(frozen=True)
 class Quantized:
     """A block-scaled quantization's region (`dew.nn.kernels.formats`' `MxFp8.quantized`,
     `NvFp4Block.quantized`), whichever route its selector takes: its operand's `format` codes ('mxfp8',
@@ -229,7 +182,7 @@ class Quantized:
     operands the values, then a supplied tensor scale where `scaled`, then a live-row bound where `masked`;
     its values first rounded in-register to the dtype `rounded` names where given (a wider master's values in
     the compute dtype, `precision.rounded_operand`'s, rounded where the quantization reads them); its scales
-    written in the tcgen05 tile order a template product reads (`mosaic_sm100.scales_tiled`) where `tiled`.
+    written in the tcgen05 tile order a template product reads (`formats.scales_tiled`) where `tiled`.
     With `slices`, the indices of the successive residual quantizations each block stores, in order.
     A fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
     inlined, it lowers to its body."""
@@ -243,9 +196,8 @@ class Quantized:
     slices: tuple[int, ...] = ()
 
 
-type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued | Taken
-             | Activation | Rare | Quantized | RowWeights)
-"""What a marked span is, read as an object, never a name: to the algebra, or to a kernel's count."""
+type Kind = Protected | Surrogate | KernelGlue | Algebra | Activation | Quantized | RowWeights
+"""What a marked span is, read as an object, never a name."""
 
 
 type TangentKind = Protected | KernelGlue | Algebra
