@@ -207,7 +207,7 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
             return scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths, precision=precision)
 
         program = jax.make_jaxpr(step)(query, key, value)
-        return {call.get("precision", "default") for call in _composites(program)
+        return {call.get("precision", "default") for call in _composites(program, include_decode=True)
                 if call["name"] in ("rime.attention_decode_direct", "rime.attention_decode_split_kv")}
 
     with assumed("sm100"), chosen(decode="rime"):

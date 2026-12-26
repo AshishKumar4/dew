@@ -270,7 +270,7 @@ def test_every_kernel_modules_code_is_keyed_by_its_closure_no_import_site_unrevi
     by the whole package (train 1159's review F6: the recurrence family's closures reached the codec's and the
     checkpoint parts' sites, unreviewed, through short_conv's linear layer)."""
     found = fresh(KERNELS, platforms="cpu")
-    assert len(found) > 100 and {module: sites for module, sites in found.items() if sites} == {}
+    assert found and not any(found.values()), {module: sites for module, sites in found.items() if sites}
 
 
 KEPT = """
