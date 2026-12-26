@@ -838,3 +838,127 @@ def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_pat
                     devices=1, timeout=150)
     crossed = {"pushed": [1, 4], "raised": "PoolDiffers", "served": [1, 4]}
     assert pool == [{"server": crossed, "publication": crossed}] * 2
+
+
+class _Fleet(BaseHTTPRequestHandler):
+    """vLLM's token route and its fleet control routes, each request recorded as its path, body and
+    session (`calls`) and each draw answered as the engine's `state` says: the passes it runs, the version
+    it serves, a draw drawn by two versions, at another count of passes, or with a lost log-probability,
+    and once its `gate` opens where it holds one."""
+
+    calls: ClassVar[list] = []
+    state: ClassVar[dict] = {}
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = json.loads(raw) if raw else None
+        self.calls.append((self.path, body, self.headers.get("X-Session-Id")))
+        state = self.state
+        if self.path == "/set_loop_passes":
+            state["passes"] = body["num_passes"]
+            answer = {"success": True}
+        elif self.path == "/close_session":
+            answer = {"success": True}
+        elif self.path == "/inference/v1/generate":
+            if "gate" in state:
+                state["gate"].wait(30)
+            served = state["version"]
+            versions = [served, served + 1] if state.get("mixed") else [served, served]
+            answer = {"choices": [{
+                "token_ids": [5, 2], "finish_reason": "stop", "stop_reason": 2,
+                "logprobs": {"content": [{"token_id": 5, "logprob": -9999.0 if state.get("lost") else -0.5},
+                                         {"token_id": 2, "logprob": -0.25}]},
+                "sampling_mask": [[5, 6], [2, 3]], "loop_passes": state["passes"] + state.get("off", 0),
+                "weight_versions": [{"start": 0, "end": 1, "version": str(versions[0])},
+                                    {"start": 1, "end": 2, "version": str(versions[1])}]}]}
+        else:
+            answer = {"status": "ok"}
+        encoded = json.dumps(answer).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def fleet():
+    """Two replicas' URLs, both one `_Fleet`'s, its calls and state fresh."""
+    _Fleet.calls, _Fleet.state = [], {"version": 1, "passes": 0}
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Fleet)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield (f"http://127.0.0.1:{httpd.server_port}",) * 2
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_a_vllm_fleet_draws_a_session_on_one_replica_at_its_cohorts_passes_and_sleeps_between_rollouts(fleet):
+    """A `VLLMGenerateServer` over two replicas sends a session's draws (`session_scope`) to one of them,
+    named in `X-Session-Id`, and releases it on both (`close_session`); switches both to a cohort's count of
+    passes before its first draw, each draw reporting it; puts both to sleep once a rollout is admitted
+    (`after_rollout`) and wakes their weights before the next push and their cache after it. A draw an
+    engine says two versions drew, at another count of passes than it was sent for, or with a lost
+    log-probability (-9999) is refused."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    def pushed(_variables, version):
+        _Fleet.state["version"] = version
+
+    server = VLLMGenerateServer(fleet, Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)), pushed,
+                                version=1, workers=2, timeout=30.0, require_version=True, loop_passes=True,
+                                colocated_sleep=True)
+    try:
+        with server.session_scope("session-7"):
+            drawn = [server.submit((1, 3, 4), 8, key=key, loop_passes=2).result(timeout=30) for key in (1, 2)]
+        assert [(draw.version, draw.loop_passes, draw.tokens) for draw in drawn] == [(1, 2, (5, 2))] * 2
+        server.close_session("session-7")
+        server.after_rollout()
+        server.load({}, 2)
+        assert server.version == 2
+        for wrong in ({"mixed": True}, {"off": 1}, {"lost": True}):
+            _Fleet.state.update(wrong)
+            with pytest.raises(ValueError):
+                server.submit((1, 3, 4), 8, key=3, loop_passes=2).result(timeout=30)
+            for name in wrong:
+                del _Fleet.state[name]
+    finally:
+        server.close()
+    paths = [path for path, _, _ in _Fleet.calls]
+    sessions = {session for path, _, session in _Fleet.calls[:4] if path == "/inference/v1/generate"}
+    assert sessions == {"session-7"}, _Fleet.calls
+    assert paths[:2] == ["/set_loop_passes"] * 2, paths
+    assert paths.count("/close_session") == 2 and paths.count("/sleep?level=1&mode=wait") == 2, paths
+    assert (paths.index("/wake_up?tags=weights") < paths.index("/wake_up?tags=kv_cache")
+            and paths.index("/sleep?level=1&mode=wait") < paths.index("/wake_up?tags=weights")), paths
+
+
+def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
+    """A draw cancelled while it waits for the server's one request thread is never sent and counts out at
+    once: the rollout's sleep (`after_rollout`, which waits until no draw is outstanding) and the next
+    cohort's switch of passes go on, and a draw of another count waits for the one in flight alone."""
+    from dew.inference.rollouts import VLLMGenerateServer
+    from dew.sampling.text import Sampling
+
+    server = VLLMGenerateServer(fleet[0], Sampling(temperature=1.0, top_k=20, eos_token_ids=(2,)),
+                                lambda _variables, _version: None, version=1, workers=1, timeout=30.0,
+                                loop_passes=True, colocated_sleep=True)
+    _Fleet.state["gate"] = threading.Event()
+    try:
+        running = server.submit((1, 3), 4, key=1, loop_passes=4)
+        queued = server.submit((1, 3), 4, key=2, loop_passes=4)
+        assert queued.cancel()
+        _Fleet.state["gate"].set()
+        assert running.result(timeout=30).loop_passes == 4
+        server.after_rollout()
+        assert server.version < 0
+        server.load({}, 1)
+        assert server.submit((1, 3), 4, key=3, loop_passes=3).result(timeout=30).loop_passes == 3
+    finally:
+        server.close()
+    paths = [path for path, _, _ in _Fleet.calls]
+    assert paths.count("/inference/v1/generate") == 2, paths
+    assert [body["num_passes"] for path, body, _ in _Fleet.calls if path == "/set_loop_passes"] == [4, 3]

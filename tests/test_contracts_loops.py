@@ -661,3 +661,156 @@ def test_a_looped_steps_reads_sum_their_tables_gradients_once_a_step(shape):
     looped = [(name, op.runs, max((traced.op_name for traced in op.traced), key=len, default="")[-160:])
               for name, op in reduced if op.runs > 1]
     assert not looped, looped
+
+
+def _tiny_looped_moe():
+    """A looped mixture of four layers whose middle two loop three passes under residual reads, its routers
+    changing by pass, its parameters drawn with the reads' leaves away from their zero draw."""
+    from test_loop import tiny
+
+    rule = ResidualReads(block_size=1, read_at=TimeReads(knots=2, anchor_shift=True), previous_weight=0.0,
+                         adapter_rank=4, memory_lanes=1, identity_keys=True, core_read=True)
+    loop = Loop(steps=3, layers=(1, 3), step_norm=False, remat=False, backprop_steps=None, sampler="exp",
+                exits=False, router_deltas=True, rule=rule)
+    model = tiny(num_layers=4, mixture=Mixture(experts=4, top_k=2), dtype="float32", loop=loop)
+    ids = jnp.asarray([[1, 2, 3, 4, 5, 6]], jnp.int32)
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(7), ids))
+    rng = np.random.default_rng(707)
+
+    def drawn(path, leaf):
+        keys = tuple(str(getattr(key, "key", key)) for key in path)
+        if len(keys) > 1 and keys[1].startswith("loop_"):
+            return jnp.asarray(rng.normal(0.0, 0.2, leaf.shape), leaf.dtype)
+        return leaf
+
+    return model, ids, jax.tree_util.tree_map_with_path(drawn, variables)
+
+
+def test_a_looped_mixtures_routing_record_holds_an_entry_each_time_a_layer_runs():
+    """`CausalTransformer.routing_visits` sizes a routing replay's record as the stack reads it
+    (`looping.routed_layers`): the stack's four layers, then each later pass's block of two, at the loop's
+    three passes or at a count an engine states; and a record replaying pass 1's own entries (4 and 5)
+    otherwise than another, the stack's entries alike, scores otherwise: each pass replays its own."""
+    from dew.nn.backbones.looping import routed_layers
+    from dew.objectives.rl.sessions import per_entry_routing
+
+    model, ids, variables = _tiny_looped_moe()
+    assert model.routing_visits() == routed_layers(model.loop, model.num_layers) == 8
+    assert [model.routing_visits(steps) for steps in (1, 2, 3)] == [4, 6, 8]
+    with pytest.raises(ValueError):
+        model.routing_visits(0)
+    routes = np.zeros((1, 6, 8, 2), np.int32)
+    routes[..., 1] = 1
+    moved = routes.copy()
+    moved[:, :, 4:6] = (2, 3)
+    session = _routed_session(0, (4, 5, 6, 7), 1.0)
+    compact = dataclasses.replace(session.calls[0], routed_experts=moved[0, :, :model.routing_visits(2)])
+    expanded = per_entry_routing(dataclasses.replace(session, calls=(compact,)), model, 2)
+    np.testing.assert_array_equal(expanded.calls[0].routed_experts, moved[0])
+    scored = [model.apply(variables, ids, train=False, loop_passes=3, routed_experts=jnp.asarray(record),
+                          routed=jnp.ones((1, 6), jnp.bool_)) for record in (routes, moved)]
+    assert not np.array_equal(*map(np.asarray, scored))
+
+
+def _distilling_loop():
+    """The looped mixture, its parameters, and a GRPO objective over rows of eight ids that distills its
+    reference on its own top ids (OPRD)."""
+    from dew.objectives.rl.grpo import GRPOObjective
+
+    model, _ids, variables = _tiny_looped_moe()
+    return model, variables, GRPOObjective(model, seq_len=7, policy_loss="cispo", beta=0.02, oprd_lambda=0.1,
+                                           oprd_decay_steps=2, oprd_top_k=4, oprd_chunk_tokens=4,
+                                           oprd_teacher_passes=3, variables=variables)
+
+
+def _routed_session(sample: int, tokens: tuple[int, ...], reward: float):
+    """One group's sample `sample`: a call of three prompt ids and `tokens`, drawn at two passes, with its
+    experts recorded at every entry of the loop's record (R3)."""
+    from dew.inference.rollouts import Draw
+    from dew.objectives.rl.sessions import Call, Session, Status
+
+    routes = np.zeros((2 + len(tokens), 8, 2), np.int32)
+    routes[:, :, 1] = 1
+    drawn = Draw((1, 2, 3), tokens, (-1.0,) * len(tokens), "stop", 0, routed_experts=routes, loop_passes=2)
+    return Session("t0", "g0", sample, 0, (Call.of(drawn),), Status.COMPLETED, reward)
+
+
+def test_distillations_columns_score_beside_the_proximal_policy_under_the_recorded_routing():
+    """`scored_rows_with_oprd` scores a call's packed rows, each with its recorded experts and count of
+    passes, from one student forward and one teacher forward: its proximal column bit for bit `scored_rows`',
+    the student's top four ids and the teacher's finite log-probabilities over them at every trained token;
+    a teacher of more passes than the loop runs is refused, and a group whose rewards differ by a float's
+    rounding alone is no varied group (`varies`)."""
+    from dew.batch import LOOP_PASSES
+    from dew.nn.progress import Progress
+    from dew.objectives.rl.grpo import GRPOObjective
+    from dew.objectives.rl.scheduler import scored_rows, scored_rows_with_oprd
+    from dew.objectives.rl.sessions import (
+        RESPONSE_MASK_KEY,
+        ROUTED_EXPERTS_KEY,
+        ROUTED_KEY,
+        Session,
+        Status,
+        pack,
+        varies,
+    )
+
+    model, variables, objective = _distilling_loop()
+    first, second = _routed_session(0, (4, 5, 6), 1.0), _routed_session(1, (4, 5, 7), 0.0)
+    packed = pack([first, second], width=8, rows=2)
+    packed[LOOP_PASSES] = np.full(2, 2, np.int32)
+    assert ROUTED_EXPERTS_KEY in packed and ROUTED_KEY in packed
+    updates = Progress(jnp.asarray(0, jnp.int32))
+    alone = scored_rows(objective, variables, packed, updates)
+    beside, top_ids, teacher = scored_rows_with_oprd(objective, variables, variables, packed, updates)
+    np.testing.assert_array_equal(beside, alone)
+    assert top_ids.shape == teacher.shape == (2, 8, 4)
+    trained = packed[RESPONSE_MASK_KEY] != 0
+    assert np.all(top_ids[trained] >= 0) and np.all(np.isfinite(teacher[trained]))
+    assert np.all(top_ids[:, 0] == -1)
+    rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
+    assert not varies([first, rounded]) and varies([first, second])
+    with pytest.raises(ValueError):
+        GRPOObjective(model, seq_len=7, oprd_lambda=0.1, oprd_top_k=4, oprd_teacher_passes=4,
+                      variables=variables)
+
+
+def test_distillations_columns_scored_a_chunk_at_a_time_score_as_the_whole_batch():
+    """A call's packed rows rescored a chunk at a time (`scored_rows` and `scored_rows_with_oprd` under
+    `chunk_rows`), each row's recorded experts and pass count with it, score as the whole batch does: the
+    student's top ids alike, its likelihoods and the teacher's within the rounding a batch of another size may
+    lay out otherwise, a short last chunk filled to one shape. A chunk's rows score bit for bit as those rows
+    do alone, in their order."""
+    from rl_split_support import nudged_tree
+
+    from dew.batch import LOOP_PASSES
+    from dew.nn.progress import Progress
+    from dew.objectives.rl.scheduler import scored_rows, scored_rows_with_oprd
+    from dew.objectives.rl.sessions import pack
+
+    _model, variables, objective = _distilling_loop()
+    teacher, updates = nudged_tree(variables, 5), Progress(jnp.asarray(0, jnp.int32))
+    # Chains of six, eight, five and seven ids, no two of which share a row of eight.
+    sampled = ((4, 5, 6), (4, 5, 7, 6, 3), (7, 2), (6, 6, 1, 4))
+    sessions = [_routed_session(sample, tokens, float(sample % 2)) for sample, tokens in enumerate(sampled)]
+    packed = pack(sessions, width=8, rows=4)
+    packed[LOOP_PASSES] = np.full(4, 2, np.int32)
+
+    def scored(rows, chunk_rows=None):
+        return (scored_rows(objective, variables, rows, updates, chunk_rows=chunk_rows),
+                *scored_rows_with_oprd(objective, variables, teacher, rows, updates, chunk_rows=chunk_rows))
+
+    whole = scored(packed)
+    alone = [scored({name: column[rows] for name, column in packed.items()})
+             for rows in (slice(0, 2), slice(2, 4))]
+    columns = ("likelihoods", "likelihoods beside the teacher", "top ids", "teacher likelihoods")
+    for chunk_rows in (2, 3):
+        chunked = scored(packed, chunk_rows=chunk_rows)
+        for column, once, cut, parts in zip(columns, whole, chunked, zip(*alone, strict=True), strict=True):
+            if chunk_rows == 2:
+                np.testing.assert_array_equal(cut, np.concatenate(parts), err_msg=column)
+            if column == "top ids":
+                np.testing.assert_array_equal(cut, once)
+            else:
+                assert_rows_near(cut.reshape(-1, cut.shape[-1]), once.reshape(-1, once.shape[-1]),
+                                 f"{column} scored {chunk_rows} rows at a time", scaled=1e-5)

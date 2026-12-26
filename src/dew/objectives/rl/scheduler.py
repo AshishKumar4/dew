@@ -157,6 +157,7 @@ from dew.inference.rollouts import counted
 from dew.nn.inputs import local_rows, mesh_of
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
+from dew.nn.protocols import RoutingEntries
 from dew.objectives.base import Objective, Shown, own_objective
 from dew.sampling.text import Sampling
 from dew.state import TrainState
@@ -168,9 +169,11 @@ from .journal import EpisodeJournal
 from .rollout import PolicyCollector, Reward, prompt_tasks
 from .sessions import (
     ADVANTAGES_KEY,
+    DISTILLED_SUPPORT_KEY,
     OLD_LOG_PROBS_KEY,
     RESPONSE_MASK_KEY,
     SUPPORT_KEY,
+    TEACHER_LOG_PROBS_KEY,
     TOKEN_REWARDS_KEY,
     Collector,
     DatedSessions,
@@ -218,6 +221,14 @@ class Publisher(Protocol):
     def version(self) -> int: ...
 
     def load(self, variables: Variables, version: int) -> None: ...
+
+
+@runtime_checkable
+class _AfterRollout(Protocol):
+    """A publisher told once a call's rollouts are admitted, before the step trains on them
+    (`VLLMGenerateServer.after_rollout`: colocated engines sleep, freeing their GPUs to the step)."""
+
+    def after_rollout(self) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -419,6 +430,9 @@ class Synchronous:
     def stale(self, sample: _Sample, updates: int) -> bool:
         return False
 
+    def after_rollout(self) -> None:
+        """Nothing: the collector draws in the step's own process, on the step's devices."""
+
 
 class Asynchronous:
     """Keeps rollouts from `source` in flight ahead of the trainer (the module docstring's
@@ -428,12 +442,16 @@ class Asynchronous:
     share of a multi-process trainer's batch. `objective` rescores the
     packed rows under the trainer's weights, the proximal policy, and a
     `max_lag` above 0 needs its `behavior_importance` (a TIS cap or an
-    IcePop band); the constructor raises ValueError without it.
+    IcePop band); the constructor raises ValueError without it. With
+    `require_initial_sync`, the first call pushes the trainer's weights whatever
+    version the engines say they serve: engines launched from another
+    checkpoint than the trainer's (a converted release, a stale directory)
+    serve weights no version of the run names.
     """
 
     def __init__(self, source: SessionSource, weights: Publisher, objective: GRPOObjective, *,
                  width: int, rows: int, ahead: int = 1, max_lag: int = 1, sync_every: int = 1,
-                 max_attempts: int = 3):
+                 max_attempts: int = 3, require_initial_sync: bool = False):
         for name, value, least in (("width", width, 2), ("rows", rows, 1), ("ahead", ahead, 0),
                                    ("sync_every", sync_every, 1), ("max_lag", max_lag, 0),
                                    ("max_attempts", max_attempts, 1)):
@@ -451,6 +469,7 @@ class Asynchronous:
         self.source, self.weights, self.objective = source, weights, objective
         self.width, self._rows = width, rows
         self.ahead, self.lag, self.sync_every, self.max_attempts = ahead, max_lag, sync_every, max_attempts
+        self._unsynced = require_initial_sync
         self._lock = threading.Lock()
         self._registered: deque[_Entry] = deque()
         self._serial = 0
@@ -507,12 +526,18 @@ class Asynchronous:
         self._key = functools.reduce(jax.random.fold_in, (*words, partition.index), jax.random.key(0))
         self._submissions = 0
         updates, served = snapshot.updates, self.weights.version
-        if served >= 0 and 0 <= updates - served < self.sync_every:
+        if not self._unsynced and served >= 0 and 0 <= updates - served < self.sync_every:
             return
         self.weights.load(snapshot.variables, updates)
         if self.weights.version != updates:
             raise RuntimeError(f"the weights pushed at update {updates} did not take: the engines still "
                                f"serve version {self.weights.version}")
+        self._unsynced = False
+
+    def after_rollout(self) -> None:
+        """Tell the publisher a call's rollouts are admitted, where it listens (`_AfterRollout`)."""
+        if isinstance(self.weights, _AfterRollout):
+            self.weights.after_rollout()
 
     def entries(self, batch: Batch, tasks_of: Callable[[Batch], Sequence[Task]]) -> list[_Entry]:
         with self._lock:
@@ -650,6 +675,34 @@ def scored_rows(objective: GRPOObjective, variables: Variables, packed: Mapping[
     return scored
 
 
+def scored_rows_with_oprd(objective: GRPOObjective, variables: Variables, teacher_variables: Variables,
+                          packed: Mapping[str, np.ndarray], progress: Progress, *, subtree: str | None = None,
+                          chunk_rows: int | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`scored_rows` beside on-policy reverse distillation's columns (`GRPOObjective.proximal_and_oprd`):
+    this process's packed rows' proximal log-probabilities, each trained token's student top ids
+    (`DISTILLED_SUPPORT_KEY`) and the frozen teacher's log-probabilities over them (`TEACHER_LOG_PROBS_KEY`),
+    from one student forward and one teacher forward, `chunk_rows` rows at a time where given
+    (`_by_chunk`)."""
+    held = variables if subtree is None else part(variables, subtree)
+    teacher = teacher_variables if subtree is None else part(teacher_variables, subtree)
+    mesh = mesh_of(held)
+    rescore = objective.program(
+        ("packed log probs with oprd", objective.oprd_top_k, objective.oprd_chunk_tokens,
+         objective.oprd_teacher_passes),
+        lambda student, frozen, rows, at: objective.proximal_and_oprd(student, frozen, rows, progress=at))
+
+    def score(rows: Mapping[str, np.ndarray]) -> tuple[np.ndarray, ...]:
+        placed = rows if mesh is None else shard_batch(mesh, dict(rows))
+        scored, top_ids, teacher_log_probs = rescore(held, teacher, placed, progress)
+        scored = local_rows(scored)
+        return (scored.astype(at_least_fp32(scored.dtype)) * rows[RESPONSE_MASK_KEY],
+                np.asarray(local_rows(top_ids), np.int32),
+                np.asarray(local_rows(teacher_log_probs), np.float32))
+
+    scored, top_ids, teacher_log_probs = _by_chunk(score, packed, chunk_rows, mesh)
+    return scored, top_ids, teacher_log_probs
+
+
 def _within[T](mesh, phase: str, operation: Callable[[], T]) -> T:
     """`operation`, agreed across the processes of `mesh` (`dew._coordination.agreed`); a process
     without one runs it alone."""
@@ -668,16 +721,6 @@ def _rollout_actor[L, E](objective: Scorer | Objective[L, E]) -> tuple[GRPOObjec
     return None, None
 
 
-def _routing_entries(actor: GRPOObjective | None) -> tuple[int, ...] | None:
-    """The stack layer each entry of `actor`'s policy's routing record runs (`RolloutScheduler._routing`),
-    where its model states them (`RoutingEntries`); None for no actor or another model, whose records the
-    trainer reads as its engine recorded them."""
-    from dew.nn.protocols import RoutingEntries
-
-    model = None if actor is None else actor.model
-    return model.routing_entries() if isinstance(model, RoutingEntries) else None
-
-
 @runtime_checkable
 class Scorer(Protocol):
     """The objective a rollout's packed rows train (`RolloutScheduler.scorer`): whether its model computes a
@@ -693,19 +736,20 @@ def _objective_shares[L, E](objective: Scorer | Objective[L, E], fallback: bool)
 
 def reads_reference[L, E](objective: Scorer | Objective[L, E]) -> bool:
     """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
-    holds: a reward that pays its reward-side reference penalty where it states one
-    (`GRPOObjective.reward_kl`, including a `PPOObjective`'s actor, row 17805)."""
+    holds. The reward penalty and the teacher for on-policy distillation both read it,
+    including when the actor is part of a PPO objective."""
     actor, _ = _rollout_actor(objective)
-    return actor is not None and actor.reward_kl > 0
+    return actor is not None and (actor.reward_kl > 0 or actor.distills_at(0))
 
 
 def _rescores(objective: Scorer) -> bool:
     """Whether a collection's rows are rescored for the objective they train, one policy every factory
     reads: at the step's weights where a policy actor reads its ratio at another `sampling_temperature`
     than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights give a ratio of 1
-    (GRPO and PPO alike, row 17805)."""
+    (GRPO and PPO alike), or where it distills its reference on its own top ids, which the
+    rescoring scores beside it (`GRPOObjective.oprd_top_k`, `scored_rows_with_oprd`)."""
     actor, _ = _rollout_actor(objective)
-    return actor is not None and actor.sampling_temperature != 1.0
+    return actor is not None and (actor.sampling_temperature != 1.0 or actor.distills_at(0))
 
 
 class RolloutScheduler:
@@ -739,7 +783,12 @@ class RolloutScheduler:
     - `rescore_chunk` is the rows of this process's a call scores at a time wherever it scores its packed
       rows: the proximal rescoring and the reward's reference penalty, the last chunk filled to one shape;
       over a mesh a chunk splits over the process's devices as a batch does, whole rows on each
-      (`_by_chunk`). None scores the rows at once.
+      (`_by_chunk`). None scores the rows at once. Where the step's objective distills its reference on
+      its own top ids (`GRPOObjective.oprd_lambda` and `oprd_top_k`), the teacher's scores ride the same
+      chunks (`scored_rows_with_oprd`).
+    - `on_group_complete(task, sessions, passes)` is called with each group's admitted sessions, and the
+      count of a looped model's passes they were drawn at (None where none), as the group completes,
+      before a varied or uniform group is told apart: a run's own record of what it drew.
 
     `metrics` holds the latest call's numbers, which the trainer logs as
     `rollout/<name>`.
@@ -759,7 +808,8 @@ class RolloutScheduler:
                  log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                  overlong: tuple[int, int] | None = None, generation_batches: int = 1,
                  scorer: Scorer | None = None, estimates_advantages: bool = True,
-                 rescore_chunk: int | None = None):
+                 rescore_chunk: int | None = None,
+                 on_group_complete: Callable[[Task, Sequence[Session], int | None], None] | None = None):
         for name, value, least in (("groups", groups, 2), ("oversample", oversample, 0),
                                    ("generation_batches", generation_batches, 1)):
             if type(value) is not int or value < least:
@@ -791,9 +841,10 @@ class RolloutScheduler:
         self.scorer = scorer
         self.estimates_advantages = estimates_advantages
         self.rescore_chunk = rescore_chunk
+        self.on_group_complete = on_group_complete
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
-        self._routing: tuple[int, ...] | None = None
+        self._routing: RoutingEntries | None = None
         """The stack layer each entry of the routing record of the policy the call trains runs
         (`dew.nn.protocols.RoutingEntries`), each admitted rollout's records read so (`_settle`); None where
         its model states none."""
@@ -1036,12 +1087,14 @@ class RolloutScheduler:
         if rollout.status is Status.TRUNCATED and rollout.reward is None and self.truncation == "score":
             self._replace(group, sample, "unscored", tally)
             return
-        oldest = min((call.version for call in rollout.calls), default=sample.submitted)
-        if updates - oldest > self.acquisition.lag:
+        versions = [call.version for call in rollout.calls]
+        # Drawn too long ago, or by weights newer than the step's own (engines a resume left ahead of it).
+        if (updates - min(versions, default=sample.submitted) > self.acquisition.lag
+                or max(versions, default=sample.submitted) > updates):
             self._replace(group, sample, "stale", tally)
             return
         # Its routing records read as the policy replays them before its group plans its rows (row 19904).
-        entered = rollout if self._routing is None else per_entry_routing(rollout, self._routing)
+        entered = rollout if self._routing is None else per_entry_routing(rollout, self._routing, entry.passes)
         group.done.append(dataclasses.replace(entered, task=group.task.id, group=group.label,
                                               sample=sample.index, attempt=sample.attempt))
         # The future is done; its callback may still be on the resolving thread.
@@ -1071,6 +1124,8 @@ class RolloutScheduler:
                 f"one group of task {group.task.id} needs {alone} rows of {width} ids, "
                 f"more than rows={rows}; size rows for sessions whose calls split into chains"
             )
+        if self.on_group_complete is not None:
+            self.on_group_complete(group.task, tuple(group.done), entry.passes)
         if self.varied and not varies(group.done, truncation=self.truncation, credit=self.credit,
                                       overlong=self.overlong):
             tally.uniform += 1
@@ -1176,11 +1231,12 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         actor, subtree = _rollout_actor(objective)
-        self._routing = _routing_entries(actor)
+        model = None if actor is None else actor.model
+        self._routing = model if isinstance(model, RoutingEntries) else None
         share = _objective_shares(objective, self.share)
-        # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
-        # reads to copy the reference onto the devices the call samples on (`reads_reference`).
-        penalized = reads_reference(objective)
+        # Only the reward penalty changes advantages. The teacher also reads the reference
+        # while scoring, without changing rewards.
+        penalized = actor is not None and actor.reward_kl > 0
         mesh = mesh_of(state.variables)
         partition = DataPartition() if mesh is None else DataPartition.of(mesh)
         snapshot = Snapshot(state.variables, int(state.step), int(state.updates), key, self._branch,
@@ -1192,6 +1248,7 @@ class RolloutScheduler:
         acquiring = self.acquisition.acquires(partition)
         rollouts, latencies, groups, tally, waited, drawn = self._admitted(
             mesh, entries, snapshot, partition, acquiring, further, share=share)
+        self.acquisition.after_rollout()
         sampling = partition.reader == 0
         mine = rollouts if sampling else []
         # Estimate advantages once: skip during pack when `_penalized` or an outer estimator (PPO GAE)
@@ -1212,9 +1269,7 @@ class RolloutScheduler:
             raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
                             f"{type(objective).__name__}")
         if rescores and actor is not None:
-            # At the updates the step's loss reads its policy at (`Objective.progress`).
-            packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
-                                                    subtree=subtree, chunk_rows=self.rescore_chunk)
+            packed.update(self._rescored(state, actor, packed, subtree))
         else:
             packed = _within(mesh, "rollout packing", lambda: (
                 {**packed, OLD_LOG_PROBS_KEY: sampled_values(
@@ -1239,6 +1294,24 @@ class RolloutScheduler:
             if self.log is not None:
                 self.log(record)
         return packed
+
+    def _rescored(self, state: TrainState, actor: GRPOObjective, packed: Mapping[str, np.ndarray],
+                  subtree: str | None) -> dict[str, np.ndarray]:
+        """The packed rows' proximal column under the step's weights, at the updates its loss reads its
+        policy at (`Objective.progress`), `rescore_chunk` rows at a time; where the step distills its
+        reference on its own top ids (`GRPOObjective.distills_at`), the reverse distillation's columns
+        beside it, the frozen reference's scores over the student's top ids (`scored_rows_with_oprd`)."""
+        progress = Progress(state.updates)
+        if not actor.distills_at(int(state.updates)):
+            return {OLD_LOG_PROBS_KEY: scored_rows(actor, state.variables, packed, progress, subtree=subtree,
+                                                   chunk_rows=self.rescore_chunk)}
+        if state.ema is None:
+            raise ValueError("reverse distillation requires the frozen starting policy in the train state")
+        teacher = state.averaged
+        scored, top_ids, teacher_log_probs = scored_rows_with_oprd(
+            actor, state.variables, teacher, packed, progress, subtree=subtree, chunk_rows=self.rescore_chunk)
+        return {OLD_LOG_PROBS_KEY: scored, DISTILLED_SUPPORT_KEY: top_ids,
+                TEACHER_LOG_PROBS_KEY: teacher_log_probs}
 
     def _admitted(self, mesh, entries: Sequence[_Entry], snapshot: Snapshot, partition: DataPartition,
                   acquiring: bool, further: Callable[[], Batch | None] | None, *, share: bool

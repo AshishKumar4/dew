@@ -92,26 +92,39 @@ def declared_dtype(config: Mapping[str, object], tensors: Mapping[str, Stored]) 
                      "names (`dew.registry.DtypeName`) in the checkpoint")
 
 
+def preserved_fp32_path(path: tuple[str, ...]) -> bool:
+    """Whether floating storage at `path` (collection first) must stay at least fp32: constants,
+    head bias, LoopRes+ read/memory scopes (`pass_rules.read_scope`), per-pass router deltas, and
+    recurrent decay/dt parameters (`A_log`, `dt_bias`)."""
+    from dew.nn.pass_rules import read_scope
+
+    return bool(path) and (path[0] == "constants" or (
+        path[0] in ("params", FROZEN) and (
+            any(read_scope(scope) for scope in path[1:-1])
+            or path[-1] in ("head_bias", "pass_delta", "router_pass_delta", "A_log", "dt_bias"))))
+
+
 def checkpoint_dtype(stored: np.dtype, param_dtype: DTypeLike = "float32", *,
                      path: tuple[str, ...] = ()) -> np.dtype:
     """Floating payloads use parameter storage, or under `AUTO` keep the dtype
-    each was stored in; integer and boolean state keeps its dtype. Constants
-    stay fp32, and a head's bias is held at fp32 at least: never narrower,
-    and float64 under float64 storage, as a float64 twin's gradient of it is
-    (`dew.interop.verify.gradients_mapped`). A lightning indexer's head weights
-    (`weights_proj`) stay fp32 where the storage is fp16, as V3.2's, A.X-K2's
-    and V4's references keep them in a float16 load (`_keep_in_fp32_modules`,
-    which transformers honours at float16 alone, modeling_utils.py:3826-3830)."""
+    each was stored in; integer and boolean state keeps its dtype. Constants,
+    LoopRes+ auxiliary parameters, per-pass router deltas, recurrent `A_log`/`dt_bias`,
+    and a head's bias stay at fp32 at least: never narrower, and float64 under float64
+    storage, as a float64 twin's gradient of it is (`dew.interop.verify.gradients_mapped`).
+    A lightning indexer's head weights (`weights_proj`) stay fp32 where the storage is
+    fp16, as V3.2's, A.X-K2's and V4's references keep them in a float16 load
+    (`_keep_in_fp32_modules`, which transformers honours at float16 alone,
+    modeling_utils.py:3826-3830)."""
     if path and path[0] == 'constants':
         param_dtype = 'float32'
-    biased = bool(path) and path[0] == 'params' and path[-1] == 'head_bias'
+    preserved = preserved_fp32_path(path)
     if str(param_dtype) == AUTO:
         floating = jnp.issubdtype(stored, jnp.floating)
-        return np.promote_types(stored, np.float32) if biased and floating else stored
+        return np.promote_types(stored, np.float32) if preserved and floating else stored
     dtype = resolve_dtype(param_dtype)
     if dtype is None or not jnp.issubdtype(dtype, jnp.floating):
         raise ValueError(f"param_dtype {param_dtype!r} must name floating parameter storage")
-    if biased:
+    if preserved:
         dtype = np.promote_types(dtype, np.float32)
     if np.dtype(dtype) == np.float16 and path and path[0] == 'params' and tuple(path[-2:]) == (
             'weights_proj', 'kernel'):

@@ -55,6 +55,7 @@ from dew.data.forked_rows import ForkedRows, token_keys, windows_needed
 from dew.inference.rollouts import Draw, Routing, routing_rows
 from dew.layout import Coordinates, Forks, coordinates
 from dew.nn.inputs import aligned_local_chunks, local_rows
+from dew.nn.protocols import RoutingEntries
 from dew.objectives.base import joined_moments
 from dew.rl import group_advantage, rloo_advantage
 
@@ -572,12 +573,17 @@ def _comparisons(sessions: Sequence[Session], truncation: str, credit: str,
 
 
 def varies(sessions: Sequence[Session], *, truncation: str = "mask", credit: str = "session",
-           overlong: tuple[int, int] | None = None) -> bool:
-    """Whether some comparison among `sessions` holds two trained members whose returns differ, the
-    returns `advantages` compares: a group of which none does gives every member a zero advantage
-    (DAPO's dynamic sampling, `RolloutScheduler.varied`)."""
+           overlong: tuple[int, int] | None = None, min_spread: float = 0.0) -> bool:
+    """Whether some comparison among `sessions` holds two trained members whose returns differ by more than
+    `min_spread`, the returns `advantages` compares: a group of which none does gives every member a zero
+    advantage (DAPO's dynamic sampling, `RolloutScheduler.varied`), as one whose returns differ by a float
+    reward's rounding alone (a sum of components in another order) does, which normalizing by its spread
+    would inflate to whole advantages."""
     ahead, compared = _comparisons(sessions, truncation, credit, overlong, None)
-    return any(len({ahead[index][turn] for index, turn in members}) > 1 for members in compared.values())
+    # Compare the same fp32 returns the estimator consumes (_compared).
+    # Absolute thresholds alone discard genuine variation at small reward scales.
+    returns = ([np.float32(ahead[index][turn]) for index, turn in members] for members in compared.values())
+    return any(float(max(values)) - float(min(values)) > min_spread for values in returns if values)
 
 
 def _compared(sessions: Sequence[Session], estimator: str, truncation: str, credit: str,
@@ -815,7 +821,7 @@ def planned_rows(plans: Sequence[Planned], width: int) -> int:
     return windows_needed(lengths, width, keys=[key for plan in shared for key in plan.keys(layout)])
 
 
-def per_entry_routing(session: Session, physical: Sequence[int]) -> Session:
+def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | None) -> Session:
     """`session` with each call's routing record (`Draw.routed_experts`, each site's where it is keyed) an
     entry each time a layer of the policy runs, `physical` the stack layer each runs
     (`dew.nn.protocols.RoutingEntries`): a record of one entry a stack layer (an engine's that replays a
@@ -825,7 +831,23 @@ def per_entry_routing(session: Session, physical: Sequence[int]) -> Session:
     records of two forms disagree on (row 19904)."""
     from dew.nn.backbones.looping import per_entry
 
+    physical = decoder.routing_entries()
+    if physical is None:
+        return session
+    served = physical if passes is None else decoder.routing_entries(passes)
+    # A compact record holds only active visits. Match them by layer and
+    # occurrence so each loop block and early-exit coda keeps its own indices.
+    # The inactive visits occupy the layer's first slot, which always exists.
+    places = None
+    if served is not None and len(served) < len(physical):
+        visits: dict[int, list[int]] = {}
+        for index, layer in reversed(list(enumerate(served))):
+            visits.setdefault(layer, []).append(index)
+        places = [visits[layer].pop() if visits[layer] else layer for layer in physical]
+
     def read(record: np.ndarray) -> np.ndarray:
+        if places is not None and served is not None and record.shape[-2] == len(served):
+            return record[..., places, :]
         return per_entry(np.asarray(record), physical)
 
     def entered(call: Call) -> Call:

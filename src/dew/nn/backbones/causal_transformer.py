@@ -1892,6 +1892,14 @@ class CausalTransformer(LinearProducts):
         threads a kv_store through its layers."""
         return any(spec.provider is not None for spec in self.specs)
 
+    @nn.nowrap
+    def routing_visits(self, steps: int | None = None) -> int:
+        """The entries a routing replay's record (`routed_experts`) holds a token: one each time a layer runs
+        (`looping.routed_layers`), the stack's for its first pass, then each later pass's block and each early
+        exit's coda; its loop run at `steps` passes where given (an engine's stated pass count sizing the
+        record it returns), at the loop's own where None."""
+        return len(self.routing_entries(steps))
+
     def _layer_inputs(self, tokens, x, routed_experts, routed) -> LayerInputs | None:
         """The per-layer signal and routing replay the stack slices by layer."""
         embeddings = self.per_layer_inputs(tokens, x) if self.per_layer_input_dim else None
@@ -1926,10 +1934,15 @@ class CausalTransformer(LinearProducts):
                            routed=coverage, depth=depth)
 
     @nn.nowrap
-    def routing_entries(self) -> tuple[int, ...]:
-        """The stack layer each entry of a routing record runs (`looping.routed_physical`): an entry each
-        time a layer runs, a looped stack's later passes' blocks after its own layers."""
-        return routed_physical(self.loop, self.num_layers)
+    def routing_entries(self, steps: int | None = None) -> tuple[int, ...]:
+        """The layer of each routing record entry, at the pass count an engine served."""
+        loop = self.loop
+        if steps is not None:
+            if type(steps) is not int or not 1 <= steps <= (loop.steps if loop else 1):
+                raise ValueError(f"the routing record names {steps} passes outside the decoder's schedule")
+            if loop is not None:
+                loop = dataclasses.replace(loop, steps=steps)
+        return routed_physical(loop, self.num_layers)
 
     def per_layer_inputs(self, tokens, inputs_embeds):
         """Every layer's input signal `[B, S, L, P]` (Gemma 3n/4 PLE; `embeddings.per_layer_inputs`)."""
