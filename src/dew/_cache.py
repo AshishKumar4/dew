@@ -791,9 +791,12 @@ traces, and reports its routes, again."""
 class Collecting(NamedTuple):
     """How a context collects (`collecting`): the attribute of its collection holding the list a held trace
     keeps and collects again wherever it is taken (None: the collection itself, `_listed`), its entries data
-    alone, no value of the trace that made them."""
+    alone, no value of the trace that made them; and the fresh collection a trace collecting apart holds in
+    place of one (`apart`: an empty one of its type, or one keeping what the collection states beside its
+    list, a planner's target)."""
 
     attribute: str | None
+    apart: Callable[..., object]
 
 
 COLLECTING: dict[Hashable, Collecting] = {}
@@ -808,11 +811,19 @@ COLLECTS = "collecting"
 """What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
 
 
-def collecting[Context: Hashable](context: Context, attribute: str | None = None) -> Context:
+def _fresh[Collection](held: Collection) -> Collection:
+    """An empty collection of `held`'s type: what a trace collecting apart holds in its place
+    (`collecting`)."""
+    return type(held)()
+
+
+def collecting[Context: Hashable, Collection](
+        context: Context, attribute: str | None = None, *,
+        apart: Callable[[Collection], Collection] = _fresh) -> Context:
     """`context`, a JAX user context of Dew's or a context variable a trace collects plain data into while it
-    holds a collection (its list the collection's `attribute`, or the collection itself; a fresh one of its
-    type collecting apart; None, nothing), registered (`COLLECTING`)."""
-    COLLECTING[context] = Collecting(attribute)
+    holds a collection (its list the collection's `attribute`, or the collection itself; `apart` of it
+    collecting apart, a fresh one of its type unless told; None, nothing), registered (`COLLECTING`)."""
+    COLLECTING[context] = Collecting(attribute, apart)
     return context
 
 
@@ -863,7 +874,8 @@ def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
     into the block around it only where its trace is taken (`collect_again`), its first time too."""
     found: list[tuple[Hashable, tuple]] = []
-    fresh = [(context, type(held)()) for context in _collectors() if (held := _held_by(context)) is not None]
+    fresh = [(context, COLLECTING[context].apart(held)) for context in _collectors()
+             if (held := _held_by(context)) is not None]
     with contextlib.ExitStack() as stack:
         for context, made in fresh:
             stack.enter_context(_holding(context, made))
@@ -1223,8 +1235,8 @@ def unheld_while[Variable: contextvars.ContextVar](variable: Variable) -> Variab
     marked span traced while it holds a value is held or taken from the held spans (`UNHELD`): a span held
     there would carry what the context made it trace into every later trace of the same key, the context set
     or not, a span enclosing one that reads it among them, whose key states only its own kind
-    (`dew.nn.in_backward`'s plan and gates, row 12980's review); or would skip what the context collects as a
-    trace makes it (a Rime planner's verdicts, `dew._rime.composites.planned`)."""
+    (`dew.nn.in_backward`'s plan and gates, row 12980's review). A context a trace collects into is held
+    apart instead (`collecting`: a Rime planner's verdicts, `dew._rime.composites.planned`)."""
     UNHELD.append(untraced(variable))
     return variable
 

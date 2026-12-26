@@ -2022,6 +2022,31 @@ def test_a_verdict_is_taken_again_only_where_the_facts_its_trace_read_answer_ali
     assert verdicts == [None] * 5 and log.traced == [False, True], (verdicts, log.traced)
 
 
+def test_a_marked_span_planned_again_is_taken_with_the_verdicts_its_trace_collected():
+    """A marked span whose trace makes a composite, traced within Rime's planner (`composites.planned`), is
+    held with the verdicts it collected (`_cache.collecting`): asked again for the same target it is taken,
+    never traced again, and its composite's verdict is collected there too; asked for another target it is
+    traced for that target's planner (`composites.planning_target`, a fact it read), held beside the first."""
+    from dew._rime import rows_dispatch
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import KernelGlue
+
+    def normalized(logits):
+        return rows_dispatch.rime_sinkhorn_fwd(logits, 4, 4, 1e-6)
+
+    span = derivatives.marked(KernelGlue(), normalized)
+    logits = jax.ShapeDtypeStruct((64, 4, 4), jnp.float32)
+    before, asked, held = set(derivatives._SPANS.held), [], []
+    for target in ("sm_90a", "sm_90a", "sm_80"):
+        with composites.planned(target) as verdicts:
+            jax.eval_shape(lambda value: span(value), logits)
+        asked.append(sorted(name for name, _ in verdicts))
+        held.append({key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before})
+    assert asked[0] and asked[0] == asked[1] == asked[2], asked
+    assert held[0] and held[1].keys() == held[0].keys() and len(held[2]) > len(held[0]), held
+    assert all(held[1][key] is entry for key, entry in held[0].items()), held
+
+
 def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
     """A launch a call builds anew, a closure over its statics (a GEMM's, an attention call's), is keyed by
     what it computes, its code and what it closes over (`composites.verdict_key`): a second call alike takes
