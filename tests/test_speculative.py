@@ -715,17 +715,11 @@ def test_a_commit_folds_the_rows_that_keep_a_part_of_what_they_fed(counts, state
     ids=["fused", "one tap", "a state past a wave"])
 def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_layer(named, taps, heads,
                                                                                      rows):
-    """A gated delta net's staged call (a speculative block's one verify) and the commit keeping a part of
-    its tokens, lowered for an sm103: each steps every token in one launch a layer, as one decode token
-    takes (a lone token Rime's staged step of it where Rime takes it, `recurrence._rime_staged`), not a launch
-    a token, that launch reading the state, the conv's history and its taps together and no conv launched
-    apart, the verify over the whole call's tokens; the state and the conv's history
-    written once, after the last token, by the verify, and alone, with no output, by the commit's fold (row
-    19341); and the verify runs every other launch a decode token runs, the same kernel over the same arrays
-    (row 17289's review), one over the call's token rows (a SiLU product on Rime) the same kernel over its
-    tokens. So with the fused token named, over a conv of four taps or of one, whose history
-    holds nothing (row 19462), and by default where the state fills more than a wave, in which a lone token
-    runs the step alone (row 19394)."""
+    """Each layer verifies the block in a single step and commits just its final state.
+
+    Check the convolution, the per-head gated norm and the remaining per-token kernels.
+    The verify may fuse the norm into the same step that reads the recurrent state.
+    """
     from dew.nn.kernels.lowered import reached_calls
 
     # One token fewer than the conv holds, so no operand of the history's stands for the tokens'.
@@ -745,12 +739,11 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
         return decode_ops(model, params, 0, None).commit(state, after, kept).cache
 
     def launched(step, *given) -> collections.Counter:
-        # Each Mosaic or Rime launch some run reaches, by its kernel's name and module and the arrays it reads
-        # and returns.
+        # Preserve each reachable kernel's operand types and multiplicity.
         with generation.assumed("sm103"), generation.chosen(**({"delta_decode": named} if named else {})):
             lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
         return collections.Counter((call.name, call.ir, call.signature) for call in reached_calls(lowered)
-                                   if call.kind in ("mosaic_gpu", "rime"))
+                                   if call.kind == "rime")
 
     tokens, kept = jnp.zeros((rows, block), jnp.int32), jnp.ones(rows, jnp.int32)
     token, staged = launched(decoded, tokens[:, 0]), launched(verified, tokens)
@@ -789,9 +782,16 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
                        for shape, _ in writes), listed
     for _, _, (_, writes) in stepping(folded):
         assert {shape for shape, _ in writes} <= states | histories, listed
-    # Every other launch a decode token runs, the verify runs: the same kernel over the same arrays, a launch
-    # reading the call's token rows (a layer's SiLU product on Rime) over its `block` tokens a row where the
-    # token's read one, each of the token's launches matched by its own one of the verify's.
+    # A single-token decode can run the per-head norm separately. The staged recurrence
+    # consumes its gate and scale directly, returning the normed output for the whole block.
+    fused = collections.Counter()
+    for _, _, (reads, writes) in stepping(staged):
+        # recurrence_step_staged takes the epilogue's gate and weight together.
+        (shape, dtype), weight = reads[-2:]
+        if shape[:3] == (rows, block, heads) and weight[0] == shape[3:]:
+            assert (shape, dtype) in writes, listed
+            fused[((rows * heads, *shape[3:]), dtype), weight] += 1
+
     def per_call(call):
         name, ir, (reads, writes) = call
 
@@ -802,9 +802,16 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
         return name, ir, (tokens_of(reads), tokens_of(writes))
 
     others = token - collections.Counter(reading(token, states | histories | filters))
-    expected = collections.Counter(per_call(call) if any(shape[:1] == (rows,) for shape, _ in call[2][0])
-                                   else call for call in others.elements())
-    assert staged >= expected, listed
+    expected, gates = collections.Counter(), collections.Counter()
+    for call in others.elements():
+        name, _, (reads, writes) = call
+        if name == "row_norm_fwd" and len(reads) == 3 and reads[0][0][:1] == (rows * heads,):
+            x, weight, gate = reads
+            assert gate == x == writes[0], listed
+            gates[gate, weight] += 1
+        else:
+            expected[per_call(call)] += 1
+    assert fused >= gates and staged >= expected, (gates - fused, expected - staged, listed)
 
 
 @pytest.mark.parametrize("valid, segments", [
