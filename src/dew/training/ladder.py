@@ -8,11 +8,14 @@ import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol
 
+import jax
+import jax.numpy as jnp
 from flax import linen as nn
 
 from dew._records import JSON
+from dew.distributed.placement import placed_bytes
 from dew.nn.backbones.layer_names import group_layers
-from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
+from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
 from dew.training.live_buffers import Fused
@@ -244,6 +247,23 @@ def released(probes: Sequence, live: Mapping[tuple[str, int], LiveSet], rung: st
                      else sum(size for size, op, _, _ in held.made if COPIES_SCOPE in op))
             found.append((freed, -probe.headroom))
     return found
+
+
+def bank_released(candidate) -> int:
+    """What releasing `candidate`'s narrow copies frees beside its batch's preparation (`FitSearch.banked`):
+    the copies' own bytes, less what a looped block's gathered copy, cast with them to their dtype, grows by
+    back at its masters' dtype (none where it grows by more): no copies, none."""
+    compute = dict(candidate.prepared.compute or {}) if candidate.copies else {}
+    gathered = compute.pop(GATHERED_COPY, None)
+    masters = [leaf.dtype for leaf in jax.tree.leaves(candidate.prepared.variables.get("params", {}))
+               if jnp.issubdtype(leaf.dtype, jnp.floating)]
+    master = max(masters, key=lambda dtype: dtype.itemsize, default=None)
+    widened = None if gathered is None or master is None else jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, master, sharding=leaf.sharding)
+        if leaf.dtype.itemsize < master.itemsize else leaf, gathered)
+    growth = 0 if widened is None else placed_bytes(widened, memory="device") - placed_bytes(gathered,
+                                                                                            memory="device")
+    return max(0, placed_bytes(compute, memory="device") - growth)
 
 
 def placed(start: Rung, rungs: Sequence[Rung], copies: bool = True, *, released: bool = True

@@ -31,12 +31,12 @@ from dew._devices import device_memory, is_gpu
 from dew._records import JSON
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import Layout, device_bytes, parameter_axes, placed_bytes
+from dew.distributed.placement import Layout, device_bytes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
 from dew.nn.kernels.templates import assembled, compiling, refusals
-from dew.nn.protocols import GATHERED_COPY, Looped
+from dew.nn.protocols import Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
@@ -58,7 +58,8 @@ from dew.training.candidate import (
 )
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.ladder import Ask, Ladder, Parted, Rung, Tiled, placed, predicted_short, priced, released
+from dew.training.ladder import (Ask, Ladder, Parted, Rung, Tiled, bank_released, placed, predicted_short,
+                                priced, released)
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
@@ -1137,10 +1138,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 # Its preparation's miss, judged by its own memory, admission and room (none where refused).
                 judged = None if self.prepare is None else self.prepare.executable
                 fit, self.prepare, admitted, headroom = False, None, prep_admitted, prep_room
-                # Its copies' own bytes, beside which a looped block's gathered copy stays whatever it reads.
-                bank = {name: tree for name, tree in (candidate.prepared.compute or {}).items()
-                        if name != GATHERED_COPY and candidate.copies}
-                self.banked[(self.rung(), split)] = placed_bytes(bank, memory="device")
+                self.banked[(self.rung(), split)] = bank_released(candidate)
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
             self.commit, (committed, commit_room, _) = self._companion(
