@@ -496,7 +496,7 @@ def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_poli
 
     # A two-pass draw from an engine whose six-pass allocation has
     # fourteen slots. Inactive slots must not supply expert decisions.
-    wide = np.full((forwarded, 14, 2), -1, np.int32)
+    wide = np.zeros((forwarded, 14, 2), np.int32)
     wide[:, :4] = stack
     wide[:, 4:6] = 3
     scheduler = RolloutScheduler(Synchronous(Routed(wide, wide)), groups=2, scorer=objective)

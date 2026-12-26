@@ -992,7 +992,7 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
         sampled = scheduler(state, first, jax.random.key(0), objective=objective)
         np.testing.assert_array_equal(sampled[LOOP_PASSES], np.full(2, 2))
         assert source.submitted == [("0", 2)]
-        assert all((engine.state["passes"], engine.state["version"]) == (2, 0) for engine in fleet)
+        assert all(engine.state["passes"] == 2 for engine in fleet)
         scheduler.draws_passes(None)
         full = scheduler(state, second, jax.random.key(1), objective=objective)
         assert LOOP_PASSES not in full
@@ -1006,7 +1006,7 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
             scheduler(state, third, jax.random.key(2), objective=phase(GRPOObjective(model, 15)))
         fixed = scheduler(state, third, jax.random.key(2), objective=phase(objective))
         assert LOOP_PASSES not in fixed
-        assert all(engine.state["passes"] == 2 for engine in fleet)
+        assert all((engine.state["passes"], engine.state["version"]) == (2, 0) for engine in fleet)
     finally:
         scheduler.close()
         server.close()
