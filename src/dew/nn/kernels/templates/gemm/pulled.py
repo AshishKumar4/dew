@@ -132,8 +132,9 @@ def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None)
         out_dtypes = [each.dtype for each in floating[1:]]
         outputs_attr = None
     else:
-        def traced_fn(d_op, packed_parts, *rest):
+        def _packed_hook(d_op, packed_parts, *rest):
             return hook(d_op, *packed_parts, *rest)
+        traced_fn = _packed_hook
         sides = [
             (typed[0], ("rows", "columns")),
             (tuple(typed[1:]), hooks.Parts(parts)),
