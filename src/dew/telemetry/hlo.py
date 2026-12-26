@@ -367,7 +367,7 @@ def custom_calls(module: NativeModule) -> Iterator[tuple[str, str, bytes]]:
         for instruction in computation.instructions():
             if instruction.opcode != custom:
                 continue
-            proto = decode(instruction.as_serialized_proto())
+            proto: Any = decode(instruction.as_serialized_proto())
             operands = instruction.operands()
             dtype = operands[0].shape.xla_element_type().name.lower() if operands else ""
             yield proto.custom_call_target, dtype, proto.backend_config
