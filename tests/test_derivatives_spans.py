@@ -265,3 +265,19 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs():
     assert (fourth, fifth) == ([2.0, 3.0, 7.0], [2.0, 3.0, 11.0])
     assert taken.keys() == made.keys() and len(made) == 3, (made, taken)
     assert sorted(taken[key] is entry for key, entry in made.items()) == [False, True, True], (made, taken)
+
+
+def test_a_trace_held_around_a_scanned_run_holds_where_its_caller_takes_it():
+    """A trace made around a decoder's scanned run (a server's step around its stack) reads the run's facts
+    inside it (`sharding.within_scanned_run`, `sharding.stored_names`), which the run sets itself: what it
+    holds (`_facts.recording`) holds again where its caller, inside no run, takes it (`_facts.still`), where
+    recorded with the run's own answers it was traced again at every call."""
+    from dew import _facts
+    from dew.nn import sharding
+
+    path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
+    with _facts.recording() as reads:
+        with sharding.scanned_run(("layers_4_6",), 4, 1):
+            assert sharding.within_scanned_run()
+            assert sharding.stored_path(path)[1].key == "layers_4"
+    assert _facts.still(reads), dict(reads)
