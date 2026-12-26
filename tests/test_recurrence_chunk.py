@@ -1042,6 +1042,61 @@ def test_a_forked_call_on_rimes_walks_is_as_exact_as_each_document_alone(hooks, 
                     "alone", seeds=8, truth_fn=truth)
 
 
+@pytest.mark.parametrize('kernel', ['xla', 'rime'])
+def test_a_call_in_lanes_leaves_what_each_of_its_documents_does_alone(kernel):
+    """Documents that each begin at a multiple of a chunk's tokens (`Chunk.lane`, a server's prompts in
+    lanes, the last lane's padding before its tokens), one of a lane and a half beside two of a lane and less,
+    and one of a whole row: the output, and the memory each leaves in the slot it stores it in
+    (`Chunk.leaves`), zero at a slot none does, on par from float64 with each document alone from the memory
+    it enters (check 1)."""
+    from generation_support import interprets
+
+    hooks, lane, lanes = HOOKS[4], recurrence.CHUNK_SIZE, 4
+    # Each row's documents, by the lane each begins at and its tokens.
+    documents = [(0, 0, 100), (0, 2, 30), (0, 3, 64), (1, 0, 4 * 64)]
+
+    def places(first: int, tokens: int) -> np.ndarray:
+        """A document's tokens' places in its row: its lanes' in turn, the last's at its end."""
+        whole = (tokens - 1) // lane * lane
+        return first * lane + np.r_[:whole, whole + lane - (tokens - whole):whole + lane]
+
+    def given(seed: int) -> tuple[Chunk]:
+        (operands,) = draw(hooks, packed=False, seed=seed, length=lanes * lane, value_width=16)
+        entering = 0.3 * np.random.default_rng([seed, 2]).standard_normal(
+            (ROWS, lanes, *operands.state.shape[1:]))
+        narrow = {name: getattr(operands, name).astype(jnp.bfloat16 if kernel == 'rime' else jnp.float32)
+                  for name in ('query', 'key', 'value')}
+        return (dataclasses.replace(operands, state=jnp.asarray(entering, jnp.float32), **narrow),)
+
+    def in_lanes(operands: Chunk):
+        loads, stores = np.zeros((2, ROWS, lanes), np.int32)
+        starts, valid = np.zeros((2, ROWS, lanes * lane), bool)
+        for row, first, tokens in documents:
+            at = np.count_nonzero(loads[row])
+            loads[row, at], stores[row, at] = first + 1, first + math.ceil(tokens / lane)
+            starts[row, first * lane], valid[row, places(first, tokens)] = True, True
+        out, left = chunk_on(kernel, hooks, dataclasses.replace(
+            operands, starts=jnp.asarray(starts), valid=jnp.asarray(valid), loads=jnp.asarray(loads),
+            stores=jnp.asarray(stores), held=lanes, leaves=True, lane=lane), chunk_size=lane)
+        return jnp.where(valid[..., None, None], out, 0).astype(jnp.float32), left
+
+    def alone(kernel: str, operands: Chunk):
+        out, left = jnp.zeros_like(operands.value), jnp.zeros_like(operands.state)
+        for row, first, tokens in documents:
+            at = places(first, tokens)
+            own, final = chunk_on(kernel, hooks, dataclasses.replace(operands, state=operands.state[
+                row:row + 1, first], **{name: getattr(operands, name)[row:row + 1, at] for name in (
+                    'query', 'key', 'value', 'log_decay', 'beta')}), chunk_size=lane)
+            out = out.at[row, at].set(own[0].astype(out.dtype))
+            left = left.at[row, first + math.ceil(tokens / lane) - 1].set(final[0].astype(left.dtype))
+        return out.astype(jnp.promote_types(out.dtype, jnp.float32)), left
+
+    with generation.assumed("sm90" if kernel == 'rime' and interprets() else None):
+        assert_as_exact(jax.jit(in_lanes), jax.jit(functools.partial(alone, kernel)), given,
+                        f"{kernel} documents in lanes against each alone", seeds=8,
+                        truth_fn=jax.jit(functools.partial(alone, 'xla')))
+
+
 @pytest.mark.check1_shards(seeds=8, per_task=8)
 @pytest.mark.parametrize('entries, by_firsts', [(False, False), (True, False), (False, True)],
                          ids=["slots alone", "entry writes", "by firsts alone"])

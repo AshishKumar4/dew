@@ -2396,6 +2396,9 @@ class AttentionMixer(MixerBase):
     mixed_step = True
     packed_cache = True
 
+    def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str]:
+        return frozenset()
+
     def fork_refusal(self) -> str | None:
         """Its short convolutions read each document's own inputs (`ShortConvSite`), where a fork's first
         tokens would read its parent's tail."""

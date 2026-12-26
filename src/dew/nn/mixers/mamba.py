@@ -423,7 +423,7 @@ class Mamba(nn.Module):
     def _scan(self, projected, *, starts, valid, held, sides=None, forked=None):
         """The selective scan of the convolved `[B, S, D]` inner channels, `projected` the channels, the step,
         B and C (`_projected`). Returns `[B, S, D]` before the gate and the state leaving it; a forked call's
-        documents from its table (`forked` its `(loads, stores, held)`, `held` its given states,
+        documents from its table (`forked` its `Walked`, `held` its given states,
         `recurrence_selective.selective_scan`). It reads no operand of a token's beside them (`sides`). Its
         step's pre-activation and bias go to the scan, which forms the step
         (`recurrence_selective.selective_scan`'s `dt_bias`); where tokens are padded (`valid`), the step
@@ -437,7 +437,8 @@ class Mamba(nn.Module):
         return recurrence_selective.selective_scan(
             xs, step, rate, B, C, jnp.asarray(self.D, wide), held, starts,
             portable=functools.partial(selective_scan, chunk_size=self.chunk_size), dt_bias=bias,
-            **({} if forked is None else dict(zip(("loads", "stores", "held"), forked, strict=True))))
+            **({} if forked is None else {'loads': forked.loads, 'stores': forked.stores,
+                                          'held': forked.held}))
 
     def _step(self, pre, valid):
         """The step from its pre-activation `pre` (`_projected`'s) and `dt_proj`'s bias, the scan's one form

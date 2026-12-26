@@ -176,9 +176,26 @@ FLOWS = {
         target="sm90"),
     "lanes drafted in groups, launched": Flow("wide depths", (LANES,), {"cache": PagedKV(
         page_size=16, pages=40, prefix_cache=True), **IN_LANES}, mesh="groups", target="sm90"),
-    # Rows whose recurrent state a prompt's later piece reads as its earlier one leaves it: none in lanes.
-    "recurrent, unlike, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
-                                        target="sm90"),
+    # Rows of a recurrent state, which each lane of a prompt hands the next, and the last its row; over pages,
+    # a later prompt going on in lanes from the state one before it left at a page's end, and its rows
+    # outgrowing them; and in each of two groups.
+    "lanes, recurrent, launched": Flow("hybrid bf16", (LANES,), {"cache": DenseKV(), **IN_LANES},
+                                       target="sm90"),
+    "lanes, recurrent, over pages, launched": Flow(
+        "hybrid bf16", (laned((110, 5)), laned((104, 5), (78, 5), (66, 5))), {"cache": PagedKV(
+            page_size=16, pages=10, prefix_cache=True, prefix_states=8), **IN_LANES}, hits=(0, 224),
+        preempts=True, target="sm90"),
+    # A convolution that reaches past the lane before: a prompt of three lanes that starts where another was,
+    # and two that go on from the state that one left at its first lane's end.
+    "lanes, recurrent, long convolution, launched": Flow(
+        "long hybrid", (laned((70, 5)), ((laned((130, 1))[0][0][::-1], 5), *laned((200, 5), (150, 5)))),
+        {"cache": PagedKV(page_size=16, pages=40, prefix_cache=True, prefix_states=8), "admission": None,
+         "capacity": 256}, hits=(0, 128), target="sm90"),
+    # The portable walk named for the recurrence.
+    "lanes, recurrent, portable, launched": Flow("hybrid bf16", (LANES[:3],), {
+        "cache": DenseKV(), **IN_LANES}, target="sm90", chosen={"gated_delta_rule": "xla"}),
+    "lanes, recurrent, in groups, launched": Flow("hybrid bf16", (LANES,), {"cache": unshared(
+        40, page_size=16), **IN_LANES}, mesh="groups", target="sm90"),
     # Pieces of fewer tokens than the heads over a key head, on the vector kernels an fp32 step takes.
     "short pieces, launched": Flow("wide fp32", (LAUNCHED[1:4],), {"cache": DenseKV(), "chunk": 2}, slots=2,
                                    target="sm90"),
@@ -283,11 +300,48 @@ def test_a_flow_of_requests_draws_what_each_draws_alone(name):
         assert server.rows.pages[0].states.host.slots > flow.options["cache"].host_pages
 
 
-def test_a_prompts_lanes_in_one_step_leave_its_drafter_what_a_piece_a_step_does():
-    """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths as a
-    piece of a lane a step leaves them, to a few units of the dtype they round in. A draw hardly hangs on the
-    one entry a depth makes of the state before a lane, so no flow sees that taken from anywhere else."""
-    flow, prompt = Flow("wide depths", (), target="sm90"), laned((120, 1))[0][0]
+def test_a_recurrence_hands_its_state_from_lane_to_lane_only_where_its_kernel_walks_them():
+    """A layer's prompts lie in lanes where the kernel that takes its pieces a row each returns what each
+    leaves in lanes too, whether the stack states the dtype it computes in or its weights do: not on a kernel
+    the caller names that does not, nor on the one an XLA run's accurate forms take."""
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import Numerics
+
+    served = flow_task("hybrid bf16")
+    stack, params = served.model, jax.tree.map(
+        lambda leaf: leaf.astype(jnp.bfloat16), served.variables["params"])
+    named = [generation.chosen(gated_delta_rule=kernel) for kernel in ("fla", "mosaic_gpu", "rime", "xla")]
+    with generation.assumed("sm90"):
+        for stated in (stack, stack.clone(dtype=None)):
+            assert stated.lane_states(params) == {"conv_state", "recurrent_state"}
+        left = []
+        for scope in (*named, generation.run_precision(Numerics(forms="accurate"))):
+            with scope:
+                left.append(bool(stack.lane_states(params)))
+    assert left == [False, False, True, True, False]
+
+
+def test_a_server_whose_recurrence_names_a_kernel_that_walks_no_lanes_serves_on_it():
+    """A server that lays its prompts in lanes pads them, a row each, where its caller names fla's kernels for
+    the recurrence, which run a call's documents apart: it draws what they draw of each alone."""
+    from generation_support import rime_routes
+
+    from dew.nn.kernels import generation
+
+    flow = Flow("hybrid bf16", (LAUNCHED[1:4],), {"cache": DenseKV(), **IN_LANES}, slots=2)
+    with rime_routes("sm90"):
+        assert flow.opened().sizes.lane is not None
+        with generation.chosen(gated_delta_rule="fla"):
+            assert assert_flows(flow).sizes.lane is None
+
+
+@pytest.mark.parametrize("kind, state", [("wide depths", "mtp"), ("hybrid bf16", "recurrent_state")])
+def test_a_prompts_lanes_in_one_step_leave_what_a_piece_a_step_does(kind, state):
+    """A prompt of two lanes, both in one step, leaves the pages of its layers and its prediction depths, and
+    its row's recurrent memory and conv history, as a piece of a lane a step leaves them, to a few units of
+    the dtype they round in. A draw hardly hangs on the one entry a depth makes of the state before a lane, so
+    no flow sees that taken from anywhere else."""
+    flow, prompt = Flow(kind, (), target="sm90"), laned((120, 1))[0][0]
     left = []
     with kernels_of(flow.target):
         for steps, options in ((1, IN_LANES), (2, {"admission": 1, "capacity": 128, "chunk": 64})):
@@ -300,7 +354,7 @@ def test_a_prompts_lanes_in_one_step_leave_its_drafter_what_a_piece_a_step_does(
             left.append({jax.tree_util.keystr(path): np.asarray(leaf.astype(jnp.float32))
                          for path, leaf in jax.tree_util.tree_leaves_with_path(server.cache)})
     lanes, pieces = left
-    assert lanes.keys() == pieces.keys() and any("mtp" in name for name in lanes)
+    assert lanes.keys() == pieces.keys() and any(state in name for name in lanes)
     for name, held in pieces.items():
         width = held.shape[-1] if held.ndim > 1 else 1
         assert_rows_near(lanes[name].reshape(-1, width), held.reshape(-1, width), name, scaled=2 ** -5)

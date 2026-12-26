@@ -75,6 +75,7 @@ from dew.nn.kv_cache import (
     staged,
     with_rounding_keys,
 )
+from dew.nn.lanes import Lanes
 from dew.nn.moe import inference_exchanges
 from dew.nn.paged_entries import GroupedRows, grouped
 from dew.nn.progress import END, Progress, progressed
@@ -1042,6 +1043,7 @@ def _mixed_forward(model: nn.Module, params: Variables, pad_id: int, placement: 
     admitted = Admitted(slots=admission.slots, cursors=admission.cursors,
                         tables=admission.tables if isinstance(placement, Paged) else None,
                         continuing=placement.continuing, fed=fed, groups=placement.groups,
+                        laned=admission.places is not None,
                         keys=rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng)))
     layout = AdmittedRows(admitted, rows, prompts.shape[1])
     flat = layout.joined(jnp.where(live, tokens, pad_id), jnp.where(valid, prompts, pad_id))
@@ -1092,10 +1094,8 @@ class _Lanes(NamedTuple):
     @classmethod
     def of(cls, slots: jax.Array, group: int, groups: int) -> _Lanes:
         """Those of an admission of pieces at `slots`, over `groups` groups of `group` rows each."""
-        each, none = grouped(slots, 0, groups), jnp.zeros((groups, 1), bool)
-        follows = (each[:, 1:] == each[:, :-1]) & (each[:, 1:] < group)
-        last = jnp.where(jnp.concatenate([follows, none], axis=1), group, each)
-        return cls(jnp.concatenate([none, follows], axis=1).reshape(-1), last.reshape(-1), groups)
+        lanes = Lanes.of(slots, group, groups)
+        return cls(lanes.follows.reshape(-1), jnp.where(lanes.last.reshape(-1), slots, group), groups)
 
     def chained(self, left: jax.Array, held: jax.Array) -> jax.Array:
         """What stands before each piece: what the one before it `left` where it follows that, else what its

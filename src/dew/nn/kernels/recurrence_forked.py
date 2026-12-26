@@ -205,9 +205,9 @@ def most_segments(h, added: bool, turned: bool):
     return None if forked is None else Forked.most_segments(forked[0])
 
 
-def forked_replay(replay, operands, given, forked, held: int):
+def forked_replay(replay, operands, given, forked, held: int, *, leaves: bool = False):
     """A forked walk token by token (the chunked op's `_walk`'s replay): its outputs and the row's last
-    memory."""
+    memory, or the stored ones where it `leaves` them."""
     loads, stores, begun, adds, entry, turning = forked
     # The carries typed as every operand that reaches them varies (a checked `shard_map`'s manual axes).
     reaching = (given, *jax.tree.leaves(operands), *jax.tree.leaves(forked))
@@ -221,8 +221,10 @@ def forked_replay(replay, operands, given, forked, held: int):
         return (h, table, *units), outputs
 
     units = () if turning is None else (varying_like(jnp.asarray(1., given.dtype), *reaching),)
-    (h, _, *units), outputs = jax.lax.scan(chunked, (varying_like(jnp.zeros_like(given[0]), *reaching),
-                                                     table, *units), (operands, loads, stores, begun))
+    (h, table, *units), outputs = jax.lax.scan(chunked, (varying_like(jnp.zeros_like(given[0]), *reaching),
+                                                         table, *units), (operands, loads, stores, begun))
+    if leaves:
+        return outputs, table
     return outputs, h if not units else h * units[0]
 
 
