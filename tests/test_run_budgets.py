@@ -245,6 +245,47 @@ def test_a_split_steps_rejected_part_leaves_its_window_closing_at_the_steps_end(
     assert state.window is not None and not occupied(state.window)
 
 
+def test_an_examples_schedule_crosses_a_word_boundary_at_a_saved_update(tmp_path):
+    """Each packed batch completes many examples. Scaling every count equally preserves the schedule."""
+    from affine_run import Replaying
+
+    (x,) = records(19, 4 * BATCH)
+
+    class Packed(Replaying):
+        def __next__(self):
+            if self.position == 4:
+                raise StopIteration
+            return super().__next__()
+
+    def run(scale, directory=None, stop=None):
+        def batch_at(index):
+            rows = np.zeros(BATCH, np.uint64)
+            # The final two units were filtered after the last row. The stream's end credits them.
+            rows[0] = (3, 1, 4, 1)[index] * scale
+            return {"x": x[index * BATCH:(index + 1) * BATCH], EXAMPLES_CONSUMED: rows}
+
+        bound = 11 * scale
+        loader = Loader(train=lambda partition: Packed(batch_at), val=None, batch=BATCH, records=None,
+                        examples=bound)
+        return trainer(directory).fit(loader, examples=bound, log_every=1, stop=stop)
+
+    unit = 1 << 30
+    directory = tmp_path / "wide"
+    paused = run(unit, directory, Pause(0.35))
+    from dew.state import Count, without_window
+
+    assert int(paused.step) == 2 and Count.host(paused.consumed) == 4 * unit
+    resumed, plain = run(unit, directory), run(1)
+    assert Count.host(resumed.consumed) == 11 * unit
+    np.testing.assert_array_equal(resumed.variables["params"]["w"], plain.variables["params"]["w"])
+    with Checkpoints(str(tmp_path / "scalar")) as saved:
+        state = without_window(plain)
+        saved.save(int(state.step), state.replace(consumed=jnp.int32(11)))
+        saved.wait()
+        read, _ = saved.restore(state)
+        assert Count.host(read.consumed) == 11
+
+
 def test_a_pause_at_its_budgets_end_completes_the_run_as_one_unpaused(tmp_path):
     """An examples run of three updates paused at its budget's end, Pause(1.0) and Pause(0.9), which rounds
     to its third, trains to its end as the run with no pause does, its losses and weight the same, with a

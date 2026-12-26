@@ -532,16 +532,18 @@ def test_a_batch_splits_its_tokens_only_over_a_sequence_axis_of_more_than_one_de
     beside them (`dew.batch.ROW_COUNTS`) split over their rows alone either way."""
     import jax
 
-    from dew.batch import TOKENS
+    from dew.batch import EXAMPLES_CONSUMED, TOKENS
     from dew.distributed.batches import shard_batch
     from dew.mesh import MESH_AXES
     from dew.training import MeshSpec
-    from dew.training.model_flops import batch_tokens
+    from dew.training.model_flops import batch_consumed, batch_tokens
 
     mesh = MeshSpec(sequence=sequence, explicit=MESH_AXES).build(jax.devices()[:4])
-    # Each row's real tokens as the trainer counts them, two words a row (`dew.state.TokenCount`).
+    # Each row's real tokens as the trainer counts them, two words a row (`dew.state.Count`).
     counts = np.asarray([[3, 0], [5, 0], [7, 0], [9, 0]], np.uint32)
-    placed = shard_batch(mesh, {"text": np.zeros((4, 8), np.int32), TOKENS: counts})
+    examples = np.asarray([[2**31, 0], [2**31, 0], [3, 1], [1, 0]], np.uint32)
+    placed = shard_batch(mesh, {"text": np.zeros((4, 8), np.int32), TOKENS: counts,
+                                EXAMPLES_CONSUMED: examples})
 
     def split(leaf) -> set[str]:
         return {axis for entry in leaf.sharding.spec if entry is not None
@@ -551,5 +553,7 @@ def test_a_batch_splits_its_tokens_only_over_a_sequence_axis_of_more_than_one_de
     # A row's token count, two words, splits over its rows alone, and the step sums it (row 17460: a
     # two-device sequence axis split it, and the step's sum of its words was refused).
     assert "sequence" not in split(placed[TOKENS]), placed[TOKENS].sharding.spec
+    assert "sequence" not in split(placed[EXAMPLES_CONSUMED])
     with jax.set_mesh(mesh):
         assert np.asarray(jax.jit(batch_tokens)(placed)).tolist() == [24, 0]
+        assert np.asarray(jax.jit(batch_consumed)(placed)).tolist() == [4, 2]

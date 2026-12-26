@@ -226,6 +226,30 @@ def test_a_warm_host_run_traces_nothing():
     assert int(state.updates) == 3
 
 
+def test_a_host_optimizer_settles_each_moment_type_or_reports_a_cycle():
+    """An update shifts a new moment through a history of lower precision moments."""
+    def compile_history(rotate):
+        def init(params):
+            return (jnp.float32(1), *(jnp.bfloat16(0) for _ in range(4)))
+
+        def update(updates, state, params=None):
+            return updates, (state[-1] if rotate else state[0], *state[:-1])
+
+        trainer = Trainer(Coupled(), optax.GradientTransformation(init, update), key=0,
+                          advanced=TrainerAdvanced(layout=HOST))
+        state, _, _ = trainer.place()
+        data = dict(zip(("small", "large"), gradients(1), strict=True))
+        return trainer.compile(state, data), state, data
+
+    step, state, data = compile_history(False)
+    with steady_state(allow=("host_to_device", "device_to_host")):
+        for _ in range(5):
+            state, *_ = step(state, data)
+    assert all(float(value) == 1 for value in state.opt_state)
+    with pytest.raises(ValueError):
+        compile_history(True)
+
+
 def _frozen_base_run() -> Trainer:
     """A CPU-owned run (`Layout(host=("variables",))`) of a four-layer decoder whose every layer's gate kernel
     is frozen, so its frozen collection holds a run of them its placement banks (`execution.resident`)."""
