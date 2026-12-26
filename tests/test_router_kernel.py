@@ -149,15 +149,19 @@ def test_an_expert_gate_and_indexer_keep_complete_token_rows_on_each_device():
 
 @RIME_LAUNCHES
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("tokens", [1, 32])
-def test_a_moe_step_reads_its_routers_counts_and_counts_no_slots_again(tokens):
-    """A whole-device dispatch consumes the router histogram without a separate scatter."""
+@pytest.mark.parametrize(("tokens", "capacity"), [(1, None), (32, None), (32, 0.5)])
+def test_a_moe_step_reads_its_routers_counts_and_counts_no_slots_again(tokens, capacity):
+    """Count once. Only a capped dispatch must search for fresh run boundaries after dropping slots."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.templates import assembled
     from dew.nn.moe import SparseMLP
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
 
-    layer = SparseMLP(num_experts=128, top_k=8, hidden_features=64, out_features=256, dtype=jnp.bfloat16)
+    layer = SparseMLP(num_experts=128, top_k=8, hidden_features=64, out_features=256, dtype=jnp.bfloat16,
+                      capacity_factor=capacity)
     x = jax.ShapeDtypeStruct((1, tokens, 256), jnp.bfloat16)
     variables = jax.eval_shape(lambda x: layer.init(jax.random.key(0), x), x)
 
@@ -165,12 +169,17 @@ def test_a_moe_step_reads_its_routers_counts_and_counts_no_slots_again(tokens):
         with generation.chosen(router="rime"):
             return layer.apply(variables, x)
 
-    from dew.telemetry import hlo
-    from dew.telemetry.instrumentation import element_type
-
-    compiled = lowered_for(step, (variables, x), "sm90").compile()
-    histograms = [op.name for module in compiled.runtime_executable().hlo_modules()
-                  for op in hlo.instructions(module) if op.opcode == "scatter"
-                  and tuple(op.proto.shape.dimensions) == (128,) and element_type(op.proto.shape) == "s32"]
-    assert not histograms, histograms
+    lowered = lowered_for(step, (variables, x), "sm90")
+    router, = [call for call in kernel_calls(lowered) if call.name == "router"]
+    assert any(shape == (128,) for shape, _ in router.signature[1]) == (capacity is None)
+    compiled = lowered.compile()
     assert any("router" in binary.kernel for binary in assembled.binaries(compiled))
+    # The dispatch is the only reader of the histogram. A fresh search of the sorted IDs
+    # would leave the router's fourth result dead in the optimized executable.
+    module, = hlo.compiled_modules(compiled)
+    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
+    histograms = {op.name for op in entry.values() if op.opcode == "get-tuple-element"
+                  and op.proto.tuple_index == 3 and tuple(op.proto.shape.dimensions) == (128,)
+                  and element_type(op.proto.shape) == "s32"
+                  and entry[op.operands[0]].custom_call_target == "__rime$kernel"}
+    assert any(histograms.intersection(op.operands) for op in entry.values()) == (capacity is None)
