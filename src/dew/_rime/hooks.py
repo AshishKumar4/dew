@@ -238,13 +238,13 @@ def _built(traced, lanes: int, unsigned: Sequence[int],
         env[var] = _constant(builder, value)
     _walk(builder, traced.jaxpr, env)
     for var, dtype, span in zip(traced.jaxpr.outvars, out_dtypes, out_spans, strict=True):
-        val = _read(builder, env, var)
+        output_value = _read(builder, env, var)
         if span is not None:
             if jnp.dtype(dtype) != jnp.float32:
                 raise Untranslatable(f"a summed output stores float32, not {jnp.dtype(dtype)}")
-            builder.output_summed(val, int(span))
+            builder.output_summed(output_value, int(span))
         else:
-            builder.output(val, tag(dtype))
+            builder.output(output_value, tag(dtype))
     return Program(builder.finish(), tuple(read))
 
 

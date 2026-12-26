@@ -31,6 +31,7 @@ from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
     MXFP8,
     NVFP4_BLOCK_OP,
+    STEP_SCALED,
     ScaledPlan,
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
@@ -1516,7 +1517,7 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
 
     *gate, up = banks
     fused = plan(raw, up, x, *gate, *tensor_scales, finish=True)
-    fused_in_kernel = fused.route.kernel == gemm.STEP_SCALED.name
+    fused_in_kernel = fused.route.kernel == STEP_SCALED.name
     first = [plan(raw, matrix, x) for matrix in gate]
     chosen = fused if fused_in_kernel else plan(raw, up, x)
     tiled = chosen.tiled and all(each.tiled for each in first)

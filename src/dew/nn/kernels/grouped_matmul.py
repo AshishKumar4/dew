@@ -263,7 +263,7 @@ def epilogue_program(hooks: Hooks, sides: tuple, out_dtype, shape: tuple[int, in
         for form in hooks.out_forms:
             if form is None:
                 spans.append(None)
-            elif getattr(form, 'summed', False) and shape[1] % form.divisor == 0:
+            elif form.summed and shape[1] % form.divisor == 0:
                 spans.append(int(form.divisor))
             else:
                 raise rime_hooks.Untranslatable("an epilogue storing formed outputs")

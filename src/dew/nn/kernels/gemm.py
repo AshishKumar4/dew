@@ -1595,6 +1595,48 @@ class ScaledPlan(NamedTuple):
         return self.run(*inputs)
 
 
+def _scaled_epilogue_setup(
+    rows: tuple[int, ...], *, tensor_scaled: bool, native_scales: bool, epilogue: Hook | None,
+    scalars: tuple, weight_factors: Side | None,
+) -> tuple[Callable | None, tuple, tuple, tuple]:
+    """Resolve the epilogue hook, tile operands, side specs, and axes for `scaled_plan`."""
+    if native_scales:
+        return None, (), (), ()
+    if tensor_scaled:
+        row = Side(jax.ShapeDtypeStruct(rows, jnp.float32), ("rows",))
+        factors = (row, weight_factors or row, *(row for _ in scalars))
+        scale_axes = tuple(hook_sides.LAUNCH_AXES['epilogue'].index(side.axes[0]) for side in factors)
+        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, scale_axes)
+        sides = tiles + tuple(side.value for side in factors)
+        if weight_factors is not None:
+            tiles += (weight_factors.value,)
+        return finish, tiles, sides, axes
+    finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
+    return finish, tiles, tiles, (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles)
+
+
+def _scaled_epilogue_operands(
+    lhs, matrices, sides: tuple, rows: tuple[int, ...], *, tensor_scaled: bool, native_scales: bool,
+    scalars: tuple, weight_factors: Side | None,
+) -> tuple[tuple, tuple]:
+    """Split tensor scale operands into native `F32[1]` device scales or broadcast hook sides."""
+    if native_scales:
+        return (bits.nvfp4_given_scale(lhs.scale).reshape(1),
+                bits.nvfp4_given_scale(matrices.scale).reshape(1)), sides
+    if not tensor_scaled:
+        return (), sides
+
+    def row_scale(scale):
+        return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
+
+    if weight_factors is None:
+        weight = row_scale(matrices.scale)
+    else:
+        weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
+        sides = sides[:-1]
+    return (), (*sides, row_scale(lhs.scale), weight, *map(row_scale, scalars))
+
+
 def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.Op = MXFP8,
                 epilogue: Hook | None = None, scalars: tuple = (), forms: tuple | None = None,
                 gather=None, decoded=None, weight_factors: Side | None = None,
@@ -1622,20 +1664,9 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     native_scales = (tensor_scaled and epilogue is None and not scalars and out_forms is None
                      and len(dtypes) == 1 and weight_factors is None
                      and generation.numerics().forms != "accurate")
-    if native_scales:
-        finish, tiles, sides, axes = None, (), (), ()
-    elif tensor_scaled:
-        row = Side(jax.ShapeDtypeStruct(rows, jnp.float32), ("rows",))
-        factors = (row, weight_factors or row, *(row for _ in scalars))
-        scale_axes = tuple(hook_sides.LAUNCH_AXES['epilogue'].index(side.axes[0]) for side in factors)
-        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, scale_axes)
-        sides = tiles + tuple(side.value for side in factors)
-        if weight_factors is not None:
-            tiles += (weight_factors.value,)
-    else:
-        finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
-        sides = tiles
-        axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
+    finish, tiles, sides, axes = _scaled_epilogue_setup(
+        rows, tensor_scaled=tensor_scaled, native_scales=native_scales, epilogue=epilogue,
+        scalars=scalars, weight_factors=weight_factors)
     shape = (rows[0], matrices.codes.shape[-2])
     program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
     mode = _scale_mode(lhs.codes)
@@ -1694,29 +1725,14 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     summed = None if program is None else _rime_declined(launched(lhs, matrices, *NO_PROGRAM), *abstract)
     case = ScaledCase(_rime_declined(launched(lhs, matrices, program, read), *abstract), untranslated, summed)
     route = selection.decided(op, case)
-    # The launch its route runs: its epilogue's program in it, or its fp32 sums for XLA's epilogue.
     ran = _summed_on(route, program, read)
 
     def run(lhs, matrices, group_blocks, *sides):
-        if native_scales:
-            ep_scales = (bits.nvfp4_given_scale(lhs.scale).reshape(1),
-                         bits.nvfp4_given_scale(matrices.scale).reshape(1))
-        else:
-            ep_scales = ()
-            if tensor_scaled:
-                # A single scale is cheapest as a row vector. A joined matrix
-                # already holds the vector of its members' checked scales.
-                def row_scale(scale):
-                    return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
-
-                if weight_factors is None:
-                    weight = row_scale(matrices.scale)
-                else:
-                    weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
-                    sides = sides[:-1]
-                sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
+        ep_scales, hook_side_args = _scaled_epilogue_operands(
+            lhs, matrices, sides, rows, tensor_scaled=tensor_scaled, native_scales=native_scales,
+            scalars=scalars, weight_factors=weight_factors)
         operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
-                    *ep_scales, *sides)
+                    *ep_scales, *hook_side_args)
         return _scaled_run(generation.published(route), launched(lhs, matrices, *ran),
                            portable(lhs, matrices), *operands)
 
@@ -1873,20 +1889,6 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 
     from .templates.gemm import batched
 
-    def native_batched(lhs_3d, rhs_3d):
-        if several or xla_products.interpreted(interpret_on_cpu) or _UNBUILT.get():
-            return None
-        from dew.nn.kernels import grouped_matmul
-
-        rhs_cast = rhs_3d.astype(lhs_3d.dtype)
-        whole = launched_whole(lhs_3d, rhs_cast)
-        product = declared(lhs_3d.dtype, precision, outputs=summed_as or dtypes,
-                           operands=(lhs_3d.dtype, rhs_3d.dtype))
-        launch = grouped_matmul.batched_launched(
-            lhs_3d, rhs_cast, out_dtype=dtypes[0], trans_rhs=transpose_rhs,
-            product=product, whole=whole, interpret=False)
-        return None if launch is None else launch(lhs_3d, rhs_cast)
-
     def run_folded(lf, ri, s, pa, ea, *, dense, prologue_axes=prologue_axes, epilogue_axes=epilogue_axes,
                    paired=None):
         return _gemm(
@@ -1896,6 +1898,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             derived=derived)
 
     scoped_kernel = tuning.one_call(kernel)
+    native_batched = functools.partial(
+        _native_batched_gemm, dtypes=dtypes, several=several, transpose_rhs=transpose_rhs,
+        interpret_on_cpu=interpret_on_cpu, precision=precision, summed_as=summed_as)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
         run_folded,
@@ -1904,6 +1909,23 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         native_batched=native_batched)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 beside)
+
+
+def _native_batched_gemm(lhs_3d, rhs_3d, *, dtypes, several: bool, transpose_rhs: bool,
+                         interpret_on_cpu: bool, precision: PrecisionLike, summed_as: tuple):
+    """Run native `rime.batched_gemm` for vmapped plain `[B, M, K] @ [B, N, K]^T` products."""
+    if several or xla_products.interpreted(interpret_on_cpu) or _UNBUILT.get():
+        return None
+    from dew.nn.kernels import grouped_matmul
+
+    rhs_cast = rhs_3d.astype(lhs_3d.dtype)
+    whole = launched_whole(lhs_3d, rhs_cast)
+    product = declared(lhs_3d.dtype, precision, outputs=summed_as or dtypes,
+                       operands=(lhs_3d.dtype, rhs_3d.dtype))
+    launch = grouped_matmul.batched_launched(
+        lhs_3d, rhs_cast, out_dtype=dtypes[0], trans_rhs=transpose_rhs,
+        product=product, whole=whole, interpret=False)
+    return None if launch is None else launch(lhs_3d, rhs_cast)
 
 
 def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,

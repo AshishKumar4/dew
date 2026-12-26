@@ -109,7 +109,8 @@ def _truth(format_: str, groups: int, epilogue: str):
 
 
 def _reference(case: tuple[str, ...]):
-    """A case's reference arm: its own XLA route's decoded product through its epilogue at its output dtype."""
+    """A case's reference arm: its own XLA route's decoded product through its epilogue at its output
+    dtype."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
     epilogue = combination["epilogue"]

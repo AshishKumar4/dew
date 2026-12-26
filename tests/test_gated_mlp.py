@@ -275,8 +275,11 @@ def test_fused_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_
         # Each program's structure (its equations, parameters and nested programs, `jaxpr_digest`'s digest,
         # which names each trace's own callables by place alone) and the constants it captures by value.
         with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
-            programs[name] = [(jaxpr_digest(closed)[0], constants(closed)) for closed in (
-                jax.make_jaxpr(fn)(*drawn) for fn in (with_gradients(_fused_rematted), _hvp(_fused_rematted)))]
+            programs[name] = [
+                (jaxpr_digest(closed)[0], constants(closed))
+                for closed in (jax.make_jaxpr(fn)(*drawn)
+                               for fn in (with_gradients(_fused_rematted), _hvp(_fused_rematted)))
+            ]
     assert programs["sm90"] == programs["sm80"] == programs["sm100"]
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
         _held_to_check_1(_fused_rematted, "fused swiglu minimal remat checkpoint")

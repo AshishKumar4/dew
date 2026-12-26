@@ -469,18 +469,7 @@ class Multilinear:
     evaluate: Callable
 
 
-@dataclasses.dataclass(frozen=True)
-class Staged:
-    """A composition whose fused kernel returns both stages in order. JAX differentiates the inner
-    stage along the operands' directions and the outer stage at the saved intermediate, so the latter
-    keeps the kernel's rounding and packed layout. Higher orders differentiate through both stages."""
-
-    kept: Callable
-    inner: Callable
-    outer: Callable
-
-
-type Law = StraightThrough | Reverse | Multilinear | Staged
+type Law = StraightThrough | Reverse | Multilinear
 
 
 @dataclasses.dataclass(frozen=True)
@@ -632,7 +621,7 @@ def bound_kind(statement: Statement, realization: Realization) -> Kind:
         return given or Surrogate()
     if realization.pulled is not None:
         return _stated_kind(statement, realization)
-    if isinstance(law, (Multilinear, Staged)):
+    if isinstance(law, Multilinear):
         return undeclared(_tangent_kind(statement, realization))
     return _tangent_kind(statement, realization)
 
@@ -717,11 +706,8 @@ def bind(statement: Statement, realization: Realization) -> Callable:
         return contracted("test_a_declared_derivative_holds_every_order")(declared_derivative(
             kind, realization.value, law.forward, law.backward, nondiff_argnums=fixed,
             symbolic_zeros=law.symbolic_zeros))
-    if isinstance(law, (Multilinear, Staged)):
-        span = undeclared(_tangent_kind(statement, realization))
-        if isinstance(law, Multilinear):
-            return _multilinear(law, realization, fixed, span)
-        return _staged(law, realization, fixed, span)
+    if isinstance(law, Multilinear):
+        return _multilinear(law, realization, fixed, undeclared(_tangent_kind(statement, realization)))
     if realization.launch:
         if fixed or statement.meaning is None:
             raise ValueError(f"{statement.contract}: a launch binds a meaning of its operands alone")
@@ -877,20 +863,6 @@ def _transposed_product(term: Sequence[jax.Array], spot: int, axis, cotangent: j
     held = laid(term[spot]).shape
     along = tuple(d for d, size in enumerate(held) if size == 1)
     return products, (along or None, (held, term[spot].shape)), None if power is None else laid(power)
-
-
-def _staged(law: Staged, realization: Realization, fixed: tuple[int, ...], kind: TangentKind) -> Callable:
-    """`realization`'s value bound under a staged `law`: its tangent JAX's of the law's outer stage at the
-    middle value its `kept` forms, along JAX's of its inner stage."""
-    def tangent(*arguments):
-        *static, primals, tangents = arguments
-        middle, value = law.kept(*_placed(static, primals, fixed))
-        direction = live_tangent(functools.partial(law.inner, *static), primals, tangents, middle)
-        return value, live_tangent(functools.partial(law.outer, *static), (middle,), (direction,), value)
-
-    # The law's one site witnesses its arm (the wide MLP's contract).
-    return contracted("test_a_wide_mlp_holds_every_order")(
-        declared_tangent(kind, realization.value, tangent, nondiff_argnums=fixed, symbolic_zeros=True))
 
 
 def _stated[Value](meaning: Callable[..., Value], realization: Realization, pulled: Callable,

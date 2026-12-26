@@ -1421,7 +1421,8 @@ def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_i
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
           generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         lowered = jax.jit(gradient).lower(*specs)
-    assert "grouped_tgmm" in {call.name.split("__")[0] for call in kernel_calls(lowered) if call.kind == "rime"}
+    emitted_rime = {call.name.split("__")[0] for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert "grouped_tgmm" in emitted_rime, emitted_rime
     products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
     assert products and any(route.kernel == "rime" for route in products), products
 
@@ -1807,9 +1808,12 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
         plain_lowered = jax.jit(plain_fn).lower(a_spec, b_spec)
         shared_lowered = jax.jit(shared_bias_fn).lower(a_spec, b0_spec)
         mapped_lowered = jax.jit(mapped_bias_fn).lower(a_spec, b_spec, bias_each_spec)
-    assert "batched_gemm" in {call.name.split("__")[0] for call in kernel_calls(plain_lowered) if call.kind == "rime"}
-    assert "gemm" in {call.name.split("__")[0] for call in kernel_calls(shared_lowered) if call.kind == "rime"}
-    assert "grouped_gmm" in {call.name.split("__")[0] for call in kernel_calls(mapped_lowered) if call.kind == "rime"}
+    def rime_names(lowered):
+        return {call.name.split("__")[0] for call in kernel_calls(lowered) if call.kind == "rime"}
+
+    assert "batched_gemm" in rime_names(plain_lowered)
+    assert "gemm" in rime_names(shared_lowered)
+    assert "grouped_gmm" in rime_names(mapped_lowered)
 
     with generation.assumed("sm90", interpreted=True):
         got_plain = plain_fn(a, b)
@@ -1835,11 +1839,18 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
     w = jnp.asarray(rng.standard_normal((256, 256)) / 8, jnp.bfloat16)
     blocks = jnp.asarray([1], jnp.int32)
 
+    def mx_fn(a, b):
+        return projections.mxfp8_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+
+    def nv_fn(a, b):
+        return projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)
+
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0])):
-        mx_lowered = jax.jit(lambda a, b: projections.mxfp8_projection(a, b, blocks, out_dtype=jnp.bfloat16)).lower(x, w)
-        nv_lowered = jax.jit(lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)).lower(x, w)
+        mx_lowered = jax.jit(mx_fn).lower(x, w)
+        nv_lowered = jax.jit(nv_fn).lower(x, w)
     mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
-    nv_calls = [call for call in kernel_calls(nv_lowered) if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
+    nv_calls = [call for call in kernel_calls(nv_lowered)
+                if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
     nv_rime = {call.name.split("__")[0] for call in kernel_calls(nv_lowered) if call.kind == "rime"}
     assert "gemm" in mx_rime and "grouped_gmm" not in mx_rime, mx_rime
     assert nv_calls and "grouped_gmm" not in nv_rime, nv_rime
@@ -1855,7 +1866,8 @@ def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_s
         bw_lowered = jax.jit(
             lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
         ).lower(lhs_fp8, w_fp8, row_s, col_s)
-    bw_calls = [call for call in kernel_calls(bw_lowered) if call.kind == "rime" and call.name.split("__")[0] == "grouped_gmm"]
+    bw_calls = [call for call in kernel_calls(bw_lowered)
+                if call.kind == "rime" and call.name.split("__")[0] == "grouped_gmm"]
     assert bw_calls, kernel_calls(bw_lowered)
     assert any(shape == (1, 2, 2) for shape, _ in bw_calls[0].signature[0]), bw_calls[0].signature
 
