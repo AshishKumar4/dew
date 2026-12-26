@@ -14,10 +14,11 @@ from contract_support import normal_drawn
 from reference_error import FEWEST_SEEDS, assert_as_exact
 from sharded import assert_runs_per_shard
 
-from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.attention import KeyColumns, resolve_implementation, scaled_dot_product_attention
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
-from dew.nn.kernels.generation import chosen
+from dew.nn.kernels import selection
+from dew.nn.kernels.generation import assumed, chosen, gpu_mesh
 
 BLOCK = 32
 """The keys a dense cache's lengths are drawn about: one, a block, a block and one, past it."""
@@ -148,31 +149,29 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(
     attention_on_par(flash, plain, draw, f"flash over a cache call's documents, window {window}", keep=keep)
 
 
-def test_a_grouped_query_in_its_own_layout_reaches_rime():
-    """Grouped decode query lowers for CUDA and routes to Rime's attention on Ampere and Hopper."""
-    from dew.nn.attention import resolve_implementation
-    from dew.nn.kernels.generation import assumed, gpu_mesh
-
-    query = jax.ShapeDtypeStruct((2, 1, 4, 64), jnp.bfloat16)
-    key = jax.ShapeDtypeStruct((2, 64, 2, 64), jnp.bfloat16)
+def _lower_grouped(query, key, mesh):
+    """Lower the ordinary decode and resolve the grouped layout on each GPU target."""
+    lengths = jnp.asarray([1, 20], jnp.int32)
+    attend = jax.jit(decode_step(lengths)[0])
     for gen in ("sm80", "sm90"):
-        mesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)), gen)
-        with assumed(gen), jax.sharding.use_abstract_mesh(mesh):
-            jax.jit(decode_step(jnp.asarray([1, 20], jnp.int32))[0]).trace(query, key, key).lower(
-                lowering_platforms=("cuda",))
-            grouped = jnp.zeros((2, 2, 2, 64), jnp.bfloat16)
-            route = resolve_implementation("auto", grouped, jnp.zeros(key.shape, key.dtype),
-                                           key_value_seq_lengths=jnp.asarray([1, 20]))
+        with assumed(gen), jax.sharding.use_abstract_mesh(gpu_mesh(mesh, gen)):
+            attend.trace(query, key, key).lower(lowering_platforms=("cuda",))
+            batch, _, heads, width = query.shape
+            grouped = jax.ShapeDtypeStruct((batch, heads // key.shape[2], key.shape[2], width), query.dtype)
+            route = resolve_implementation("auto", grouped, key, key_value_seq_lengths=lengths)
             assert route.kernel == "rime", (gen, route)
+
+
+def test_a_grouped_query_in_its_own_layout_reaches_rime():
+    _lower_grouped(jax.ShapeDtypeStruct((2, 1, 4, 64), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((2, 64, 2, 64), jnp.bfloat16),
+                   jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",)))
 
 
 def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kernel_would_run():
     """A decode step the decode kernel takes no launch of falls back whole: one of reference-only softmax or
     precision options, and one on fp32 heads, whose launch reads neither key starts nor values within the
     keys (each raised as it was traced, on a GPU whose fp32 decodes are Rime's)."""
-    from dew.nn.attention import KeyColumns, resolve_implementation
-    from dew.nn.kernels.generation import assumed
-
     lengths, starts = jnp.asarray([2, 40, 64], jnp.int32), jnp.asarray([1, 8, 0], jnp.int32)
     keys = jnp.arange(64)
     draw = normal_drawn(6, (3, 1, 4, 16), (3, 64, 2, 16), (3, 64, 2, 16))
@@ -200,20 +199,11 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
     # The same fp32 heads by their lengths alone, each value an operand of its own, are that kernel's.
     query, key, value = draw(0)
     with assumed("sm100"):
-        route = resolve_implementation("auto", query, key, value=value, key_value_seq_lengths=lengths)
-    assert route.kernel == "rime", route
+        selected = resolve_implementation("auto", query, key, value=value, key_value_seq_lengths=lengths)
+    assert selected.kernel == "rime", selected
 
-
-def test_a_decode_step_stating_fp32_products_takes_rimes_decode_under_a_runs_tf32():
-    """A forced decode honors the call's precision even when it overrides the run's in either direction.
-    A specified narrowing algorithm still requires the reference arithmetic."""
-    from dew.nn.attention import resolve_implementation
-    from dew.nn.kernels import selection
-    from dew.nn.kernels.generation import assumed
-
-    lengths = jnp.asarray([2, 40, 64], jnp.int32)
-    query, key = jnp.zeros((3, 1, 4, 16), jnp.float32), jnp.zeros((3, 64, 2, 16), jnp.float32)
-
+    # An explicit precision wins over the run in either direction. A requested
+    # narrowing algorithm still needs the reference implementation.
     def route(precision):
         return resolve_implementation("auto", query, key, key_value_seq_lengths=lengths,
                                       precision=precision, published=False)
@@ -231,8 +221,6 @@ def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
     """A decode step whose sinks are each query's own (`[B, T, H]`, a projected sink's), on an H100: Rime's
     decode takes it, its launch folding them a query at a time (`composites.attention_decode_direct`'s
     `sinks`), and it computes as the reference path does (check 1)."""
-    from dew.nn.attention import resolve_implementation
-    from dew.nn.kernels.generation import assumed
     from dew.nn.kernels.lowered import kernel_calls
 
     lengths = jnp.asarray([3, 40, 64], jnp.int32)
@@ -265,7 +253,6 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
 
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.attention_rime import decode_tile
-    from dew.nn.kernels.generation import assumed
 
     with assumed("sm90"):
         sm = target_sm()
@@ -281,7 +268,6 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
     """Grouped decode splits FLOPs across a 2-device tensor axis (`kv_heads=2,1`) and lowers for GPU."""
     from jax.sharding import PartitionSpec
 
-    from dew.nn.kernels.generation import assumed, gpu_mesh
     from dew.training import MeshSpec
 
     lengths = jnp.asarray([5, 32], jnp.int32)
@@ -308,12 +294,6 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
                                       truth_fn=attend)
         assert flops(split) <= 0.6 * flops(jax.jit(attend).lower(*draw(0)).compile())
 
-    q_s = jax.ShapeDtypeStruct((2, 1, 8, 64), jnp.bfloat16)
-    k_s = jax.ShapeDtypeStruct((2, 256, 1, 64), jnp.bfloat16)
-    for gen in ("sm80", "sm90"):
-        gmesh = gpu_mesh(jax.sharding.Mesh(np.array(jax.devices()[:2]), ("tensor",)), gen)
-        with assumed(gen), jax.sharding.use_abstract_mesh(gmesh):
-            jax.jit(decode_step(jnp.asarray([1, 20], jnp.int32))[0]).trace(q_s, k_s, k_s).lower(
-                lowering_platforms=("cuda",))
-
-
+    _lower_grouped(jax.ShapeDtypeStruct((2, 1, 8, 64), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((2, 256, 1, 64), jnp.bfloat16),
+                   jax.sharding.Mesh(np.array(jax.devices()[:2]), ("tensor",)))

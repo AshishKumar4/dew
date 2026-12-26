@@ -10,55 +10,41 @@ import pytest
 import tier_wire
 from arm_arithmetic import drawn_on_the_host
 from attention_oracle import attention_on_par, kept, packed_ids, qkv, value_and_grads
-from reference_error import FEWEST_SEEDS
+from reference_error import FEWEST_SEEDS, equations, with_gradients
 
+from dew.nn import programs
 from dew.nn.attention import reference_attention, scaled_dot_product_attention
 from dew.nn.precision import FP32_SUMS
 
 
-def _masked():
-    mask = np.ones((1, 1, 256, 256), bool)
-    mask[..., 130:, 128:] = False
-    mask[..., 10:20, :] = False
-    mask[..., 200:210, :] = False
-    return {"mask": mask}, np.r_[10:20, 200:210]
-
-
-def _padded():
-    return {"causal": True, "segment_ids": packed_ids((100, 84, 50), (30, 190, 10))}, None
-
-
-CASES = {"mask": _masked, "padding": _padded}
+SHAPE = (2, 256, 4, 64)
 GPU = [("cudnn", "mask"), ("cudnn", "padding"), ("flash", "padding")]
 
 
-def _dead_rows(structure, dead):
-    if dead is not None:
-        rows = np.zeros((2, 256), bool)
-        rows[:, dead] = True
-        return rows
-    return np.asarray(structure["segment_ids"]) == 0
+def _structure(case):
+    if case == "padding":
+        ids = packed_ids((100, 84, 50), (30, 190, 10))
+        return {"causal": True, "segment_ids": ids}, ids == 0
+    mask = np.ones((1, 1, 256, 256), bool)
+    mask[..., 130:, 128:] = False
+    mask[..., 10:20, :] = mask[..., 200:210, :] = False
+    return {"mask": mask}, np.broadcast_to(~mask[0, 0].any(axis=-1), SHAPE[:2])
 
 
-def _run(implementation, case, dtype):
-    structure, dead = CASES[case]()
-    query, key, value = qkv((2, 256, 4, 64), dtype)
-    extra = {"max_segments": 4} if implementation == "flash" else {}
-    found = value_and_grads(implementation, query, key, value, **structure, **extra)
-    rows = _dead_rows(structure, dead)
+def _zero_rows(implementation, structure, rows, dtype, **extra):
+    found = value_and_grads(implementation, *qkv(SHAPE, dtype), **structure, **extra)
     assert rows.any()
     for name, array in zip(("output", "query gradient"), found[:2], strict=True):
-        assert not np.any(array[rows]), f"{implementation} {case}: dead row has nonzero {name}"
-    return structure
+        assert not np.any(array[rows]), f"{implementation} has a nonzero {name} on an excluded row"
 
 
-def _on_par(implementation: str, case: str, structure: dict, dtype, seeds: int) -> None:
-    shape = (2, 256, 4, 64)
+def _on_par(implementation, case, dtype, seeds):
+    structure, rows = _structure(case)
     extra = {"max_segments": 4} if implementation == "flash" else {}
 
     def drawn(seed):
-        cotangent = jax.random.normal(jax.random.fold_in(jax.random.key(93), seed), shape, dtype)
-        return (*qkv(shape, dtype, seed=seed), cotangent)
+        cotangent = jax.random.normal(jax.random.fold_in(jax.random.key(93), seed), SHAPE, dtype)
+        return (*qkv(SHAPE, dtype, seed=seed), cotangent)
 
     def attended(impl, **options):
         return lambda q, k, v: scaled_dot_product_attention(
@@ -72,49 +58,38 @@ def _on_par(implementation: str, case: str, structure: dict, dtype, seeds: int) 
     attention_on_par(attended(implementation, **extra), reference,
                      lambda seed: drawn_on_the_host(drawn, seed),
                      f"{implementation} {case}", keep=kept(256, 256, **structure), seeds=seeds)
+    if not tier_wire.preparing():
+        _zero_rows(implementation, structure, rows, dtype, **extra)
 
 
 @pytest.mark.parametrize("case", ["mask", "padding"])
 def test_a_row_that_sees_no_key_reads_nothing(case):
     """Every CPU implementation (`reference`, `xla`, `tpu`) zeros dead rows and holds Check 1."""
     for implementation in ("reference", "xla", "tpu"):
-        structure = _run(implementation, case, jnp.float32)
-        _on_par(implementation, case, structure, jnp.float32, 8)
+        _on_par(implementation, case, jnp.float32, 8)
 
 
 @pytest.mark.parametrize("implementation, case", GPU, ids=[f"{i}-{c}" for i, c in GPU])
 def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation, case,
                                                                   without_deterministic_ops):
     """GPU cell (`test_gpu_attention.py`): fused GPU kernels zero dead rows and hold Check 1 in bf16."""
-    _on_par(implementation, case, CASES[case]()[0], jnp.bfloat16, FEWEST_SEEDS)
-    if not tier_wire.preparing():
-        _run(implementation, case, jnp.bfloat16)
+    _on_par(implementation, case, jnp.bfloat16, FEWEST_SEEDS)
 
 
 def test_a_rime_call_zeros_a_row_that_sees_no_key_in_its_launch_alone():
-    """Rime's spans exclude a padded row (`KeySpans.excluded`): its launch writes that row's output and query
-    gradient zero, with no select over the output or its cotangent beside the launch."""
-    structure = _run("rime", "padding", jnp.float32)
-    shape = (2, 256, 4, 64)
+    """Rime zeros padded outputs and query gradients in its launch, without a later select."""
+    structure, rows = _structure("padding")
+    _zero_rows("rime", structure, rows, jnp.float32)
 
-    def step(query, key, value, cotangent):
-        out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
-            q, k, v, implementation="rime", **structure), query, key, value)
-        return out, pull(cotangent)
+    def read(query, key, value):
+        return scaled_dot_product_attention(query, key, value, implementation="rime", **structure)
 
-    def selects(jaxpr) -> list[str]:
-        found = []
-        for eqn in jaxpr.eqns:
-            if eqn.primitive.name == "select_n" and eqn.outvars[0].aval.shape == shape:
-                found.append(str(eqn))
-            if eqn.primitive.name in ("jit", "pjit"):
-                found += selects(eqn.params["jaxpr"].jaxpr)
-        return found
-
-    operands = qkv(shape, jnp.float32)
+    specs = (jax.ShapeDtypeStruct(SHAPE, jnp.float32),) * 4
     with jax.default_matmul_precision("tensorfloat32"):
-        traced = jax.make_jaxpr(step)(*operands, operands[0])
-    assert not selects(traced.jaxpr)
+        traced = jax.make_jaxpr(with_gradients(read))(*specs)
+    selects = [eq for eq in equations(traced, prune=programs.opaque)
+               if eq.primitive is jax.lax.select_n_p and eq.outvars[0].aval.shape == SHAPE]
+    assert not selects, selects
 
 
 def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
@@ -129,14 +104,10 @@ def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
                 jnp.ones((batch, keys, kv_heads, width), jnp.bfloat16), jnp.asarray(bias))
     for masked in (False, True):
         def attended(implementation, masked=masked):
-            @jax.jit
-            def run_vjp(q, k, v, b):
-                out, pull = jax.vjp(lambda q_, k_, v_, b_: scaled_dot_product_attention(
-                    q_, k_, v_, bias=b_, key_value_seq_lengths=half if masked else None,
-                    implementation=implementation), q, k, v, b)
-                return out, *pull(jnp.ones_like(out))
-
-            return run_vjp(*operands)
+            def run(q, k, v, bias):
+                return scaled_dot_product_attention(q, k, v, bias=bias, implementation=implementation,
+                                                    key_value_seq_lengths=half if masked else None)
+            return jax.jit(with_gradients(run))(*operands, jnp.ones_like(operands[0]))
 
         found, expected = attended("rime"), attended("reference")
         row = np.asarray(found[0], np.float32)[0, 3, 1]

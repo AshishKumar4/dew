@@ -10,7 +10,7 @@ import pytest
 from attention_oracle import kept, traced_attention_terms
 from flax import linen as nn
 from jax.core import ShapedArray
-from model_support import as_stepped, attending, decode_through
+from model_support import attending, decode_through, prefixes_forward
 from reference_error import assert_as_exact, equations, with_gradients
 
 from dew.nn import programs
@@ -34,6 +34,14 @@ def _layer(dtype=jnp.float32, max_seq_len: int = 16) -> CausalSelfAttention:
     return CausalSelfAttention(MixerContext(
         emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH,
         max_seq_len=max_seq_len, qk_norm=False, dtype=dtype), nope=True, **TERMS)
+
+
+def _weights(layer, inputs):
+    return jax.eval_shape(lambda x: nn.unbox(layer.init(jax.random.key(0), x)), inputs)
+
+
+def _draw_weights(rng, shapes):
+    return jax.tree.map(lambda spec: rng.normal(scale=0.5, size=spec.shape).astype(spec.dtype), shapes)
 
 
 def _clip(x, threshold, scale=None):
@@ -72,18 +80,16 @@ def test_an_attention_layers_own_terms_are_their_formulas():
     """Layer with QKClip, log-ratio temperature, RelativeBias, and projected sinks holds Check 1."""
     layer = _layer()
     x_shape = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.float32)
-    param_shapes = jax.eval_shape(lambda key, x: nn.unbox(layer.init(key, x)), jax.random.key(0), x_shape)
+    param_shapes = _weights(layer, x_shape)
 
     def draw(seed):
         rng = np.random.default_rng([0xA771, seed])
         x = rng.normal(size=(ROWS, LENGTH, FEATURES)).astype(np.float32)
-        params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype),
-                              param_shapes)
-        return params, x
+        return _draw_weights(rng, param_shapes), x
 
     kernels = ("reference", "rime")
     runs = {implementation: attending(implementation)(jax.jit(layer.apply))
-            for implementation in ("reference", "rime")}
+            for implementation in kernels}
     ref_fp32, ref_fp64 = _by_hand(jnp.float32), _by_hand(jnp.float64)
     assert_as_exact(lambda params, x: {kernel: fn(params, x) for kernel, fn in runs.items()},
                     lambda params, x: dict.fromkeys(kernels, ref_fp32(params, x)), draw,
@@ -93,18 +99,13 @@ def test_an_attention_layers_own_terms_are_their_formulas():
 
 def test_attention_terms_validation_clip_derivatives_and_relative_band_contracts():
     """Config conflicts, `clipped` zero/tie/2nd derivatives, and `relative_bias` slot/band/empty contracts."""
+    layer = _layer()
+    x = jax.ShapeDtypeStruct((ROWS, LENGTH, FEATURES), jnp.float32)
+    for incompatible in ({"qk_norm": True}, {"attention_sinks": True}, {"causal": False}):
+        with pytest.raises(ValueError):
+            _weights(layer.clone(ctx=dataclasses.replace(layer.ctx, **incompatible)), x)
     with pytest.raises(ValueError):
-        CausalSelfAttention(
-            MixerContext(emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS,
-                         head_dim=WIDTH, max_seq_len=16, qk_norm=True),
-            nope=True, qk_clip=QKClip(1.5)).init(jax.random.key(0), jnp.zeros((1, 4, FEATURES)))
-    with pytest.raises(ValueError):
-        dataclasses.replace(QKClip(1.5), threshold=0.0)
-    with pytest.raises(ValueError):
-        CausalSelfAttention(
-            MixerContext(emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS,
-                         head_dim=WIDTH, max_seq_len=16, qk_norm=False, attention_sinks=True),
-            nope=True, projected_sinks=True).init(jax.random.key(0), jnp.zeros((1, 4, FEATURES)))
+        QKClip(0.0)
 
     # `clipped` zero-head VJP + tie and 2nd derivative.
     x_zero = jnp.zeros((2, 3, 8), jnp.float32).at[1].set(5.0)
@@ -115,25 +116,21 @@ def test_attention_terms_validation_clip_derivatives_and_relative_band_contracts
     assert float(jax.grad(lambda v: clipped(v[None], 2.0, 1.0)[0])(jnp.float32(1.0))) == 0.75
     assert float(jax.grad(jax.grad(lambda v: clipped(v[None], 1.0, 1.0)[0]))(jnp.float32(1.0))) == -0.25
 
-    # Bidirectional layer refuses relative bias; relative bias ignores key_positions shift on pairwise mask.
-    layer = _layer()
-    x = jnp.asarray(np.random.default_rng(0xA772).normal(size=(ROWS, LENGTH, FEATURES)), jnp.float32)
-    layer.init(jax.random.key(0), x)
-    with pytest.raises(ValueError):
-        layer.clone(ctx=dataclasses.replace(layer.ctx, causal=False)).init(jax.random.key(0), x)
-    rng = np.random.default_rng(0xA772)
-    p_shapes = jax.eval_shape(lambda key, inp: nn.unbox(layer.init(key, inp)), jax.random.key(0), x)
-    params = jax.tree.map(
-        lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype), p_shapes)
+    # A pairwise mask fixes the relative offsets even when absolute key positions move.
+    params = _draw_weights(np.random.default_rng(0xA772), _weights(layer, x))
+    x = np.random.default_rng(0xA772).normal(size=x.shape).astype(x.dtype)
     causal = jnp.broadcast_to(jnp.tril(jnp.ones((LENGTH, LENGTH), bool)), (ROWS, LENGTH, LENGTH))
     places = jnp.broadcast_to(jnp.arange(LENGTH) + 100, (ROWS, LENGTH))
 
-    def run_rel(key_positions):
-        call = MixerCall(AttentionMetadata(pairwise_mask=causal, key_positions=key_positions))
-        run = attending("reference")(jax.jit(lambda p, inp: layer.apply(p, inp, call)))
-        return np.asarray(run(params, x))
+    @jax.jit
+    def runs(p, hidden, shifted):
+        def run(key_positions):
+            metadata = AttentionMetadata(pairwise_mask=causal, key_positions=key_positions)
+            return layer.apply(p, hidden, MixerCall(metadata))
+        return run(shifted), run(None)
 
-    np.testing.assert_array_equal(run_rel(places), run_rel(None))
+    with generation.chosen(attention="reference"):
+        np.testing.assert_array_equal(*runs(params, x, places))
 
     # `relative_band.dense` equals `relative_logits` wherever a row's padding lies among its queries (a share
     # of them, and each row's first), groups products per `BAND_GROUP`, and handles empties.
@@ -184,14 +181,12 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
     coords = coordinates((1, BANDED), positions=jnp.arange(BANDED)[None])
     stated = MixerCall(AttentionMetadata(coordinates=coords))
     x_shape = jax.ShapeDtypeStruct((1, BANDED, FEATURES), jnp.float32)
-    param_shapes = jax.eval_shape(lambda key, x: nn.unbox(layer.init(key, x)), jax.random.key(0), x_shape)
+    param_shapes = _weights(layer, x_shape)
 
     def draw(seed):
         rng = np.random.default_rng([0xBA4D, seed])
         x = rng.normal(size=(1, BANDED, FEATURES)).astype(np.float32)
-        params = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype),
-                              param_shapes)
-        return params, x
+        return _draw_weights(rng, param_shapes), x
 
     def stepped(net, call):
         def summed(p, x):
@@ -229,71 +224,69 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
         assert quadratic not in staged(MixerCall()) and quadratic in staged(stated)
         assert not staged(None) & {(1, HEADS, queries, BANDED) for queries in (cut, BANDED - cut)}
     with generation.chosen(attention="reference"):
-        assert banded not in staged(MixerCall()) and quadratic in staged(MixerCall())
+        dense = staged(MixerCall())
+        assert banded not in dense and quadratic in dense
 
-    wide = stepped(layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64)), stated)
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_as_exact(attending("rime")(stepped(layer, MixerCall())),
                     attending("rime")(stepped(layer, stated)), draw, "a relative bias as a band",
-                    seeds=SEEDS, truth_fn=attending("reference")(wide))
-    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+                    seeds=SEEDS, truth_fn=attending("reference")(stepped(wide, stated)))
     assert_as_exact(attending("rime")(jax.jit(cached(layer))),
                     attending("reference")(jax.jit(cached(layer))), draw, "a cached relative bias as a band",
                     seeds=SEEDS, truth_fn=attending("reference")(jax.jit(cached(wide))))
 
 
 def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
-    """A relative bias layer decoded through its cache (`decode_through`: a prefill, then one token a step),
-    the cache wider than its band: each step reads as a cached block does
-    (`CausalSelfAttention._cursor_step`), its bias the band about its slot (`RelativeTerms.band`) Rime's
-    attention takes, never a bias or a mask over the cache's every slot; on par with its whole calls over each
-    prefix on the reference path (`as_stepped`, check 1)."""
+    """A cached step uses the bias band at its slot and matches each whole prefix."""
     spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=24)
     capacity, prefill, length = 2048, 37, 42  # A cache wider than the band (`band.band_width`).
     layer = CausalSelfAttention(MixerContext(
         emb_features=FEATURES, num_heads=HEADS, num_kv_heads=KV_HEADS, head_dim=WIDTH, max_seq_len=capacity,
         qk_norm=False, dtype=jnp.float32), nope=True, relative_bias=spec)
-    params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((ROWS, prefill, FEATURES)), MixerCall()))
+    prompt = jax.ShapeDtypeStruct((ROWS, prefill, FEATURES), jnp.float32)
+    token = jax.ShapeDtypeStruct((ROWS, 1, FEATURES), jnp.float32)
+    params = _weights(layer, prompt)
 
     def draw(seed):
         rng = np.random.default_rng([0x19820, seed])
-        drawn = jax.tree.map(lambda leaf: jnp.asarray(rng.normal(scale=0.5, size=leaf.shape), leaf.dtype),
-                             params)
-        return drawn, jnp.asarray(rng.normal(size=(ROWS, length, FEATURES)), jnp.float32)
+        return _draw_weights(rng, params), rng.normal(size=(ROWS, length, FEATURES)).astype(np.float32)
 
     def decoded(variables, x):
         return decode_through(layer, variables, x, prefill)[0]
 
-    whole, wide = jax.jit(layer.apply), jax.jit(layer.clone(ctx=dataclasses.replace(
-        layer.ctx, dtype=jnp.float64)).apply)
-    step = MixerCall(decode=True)
+    def step(variables, x):
+        return layer.apply(variables, x, MixerCall(decode=True), mutable=["cache"])
+
     with generation.chosen(attention="rime"):
-        _, opened = layer.apply(params, jnp.zeros((ROWS, 1, FEATURES)), step, mutable=["cache"])
-        _, wrote = layer.apply({**params, **opened}, jnp.zeros((ROWS, prefill, FEATURES)), step,
-                               mutable=["cache"])
-        program = jax.make_jaxpr(lambda x: layer.apply({**params, **wrote}, x, step, mutable=["cache"]))(
-            jnp.zeros((ROWS, 1, FEATURES)))
+        _, opened = jax.eval_shape(step, params, token)
+        _, wrote = jax.eval_shape(step, {**params, **opened}, prompt)
+        program = jax.make_jaxpr(step)({**params, **wrote}, token)
     staged = {var.aval.shape for eqn in equations(program.jaxpr) for var in eqn.outvars
               if isinstance(var.aval, ShapedArray)}
     assert (ROWS, HEADS, 1, band.band_width(spec.extent)) in staged
     assert not {(ROWS, HEADS, 1, capacity), (ROWS, 1, 1, capacity)} & staged, staged
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_as_exact(attending("rime")(jax.jit(decoded)),
-                    attending("reference")(lambda v, x: as_stepped(lambda held: whole(v, held), x, prefill)),
+                    attending("reference")(prefixes_forward(layer, prefill)),
                     draw, "a relative bias decoded through its band", seeds=SEEDS,
-                    truth_fn=attending("reference")(
-                        lambda v, x: as_stepped(lambda held: wide(v, held), x, prefill)))
+                    truth_fn=attending("reference")(jax.jit(wide.apply)))
 
 
 _BAND_CASES = {
     "sliding": {"causal": True, "window": 300, "extent": 300},
     "full": {"causal": False, "extent": 300},
     "rows-apart": {"causal": True, "extent": 1024, "offset": (0, 2048), "shared": True},
+    "cached": {"causal": False, "extent": 300, "offset": (1000, 1700)},
 }
 
 
 @pytest.mark.parametrize("case", sorted(_BAND_CASES))
 def test_a_band_bias_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path(case):
-    """Native `Kind.BAND` bias holds Check 1 across two `BAND_GROUP`s (sliding, full, wide shared offsets)."""
-    queries, heads, kv_heads, width_d = 1024, 4, 2, 32
+    """Compare bias values and every gradient across groups, sliding windows, shared offsets
+    and a short cached block with a distinct first slot per row."""
+    cached = case == "cached"
+    queries, keys = (6, 2048) if cached else (1024, 1024)
+    heads, kv_heads, width_d = 4, 2, 32
     opts = _BAND_CASES[case]
     extent, causal, window = opts["extent"], opts["causal"], opts.get("window")
     bwidth = band.band_width(extent)
@@ -301,68 +294,37 @@ def test_a_band_bias_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path
     rows = 1 if opts.get("shared") else 2
     origins = band.band_origins(first[:, None] + jnp.arange(queries, dtype=jnp.int32), extent)
     at = origins[:, None, :, None] + jnp.arange(bwidth, dtype=jnp.int32)
-    inside, clipped_at = (at >= 0) & (at < queries), jnp.clip(at, 0, queries - 1)
-    keep = kept(queries, queries, causal=causal, sliding_window=window)
+    inside, clipped_at = (at >= 0) & (at < keys), jnp.clip(at, 0, keys - 1)
+    keep = kept(queries, keys, causal=causal, sliding_window=window)
 
     @jax.jit
     def terms(q, k, v, vals, dout):
-        dense = BandBias(vals, origins, extent).dense(queries)
+        dense = BandBias(vals, origins, extent).dense(keys)
         out, dq, dk, dv, b_grad = traced_attention_terms(q, k, v, dout, keep, bias=dense)
         read = jnp.where(inside, jnp.take_along_axis(
             b_grad, jnp.broadcast_to(clipped_at, (*b_grad.shape[:-1], bwidth)), axis=-1), 0.0)
         return out, dq, dk, dv, read.sum(axis=0, keepdims=True) if rows == 1 else read
 
     def drawn(seed):
-        rng = np.random.default_rng([0x13138, seed])
-        q, k, v, cot = (jnp.asarray(rng.standard_normal(s, dtype=np.float32), jnp.bfloat16) for s in (
-            (2, queries, heads, width_d), (2, queries, kv_heads, width_d),
-            (2, queries, kv_heads, width_d), (2, queries, heads, width_d)))
-        vals = jnp.asarray(np.float32(0.5) * rng.standard_normal((rows, heads, queries, bwidth),
-                                                                 dtype=np.float32), jnp.float32)
-        return q, k, v, vals, cot
+        rng = np.random.default_rng([0x19820 if cached else 0x13138, seed])
 
-    def attended(implementation):
-        def call(q, k, v, vals):
-            bias = BandBias(vals, origins, extent)
-            return scaled_dot_product_attention(
-                q, k, v, bias=bias.dense(queries) if implementation == "reference" else bias,
-                causal=causal, sliding_window=window, implementation=implementation)
+        def draw(length, n):
+            return rng.standard_normal((2, length, n, width_d), dtype=np.float32).astype(jnp.bfloat16)
 
-        return with_gradients(call)
-
-    assert_as_exact(jax.jit(attended("rime")), jax.jit(attended("reference")), drawn,
-                    f"a {case} band of extent {extent} on Rime's attention", seeds=SEEDS, terms=terms)
-
-
-def test_a_cached_blocks_band_on_rime_is_on_par_with_its_dense_bias_on_the_reference_path():
-    """A cached block's few queries over a cache wider than their band, each row's band from its own first
-    slot (`band.band_origins` of its queries' slots, a decode or verify step's relative bias,
-    `RelativeTerms.band`): on Rime's attention, each row's band origins its own (`composites.Bias`' band), on
-    par with its dense bias on the reference path (check 1)."""
-    queries, keys, heads, kv_heads, width_d, extent = 6, 2048, 4, 2, 32, 300
-    slots = jnp.asarray([1000, 1700], jnp.int32)[:, None] + jnp.arange(queries, dtype=jnp.int32)[None, :]
-    origins = band.band_origins(slots, extent)
-    bwidth = band.band_width(extent)
-
-    def drawn(seed):
-        rng = np.random.default_rng([0x19820, seed])
-        q, k, v = (jnp.asarray(rng.standard_normal(s, dtype=np.float32), jnp.bfloat16) for s in (
-            (2, queries, heads, width_d), (2, keys, kv_heads, width_d), (2, keys, kv_heads, width_d)))
-        vals = jnp.asarray(np.float32(0.5) * rng.standard_normal((2, heads, queries, bwidth),
-                                                                 dtype=np.float32), jnp.float32)
-        cot = jnp.asarray(rng.standard_normal((2, queries, heads, width_d), dtype=np.float32), jnp.bfloat16)
-        return q, k, v, vals, cot
+        q, k, v = draw(queries, heads), draw(keys, kv_heads), draw(keys, kv_heads)
+        cot = None if cached else draw(queries, heads)
+        vals = np.float32(0.5) * rng.standard_normal((rows, heads, queries, bwidth), dtype=np.float32)
+        return q, k, v, vals, draw(queries, heads) if cot is None else cot
 
     def attended(implementation):
         def call(q, k, v, vals):
             bias = BandBias(vals, origins, extent)
             return scaled_dot_product_attention(
                 q, k, v, bias=bias.dense(keys) if implementation == "reference" else bias,
-                implementation=implementation)
+                causal=causal, sliding_window=window, implementation=implementation)
 
         return with_gradients(call)
 
     assert_as_exact(jax.jit(attended("rime")), jax.jit(attended("reference")), drawn,
-                    "a cached block's band on Rime's attention", seeds=SEEDS)
-
-
+                    f"a {case} band of extent {extent} on Rime's attention", seeds=SEEDS,
+                    terms=None if cached else terms)
