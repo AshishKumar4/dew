@@ -562,6 +562,13 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None)
     if not flat_args:
         return fn(*args)
     in_avals = tuple(core.typeof(x) for x in flat_args)
+    # Shardy has no propagation rule for `stablehlo.composite` across multi-device `Auto` axes
+    # and would all-gather Auto-sharded operands; skip wrapping on Auto-sharded meshes (single-GPU,
+    # `Manual`, and `Explicit` meshes carry explicit shardings and partition without collectives).
+    meshes = [jax.sharding.get_abstract_mesh(),
+              *(aval.sharding.mesh for aval in in_avals if isinstance(aval, core.ShapedArray))]
+    if any(mesh.shape[axis] > 1 for mesh in meshes for axis in mesh.auto_axes):
+        return fn(*args)
     debug_info = api_util.debug_info("xla_passthrough", fn, args, {})
     closed_jaxpr, consts, out_tree = lax_internal._trace_composite_to_jaxpr(
         fn, in_tree, in_avals, XLA_PASSTHROUGH, debug_info)

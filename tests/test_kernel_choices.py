@@ -445,3 +445,20 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
     assert not any(failures.values()), failures
     (override_mod,) = hlo.compiled_modules(override_compiled)
     assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
+
+    # Multi-device Explicit mesh preserves both call-scoped XLA choice and shard-local lowering
+    # with zero cross-device collectives.
+    from jax.sharding import AxisType
+    from sharded import collective_axes
+
+    exp_mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 2)), ("data",),
+                    axis_types=(AxisType.Explicit,))
+    x_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                 sharding=NamedSharding(exp_mesh, PartitionSpec("data", None)))
+    w_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
+                                 sharding=NamedSharding(exp_mesh, PartitionSpec()))
+    with compiling_for("sm103", exp_mesh):
+        exp_compiled = jax.jit(inner_xla_only).lower(x_exp, w_exp).compile()
+    (exp_mod,) = hlo.compiled_modules(exp_compiled)
+    assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
+    assert not collective_axes(exp_compiled, exp_mesh), collective_axes(exp_compiled, exp_mesh)
