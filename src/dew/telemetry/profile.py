@@ -18,8 +18,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from types import TracebackType
@@ -30,7 +30,7 @@ import jax
 from dew._devices import is_gpu
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON
-from dew.telemetry.benchmark import UNGRAPHED_FLAG
+from dew.telemetry.benchmark import UNGRAPHED_FLAG, CuptiHeld
 
 
 @runtime_checkable
@@ -48,6 +48,9 @@ class ProfileRunning(RuntimeError):
 
 _active: Profiler | None = None
 _lifecycle = threading.Lock()
+_timers = 0
+_reading = False
+_detach: Callable[[], None] | None = None
 _logger = logging.getLogger(__name__)
 
 
@@ -147,15 +150,39 @@ def active_profile() -> Profiler | None:
     return owner if owner is not None and owner._phase == "running" else None
 
 
-def release_cupti(finalize: Callable[[], None]) -> None:
-    """Detach a timing session only while no capture owns the process, including startup and stop.
+@contextmanager
+def cupti_scope(*, reading: bool = False, finalize: Callable[[], None] | None = None) -> Iterator[None]:
+    """Share one process attachment across open timers and their reads.
 
-    A capture can start after the last timed call. Hold its lifecycle lock through finalization so
-    it cannot claim CUPTI between the ownership check and the detach.
+    Only one measurement can be in flight. Release the lock while it waits for the device so another
+    thread can leave its session. A capture or an external subscriber can take over between reads.
     """
+    global _timers, _reading, _detach
     with _lifecycle:
-        if _active is None:
-            finalize()
+        if reading:
+            if _active is not None:
+                raise CuptiHeld(f"the profile capture at {_active.directory} holds CUPTI")
+            if _reading:
+                raise CuptiHeld("another device timing is reading CUPTI")
+            _reading = True
+            if finalize is not None:
+                _detach = finalize
+        _timers += 1
+    try:
+        yield
+    except CuptiHeld:
+        if reading:
+            with _lifecycle:
+                _detach = None
+        raise
+    finally:
+        with _lifecycle:
+            if reading:
+                _reading = False
+            _timers -= 1
+            if not _timers and _detach is not None:
+                release, _detach = _detach, None
+                release()
 
 
 def _drain() -> None:
@@ -413,10 +440,13 @@ class Profiler:
         return active_profile() is self
 
     def start(self) -> Self:
-        global _active
+        global _active, _detach
         with _lifecycle:
             if _active is not None:
                 raise ProfileRunning("A Dew profile is already running in this process")
+            if _reading:
+                raise ProfileRunning("A device timing is using CUPTI in this process")
+            _detach = None
             _active = self
             self._phase = "starting"
         session: jax.profiler.ProfileSession | None = None

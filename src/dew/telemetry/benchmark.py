@@ -348,7 +348,7 @@ class DeviceTime:
 
         self._cupti = profiler.Cupti(finalize=False) if cupti is None else cupti
         self._held_error = profiler.CuptiHeldError
-        self._attached = False
+        self._finalize = profiler.Cupti.finalize_process if cupti is None else None
         self._joined: dict[tuple[Callable, bool], Callable] = {}
         self._evicting: jax.Array | None = None
 
@@ -397,20 +397,13 @@ class DeviceTime:
 
     def _read(self, fn: Callable, *args) -> tuple[KernelTime, ...]:
         """Time one call, leaving CUPTI to an active capture or another subscriber."""
-        from dew.telemetry.profile import active_profile
+        from dew.telemetry.profile import cupti_scope
 
-        if (capture := active_profile()) is not None:
-            self._attached = False
-            raise CuptiHeld(f"this process's profile capture ({capture.directory}) holds CUPTI's one "
-                            "subscription: read device time outside it, or read the capture's kernels")
-        # A failed call can attach CUPTI. A refused subscription belongs to another profiler, even
-        # when this session successfully timed an earlier call.
-        self._attached = True
-        try:
-            _, timings = self._cupti.measure(fn, aggregate=False)(*args)
-        except self._held_error as error:
-            self._attached = False
-            raise CuptiHeld(str(error)) from error
+        with cupti_scope(reading=True, finalize=self._finalize):
+            try:
+                _, timings = self._cupti.measure(fn, aggregate=False)(*args)
+            except self._held_error as error:
+                raise CuptiHeld(str(error)) from error
         # The profiler's aggregate is a scalar. One unaggregated iteration returns the kernel list.
         read = cast(Sequence[tuple[str, float]] | None, timings)
         if not read:
@@ -711,14 +704,10 @@ def device_time() -> Iterator[DeviceTime | TpuTime]:
     if jax.default_backend() == "tpu":
         yield TpuTime()
         return
-    from dew.telemetry.profile import release_cupti
+    from dew.telemetry.profile import cupti_scope
 
-    session = DeviceTime()
-    try:
-        yield session
-    finally:
-        if session._attached:
-            release_cupti(session._cupti.finalize_process)
+    with cupti_scope():
+        yield DeviceTime()
 
 
 class WindowRefused(RuntimeError):
