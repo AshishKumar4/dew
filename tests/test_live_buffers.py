@@ -537,6 +537,14 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions
                 if "output_dims" in instruction.frontend_attributes.map]
+    # Portable CPU / non-native dtypes (including float64 under x64) reduce cleanly to `weight_period` groups.
+    with jax.experimental.enable_x64():
+        f64_x = jax.ShapeDtypeStruct((16, 8), jnp.float64)
+        f64_stat = jax.ShapeDtypeStruct((16,), jnp.float32)
+        f64_w = jax.ShapeDtypeStruct((8,), jnp.float64)
+        dx64, dw64 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w),
+                                    f64_x, f64_x, f64_stat, f64_w)
+        assert dx64.shape == (16, 8) and dw64.shape == (1, 8), (dx64.shape, dw64.shape)
 
 
 def test_a_launchs_stated_output_it_updates_in_place_is_what_it_states():

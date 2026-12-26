@@ -27,9 +27,6 @@ from .common import (
     planning_target,
 )
 
-_CPU_NORM_BWD_GROUPS: int = 128
-_RIME_ROW_IO_TAGS: frozenset[str] = frozenset(("f32", "bf16", "f16", "fp8_e4m3", "fp8_e5m2"))
-
 
 @functools.lru_cache(maxsize=512)
 def _planned_norm_bwd_groups(sm: str, rows: int, cols: int, io_tag: str,
@@ -49,16 +46,17 @@ def _norm_bwd_groups(rows: int, cols: int, io_dtype: jnp.dtype, *,
     period = max(1, int(weight_period))
     if rows <= 0 or cols <= 0:
         return period
+    from dew._rime.rows_dispatch import io_dtype_tag, target_sm
+
     sm = planning_target()
     if sm is None:
-        from dew._rime.rows_dispatch import target_sm
         sm = target_sm()
-    io_tag = _dtype_tag(io_dtype)
-    if sm is not None and io_tag in _RIME_ROW_IO_TAGS:
-        return _planned_norm_bwd_groups(sm, int(rows), int(cols), io_tag, period, bool(gated))
-    row_groups = max(1, rows // period)
-    per_period = min(row_groups, max(1, _CPU_NORM_BWD_GROUPS // period))
-    return period * per_period
+    if sm is None:
+        return period
+    io_tag = io_dtype_tag(io_dtype)
+    if io_tag is None:
+        return period
+    return _planned_norm_bwd_groups(sm, int(rows), int(cols), io_tag, period, bool(gated))
 
 
 def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1) -> jax.Array:
@@ -529,7 +527,7 @@ def mhc_collapsed_norm(streams_in: jax.Array, pre: jax.Array, *rest: jax.Array, 
     groups = (
         _norm_bwd_groups(streams_in.shape[0], streams_in.shape[1] // streams, streams_in.dtype)
         if (backward and has_weight)
-        else None
+        else (1 if backward else None)
     )
     return _emit(
         "rime.mhc_collapsed_norm",
