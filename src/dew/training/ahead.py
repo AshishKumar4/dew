@@ -632,7 +632,7 @@ class AheadOfTime:
         if found and found[0].platform == "tpu" and (
                 self.built.tpu_compiler is None or live.tpu_compiler is None):
             return False
-        return not (found and found[0].platform == "gpu" and not self._supports_device(gpu_target()))
+        return not (found and is_gpu(found[0].platform) and not self._supports_device(gpu_target()))
 
     def load_pretraced(
         self, *, devices: Sequence, has_sampled: bool, has_prepare: bool = False,
@@ -1008,13 +1008,13 @@ def programs_need(device, programs: Iterable[tuple[CompiledMemory | None, int, i
     first call builds, admitted as the planner admits a step (`room.admission`) and read
     as a limit of that GPU's pool (`least_limit`, whatever share takes it). None for a device of no GPU
     pool (a TPU's, whose topology states its own; a CPU's, but one standing in for a GPU, `stand_in_gpus`)
-    and where a program states no memory."""
+    and where a program states no memory. A GPU of XLA's or of Rime's plugin (`is_gpu`) alike."""
     from dew.telemetry.room import admission
     from dew.training.memory import least_limit
 
     programs = list(programs)
     stated = [(memory, held, built) for memory, held, built in programs if memory is not None]
-    gpu = device.platform == "gpu" or device in STATED_GPUS
+    gpu = is_gpu(device.platform) or device in STATED_GPUS
     if not gpu or not programs or len(stated) < len(programs):
         return None
     return least_limit(device, [admission(memory, held, built) for memory, held, built in stated])

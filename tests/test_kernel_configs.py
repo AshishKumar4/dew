@@ -771,3 +771,24 @@ def test_a_build_pinned_to_a_kind_loads_on_no_list_mixing_kinds_in_either_order(
             host_kind(mixed)
         loading = dataclasses.replace(pinned, device_kind=held_kind(mixed))
         assert pinned.differences(loading) != [] and canonical.differences(loading) == []
+
+
+def test_a_gpu_of_either_client_states_the_least_limit_a_builds_programs_need():
+    """The least allocator limit a build's programs need (`programs_need`) is stated for a GPU of Rime's PJRT
+    plugin (`rime_cuda`) as for one of XLA's, so a build over either is held to it; a CPU, standing in for no
+    GPU, states none (row 20291)."""
+    from typing import NamedTuple
+
+    from dew.telemetry.instrumentation import CompiledMemory
+    from dew.training.ahead import programs_need
+
+    class Device(NamedTuple):
+        platform: str
+        local_hardware_id: int = 0
+
+    step = CompiledMemory(argument=1 << 20, output=1 << 10, alias=0, temp=1 << 22, generated_code=0)
+    need = {platform: programs_need(Device(platform), [(step, 0, 0)])
+            for platform in ("gpu", "rime_cuda", "cpu")}
+    assert need["gpu"] is not None and need["gpu"] >= step.argument + step.temp
+    assert need["rime_cuda"] == need["gpu"]
+    assert need["cpu"] is None
