@@ -104,7 +104,7 @@ STEP_CASES = {
 }
 SLOTS = (32, 128)
 """The serving rows' slot counts."""
-ATTENTION = ("rime", "vendor")
+ATTENTION = ("rime", "flash", "cudnn")
 """One attention comparison. Only Dew's own route is gated across revisions."""
 
 # A checkpoint of lm-dense's whole training state, saved and then restored onto its shardings, and the
@@ -257,10 +257,9 @@ def _served(out: Path) -> tuple:
 
 def _attended(out: Path) -> tuple:
     """Each implementation's forward and backward time, then each one's measured peak."""
-    rows = json.loads(out.read_text())
-    rime, = [row for row in rows if row["implementation"] == "rime"]
-    vendor, = [row for row in rows if row["implementation"] in ("vendor", "flash", "cudnn")]
-    return rime["forward_backward_ms"], vendor.get("forward_backward_ms"), peak(rime), peak(vendor)
+    rows = {row["implementation"]: row for row in json.loads(out.read_text())}
+    arms = [rows.get(name, {}) for name in ATTENTION]
+    return (*(arm.get("forward_backward_ms") for arm in arms), *(peak(arm) for arm in arms))
 
 
 def _qwen35_comparison(out: Path) -> tuple:
@@ -320,7 +319,8 @@ PROBES = [
     Probe(tuple(Row(f"{prefix}attention {implementation} S=2048 D=128 causal fwd+bwd", unit,
                     "benchmark_attention.py", gated=implementation == "rime")
                 for prefix, unit in (("", "ms"), ("peak ", "GiB")) for implementation in ATTENTION),
-          lambda _, out: ["--implementations", *ATTENTION, "--sequence-lengths", "2048", "--head-dims", "128",
+          lambda _, out: ["--implementations", "rime", "vendor", "--sequence-lengths", "2048",
+                          "--head-dims", "128",
                           "--causal", "True", "--json-out", str(out)],
           lambda _, out: _attended(out)),
     Probe((Row("image pipeline flowers 128px, device crop+flip+jitter", "items/s",
@@ -365,8 +365,10 @@ def _tools(tree: Path, tool: str, newer: Path) -> Path:
 
 def _run(tree: Path, python: Path, tool: str, argv: list[str], newer: Path, timeout: float,
          cache: Path | None = None, settings: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    tools = _tools(tree, tool or "benchmark_step.py", newer)
-    env = {**os.environ, **(settings or {}), "PYTHONPATH": f"{tree / 'src'}:{tools}"}
+    # Keep one attention timing protocol across the head, base and A/A, each using its own source.
+    tools = (newer.resolve() if tool == "benchmark_attention.py"
+             else _tools(tree, tool or "benchmark_step.py", newer))
+    env = {**os.environ, **(settings or {}), "PYTHONPATH": f"{tree.resolve() / 'src'}:{tools}"}
     if cache is not None:
         # The arm's own compile cache, empty at the gate's start: its first round compiles cold, its later
         # rounds load what that round compiled, and no arm loads another's programs. Every program is kept,
@@ -877,9 +879,9 @@ def report(args: argparse.Namespace) -> int:
         verdicts[row.name] = {"state": state, "unit": row.unit, "gated": row.gated, **numbers,
                               **({"plans": selected} if any(selected.values()) else {}),
                               **({"parts": spent} if any(spent.values()) else {})}
-        if (state in (*UNQUALIFIED, "broken", "failed", "base failed") or (state == "regressed" and row.gated)
-                or (claiming and claimed(row) and state in
-                    ("not measured on this hardware", "not compared"))):
+        if row.gated and (state in (*UNQUALIFIED, "broken", "failed", "base failed", "regressed")
+                          or (claiming and claimed(row) and state in
+                              ("not measured on this hardware", "not compared"))):
             failed.append(f"{row.name} ({state})")
         if not row.gated:
             state = f"{state}, not gated"

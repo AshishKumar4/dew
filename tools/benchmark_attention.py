@@ -19,7 +19,7 @@ import os
 import statistics
 import sys
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, get_args
 
 import jax
 import jax.numpy as jnp
@@ -27,19 +27,22 @@ import numpy as np
 import tokamax
 import tyro
 
-from dew.nn.attention import attention_case
+from dew.nn.attention import AttentionImpl, attention_case
 from dew.nn.attention_kernels import ATTENTION
 from dew.nn.flops import attention_flops
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import KernelRefused, Unlowerable
 from dew.nn.kernels.targets import capability
+from dew.nn.visibility import window_sides
 from dew.telemetry.benchmark import largest_difference, samples
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import peak_memory
 
-IMPLEMENTATIONS = (*(kernel.name for kernel in ATTENTION.kernels), "vendor", "jax_cudnn", "tokamax_triton")
+UPSTREAM = ("jax_cudnn", "tokamax_triton")
+IMPLEMENTATIONS = (*(k.name for k in ATTENTION.kernels if k.name in get_args(AttentionImpl)),
+                   "vendor", *UPSTREAM)
 TOKEN_HEAD_BUDGET = 2 ** 19
 
 
@@ -112,22 +115,19 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
     from dew.nn.attention import attention_implementation, scaled_dot_product_attention
     from dew.nn.local_attention import local_attention
     window, softcap = config.sliding_window, config.softcap
-    if sinks is not None and implementation in ('jax_cudnn', 'tokamax_triton'):
-        raise ValueError(f"{implementation} takes no attention sinks")
-    if block_groups is not None and implementation in ('jax_cudnn', 'tokamax_triton'):
-        raise ValueError(f"{implementation} takes no block groups")
-    if runs is not None and implementation in ('jax_cudnn', 'tokamax_triton'):
-        raise ValueError(f"{implementation} takes no key runs")
-    if softcap is not None and implementation == 'jax_cudnn':
-        raise ValueError("jax_cudnn takes no softcap")
+    local = None if window is None else window_sides(causal, window)
+    if implementation in UPSTREAM:
+        for feature, operand in (("sinks", sinks), ("block groups", block_groups), ("key runs", runs)):
+            if operand is not None:
+                raise NotImplementedError(f"{implementation} takes no {feature}")
     if implementation == 'jax_cudnn':
-        # jax.nn's own cuDNN call, which takes heads wider than Dew's cudnn path does, over the call's window:
-        # a causal one's w most recent keys, else the keys within w - 1 of the query on either side.
-        local = None if window is None else (window - 1, 0 if causal else window - 1)
+        if softcap is not None:
+            raise NotImplementedError("jax_cudnn takes no softcap")
+        if local is not None and local[1]:
+            raise NotImplementedError("jax_cudnn takes only a left window")
         return lambda q, k, v: jax.nn.dot_product_attention(q, k, v, is_causal=causal,
                                                             local_window_size=local, implementation='cudnn')
     if implementation == 'tokamax_triton':
-        local = None if window is None else (window - 1, 0)
         return lambda q, k, v: tokamax.dot_product_attention(
             q, k, v, is_causal=causal, local_window_size=local,
             logits_soft_cap=softcap, implementation='triton')
@@ -150,20 +150,43 @@ def lowering_target(implementation: str, config: BenchmarkConfig):
         jax.sharding.AbstractMesh((), (), abstract_device=device))
 
 
+def _vendor_order(facts, config):
+    device = capability(generation.device_generation())
+    # The RTX PRO 6000 prefill grid favors FlashAttention-2 at d64 and d256 and cuDNN at d128.
+    # Training has its own FlashAttention-2 comparison.
+    g4 = ("g4" in generation.gpu_target().aliases and (facts.rows, facts.queries) in ((1, 4096), (2, 8192))
+          and (facts.heads, facts.kv_heads) == (32, 8) and facts.head_dim == facts.value_dim
+          and facts.head_dim in (64, 128, 256) and config.sliding_window is None
+          and not (config.forward_only and facts.head_dim == 128))
+    flash_first = g4 or (device is not None and device[0] in (8, 9))
+    return ("flash", "cudnn") if flash_first else ("cudnn", "flash")
+
+
 def _vendor(query, key, value, config, causal, sinks, groups, runs):
-    """Ask the installed kernels which can train this shape without executing either arm."""
+    """Filter the measured order by the installed kernels' actual support."""
     facts = attention_case(query, key, value=value, causal=causal, sliding_window=config.sliding_window,
                            sinks=sinks, softcap=config.softcap, block_groups=groups, planned=False,
                            key_runs=None if runs is None else runs[0], named="vendor")
-    device = capability(generation.device_generation())
-    order = ("flash", "cudnn") if device is not None and device[0] in (8, 9) else ("cudnn", "flash")
     reasons = []
-    for name in order:
+    for name in _vendor_order(facts, config):
         refusal = ATTENTION.kernel(name).refused(facts, forced=True)
         if refusal is None:
             return name, reasons
         reasons.append(f"{name}: {refusal}")
     raise NotImplementedError("; ".join(reasons))
+
+
+def _selected(call, implementation):
+    """Time a named production kernel only when the dispatch actually selected it."""
+    if implementation in UPSTREAM:
+        return jax.block_until_ready(call())
+    with generation.routes() as routes:
+        output = jax.block_until_ready(call())
+    for route in routes:
+        if (route.choice in (generation.Choice.ATTENTION, generation.Choice.DECODE)
+                and route.kernel != implementation):
+            raise NotImplementedError(f"{implementation} handed off to {route.kernel}: {route.refusal}")
+    return output
 
 
 def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
@@ -203,12 +226,12 @@ def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
                     q, k, v, config, causal, sinks, block_groups, runs)
             kernel = attention_fn(row["implementation"], config, causal, sinks, block_groups=block_groups,
                                   runs=runs)
-            fn = program(kernel)
-            out = jax.block_until_ready(fn(q, k, v))
+            forward = functools.partial(program(kernel), q, k, v)
+            out = _selected(forward, row["implementation"])
         except errors as error:
             return {**row, "served": False, "reason": f"{type(error).__name__}: {error}"}, calls
         row["served"] = True
-        calls["forward"] = functools.partial(fn, q, k, v)
+        calls["forward"] = forward
 
         def loss(q, k, v, cotangent):
             return jnp.sum(kernel(q, k, v).astype(jnp.float32) * cotangent)
@@ -217,7 +240,7 @@ def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
         if not config.forward_only:
             train = functools.partial(program(jax.grad(loss, argnums=(0, 1, 2))), q, k, v, cotangent)
             try:
-                grads = jax.block_until_ready(train())
+                grads = _selected(train, row["implementation"])
             except errors as error:
                 row["backward_reason"] = f"{type(error).__name__}: {error}"
             else:
@@ -246,12 +269,14 @@ def measure(group: list[dict], config: BenchmarkConfig) -> list[dict]:
         live = [(row, calls[phase]) for row, calls in prepared if phase in calls]
         key = f"{phase}_samples_ms"
         for row, call in live:
-            samples(call, warmup=config.warmup, repeats=0)
+            with lowering_target(row["implementation"], config):
+                samples(call, warmup=config.warmup, repeats=0)
             row[key] = []
         for _ in range(config.steps):
             for index in rng.permutation(len(live)):
                 row, call = live[index]
-                seconds, = samples(call, warmup=0, repeats=1)
+                with lowering_target(row["implementation"], config):
+                    seconds, = samples(call, warmup=0, repeats=1)
                 row[key].append(seconds * 1e3)
         for row, _ in live:
             ms = statistics.median(row[key])
