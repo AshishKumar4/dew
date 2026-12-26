@@ -155,7 +155,7 @@ class _Array:
     """An array operand of a launch as its recipe carries it, by its shape, its dtype's name, its manual
     axis type in its call's map (the axes it varies over, reduced or unreduced along), whether its type is
     `weak` and whether it is settled (`derivatives.settled`): a lowering reads no traced operand's
-    values (`tuning.KernelOp.lowering`), but a kernel's name reads each of these (`tuning.lowered_once`)."""
+    values (`tuning.KernelOp.lowering`)."""
 
     shape: tuple[int, ...]
     dtype: str
@@ -189,7 +189,6 @@ class Recipe:
     op: "tokamax.Op"
     arguments: dict
     config: Hashable
-    reverse: bool
     target: "GpuTarget"
     placement: Placement
     states: tuple[tuple[str, str | int, bytes], ...]
@@ -209,7 +208,6 @@ class _Taken:
     op: "tokamax.Op"
     arguments: "tokamax.BoundArguments"
     config: Hashable
-    reverse: bool
     target: "GpuTarget"
     placement: Certifying
     states: tuple
@@ -264,7 +262,7 @@ def tally() -> dict[str, int]:
         return dict(_TALLY)
 
 
-def shipped(op, arguments, config: Hashable, reverse: bool, target,
+def shipped(op, arguments, config: Hashable, target,
             placement: Certifying, asked: int) -> Future | None:
     """Send the launch certification asks for (`report.certified`), of the `arguments` this process lowers it
     of, to this process's lowering workers, the `asked`th of its block, started here at a block's
@@ -279,7 +277,7 @@ def shipped(op, arguments, config: Hashable, reverse: bool, target,
     workers = _workers(asked)
     if workers is None:
         return None
-    taken = _Taken(op, arguments, config, reverse, target, placement, _cache.trace_states(),
+    taken = _Taken(op, arguments, config, target, placement, _cache.trace_states(),
                    contextvars.copy_context(), nn.get_logical_axis_rules(),
                    lowering.lowering_inputs(placement[0]),
                    derivatives.settled_places(jax.tree.leaves(dict(arguments.arguments))))
@@ -566,7 +564,7 @@ def _recipe(taken: _Taken) -> Recipe:
     arguments = jax.tree.unflatten(structure, [
         _Array.of(leaf, settled=place in taken.settled) if tuning.traced_operand(leaf) else leaf
         for place, leaf in enumerate(leaves)])
-    return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
+    return Recipe(taken.op, arguments, taken.config, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
 
@@ -687,7 +685,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             stack.enter_context(generation.assumed(recipe.target) if restored is None
                                 else generation.as_target(recipe.target))
             stack.enter_context(derivatives.settled(*settled))
-            report.lowered_launch(recipe.op, arguments, recipe.config, placed, recipe.reverse,
+            report.lowered_launch(recipe.op, arguments, recipe.config, placed,
                                   _facts(recipe.inputs, mesh))
 
     noted = _Noted()

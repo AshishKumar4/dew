@@ -9,7 +9,6 @@ import functools
 import itertools
 import json
 import logging
-import math
 import os
 import threading
 from pathlib import Path
@@ -19,14 +18,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-import rime
 from fla_gdn_support import kda_training_cases
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
 from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
-from dew.nn.kernels.templates import assembled, compiling, report, swizzling
+from dew.nn.kernels.templates import assembled, compiling, report
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -630,70 +628,6 @@ def test_a_price_traced_held_by_stage_keys_the_stage_local_sites():
     assert options.price_context() is not None
     held, other = priced(((0, 4), (4, 4))), priced(((0, 8),))
     assert held is not None and held == priced(((0, 4), (4, 4))) and other is not None and other != held
-
-
-@pytest.mark.parametrize("swizzle", [swizzling.UNSWIZZLED, 32, 64, 128])
-def test_a_traced_staged_address_is_the_staging_rules_at_every_row_below_its_anchor(swizzle):
-    """The staged address traced in a kernel's MLIR (`swizzling.TracedStaging`), its anchor at a row and a
-    column and each row below it within the anchor's tile, folds to the staging's own address
-    (`rime.schedule_staged_address`) of that row and column, for a block of 256-byte rows at each swizzle: the
-    one traced form a drain reads a staged tile by."""
-    from jax._src.interpreters import mlir as jax_mlir
-    from jax._src.lib.mlir import passmanager
-    from jax.experimental.mosaic.gpu import utils as mgpu_utils
-    from jax.extend.mlir import ir
-    from jax.extend.mlir.dialects import func
-
-    row_bytes = 256
-    staging = swizzling.TracedStaging(row_bytes, swizzle)
-    cases = [(row, column, below) for row in range(0, 24, 3) for column in range(0, row_bytes, 48)
-             for below in (None, *range(swizzling.TILE_ROWS - row % swizzling.TILE_ROWS))]
-    with jax_mlir.make_ir_context(), ir.Location.unknown():
-        module = ir.Module.create()
-        i32 = ir.IntegerType.get_signless(32)
-        with ir.InsertionPoint(module.body):
-            function = func.FuncOp("addresses", ir.FunctionType.get([], [i32] * len(cases)))
-            with ir.InsertionPoint(function.add_entry_block()):
-                anchors = {(row, column): staging.anchor(mgpu_utils.c(row, i32), mgpu_utils.c(column, i32))
-                           for row, column, _ in cases}
-                func.ReturnOp([staging.address(anchors[row, column],
-                                               None if below is None else mgpu_utils.c(below, i32))
-                               for row, column, below in cases])
-        passmanager.PassManager.parse("builtin.module(canonicalize)").run(module.operation)
-        returned = function.entry_block.operations[len(function.entry_block.operations) - 1]
-        folded = [ir.IntegerAttr(value.owner.attributes["value"]).value for value in returned.operands]
-    assert folded == [rime.schedule_staged_address(row + (below or 0), column, row_bytes, swizzle)
-                      for row, column, below in cases]
-
-
-@pytest.mark.parametrize(("shape", "dtype"), [((128, 64), jnp.bfloat16), ((128, 192), jnp.bfloat16),
-                                              ((64, 64), jnp.float32), ((16, 8), jnp.bfloat16),
-                                              ((128, 128), jnp.int8), ((128, 64), jnp.int8)])
-def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_banks_once(shape, dtype):
-    """An mma.sync output tile's staging (`Issuer.fragment_swizzle`): each warp store of its accumulator
-    fragment (an 8-row slab by 8 columns, two elements a lane) passes shared memory's banks the fewest times
-    at the staging chosen, once a phase where a swizzle's row fits its columns, by the staging's own address
-    arithmetic (`rime.schedule_staged_address`), a one-byte tile's too, whose lanes' two elements fill half a
-    word; plain, rows of 128 bytes share their banks (row 5271's dense kernel gradient's bank conflicts)."""
-    from dew.nn.kernels.templates import mosaic_sm80
-
-    family = mosaic_sm80.Mma(jnp.dtype(dtype))
-    itemsize = jnp.dtype(dtype).itemsize
-    row_bytes = shape[1] * itemsize
-
-    def passes(swizzle: int) -> int:
-        addresses = [rime.schedule_staged_address(lane // 4, (2 * (lane % 4)) * itemsize, row_bytes, swizzle)
-                     for lane in range(32)]
-        return rime.schedule_wavefronts(addresses, 2 * itemsize)
-
-    chosen = family.fragment_swizzle(shape, dtype)
-    phases = math.ceil(32 * 2 * itemsize / 128)  # of 32 banks, 4 bytes each
-    if row_bytes % swizzling.NARROWEST_SWIZZLE_BYTES == 0:
-        assert chosen != swizzling.UNSWIZZLED and passes(chosen) == phases
-    else:
-        assert chosen == swizzling.UNSWIZZLED
-    if row_bytes == 128:
-        assert passes(swizzling.UNSWIZZLED) > phases
 
 
 def test_a_build_stating_its_gpus_kind_derives_from_that_parts_facts_and_loads_on_that_kind_alone():

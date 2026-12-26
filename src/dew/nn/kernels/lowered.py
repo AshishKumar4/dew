@@ -65,9 +65,7 @@ class KernelCall:
     """Whether a Pallas kernel declares the work it states the most its data takes, not its count
     (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
-    """The launch that traced a Mosaic GPU kernel, as its call's caller states it
-    (`launch_names.launch_declared`), beside its name, or an FFI kernel, as its call's frontend attribute
-    states it (`instrumentation.LAUNCH`); None where its call states none."""
+    """The launch named by the call's frontend attribute (`instrumentation.LAUNCH`), if present."""
 
     @property
     def operands(self) -> tuple[tuple[int, ...], ...]:

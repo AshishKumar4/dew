@@ -1,5 +1,4 @@
-"""The GEMM template, the Mosaic toolkit and the kernel matrices on GPUs (no unit tests there), in one
-process (`gpu_flow`): row 4474, row 4346, row 14105, rows 12721, 12743, rows 8547, 15029, row 1376."""
+"""Native GEMM kernels and their GPU correctness matrices."""
 
 import functools
 
@@ -10,23 +9,19 @@ import numpy as np
 import pytest
 import test_contracts_gemm as contracts_gemm
 import test_declared_cells_memory as declared_cells_memory
-import test_fed_walks as fed_walks
 import test_gemm_blockwise as gemm_blockwise
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
-import test_mosaic_toolkit as mosaic_toolkit
-import test_warpgroup_scan as warpgroup_scan
 from arm_store import ShapedAlike
 from gpu_flow import Cell, cells_of, covering, in_parts, parted, run_cells
 from jax.experimental.pallas import fuser
-from kernel_compile import gate_generations
 from reference_error import ahead_arm, assert_as_exact
 from test_gemm_template import rms_norm as template_rms_norm
 
 from dew.nn.kernels import fused_gemm, gemm, generation
 from dew.nn.norms import rms_normalized
 
-pytestmark = pytest.mark.gpu(reason="the GEMM template's and the Mosaic toolkit's kernels, compiled")
+pytestmark = pytest.mark.gpu(reason="compiled GEMM kernels")
 
 
 def _fused_projection_training():
@@ -188,18 +183,6 @@ def _syrk_and_tail_cells():
     ]
 
 
-RING = "a ring's asynchronous slots, which the interpreter walks in one order"
-"""Why the toolkit's rings stay on the GPU."""
-
-SHARED = "a collective cp.async pipeline's meets, which the interpreter takes as no-ops (row 5272)"
-
-MMA_SYNC = "mma.sync's products, which the interpreter sums by a dot (`mosaic_sm80.MmaIssuer.products`)"
-
-CONVERTED = ("a quantized stage's conversion in registers (its cvt, its packed int8 assembly), which the "
-             "interpreter computes in fp32 (row 8549)")
-"""Why two mma.sync consumers' shared walk stays on an A100 (row 12652)."""
-
-
 TANGENT_SUMS = declared_cells_memory.a_dense_bf16_products_tangent_sums_its_terms_before_rounding
 """The tangent's cancellation check (tests/test_declared_cells_memory.py), run on CUDA's fallback."""
 
@@ -220,48 +203,6 @@ CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot co
 """Why the XLA fallback's direct bf16 product stays on the GPU."""
 
 
-def _toolkit_cells() -> list[Cell]:
-    """The toolkit's rings and walks on the GPUs whose waits the interpreter takes as no-ops;
-    and the products and conversions the interpreter computes by a dot and in fp32."""
-    return [
-        *(Cell(f"a ring streams tiles of their own trip counts: {consumers} consumers",
-               functools.partial(mosaic_toolkit.a_ring_streams_tiles_of_their_own_trip_counts_on_an_h100,
-                                 consumers), "sm90", fault=RING)
-          for consumers in (1, 2)),
-        *(Cell(f"two consumers take their tiles in turn: {case}",
-               functools.partial(mosaic_toolkit.two_consumers_take_their_tiles_in_turn_on_an_h100, case),
-               "sm90", fault="ping-pong's turns on named barriers, a hang or a tile taken out of turn")
-          for case in mosaic_toolkit.TURNED),
-        *(Cell(f"every warpgroup read lands its products: {path}",
-               functools.partial(mosaic_toolkit.every_warpgroup_read_lands_its_products_on_an_h100, path),
-               "sm90", fault="ptxas's fold of a read path's sign op (row 4346)")
-          for path in mosaic_toolkit.READS),
-        *(Cell(f"consumers feeding their own ring split a step: {consumers} consumers from {lo}",
-               functools.partial(fed_walks.consumers_feeding_their_own_ring_split_a_step_on_an_h100,
-                                 consumers, lo), "sm90", fault=RING)
-          for consumers, lo in ((1, 0), (2, 0), (2, 3))),
-        *(Cell(f"consumers sharing one cp.async pipeline: {consumers} consumers{', split' * split}",
-               functools.partial(fed_walks.consumers_sharing_one_pipeline_on_an_a100, consumers, split),
-               # Its cp.async copies, which Mosaic GPU lowers for the process's own device and refuses on a
-               # GPU copying by TMA (`lowers_as`; an sm90 prepare's).
-               "sm80", mosaic=True, fault=SHARED)
-          for consumers, split in ((1, False), (2, False), (2, True))),
-        *(Cell(f"an accumulator feeds the next product: {rows} rows, {m_warps} warps",
-               functools.partial(mosaic_toolkit.an_accumulator_feeds_the_next_product_on_a_gpu, rows,
-                                 m_warps),
-               "sm80", fault=MMA_SYNC)
-          for rows, m_warps in mosaic_toolkit.CHAINED),
-        *(Cell(f"mma.sync products within a row bound: {m_warps} warps",
-               functools.partial(mosaic_toolkit.mma_sync_products_within_a_row_bound_on_a_gpu, m_warps),
-               "sm80", fault=MMA_SYNC)
-          for m_warps in mosaic_toolkit.BOUND_WARPS),
-        *(Cell(f"a quantized stage converts natively: {name}, {jnp.dtype(dtype).name}, scaled {scaled}",
-               functools.partial(mosaic_toolkit.a_quantized_stage_converts_natively, name, dtype, scaled),
-               name, fault=CONVERTED)
-          for name in gate_generations() for dtype in mosaic_toolkit.QUANTIZED for scaled in (True, False)),
-    ]
-
-
 KERNEL_PARTS = 6
 """The kernels flow's parts (`in_parts`): six, so each part's prepare, its native tail and fallback cells
 among them, stays within a prepare group's bound beside the join matrix's (rows 12759, 13037)."""
@@ -271,10 +212,10 @@ JOIN_PARTS = 2
 
 
 @in_parts(KERNEL_PARTS)
-@pytest.mark.generations("sm90", "sm100", *gate_generations(), beside=True)
+@pytest.mark.generations("sm80", "sm90", "sm100", beside=True)
 def test_the_gemm_kernels_run_on_this_gpu(part):
     """`gpu_flow.covering`: each kept for a GPU-only fault by name, the fewest others covering native axes,
-    the rest the CPU's, interpreted and compile-gated; failures raised together; `_toolkit_cells` apart."""
+    the rest the CPU's, interpreted and compile-gated."""
     run_cells(parted(covering([
         Cell("a fused projection trains its producer and epilogue",
              a_fused_projection_trains_its_producer_and_epilogue, "sm90",
@@ -285,7 +226,6 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         Cell("the blockwise FP8 kernel gradient's portable arm sums exactly",
              gemm_blockwise.a_blockwise_kernel_gradients_portable_arm_sums_exactly,
              native={"launch": "blockwise portable", "pass": "gradient"}),
-        *_toolkit_cells(),
         *_chain_cells(),
         *(Cell(f"the NVFP4 product's packed kernel holds every order: {name}",
                functools.partial(contracts_gemm.test_an_nvfp4_products_kernels_hold_every_order, "packed"),
@@ -293,13 +233,6 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                native={"launch": "nvfp4 packed"})
           for name in ("sm90", "sm80")),
         *_syrk_and_tail_cells(),
-        *(Cell(f"the warpgroup scan walks the recurrence: {positions} positions"
-               f"{' reversed' if reverse else ''}{' exclusive' if exclusive else ''}",
-               functools.partial(warpgroup_scan.the_scan_walks_the_recurrence_on_this_gpu, positions, reverse,
-                                 exclusive),
-               native={"launch": "warpgroup scan", "reverse": str(reverse), "exclusive": str(exclusive)})
-          for positions in warpgroup_scan.POSITIONS for reverse in (False, True)
-          for exclusive in (False, True)),
     ]), part, KERNEL_PARTS))
 
 

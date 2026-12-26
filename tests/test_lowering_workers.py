@@ -60,7 +60,7 @@ def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_
         jax.ShapeDtypeStruct((8,), jnp.float32, weak_type=True, sharding=whole),
         jax.ShapeDtypeStruct((8,), jnp.float32, sharding=whole))
     placed = lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False)
-    lowered = replay.replayed(closed, placed, reverse=False, name="replayed")
+    lowered = replay.replayed(closed, placed, name="replayed")
     assert [each.weak_type for each in jax.tree.leaves(lowered.in_avals)] == [True, False]
 
 @contextlib.contextmanager
@@ -270,6 +270,79 @@ def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings()
     assert kept_lowerings._PROVIDERS["triton lowering"] in asked, asked
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("standalone", [True, False], ids=["offered", "called"])
+def test_a_certification_keeps_the_callers_precision_through_settlement(standalone):
+    """Certify the same Triton launch at two precisions before draining its block. Both
+    binaries must correspond to the calls that supplied them, including a standalone
+    certification requested after the call was already lowered."""
+    import contextvars
+
+    from dew import _records
+    from dew.nn.kernels import mamba_ssd, options as kernel_options
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import compiling, refusals, report
+
+    op = mamba_ssd.ChunkCumsum()
+
+    def requested(dt, a):
+        options = {"chunk": 64, "exact_sums": False, "interpret": False}
+        if not standalone:
+            return op(dt, a, None, **options)
+        bound = op.bind(dt, a, None, **options)
+        config = bound.heuristics_config
+        values = op.replace(config=config)(dt, a, None, **options)
+        report.certified(op, bound, config)
+        return values
+
+    mesh = kc._device("sm90")
+    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    shapes = ((1, 192 if standalone else 320, 8), (8,))
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in shapes)
+    with kc.compiling_for("sm90", mesh), jax.default_matmul_precision("default"):
+        before = {id(launch) for launch in report.certifications()}
+        names = set()
+        with kc.certifying_aside_afresh(mesh.devices.flat[0]):
+            for precision in ("default", "highest"):
+                with jax.default_matmul_precision(precision):
+                    lowered = jax.jit(requested).lower(*args)
+                    names.update(call.name for call in kernel_calls(lowered) if call.kind == "triton")
+        certified = {binary.traced for launch in report.certifications() if id(launch) not in before
+                     for _, binary in launch.kernels.values()}
+        assert len(names) == 2 and names == certified, (names, certified)
+
+        bound = op.bind(*args, None, chunk=64, exact_sums=False, interpret=False)
+        opaque = contextvars.ContextVar("custom_state")
+        with refusals.scope():
+            first = op.remaining(bound)
+            for scope in (contextlib.nullcontext(), _records.scoped(opaque, object())):
+                with scope:
+                    assert op.remaining(bound) == first
+                    refusals.refuse_launch(op, bound, first, {op.NAME})
+                    relief = op.remaining(bound)
+                    assert relief != first
+                    # The active scope keeps even an unportable refusal through eviction.
+                    kernel_options._local_kernel.cache_clear()
+                    with jax.default_matmul_precision("highest"):
+                        assert op.remaining(bound) == first
+                    assert op.remaining(bound) == relief
+            with _records.scoped(opaque, object()):
+                assert op.remaining(bound) == first
+
+        # A plain compile begins after its lowering's settlement ended. An intervening eviction
+        # may forget the cache entry, but must not make the same program lose a spill.
+        with _records.scoped(opaque, object()):
+            program = kernel_options.owned_program(requested)
+            lowered = program.lower(*args)
+            refusals.refuse_launch(op, bound, first, {op.NAME})
+            kernel_options._local_kernel.cache_clear()
+            assert op.remaining(bound) == relief
+            executable = compiling.compiled(lowered, relower=lambda: program.lower(*args))
+            del lowered
+            kernel_options._local_kernel.cache_clear()
+            assert executable is not None and op.remaining(bound) == relief
+
+
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
     """A process whose OS refuses it a lowering worker (no memory, no process left): a launch offered to its
     workers is told not lowered there at once, so it is lowered here, never left waiting on a worker none will
@@ -293,7 +366,7 @@ def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
     import contextvars
 
     return lowering_workers._recipe(lowering_workers._Taken(
-        op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None, reverse=False,
+        op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None,
         target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
         states=states, context=contextvars.Context(), axes=(), inputs=None))
 

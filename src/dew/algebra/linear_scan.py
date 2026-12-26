@@ -41,12 +41,9 @@ tokens in turn. Each identity holds of every chunk, its side condition a fact of
 - `linear`: a solve of a difference whose second part is a product with the entering state is the
   difference of two solves, the second a solve of the product's left operand, so a solve reads no state.
 
-Every node's work (`templates.cost.Work`) is priced at the chunk's extents, its span its dependent steps (the
-loop's tokens, a substitution's rows), and a candidate costs the work-span model's time
-(`dew._rime.cost.fused`: the larger of its work at its units' rates and its critical path's steps at a
-dependent step's latency, `GpuTarget.step_seconds`). The e-graph holds every candidate the identities reach;
-each is drawn from it whole (`EGraph.extract_multiple`), priced with its shared nodes counted once and its
-critical path summed along its chains, and the cheapest is the chunk's form, which `scan` evaluates.
+Rime's native chunk extraction prices each candidate at the chunk's extents. Its work counts
+shared nodes once. Its span follows the critical dependencies, including a loop's tokens and a
+substitution's rows. The chosen pair gives `scan` the output terms and the next state.
 """
 
 from __future__ import annotations

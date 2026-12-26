@@ -6,9 +6,9 @@ Certification and the compile gate read them (`report.certified`, tests/kernel_c
 
 import dataclasses
 import math
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import jax
 import rime as _rime
@@ -27,9 +27,6 @@ from dew.nn.kernels.templates.sass import (
     spilled_roles,
     uses_tmem,
 )
-
-if TYPE_CHECKING:
-    from dew.nn.kernels.templates.refusals import Launch
 
 MOSAIC_BINARY = 8
 """The direct gpu_binary field of jaxlib/mosaic/gpu/mosaic_gpu.proto's MosaicGpuKernelProto."""
@@ -135,11 +132,6 @@ class Binary:
     """What its launch asked of a block past its GPU's, where XLA refused the launch compiled alone for it
     (`report.certified`: a Pallas-Triton kernel's, Triton's own figure, which XLA's refusal names); None where
     it compiled. A verdict stored before it named the resource reads as its shared bytes (`stored`)."""
-    modelled: int | None = None
-    """Registers a consumer thread holds per the model of the launch that traced it
-    (`report.RegisterModel.registers`), read at certification so a refusal read back from a stored verdict
-    states it as the certification's own (`refusals.Miss.modelled`); None where the launch stated none or no
-    certification read it."""
 
     spills = property(lambda self: spilled_bytes(self.frame, self.spilled))
     """The bytes it spills a thread (`spilled_bytes`)."""
@@ -164,14 +156,6 @@ class Binary:
     def refused(self) -> bool:
         """Whether its config is refused for it: its block past the GPU's (`blocked`), or `refuses`."""
         return self.blocked is not None or refuses(self.spills, [note.code for note in self.notes])
-
-    def with_model(self, traced: "Callable[[str], Launch | None]") -> "Binary":
-        """This binary with the registers its launch's model stated for its kernel (`modelled`), where
-        `traced` (`refusals.traced`) knows the launch, else as its record kept them: certification keeps them
-        in the verdict it stores, so a refusal read from a warm store states what a cold one's does."""
-        stated = None if (owner := self.launched) is None else traced(owner)
-        model = None if stated is None else stated.kernels.get(self.kernel)
-        return self if model is None else dataclasses.replace(self, modelled=model.registers)
 
 
 def stored(binary: Binary) -> Binary:

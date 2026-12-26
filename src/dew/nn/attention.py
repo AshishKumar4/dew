@@ -599,7 +599,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             if hooks is not None:
                 query = prologued(query, hooks[0].fn, hooks[0].sides)
                 key = prologued(key, hooks[1].fn, hooks[1].sides)
-            out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap)
+            out = attention_quantized.attend(query, key, value, spans, bias=form, softcap=softcap, fill=fill)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         if decoding:
             if hooks is not None:

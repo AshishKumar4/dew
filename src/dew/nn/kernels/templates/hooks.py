@@ -1,22 +1,13 @@
-"""Hooks (kernel-templates.md §4): a traced JAX callable and its typed side operands, the one way neighbouring
-work joins a template's kernel body. Attention's score, output and prologue hooks, a GEMM's prologue and
-epilogue, and the stages the Pallas fuser lifts off a product (`dew.nn.kernels.fused_gemm`) are each a `Hook`:
-its function (`Hook.fn`, static) and its side operands (`Side`: an array and each of its dimensions' axis by
-launch name, `templates/axes.py`'s vocabulary). A hook is a pytree: a launch flattens it, its leaves the side
-operands it loads tiles of, its structure the static hook its kernel traces. What a template's site gives a
-hook (the tile, its indices, the side tiles laid as `laid` lays them) is the template's; what a hook computes
-is its traced program. The planner admits the launch with its hook and its side operands together."""
+"""JAX hooks and their typed side operands for attention and products."""
 
 import dataclasses
 import enum
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
-
-from dew.nn.kernels.templates import band
 
 
 @jax.tree_util.register_dataclass
@@ -52,16 +43,6 @@ NO_HOOK = Hook()
 """No hook at a site."""
 
 
-def laid(tile: Sequence[str], axes: Sequence[str | None], extents: Mapping[str, int]) -> tuple[int, ...]:
-    """The shape of a tile of a side operand on `axes` as a site whose tile is on `tile` lays it: along each
-    of the tile's axes the side's extent there (`extents`) where it follows it, else one, so it broadcasts
-    against the tile; a scalar where it follows none of them (a head's value at a head's tile). Its other
-    axes (a batch row, a head, a group) a launch indexes away at its tile's origin."""
-    if not set(tile) & set(axes):
-        return ()
-    return tuple(extents[axis] if axis in axes else 1 for axis in tile)
-
-
 class Kind(tuple, enum.Enum):
     """Hook side-operand layout vocabulary (`hooks.Side.axes`)."""
 
@@ -69,7 +50,6 @@ class Kind(tuple, enum.Enum):
     QUERY = ("batch", "heads", "queries")
     KEY = ("batch", "heads", "keys")
     TILE = ("batch", "heads", "queries", "keys")
-    BAND = ("batch", "heads", "queries", "band")
     OUTPUT = ("batch", "queries", "heads", "width")
     WIDTH = ("heads", "width")
 
@@ -80,10 +60,6 @@ class Kind(tuple, enum.Enum):
 
 def kind_of(side: Side) -> Kind:
     return Kind(side.axes)
-
-
-def kinds_of(sides: tuple[Side, ...]) -> tuple[Kind, ...]:
-    return tuple(map(kind_of, sides))
 
 
 @runtime_checkable
@@ -145,39 +121,27 @@ def shared_place(shape: tuple[int, ...], row, head) -> tuple:
     return (row if shape[0] > 1 else 0), (head if shape[1] > 1 else 0)
 
 
-def _per_head(param: Side, row: jax.Array, head: jax.Array, keys: int | None = None,
-              origins: Side | None = None) -> jax.Array:
-    """`param` as the reference reads it for one batch row and query head, over every query and `keys`
-    keys: a band's written out over them from its `origins` (`band_dense`)."""
+def _output_side(param: Side) -> jax.Array:
+    """One output tile's side, with its batch and head axes already mapped to singletons."""
     value = param.value
-    # A band's origins' row the call's own (its values' and its origins' rows each shared apart).
-    origin_row = None if origins is None else shared_place(origins.value.shape, row, 0)[0]
-    if param.axes in (Kind.QUERY, Kind.KEY, Kind.TILE, Kind.BAND):
-        row, head = shared_place(value.shape, row, head)
-    if kind_of(param) is Kind.BAND:
-        assert origins is not None and origin_row is not None, "a band is read by its origins, after it"
-        # Its origins whole keys whatever dtype a truth's draw widened them to (`band_read`'s).
-        return band.band_read(value[row, head], origins.value[origin_row, 0],
-                              jnp.arange(keys, dtype=jnp.int32))
     match kind_of(param):
         case Kind.HEAD:
-            return value[head]
+            return value[0]
         case Kind.QUERY:
-            return value[row, head][:, None]
+            return value[0, 0][:, None]
         case Kind.KEY:
-            return value[row, head][None, :]
+            return value[0, 0][None, :]
         case Kind.TILE:
-            return value[row, head]
+            return value[0, 0]
         case Kind.OUTPUT:
-            return value[row, :, head]
+            return value[0, :, 0]
         case Kind.WIDTH:
-            raise ValueError("a width's parameter is a prologue's (`prologued`), no score or output hook's")
-    raise ValueError(f"no score or output hook takes a side of kind {kind_of(param)!r} as its tile")
+            raise ValueError("a width parameter belongs to a prologue")
 
 
 def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tuple[Side, ...]) -> jax.Array:
     """The normalized output `out` `[B, H, Q, Dv]` under `output_mod`, each batch row's and head's `[Q, Dv]`
-    with its parameters as the reference reads them (`_per_head`); `out` itself where there is no hook.
+    with its parameters as the reference reads them (`_output_side`); `out` itself where there is no hook.
 
     Mapped over the arrays themselves, each side along its batch and head axes where it holds every row and
     head, so a batch-sharded output and side stay on their devices: mapped over row and head
@@ -214,9 +178,7 @@ def output_hooked(out: jax.Array, output_mod: Callable | None, output_params: tu
         return over
 
     def one(tile, *sides):
-        # Each side at its mapped axes' one row and head, its shared ones' own (`shared_place`).
-        first = jnp.zeros((), jnp.int32)
-        return output_mod(tile, *(_per_head(side, first, first) for side in sides))
+        return output_mod(tile, *map(_output_side, sides))
 
     return mapped("batch", mapped("heads", one))(out, *output_params)
 

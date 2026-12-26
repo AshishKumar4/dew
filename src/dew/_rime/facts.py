@@ -10,10 +10,9 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
-import itertools
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import rime as _rime
@@ -367,8 +366,7 @@ def calibrated_seconds(
 
 
 class EmittedLaunch(NamedTuple):
-    """Single typed emitted-launch record shared by `quote_emitted` and `emission.quote_launches` (rows
-    18914, 18984)."""
+    """The grid and per-program resources Rime prices for one native launch."""
 
     name: str
     work: Work
@@ -447,11 +445,6 @@ def core_rates(target: TargetLike) -> Rates:
     return _rime.facts_core_rates(target)
 
 
-def by_buffer(combined: Callable[[float, float], float], *reads: tuple[float, ...]) -> tuple[float, ...]:
-    """Combines per-buffer device-read tuples element-wise with 0.0 fill for shorter tuples."""
-    return tuple(functools.reduce(combined, each) for each in itertools.zip_longest(*reads, fillvalue=0.0))
-
-
 def spread[Count: (int, "np.ndarray")](programs: Count, over: int) -> Count:
     """Ceiling division of `programs` across `over` slots (supports both `int` and `np.ndarray`)."""
     if isinstance(programs, int):
@@ -459,42 +452,6 @@ def spread[Count: (int, "np.ndarray")](programs: Count, over: int) -> Count:
     return -(-programs // over)
 
 
-@dataclasses.dataclass(frozen=True)
-class SegmentSteps:
-    """Actual steps of each segment, summed over all roles and programs (not per-role shares)."""
-
-    counts: tuple[int, ...]
-
-
-class Unpriced(ValueError):
-    """A primitive in a kernel's body no rule of a count prices (`emission.emitted`), or a product or copy of
-    no array (`transfer_work.unreffed`)."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Stated:
-    """Launch cost statement beside a kernel's emission (`emission.costed`)."""
-
-    steps: float
-    bytes_accessed: int | None = None
-    longest: float | None = None
-    tiles: float | None = None
-    issued: float | None = None
-    segments: tuple[float, ...] | SegmentSteps | None = None
-    bounded: bool = False
-    common: bool = False
-    streamed: float | None = None
-    alike: tuple[tuple[int, ...], ...] | None = None
-
-    @property
-    def segment_shares(self) -> tuple[float, ...] | None:
-        """Weights for issue and endpoints. Only `SegmentSteps` also constrains the aggregate reads."""
-        if isinstance(self.segments, SegmentSteps):
-            return tuple(count / self.steps for count in self.segments.counts) if self.steps else None
-        return self.segments
-
-
-@functools.cache
 def itemsize_bits(dtype) -> int:
     """Bit width of a JAX/NumPy dtype, cached per dtype."""
     import jax

@@ -153,7 +153,7 @@ class KeyBits:
 @dataclasses.dataclass(frozen=True)
 class KeySpans:
     """Per-query key visibility intervals `[start, end)` (`[B, Q]` or `[B, Q, R]`), optional document IDs,
-    static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag;
+    static `keys` and mask or span `form`, `per_span` grouping, and `excluded` flag;
     `bits`, a call whose keys come packed (`dew.nn.attention_masks.KeyBits`), its words `[B, W, Q]` within
     each query's interval already, which every walk reads in place of runs; `lengths`, a call whose key
     lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, each at
@@ -446,9 +446,10 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if starts is not None:
         start = jnp.maximum(start, starts.astype(jnp.int32).reshape(-1, *(1,) * (start.ndim - 1)))
     blocks = True if causal and (block_groups is not None or image_groups is not None) else None
-    others = (sliding_window, chunk, segment_ids, starts, blocks, valid, runs, slots)
-    form = ("spans" if lengths is not None or any(narrowing is not None for narrowing in others)
-            else "causal" if causal else "full")
+    other = any(x is not None for x in (chunk, segment_ids, starts, blocks, valid, runs, slots))
+    windowed = sliding_window is not None
+    form = ("spans" if other or lengths is not None or (windowed and (not causal or positions is not None))
+            else "sliding_window" if windowed else "causal" if causal else "full")
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
     # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
@@ -466,7 +467,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
         # ids beside them, a padding query's interval already empty.
         query_ids = key_ids = None
     # The call's lengths as given where they alone bound its keys, each at most `keys` (`KeySpans.lengths`).
-    alone = (lengths is not None and not causal and all(x is None for x in others)
+    alone = (lengths is not None and not causal and not other and sliding_window is None
              and positions is None and block_groups is None and image_groups is None)
     given = jnp.asarray(lengths, jnp.int32).reshape(-1) if alone else None
     return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits, lengths=given,

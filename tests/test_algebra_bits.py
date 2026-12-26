@@ -51,42 +51,6 @@ def test_a_forms_traced_decode_is_its_decode(name):
         np.testing.assert_array_equal(np.asarray(got).astype(np.uint64), expected)
 
 
-DECODED = (64, 16)
-"""The stored words a test's kernel decodes."""
-
-
-def _inlined(form: bits.BitForm, generation: str):
-    """A Mosaic GPU kernel decoding `DECODED` words through the form's PTX in one inline block, in
-    `generation`'s family's register layout."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn.kernels.templates import bundles, inline_forms
-
-    layout = bundles.of(generation, jnp.bfloat16).layout
-
-    def body(words_ref, *out_refs):
-        words = plgpu.layout_cast(words_ref[...], layout)
-        for out_ref, register in zip(out_refs, inline_forms.registers(form, words, layout), strict=True):
-            out_ref[...] = register
-
-    return plgpu.kernel(body, out_type=(jax.ShapeDtypeStruct(DECODED, jnp.uint32),) * len(form.outputs),
-                        num_threads=1, thread_name="wg")
-
-
-@pytest.mark.parametrize("name", FORMS)
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_forms_ptx_compiles_for_the_gpu(generation, name):
-    """Compile the inlined PTX in a Mosaic kernel for `generation`. The assembler takes
-    every instruction a form writes (`FORMS`). Its values are held where a kernel consumes it (row 3733)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels import generation as generations
-
-    with generations.assumed(generation):
-        lowered_for(_inlined(FORMS[name](), generation), (jax.ShapeDtypeStruct(DECODED, jnp.uint32),),
-                    generation).compile()
-
-
 MINIFLOATS = {"e4m3": (bits.E4M3, ml_dtypes.float8_e4m3fn), "e5m2": (bits.E5M2, ml_dtypes.float8_e5m2),
               "e2m1": (bits.E2M1, ml_dtypes.float4_e2m1fn)}
 """Each encode's minifloat and ml_dtypes' type of it, the reference's."""

@@ -138,13 +138,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
     both = {r.kind: dataclasses.asdict(r) for r in kc.reports(estimate, [clean, mosaic])}
     both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, moved=(40,), cap=255)
-    model = {"shared": 1024, "producer": 40, "moves": True}
-    plans = [model]
-    mixed = {**record, "kernels": [both["mosaic_gpu"], both["triton"]],
-             "models": {clean.kernel: model}, "stated_models": {clean.traced: plans}}
-    assert not kc.mosaic_failures([mixed])
-    plans.insert(0, {"shared": 1024, "producer": 32})
-    assert len(kc.mosaic_failures([mixed])) == 1
+    assert not kc.mosaic_failures([{**record, "kernels": [both["mosaic_gpu"], both["triton"]]}])
 
 
 def _past_a_block() -> KernelCase:
@@ -229,7 +223,7 @@ def test_each_build_an_h100_runs_records_the_refusal_of_its_own_compile():
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     """The same refused kernel steps a different rung if the producer spills instead of the consumer."""
     original = assembled.Binary("cell", None, 128, 8, "mosaic_gpu", spilled_in=(sass.PRODUCER,))
-    certified = report.Certification("cell", 1, pulled=False, kernels={"cell": ("m", original)},
+    certified = report.Certification("cell", 1, kernels={"cell": ("m", original)},
                                      stored=False, device="sm90")
 
     class Assembler(kc._Rebuilt):
@@ -400,19 +394,21 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
 @lowers("sm100")
 def test_report_binaries_distinguishes_sm100_tmem_mosaic_cubins_from_non_tmem_triton_cubins():
     """The same executable can contain a tensor-memory Mosaic kernel and a plain Triton kernel."""
-    from test_mosaic_toolkit import _persisted_products, _persisted_shapes
+    from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    from dew.nn.kernels.templates import mosaic_sm100
+    def copy(x, out, tmem):
+        plgpu.async_store_tmem(tmem, plgpu.layout_cast(x[...], plgpu.Layout.TCGEN05))
+        plgpu.commit_tmem()
+        value = plgpu.async_load_tmem(tmem, layout=plgpu.Layout.TCGEN05)
+        plgpu.wait_load_tmem()
+        out[...] = value
 
-    family = mosaic_sm100.RINGS
-    args = _persisted_shapes(family.rows)
+    tile = jax.ShapeDtypeStruct((128, 64), jnp.float32)
+    launch = plgpu.kernel(copy, out_type=tile, scratch_types=[plgpu.TMEM(tile.shape, tile.dtype)])
     row = jax.ShapeDtypeStruct((1024,), jnp.float32)
     doubled = kc.triton_kernel(lambda x: x * 2, row, "doubled__l0123456789")
 
-    def both(x, w, y):
-        return _persisted_products(x, w, family=family, interpret=False), doubled(y)
-
-    exe = kc.lowered_for(both, (*args, row), "sm100").compile()
+    exe = kc.lowered_for(lambda x, y: (launch(x), doubled(y)), (tile, row), "sm100").compile()
     entries = assembled.carried_entries(assembled.executable_thunks(exe))
     raw = assembled.decoded_entries(entries, decoded=False)
     assert {b.kind for b in raw} == {"mosaic_gpu", "triton"} and all(b.uses_tmem is None for b in raw)
@@ -514,99 +510,25 @@ def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_pr
     assert portable and also and first == second, (first, second)
 
 
-def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
-    """A kernel's body splitting a tile's registers into its interleaved runs (`inline_forms.split_groups`: a
-    gated product's gate and up columns) has a program every process states, by its runs: each grouped
-    matmul whose epilogue so split its tile was keyed by none, lowered again at every call (a delta-rule
-    model's gated MLP lowered 4 times in one compile, twice more in the next)."""
+def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local():
+    """Code defined by the application is outside the package digest used for lowering reuse."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs
-    from dew.nn.kernels.templates import inline_forms, kept_lowerings
+    from dew.nn.kernels.templates import kept_lowerings
 
-    def program(group: int) -> tuple[str, bool]:
-        def body(x_ref, o_ref):
-            tile = plgpu.layout_cast(x_ref[...], plgpu.Layout.WGMMA)
-            first, second = inline_forms.split_groups(tile, group, plgpu.Layout.WGMMA)
-            o_ref[...] = first + second
-
-        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
-        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 128), jnp.float32))
-        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
-        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
-
-    (eights, portable), (sixteens, also) = program(8), program(16)
-    assert portable and also and eights != sixteens, (eights, sixteens)
-
-
-def test_a_kernel_body_inlining_a_closure_of_dews_keeps_a_program_every_process_states_by_its_values():
-    """A kernel's body inlining a function of Dew's that closes over its values (an accumulator's rows
-    shifted within their groups, `Issuer.row_shifted`, over its period) has a program every process states,
-    by those values: a function keyed by its name alone was kept by none, every hooked kernel holding one
-    lowered again at every call."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates import bundles, kept_lowerings
-
-    family = bundles.of("sm90", jnp.bfloat16)
-
-    def program(period: int) -> tuple[str, bool]:
-        def body(x_ref, o_ref):
-            tile = plgpu.layout_cast(x_ref[...], family.layout)
-            o_ref[...] = family.row_shifted(tile, 1, period=period, interpret=False)
-
-        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
-        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
-        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
-        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
-
-    (twos, portable), (fours, also) = program(2), program(4)
-    assert portable and also and twos != fours, (twos, fours)
-
-
-def _users_inline(ctx, tile):
-    """A user's own inline body, its code in no module of Dew's, reaching a helper of Dew's."""
-    from dew.nn.kernels.templates import inline_forms
-
-    return inline_forms.TF32_PRODUCT(ctx, tile, tile)
-
-
-class _UsersPartial(functools.partial):
-    """A user's own partial, its call its own: a wrapper of a function of Dew's whose code is the user's."""
-
-    def __call__(self, *args, **kwargs):
-        return super().__call__(*args, **kwargs)
-
-
-@pytest.mark.parametrize("held", ["directly", "by a partial", "in a list", "in a mapping",
-                                  "by a user's partial"])
-def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local(held):
-    """A kernel's body inlining a user's own function, which reaches a helper of Dew's, held directly, by a
-    partial, or in a list or a mapping a partial of Dew's takes, is a program no other process states: its
-    code is the user's, which neither Dew's digest nor a library's release states, so its name and the
-    values it holds would name one program for two of its bodies (an edit of it between runs read the other
-    body's lowering)."""
-    from jax.experimental.pallas import mosaic_gpu as plgpu
-
-    from dew.nn import programs
-    from dew.nn.kernels.templates import bundles, inline_forms, kept_lowerings
-
-    family = bundles.of("sm90", jnp.bfloat16)
-    typed = plgpu.ShapeDtypeStruct((64, 64), jnp.dtype(jnp.float32), layout=family.layout)
-    reaching = {"directly": _users_inline, "by a partial": functools.partial(_users_inline),
-                "in a list": functools.partial(inline_forms.TF32_PRODUCT, [_users_inline]),
-                "in a mapping": functools.partial(inline_forms.TF32_PRODUCT, {"held": _users_inline}),
-                "by a user's partial": _UsersPartial(inline_forms.TF32_PRODUCT)}[held]
+    def user(ctx, tile):
+        return tile
 
     def body(x_ref, o_ref):
-        tile = plgpu.layout_cast(x_ref[...], family.layout)
-        inlined = plgpu.inline_mgpu(arg_types=(family.layout,), return_type=typed)
-        o_ref[...] = inlined(inline_forms.RegisterForm(reaching))(tile)
+        layout = plgpu.Layout.WGMMA
+        typed = plgpu.ShapeDtypeStruct((64, 64), jnp.dtype(jnp.float32), layout=layout)
+        inline = plgpu.inline_mgpu(arg_types=(layout,), return_type=typed)
+        o_ref[...] = inline(user)(plgpu.layout_cast(x_ref[...], layout))
 
-    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
-    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
-    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+    closed = jax.make_jaxpr(plgpu.kernel(body, out_type=tile))(tile)
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS)
     _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
     assert not portable
 
@@ -682,31 +604,30 @@ def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_a
     assert portable and also and doubled != tripled
 
 
-def test_a_kernel_body_marking_a_subclass_of_a_rare_verdict_keeps_a_program_every_process_states():
-    """A kernel's body marking a decision by a subclass of a rare verdict's mark (`derivative_kinds.Rare`)
-    has a program every process states, its mark's class its own in it: apart from the same body marking a
-    rare verdict, where the exact type its key admitted refused the subclass and kept every such kernel's
-    lowering by none (row 17564)."""
+def test_a_kernel_body_marks_custom_derivatives_of_distinct_classes_apart():
+    """A derivative marker subclass carries its own identity in a persistent lowering."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import derivative_kinds, derivatives, programs
     from dew.nn.kernels.templates import kept_lowerings
 
-    class Own(derivative_kinds.Rare):
-        """A rare decision of a mark's own class."""
+    class Own(derivative_kinds.Algebra):
+        pass
 
-    def stated(mark) -> tuple[str, bool]:
+    def stated(kind):
+        mark = derivatives.marked(kind, lambda verdict: verdict)
+
         def body(x_ref, o_ref):
             o_ref[...] = jnp.where(mark(x_ref[0, 0] > 0), x_ref[...], 0.0)
 
-        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
-        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
-        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        tile = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+        closed = jax.make_jaxpr(plgpu.kernel(body, out_type=tile))(tile)
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr)
+                      if eqn.primitive in programs.NATIVE_KERNELS)
         return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
 
-    (own, stated_own), (rare, stated_rare) = (stated(derivatives.marked(kind, lambda verdict: verdict))
-                                              for kind in (Own(), derivative_kinds.Rare()))
-    assert stated_own and stated_rare and own != rare
+    (own, stated_own), (base, stated_base) = map(stated, (Own(), derivative_kinds.Algebra()))
+    assert stated_own and stated_base and own != base
 
 
 def test_a_spill_in_a_listing_is_read_to_the_role_whose_code_it_stands_in():

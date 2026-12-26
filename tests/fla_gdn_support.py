@@ -4,7 +4,7 @@ their training shapes."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -12,7 +12,6 @@ import jax.numpy as jnp
 from gdn_cases import CASES
 
 from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, mamba_ssd, recurrence, tuning
-from dew.nn.kernels.templates import resources
 from dew.nn.precision import l2norm
 
 if TYPE_CHECKING:
@@ -76,10 +75,6 @@ class KernelCase(NamedTuple):
 
     name: str
     call: Callable[[], tuple[Callable, tuple[jax.ShapeDtypeStruct, ...]]]
-    models: Mapping[str, resources.RegisterModel] | None = None
-    """Each of its Mosaic GPU kernels' register decision by its template's model, by kernel name
-    (`resources.RegisterModel`), which the compile gate decides on as it decides on ptxas's need
-    (`kernel_compile.mosaic_failures`)."""
     required: bool = True
     """A launch the runtime admits. False marks a rejected configuration compiled only for model evidence."""
     expected: "Expected | None" = None
