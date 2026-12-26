@@ -8,13 +8,11 @@ import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol
 
-import jax
 from flax import linen as nn
 
 from dew._records import JSON
-from dew.distributed.placement import placed_bytes
 from dew.nn.backbones.layer_names import group_layers
-from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY, HEAD_SCOPE, WHOLE_LOGITS
+from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS
 from dew.objectives.base import head_fused_of, head_tile_of
 from dew.training import keeping
 from dew.training.live_buffers import Fused
@@ -246,25 +244,6 @@ def released(probes: Sequence, live: Mapping[tuple[str, int], LiveSet], rung: st
                      else sum(size for size, op, _, _ in held.made if COPIES_SCOPE in op))
             found.append((freed, -probe.headroom))
     return found
-
-
-def bank_released(candidate) -> int:
-    """What releasing `candidate`'s narrow copies frees beside its batch's preparation (`FitSearch.banked`):
-    the copies' own bytes, less what a looped block's gathered copy, cast with them, grows by back at each
-    matrix's own master's dtype (`narrow.forward_variables`; none where it grows by more): no copies, none."""
-    from dew.training.narrow import dict_keys
-
-    compute = dict(candidate.prepared.compute or {}) if candidate.copies else {}
-    gathered = compute.pop(GATHERED_COPY, None)
-    if gathered is None:
-        return placed_bytes(compute, memory="device")
-    masters = {dict_keys(path): leaf.dtype
-               for path, leaf in jax.tree_util.tree_leaves_with_path(candidate.prepared.variables["params"])}
-    widened = jax.tree_util.tree_map_with_path(
-        lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, masters[dict_keys(path)], sharding=leaf.sharding),
-        gathered)
-    growth = placed_bytes(widened, memory="device") - placed_bytes(gathered, memory="device")
-    return max(0, placed_bytes(compute, memory="device") - growth)
 
 
 def placed(start: Rung, rungs: Sequence[Rung], copies: bool = True, *, released: bool = True

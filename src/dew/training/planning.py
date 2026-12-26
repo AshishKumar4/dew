@@ -58,8 +58,7 @@ from dew.training.candidate import (
 )
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.ladder import (Ask, Ladder, Parted, Rung, Tiled, bank_released, placed, predicted_short,
-                                priced, released)
+from dew.training.ladder import Ask, Ladder, Parted, Rung, Tiled, placed, predicted_short, priced, released
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
@@ -1138,7 +1137,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 # Its preparation's miss, judged by its own memory, admission and room (none where refused).
                 judged = None if self.prepare is None else self.prepare.executable
                 fit, self.prepare, admitted, headroom = False, None, prep_admitted, prep_room
-                self.banked[(self.rung(), split)] = bank_released(candidate)
+                self.banked[(self.rung(), split)] = candidate.freed
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
             self.commit, (committed, commit_room, _) = self._companion(
