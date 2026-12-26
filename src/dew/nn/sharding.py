@@ -2360,8 +2360,10 @@ def declared_dispatch(path) -> str:
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.
 _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_launch(
     contextvars.ContextVar("stored_at", default=()))
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_launch(
-    contextvars.ContextVar("scanned_runs", default=()))
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.read_as_fact(
+    _cache.outside_launch(contextvars.ContextVar("scanned_runs", default=())))
+"""The decoder's scanned runs the trace is inside (`scanned_run`), read only as facts (`within_scanned_run`,
+`stored_path`): a span that asks neither keys alike in every run, where each run's name keyed it apart."""
 
 
 @contextlib.contextmanager
@@ -2390,12 +2392,14 @@ def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
         _SCANNED_RUNS.reset(token)
 
 
+@_facts.traced_fact
 def within_scanned_run() -> bool:
     """Whether the trace is inside a decoder's scanned run's body (`scanned_run`): its layers' values are a
     scan's, carried or saved per iteration."""
     return bool(_SCANNED_RUNS.get())
 
 
+@_facts.traced_fact
 def stored_path(path) -> tuple:
     """The stored path of the parameter a module reads by its own scope's `path` (`('params', *scope,
     'kernel')`), as a tree's path (`DictKey`s): under the location the module applied apart is stored at
