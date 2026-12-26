@@ -337,14 +337,13 @@ pre-cutover `dew.program.digest.v3` files fail loudly at load instead of silentl
 @dataclasses.dataclass(frozen=True)
 class AheadOfTime:
     """A training step compiled for `devices` devices of `generation` (`compile_ahead`), compile-only
-    GPUs of a CUDA generation or a TPU topology's of its chip ('v5e'): the executable,
-    serialized, the program it was compiled from (`program`, `program_digest`), and what it costs.
-    `flops` are its matmuls' and convolutions' on one device, read off its optimized program as a
-    run's are (`dew.telemetry.instrumentation.step_flops`, which
-    counts the cuBLAS and cuDNN calls XLA's own cost analysis cannot see into), None where it runs a
-    loop of unstated length; the byte counts are XLA's memory analysis of one device: the arguments
-    it reads (the state and the batch's share), the outputs it writes, those that alias an argument
-    (the donated state), its temporaries and its code."""
+    GPUs of a CUDA generation or a TPU topology's of its chip ('v5e'): the executable, serialized, the
+    program it was compiled from (`program`, `program_digest`), and what it costs. `flops` are its
+    matmuls' and convolutions' on one device, read off its optimized program as a run's are
+    (`dew.telemetry.instrumentation.step_flops`, which counts the cuBLAS and cuDNN calls XLA's own cost
+    analysis cannot see into), None where it runs a loop of unstated length; the byte counts are XLA's
+    memory analysis of one device: the arguments it reads (the state and the batch's share), the outputs it
+    writes, those that alias an argument (the donated state), its temporaries and its code."""
 
     generation: str
     devices: int
@@ -474,8 +473,8 @@ class AheadOfTime:
         )
 
     def taking(self) -> contextlib.AbstractContextManager[None]:
-        """A fit can request several startup programs. Verify the shared target once in this
-        scope. Each program must still match its own lowering before the first load or reuse."""
+        """A fit's startup programs, the shared target verified once in this scope, each matching its own
+        lowering before its first load or reuse, loaded with its probes held (`holding`)."""
         @functools.cache
         def devices() -> list:
             found = jax.devices() if self.built is None else self.built.loaded_devices()
@@ -484,7 +483,7 @@ class AheadOfTime:
 
         @functools.cache
         def load(digest: str) -> jax.stages.Compiled:
-            with probes_handed(self.probes, self.built, self.calls):
+            with self.holding():
                 return self.starts[digest].loaded(devices())
 
         return taking({digest: functools.partial(load, digest) for digest in self.starts})
@@ -558,18 +557,20 @@ class AheadOfTime:
         return step
 
     def loaded(self) -> jax.stages.Compiled:
-        """The executable, loaded onto this process's devices, which must be `devices` GPUs or TPUs of
-        `generation`: called with the state and batch the step was compiled for, it runs the step. It is
-        admitted as a compiled one is (`dew.communicators.admit`). Refused where it would not run as its
-        devices' own compile of it (`compiling.compiled_as_here`: untuned where they tune, or a choice left to
-        run time, `at_run`): a load direct or through `taken` admits it as a run handed it does (`runnable`;
-        rows 8957, 8986)."""
+        """The executable, loaded onto this process's `devices` GPUs or TPUs of `generation` and admitted as a
+        compiled one is (`dew.communicators.admit`, its probes held: `holding`), which runs the step. Refused
+        where it would not run as its devices' own compile of it (`compiling.compiled_as_here`: untuned where
+        they tune, or a choice left to run time, `at_run`; rows 8957, 8986)."""
         found = jax.devices() if self.built is None else self.built.loaded_devices()
         self.held(found)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             raise ValueError((AT_RUN if self.at_run else UNTUNED) % self.generation)
-        with probes_handed(self.probes, self.built, self.calls):
+        with self.holding():
             return self.executable.loaded(found)
+
+    def holding(self) -> contextlib.AbstractContextManager[None]:
+        """The block its runtime probes are held in, for its run's readying and loads (`probes_handed`)."""
+        return probes_handed(self.probes, self.built, self.calls)
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` are not the target the step was built for
@@ -1527,13 +1528,12 @@ def handed(ahead: AheadOfTime | None) -> Iterator[None]:
     kernel launch configs refused are its compiles' alone (`AheadOfTime.refusals`), in a scope of their
     own (`refusals.scope`), whatever this process or its cache refused of other programs, each launch
     derives for the GPU it was compiled for (`AheadOfTime.derived_for`), whatever this GPU's own facts,
-    and its window commits in its step's program (`stepping_whole`), its runtime probes held
-    (`probes_handed`). Without one, the process's own refusals and facts."""
+    and its window commits in its step's program (`stepping_whole`), its probes held (`holding`).
+    Without one, the process's own refusals and facts."""
     if ahead is None:
         yield
         return
-    with (refusals.scope(), reproducing(ahead.derived_for(gpu_target())),
-          probes_handed(ahead.probes, ahead.built, ahead.calls)):
+    with refusals.scope(), reproducing(ahead.derived_for(gpu_target())), ahead.holding():
         refusals.refuse(ahead.refusals)
         yield
 

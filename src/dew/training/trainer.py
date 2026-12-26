@@ -885,10 +885,10 @@ class Trainer(Generic[Loss, Effects]):
         return contextlib.nullcontext() if self._compiler.ahead is None else self._compiler.ahead.taking()
 
     def _ready(self) -> None:
-        """Ready the process (`ready_process`) on the runtime probes of a step compiled ahead it holds."""
-        from dew.training.ahead import probes_handed
+        """Ready the process (`ready_process`) on the runtime probes of a step compiled ahead it holds
+        (`AheadOfTime.holding`)."""
         ahead = self._ahead_handed or self._compiler.ahead
-        with probes_handed(*(() if ahead is None else (ahead.probes, ahead.built, ahead.calls))):
+        with contextlib.nullcontext() if ahead is None else ahead.holding():
             ready_process()
 
     def _handed_ahead(self) -> None:
