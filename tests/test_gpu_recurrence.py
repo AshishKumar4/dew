@@ -271,9 +271,10 @@ a fading memory's are past a task, so the CPU interprets each form's forward in 
 (test_recurrence_template_stability's sharded twins)."""
 
 USERS_PRODUCTS = "the portable math's state products at a user's process's precision"
-"""Why the portable backward's cells stay on the GPU, every one: in a user's A100 process its state products,
-stating no precision, ran in TF32, far past the fp32 recurrence's distance from float64, which the
-interpreter, exact, and the suite's process, at 'highest', never show."""
+"""Why the portable backward's cells stay on the GPU, every one: in a user's process its state products take
+the run's precision (`recurrence_algebra.state_precision`), TF32 under the fast forms, held there to fla's
+port, the delta rule's reference class, and IEEE float32 under the accurate forms, held to the recurrence's
+exact sums; neither the interpreter, exact, nor the suite's process, at 'highest', shows the first."""
 
 RACES = "a race or an asynchronous order the interpreter's one schedule cannot show"
 """Why a repeat-bitwise cell stays on the GPU: the interpreter runs one schedule
@@ -313,11 +314,14 @@ def kimi_floor_cells() -> list[Cell]:
 
 def portable_cells() -> list[Cell]:
     """The portable backward as a GPU compiles it in a user's process (`USERS`): its products at the
-    precision a user's run gives them, JAX's default unless they state one."""
-    exact = stability.test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences
-    label = "the portable backward as a GPU compiles it is as exact as the recurrence's"
-    return [Cell(f"{label}: {name} {regime}", functools.partial(exact, name, regime), fault=USERS_PRODUCTS)
-            for name, regime in stability.ACCELERATED]
+    precision a user's run gives them (`USERS_PRODUCTS`), under the fast forms as exact as fla's port's,
+    under the accurate forms as exact as the recurrence's."""
+    held = {"as exact as fla's port": stability.the_portable_gradient_is_as_exact_as_flas_port,
+            "under the accurate forms as exact as the recurrence's":
+                stability.the_accurate_portable_gradient_is_as_exact_as_the_recurrences}
+    return [Cell(f"the portable backward as a GPU compiles it is {claim}: {name} {regime}",
+                 functools.partial(check, name, regime), fault=USERS_PRODUCTS)
+            for claim, check in held.items() for name, regime in stability.ACCELERATED]
 
 
 def ssd_port_cells() -> list[Cell]:
