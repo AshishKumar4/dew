@@ -34,6 +34,18 @@ class Sourced(CausalTransformer):
     sources: list[str] = dataclasses.field(default_factory=lambda: ["corpus"])
 
 
+class Untiled(LMObjective):
+    """A language model's objective whose head the fit ladder neither tiles nor unfuses, as an objective
+    with no such head (a decision run's, `Objective.tile_head`): its ladder at a stated remat and split is its
+    start and that start's twins, without its copies or at other options."""
+
+    def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
+        return None
+
+    def unfuse_head(self) -> str | None:
+        return None
+
+
 def decoder(limit: int, remat: str | None = None, tiled: bool = False, split: int | str = 1) -> Trainer:
     model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
                     max_seq_len=SEQ, **({} if remat is None else {"remat": remat}))
@@ -96,6 +108,33 @@ def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_cle
     plan = planned(narrow(whole - 2**26), TEXT)
     assert not plan["probes"][0]["fits"] and plan["probes"][0]["narrow"], plan["probes"]
     assert plan["narrow"] and plan["head_tile"] is not None, plan["probes"]
+
+
+def test_a_stated_start_whose_copies_free_nothing_at_its_peak_compiles_no_copy_free_twin(
+        tmp_path, monkeypatch):
+    """A bf16 decoder over fp32 parameters stating its remat ('full') and split (one microbatch), its head
+    untiled (`Untiled`), a decision run's, short with its compute copies: its update's casts are none of its
+    peak, so releasing the copies frees nothing there, its casts holding the bank again (`released`), and no
+    compile asks the copy-free twin, as the nearest place or as the climb's release; the start's miss
+    measured it (a cold 4B decision run on an H100 compiled the twin and the twin at XLA's defaults, each
+    0.72 GiB short to the start's 0.70, before it kept its optimizer state in the host's memory)."""
+    from dew.training.planning import PlanRefused
+
+    def stated(limit: int) -> Trainer:
+        model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
+                                  mlp_features=128, max_seq_len=SEQ, dtype="bfloat16")
+        return Trainer(Untiled(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                       mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat="full")
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    whole = need_ahead(stated(ROOMY), HEAVY_TEXT)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
+    try:
+        probes = planned(stated(whole * 3 // 4), HEAVY_TEXT)["probes"]
+        asked = [(probe["fits"], probe["narrow"]) for probe in probes]
+    except PlanRefused as refused:
+        asked = [(probe.fits, probe.rung["narrow"]) for probe in refused.probes]
+    assert asked[0] == (False, True) and all(narrow for _, narrow in asked), asked
 
 
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
