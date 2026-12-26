@@ -225,6 +225,12 @@ one of these a site reads by name alone, a misspelt name read as not its kernel 
 off)."""
 
 
+RIME_XLA_CHOICE_ATTR = "dew.rime_xla_choice"
+"""Frontend attribute carried on operations traced under a `chosen(...="xla")` block so a call-scoped XLA
+choice inside a jitted function still disables `RIME_FUSION_PASS` at compile time (`compiling.targeted`)
+even after the Python context exits."""
+
+
 @contextlib.contextmanager
 def chosen(**kernels: str) -> Iterator[None]:
     """Within the block, a choice named in `kernels` runs that kernel whatever its selector would
@@ -244,9 +250,19 @@ def chosen(**kernels: str) -> Iterator[None]:
         if (known := SITE_KERNELS.get(Choice(choice))) is not None and kernel not in known:
             raise ValueError(f"{choice} has no kernel {kernel!r}; its kernels are {', '.join(sorted(known))}")
     named = {str(choice): kernel for choice, kernel in kernels.items()}
+    merged_choices = {**dict(_cache.KERNEL_CHOICES.value), **named}
+    has_xla = any(kernel == "xla" for kernel in merged_choices.values())
+    had_xla = any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value)
+    if has_xla != had_xla:
+        from jax.experimental.xla_metadata import set_xla_metadata
+
+        metadata: contextlib.AbstractContextManager[None] = set_xla_metadata(
+            **{RIME_XLA_CHOICE_ATTR: "1" if has_xla else None})
+    else:
+        metadata = contextlib.nullcontext()
     # A kernel_named answer is keyed (its fact's name, ((choice,), {})): the choice it asked of the block.
     with (_facts.answering(kernel_named, own=lambda key: _asked(key) in named),
-          _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items())))):
+          _cache.KERNEL_CHOICES(tuple(sorted(merged_choices.items()))), metadata):
         yield
 
 

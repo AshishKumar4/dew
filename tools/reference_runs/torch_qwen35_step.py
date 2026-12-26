@@ -59,17 +59,30 @@ KINDS = ("gemm", "attention", "gdn", "elementwise", "reduce", "layout", "optimiz
 
 
 def _rime_cuda_requirements() -> tuple[list[str], str]:
-    """Read Dew's pinned `rime==<version>` and package index lines from `constraints.txt` so the
+    """Read Dew's pinned Linux `rime==<version>` and package index lines from `constraints.txt` so the
     CUDA reference environment resolves the exact standalone wheel without duplicating its pin."""
+    from packaging.requirements import Requirement
+
     constraints = Path(__file__).resolve().parents[2] / "constraints.txt"
     indexes: list[str] = []
     rime_version: str | None = None
     for raw in constraints.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
         if line.startswith("--extra-index-url "):
             indexes.append(line)
-        elif line.startswith("rime=="):
-            rime_version = line.removeprefix("rime==").split()[0]
+            continue
+        if line.startswith("-"):
+            continue
+        req = Requirement(line)
+        if req.name != "rime":
+            continue
+        if req.marker is not None and not req.marker.evaluate({"sys_platform": "linux"}):
+            continue
+        pinned = [spec.version for spec in req.specifier if spec.operator == "=="]
+        if len(pinned) == 1:
+            rime_version = pinned[0]
     if not indexes or rime_version is None:
         raise RuntimeError(f"constraints.txt ({constraints}) does not pin rime and Dew's package index")
     return indexes, rime_version

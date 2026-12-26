@@ -782,7 +782,8 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return options
     from dew.nn.kernels import options as kernel_options
 
-    if (disabled := kernel_options.rime_passes_disabled()) is not None:
+    if (disabled := kernel_options.rime_passes_disabled(
+            xla_choice=_requirements(lowered).xla_choice)) is not None:
         options = kernel_options.without_pass(options, disabled)
     if xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
@@ -811,6 +812,9 @@ class _Requirements:
     reads_binaries: bool = False
     """Whether any region calls a Mosaic GPU or Pallas-Triton kernel (`reads_binaries`), a branch no run
     takes among them: XLA compiles every region, so certification reads each."""
+    xla_choice: bool = False
+    """Whether any operation was traced under a `kernels.use(...="xla")` block (`RIME_XLA_CHOICE_ATTR`),
+    so `targeted` still disables `RIME_FUSION_PASS` even after a call-scoped block exits."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -819,6 +823,10 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     needs = _Requirements()
 
     def visit(op: ir.Operation) -> ir.WalkResult:
+        if (not needs.xla_choice and "mhlo.frontend_attributes" in op.attributes
+                and any(named.name == generation.RIME_XLA_CHOICE_ATTR
+                        for named in ir.DictAttr(op.attributes["mhlo.frontend_attributes"]))):
+            needs.xla_choice = True
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True

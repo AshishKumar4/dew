@@ -348,3 +348,32 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     written_disabled = set(str(written[options.DISABLED_PASSES]).split(","))
     assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS,
             options.RIME_COMPOSITE_PASS} <= written_disabled, written
+
+    # Call-scoped `kernels.use(grouped_matmul="xla")` inside a traced function expires before compile;
+    # the lowered module carries the mark so `targeted()` still turns off Stage 5 while keeping explicit
+    # `rime.*` composites active, and an inner override back to `"rime"` lifts the mark.
+    def inner_xla_mixed(a, b, s):
+        rime_out = gemm.gemm(a, b, s, out_dtype=jnp.bfloat16)
+        with kernels.use(grouped_matmul="xla"):
+            xla_out = a @ a
+        return rime_out, xla_out
+
+    def inner_overridden(a, b):
+        with kernels.use(grouped_matmul="xla"), kernels.use(grouped_matmul="rime"):
+            return a @ b
+
+    with compiling_for("sm103", mesh):
+        inner_lowered = jax.jit(inner_xla_mixed).lower(x, w, sizes)
+        inner_opts = compiling.targeted(inner_lowered, options.compiler_options())
+        inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
+        override_lowered = jax.jit(inner_overridden).lower(x, x)
+        override_opts = compiling.targeted(override_lowered, options.compiler_options())
+    assert inner_opts is not None
+    inner_disabled = set(str(inner_opts[options.DISABLED_PASSES]).split(","))
+    assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS} <= inner_disabled, inner_opts
+    assert options.RIME_COMPOSITE_PASS not in inner_disabled, inner_opts
+    (inner_mod,) = hlo.compiled_modules(inner_compiled)
+    inner_rime_calls = [op for op in hlo.instructions(inner_mod) if op.custom_call_target == "__rime$kernel"]
+    assert len(inner_rime_calls) == 1, inner_rime_calls
+    override_disabled = set(str((override_opts or {}).get(options.DISABLED_PASSES, "")).split(","))
+    assert options.RIME_FUSION_PASS not in override_disabled, override_opts
