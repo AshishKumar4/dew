@@ -174,7 +174,7 @@ def _build_split_callables(
             return roles[0] if state in (left, right) else roles[1]
 
         def run(given: tuple, h, issue=None) -> tuple:
-            known = dict(zip(prepared, given, strict=True))
+            known = {terms.key(term): value for term, value in zip(prepared, given, strict=True)}
             leaves = [*([None] * len(consts)), h]
             value = walks.evaluator(region, leaves, known, product=issue,
                                     named=None if issue is None else named)

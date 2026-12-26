@@ -650,7 +650,7 @@ def iter_subterms(
             if isinstance(arg, AlgebraNode):
                 stack.append((arg, False))
             elif isinstance(arg, tuple):
-                stack.extend((item, False) for item in reversed(arg) if isinstance(item, AlgebraNode))
+                stack.extend((child, False) for child in reversed(arg) if isinstance(child, AlgebraNode))
 
 
 class TypedJobBuilder:
