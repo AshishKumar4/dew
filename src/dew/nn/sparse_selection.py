@@ -65,6 +65,9 @@ class LaunchCase:
 
     narrow: bool = True
     entries: bool = True
+    declined: str | None = None
+    """Why Rime does not run the launch at its operands where it is traced (`composites.declined_here`); None
+    where it runs it."""
 
 
 _TRITON_LAUNCH: tuple[Requirement[LaunchCase], ...] = (
@@ -84,11 +87,20 @@ INDEXER_SCORES: Op[LaunchCase] = Op(Choice.INDEXER_SCORES, (
 operands on a GPU, its heads' agreements never in memory; else, and in a model's draw of its variables
 (`generation.drawing`, `selection.select`), XLA's program of them."""
 
-SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (Kernel('triton', _TRITON_LAUNCH),
-                                                          Kernel('xla', (), generic=True, portable=True)))
-"""The selected keys' packing's selector (`selected_bits`): Pallas Triton's launch (`packed_bits`) on a GPU;
-else, and in a model's draw of its variables (`generation.drawing`, `selection.select`), XLA's, each row by
-its own."""
+_RIME_PACKING: tuple[Requirement[LaunchCase], ...] = (
+    Requirement('entries', lambda case: case.entries, "a selection of no entries: nothing to launch over",
+                row=INHERENT, kind='handoff'),
+)
+"""What the packing's Rime launch needs beside the target, the runtime and the plan every Rime kernel needs
+(`rows_dispatch.rime_kernel`): some entries."""
+
+SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (
+    rows_dispatch.rime_kernel(_RIME_PACKING, lambda case, sm: case.declined is None,
+                              lambda case: f"Rime's plan declines the packing: {case.declined}"),
+    Kernel('xla', (), generic=True, portable=True)))
+"""The selected keys' packing's selector (`selected_bits`, `selected_slot_bits`): Rime's launch
+(`rime.packed_bits`, `rime.packed_slot_bits`) on a GPU; else, and in a model's draw of its variables
+(`generation.drawing`, `selection.select`), XLA's, each row by its own."""
 
 
 def _scores_case(query, keys: jax.Array | PagedEntries) -> LaunchCase:
@@ -367,25 +379,32 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     trip).
     `documents`, the queries' and keys' ids `([B, Q], [B, K])` where given, the call's own documents and
     validity (`KeyBits.documented`): a key's bit set for the queries of its id alone, a key of id 0 none's.
-    Where its selector takes it (`SELECTED_BITS`: a GPU's Pallas Triton), a launch of its own (`packed_bits`);
-    elsewhere XLA's (`_packed_xla`): either on each shard of the selection's rows and queries as they lie,
-    the one map over them (`_packed_on_shards`). No gradient."""
-    from dew.nn.kernels.packed_bits import packed_bits
-
-    launched = select(SELECTED_BITS, LaunchCase(entries=bool(chosen.shape[-1]))).kernel == 'triton'
-    pack = packed_bits if launched else _packed_xla
-    return KeyBits(jax.lax.stop_gradient(_packed_on_shards(pack, chosen, groups, own, documents)),
+    Where its selector takes it (`SELECTED_BITS`: a GPU's), Rime's launch (`rime.packed_bits`); elsewhere
+    XLA's (`_packed_xla`): either on each shard of the selection's rows and queries as they lie, the one map
+    over them (`_packed_on_shards`). No gradient."""
+    return KeyBits(jax.lax.stop_gradient(_packed_on_shards(_packed, chosen, groups, own, documents)),
                    documented=documents is not None)
 
 
-def _packed_slots_xla(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> jax.Array:
-    """Pack each query's distinct kept cache `slots` `[B, Q, K]` (first `count` `[B, Q]` live) filtered by
-    `documents` `([B, Q], [B, keys])` directly into `[B, W, Q]` `int32` words in XLA, preserving both batch
-    and query sharding on Explicit meshes."""
+def _packed(chosen, entry, own=None, documents=None):
+    """A shard's words of its selection (`selected_bits`' operands as `_packed_xla` takes them): Rime's launch
+    where its selector takes it at these operands (`SELECTED_BITS`), else XLA's."""
+    case = LaunchCase(entries=bool(chosen.shape[-1]), declined=composites.declined_here(
+        composites.packed_bits, chosen, entry, own, documents))
+    pack = composites.packed_bits if select(SELECTED_BITS, case).kernel == 'rime' else _packed_xla
+    return pack(chosen, entry, own, documents)
+
+
+def _packed_slots_xla(slots, count, documents: tuple[jax.Array, jax.Array]) -> jax.Array:
+    """`rime.packed_slot_bits`' words in XLA's program, of the same operands: each query's distinct kept cache
+    `slots` `[B, Q, K]` (first `count` `[B, Q]` live) filtered by `documents` `([B, Q], [B, keys])` packed
+    directly into the keys' words `[B, ceil(keys / 32), Q]` `int32` (laid key ids', `_laid_keys`, the cache's
+    with the word past them none set), preserving both batch and query sharding on Explicit meshes."""
     from dew.mesh import explicit_placement, spec_partitions
     from dew.nn.attention_masks import key_words
 
     _, _, kept = slots.shape
+    keys = documents[1].shape[-1]
     words = key_words(keys)
     q_ids, k_ids = documents
     at = jnp.arange(kept, dtype=jnp.int32)[None, None, :]
@@ -422,22 +441,22 @@ def _shard_pack(pack_local: Callable, lead, operands: tuple,
         return manual_map(pack_local, specs, P(batch, None, queries))(lead, *operands)
 
 
-def selected_slot_bits(slots, count, keys: int, documents: tuple[jax.Array, jax.Array]) -> KeyBits:
+def selected_slot_bits(slots, count, documents: tuple[jax.Array, jax.Array]) -> KeyBits:
     """Pack compact kept cache `slots` `[B, Q, K]` (`count` `[B, Q]`) into `KeyBits` `[B, W, Q]` filtered by
-    `documents` `([B, Q], [B, keys])` through `SELECTED_BITS` (`packed_slot_bits` on Triton,
-    `_packed_slots_xla` on XLA) on each row/query shard without forming a `[B, Q, G]` selection mask; each
-    query reads at most its `K` slots (`KeyBits.reads`)."""
-    from dew.nn.kernels.packed_bits import packed_slot_bits
-
-    launched = select(SELECTED_BITS, LaunchCase(entries=bool(slots.shape[-1]))).kernel == "triton"
-    pack = packed_slot_bits if launched else _packed_slots_xla
+    `documents` `([B, Q], [B, keys])` through `SELECTED_BITS` (Rime's `rime.packed_slot_bits`, else XLA's
+    `_packed_slots_xla`) on each row/query shard without forming a `[B, Q, G]` selection mask: the keys'
+    ids laid as the attention reads their words (`_laid_keys`, `key_words`), no pad of the words after;
+    each query reads at most its `K` slots (`KeyBits.reads`)."""
     q_ids, k_ids = documents
 
     def local(s_l, c_l, q_l, k_l):
-        return pack(s_l, c_l, keys, (q_l, k_l))
+        case = LaunchCase(entries=bool(s_l.shape[-1]), declined=composites.declined_here(
+            composites.packed_slot_bits, s_l, c_l, (q_l, k_l)))
+        rime = select(SELECTED_BITS, case).kernel == 'rime'
+        return (composites.packed_slot_bits if rime else _packed_slots_xla)(s_l, c_l, (q_l, k_l))
 
     words = _shard_pack(
-        local, slots, (count, q_ids, k_ids),
+        local, slots, (count, q_ids, _laid_keys(k_ids, slots.shape[0], 0)),
         lambda batch, queries: (P(batch, queries), P(batch, queries), P(batch, None)),
     )
     return KeyBits(jax.lax.stop_gradient(words), documented=True, reads=slots.shape[-1])
@@ -467,8 +486,8 @@ def rows_mapped[R](local: Callable[..., R], *operands) -> R:
 
 
 def _packed_on_shards(pack: Callable, chosen, groups, own, documents):
-    """`pack`'s words (`packed_bits`, `_packed_xla`) of a selection (`selected_bits`' operands) on each shard
-    of its rows and queries via `_shard_pack`."""
+    """`pack`'s words (`_packed`: Rime's launch or XLA's) of a selection (`selected_bits`' operands) on each
+    shard of its rows and queries via `_shard_pack`."""
     rows = chosen.shape[0]
     ids = () if documents is None else (documents[0], _laid_keys(documents[1], rows, 0))
     operands = (_laid_keys(groups, rows, -1), *(() if own is None else (own,)), *ids)
@@ -488,9 +507,9 @@ def _packed_on_shards(pack: Callable, chosen, groups, own, documents):
 
 
 def _packed_xla(chosen, entry, own=None, documents=None):
-    """`packed_bits`' words `[B, W, Q]` in XLA's program, of the same operands: a selection `chosen` `[B, Q,
-    T]`, each laid key's entry `entry` `[B, 32 W]` (`_laid_keys`), the queries' own runs `own` `[B, Q, 2]`
-    and their and the laid keys' ids `documents` `([B, Q], [B, 32 W])` where given."""
+    """`rime.packed_bits`' words `[B, W, Q]` in XLA's program, of the same operands: a selection `chosen`
+    `[B, Q, T]`, each laid key's entry `entry` `[B, 32 W]` (`_laid_keys`), the queries' own runs `own`
+    `[B, Q, 2]` and their and the laid keys' ids `documents` `([B, Q], [B, 32 W])` where given."""
     rows, queries, entries = chosen.shape
     words = entry.shape[-1] // 32
     places = jnp.arange(32 * words, dtype=jnp.int32)

@@ -263,7 +263,7 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  out_tensor_scale: float | None = None, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None,
                  prologue_b_packing: str | None = None) -> CompositeOut:
-    del persistent, uses_clc, uses_pdl, accurate
+    del persistent, uses_clc, uses_pdl
     e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
@@ -280,6 +280,7 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
     if output_dtype in ("mxfp8", "nvfp4"):
         return _quantize_blocks_f32(
             y_f32, format=output_dtype, tensor_scale=out_tensor_scale, tiled_scales=tiled_scales,
+            accurate=accurate,
         )
     return y_f32.astype(out_dt)
 

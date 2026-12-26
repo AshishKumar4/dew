@@ -166,35 +166,6 @@ def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
     assert isinstance(result, Squared) == expected
 
 
-def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
-    from jax.core import eval_jaxpr
-
-    from dew._rime import facts as cost
-    from dew.nn.norms import rms_normalized
-
-    x = (jnp.arange(4 * 128, dtype=jnp.float32).reshape(4, 128) % 11 - 5).astype(jnp.bfloat16)
-    scale = jnp.linspace(-0.7, 0.7, x.shape[1], dtype=jnp.float32)
-    with generation.assumed("sm103"):
-        norm = _read_for(x, scale_offset=True, scale_after_cast=True, epsilon=0.125)
-        source = jax.ShapeDtypeStruct(x.shape, x.dtype)
-        ordinary, projected = fused_gemm._rms_passes(source, generation.gpu_target(), norm)
-
-    def quoted(weight):
-        total = jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True)
-        return eval_jaxpr(projected, (), x, total, weight)[0]
-
-    def actual(weight):
-        return rms_normalized(x, weight, 0.125, x.dtype, scale_offset=True, scale_after_cast=True,
-                              fp32_statistics=True, implementation="xla")
-
-    expected = with_gradients(actual)(scale, x)
-    traffic = cost.stored(*(v.aval for v in (*projected.invars, *projected.outvars)))
-    assert traffic == 2 * x.nbytes + scale.nbytes + 2 * x.shape[0] * 4
-    np.testing.assert_array_equal(eval_jaxpr(ordinary, (), x, scale)[0], expected[0])
-    for value, reference in zip(with_gradients(quoted)(scale, x), expected, strict=True):
-        np.testing.assert_array_equal(value, reference)
-
-
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
 def test_the_gated_mlp_retains_the_named_down_input(products):
     from jax._src.ad_checkpoint import saved_residuals

@@ -214,7 +214,7 @@ def _check_recurrence_step_and_blend(supported: bool, monkeypatch) -> None:
         total = jax.random.normal(jax.random.fold_in(prng, 9), (2, 8, 32), total_dtype)
         out_r, pull_r = jax.vjp(
             lambda lanes_in, mix_in, rate_in, total_in: norm_swiglu.memory_blend(
-                lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes, kernel="rime"),
+                lanes_in, mix_in, rate_in, total_in, pass_rules.mixed_lanes),
             lanes, mixing, rate, total)
         out_x, pull_x = jax.vjp(pass_rules.mixed_lanes, lanes, mixing, rate, total)
         name = jnp.dtype(total_dtype).name
@@ -242,8 +242,10 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
     with generation.assumed("sm103"):
         x_spec = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
         w_spec = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
-        assert norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
-        assert not norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16)
+        # Rime's row norm reads a supplied sum of squares (`has_total`); Pallas's launch, a collapsed read's
+        # alone, none.
+        assert not norm_swiglu.consumes_supplied_total("pallas", x_spec, w_spec, jnp.bfloat16)
+        assert norm_swiglu.consumes_supplied_total("rime", x_spec, w_spec, jnp.bfloat16) == supported
         sand_rows = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
         sand_w = jax.ShapeDtypeStruct((2048, 2048), jnp.bfloat16)
         sand_norm = RMSNorm(implementation="auto")
@@ -266,7 +268,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
                     sand_rows, sand_w)
                 assert rime_res is None
             with generation.chosen(rms_norm="rime"):
-                assert not norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
+                assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
                 assert norm_swiglu.rms_kernel(
                     "auto", x_spec, w_spec, jnp.bfloat16, fp32_statistics=True) == "rime"
             assert norm_swiglu.gated_rms_kernel(

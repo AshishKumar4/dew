@@ -33,6 +33,13 @@ def interprets() -> bool:
     return not tier_wire.preparing() and jax.default_backend() != "gpu"
 
 
+def rime_routes(chip: str) -> contextlib.AbstractContextManager[None]:
+    """Within the block, Rime's launches chosen as on a `chip` GPU (`generation.assumed`'s `rime`), each run
+    where the process places it: off a GPU, each composite's meaning (the decomposition XLA inlines), its
+    reverse the one the launch states."""
+    return generation.assumed(chip, interpreted=True, rime=True)
+
+
 TOPOLOGY = tier_wire.TOPOLOGY
 
 RIME_LAUNCHES = pytest.mark.skipif(

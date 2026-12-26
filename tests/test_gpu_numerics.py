@@ -33,7 +33,6 @@ import test_fp8_base as fp8_base
 import test_guidance as guidance_tests
 import test_host_evaluated as host_evaluated
 import test_lowering as lowering
-import test_mixed_sources as mixed_sources_tests
 import test_moe_precision as moe_precision
 import test_no_contract as no_contract
 import test_norm_swiglu as norm_swiglu_tests
@@ -42,7 +41,6 @@ import test_schedulers as schedulers_tests
 import test_view_buffers as view_buffers
 from gpu_flow import Cell, covering, isolated, run_cells, when
 
-from dew.nn.kernels import norm_swiglu
 from dew.nn.kernels.generation import triton_runs
 from tools.weighting_reference import TABLES
 
@@ -106,33 +104,14 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
              isolated(tmp_path_factory)(
                  float64_terms_tests.a_dense_layers_terms_are_its_placements_own_on_a_gpu_host, "placed"),
              fault=OWN, at_run="fresh processes of each placement"),
-        Cell("a multi-round column-walk quad sum holds on a Mosaic GPU",
-             _quad_sums_on_gpu, fault=OWN, at_run="native Mosaic GPU warpgroup quad-reduction kernel"),
     ]
 
 
-def _quad_sums_on_gpu() -> None:
-    import test_mixed_sources
-
-    test_mixed_sources.an_anchored_reads_multi_round_column_walk_sums_hold_on_gpu()
-
-
 def norm_cells(_) -> list[Cell]:
-    """Every config of the norm kernels."""
+    """The norms' launches on this GPU."""
     return [
-        *(Cell(f"every config of {kernel.__name__} holds the float64 gate: {dtype.__name__} {operands}",
-               functools.partial(norm_swiglu_tests.every_config_of_the_norm_kernels_holds_the_float64_gate,
-                                 kernel, dtype, operands),
-               # Its operands native: a step's rows, rows two tiles wide and rows for the tallest tiles
-               # each take launches of their own.
-               native={"kernel": kernel.__name__, "dtype": dtype.__name__, "operands": operands})
-          for kernel in (norm_swiglu.RmsForward, norm_swiglu.RmsBackward) for dtype in DTYPES
-          for operands in ("full step", "wide rows", "narrow rows")),
         Cell("a norm with Dew's silu after it holds the float64 gate",
              norm_swiglu_tests.a_norm_with_dews_silu_after_it_holds_the_float64_gate),
-        Cell("an anchored residual read preserves exact unit shares under default hardware reciprocal",
-             mixed_sources_tests.an_anchored_residual_read_preserves_exact_unit_shares_on_gpu,
-             fault=OWN, at_run="a bitwise hardware reciprocal check on Mosaic GPUs"),
     ]
 
 

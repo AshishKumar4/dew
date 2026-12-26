@@ -263,11 +263,22 @@ def _launch(realized: str = "launch"):
     return bind(statement, made), eager, launched
 
 
+@dataclasses.dataclass(frozen=True)
+class _Whole:
+    """A tiling whose tiles are their operands whole (`derivatives.Tiling`)."""
+
+    def evaluate(self, function, *tiles):
+        return function(*tiles)
+
+    def doubled(self) -> "_Whole":
+        return self
+
+
 @pytest.mark.parametrize("realized", ["plain", "launch", "launch stating its pullback", "tile"])
 def test_a_launch_bound_to_its_twin_holds_every_order(realized):
     """The binder's witness: a seam bound to its twin in each realization holds every order of
     `contract_support.BOUND_ORDERS`, its value the realization's, its tangent the twin's."""
-    from dew.nn.derivatives import LogicalShape, Realization, Statement, bind
+    from dew.nn.derivatives import Realization, Statement, bind
 
     if realized == "tile":
         def eager(x, y):
@@ -275,7 +286,7 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
 
         launched = eager
         bound = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager),
-                     Realization(eager, tile=LogicalShape((4, 8))))
+                     Realization(eager, tile=_Whole()))
         primals = normal_draw(6504, (4, 8), (4, 8))
         along = normal_draw(6505, (4, 8), (4, 8))
         flat = bound

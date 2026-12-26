@@ -731,7 +731,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False, exchanged: bool = False,
+                once: dict | None = None, whole: bool = False,
                 settled: frozenset = frozenset()) -> None:
         del producer  # no producer role of its own
         self.pingponged(pingpong)
@@ -766,7 +766,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             ahead[0], ahead[1] = 0, 0
             # The program's index less itself: a traced zero its copies' waits index by (`_origin`).
             copies = _Copies(staging, *copied, zero=program - program) if copying else None
-            store = stores.Stores(functools.partial(self._tile_stored, staging, copies, whole))
+            store = functools.partial(self._tile_stored, staging, copies, whole)
 
             def visit(turn, carry):
                 # Its tile visit marked (`persistent.tile_index`), so a count takes what a tile waits once a
@@ -976,7 +976,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
     def schedule(self, consumers: int):
         # One role a core takes no turns (`turn` passes for one consumer): a semaphore it never signals, no
-        # byte of its VMEM (`resources.scratch_bytes`).
+        # byte of its VMEM.
         _one(consumers)
         return pltpu.SemaphoreType.REGULAR(())
 

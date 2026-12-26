@@ -209,12 +209,6 @@ def live_rungs(height: int) -> tuple[tuple[int, int], ...]:
     return tuple(zip((0, *found[:-1]), found, strict=True))
 
 
-def live_rung(rows: int, height: int) -> int:
-    """The rows a `Bounded` tile of `height` rows copies holding `rows` live ones (`live_rungs`): its
-    planner's price of the read (`grouped_mosaic._Mosaic._priced`)."""
-    return next(rung for _, rung in live_rungs(height) if min(rows, height) <= rung)
-
-
 def at_live_rung(tile: Bounded, height: int, issue: Callable[[int], None]) -> None:
     """`issue(rows)` at the one rung of `live_rungs(height)` holding `tile`'s live rows: one conditional of a
     branch a rung (`lax.switch`), so a count of its work takes the most of any rung's, never their sum."""
@@ -715,7 +709,7 @@ class Ring:
         cells = piece_cells(self.block, smem.dtype, swizzle, rows)
         if cells is None:
             return [(piece, smem.at[slot, pl.ds(start, rows)])]
-        # Copied whole, the piece would make one arrival of the copies its barrier counts (`piece_copies`),
+        # Copied whole, the piece would make one arrival of the copies its barrier counts (`piece_cells`),
         # and slice its slot's tiles.
         if (physical := _physical(smem)) is None:
             raise NotImplementedError(f"a piece of {rows} rows copied into a slot staged at {swizzle} bytes "
@@ -791,20 +785,13 @@ def _physical(smem) -> state_types.TransformedRef | None:
 def piece_cells(block: tuple, dtype, swizzle: int | None, rows: int
                 ) -> tuple[int, tuple[tuple[int, int], ...]] | None:
     """The one geometry of a piece of `rows` rows copied into a slot of `block` staged at `swizzle`, which
-    `Ring.parts` copies and `piece_copies` counts: None where it is copied once; where `split`, the columns of
-    one of the slot's swizzled tiles and each copy's `(row, column tile)`, a row's tiles apart. Counted apart
-    from its copies, a 256-deep gathered step's barrier waited forever (row 4516)."""
+    `Ring.parts` copies and its load barrier counts: None where it is copied once; where `split`, the columns
+    of one of the slot's swizzled tiles and each copy's `(row, column tile)`, a row's tiles apart. Counted
+    apart from its copies, a 256-deep gathered step's barrier waited forever (row 4516)."""
     if swizzle is None or not split(swizzle, rows):
         return None
     width = swizzling.swizzle_columns(dtype, swizzle)
     return width, tuple((row, column) for row in range(rows) for column in range(block[1] // width))
-
-
-def piece_copies(block: tuple, dtype, swizzle: int | None, rows: int) -> int:
-    """The copies of a piece of `rows` rows into a slot of `block` at `swizzle` (`piece_cells`), the
-    arrivals its load barrier takes of it (`ring`'s `copies`)."""
-    cells = piece_cells(block, dtype, swizzle, rows)
-    return 1 if cells is None else len(cells[1])
 
 
 def split(swizzle: int | None, rows: int) -> bool:

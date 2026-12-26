@@ -2295,13 +2295,12 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     of `prologue(...)` rounded to `compute`, an entrywise one's on its launch (`pulled.launched`, `plain` its
     call's options). Rows past the routed rows take zero cotangent; a whole prologue may read inputs past
     them, and only a row-independent VJP gives an unused row the first active one's (normalization at 0)."""
-    from .templates.gemm import pulled  # its launch lowered once by the tuner (`tuning.lowered_once`)
+    from .templates.gemm import pulled
     from .templates.gemm.locality import independent_pullback
     entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
     prologue = _meaning_of(prologue)  # a bound prologue pulled back through its meaning, whole
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
-    if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes,
-                                               interpret_on_cpu=bool(plain and plain['interpret_on_cpu']))):
+    if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes)):
         return found[0], tuple(found[1:])
     routed = routed_rows(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0

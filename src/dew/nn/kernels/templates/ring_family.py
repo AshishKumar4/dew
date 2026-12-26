@@ -8,13 +8,13 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
-from jax import lax, numpy as jnp
+from jax import numpy as jnp
 from jax._src.lib.mlir.dialects import nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels.templates import after_walk, bodies, persistent, resources, stores, swizzling
+from dew.nn.kernels.templates import bodies, persistent, resources, stores, swizzling
 from dew.nn.kernels.templates.issuer import Product, commits, sure_commits
 from dew.nn.kernels.templates.mosaic import Family, Turns, ahead_streams, stepped
 from dew.nn.kernels.templates.rings import (
@@ -37,16 +37,10 @@ from dew.nn.kernels.templates.rings import (
     streamed,
 )
 from dew.nn.kernels.templates.stores import (
-    EXCHANGED_COLUMNS,
     Output,
-    PartialBuffers,
     Scattered,
-    Stores,
     chunk_staging,
     chunked,
-    column_chunks,
-    exchange_barriers,
-    exchanged_staging,
     staged_chunks,
     stored,
     written,
@@ -103,26 +97,16 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
     loads_on_role = True  # its producer warpgroup's TMA loads (`roles`)
 
-    bulk_exchange: bool = False
-    """Whether a balanced tail's fp32 partials move through shared memory by TMA (`fixed_up`'s exchange):
-    its accumulator's layout written to and read back from a swizzled chunk (WGMMA's); mma.sync's layouts
-    infer none for it (an sm120 tile's lowering refused it), tensor memory's leave by its threads' stores.
-    A persistent launch exchanging so (`persist`'s and `persist_scratch`'s `exchanged`) scopes the exchange's
-    barriers, its chunks in its first output's staging bytes."""
-
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
-                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
+                        claimed: tuple = ()) -> tuple[tuple, int]:
         scratch, addresses = super().persist_scratch(consumers, rewrites, pingpong=pingpong, claimed=claimed)
-        moving = exchanged and self.bulk_exchange
         # Each rewritten ring's slots' publish barriers (`persist`'s `prepared`); a claiming launch's claims
         # and its cluster launch control's answers and barriers (`claimed`).
         claiming = ((*_claims(claimed, consumers).scratch(), *persistent.claiming_scratch(claimed).values())
                     if claimed else ())
-        return ((*scratch, *(exchange_barriers(consumers),) * moving, *rings_published(rewrites), *claiming),
-                addresses)
+        return (*scratch, *rings_published(rewrites), *claiming), addresses
     bounded_loads = True
     pads_loaded = True
-    fixes_up = True
     gathers_rows = True
     reads_settled = True
     selects_sources = True
@@ -211,16 +195,13 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # Its once streams held apart, one deep, beside its rings.
         return self.opened(allocated, views), views, self.opened(once, dict(once_views))
 
-    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None,
-               counted=0) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, counted=0) -> None:
         rings = tuple(streams.values())
 
         def tiles(index):
             return tuple(ring.viewed(views[name], index) for name, ring in zip(streams, rings, strict=True))
 
         streamed(rings, tiles, lo, hi, counted=counted)
-        if again is not None:
-            pl.when(again.taken())(lambda: streamed(rings, tiles, lo, hi, counted=counted + hi - lo))
 
     def output_staging(self, outputs: tuple, consumers: int, chunks: tuple[int, int] | None = None, *,
                        whole: bool = False) -> list:
@@ -235,7 +216,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False, exchanged: bool = False,
+                once: dict | None = None, whole: bool = False,
                 prepared: Callable | None = None, settled: frozenset = frozenset(),
                 claimed: tuple = ()) -> None:
         """Stream every tile at its persistent counter. Rewritten slots publish through
@@ -274,14 +255,6 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         rewrites = () if prepared is None else tuple(ring.stages for ring in rings.values())
         staging = self.output_staging(outputs, consumers, chunks)
         forms = tuple(map(Output.of, outputs))
-        # A balanced tail's partials moved in bulk through its first output's staging bytes where they hold
-        # them (`bulk_exchange`, `stores.exchanged`), with their barriers (`persist_scratch`'s).
-        moving = exchanged and self.bulk_exchange
-        union = (exchanged_staging(staging[0], consumers, Output.of(outputs[0]).shape[0])
-                 if moving and outputs else None)
-        if union is not None:
-            staging = [union, *staging[1:]]
-        barriers = [exchange_barriers(consumers)] if moving else []
         # Ping-pong's turns on the tensor cores (`persistent.consumed`'s `turns`), named on a GPU.
         turns = [self.turn_barriers(consumers, named=not interpret)] if pingpong else []
 
@@ -296,45 +269,39 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             drain(rings.values(), loaded)
             drain(held.values(), turned)
 
-        def consuming(smems, turns, exchanges, read, claims):
+        def consuming(smems, turns, read, claims):
             return self._tiled(read, held, tiles, schedule, issue, finish, smems, axis=axis,
                                interpret=interpret, in_flight=in_flight, unrolled=unrolled, turns=turns,
-                               forms=forms, exchanges=exchanges, claims=claims)
+                               forms=forms, claims=claims)
 
         handed = _claims(claimed, consumers)
 
         def scoped(*refs, handoff: tuple = (), **claiming):
             claims = handed.opened(*handoff) if claimed else None
             smems, rest = list(refs[:len(staging)]), refs[len(staging):]
-            exchanges = None
-            if barriers:
-                held, rest = rest[0], rest[1:]
-                if union is not None:
-                    (smems[0], moved) = smems[0]
-                    exchanges = (moved, held)
             # The consumers wait for each rewritten slot's publish in its loads' place (`prepared`).
             masked = dict(zip(rings, rest[len(turns):], strict=True)) if rewrites else {}
             read = {name: _published(ring, masked[name]) for name, ring in rings.items()} if masked else rings
-            consumer = consuming(smems, rest[0] if turns else None, exchanges, read, claims)
+            consumer = consuming(smems, rest[0] if turns else None, read, claims)
             self.scheduled(consumers, consumer, functools.partial(loading, masked, claims, claiming),
                            floor=producer, producer_waits=bool(settled))
 
         # A claiming launch's claims' hand-off and its cluster launch control's allocations (`claimed`).
         claiming = ({"handoff": handed.scratch(), **persistent.claiming_scratch(claimed)} if claimed
                     else {})
-        swizzling.run_scoped(scoped, *staging, *barriers, *turns, *rings_published(rewrites),
+        swizzling.run_scoped(scoped, *staging, *turns, *rings_published(rewrites),
                              collective_axes="wg", **claiming)
 
     def _tiled(self, rings: dict[str, Ring], held: dict[str, Ring], tiles: tuple[int, ...],
                schedule: Callable, issue: Callable, finish: Callable, smems, *, axis: str, interpret: bool,
                in_flight: int, unrolled: bool, turns=None, forms: tuple[Output, ...] = (),
-               exchanges: tuple | None = None, claims=None) -> Callable:
+               claims=None) -> Callable:
         """`persist`'s consumers: each walks its tiles' steps at a counter running across the tiles
         (`_tile_walk`), their once streams' slots (`held`) at each tile's turn, and stores its outputs
         (`_stores`), each tile its owner's alone at `turns` (ping-pong, `persistent.consumed`'s); the rings
         are left as `_ended` leaves them."""
         def run(index):
-            store = self._stores(smems, index, forms, exchanges)
+            store = self._stores(smems, index, forms)
 
             def walking(counter, scheduled: persistent.Scheduled, done):
                 # `counter`: the step every ring is at; `done`: the tile's turn, its once slots'.
@@ -359,14 +326,13 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         return (functools.partial(self.taken_once, held, views, wg, done),
                 functools.partial(released_once, held, done))
 
-    def _stores(self, smems, index, forms: tuple[Output, ...] = (), exchanges: tuple | None = None) -> Stores:
+    def _stores(self, smems, index, forms: tuple[Output, ...] = ()) -> Callable:
         """Consumer `index`'s `store(output, value, ref, place)` (`persist`'s): its share of each output
         staged in chunks (`output_staging`: two buffers of `staged_columns`, `smems`), written from its
         issuer's layout (`Issuer.written`) or by its form's packing (`forms`, `stores.Output.write`, packed
         `divisor` tile columns a stored column, perhaps transposed), and stored by TMA, waiting only for a
         buffer's last store to read it before it writes it again (`stores.staged_chunks`,
-        `stores.buffer_waits`); with its share of a balanced tail's exchange buffers where given
-        (`exchanges`: the consumers' fp32 chunks and barriers, `Stores.partials`)."""
+        `stores.buffer_waits`)."""
         # A chunk's write takes no store barrier of its own: its buffer's wait before it and its commit after
         # it each end on one (`stores.staged`, `stores.written`'s `ordered`).
         ordered = functools.partial(self.written, ordered=True)
@@ -383,10 +349,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                           divisor=form.divisor, transposed=form.transposed, narrowed=form.narrowed,
                           within=within)
 
-        if exchanges is None:
-            return Stores(store)
-        moved, barriers = exchanges
-        return Stores(store, PartialBuffers(moved.at[index], barriers, 2 * index))
+        return store
 
     def _tile_walk(self, rings: dict[str, Ring], counter, scheduled: persistent.Scheduled, wg, *,
                    interpret: bool, in_flight: int, unrolled: bool,
@@ -592,72 +555,6 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             return
         self.store_wait(0, landed=True)
         plgpu.inline_mgpu()(Fenced())()
-
-    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
-                       interpret: bool, exchange: PartialBuffers | None) -> tuple[Callable, Callable] | None:
-        """`Family.moved_partials`: a tile's fp32 partial moved in bulk where its consumer holds `exchange`
-        buffers (a balanced tail's, `stores.PartialBuffers`) and whole chunks of `EXCHANGED_COLUMNS` cover it:
-        each program's partial written to its slot a chunk at a time through shared memory by TMA, every write
-        landed and its proxy fenced before it arrives, and the last arriver reading each partial's chunk back
-        by TMA, the next one's load in flight while it combines the one before, in the programs' order. A
-        thread's registers' loads and stores of a 128 x 256 partial (`ST.E.64`, `LD.E.64`) queued on its
-        load-store unit: a GH200's tail fixup stalled on it most of its time, long after its walk."""
-        if exchange is None or summed.shape[-1] % EXCHANGED_COLUMNS:
-            return None
-        smem, barriers, base = exchange
-        chunks = column_chunks(summed, EXCHANGED_COLUMNS)
-
-        def left(refs, at) -> None:
-            # The buffers are its output staging's bytes: its last tile's stores from them read first.
-            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-            for index, (column, chunk) in enumerate(chunks):
-                if index >= 2:
-                    # The buffer's copy before last has read it.
-                    plgpu.wait_smem_to_gmem(1, wait_read_only=True)
-                self.written(smem.at[index % 2], chunk)
-                plgpu.commit_smem()
-                plgpu.copy_smem_to_gmem(smem.at[index % 2], refs.at[at, :, pl.ds(column, EXCHANGED_COLUMNS)])
-            # Every write landed, in the async proxy, before the counter's release in the generic one.
-            self.visible(interpret)
-
-        def merged() -> None:
-            # The other programs' writes, landed before their release, seen by this one's TMA reads.
-            self.visible(interpret)
-            # The partials' chunk `source` (0 the first program's, from its slot; then each later program's)
-            # loaded into buffer `buffer`, a chunk's sources the programs' order.
-            count = gathered - first
-            parts = []
-            for column, _ in chunks:
-                def issue(source, buffer, column=column) -> None:
-                    @pl.when(source == 0)
-                    def _():
-                        plgpu.copy_gmem_to_smem(opening.at[opened, :, pl.ds(column, EXCHANGED_COLUMNS)],
-                                                smem.at[buffer], barriers.at[base + buffer])
-
-                    @pl.when(source > 0)
-                    def _():
-                        plgpu.copy_gmem_to_smem(
-                            partials.at[first + source, :, pl.ds(column, EXCHANGED_COLUMNS)],
-                            smem.at[buffer], barriers.at[base + buffer])
-
-                def read(buffer):
-                    plgpu.barrier_wait(barriers.at[base + buffer])
-                    value = plgpu.load(smem.at[buffer], layout=self.layout)
-                    # Every thread's read of the buffer done before a later load overwrites it.
-                    plgpu.commit_smem()
-                    return value
-
-                def step(source, running, issue=issue, read=read):
-                    buffer = lax.rem(source, 2)
-                    pl.when(source + 1 < count)(lambda: issue(source + 1, 1 - buffer))
-                    return combine(running, read(buffer))
-
-                issue(0, 0)
-                pl.when(count > 1)(lambda issue=issue: issue(1, 1))
-                parts.append(lax.fori_loop(1, count, step, read(0)))
-            store(parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1))
-
-        return left, merged
 
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0,
               drained: bool = False) -> None:

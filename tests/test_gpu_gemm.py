@@ -14,7 +14,6 @@ import test_fed_walks as fed_walks
 import test_gemm_blockwise as gemm_blockwise
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
-import test_mosaic_rows as mosaic_rows
 import test_mosaic_toolkit as mosaic_toolkit
 import test_warpgroup_scan as warpgroup_scan
 from arm_store import ShapedAlike
@@ -171,7 +170,7 @@ def _encode_cells() -> tuple[Cell, ...]:
     which the interpreter runs as the form's evaluation instead (algebra.md §7.3, row 14105)."""
     return (
         Cell("an NVFP4 launch writes its quantizer's bytes, div.rn.f32 holding them",
-             functools.partial(gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes, interpret=False),
+             gemm_nvfp4.an_nvfp4_launch_writes_its_quantizers_bytes,
              "sm90", at_run=EXACT_CODES, native={"launch": "nvfp4 quantize", "division": "div.rn.f32"}),)
 
 
@@ -236,11 +235,6 @@ def _toolkit_cells() -> list[Cell]:
         Cell("two consumers exchange a block on named barriers",
              mosaic_toolkit.two_consumers_exchange_a_block_on_an_h100, "sm90",
              fault="an exchange's named barriers, a hang or a share read across steps"),
-        *(Cell(f"a row reduced over a CTA pair maps both halves by the whole row's total: {name}",
-               mosaic_rows.a_row_reduced_over_a_pair_maps_both_halves_by_the_whole_rows_total, name,
-               mosaic=True, at_run=EXACT_TANGENT,
-               fault="a pair's exchange through distributed shared memory: a hang, a half mapped by its sum")
-          for name in ("sm90", "sm100")),
         *(Cell(f"every warpgroup read lands its products: {path}",
                functools.partial(mosaic_toolkit.every_warpgroup_read_lands_its_products_on_an_h100, path),
                "sm90", fault="ptxas's fold of a read path's sign op (row 4346)")

@@ -367,8 +367,8 @@ def test_an_expert_layers_mxfp8_step_rounds_its_fp32_banks_where_their_quantizat
     where each bank was cast to bf16 and back behind barriers before its quantize read it; the banks'
     gradients the master's fp32."""
     from jax.core import ShapedArray
+    from test_gemm_mxfp8 import run_equations
 
-    from dew.nn import programs
     from dew.nn.moe import ExpertMLP
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
@@ -386,11 +386,11 @@ def test_an_expert_layers_mxfp8_step_rounds_its_fp32_banks_where_their_quantizat
 
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
                         low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
-    with (generation.assumed("sm100"), kernel_choices(mx_quantize="pallas"),
+    with (generation.assumed("sm100"), kernel_choices(mx_quantize="rime"),
           generation.run_precision(numerics)):
         closed = jax.make_jaxpr(jax.grad(loss))(params, x)
         grads = jax.eval_shape(jax.grad(loss), params, x)
-    copies = [read for eqn in programs.equations(closed.jaxpr)
+    copies = [read for eqn in run_equations(closed.jaxpr)
               if eqn.primitive is jax.lax.convert_element_type_p and eqn.params["new_dtype"] == jnp.bfloat16
               and isinstance(read := eqn.invars[0].aval, ShapedArray) and read.shape in banks]
     assert banks and not copies, copies
@@ -400,10 +400,10 @@ def test_an_expert_layers_mxfp8_step_rounds_its_fp32_banks_where_their_quantizat
 def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidden_activation_once():
     """An expert layer's gated MLP under the MXFP8 recipe runs its three projections as one chain
     (`projections.recipe_chain`): a B200's step quantizes its hidden activation in one launch reading the
-    gate's and up's products (`mx_gated_quantize`), the activation never stored, where its projections ran
-    apart, the activation formed and then quantized on its own. Under a rung retaining the gated product it
-    chains alike, the chain keeping that activation as its residual, where the rung ran the projections apart
-    (row 17029); its value and gradients the same either way."""
+    gate's and up's products (Rime's gated block quantization), the activation never stored, where its
+    projections ran apart, the activation formed and then quantized on its own. Under a rung retaining the
+    gated product it chains alike, the chain keeping that activation as its residual, where the rung ran the
+    projections apart (row 17029); its value and gradients the same either way."""
     from dew import kernels
     from dew._rime import composites
     from dew.nn import programs
@@ -425,14 +425,11 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
                         low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
 
-    def gated_launches(program) -> int:
-        names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
-                 for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
-        return sum("mx_gated_quantize" in name for name in names)
+    from test_gemm_mxfp8 import gated_quantizations as gated_launches
 
     kept = Residual.GATED_PRODUCT
     step = jax.value_and_grad(loss, argnums=(0, 1))
-    with (generation.assumed("sm100"), kernel_choices(mx_quantize="pallas"),
+    with (generation.assumed("sm100"), kernel_choices(mx_quantize="rime"),
           generation.run_precision(numerics)):
         assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
         with recomputing((), retained=(kept,)):

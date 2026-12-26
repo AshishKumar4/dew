@@ -57,9 +57,8 @@ def summed(out, combined: Combined | None):
     if combined is None:
         return out
     table, weights, initial = combined.table, combined.weights, combined.initial
-    chosen = routed_kernel(out, table, weights, initial=initial)
-    if chosen in ('rime', 'pallas'):
-        return gather_sum(out, table, weights, name="combined_routes", initial=initial, kernel=chosen)
+    if routed_kernel(out, table, weights, initial=initial) == 'rime':
+        return gather_sum(out, table, weights, initial=initial)
     return weighted(out, table, weights, initial)
 
 

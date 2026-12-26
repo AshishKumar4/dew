@@ -38,7 +38,7 @@ CHOICES = frozenset({"mxfp8", "nvfp4_block", "mx_quantize", "nvfp4_quantize"})
 format's choice on its epilogue's kernel (`EPILOGUES`) and every choice outside `CHOICES` at XLA; a cell's
 operands quantized by its format's launch where its selector defaults to it (`mx_quantize.takes_launch`)."""
 KERNELS = {"mxfp8": frozenset({"rime", "rime_sums"}), "nvfp4_block": frozenset({"rime", "rime_sums"}),
-           "mx_quantize": frozenset({"pallas"}), "nvfp4_quantize": frozenset({"pallas"})}
+           "mx_quantize": frozenset({"rime"}), "nvfp4_quantize": frozenset({"rime"})}
 """The kernels under test of each choice the cells run: Rime's block-scaled products, their epilogues in
 their launches or in XLA on their fp32 sums, and each format's quantization's one launch."""
 FORMATS = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product, product.MXFP8.depth),
@@ -147,7 +147,7 @@ def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
     ran_alone(routes, (FORMATS[format_][0], kernel), CHOICES)
     if mx_quantize.takes_launch(combination["generation"]):
         codec = "mx_quantize" if format_ == "mxfp8" else "nvfp4_quantize"
-        assert (codec, "pallas") in {(found.choice, found.kernel) for found in routes}, routes
+        assert (codec, "rime") in {(found.choice, found.kernel) for found in routes}, routes
 
 
 def mx_values(x: jax.Array) -> jax.Array:

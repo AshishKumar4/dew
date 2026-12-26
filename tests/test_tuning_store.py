@@ -15,13 +15,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import tokamax
-from jax._src import mesh as mesh_lib
 from process_support import assert_exits_cleanly
 from reference_error import assert_computes_the_oracle
-from tuned import recorded
 
 from dew import _cache
-from dew.nn.kernels import generation, launches, norm_swiglu, pick_store, tuning, tuning_run
+from dew.nn.kernels import generation, launches, pick_store, tuning
 from dew.nn.kernels.templates import launch_names, refusals
 from dew.telemetry import compiles
 
@@ -32,12 +30,6 @@ def stored(launches: list) -> list:
     return [pick_store._launch(json.loads(json.dumps(pick_store._launch_json(ba)))) for ba in launches]
 
 
-def _step_launches():
-    from test_tuning import _shapes, step
-
-    return recorded(step(), *_shapes(15))
-
-
 def test_a_platform_whose_processes_never_fork_imports_the_kernels():
     """A process whose `os` registers nothing at fork (Windows') imports the kernels' tuning, which a CPU
     norm imports before it dispatches: its choices' writer is made afresh in a forked child only where a
@@ -46,115 +38,9 @@ def test_a_platform_whose_processes_never_fork_imports_the_kernels():
                          "import dew.nn.kernels.norm_swiglu\n")
 
 
-def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_path, monkeypatch):
-    keyed = _step_launches()
-    assert keyed
-    expected = [(tuning._identity(ba.op), ba.autotuning_cache_key) for ba in keyed]
-    assert [(ba.op, ba.autotuning_cache_key) for ba in stored(keyed)] == expected
-    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=2.0, evaluation_times_ms=(3.0, 4.0),
-                                   metadata={"kernels": ["norm", "activation"]}, peak_memory_mb=5.0)
-    picks = [(ba, tuning.Timings({ba.heuristics_config: timing})) for ba in keyed]
-    path = tmp_path / "picks"
-    # A superseded derivation can no longer be compared, but its measured configs are still usable.
-    kind = jax.devices()[0].device_kind
-    store = json.loads(pick_store.dumps_picks(kind, picks))
-    store["data"][0]["derived"] = {"dataclass": f"{__name__}:_Removed", "fields": {}}
-    path.write_text(json.dumps(store))
-    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(path))
-    assert not tuning_run.gaps(kind)
-    read, foreign = pick_store._read(str(path))
-    assert not foreign and set(read) == set(expected)
-    for (op, _), (ba, _, timings) in read.items():
-        [config] = timings
-        assert config == ba.heuristics_config and timings.fastest_config == config
-        assert timings[config] == timing
-        assert isinstance(op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))
-
-
 def _timed(ms):
     return tokamax.BenchmarkData(compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(ms,),
                                  metadata={})
-
-
-def _choice():
-    ba = next(ba for ba in _step_launches() if len(ba.autotuning_configs) > 1)
-    derived = ba.heuristics_config
-    other = next(config for config in ba.autotuning_configs if config != derived)
-    return ba, derived, other, tuning.Timings({derived: _timed(2.0), other: _timed(1.0)})
-
-
-def test_a_pick_measured_under_another_jax_is_not_read(tmp_path, monkeypatch):
-    """Each JAX version merges only its own measurements, preserving unreadable entries, and a writer keeps a
-    store it cannot read whole rather than replacing it."""
-    picks_path = _cache.kernel_picks_path
-    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(
-        tmp_path / Path(picks_path(kind)).relative_to(_cache.default_compilation_cache_dir())))
-    ba, derived, other, times = _choice()
-
-    def store(timings):
-        pick_store._store("gpu", {tuning._launch_key(ba): (pick_store._described(ba), timings)})
-        return _cache.kernel_picks_path("gpu")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(jax, "__version__", "0.0.0.other")
-        theirs = store(times)
-    assert pick_store._read(_cache.kernel_picks_path("gpu")) == ({}, [])
-    path = Path(store(times))
-    assert len(pick_store._read(theirs)[0]) == 1
-    # A config with a field this checkout rebuilds as a list cannot key a timing.
-    data = json.loads(path.read_text())
-    foreign = json.loads(path.read_text())["data"][0]
-    foreign["timings"][0][0] = {"tuple": [{"dataclass": f"{__name__}:_Grown", "fields": {"block": 64}}]}
-    data["data"].insert(0, foreign)
-    path.write_text(json.dumps(data))
-    store(tuning.Timings({derived: ValueError(), other: _timed(0.5)}))
-    read, kept = pick_store._read(str(path))
-    assert len(read) == 1 and kept == [foreign]
-    [gap] = tuning_run.gaps("gpu")
-    assert (gap.derived, gap.picked, gap.derived_ms, gap.picked_ms) == (derived, other, 2.0, 0.5)
-    # A store no checkout reads (another envelope) is read as none, and kept whole by a writer, which stores
-    # nothing in its place.
-    unreadable = json.dumps({"device_kind": "gpu", "rows": data["data"]})
-    path.write_text(unreadable)
-    assert pick_store._read(str(path)) == ({}, [])
-    with pytest.raises(pick_store.Unmerged):
-        store(times)
-    assert path.read_text() == unreadable
-
-
-def _placements(tmp_path, monkeypatch, *, host_pick=False):
-    """Give the same launch different picks on the host and the abstract GPU."""
-    ba, derived, other, times = _choice()
-    host = jax.devices("cpu")[0]
-    mesh = generation.gpu_mesh(jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,)),
-                               "sm80")
-    monkeypatch.setattr(_cache, "kernel_picks_path", lambda kind: str(tmp_path / f"{kind}.json"))
-    gpu = ba.op.get_autotuning_cache(generation.gpu_target("sm80").device_kind)
-    monkeypatch.setitem(gpu, ba.autotuning_cache_key, times)
-    cache = ba.op.get_autotuning_cache(host.device_kind)
-    if host_pick:
-        times = tuning.Timings({derived: _timed(1), other: _timed(2)})
-        monkeypatch.setitem(cache, ba.autotuning_cache_key, times)
-    else:
-        monkeypatch.delitem(cache, ba.autotuning_cache_key, raising=False)
-    return ba, host, mesh, derived, other
-
-
-def test_a_pick_is_read_for_the_gpu_its_launch_traced_for(tmp_path, monkeypatch):
-    ba, host, mesh, _, other = _placements(tmp_path, monkeypatch)
-    with jax.default_device(host):
-        with tuning_run._placed_in(tuning.Placement(mesh, mesh_lib.empty_concrete_mesh)):
-            assert tuning._pick(ba.op, ba).fastest_config == other
-        assert tuning._pick(ba.op, ba) is None
-
-
-def test_a_launch_traced_under_no_mesh_reads_the_default_devices_pick_under_any_callers(tmp_path,
-                                                                                       monkeypatch):
-    ba, host, mesh, derived, _ = _placements(tmp_path, monkeypatch, host_pick=True)
-    empty = tuning.Placement(jax.sharding.AbstractMesh((), ()), mesh_lib.empty_concrete_mesh)
-    with jax.default_device(host), jax.sharding.use_abstract_mesh(mesh), tuning_run._placed_in(empty):
-        assert tuning_run._mesh_kind(tuning.Placement.current()) == host.device_kind
-        assert tuning._pick(ba.op, ba).fastest_config == derived
 
 
 def test_a_launch_of_numpy_descriptors_keys_and_round_trips_by_their_values():

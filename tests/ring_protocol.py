@@ -1099,14 +1099,6 @@ def _unsynchronized(self: _Interpreter, body, values, located, extent_of) -> Non
     del self, body, values, located, extent_of
 
 
-def _scale_smem(self: _Interpreter, body: across.ScaleSmem, values, located, extent_of) -> None:
-    """In-place SMEM query scaling (`across.ScaleSmem`): reads and overwrites the query stage."""
-    del body, values, extent_of
-    (slot,) = located
-    self.emit("read", slot)
-    self.emit("write", slot)
-
-
 def _filled(self: _Interpreter, body: gathered.Filled, values, located, extent_of) -> None:
     """A load warp's fill of its next step's entries (`gathered.Filled`, where the walk has a next step), its
     events its lowered ops' (`_lowered`): one asynchronous write of the parity it fills, its tiles' all, a
@@ -1163,7 +1155,7 @@ def _wait_group(self: _Interpreter, body: gathered.WaitGroup, values, located, e
 INLINED: dict[type, Callable] = {gathered.Initialized: _initialized, gathered.Waited: _waited,
                                  gathered.Gathers: _gathers, gathered.Started: _started,
                                  gathered.Drained: _drain, gathered.Filled: _filled,
-                                 across.LaneZero: _unsynchronized, across.ScaleSmem: _scale_smem,
+                                 across.LaneZero: _unsynchronized,
                                  gathered.RowCopies: _row_copies, gathered.CommitGroup: _commit_group,
                                  gathered.BlockCopies: _block_copies, gathered.WaitGroup: _wait_group,
                                  # One program a warpgroup orders its own threads already, a warp's too.

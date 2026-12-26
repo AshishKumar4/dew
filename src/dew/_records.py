@@ -329,27 +329,36 @@ ATTENTION_KERNEL_HOLDERS = (
 
 RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "blockwise_fp8": frozenset({"mosaic"}), "diagonal_scan": frozenset({"mosaic_gpu"}), "generated": None,
-    "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}), "linear_ce": frozenset({"mosaic"}),
-    "mxfp8": frozenset({"mosaic"}), "nvfp4_block": frozenset({"mosaic"}), "router": frozenset({"fused"}),
+    "gated_read": frozenset({"pallas"}), "grouped_matmul": frozenset({"cutlass", "mosaic", "vector"}),
+    "linear_ce": frozenset({"mosaic"}), "memory_blend": frozenset({"pallas"}),
+    "mx_quantize": frozenset({"pallas"}), "mxfp8": frozenset({"mosaic"}),
+    "nvfp4_block": frozenset({"mosaic"}), "nvfp4_quantize": frozenset({"pallas"}),
+    "routed_sum": frozenset({"pallas"}), "router": frozenset({"fused"}),
     "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
     "swiglu": frozenset({"pallas"}), "syrk": None, "attention": frozenset({"template", "inference"}),
     "attention_mainloop": None, "decode": frozenset({"template"}), "merge": None,
-    "paged_decode": frozenset({"template", "triton"}), "sparse_attention": frozenset({"template"}),
-    "top_k": frozenset({"mosaic"}), "layer_scan": frozenset({"plain"})}
+    "paged_decode": frozenset({"template", "triton"}), "prologue_pullback": frozenset({"pallas"}),
+    "rms_norm": frozenset({"pallas"}), "selected_bits": frozenset({"triton"}),
+    "sparse_attention": frozenset({"template"}), "top_k": frozenset({"mosaic"}),
+    "layer_scan": frozenset({"plain"})}
 """The kernels Dew retired since records were saved pinning them, by choice: a choice retired whole (None):
 `generated`, which ran the algebra's checked twins of a template's written math where a call's exact case was
 declared (rows 3272, 6109: on measurement the twins run in no program), and `syrk`, the Mosaic symmetric
 product's (row 19961); and a choice's kernels it no longer offers: the Mosaic router and the Pallas Sinkhorn
-and SwiGLU, whose calls Rime's launches take since the rows switch where they plan them, the Mosaic short conv
-and diagonal walk, Rime's since the recurrence switch, the grouped and scaled products' CUTLASS, Mosaic and
-routed-vector launches and the LM loss's Mosaic fused loss, whose calls Rime's GEMMs and fused loss take since
-the GEMM switch (rows 19960, 19961), and the attention template's kernels, its mainloops and its merges
-(`template`, `inference` and `triton`'s paged decode among them), whose calls Rime's attention and decode take
-since the attention switch, and the Mosaic top-k mask, Rime's `top_k_mask`'s since; and the unrolled layer
-loop a run named (`layer_scan='plain'`), whose trainer stores its runs stacked and scans them
-(`decoder_stages.trained`), which a live run's config refuses (`dew.config.Diagnostics`) and a caller's
-block names as a check's reference arm alone. A saved record's pin of a retired kernel reads as no pin
-(`DECODED_REMOVED`, a release's and a saved run's step's pins `retired_kernels`): its choice selects as an
+and SwiGLU, whose calls Rime's launches take since the rows switch where they plan them, the Pallas gated
+read, memory blend and routed sum, Rime's since the second rows switch, the Mosaic short conv and diagonal
+walk, Rime's since the recurrence switch, the grouped and scaled products' CUTLASS, Mosaic and routed-vector
+launches and the LM loss's Mosaic fused loss, whose calls Rime's GEMMs and fused loss take since the GEMM
+switch (rows 19960, 19961), and the attention template's kernels, its mainloops and its merges (`template`,
+`inference` and `triton`'s paged decode among them), whose calls Rime's attention and decode take since the
+attention switch, the Mosaic top-k mask and the Pallas Triton packing of a selection's keys, Rime's
+`top_k_mask`'s and `packed_bits`' since, the Pallas collapsed norm, Rime's `mhc_collapsed_norm`'s since it
+reads a weight and an output of their own dtypes and an activation after it (row 20144), and the Pallas
+prologue pullback and MXFP8 and NVFP4 quantizations, Rime's `row_map`'s and `block_quantize`'s since (row
+20142); and the unrolled layer loop a run named (`layer_scan='plain'`), whose trainer stores its runs stacked
+and scans them (`decoder_stages.trained`), which a live run's config refuses (`dew.config.Diagnostics`) and a
+caller's block names as a check's reference arm alone. A saved record's pin of a retired kernel reads as no
+pin (`DECODED_REMOVED`, a release's and a saved run's step's pins `retired_kernels`): its choice selects as an
 unpinned run's does, stating any refusal on its route; a live choice naming one is refused."""
 
 

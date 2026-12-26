@@ -162,7 +162,8 @@ def test_a_pipelined_decoders_stages_launch_their_products_per_device(axes, reci
     plain = [call for call in calls if reads(call.signature[0]) and not reads(call.signature[1])]
     assert (coded if recipe else plain) and bool(coded) == (recipe is not None), calls
     # No product's launch writes codes: a recipe's hidden activation is coded by a quantizer of its own (row
-    # 20046), as projections apart leave it, their products' launches bf16.
-    gated = [call for call in calls
-             if any(kind == "ui8" or kind.startswith("f8") for _, kind in call.signature[1])]
+    # 20046, Rime's `block_quantize`, whose codes are its outputs), as projections apart leave it, their
+    # products' launches bf16.
+    gated = [call for call in calls if call.name != "block_quantize"
+             and any(kind == "ui8" or kind.startswith("f8") for _, kind in call.signature[1])]
     assert not gated, gated

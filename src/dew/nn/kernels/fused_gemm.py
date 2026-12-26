@@ -421,30 +421,6 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
     return jax.make_jaxpr(lambda x: x.sum(axis=0).astype(dtype))(partials).jaxpr
 
 
-def _rms_passes(source, target, norm):
-    """Compare the row kernel with the bound consumer of the projection's total.
-    The inverse feeds the weighted row directly, with no global inverse array."""
-    from dew.nn.kernels.norm_swiglu import projected_rms
-    from dew.nn.kernels.templates import rows
-    from dew.nn.precision import rms_statistics
-
-    arithmetic = norm.norm
-
-    def projected(x, total, weight):
-        return projected_rms(x, total, weight, arithmetic.epsilon, arithmetic)
-
-    def ordinary(x, weight, *replayed):
-        read = replayed[0] if replayed else x
-        mean, inverse = rms_statistics(read, arithmetic.epsilon)
-        return arithmetic(x, weight, inverse=inverse), (mean + arithmetic.epsilon).reshape(-1)
-
-    scale = norm.scale
-    extra = (source,) if rows.rereads_row(target, source, weighted=scale is not None) else ()
-    total = jax.ShapeDtypeStruct((source.shape[0], 1), jnp.float32)
-    return (jax.make_jaxpr(ordinary)(source, scale, *extra).jaxpr,
-            jax.make_jaxpr(projected)(source, total, scale).jaxpr)
-
-
 def _written(program: algebra_cost.Seconds, written: float, xla: cost.Fused) -> float:
     """An XLA program's seconds as the algebra prices it (`algebra.engine.priced`) with the `written` bytes
     of the arrays it stores beside its reads, its unreadable terms' seconds (`Seconds.extra`) kept."""

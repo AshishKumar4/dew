@@ -1341,9 +1341,6 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         return plgpu.CompilerParams(approx_math=approx_math)
     prefetches_fragments = True  # `_streamed`'s `prefetch`: a step's first fragments under the last's
 
-    # Its programs fix a tile up across programs through global-memory atomics (`Family.fixed_up`), which
-    # sm_70 on issues: a balanced tail's and a decode's split partials merge in the launch.
-    fixes_up = True
 
     bounded_loads = False
     pads_loaded = True
@@ -1437,18 +1434,18 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             raise ValueError("a pipelined family's streams take their views where they open (its walk loads)")
         return Streams(allocated, views)
 
-    def stream(self, streams, views, lo, hi, *, again=None, counted=0) -> None:
-        # No producer role: a decided walk's consumers feed their second pass themselves.
-        del streams, views, lo, hi, again, counted
+    def stream(self, streams, views, lo, hi, *, counted=0) -> None:
+        # No producer role: its consumers feed their rings themselves.
+        del streams, views, lo, hi, counted
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Pipeline | None = None, whole: bool = False, exchanged: bool = False,
+                once: Pipeline | None = None, whole: bool = False,
                 settled: frozenset = frozenset()) -> None:
-        # No producer role of its own; its stores read no window back; no TMA moves a partial in bulk.
-        del producer, whole, exchanged
+        # No producer role of its own; its stores read no window back.
+        del producer, whole
         self.pingponged(pingpong)
         self.settling(settled)
         if once is not None:
@@ -1550,7 +1547,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
             return persistent.PersistentWalk(walk)
 
-        persistent.consumed(self, tiles, schedule, issue, finished, stores.Stores(store), index, walking,
+        persistent.consumed(self, tiles, schedule, issue, finished, store, index, walking,
                             axis=axis)
 
     def walk[C](self, streams, segments, start: C, shapes: tuple, interpret: bool, *,
@@ -1831,7 +1828,7 @@ class Mma(MmaIssuer, CpAsync):
         # (`Issuer.fragment_swizzle`), copied out a 16-byte piece a thread over whole tiles (`persist`'s
         # store, `stores.swizzled_rows_out`); two consumers' rows of it side by side (`persist`), one output a
         # tile: their staging opens together once a tile, each output's beside the others', which a launch's
-        # plan charges one output at a time (`resources.scratch_bytes`' tiles after its walks).
+        # plan charges one output at a time (its tiles after its walks).
         if consumers > 1 and len(plain) > 1:
             raise NotImplementedError(f"two {self.name} consumers stage one output a tile, not {len(plain)}")
         side = () if consumers == 1 else (consumers,)

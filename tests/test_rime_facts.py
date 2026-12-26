@@ -174,9 +174,10 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
     """A calibration fitted on launches' features is read for the SKU and family it had enough of, priced by
     rime as they were, and nowhere else; contradictory provenance, demands a GPU does not serve and a stored
     model of another width raise."""
-    assert len(facts.RESIDUAL_FEATURE_NAMES) == 23
-    assert facts.RESIDUAL_FEATURE_NAMES[4] == "share_tensor_narrow"
-    assert facts.RESIDUAL_FEATURE_NAMES[16] == "narrow_tensor_share"
+    names = facts.RESIDUAL_FEATURE_NAMES
+    priced, tensor16, narrow, tf32, intensity, occupancy, narrow_share = map(names.index, (
+        "rime_priced", "share_tensor16", "share_tensor_narrow", "share_tf32", "log_intensity_over_balance",
+        "occupancy_threads", "narrow_tensor_share"))
     low_launch = {
         "work": facts.Work(flops=1.0e12, device_bytes=3.2e8, l2_bytes=6.4e8, shared_bytes=1.6e9),
         "programs": 512,
@@ -196,8 +197,8 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
     lean_s, rime_low_f = facts.extract_residual_features("b200", [low_launch], rime_seconds=1.0e-4)
     _, rime_high_f = facts.extract_residual_features("b200", [high_launch], rime_seconds=1.0e-4)
     fb_lean_s, fallback_high_f = facts.extract_residual_features("b200", [high_launch], rime_seconds=None)
-    assert lean_s > 0.0 and len(rime_low_f) == 23 and all(math.isfinite(v) for v in rime_low_f)
-    assert rime_low_f[21] == 1.0 and rime_high_f[21] == 1.0 and fallback_high_f[21] == 0.0
+    assert lean_s > 0.0 and len(rime_low_f) == len(names) and all(math.isfinite(v) for v in rime_low_f)
+    assert rime_low_f[priced] == 1.0 and rime_high_f[priced] == 1.0 and fallback_high_f[priced] == 0.0
     # Canonical Work counters (pure TF32, NVFP4_K96, unsupported demand refusal, per-launch ratios).
     tf32_s, tf32_f = facts.extract_residual_features(
         "b300",
@@ -210,12 +211,12 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
             }
         ],
     )
-    assert tf32_s > 0.0 and tf32_f[3] == 0.0 and tf32_f[5] > 0.999 and tf32_f[8] > 0.0
+    assert tf32_s > 0.0 and tf32_f[tensor16] == 0.0 and tf32_f[tf32] > 0.999 and tf32_f[intensity] > 0.0
     k96_s, k96_f = facts.extract_residual_features(
         "b300",
         [{"work": facts.Work(nvfp4_k96_flops=1.0e15), "programs": 148, "resident": 1, "warps": 8.0}],
     )
-    assert k96_s > 0.0 and k96_f[4] > 0.999 and k96_f[16] > 0.999
+    assert k96_s > 0.0 and k96_f[narrow] > 0.999 and k96_f[narrow_share] > 0.999
     with pytest.raises(ValueError):
         facts.extract_residual_features(
             "a100-80",
@@ -233,7 +234,7 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
             {"work": facts.Work(device_bytes=1.0e8), "programs": 148, "resident": 8, "warps": 4.0},
         ],
     )
-    assert het_f[12] == 0.5
+    assert het_f[occupancy] == 0.5
 
     # Public default extractor -> fit (5-tuples) -> predict (default args): provenance flows
     # unambiguously from `features[rime_priced]` with zero caller-supplied boolean required.
@@ -244,7 +245,7 @@ def test_the_calibrator_reads_features_only_where_it_learned_them() -> None:
         + [("b200", "rows", fb_lean_s, fb_lean_s * 1.5, fallback_high_f) for _ in range(10)]
     )
     gated = facts.ResidualCalibrator.fit(gbdt_obs)
-    assert gated.has_gbdt and gated.feature_dim == 23
+    assert gated.has_gbdt and gated.feature_dim == len(names)
     assert gated.gbdt_active_for("b200", "gemm")
     assert gated.gbdt_active_for("b200", "gemm", rime_high_f)
     assert not gated.gbdt_active_for("b200", "gemm", fallback_high_f)

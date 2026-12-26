@@ -126,8 +126,8 @@ def test_an_output_norms_form_is_mamba2s_gated_norm_over_its_groups(form, heads)
 
 def test_a_gate_first_norm_after_a_chunked_call_takes_the_fused_kernel_it_is_named():
     """A gate-first norm (`OutputNorm.gate_first`, Mamba-2's form) after a chunked call: XLA's off a GPU, and
-    the fused kernel's on an H100 where a call names it (`dew.kernels.use(rms_norm='pallas')`), whose rows
-    gate before the norm as every gated form's do."""
+    Rime's launch on an H100 where a call names it (`dew.kernels.use(rms_norm='rime')`), whose rows gate
+    before the norm as every gated form's do."""
     from dew import kernels
 
     norm = norms.OutputNorm(1e-6, 'silu', gate_first=True)
@@ -142,8 +142,8 @@ def test_a_gate_first_norm_after_a_chunked_call_takes_the_fused_kernel_it_is_nam
         return [route.kernel for route in found if route.choice == generation.Choice.RMS_NORM]
 
     assert routed() == ['xla']
-    with generation.assumed('sm90'), kernels.use(rms_norm='pallas'):
-        assert routed() == ['pallas']
+    with generation.assumed('sm90'), kernels.use(rms_norm='rime'):
+        assert routed() == ['rime']
 
 
 def epilogue_truth(form: dict | None = None):

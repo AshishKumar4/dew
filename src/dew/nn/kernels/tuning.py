@@ -892,12 +892,6 @@ class KernelOp(tokamax.Op):
             return self.completed(ba, config)
         return self.completed(ba, pins[type(self)]) if not exact and type(self) in pins else None
 
-    def pin_refuses(self, ba: tokamax.BoundArguments) -> bool:
-        """Whether a pin held for this launch refuses `ba`, where `taken` raises `Unpinnable`: a caller
-        that runs the call's products in another form where it does asks this."""
-        pin = self.pinned(ba)
-        return pin is not None and not self.pinnable(ba, pin)
-
     def completed(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         """A pinned or explicit `config` as the launch of `ba` takes it, the parts it leaves to the launch
         derived once (`MosaicForward.completed`): itself, where the launch derives nothing beside it."""
@@ -1037,7 +1031,7 @@ class KernelOp(tokamax.Op):
 
     def drawn(self, ba: tokamax.BoundArguments, seed: int = 0) -> tuple[list[jax.Array], Callable]:
         """The arrays the tuner times `ba`'s launch on, `operands` of its traced operands' stand-ins
-        (`stand_ins`: a host constant none, its values as the call states them), and `fill(arrays) ->
+        (a host constant none, its values as the call states them), and `fill(arrays) ->
         (args, kwargs)`, its arguments with those arrays in their places."""
         shapes, fill = programs.holes((ba.args, ba.kwargs), _standing_in, is_leaf=_standing_in)
         return self.operands(shapes, seed), fill
@@ -1316,13 +1310,6 @@ _UNSET = object()
 
 def _standing_in(leaf) -> bool:
     return isinstance(leaf, jax.ShapeDtypeStruct)
-
-
-def stand_ins(ba: tokamax.BoundArguments) -> list[jax.ShapeDtypeStruct]:
-    """`ba`'s traced operands' stand-ins (`ShapeDtypeStruct`s) in its binding's order, each the array
-    `KernelOp.drawn` draws in its place: no host constant's, which stays its value."""
-    leaves = jax.tree.leaves((ba.args, ba.kwargs), is_leaf=_standing_in)
-    return [leaf for leaf in leaves if _standing_in(leaf)]
 
 
 def traced_operand(leaf) -> bool:

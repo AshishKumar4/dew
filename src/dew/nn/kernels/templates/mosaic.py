@@ -8,7 +8,6 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, NamedTuple
 
@@ -63,11 +62,6 @@ def compiler_params(*, approx_math: bool = False, reduction_scratch: int = 0,
     (`min_blocks_per_sm`, nvvm.minctasm); at one, ptxas takes up to 255."""
     return plgpu.CompilerParams(lowering_semantics=plgpu.LoweringSemantics.Warpgroup, approx_math=approx_math,
                                 reduction_scratch_bytes=reduction_scratch, min_blocks_per_sm=resident)
-
-
-def cluster_index(cluster: int) -> jax.Array | int:
-    """This program's index among its cluster's `cluster` programs (`CLUSTER`): 0 alone."""
-    return lax.axis_index(CLUSTER) if cluster > 1 else 0
 
 
 def _nothing() -> None:
@@ -293,10 +287,9 @@ class Transport[Allocated, Opened](abc.ABC):
     """An execution policy (design §6): who loads a program's operands and how (`streams`, `opened`,
     `lifetimes`, `stream` the producer's, `fed` the consumers' own, `walk` and `passed` the consumer's), the
     roles and their launch (`roles`, `warpgroups`, `kernel`, `scoped`), the persistent walk over tiles and its
-    stores (`persist`, `stored`, `added`, `output_staging`), and the semaphores a tile fixed up across
-    programs is signalled on (`partials_ready`). A `Family` composes it with an `Issuer`, its walks reading
-    the issuer's home (`accumulated`, `settled`). Generic in its streams' allocations (`Allocated`,
-    `streams`') and its opened streams (`Opened`, `opened`'s)."""
+    stores (`persist`, `stored`, `added`, `output_staging`). A `Family` composes it with an `Issuer`, its
+    walks reading the issuer's home (`accumulated`, `settled`). Generic in its streams' allocations
+    (`Allocated`, `streams`') and its opened streams (`Opened`, `opened`'s)."""
 
     name: ClassVar[str]
     """The family's name (`bundles.named`), which its refusals state."""
@@ -326,19 +319,11 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether its `persist` reads settled streams ahead of its launch's wait (`bodies.settled`,
     `ring_family.RingFamily.persist`'s `settled`): a producer of its own issuing every ring's loads."""
 
-    fixes_up: bool = False
-    """Whether a tile's steps may be walked by several programs in turn (`tail.Tail`), each leaving its fp32
-    partial in global memory and the last to arrive at the tile's GPU-scope counter merging them
-    (`fixed_up`, `partials_ready`)."""
-    fixes_up_in_tensor_memory: bool = False
-    """Whether a tile's programs fix it up (`fixed_up`) where its accumulator stays in tensor memory
-    (`tensor_columns`), each program's partial left and the last arriver's merge a chunk of columns at a
-    time (`moved_partials`): tcgen05's."""
 
     stores_through_registers: bool
     """Whether a program copies its stored output tiles out through its registers (no TMA store before
     Hopper: `mosaic_sm80.Mma.persist`), so its epilogue holds its share of the stored tile beside the
-    accumulator (`resources.tile_registers`)."""
+    accumulator (`resources.live_registers`)."""
 
     stores_chunks: bool = False
     """Whether its stores take a tile's output a chunk of its columns at a time, each at its own column
@@ -649,7 +634,7 @@ class Transport[Allocated, Opened](abc.ABC):
         producer, the steps before and after its own passed (`passed`, `between()` after each), which its
         partners read; on one whose consumers feed their rings (`ConsumerFed.walk_own`), every streamed step
         over its own feed (`fed`), a step none of its own masked by its step, `counted` turns past the rings'
-        first (`after_walk.Decided`'s second pass); on one whose consumers run one pipeline together
+        first (a walk after others on them); on one whose consumers run one pipeline together
         (`CpAsync.walk_own`), `common` states that every consumer's segments are the same steps, which keeps a
         pipeline a segment. Returns `walk`'s value."""
         del views, wg, common
@@ -721,26 +706,21 @@ class Transport[Allocated, Opened](abc.ABC):
         return {name: ring.acquire(ring.turn(epoch)) for name, ring in held.items()}
 
     @abc.abstractmethod
-    def stream(self, streams, views: dict, lo, hi, *, again: "after_walk.Decided | None" = None,
-               counted=0) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, counted=0) -> None:
         """The producer's loads of steps `lo` to `hi` from `views` (`opened`'s), where the family has one
         (`streamed`), `counted` turns past its rings' first (a walk after others on them, its turns running
-        on); with `again`, once more where its consumers take their walk again, turns running on."""
+        on)."""
 
     def uniform(self, value: jax.Array) -> jax.Array:
         """`value`, a scalar every lane holds alike, read warp-uniform (`across.uniform`, row 7898)."""
         return value if launches.interpreting() else across.uniform(value)
-
-    def decided_scratch(self, consumers: int) -> dict:
-        """A decided walk's verdicts' allocations (`after_walk.Decided`), none where one consumer feeds."""
-        return {} if consumers == 1 and self.feeds_itself else after_walk.verdicts(consumers)
 
     @abc.abstractmethod
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
                 unrolled: bool = False, accumulators: tuple = (), producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: Allocated | None = None, whole: bool = False, exchanged: bool = False,
+                once: Allocated | None = None, whole: bool = False,
                 settled: frozenset = frozenset()) -> None:
         """A persistent kernel's tiles, the grid `tiles` spread over the launch's programs along `axis`, its
         streams (as `scoped` hands them) running on across them: `schedule(index)` gives a tile's
@@ -911,14 +891,13 @@ class Transport[Allocated, Opened](abc.ABC):
         return [plgpu.SMEM(shape, dtype) for shape, dtype in refuse_staging(self, chunks, outputs)]
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
-                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
+                        claimed: tuple = ()) -> tuple[tuple, int]:
         """What `persist` scopes in shared memory besides its outputs' staging, which a template's allocations
         count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots' publish
         barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
         `turn_barriers`') and its address words (`resources.Scope.addresses`); none else where its
-        accumulators live in registers, nor its partials moved by its threads (`exchanged`: `RingFamily`'s
-        bulk exchange scopes its barriers), nor claims (`claimed`) but a claiming family's."""
-        del rewrites, exchanged, claimed
+        accumulators live in registers, nor claims (`claimed`) but a claiming family's."""
+        del rewrites, claimed
         self.pingponged(pingpong)
         return ((self.turn_barriers(consumers, named=True),) if pingpong else ()), 0
 
@@ -1006,11 +985,6 @@ class Transport[Allocated, Opened](abc.ABC):
     def added_staging(self, shape: tuple[int, ...]):
         """A scoped fp32 staging of `shape` for `added`'s adds into global memory: the family's own."""
         return self.staged_memory(shape, jnp.float32)
-
-    def partials_ready(self, shape: tuple[int, ...], interpret: bool):
-        """The semaphores of `shape` a tile's partials are signalled on across programs (`fixed_up`); none
-        interpreted, where the programs' order stands in for them (`tail.ordered`)."""
-        return None if interpret else pl.get_global(plgpu.SemaphoreType.REGULAR(shape))
 
 
 def whole_products(issuer: Issuer, support: Support | None) -> None:
@@ -1168,11 +1142,6 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         del generation_name
         return self
 
-    holds_keys = False
-    """Whether its programs hold a block of keys, a key a row, and walk the queries a tile a step (a
-    keys-first placement's, `placed.KEYS`); every other family's hold queries and walk the keys
-    (`held_walked`)."""
-
     turns = 1
     """The accumulator turns its tiles take: one, its consumers store a tile once its products are done;
     two, a tile's epilogue reads one turn while the next tile's products fill the other (`Tcgen05Rings`)."""
@@ -1312,122 +1281,6 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many;
         `moves` the launch's register moves where it forces them (`resources.register_model`)."""
         return resources.register_programs(self, consumers, registers, producer, joined, moves)
-
-    def fixed_up(self, summed, partials, ready, program, first, gathered, store,
-                 combine=operator.add, firsts=None, slot=None, exchange=None) -> None:
-        """A consumer's share of a tile that programs `first` to `gathered` (exclusive) each walk a part of (a
-        balanced tail's, `tail.Tail`; a split walk's), `summed` from this program's steps: left in `partials`
-        (each program's, this consumer's; the tile's first program's in `firsts` where given, a balanced
-        tail's program first in one tile having left its partial of the tile before in its own slot), and the
-        program that arrives last at the tile's counter (`arrived`, on `ready`'s semaphore of its last
-        program, `partials_ready`) combines every partial in the programs' order, the same sum whichever
-        arrives last, and stores it (`store`), reading as many partials as `across.MERGED_REGISTERS` holds
-        before combining them, so their reads wait together, and a partial past it a slice of its widest
-        leaf's columns at a time (`across.merge_spans`). No program waits on another, which the GPU may never
-        have scheduled (row 4732). `combine(running, partial)` is the algebra's merge of two partials of one
-        tile (a sum's addition by default; a split walk's softmax merge, a scan's composition), separable over
-        the widest leaf's columns, which the work's declaration supplies. `summed` may be a pytree (a merge's
-        partial of several leaves), `partials` then a ref a leaf, in its structure. Interpreted (`ready`
-        None), the tile's first program combines, which the interpreter walks after every other
-        (`tail.ordered`). `partials` and `firsts` are a workspace, a slot written only where programs share a
-        tile, in a launch's declared output whose other slots its segments zero (`gemm.mosaic_gpu._workspace`,
-        `tail.clear`). `slot`, where given, is the tile's own slot of `firsts` (a balanced tail's,
-        `tail.Tail.segment`: a slot a tail tile, not a program), which its first program writes and its
-        combiner reads; the first program's index elsewhere. `exchange`, a consumer's buffers its family moves
-        a partial through in bulk (`moved_partials`), the same handoff."""
-        opening = partials if firsts is None else firsts
-        opened = first if slot is None else slot
-        moved = self.moved_partials(summed, partials, opening, opened, first, gathered, store, combine,
-                                    interpret=ready is None, exchange=exchange)
-        if moved is not None:
-            # Its partials moved by its family (`moved_partials`: in bulk, or a chunk of tensor memory at a
-            # time), the same handoff below.
-            self._handed_over(summed, partials, opening, opened, first, gathered, program, ready, store,
-                              *moved)
-            return
-
-        def left_whole(refs, at) -> None:
-            # Unoptimized: a partial's leaf may move less than a cache line (a 16-row decode's statistics,
-            # 64 bytes), which an optimized global transfer refuses.
-            jax.tree.map(lambda leaf, ref: plgpu.store(ref.at[at], leaf, optimized=False), summed, refs)
-
-        def read(refs, other, column=0, width=None):
-            # The partials' structure read off the running value's: a ref may itself be a tree; the widest
-            # leaf's slice of `width` columns from `column` alone where the merge is sliced. A tile's partial
-            # is read in its accumulator's layout (`layout`), as the running value holds it: a load of no
-            # layout left an A100's two-by-two warps' accumulator (mma.sync's m_warps 2, a 128 x 128 tile
-            # of a balanced tail) no layout its combine satisfies.
-            tree = jax.tree.structure(summed)
-            loaded = [plgpu.load(ref.at[other] if place != widest or width is None
-                                 else ref.at[other, :, pl.ds(column, width)], optimized=False,
-                                 **({"layout": self.layout} if place == widest and len(ref.shape) == 3
-                                    else {}))
-                      for place, ref in enumerate(tree.flatten_up_to(refs))]
-            return jax.tree.unflatten(tree, loaded)
-
-        # A partial's registers a thread: a tile's words over the role's threads, a row vector's in the
-        # accumulator's row layout (`row_registers`), as the statistics of a split decode's merge.
-        held = sum(self.row_registers(leaf.shape[0], leaf.dtype) if leaf.ndim == 1
-                   else -(-leaf.size * leaf.dtype.itemsize // (4 * resources.THREADS))
-                   for leaf in jax.tree.leaves(summed))
-        ahead = max(1, across.MERGED_REGISTERS // held)
-        # A partial past what a merge reads ahead (a GEMM tile's) is merged a slice of its widest leaf's
-        # columns at a time, its other leaves (a softmax merge's row statistics) read whole each slice, so the
-        # running value and one slice are live, not two whole tiles (`across.merge_spans`).
-        widest, spans = across.merge_spans(summed, held, self.sliced_columns)
-
-        def combined(running) -> None:
-            def merged(chunk, running):
-                # A chunk's partials read before any is combined, a read past the last partial reading the
-                # last again, left out of the sum: the order stays the programs'. Each slice of the widest
-                # leaf merged apart; a merge is separable over its columns, so every slice's other leaves are
-                # the same and the last's are kept.
-                start = first + 1 + chunk * ahead
-                others = [jnp.minimum(start + i, gathered - 1) for i in range(ahead)]
-                parts = []
-                for column, width in spans:
-                    value = running if width is None else across.sliced(running, widest, column, width)
-                    reads = [read(partials, other, column, width) for other in others]
-                    value = combine(value, reads[0])
-                    for i, partial in enumerate(reads[1:], 1):
-                        value = selected(start + i < gathered, combine(value, partial), value)
-                    parts.append(value)
-                return parts[0] if len(parts) == 1 else across.joined(parts, widest)
-
-            store(lax.fori_loop(0, (gathered - first - 1 + ahead - 1) // ahead, merged, running))
-
-        self._handed_over(summed, partials, opening, opened, first, gathered, program, ready, store,
-                          left_whole, lambda: combined(read(opening, opened)))
-
-    @staticmethod
-    def _handed_over(summed, partials, opening, opened, first, gathered, program, ready, store, left,
-                     merged) -> None:
-        """`fixed_up`'s handoff, its partials written by `left(refs, at)` and merged by `merged()`: a tile one
-        program walks stores alone; a shared tile's programs each leave a partial, every write of it before
-        the program's one arrival at the tile's counter (`across.arrived`'s release), and the last to arrive
-        merges them after it (its acquire before any read of another's)."""
-        pl.when(gathered - first == 1)(lambda: store(summed))
-
-        @pl.when(gathered - first > 1)
-        def _():
-            pl.when(program != first)(lambda: left(partials, program))
-            pl.when(program == first)(lambda: left(opening, opened))
-            # Interpreted, a shared tile's first program walked last (`tail.ordered`) and merges every partial
-            # after its own; else the last to arrive merges, the first program's partial read back from its
-            # slot by any last arriver: selected against its own value, both stayed live through the merge
-            # (past the register limit at a 128 x 256 dW tile).
-            last = (program == first) if ready is None else across.arrived(ready.at[gathered - 1],
-                                                                         gathered - first) == 1
-            pl.when(last)(merged)
-
-    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
-                       interpret: bool, exchange) -> tuple[Callable, Callable] | None:
-        """How `fixed_up` moves a tile's partials in bulk through `exchange` (`stores.PartialBuffers`): its
-        writer of a program's partial into a slot (`left(refs, at)`) and its last arriver's merge and store
-        (`merged()`); None where its threads' loads and stores move them (no exchange, or a family moving none
-        so, `RingFamily.bulk_exchange`'s)."""
-        del summed, partials, opening, opened, first, gathered, store, combine, interpret, exchange
-        return None
 
     def scoped(self, body, *allocations, streams, products: tuple | None = None, **after):
         """`Transport.scoped` (`after`), and with `products`, `(consumers, widths, lefts)`, the issuer's

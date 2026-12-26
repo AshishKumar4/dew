@@ -1,13 +1,13 @@
-"""The configs a function's kernel launches take as they trace (dew.nn.kernels.tuning.seen), those a
-template's launches fit, every variant an opt-in tuning run may time (`KernelOp.variants`), which a
-kernel's float64 gate holds at, and the launches the tuner times (dew.nn.kernels.tuning)."""
+"""The configs a function's kernel launches take as they trace (dew.nn.kernels.tuning.seen) and every variant
+an opt-in tuning run may time (`KernelOp.variants`), which a kernel's float64 gate holds at
+(dew.nn.kernels.tuning)."""
 
 import dataclasses
 from collections.abc import Collection
 
 import jax
 
-from dew.nn.kernels import generation, tuning, tuning_run
+from dew.nn.kernels import tuning, tuning_run
 
 
 def _traced(function, *args) -> tuning.Seen:
@@ -17,35 +17,12 @@ def _traced(function, *args) -> tuning.Seen:
     return found
 
 
-def taken(kernel, function, *args) -> list:
-    """Each config `function(*args)`'s launches of `kernel` take as they trace, once, in field order."""
-    found = _traced(function, *args)
-    return sorted({observed.config for observed in found if type(observed.op) is kernel},
-                  key=dataclasses.astuple)
-
-
-def fitting(kernel, function, *args) -> list:
-    """Each config of `function(*args)`'s launches of the template `kernel` that fits the device
-    (`Template.fitting`): the one it derives; once, in field order."""
-    found, target = _traced(function, *args), generation.gpu_target()
-    return sorted({config for observed in found if type(observed.op) is kernel
-                   for config in observed.op.fitting(observed.keyed, target)}, key=dataclasses.astuple)
-
-
-def each_config(kernel, function, *args) -> list:
-    """Each pin of `kernel` the gate holds `function(*args)`'s launches of it at, as they trace (no lowering,
-    which an interpreter's ordered callbacks refuse): `(pin, config)`, the pin a launch's key
-    (`tuning.pinned`'s `(op, key)`, as the store keys the launch), the config each its launches there take or
-    a tuning run times of their variants there (`tuning_run._candidates`), which each of them may be pinned to
-    and timed at (`tuning_run._timeable`): every launch's configs at its own key, a config one launch refuses
-    no bar to another's (a forward's tile its transposed gradient spills, a scaled attention forward's its
-    common one's at the same key); in key, op and field order (`configs_by_kernel`'s)."""
-    return configs_by_kernel(function, *args, kernels=(kernel,)).get(kernel, [])
-
-
 def configs_by_kernel(function, *args, kernels: Collection[type] | None = None) -> dict:
-    """`each_config` of every kernel `function(*args)` launches (of `kernels` alone where named, no other's
-    candidates certified), traced once."""
+    """Each pin of every kernel `function(*args)` launches (of `kernels` alone where named, no other's
+    candidates certified), traced once, the gate holds its launches at: `(pin, config)`, the pin a launch's
+    key (`tuning.pinned`'s `(op, key)`, as the store keys the launch), the config each its launches there
+    take or a tuning run times of their variants there (`tuning_run._candidates`), which each of them may be
+    pinned to and timed at (`tuning_run._timeable`); in key, op and field order."""
     by_launch: dict = {}
     for observed in _traced(function, *args):
         if kernels is None or type(observed.op) in kernels:
@@ -63,17 +40,3 @@ def configs_by_kernel(function, *args, kernels: Collection[type] | None = None) 
     return {kernel: sorted(found, key=lambda each: (repr(each[0][1]), repr(each[0][0]),
                                                     dataclasses.astuple(each[1])))
             for kernel, found in pins.items()}
-
-
-def recorded(function, *args) -> list:
-    """The launches `function(*args)` makes as it traces, in that order, each keyed as the tuner reads,
-    measures and stores it (`tuning.seen`)."""
-    return [observed.keyed for observed in _traced(function, *args)]
-
-
-def timed(ba) -> tuple:
-    """The launch `ba` run on the arrays the tuner times it on, filled into its arguments as the tuner
-    fills them (`tuning_run.materialized`)."""
-    arrays, fill = tuning_run.materialized(ba.op, ba)
-    args, kwargs = fill(arrays)
-    return ba.op(*args, **kwargs)

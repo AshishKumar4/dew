@@ -874,8 +874,8 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     assert float(np.max(np.abs(np.asarray(clipped.codes, np.float32)))) == 6.0
     with pytest.raises(ValueError):
         quantize(x, jnp.full((64,), own.scale))
-    # The same rule in one launch, interpreted (its division the software rule's), and its dispatch.
-    an_nvfp4_launch_writes_its_quantizers_bytes(interpret=True)
+    # The same rule in one launch (`rime.block_quantize`'s meaning), and its dispatch.
+    an_nvfp4_launch_writes_its_quantizers_bytes()
     # A bound on each matrix's live rows (`live`): the rows past it quantized as zeros, in the launch and in
     # XLA's arithmetic alike, whichever way the blocks lie, a tensor scale of its own the live rows' alone.
     from dew.nn.kernels import nvfp4_quantize
@@ -886,19 +886,19 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
             want, bounded = quantize(zeroed, scale, transpose=transpose), quantize(
                 x, scale, transpose=transpose, live=jnp.int32(live))
             launched = formats.NvFp4Block.packed(*nvfp4_quantize.launch(
-                x, want.scale, transpose=transpose, interpret=True, live=jnp.int32(live)), want.scale)
+                x, want.scale, transpose=transpose, live=jnp.int32(live)), want.scale)
             for got in (bounded, launched):
                 for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                     np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    with generation.assumed("sm90"), generation.chosen(nvfp4_quantize="pallas"), generation.routes() as found:
+    with generation.assumed("sm100"), generation.chosen(nvfp4_quantize="rime"), generation.routes() as found:
         jax.eval_shape(lambda x: quantize(x, own.scale), x)
-    assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "pallas")], found
+    assert [(each.choice, each.kernel) for each in found] == [("nvfp4_quantize", "rime")], found
     # Unnamed, the launch wherever the products it feeds run block-scaled (`mx_quantize.takes_launch`).
     for gpu in ("sm90", "sm100"):
         with generation.assumed(gpu), generation.routes() as found:
             jax.eval_shape(lambda x: quantize(x, own.scale), x)
         assert [(each.choice, each.kernel) for each in found] == [
-            ("nvfp4_quantize", "pallas" if mx_quantize.takes_launch(gpu) else "xla")], (gpu, found)
+            ("nvfp4_quantize", "rime" if mx_quantize.takes_launch(gpu) else "xla")], (gpu, found)
     # The scale is still the whole-tensor reduction, including its derivative. The packed codes
     # and tiled scales are constants for differentiation.
     def peak(x):
@@ -908,12 +908,12 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
         expected = jax.jit(jax.grad(peak))(x)
     with generation.assumed("sm103"), generation.routes() as routes:
         observed = jax.jit(jax.grad(peak))(x)
-    assert any(r.choice == "nvfp4_quantize" and r.kernel == "pallas" for r in routes)
+    assert any(r.choice == "nvfp4_quantize" and r.kernel == "rime" for r in routes)
     assert np.count_nonzero(np.asarray(expected)) == 1
     np.testing.assert_array_equal(observed, expected)
 
 
-def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
+def an_nvfp4_launch_writes_its_quantizers_bytes() -> None:
     """`nvfp4_quantize.launch` against `NvFp4Block.quantized`'s XLA bytes in the accurate forms and in the
     fast ones (Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`: compiled on Blackwell, its codes
     PTX's `cvt.rn.satfinite.e2m1x2.f32`'s), in both orientations, at a supplied tensor scale of one, three
@@ -941,7 +941,7 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
             with generation.run_precision(forms):
                 with generation.chosen(nvfp4_quantize="xla"):
                     want = formats.NvFp4Block.quantized(source, scale, transpose=transpose)
-                codes, scales = nvfp4_quantize.launch(source, scale, transpose=transpose, interpret=interpret)
+                codes, scales = nvfp4_quantize.launch(source, scale, transpose=transpose)
             got = formats.NvFp4Block.packed(codes, scales, scale)
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
@@ -953,27 +953,10 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
         with generation.run_precision(forms):
             with generation.chosen(nvfp4_quantize="xla"):
                 want = formats.NvFp4Block.quantized(source, **options)
-            codes, scales = nvfp4_quantize.launch(source, want.scale, interpret=interpret, **options)
+            codes, scales = nvfp4_quantize.launch(source, want.scale, **options)
         got = formats.NvFp4Block.packed(codes, scales, want.scale, tiled=True)
         for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
             np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-
-
-@COMPILES_ON_CPU
-def test_a_b200s_nvfp4_quantize_launch_rounds_its_codes_a_pair_an_instruction():
-    """The fast forms' quantize launch compiled for a B200 rounds its E2M1 codes by PTX's
-    `cvt.rn.satfinite.e2m1x2.f32` a pair (`nvfp4_quantize._paired`), blocked along either axis: its inline
-    PTX assembles for sm_100a."""
-    from dew.nn.kernels import nvfp4_quantize
-    from dew.nn.kernels.templates import assembled
-
-    source = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
-    for transpose, order in itertools.product((False, True), ((), (0, 0, 1))):
-        step = functools.partial(nvfp4_quantize.launch, tensor=np.float32(0.5), transpose=transpose,
-                                 slices=order, tiled=True, interpret=False)
-        executable = lowered_for(step, (source,), "sm100").compile()
-        [launch] = assembled.binaries(executable, named=("nvfp4_quantize",))
-        assert not launch.frame and not launch.spills
 
 
 @COMPILES_ON_CPU

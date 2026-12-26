@@ -8,7 +8,7 @@ one mechanism under both:
 - `use(Kernels(attention="xla"))` or `use(attention="xla")`, a block: each call traced within it runs the
   kernel the block names for its op, whatever the op's pick or the call's own (nested blocks keep the
   outer block's other choices).
-- `implementation=` on a layer or a call (`dew.nn.norms.RMSNorm(implementation="pallas")`,
+- `implementation=` on a layer or a call (`dew.nn.norms.RMSNorm(implementation="rime")`,
   `dew.nn.attention.scaled_dot_product_attention(..., implementation="cudnn")`): that call's own kernel,
   which a block's choice for its op overrides.
 
@@ -48,7 +48,7 @@ class Kernels:
     gated_delta_rule: Literal['fla', 'mosaic_gpu', 'rime', 'tpu', 'xla'] | None = None
     gated_mlp: Literal['apart', 'fused', 'wide'] | None = None
     # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
-    gated_read: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    gated_read: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     gemm_epilogue: Literal['fused', 'xla'] | None = None
     gemm_prologue: Literal['fused', 'xla'] | None = None
     grouped_matmul: Literal['apart', 'rime', 'xla'] | None = None
@@ -56,21 +56,21 @@ class Kernels:
     layer_scan: Literal['plain', 'scanned'] | None = None
     linear_ce: Literal['rime', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
-    memory_blend: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    memory_blend: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
-    mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    mx_quantize: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     mxfp8: Literal['rime', 'rime_sums', 'xla'] | None = None
     narrow_copies: Literal['off', 'on'] | None = None
     nvfp4: Literal['packed', 'xla'] | None = None
     nvfp4_block: Literal['rime', 'rime_sums', 'xla'] | None = None
-    nvfp4_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    nvfp4_quantize: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     paged_decode: Literal['gathered', 'rime', 'tpu'] | None = None
-    prologue_pullback: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    prologue_pullback: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     qkv: Literal['apart', 'joined'] | None = None
-    rms_norm: Literal['pallas', 'rime', 'xla'] | None = None
-    routed_sum: Literal['pallas', 'rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    rms_norm: Literal['rime', 'xla'] | None = None
+    routed_sum: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     router: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
-    selected_bits: Literal['triton', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    selected_bits: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['rime', 'xla'] | None = None
     sinkhorn: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)

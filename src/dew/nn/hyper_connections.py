@@ -462,7 +462,7 @@ class GatedResidual(nn.Module):
         # Evaluate an independent injection last so its reverse contributes
         # to the stream cotangent before the gated read writes it.
         separate = (not self.is_initializing()
-                    and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "pallas")
+                    and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "rime")
         inject_proj = None
         if self.injects and self.has_variable('params', 'down_inject_proj'):
             group = self._down_group()

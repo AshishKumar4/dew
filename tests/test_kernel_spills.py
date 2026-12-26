@@ -38,7 +38,6 @@ from dew.nn.kernels import generation, verdict_store
 from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
-from dew.nn.norms import stream_rms_normalized
 from dew.nn.numerics import Numerics
 from dew.objectives.lm import LMObjective
 from dew.telemetry.compiles import Compiles
@@ -570,29 +569,16 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
     """A program of one Pallas-Triton launch, no Mosaic GPU kernel in it, compiled for a compile-only H100:
     its launch's spill (a row softmax of a 64 x 512 block at one warp, 1024 values a thread) is read from its
     binary and recorded as any template launch's is (`refusals.misses`), whatever kernels share its program
-    (row 3960: the compile read binaries only beside a Mosaic kernel). The 9B's stream norm, 4096 wide, and
-    its reverse at their derived configs spill nothing (row 16057: its reverse's four warps spilled)."""
+    (row 3960: the compile read binaries only beside a Mosaic kernel)."""
 
     def softmax(x_ref, o_ref):
         x = x_ref[...]
         exponentials = jnp.exp(x - jnp.max(x, axis=1, keepdims=True))
         o_ref[...] = exponentials / jnp.sum(exponentials, axis=1, keepdims=True)
 
-    def normed(*operands):
-        return sum(jnp.sum(out.astype(jnp.float32)) for out in stream_rms_normalized(
-            *operands, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True,
-            implementation="pallas"))
-
     lowered, devices = _triton_launch(softmax, (64, 512), "dew_softmax__l0123456789", warps=1)
-    rows, scale = (jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
-                   for shape in ((4128, 4096), (4096,)))
-
-    def norm():
-        return jax.jit(jax.grad(normed, argnums=(0, 1, 2))).trace(rows, rows, scale).lower()
-
     with _on_an_h100(devices, certifying=False):
         compiling.compiled(lowered(), relower=lowered)
-        compiling.compiled(norm(), relower=norm)
         missed = [(miss.kernel, miss.spilled > 0) for miss in refusals.misses()]
     assert missed == [("dew_softmax", True)]
 
@@ -722,14 +708,18 @@ def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
     """A Dew kernel called under a plain jit on this GPU, no mesh and no run naming a target, is certified
     on the device the call runs on (JAX's default device) and runs there: a target a run names
     (`refusals.targeting`) leaves a plain call's certification where it was. Its arithmetic is
-    test_norm_swiglu's."""
+    test_norm_swiglu's: a hyper-connection's read and its norm on Pallas's launch, its fp32 weight beside
+    bf16 streams."""
+    from dew.nn.norms import collapsed_rms_normalized
+
     # Rows of no other test's, so this process certifies the launch here.
-    x = jax.random.normal(jax.random.key(0), (232, 384), jnp.bfloat16)
-    scale = jnp.ones((384,), jnp.bfloat16)
+    streams = jax.random.normal(jax.random.key(0), (232, 4, 384), jnp.bfloat16)
+    pre = jnp.full((232, 4), 0.25, jnp.float32)
+    scale = jnp.ones((384,), jnp.float32)
     before = {id(each) for each in report.certifications()}
-    jax.jit(lambda x, scale: stream_rms_normalized(
-        x, None, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False, fp32_statistics=True,
-        implementation="pallas")[1])(x, scale).block_until_ready()
+    jax.jit(lambda streams, pre, scale: collapsed_rms_normalized(
+        streams, pre, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+        fp32_statistics=True, implementation="pallas")[1])(streams, pre, scale).block_until_ready()
     certified = [each for each in report.certifications() if id(each) not in before]
     assert certified and {each.device for each in certified} == {jax.devices()[0]}, certified
 

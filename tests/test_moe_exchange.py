@@ -1144,7 +1144,8 @@ def _b300_exchange_specs(placed_params, prompts):
 def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params, prompts) -> None:
     """Verify compiled 4x B300 (`sm103`) HLO for wired MXFP8 `ExpertMLP` generation moves `u8` rows via
     `ragged-all-to-all`, carries typed codes/scales straight into the first product without decoding or
-    re-quantizing on landing (same `mx_quantize` launch count as unwired), and has zero spills (row 17855)."""
+    re-quantizing on landing (as many quantizer launches, Rime's `block_quantize`, as unwired), and has zero
+    spills (row 17855)."""
     import contextlib
 
     from flax import linen as nn
@@ -1167,15 +1168,15 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
         ragged = [inst.element for inst in hlo_instructions(exe).values()
                   if inst.op == "ragged-all-to-all" and inst.element]
         quant_calls = sum(1 for call in kernel_calls(lowered, unrun=True)
-                          if call.name.split("__")[0] == "mx_quantize")
-        binaries = assembled.binaries(exe, named=("mx_quantize", "mx_gated_quantize"))
+                          if call.kind == "rime" and call.name == "block_quantize")
+        binaries = assembled.binaries(exe)
         return ragged.count("bf16"), ragged.count("u8"), quant_calls, binaries
 
     plain_bf16, plain_u8, plain_quants, _ = compile_wired(wired=False)
     wired_bf16, wired_u8, wired_quants, wired_binaries = compile_wired(wired=True)
     assert plain_u8 == 0 and wired_u8 >= 1 and wired_bf16 < plain_bf16, (
         plain_bf16, plain_u8, wired_bf16, wired_u8)
-    # Without carrying typed MxFp8 across landing, wired generation runs an extra `mx_quantize` launch after
+    # Without carrying typed MxFp8 across landing, wired generation runs an extra quantizer launch after
     # decoding the landed rows.
     assert plain_quants >= 1 and wired_quants == plain_quants, (wired_quants, plain_quants)
     assert not any(b.spills or b.frame for b in wired_binaries), wired_binaries

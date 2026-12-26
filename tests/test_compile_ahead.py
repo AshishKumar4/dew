@@ -1748,10 +1748,9 @@ every kernel its routes took."""
 @pytest.mark.parametrize("generation", gate_generations(by_facts=True))
 def test_a_step_running_every_template_compiles_ahead_over_two_compile_only_gpus(generation):
     """A bf16 hybrid decoder's training step, a gated delta net's layer beside attention and a routed experts'
-    feed-forward under RMS norms and SwiGLU, its dense feed-forward wide enough that a kernel gradient's last
-    wave balances (`tail.balanced`), compiled ahead for two compile-only GPUs of `generation` over an FSDP
-    mesh: every native route it runs (attention's and the gated delta rule's Rime launches) derives, lowers
-    and compiles there, one generation of those whose launches take the same
+    feed-forward under RMS norms and SwiGLU, compiled ahead for two compile-only GPUs of `generation` over an
+    FSDP mesh: every native route it runs (attention's and the gated delta rule's Rime launches) derives,
+    lowers and compiles there, one generation of those whose launches take the same
     bundles at the same shared memory (`gate_generations`' `by_facts`), whose templates compile alike: no
     kernel's own gate composes them under an FSDP mesh in the memory each leaves the others. A derivation, a
     selector or a rewrite that computes a constant eagerly under the step's mesh places it on devices that run
