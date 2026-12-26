@@ -616,10 +616,10 @@ def test_a_parts_gpu_facts_are_the_facts_its_kernels_read():
 
 def test_a_block_chooses_its_ops_kernels_over_a_layers_own():
     """`dew.kernels.use`, the public kernel choice: an RMSNorm layer naming XLA's norm runs it; within a block
-    choosing the Pallas norm (beside a nested block choosing another op's), the block's choice holds over the
-    layer's, so a row past the Pallas norm's 8192-feature register tile is refused (`KernelRefused`, its op
-    and kernel the block's) rather than run on XLA's in silence; past the block the layer's own runs again;
-    a block naming no op Dew dispatches is refused."""
+    choosing Rime's norm (beside a nested block choosing another op's), the block's choice holds over the
+    layer's, so a host targeting no Rime GPU is refused it (`KernelRefused`, its op and kernel the block's)
+    rather than run on XLA's in silence; past the block the layer's own runs again; a block naming no op Dew
+    dispatches is refused."""
     import dew
     from dew.nn.norms import RMSNorm
 
@@ -627,12 +627,12 @@ def test_a_block_chooses_its_ops_kernels_over_a_layers_own():
     norm = RMSNorm(implementation="xla")
     params = norm.init(jax.random.key(0), x)
     before = norm.apply(params, x)
-    with (dew.kernels.use(rms_norm="pallas"), dew.kernels.use(attention="xla"),
+    with (dew.kernels.use(rms_norm="rime"), dew.kernels.use(attention="xla"),
           pytest.raises(dew.kernels.KernelRefused) as refused):
         norm.apply(params, x)
-    assert (refused.value.choice, refused.value.kernel) == ("rms_norm", "pallas")
+    assert (refused.value.choice, refused.value.kernel) == ("rms_norm", "rime")
     np.testing.assert_array_equal(norm.apply(params, x), before)
-    with pytest.raises(ValueError), dew.kernels.use(rms_nrom="pallas"):
+    with pytest.raises(ValueError), dew.kernels.use(rms_nrom="rime"):
         pass
 
 

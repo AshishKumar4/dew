@@ -1,8 +1,8 @@
 """The prologue pullback's check-1 matrix, a family of the kernels' matrices: a product's prologue pulled back
-on the rows' launch, on par with XLA's fusion of the same VJP.
+on Rime's row map, on par with XLA's fusion of the same VJP.
 
 Its cells run generation.CHOICES' `prologue_pullback` (`pulled.PULLED`), its kernel named
-(`generation.chosen`, 'pallas'): a mixture's down projection whose rows a gated product forms in its prologue
+(`generation.chosen`, 'rime'): a mixture's down projection whose rows a gated product forms in its prologue
 (`activations.gated_hook`, the up its side), its rows weighed and summed into their tokens
 (`combined.Combined`, whose reverse pulls the prologue back apart, `gemm._prologue_cotangents`). Its value and
 the gradients of its gate, up, matrices and weights are held to the same site on XLA's pullback ('xla', check
@@ -31,7 +31,7 @@ CHOICES = frozenset({PULLED.choice})
 
 KERNELS = {PULLED.choice: frozenset(kernel.name for kernel in PULLED.kernels if not kernel.generic)}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: the rows' launch."""
+one each is held to: Rime's row map."""
 
 (KERNEL,) = KERNELS[PULLED.choice]
 """The pullback's kernel each cell holds to XLA's (`pulled.launched`)."""
@@ -61,7 +61,7 @@ def _site(case: dict[str, str], kernel: str):
                              out_dtype=gate.dtype, scatter=Combined(order, table, weights, scales))
 
         # Natively the target in effect stays, a GPU tier part's prepare's among them.
-        assumed = (generation.assumed(case["generation"], interpreted=True) if INTERPRETED
+        assumed = (generation_support.rime_routes(case["generation"]) if INTERPRETED
                    else contextlib.nullcontext())
         with assumed, generation.chosen(prologue_pullback=kernel):
             out, pull = jax.vjp(projected, gate, up, down, weights)
@@ -115,7 +115,7 @@ CASES = (
 
 @matrix_cell("prologue_pullback", CASES)
 def a_prologue_pullback_is_on_par(case: tuple[str, ...]) -> None:
-    """`case`'s pullback on the rows' launch, on par with XLA's (check 1, the site in float64 the truth): its
+    """`case`'s pullback on Rime's row map, on par with XLA's (check 1, the site in float64 the truth): its
     value and its operands' gradients; its route, read from one draw's trace, the launch's."""
     named = dict(zip(AXES["prologue_pullback"], case, strict=True))
     draw = _drawn(named)

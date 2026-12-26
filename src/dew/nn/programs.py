@@ -1924,7 +1924,7 @@ def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None =
     where one holds the operands and the equation was traced under another (a region a map runs on each
     device's rows, its program traced outside the map: `fused_gemm`'s inliner), its
     other configs and metadata its own (`meshed_context`). Its results as a list: each evaluator of a
-    program's equations binds them here (`on_tile`, `dew.nn.widening`,
+    program's equations binds them here (`dew.nn.widening`,
     `dew.algebra.forms`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
@@ -1975,31 +1975,3 @@ def typed_widths(equation: jcore.JaxprEqn) -> contextlib.AbstractContextManager:
         for var in (*equation.invars, *equation.outvars))
     return jax.enable_x64(new_val=True) if wide else contextlib.nullcontext()
 
-
-def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> list:
-    """`jaxpr`, traced at the `logical` shape, evaluated on `args` of the `tile` shape as
-    `jax.core.eval_jaxpr` evaluates it: each equation bound by its primitive (`get_bind_params`), a shape
-    parameter that is the logical shape the tile's, and a program a parameter holds (a jit's, a custom
-    derivative's primal) retraced at the tile's shapes, the equation kept. Its values alone: a caller states
-    the derivative (`dew.nn.kernels.norm_swiglu`'s `_Logical`, a row kernel's epilogue on a tile of a row's
-    columns)."""
-    def shaped(value):
-        return tuple(tile) if isinstance(value, tuple) and tuple(value) == logical else value
-
-    def retraced(program: jcore.Jaxpr):
-        avals = [jax.ShapeDtypeStruct(tile if aval.shape == logical else aval.shape, aval.dtype)
-                 for aval in program.in_avals if isinstance(aval, ShapedArray)]
-        return jax.make_jaxpr(
-            lambda *operands: on_tile(program, program.consts, logical, tile, *operands))(*avals)
-
-    def tiled(equation, given):
-        if equation.primitive is jax.lax.cond_p and not isinstance(given[0], Tracer):
-            # A conditional whose index is known (a predicate the activation closes over, a constant in its
-            # graph) is the branch it names, run on the tile: Pallas's Triton lowering takes a traced index
-            # alone (its rule reads the index's MLIR type; a constant has none).
-            branch = equation.params["branches"][int(np.asarray(given[0]))]
-            return on_tile(branch.jaxpr, branch.consts, logical, tile, *given[1:])
-        params = with_bodies({key: shaped(value) for key, value in equation.params.items()}, retraced)
-        return bound(equation, given, params)
-
-    return interpreted(jaxpr, consts, args, tiled)

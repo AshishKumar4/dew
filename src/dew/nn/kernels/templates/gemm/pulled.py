@@ -1,152 +1,165 @@
 """Dew: an entrywise prologue's pullback as a launch of its own (`gemm._prologue_cotangents`): the multiplied
-operand's cotangent pulled back through the prologue to its rows and side operands, each program a tile of
-its rows' columns (`rows.pointwise`), where no product's epilogue carries it (`gemm_route.prologue_pulled`
-refused: a pair's registers). Its arithmetic the fused epilogue's (`hooks.PulledPrologue`), so the
-two forms of the pullback agree; a grouped call's unrouted rows zeros, as there."""
+operand's cotangent pulled back through the prologue to its rows and side operands, Rime's row map of the
+pullback's element program (`rime.row_map`), where no product's epilogue carries it
+(`gemm_route.prologue_pulled` refused: a pair's registers). Its arithmetic the fused epilogue's
+(`hooks.PulledPrologue`), so the two forms of the pullback agree; a grouped call's unrouted rows zeros, as
+there."""
 
 import dataclasses
 import functools
 
 import jax
 import jax.numpy as jnp
-from jax.core import ShapedArray
 
-from dew.nn.kernels import generation, tuning
+from dew._rime import composites, hooks, rows_dispatch
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.grouped_rows import routed_rows
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
-from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.sharding import explicit_spec, launched_whole, manual_map, rows_on_mesh, spec_partitions
+from dew.nn.sharding import (
+    explicit_spec,
+    launched_whole,
+    manual_map,
+    rows_on_mesh,
+    shard_shapes,
+    spec_partitions,
+)
 
 
 @dataclasses.dataclass(frozen=True)
 class PulledCase:
-    """A prologue's pullback as its selector reads it (`PULLED`): whether the target is a CUDA GPU of sm80
-    or later, which the rows' launches lower for (an interpreted check's assumed one among them), whether its
-    launch reads its operands whole or a shard of each its own (`mapped`: whole, or split alike by one
-    Explicit placement, `_shared_spec`), each operand's storage dtype (an 8-bit row's beside a bf16
-    cotangent promoting to none), and the pullback's whole program (`program`: `hooks.PulledPrologue` traced
-    at the operands' shapes, `locality.RowProgram`), which the launch runs restricted to each of its tiles,
-    so a constant of the operands' shapes stays the whole call's: each entry's own where it restricts to one
-    (`RowProgram.cell`, proven of the traced program, along the rows and the columns), traced only where the
-    launch's other requirements hold (an XLA pin's or another target's call traces none)."""
+    """A prologue's pullback as its selector reads it (`PULLED`): whether its launch reads its operands whole
+    or a shard of each its own (`mapped`: whole, or split alike by one Explicit placement, `_shared_spec`),
+    each operand's storage dtype (an 8-bit row's beside a bf16 cotangent promoting to none), the pullback's
+    element program (`program`: `hooks.PulledPrologue` traced at the call's operands, `plan`; where none of
+    Rime's states it, why, a pullback reading other rows' or columns' entries among them; None where its
+    operands lie apart, untraced), the launch's
+    operands (`operands`: those the program reads, `read` of the cotangent, the operands or `packed`'s parts
+    and the row mask, each shard's own where a map runs it) and its outputs' layout (`outputs`: a packed
+    projection's parts side by side, `rime.row_map`'s)."""
 
-    placed: bool
     mapped: bool
     dtypes: frozenset
-    program: RowProgram[PulledPrologue]
+    program: str | hooks.Untranslatable | None
+    operands: tuple[jax.ShapeDtypeStruct, ...]
+    read: tuple[bool, ...]
+    outputs: str | None
 
 
 PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
-"""The rows the launch reads (`rows.pointwise`'s)."""
+"""The rows the launch reads."""
+
+
+def _planned(case: PulledCase, sm: str) -> bool:
+    """Whether Rime's planner takes the pullback's row map at its operands (`composites.declined`): none
+    where no program states it."""
+    if not isinstance(case.program, str):
+        return False
+    launch = functools.partial(composites.row_map, program=case.program, outputs=case.outputs)
+    return composites.declined(sm, launch, *case.operands) is None
+
 
 PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
-    Kernel('pallas', (
-        Requirement('capability', lambda case: case.placed,
-                    "the rows' launches need a CUDA GPU of sm80 or later", row=INHERENT),
+    rows_dispatch.rime_kernel((
         Requirement('placement', lambda case: case.mapped,
                     "no Explicit axis places the rows, which an automatic one may split, or the operands lie "
                     "apart", row=INHERENT),
         Requirement('dtype', lambda case: case.dtypes <= PULLED_DTYPES,
                     lambda case: f"the launch reads bf16, fp16 or fp32 operands, not "
                                  f"{sorted(map(str, case.dtypes - PULLED_DTYPES))}", row=INHERENT),
-        Requirement('locality', lambda case: case.program.cell is not None,
-                    "the pullback reads other rows' or columns' entries, which a launch's tiles do not hold",
-                    row=INHERENT))),
+        Requirement('program', lambda case: not isinstance(case.program, hooks.Untranslatable),
+                    lambda case: f"the pullback is none of Rime's element programs: {case.program}",
+                    row=INHERENT)),
+        _planned, "Rime's plan declines the pullback's row map"),
     Kernel('xla', (), generic=True, portable=True)))
-"""The pullback's selector: the rows' launch, each element's cotangents from its own tiles, read and written
+"""The pullback's selector: Rime's row map, each element's cotangents from its own entries, read and written
 once (a B200's XLA fusion of a SwiGLU's pullback ran at a third of the part's bandwidth: 605 us of a 973 us
 MoE down projection's input gradient); XLA's fusion of the same VJP where a call names it, or where the
 launch cannot run it, which a call naming the launch is refused (`selection.KernelRefused`, row 17309)."""
 
 
 def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple, group_sizes, *,
-             interpret_on_cpu: bool = False, packed: jax.Array | None = None) -> tuple | None:
+             packed: jax.Array | None = None) -> tuple | None:
     """`lhs`'s and the side operands' cotangents from the multiplied operand's `d_operand` through the
-    prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from the rows' launch where its
+    prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from Rime's row map where its
     selector takes it (`PULLED`): each in its operand's dtype, a grouped call's unrouted rows (past
-    `group_sizes`' sum) zeros; None where XLA's pullback runs. Interpreted where the platform its code is
-    chosen for is no GPU's (`generation.backend`: an interpreted assumption's placed CPU, not a step traced
-    for an assumed GPU on a CPU, which lowers it for that GPU) or where its call asks `interpret_on_cpu` and
-    the context places it on a CPU
-    (`xla_products.interpreted`), as the call's own launches are. With `packed`, the
-    operands are adjacent column ranges of one projection, read and written in
-    that layout. The selector still sees their individual logical shapes."""
-    from dew.nn.kernels import xla_products
-    from dew.nn.kernels.templates import rows
-
+    `group_sizes`' sum) zeros; None where XLA's pullback runs. With `packed`, the operands are adjacent
+    column ranges of one projection, read and written in that layout (its cotangent one `[rows, parts *
+    depth]` output, in place of it). The selector still sees their individual logical shapes."""
     floating = (d_operand, lhs, *sides)
-    case, spec = plan(meaning, dtype, floating, group_sizes)
-    if select(PULLED, case).kernel != 'pallas':
+    case, spec = plan(meaning, dtype, floating, group_sizes, packed)
+    if select(PULLED, case).kernel != 'rime':
         return None
-    active = () if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)
-    parts = (1 + len(sides),) if packed is not None else (1,) * (1 + len(sides))
-    if packed is not None:
-        floating = d_operand, packed
-
-    def launch(*operands):
-        return _pulled(*operands, transform=case.program,
-                       parts=(1, *parts) + (rows.Scalars(1),) * len(active), output_parts=parts,
-                       dtypes=tuple(each.dtype for each in floating[1:]),
-                       aliases=((1, 0),) if packed is not None else (),
-                       interpret=generation.backend() != 'gpu' or xla_products.interpreted(interpret_on_cpu))
-
+    parts = 1 + len(sides)
+    laid = (d_operand, *((lhs, *sides) if packed is None else (packed,) * parts),
+            *(() if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)))
+    operands = tuple(each for each, read in zip(laid, case.read, strict=True) if read)
+    launch = functools.partial(composites.row_map, program=case.program, outputs=case.outputs)
     if spec is None:
-        return launch(*floating, *active)
-    # Each shard its own rows' elements, the row mask split along their rows alone, each cotangent placed
-    # as its operand is.
-    rows_only = jax.sharding.PartitionSpec(spec[0], None)
-    return manual_map(launch, (spec,) * len(floating) + (rows_only,) * len(active),
-                      (spec,) * len(parts))(*floating, *active)
+        return launch(*operands)
+    outputs = (spec,) * (1 if packed is not None else parts)
+    return manual_map(launch, _specs(spec, operands), outputs)(*operands)
 
 
-def plan(meaning, dtype, floating, group_sizes):
-    """The selector case and placement for both the emitted launch and its region quote.
-    The row mask has the variance of the group sizes. Only a running kernel needs its value."""
+def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None) -> tuple:
+    """The selector case and the launch's placement: the pullback's element program over the cotangent, each
+    operand (each part of `packed` where given) and a grouped call's row mask (`_row_mask`, a byte a row),
+    read as `PulledPrologue` reads them, traced at the call's own operands (`forms.typed`: their shapes,
+    placements and the axes a map's body varies them over), so a value the pullback derives from them (its
+    rows' count, its mesh's extent) is the whole call's in every element's program."""
     from dew.algebra import forms
 
-    cuda = generation.capability(generation.device_generation())
     whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
     spec = None if whole else _shared_spec(floating)
-    grouped = group_sizes is not None
-    masks = (_row_mask_type(group_sizes, floating[0].shape[0]),) if grouped else ()
-    program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
-                                        emit_operand=False),
-                         tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (*floating, *masks)),
-                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1,
-                         tuple(forms.typed(each, weak=True) for each in (*floating, *masks)))
-    return PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
-                      frozenset(jnp.dtype(each.dtype) for each in floating), program), spec
-
-
-@tuning.lowered_once(('transform', 'parts', 'output_parts', 'dtypes', 'aliases', 'interpret'))
-def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple, dtypes: tuple,
-            aliases: tuple, interpret: bool) -> tuple:
-    """The pullback's rows launch (`rows.pointwise`) of `transform` (the pullback's whole program, each tile
-    its restriction, a key as a launch's hook is), lowered once a form (`tuning.lowered_once`), as the
-    pointwise SwiGLU's launches are (`norm_swiglu._pointwise`): a model's same-shape layers one launch, its
-    kernel named and held (row 17311). Triton's masked launch, whose lowering broadcasts the hook's scalars
-    and a row's mask across its tile (Mosaic GPU's warpgroups take no implicit broadcast: the pullback of a
-    SwiGLU's refused there)."""
-    from dew.nn.kernels.templates import rows
-
-    return rows.pointwise(operands, transform, name="prologue_pullback", parts=parts,
-                          output_parts=output_parts, dtypes=dtypes, interpret=interpret, mosaic=False,
-                          aliases=aliases)
+    parts = len(floating) - 1
+    hook = PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=group_sizes is not None,
+                          emit_operand=False)
+    typed = [forms.typed(each, weak=True) for each in floating]
+    masks = [] if group_sizes is None else [forms.typed(_row_mask_type(group_sizes, floating[0].shape[0]))]
+    sides = [(typed[0], ("rows", "columns")),
+             *(((each, ("rows", "columns")) for each in typed[1:]) if packed is None
+               else ((each, hooks.Parted(part, parts)) for part, each in enumerate(typed[1:]))),
+             *((mask, ("rows",)) for mask in masks)]
+    out_dtypes = [each.dtype for each in floating[1:]] if packed is None else [packed.dtype] * parts
+    # Traced where a launch would run it: operands a map places apart trace no common program.
+    program = _program(hook, sides, out_dtypes) if whole or spec is not None else None
+    read = hooks.sides_read(hook, 0, sides, jnp.float32) if isinstance(program, str) else (True,) * len(sides)
+    laid = (floating[0], *(floating[1:] if packed is None else (packed,) * parts), *masks)
+    kept = [each for each, taken in zip(laid, read, strict=True) if taken]
+    # As the launch takes them: each shard's own where a map runs it.
+    operands = (tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in kept) if spec is None
+                else shard_shapes(kept, _specs(spec, kept)))
+    return PulledCase(whole or spec is not None, frozenset(jnp.dtype(each.dtype) for each in floating),
+                      program, operands, read, None if packed is None else f"parted:{parts}"), spec
 
 
 def _row_mask(group_sizes, rows: int) -> jax.Array:
-    """A grouped call's row mask, a value a row: 1 where a row is routed (`routed_rows`), else 0."""
-    return routed_rows(group_sizes, rows).astype(jnp.int32)[:, None]
+    """Whether each of `rows` rows is a routed one (`routed_rows`), a byte a row as the row map reads it: its
+    kernel's ABI holds no boolean buffer (Rime's plan check refuses a PRED one)."""
+    return routed_rows(group_sizes, rows).astype(jnp.uint8)
 
 
-def _row_mask_type(group_sizes, rows: int) -> ShapedArray:
-    """`_row_mask`'s type, of its program traced alone (placed and varying as `group_sizes` are), its value
+def _row_mask_type(group_sizes, rows: int):
+    """The row mask's type (`_row_mask`, traced alone: placed and varying as `group_sizes` are), its value
     made by none."""
     [typed] = jax.make_jaxpr(functools.partial(_row_mask, rows=rows))(group_sizes).out_avals
-    assert isinstance(typed, ShapedArray), typed
     return typed
+
+
+def _program(hook: PulledPrologue, sides: list, out_dtypes: list) -> str | hooks.Untranslatable:
+    """The pullback's element program (`hooks.program`, no lanes, every operand a side); where none of
+    Rime's states it, why (its selector's refusal)."""
+    try:
+        return hooks.program(hook, 0, sides, ("rows", "columns"), jnp.float32, out_dtypes)
+    except hooks.Untranslatable as untranslatable:
+        return untranslatable
+
+
+def _specs(spec: jax.sharding.PartitionSpec, operands) -> tuple[jax.sharding.PartitionSpec, ...]:
+    """Each of the launch's `operands` as a map places it: a `[rows, depth]` operand by `spec`, the row mask
+    along the rows alone."""
+    return tuple(spec if each.ndim == 2 else jax.sharding.PartitionSpec(spec[0]) for each in operands)
 
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:

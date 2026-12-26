@@ -58,16 +58,16 @@ class Kernels:
     low_rank: Literal['fused', 'xla'] | None = None
     memory_blend: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
-    mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    mx_quantize: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     mxfp8: Literal['rime', 'rime_sums', 'xla'] | None = None
     narrow_copies: Literal['off', 'on'] | None = None
     nvfp4: Literal['packed', 'xla'] | None = None
     nvfp4_block: Literal['rime', 'rime_sums', 'xla'] | None = None
-    nvfp4_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    nvfp4_quantize: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     paged_decode: Literal['gathered', 'rime', 'tpu'] | None = None
-    prologue_pullback: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    prologue_pullback: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     qkv: Literal['apart', 'joined'] | None = None
-    rms_norm: Literal['pallas', 'rime', 'xla'] | None = None
+    rms_norm: Literal['rime', 'xla'] | None = None
     routed_sum: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     router: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selected_bits: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)

@@ -100,93 +100,10 @@ def _shift(acc: jax.Array, *sides: jax.Array, count: int, stated: bool, rowed: i
     return departed if state is None else state.astype(wide) + departed
 
 
-def _sparse_walk_specs(leaves_count: int, count: int, out_dtype: jnp.dtype, wide: jnp.dtype, *,
-                       extra_state: bool):
-    """Forward and reverse-bias `ColumnWalk` descriptors for sparse `TableMix.fold` adapted shifts (shared by
-    legality admission and lowering, rows 18031, 19479)."""
-    from .templates import rows
-
-    fwd = rows.ColumnWalk(rowed=(1,) * (leaves_count + 1 + int(extra_state)), scalars=(count, count),
-                          tables=(), outputs=((1, out_dtype),), sums=0, accumulated=(), held=3)
-    beta_walk = rows.ColumnWalk(rowed=(), scalars=(), tables=(), outputs=((1, wide),) * count,
-                                sums=0, accumulated=(), held=3)
-    return fwd, beta_walk
-
-
-def _dense_epilogue_cheaper(knots: int, rank: int, count: int, tokens: int, width: int, leaves: int,
-                            extra_state: bool, compute: jnp.dtype, wide: jnp.dtype,
-                            out_dtype: jnp.dtype, *, active_rows: int | None, has_offsets: bool,
-                            weight_rows: int, columns: int) -> bool:
-    """Whether computing all `knots` packed bias rows in `gemm.gemm`'s epilogue is no slower than writing
-    the wide tensor-core adapter product `[tokens, width]` once and running sparse `TableMix.fold` in a
-    legal `row_walk` (`columns`-wide tile), priced through shared `dew._rime.facts.seconds` and
-    `op_work.product_work` including side traffic and `TableMix.fold`'s all-knot loop (row 18029)."""
-    active = knots if active_rows is None else min(knots, active_rows)
-    if active >= knots:
-        return True
-    from dew._rime import facts as cost, op_work
-
-    from . import generation
-
-    target = generation.gpu_target()
-    rated = cost.rates(target, device=True)
-    if rated.tensor is None or not rated.cuda or not rated.device:
-        return True
-    elements = tokens * width
-    gemm_work = op_work.product_work(tokens, knots * rank, width, dtype=compute, precision=None, on=target)
-    gemm_bytes = float((tokens * knots * rank + knots * rank * width) * compute.itemsize)
-    leaves_bytes = float((leaves + int(extra_state)) * elements * compute.itemsize)
-    out_bytes = float(elements * out_dtype.itemsize)
-    fused_weight_bytes = float(knots * tokens * wide.itemsize)
-    walk_weight_bytes = float(knots * weight_rows * wide.itemsize)
-    share_bytes = float(count * tokens * wide.itemsize * (2 if has_offsets else 1))
-    bias_dense_bytes = float(knots * count * width * wide.itemsize)
-    bias_sparse_bytes = float(active * count * width * wide.itemsize)
-    dense_ops = float((knots * count * 2 + count * 2) * elements)
-    fused_bytes = (gemm_bytes + leaves_bytes + out_bytes + fused_weight_bytes
-                   + share_bytes + bias_dense_bytes)
-    fused_work = gemm_work + cost.Work(device_bytes=fused_bytes, operations=dense_ops)
-    acc_bytes = float(elements * wide.itemsize)
-    gmm_work = gemm_work + cost.Work(device_bytes=gemm_bytes + acc_bytes)
-    # `TableMix.fold` executes a uniform weight load + nonzero check for all `knots` per tile, plus
-    # `active` active-knot FMAs across `count` sources.
-    fold_checks = float(knots * (elements / max(1, columns)))
-    sparse_ops = float((active * count * 2 + count * 2) * elements) + fold_checks
-    walk_bytes = (leaves_bytes + acc_bytes + out_bytes + walk_weight_bytes
-                  + share_bytes + bias_sparse_bytes)
-    walk_work = cost.Work(device_bytes=walk_bytes, operations=sparse_ops, kernels=1.0)
-    fused_s = cost.seconds(fused_work, target)
-    return fused_s <= cost.seconds(gmm_work, target) + cost.seconds(walk_work, target)
-
-
-def _sparse_walk_plan(sources: tuple, weights_and_per, *, anchored: bool, knots: int, rank: int,
-                      count: int, tokens: int, width: int, leaves: tuple, extra_state: bool,
-                      compute: jnp.dtype, wide: jnp.dtype, out_dtype: jnp.dtype,
-                      active_rows: int | None, has_offsets: bool, interpret):
-    """Return `(fwd_walk, beta_walk)` when sparse `TableMix.fold` is legal and prices cheaper than the
-    dense GEMM epilogue, else None (used once inside `_prepare_shift`, row 19479)."""
-    from . import mixed_sources
-    from .templates import rows
-
-    if not anchored or weights_and_per is None or not mixed_sources.walks(sources, interpret):
-        return None
-    fwd_walk, beta_walk = _sparse_walk_specs(
-        len(leaves), count, out_dtype, wide, extra_state=extra_state)
-    sparse_cols = (rows.row_walked(width, fwd_walk)
-                   if rows.row_walked(width, beta_walk) is not None
-                   else None)
-    if sparse_cols is None or _dense_epilogue_cheaper(
-            knots, rank, count, tokens, width, len(leaves), extra_state, compute, wide, out_dtype,
-            active_rows=active_rows, has_offsets=has_offsets,
-            weight_rows=weights_and_per[0].shape[0], columns=sparse_cols):
-        return None
-    return fwd_walk, beta_walk
-
-
 @dataclasses.dataclass(frozen=True)
 class _PreparedShift:
-    """Prepared operands and selected dense-vs-sparse plan shared across forward and pullback inside
-    `adapted_shift_bound` so operand flattening and walk admission happen once."""
+    """Prepared operands shared across forward and pullback inside `adapted_shift_bound`, so operand
+    flattening happens once."""
 
     lead: tuple[int, ...]
     width: int
@@ -206,14 +123,10 @@ class _PreparedShift:
     """The rows a device holds of its sources as they were placed (`mixed_sources._source_rows`), before
     they were flattened: what its XLA mixes of knots are sized by."""
     weights_and_per: tuple[jax.Array, int] | None
-    sparse_walks: tuple | None
 
 
-def _prepare_shift(values, at, bias, adapter_b, *, starts, state=None,
-                   active_rows: int | None = None, allow_sparse: bool = True,
-                   interpret=None) -> _PreparedShift:
-    """Flatten `values`, compute `row_weights`, and select the dense epilogue vs sparse `TableMix.fold`
-    plan once."""
+def _prepare_shift(values, at, bias, adapter_b, *, state=None) -> _PreparedShift:
+    """Flatten `values` and compute `row_weights` once."""
     from . import mixed_sources
 
     values = tuple(values)
@@ -237,24 +150,16 @@ def _prepare_shift(values, at, bias, adapter_b, *, starts, state=None,
     leaves = mixed_sources._rowed(sources)
     tokens = leaves[0].shape[0]
     weights_and_per = mixed_sources.row_weights(jnp.asarray(at, wide), lead, knots)
-    sparse_walks = (
-        _sparse_walk_plan(
-            sources, weights_and_per, anchored=anchored, knots=knots, rank=rank, count=count,
-            tokens=tokens, width=width, leaves=leaves, extra_state=extra_state, compute=compute,
-            wide=wide, out_dtype=out_dtype, active_rows=active_rows,
-            has_offsets=not isinstance(starts, tuple), interpret=interpret)
-        if allow_sparse else None
-    )
     return _PreparedShift(
         lead=lead, width=width, count=count, knots=knots, rank=rank, compute=compute, wide=wide,
         out_dtype=out_dtype, anchored=anchored, state_is_partial=state_is_partial, extra_state=extra_state,
         sources=sources, partials=partials, tokens=tokens, device_rows=mixed_sources._source_rows(values),
-        weights_and_per=weights_and_per, sparse_walks=sparse_walks)
+        weights_and_per=weights_and_per)
 
 
 def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, adapter_b, *,
                               state=None, interpret=None) -> jax.Array:
-    """Execute the shift selected in `prep` (`_prepare_shift`) without re-flattening or re-pricing."""
+    """Execute the shift of `prep`'s operands (`_prepare_shift`) without re-flattening them."""
     from . import mixed_sources
 
     width, count, knots, rank = prep.width, prep.count, prep.knots, prep.rank
@@ -266,19 +171,6 @@ def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, a
     folded = starts if isinstance(starts, tuple) else None
     weighed = None if folded is not None else jnp.asarray(starts, wide).reshape(1, count)
     weights_and_per = prep.weights_and_per if prep.anchored else None
-
-    if prep.sparse_walks is not None:
-        assert weights_and_per is not None
-        fwd_walk, _ = prep.sparse_walks
-        weights, _ = weights_and_per
-        starts_row = jnp.asarray(starts, wide).reshape(1, count)
-        bias_wide = jnp.asarray(bias, wide)
-        state_flat = state.reshape(-1, width) if prep.extra_state and state is not None else None
-        out = _sparse_anchored_forward(
-            sources, weights, shares_flat, starts_row, bias_wide, low_flat, adapter_b_flat, state_flat,
-            width=width, count=count, knots=knots, state_is_partial=prep.state_is_partial,
-            fwd_walk=fwd_walk, interpret=interpret)
-        return out.reshape(*prep.lead, width)
 
     sides: list[Side] = []
     if prep.extra_state:
@@ -323,58 +215,6 @@ def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, a
     out = gemm.gemm(low_flat, adapter_b_flat, None, epilogue=epilogue, out_dtype=out_dtype,
                     interpret_on_cpu=bool(interpret))
     return out.reshape(*prep.lead, width)
-
-
-def _sparse_anchored_forward(sources, weights, shares_flat, starts_row, bias_wide, low_flat, adapter_b_flat,
-                             state_flat, *, width: int, count: int, knots: int,
-                             state_is_partial: bool, fwd_walk, interpret) -> jax.Array:
-    """Sparse zero-knot-skipping `row_walk` (`TableMix.fold`) forward combining wide-accumulated tensor-core
-    adapter product `low_flat @ adapter_b_flat` with anchored per-knot `bias` and sources; its pullback runs
-    through the shared unified `_adapted_shift_pulled` pass so only one source cotangent is ever materialized
-    (rows 18028, 18031, 19479)."""
-    from . import mixed_sources
-    from .templates import rows
-
-    wide = bias_wide.dtype
-    extra_state = state_flat is not None
-    acc = gemm.gemm(low_flat, adapter_b_flat, None, out_dtype=wide, interpret_on_cpu=bool(interpret))
-    rowed_args = (*mixed_sources._rowed(sources), acc, *((state_flat,) if state_flat is not None else ()))
-
-    def finished(_totals, parts_read, scalars, tables):
-        vals, rest, partial_state = mixed_sources._taken(sources, parts_read)
-        shares_row, omega = scalars
-        acc_tile = rest[0][0]
-        out = acc_tile if not (state_is_partial or extra_state) else (
-            (partial_state if state_is_partial else rest[1][0]) + acc_tile)
-        for source, value in enumerate(vals):
-            out = out + ((shares_row[source] - 1.0) * omega[source]) * value
-        return ((mixed_sources.anchored_bias_fold(tables, 0, vals, shares_row, out),),), ()
-
-    return rows.row_walk(rowed_args, (shares_flat, starts_row), None, finished, fwd_walk, width=width,
-                         name="mixed_anchored_shift", interpret=interpret,
-                         weighted=(weights, (bias_wide.reshape(knots, count * width),))).outputs[0]
-
-
-def _sparse_tile_betas(w_c: jax.Array, bias_wide: jax.Array, *,
-                       count: int, width: int, beta_walk, interpret) -> list[jax.Array]:
-    """Interpolate `[count]` per-source bias tiles `[tile, width]` of the rows `w_c` weighs via sparse
-    zero-knot-skipping `TableMix.fold` (`rows.row_walk`) for the shared source pullback, a trip's rows at a
-    time (row 19479)."""
-    from .templates import rows
-
-    knots = bias_wide.shape[0]
-
-    def finished(_totals, _parts, _scalars, tables):
-        betas = tables.fold(
-            (tables.zero,) * count,
-            lambda knot, weight, accs: tuple(
-                running + weight * tables.read(0, knot, source) for source, running in enumerate(accs)))
-        return tuple((beta,) for beta in betas), ()
-
-    walked = rows.row_walk(
-        (), (), None, finished, beta_walk, width=width, name="mixed_anchored_tile_betas",
-        interpret=interpret, weighted=(w_c, (bias_wide.reshape(knots, count * width),)))
-    return list(walked.outputs)
 
 
 def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bool,
@@ -455,14 +295,12 @@ class _ShiftTileConfig:
     need_queries: bool
     need_bias: bool
     weighed: bool
-    sparse_bias: bool = False
 
 
 def _shift_epilogue_tile(
     vals: list[jax.Array], d_out_w: jax.Array, shares_c: jax.Array, starts_row: jax.Array, *,
     w_c: jax.Array, bias_w: jax.Array | None, beta_group: jax.Array | None,
-    tile_betas: list[jax.Array] | None, w_part: jax.Array | None,
-    grouped: bool, cfg: _ShiftTileConfig,
+    w_part: jax.Array | None, grouped: bool, cfg: _ShiftTileConfig,
 ) -> tuple[jax.Array, list[jax.Array], list[jax.Array], list[jax.Array], jax.Array | None]:
     """Per-tile epilogue cotangents `(d_shares_c, st_parts, b_parts, ew_list, w_part)`."""
     d_shares_list: list[jax.Array] = []
@@ -478,8 +316,6 @@ def _shift_epilogue_tile(
                 beta_s = beta_group[pos][None, :]
                 if cfg.need_bias or cfg.weighed:
                     b_parts.append(jnp.sum(shares_c[:, pos:pos + 1] * ov, axis=0))
-            elif tile_betas is not None:
-                beta_s = tile_betas[pos]
             else:
                 beta_s = jnp.einsum("tr,rd->td", w_c, bias_w[:, pos, :], preferred_element_type=cfg.wide)
                 if cfg.need_bias:
@@ -505,10 +341,9 @@ def _shift_tile_pullback(
     starts_row: jax.Array, a_mat: jax.Array, valid_w: jax.Array | None, *,
     w_c: jax.Array, queries_w: jax.Array, bias_w: jax.Array | None, known_w: jax.Array | None,
     q_group: jax.Array | None, beta_group: jax.Array | None, cfg: _ShiftTileConfig,
-    tile_betas: list[jax.Array] | None = None,
 ) -> tuple:
     """One pullback over `sources`' rows, every row or a trip's (`mixed_sources.over_row_tiles`), combining
-    adapted epilogue (dense or sparse `TableMix.fold` bias), scoring, RMSNorm, and adapter-A cotangents in
+    adapted epilogue (its bias's table mixed), scoring, RMSNorm, and adapter-A cotangents in
     one pass over them (rows 18901, 19476, 19479): zero saved `[R, D]` `normed` and zero duplicate
     full-width source cotangent joins."""
     from . import mixed_sources
@@ -539,7 +374,7 @@ def _shift_tile_pullback(
 
     d_shares_c, st_parts, b_parts, ew_list, w_part = _shift_epilogue_tile(
         vals, d_out_w, shares_c, starts_row, w_c=w_c, bias_w=bias_w, beta_group=beta_group,
-        tile_betas=tile_betas, w_part=w_part, grouped=grouped, cfg=cfg)
+        w_part=w_part, grouped=grouped, cfg=cfg)
     d_scores_c = mixed_sources._scores_cotangent(
         shares_c, d_shares_c, anchored=bias_w is not None, valid=valid_w, n=n, wide=cfg.wide)
     d_fixed_c = d_scores_c[:, :cfg.pre] if cfg.pre > 0 else None
@@ -616,21 +451,14 @@ def _pull_one_group(
 
 def _pull_grouped_shift(
     srcs, ws, st_arr, qs, bs, kn, va, a_m, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low, *,
-    tokens: int, per: int, knots: int, rank: int, cfg: _ShiftTileConfig, beta_walk=None, interpret=None,
+    tokens: int, per: int, knots: int, rank: int, cfg: _ShiftTileConfig,
 ) -> tuple:
     """Group-shared (`per > 1`) pullback over `rows_a` groups, a trip a group (`_pull_one_group`)."""
     from . import mixed_sources
 
     rows_a, n, tail_n = ws.shape[0], len(srcs), len(srcs) - cfg.pre
     q_mix = ws @ qs
-    if bs is None:
-        betas_mix = None
-    elif beta_walk is not None:
-        betas_mix = jnp.stack(
-            _sparse_tile_betas(ws, bs, count=n, width=cfg.width, beta_walk=beta_walk, interpret=interpret),
-            axis=1)
-    else:
-        betas_mix = jnp.einsum("ar,rnd->and", ws, bs, preferred_element_type=cfg.wide)
+    betas_mix = None if bs is None else jnp.einsum("ar,rnd->and", ws, bs, preferred_element_type=cfg.wide)
     one_group = functools.partial(_pull_one_group, st_arr=st_arr, a_m=a_m, va=va, qs=qs, bs=bs, kn=kn,
                                   cfg=cfg)
 
@@ -674,20 +502,17 @@ def _pull_grouped_shift(
 
 def _pull_token_shift(
     srcs, ws, st_arr, qs, bs, kn, va, a_m, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low, *,
-    tokens: int, cfg: _ShiftTileConfig, beta_walk=None, interpret=None,
+    tokens: int, cfg: _ShiftTileConfig,
 ) -> tuple:
     """Per-token (`per == 1`) pullback over `tokens` rows, a wave's tile of them a trip
-    (`mixed_sources.over_row_tiles`), a sparse bias's per-token biases interpolated a trip at a time
-    (`_sparse_tile_betas`)."""
+    (`mixed_sources.over_row_tiles`)."""
     from . import mixed_sources
 
     def pull(rowed):
         sources, w_c, d_o, sh, do, ri, sri, dl = rowed
-        tile_betas = (None if beta_walk is None or bs is None else _sparse_tile_betas(
-            w_c, bs, count=len(srcs), width=cfg.width, beta_walk=beta_walk, interpret=interpret))
         out_s, a_p, q_p, b_p, k_p, w_p, st_p, fx_p = _shift_tile_pullback(
             sources, d_o, sh, do, ri, sri, dl, st_arr, a_m, va, w_c=w_c, queries_w=qs, bias_w=bs, known_w=kn,
-            q_group=None, beta_group=None, cfg=cfg, tile_betas=tile_betas)
+            q_group=None, beta_group=None, cfg=cfg)
         return (a_p, q_p, b_p, k_p, st_p), (out_s, w_p, fx_p)
 
     rowed = (tuple(srcs), ws, out_bar, shares, dots, rms_inv, stream_rms_inv, d_low)
@@ -704,12 +529,11 @@ def _adapted_shift_pulled(
     saved, _ops, cotangent, live, *,
     tokens: int, width: int, knots: int, rank: int, per: int, pre: int, scaled: bool,
     compute: jnp.dtype, wide: jnp.dtype, out_dtype: jnp.dtype, stated: bool,
-    shifted_partial: bool, use_shifted: bool, beta_walk, interpret,
+    shifted_partial: bool, use_shifted: bool, interpret,
 ) -> tuple:
     """Unified reverse pass for `adapted_shift_bound` (rows 18901, 19476, 19479): runs `gemm_t` for `dB`,
     `gemm` for `d_low`, and one pass over `sources`, a wave's tile of rows a trip
-    (`mixed_sources.row_tile`), combining epilogue (dense or sparse `TableMix.fold` bias), scoring, RMSNorm,
-    and `dA`."""
+    (`mixed_sources.row_tile`), combining epilogue (its bias's table mixed), scoring, RMSNorm, and `dA`."""
     from . import mixed_sources
 
     given, shares, dots, rms_inv, stream_rms_inv, low = saved
@@ -759,27 +583,13 @@ def _adapted_shift_pulled(
         leaves_g = jax.tree.leaves(found)
         return tuple(leaves_g[i] for i in live)
 
-    sparse_bias = beta_walk is not None and bs is not None and per == 1
     cfg = _ShiftTileConfig(width, pre, scaled, compute, wide, shifted_partial,
-                           need_a, need_queries, need_bias, weighed, sparse_bias=sparse_bias)
-    if per > 1:
-        s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = _pull_grouped_shift(
-            srcs, ws, st_arr, qs, bs, kn, va, a_m, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
-            tokens=tokens, per=per, knots=knots, rank=rank, cfg=cfg, beta_walk=beta_walk, interpret=interpret)
-    else:
-        s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = _pull_token_shift(
-            srcs, ws, st_arr, qs, bs, kn, va, a_m, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
-            tokens=tokens, cfg=cfg, beta_walk=beta_walk, interpret=interpret)
-        if sparse_bias:
-            assert bs is not None
-            if need_bias:
-                bias_bar = mixed_sources.table_gradients(
-                    srcs, ws, shares, width=width, per_source=True, name="mixed_anchored_bgrad",
-                    out_bar=d_out_narrow, interpret=interpret)
-            if weighed:
-                w_bar = w_bar + mixed_sources.table_weight_gradients(
-                    srcs, bs, shares, per=per, width=width, per_source=True, name="mixed_anchored_swgrad",
-                    out_bar=d_out_narrow, interpret=interpret)
+                           need_a, need_queries, need_bias, weighed)
+    pull = (functools.partial(_pull_grouped_shift, per=per, knots=knots, rank=rank) if per > 1
+            else _pull_token_shift)
+    s_bars, a_bar_w, queries_bar, bias_bar, known_bar, w_bar, starts_bar, fixed_bar = pull(
+        srcs, ws, st_arr, qs, bs, kn, va, a_m, d_out_narrow, shares, dots, rms_inv, stream_rms_inv, d_low,
+        tokens=tokens, cfg=cfg)
 
     a_bar = jnp.zeros_like(a_m) if a_bar_w is None else a_bar_w.astype(compute).astype(a_m.dtype)
     starts_out = jnp.zeros_like(st_arr) if stated else starts_bar.reshape(1, len(srcs)).astype(st_arr.dtype)
@@ -801,24 +611,22 @@ def adapted_shift_bound(
     values, at, state: jax.Array | None, starts, queries: jax.Array, bias: jax.Array | None,
     known: jax.Array | None, valid: jax.Array | None, adapter_a: jax.Array, adapter_b: jax.Array,
     fixed_scores: jax.Array | None, *, norm_eps: float, scaled: bool, shifted_partial: bool,
-    use_shifted: bool, active_rows: int | None = None, axes=None, interpret=None,
+    use_shifted: bool, axes=None, interpret=None,
 ) -> jax.Array:
     """Unified forward and single-pass row-tiled reverse for adapted shifts (rows 18901, 19476, 19479):
-    prepares operands and selects the dense epilogue vs sparse `TableMix.fold` plan once (`_prepare_shift`),
-    running both through the shared single-source-cotangent pullback."""
+    prepares operands once (`_prepare_shift`), its forward the GEMM's epilogue, its reverse the shared
+    single-source-cotangent pullback."""
     from . import mixed_sources
 
     del axes
     values = tuple(values)
     held_in = values[-1].state if shifted_partial else state
-    prep = _prepare_shift(values, at, bias, adapter_b, starts=starts, state=held_in,
-                          active_rows=active_rows, allow_sparse=not use_shifted, interpret=interpret)
+    prep = _prepare_shift(values, at, bias, adapter_b, state=held_in)
     lead, width, n = prep.lead, prep.width, prep.count
     knots, rank, compute, wide = prep.knots, prep.rank, prep.compute, prep.wide
     anchored, sources, tokens, out_dtype = prep.anchored, prep.sources, prep.tokens, prep.out_dtype
     assert prep.weights_and_per is not None
     weights, per = prep.weights_and_per
-    beta_walk = None if prep.sparse_walks is None else prep.sparse_walks[1]
     stated = isinstance(starts, tuple)
     starts_arr = jnp.asarray(starts, wide).reshape(1, n)
     state_flat = None if (shifted_partial or state is None) else state.reshape(-1, width)
@@ -875,7 +683,7 @@ def adapted_shift_bound(
     pulled = functools.partial(
         _adapted_shift_pulled, tokens=tokens, width=width, knots=knots, rank=rank, per=per, pre=pre,
         scaled=scaled, compute=compute, wide=wide, out_dtype=out_dtype, stated=stated,
-        shifted_partial=shifted_partial, use_shifted=use_shifted, beta_walk=beta_walk, interpret=interpret)
+        shifted_partial=shifted_partial, use_shifted=use_shifted, interpret=interpret)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
                 Realization(value, forward=forward, pulled=pulled))
     return call(*ops).reshape(*lead, width)

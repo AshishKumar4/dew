@@ -653,15 +653,6 @@ def _mx_scale_bytes(scales, per):
     return jnp.repeat(jnp.repeat(exponent, per, axis=-2), SCALE_DEPTH // MX_BLOCKS.depth, axis=-1)
 
 
-def _blockwise_mx_codes(values):
-    """One activation tile in the down product's layout, sharing one scale across four MX blocks."""
-    from dew.nn.kernels import mx_quantize
-    from dew.nn.kernels.templates.gemm.quantized import blockwise_tile
-
-    codes, scales = blockwise_tile(values.reshape(-1, SCALE_DEPTH), mx_quantize.e4m3)
-    return codes.reshape(values.shape), _mx_scale_bytes(scales.reshape(values.shape[0], -1), 1)
-
-
 def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, *,
                             epilogue: Hook | None = None) -> tuple[jax.Array, ...]:
     """A blockwise FP8 product of quantized rows (E4M3 codes `[rows, depth]` and their 1 x 128 scales
@@ -723,7 +714,7 @@ def _bank_dtype(matrices):
         first, *(w.dtype for w in matrices[1:]))
 
 
-def _gated_transpose(gated, dtype, codec=None):
+def _gated_transpose(gated, dtype, scale_group_blocks: int = 1):
     """Form the hidden rows in the down gradient's quantizer. Grouped chains
     lay every expert in whole blocks, including its zero padding."""
     if gated is None:
@@ -732,7 +723,7 @@ def _gated_transpose(gated, dtype, codec=None):
 
     product, activation = gated
     encoded = mx_quantize.gated(product, activation, out_dtype=dtype,
-                                tiled=True, transpose=True, codec=codec)
+                                tiled=True, transpose=True, scale_group_blocks=scale_group_blocks)
     return None if encoded is None else MxFp8(*encoded, tiled=True)
 
 
@@ -750,7 +741,7 @@ def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret, *, gate
     if grouped.tiled:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
-        rows = _gated_transpose(gated, x.dtype, _blockwise_mx_codes)
+        rows = _gated_transpose(gated, x.dtype, scale_group_blocks=4)
         if rows is None:
             rows = as_mx(*rows_quantized(x.T), tiled=True)
         d_w = grouped(rows, as_mx(dy_t, dy_t_scales, tiled=True))
@@ -787,7 +778,7 @@ def _blockwise_gated_value(rows, rows_scales, w_ins, w_down, group_blocks, activ
                        dtypes=(out_dtype,), mx_op=BLOCKWISE_MX)
     if plan.tiled:
         mapped = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=True, kept=kept,
-                                   codec=_blockwise_mx_codes)
+                                   scale_group_blocks=4)
         if mapped is not None:
             hidden, scale, *saved = mapped
             weights, factors = blocks_quantized(down, k_major=True)
@@ -972,7 +963,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     from dew.nn.kernels.templates.gemm import pulled
 
     gradients = pulled.launched(activation, out_dtype, d_activated, products[0], products[1:], None,
-                                interpret_on_cpu=interpret, packed=together) if len(products) > 1 else None
+                                packed=together) if len(products) > 1 else None
     if joined is not None:
         dy = jnp.concatenate(pull(d_activated), axis=-1) if gradients is None else gradients[0]
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret,

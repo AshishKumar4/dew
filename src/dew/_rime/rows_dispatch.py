@@ -55,10 +55,15 @@ class OperandDtypes(TypedDict, total=False):
 
 
 class CollapsedNormAttrs(TypedDict):
+    """The `mhc_collapsed_norm` attributes of one direction: an activation's program after the norm forward,
+    its slope's reverse (`epilogue_hook`)."""
     streams: int
     has_weight: bool
     weight_offset: bool
     after_cast: bool
+    weight_first: bool
+    inverse_rounded: bool
+    epilogue_hook: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -131,7 +136,7 @@ class RowNormDesc:
             tags["branch_dtype"] = self.branch_dtype
         return tags
 
-    def collapsed_attrs(self) -> CollapsedNormAttrs:
+    def collapsed_attrs(self, *, backward: bool) -> CollapsedNormAttrs:
         """Exact `mhc_collapsed_norm` attributes shared by native planner admission and emission."""
         assert self.collapsed_streams is not None
         return {
@@ -139,6 +144,9 @@ class RowNormDesc:
             "has_weight": self.has_weight,
             "weight_offset": self.weight_offset,
             "after_cast": self.after_cast,
+            "weight_first": self.weight_first,
+            "inverse_rounded": self.inverse_rounded,
+            "epilogue_hook": None if self.epilogue is None else self.epilogue[int(backward)],
         }
 
 
@@ -261,18 +269,13 @@ def row_norm_planned(sm: str, desc: RowNormDesc) -> bool:
 
 @functools.lru_cache(maxsize=512)
 def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
-    """Whether Rime's native `mhc_collapsed_norm` planner admits both forward and backward for `desc`."""
-    if (desc.collapsed_streams is None or desc.weight_first or desc.inverse_rounded
-            or desc.gate_form != "none" or desc.operand_dtypes() or desc.epilogue is not None
-            or desc.has_total):
-        return False
-    attrs = desc.collapsed_attrs()
-    return (
-        accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
-                 backward=False, **attrs)
-        and accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
-                     backward=True, has_read_cotangent=True, **attrs)
-    )
+    """Whether Rime's native `mhc_collapsed_norm` planner admits both forward and backward for `desc`: its
+    output's and weight's dtypes and an activation after it among what it reads (row 20144)."""
+    return all(
+        accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype, backward=backward,
+                has_read_cotangent=backward, out_dtype=desc.out_dtype, weight_dtype=desc.weight_dtype,
+                **desc.collapsed_attrs(backward=backward))
+        for backward in (False, True))
 
 
 @functools.lru_cache(maxsize=256)
@@ -727,8 +730,8 @@ def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     extra = () if w_io is None else (w_io,)
     accurate = generation.numerics().forms == "accurate"
     y, read, msq = composites.mhc_collapsed_norm(
-        x_2d, pre_2d, *extra, backward=False, eps=norm.epsilon, accurate=accurate,
-        **desc.collapsed_attrs())
+        x_2d, pre_2d, *extra, backward=False, out_dtype=norm.dtype, eps=norm.epsilon, accurate=accurate,
+        **desc.collapsed_attrs(backward=False))
     return (read.reshape(shape), y.reshape(shape)), msq
 
 
@@ -737,7 +740,7 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
                        norm: _NormSpec) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Run collapsed hyper-connection read + RMSNorm backward via `rime.mhc_collapsed_norm`."""
     _, rows, width, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
-    extra: list[jax.Array] = [dy.reshape(rows, width), mean_square.astype(jnp.float32)]
+    extra: list[jax.Array] = [dy.reshape(rows, width).astype(norm.dtype), mean_square.astype(jnp.float32)]
     if w_io is not None:
         extra.append(w_io)
     if dread is not None:
@@ -745,7 +748,7 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     accurate = generation.numerics().forms == "accurate"
     bwd_out = composites.mhc_collapsed_norm(
         x_2d, pre_2d, *extra, backward=True, has_read_cotangent=dread is not None,
-        accurate=accurate, **desc.collapsed_attrs())
+        eps=norm.epsilon, accurate=accurate, **desc.collapsed_attrs(backward=True))
     dstreams = bwd_out[0].reshape(streams.shape)
     dpre = bwd_out[1].reshape(pre.shape)
     dscale = None if scale is None else jnp.sum(bwd_out[2].reshape(-1, *scale.shape), axis=0)

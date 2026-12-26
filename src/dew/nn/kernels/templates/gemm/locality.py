@@ -76,7 +76,7 @@ def reads_position(body: core.Jaxpr) -> bool:
 def restored(tile, axes: tuple, rows: int, columns: int):
     """A side tile as its hook's whole program takes it: the singleton dimensions the launch squeezed
     (`axes`' None) given back, each real one its fragment's `rows` or `columns`; a tile the launch kept them
-    in (a rows launch's value a row, `rows.Scalars`) as it is."""
+    in (a value a row) as it is."""
     if None not in axes or jnp.ndim(tile) == len(axes):
         return tile
     shape = tuple(1 if a is None else (rows, columns)[a] for a in axes)

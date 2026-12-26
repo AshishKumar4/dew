@@ -75,7 +75,6 @@ _log = logging.getLogger(__name__)
 programs.register_call(marked_call_p)
 
 __all__ = [
-    "LogicalShape",
     "Realization",
     "Reverse",
     "Statement",
@@ -1906,30 +1905,6 @@ class Tiling(Protocol):
     def evaluate(self, function: Callable, *tiles): ...
 
     def doubled(self) -> Tiling: ...
-
-
-@dataclasses.dataclass(frozen=True)
-class LogicalShape:
-    """Operands that share one logical `shape`, each tile any shape (`programs.on_tile`: a parameter
-    stating the logical shape the tile's): a row kernel's epilogue on a tile of a row's columns. Traced at
-    operands of that shape in the tiles' dtypes, once a function and dtypes."""
-
-    shape: tuple[int, ...]
-
-    def evaluate(self, function: Callable, *tiles):
-        program, shapes = _traced_at(function, self.shape, tuple(jnp.dtype(tile.dtype) for tile in tiles))
-        made = programs.on_tile(program, program.consts, self.shape, tiles[0].shape, *tiles)
-        return jax.tree.unflatten(jax.tree.structure(shapes), made)
-
-    def doubled(self) -> LogicalShape:
-        return self
-
-
-@functools.lru_cache(maxsize=256)
-def _traced_at(function: Callable, shape: tuple[int, ...], dtypes: tuple[np.dtype, ...]):
-    """`function`'s program and output types at operands of `shape` (`LogicalShape`'s) in `dtypes`."""
-    operands = (jax.ShapeDtypeStruct(shape, dtype) for dtype in dtypes)
-    return jax.make_jaxpr(function, return_shape=True)(*operands)
 
 
 @functools.lru_cache(maxsize=256)

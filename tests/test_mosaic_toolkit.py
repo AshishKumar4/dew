@@ -4,6 +4,7 @@ is coverage, not proof (its waits are no-ops); each kernel also lowers here and 
 import contextlib
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -2192,3 +2193,23 @@ def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_
                      if equation.primitive in programs.NATIVE_KERNELS)
         (role,) = emission.emitted_of(launch, cost.Stated(steps=1, tiles=tiles)).roles
     assert role.tiled.device_bytes == 128 * 4, role.tiled
+
+
+def test_a_mosaic_grid_folded_past_z_is_ordered_within_cudas_grid():
+    """A packed recurrence walk's grid (16,392 sequences, 8 heads, 64 blocks and 64 key blocks): Mosaic GPU
+    folds all but its last two axes into z, 131,136 blocks as laid, past CUDA's 65,535, though no axis alone
+    passes it. Ordered, each axis keeps its name and its extent, and the order's folded z, its y and its x
+    fit CUDA's grid; refused as laid before."""
+    grid, names = (16_392, 8, 64, 64), ("sequences", "heads", "blocks", "key_blocks")
+    ordered, named = launches.launch_order(grid, names)
+    assert dict(zip(named, ordered, strict=True)) == dict(zip(names, grid, strict=True))
+    *folded, y, x = ordered
+    assert (math.prod(folded) <= launches.CUDA_GRID[2] and y <= launches.CUDA_GRID[1]
+            and x <= launches.CUDA_GRID[0]), ordered
+
+
+def test_a_mosaic_grid_no_order_launches_within_cudas_grid_is_refused():
+    """A Mosaic GPU grid of two axes past 65,535 blocks, which no order of its axes launches within CUDA's
+    grid (one axis alone past y's and z's bound): refused as it is laid, never launched."""
+    with pytest.raises(ValueError):
+        launches.launch_order((70_000, 70_000), ("tokens", "experts"))

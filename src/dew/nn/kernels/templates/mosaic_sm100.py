@@ -484,7 +484,8 @@ def _placed(placed: jax.sharding.NamedSharding | None, *partitions) -> jax.shard
 def scale_tile_place(row, scale, scales: int):
     """Where row `row`'s scale `scale` (ints or index arrays, broadcast together) of rows of `scales` scales
     each lies in their tiles (`scales_tiled`) read as rows of a tile's lane width, `[rows // 128 * scales //
-    4 * 32, 16]`: its row and its column there, as a launch stores them (`rows.map_blocks`' `tiled`)."""
+    4 * 32, 16]`: its row and its column there, as a launch stores them (`rime.block_quantize`'s
+    `tiled_scales`)."""
     lanes = SCALE_TILE[0]
     tile = row // SCALE_ROWS * (scales // SCALES_A_ROW) + scale // SCALES_A_ROW
     return (tile * lanes + row % lanes,

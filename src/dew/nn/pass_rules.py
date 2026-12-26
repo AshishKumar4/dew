@@ -1300,8 +1300,7 @@ def read_modules(model, reads: ResidualReads, num_layers: int, features: int, no
     def site(layer: int, name: str, *, mid: bool = False):
         starts = tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer, mid=mid))
         return DepthAttention(emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows,
-                              active_rows=reads.read_at.active_rows, name=name,
-                              adapter_rank=reads.adapter_rank, anchored=starts,
+                              name=name, adapter_rank=reads.adapter_rank, anchored=starts,
                               scaled=reads.scaled, identity_keys=reads.identity_keys,
                               mixture=not reads.anchored)
 

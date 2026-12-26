@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import on_the_host
+from generation_support import on_the_host, rime_routes
 from jax.sharding import Mesh
 from native_certificates import native_dot_ends
 
@@ -305,20 +305,20 @@ def _combined_loss(order, table, cotangent, sizes: tuple = COMBINED_SIZES):
 def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch_as_xla_does():
     """Row 16796: a mixture's down projection of a gated product its prologue (`activations.gated_hook`, the
     up its side), its rows weighed and summed into their tokens (`combined.Combined`, whose reverse pulls the
-    prologue back apart, `gemm._prologue_cotangents`), differentiated: the prologue's pullback on the rows'
-    launch (`pulled.PULLED`, the fused epilogue's arithmetic, `hooks.PulledPrologue`) gives every gradient
+    prologue back apart, `gemm._prologue_cotangents`), differentiated: the prologue's pullback on Rime's row
+    map (`pulled.PULLED`, the fused epilogue's arithmetic, `hooks.PulledPrologue`) gives every gradient
     bitwise as XLA's fusion of the same VJP does, the gate's, the up's, the matrices' and the weights'."""
     order, table, gate, up, down, weights, cotangent = _combined_down(16796)
     loss = _combined_loss(order, table, cotangent)
 
     found = {}
-    for named in ("pallas", "xla"):
-        with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback=named), \
+    for named in ("rime", "xla"):
+        with rime_routes("sm90"), generation.chosen(prologue_pullback=named), \
                 generation.routes() as routes:
             found[named] = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
         taken = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
         assert taken == [named], taken
-    for ours, theirs in zip(found["pallas"], found["xla"], strict=True):
+    for ours, theirs in zip(found["rime"], found["xla"], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
 
 
@@ -332,7 +332,7 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
     products at bf16 compute, summed into their tokens (`combined.Combined`): its pullback's selector reads
     each operand's storage dtype (`pulled.PulledCase.dtypes`), where promoting an 8-bit row beside a bf16
     cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
-    alike; a call naming the rows' launch, which reads no 8-bit rows, is refused, not handed to XLA (row
+    alike; a call naming Rime's row map, which reads no 8-bit rows, is refused, not handed to XLA (row
     17309)."""
     from dew.nn.kernels.combined import Combined
     from dew.nn.kernels.selection import KernelRefused
@@ -357,14 +357,14 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
 
     found = {}
     for named in (None, "xla"):
-        with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback=named), \
+        with rime_routes("sm90"), generation.chosen(prologue_pullback=named), \
                 generation.routes() as routes:
             found[named] = jax.grad(loss, argnums=(0, 1, 2))(rows, down, weights)
         taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
         assert taken <= {"xla"}, taken
     for ours, theirs in zip(found[None], found["xla"], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
-    with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback="pallas"), \
+    with rime_routes("sm90"), generation.chosen(prologue_pullback="rime"), \
             pytest.raises(KernelRefused):
         jax.grad(loss, argnums=(0, 1, 2))(rows, down, weights)
 
@@ -372,9 +372,9 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
 def test_a_dense_products_prologue_reading_other_rows_pulls_back_whole():
     """Row 17305: a dense product on a B200 (interpreted) whose prologue centres its operand across the rows,
     its operand preformed (`gemm`'s `applied`, so no tile of the product ran the prologue), differentiated:
-    its pullback reads every row's entries, which no tile of the rows' launch holds (its whole program
-    restricts to no entry, `locality.RowProgram.cell`), so XLA's pullback runs it (a row a program gave
-    zeros), every gradient as a call naming XLA's has it, and a call naming the rows' launch is refused."""
+    its pullback reads every row's entries, which no element program states (`hooks.Untranslatable`), so
+    XLA's pullback runs it, every gradient as a call naming XLA's has it, and a call naming Rime's row map is
+    refused."""
     from dew.nn.kernels.selection import KernelRefused
 
     draw = np.random.default_rng(17305)
@@ -392,7 +392,7 @@ def test_a_dense_products_prologue_reading_other_rows_pulls_back_whole():
 
     found = {}
     for named in (None, "xla"):
-        with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback=named), \
+        with rime_routes("sm100"), generation.chosen(prologue_pullback=named), \
                 generation.routes() as routes:
             found[named] = jax.grad(loss, argnums=(0, 1))(x, w)
         taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
@@ -400,18 +400,17 @@ def test_a_dense_products_prologue_reading_other_rows_pulls_back_whole():
     assert float(jnp.max(jnp.abs(found["xla"][0].astype(jnp.float32)))) > 0
     for ours, theirs in zip(found[None], found["xla"], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
-    with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback="pallas"), \
+    with rime_routes("sm100"), generation.chosen(prologue_pullback="rime"), \
             pytest.raises(KernelRefused):
         jax.grad(loss, argnums=(0, 1))(x, w)
 
 
 def test_a_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_its_whole_vjp():
-    """Row 16796: the rows' launch (`pulled.launched`, the pullback a down projection's input gradient runs
-    apart, or a named CUTLASS product's, whose launch takes no epilogue) of a prologue scaling its operand by
-    its row count, a constant of the whole operand's shape, on a B200 (interpreted): it runs the pullback's
-    whole program restricted to each tile (`locality.RowProgram`), so each gradient divides by the call's
-    256 rows, bitwise the whole VJP's, where a pullback traced again at a tile's rows divided by the
-    tile's."""
+    """Row 16796: Rime's row map (`pulled.launched`, the pullback a down projection's input gradient runs
+    apart) of a prologue scaling its operand by its row count, a constant of the whole operand's shape, on a
+    B200 (interpreted): its element program is traced at the call's operands (`pulled.plan`), so each
+    gradient divides by the call's 256 rows, bitwise the whole VJP's, where a pullback traced at a tile's
+    rows divided by the tile's."""
     from dew.nn.kernels.templates.gemm import pulled
 
     draw = np.random.default_rng(16796)
@@ -420,10 +419,10 @@ def test_a_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_its_whole_
     def averaged(rows):
         return (rows.astype(jnp.float32) / rows.shape[0]).astype(rows.dtype)
 
-    with generation.assumed("sm100", interpreted=True), generation.routes() as routes:
+    with rime_routes("sm100"), generation.routes() as routes:
         found = jax.jit(lambda d, x: pulled.launched(averaged, jnp.bfloat16, d, x, (), None))(d, x)
     taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
-    assert taken == {"pallas"} and found is not None, taken
+    assert taken == {"rime"} and found is not None, taken
     (expected,) = jax.vjp(averaged, x)[1](d)
     np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
 
@@ -446,7 +445,7 @@ def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
         return gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
                          scatter=Combined(order, table, weights, scales))
 
-    with generation.assumed("sm90", interpreted=True):
+    with rime_routes("sm90"):
         with generation.chosen(prologue_pullback="xla"):
             _, pull = jax.vjp(projected, gate, up)
         with generation.routes() as routes:
@@ -458,12 +457,12 @@ def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("axes", ["explicit", "explicit-beside-auto", "auto"])
 def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_its_own(axes):
-    """Rows 16796 and 17491: the prologue pullback's rows launch (`pulled.launched`) on devices whose axes
+    """Rows 16796 and 17491: the prologue pullback's row map (`pulled.launched`) on devices whose axes
     split its operands' rows: an Explicit axis, alone or beside an Auto one, or the public default's Auto
     data axis alone, the rows laid as a call's rows lie (`sharding.rows_on_mesh`: their type's Explicit
     axes and the Auto ones the residual stream's layout lays rows by, `DEFAULT_RULES`): each shard pulls
     back its own rows (`sharding.manual_map`, the grouped row mask split along the rows alone), the route
-    the rows launch, every cotangent bitwise one device's and typed as its operand is; operands an Explicit
+    Rime's row map, every cotangent bitwise one device's and typed as its operand is; operands an Explicit
     type places apart (the cotangent split, the rows whole) leave the pullback to XLA (None)."""
     from flax import linen as nn
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
@@ -484,7 +483,7 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
                   "explicit-beside-auto": (Mesh(devices.reshape(2, 2), ("fsdp", "data"),
                                                 axis_types=(AxisType.Explicit, AxisType.Auto)), "fsdp"),
                   "auto": (Mesh(devices[:2], ("data",), axis_types=(AxisType.Auto,)), "data")}[axes]
-    with generation.assumed("sm90", interpreted=True):
+    with rime_routes("sm90"):
         alone = jax.jit(pulled_back)(d, gate, up)
         rows = NamedSharding(mesh, PartitionSpec(axis, None))
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.routes() as routes:
@@ -492,7 +491,7 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
             together = jax.jit(pulled_back)(*split)
             apart = None if axes == "auto" else jax.eval_shape(pulled_back, split[0], gate, up)
     taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
-    assert apart is None and "pallas" in taken, (apart, taken)
+    assert apart is None and "rime" in taken, (apart, taken)
     for got, want in zip(together, alone, strict=True):
         assert jax.typeof(got).sharding.spec == jax.typeof(split[1]).sharding.spec, jax.typeof(got)
         np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
@@ -502,14 +501,12 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
 def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_whole_vjps():
     """Row 16796: a prologue scaling its operand by its mesh's fsdp extent (`jax.sharding.get_abstract_mesh`),
     one branching on its rows' own Explicit split (their type's), and one branching on the axes a checked
-    map's body varies its rows over (their manual axis type), pulled back on the rows' launch
-    (`pulled.launched`) over two Explicit fsdp devices splitting its rows, the last within the map: its whole
-    program traced in its caller's mesh on the operands' own abstract values (`RowProgram.placed`,
-    `forms.typed`), the payload-preserving placements alone set aside for its tiles (`locality._preserves`),
-    so each gradient is the whole VJP's, where a program traced on no mesh scaled by one and one on unplaced
-    operands took the other branch; within the map, the launch's program read its rows varying, where one
-    traced on invariant operands read them not. That one is traced alone: an interpreted launch within a
-    checked map runs none (the interpreter's bounded loads pad a varying block with an invariant zero)."""
+    map's body varies its rows over (their manual axis type), pulled back on Rime's row map
+    (`pulled.launched`) over two Explicit fsdp devices splitting its rows, the last within the map: its
+    element program traced in its caller's mesh on the operands' own abstract values (`pulled.plan`,
+    `forms.typed`), so each gradient is the whole VJP's, where a program traced on no mesh scaled by one and
+    one on unplaced operands took the other branch; within the map, the launch's program read its rows
+    varying, where one traced on invariant operands read them not. That one is traced alone."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.templates.gemm import pulled
@@ -537,7 +534,7 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
         return pulled.launched(varied, jnp.bfloat16, d, x, (), None)
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
-    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh), generation.routes() as routes:
+    with rime_routes("sm90"), jax.set_mesh(mesh), generation.routes() as routes:
         rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
         x, d = (jax.device_put(each, rows) for each in (x, d))
         pulls = [(jax.jit(lambda d, x, fn=fn: pulled.launched(fn, jnp.bfloat16, d, x, (), None))(d, x),
@@ -549,7 +546,7 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
     pullback = generation.Choice.PROLOGUE_PULLBACK
     taken, mapped_taken = ({each.kernel for each in seen if each.choice is pullback}
                            for seen in (routes, within))
-    assert taken == mapped_taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
+    assert taken == mapped_taken == {"rime"} and all(found is not None for found, _ in pulls), taken
     assert read and all(read), read
     for found, expected in pulls:
         np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))

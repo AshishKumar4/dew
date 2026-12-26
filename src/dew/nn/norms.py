@@ -246,13 +246,13 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
         return read, _xla_rms_normalized(read, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                          fp32_statistics, activation, weight_first)
 
-    if chosen in ('rime', 'pallas'):
+    if chosen == 'rime':
         # The launch reads a weight a stream a token, as its rows lie; weights shared by every token broadcast
         # over them, as `collapse_by` reads them.
         each = jnp.broadcast_to(pre, streams.shape[:-1])
         return norm_swiglu.collapsed_rms_norm(streams, each, scale, epsilon, dtype, scale_offset,
                                               scale_after_cast, portable, axes=axes,
-                                              weight_first=weight_first, epilogue=activation, kernel=chosen)
+                                              weight_first=weight_first, epilogue=activation)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(streams, pre, scale)

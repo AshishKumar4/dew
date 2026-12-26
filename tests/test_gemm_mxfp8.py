@@ -13,7 +13,12 @@ import pytest
 from blockwise_matrix import step_operands
 from generation_support import INTERPRETS
 from low_precision_support import split_and_alone
-from reference_error import assert_as_exact, assert_fp32_reduction_bound, with_gradients
+from reference_error import (
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    assert_within_roundings,
+    with_gradients,
+)
 
 import dew
 from dew.nn.kernels import formats, gemm, generation, projections
@@ -51,10 +56,10 @@ def test_recipe_projections_consume_partial_rows_before_padding_and_quantization
 
 def test_a_cotangent_both_gradients_read_is_coded_by_one_launch_reading_it_once():
     """A source two products read in both orientations (an MX projection's cotangent: its input gradient's
-    rows and its kernel gradient's transposed) is coded by one launch reading it once
-    (`MxFp8.quantized_both`, `rows.map_blocks`' orientations), bitwise each orientation's own quantization,
-    its scales tiled or not in each, its rows past a live bound read as zeros in both; and a B200's MX step
-    reads its cotangent in that one launch, where each orientation's launch read it apart."""
+    rows and its kernel gradient's transposed) is coded by one launch reading it once (`MxFp8.quantized_both`,
+    `rime.block_quantize`'s dual orientation), bitwise each orientation's own quantization, its scales tiled
+    or not in each, its rows past a live bound read as zeros in both; and a B200's MX step reads its cotangent
+    in that one launch, where each orientation's launch read it apart."""
     from dew.nn.kernels import lowered as lowered_ops
 
     rng = np.random.default_rng(19001)
@@ -289,13 +294,13 @@ def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_round
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     assert read[2].dtype == jnp.float32 and not np.array_equal(np.asarray(read[1]), np.asarray(unrounded[1]))
     for transpose in (False, True):
-        launched = mx_quantize.launch(w, transpose=transpose, interpret=True, rounded_to=jnp.bfloat16)
-        rounded = mx_quantize.launch(rounded_operand(w, jnp.bfloat16), transpose=transpose, interpret=True)
+        launched = mx_quantize.launch(w, transpose=transpose, rounded_to=jnp.bfloat16)
+        rounded = mx_quantize.launch(rounded_operand(w, jnp.bfloat16), transpose=transpose)
         for got, want in zip(launched, rounded, strict=True):
             np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
-    with generation.assumed("sm100"), generation.chosen(mx_quantize="pallas"):
+    with generation.assumed("sm100"), generation.chosen(mx_quantize="rime"):
         program = jax.make_jaxpr(functools.partial(step, jnp.bfloat16, rounded=False))()
-    converts = [eqn for eqn in programs.equations(program.jaxpr)
+    converts = [eqn for eqn in run_equations(program.jaxpr)
                 if eqn.primitive is jax.lax.convert_element_type_p]
     narrowed = [eqn for eqn in converts if programs.shape_of(eqn.invars[0]) == w.shape
                 and jnp.dtype(eqn.params["new_dtype"]) == jnp.dtype(jnp.bfloat16)]
@@ -333,9 +338,9 @@ def test_a_mapped_mxfp8_recipe_rounds_each_master_bank_as_each_devices_quantize_
         cotangent = jax.ShapeDtypeStruct((512, width), jnp.bfloat16, sharding=split)
         with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm100"),
               generation.run_precision(MXFP8), projection_role("experts"),
-              generation.chosen(mx_quantize="pallas")):
+              generation.chosen(mx_quantize="rime")):
             program = jax.jit(with_gradients(form)).trace(rows, *masters, cotangent).jaxpr
-        equations = list(programs.equations(program.jaxpr))
+        equations = list(run_equations(program.jaxpr))
         assert any(eqn.primitive.name == "shard_map" for eqn in equations), form
         narrowed = [eqn for eqn in equations if eqn.primitive is jax.lax.convert_element_type_p
                     and programs.shape_of(eqn.invars[0]) in banks.values()
@@ -413,7 +418,7 @@ def test_a_block_scaled_projection_runs_rime_unnamed_on_a_blackwell():
                 *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         chosen = {(route.choice, route.kernel) for route in routes if route.choice in (
             gemm.MXFP8.choice, generation.Choice.GROUPED_MATMUL, generation.Choice.MX_QUANTIZE)}
-        expected = {(gemm.MXFP8.choice, "rime"), (generation.Choice.MX_QUANTIZE, "pallas")}
+        expected = {(gemm.MXFP8.choice, "rime"), (generation.Choice.MX_QUANTIZE, "rime")}
         assert chosen == expected, (gpu, routes)
 
 
@@ -465,12 +470,12 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
 
 @INTERPRETS
 def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
-    """A block-scaled quantization's `tiled` (`MxFp8.tiled`): each quantize launch (interpreted) stores its
-    scales in Blackwell's block-scale tiles (`rows.map_blocks`' `tiled`), bitwise `mosaic_sm100.scales_tiled`
-    of its scales in rows, either orientation, a matrix's leading axis too, which `scales_untiled` undoes; a
-    partial tile is refused. The template's forward (interpreted) and XLA's read tiled operands to the sums of
-    untiled ones; and a B200's MX step, lowered, transposes no scales, its quantizations writing the tiles
-    its three products read (the XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
+    """A block-scaled quantization's `tiled` (`MxFp8.tiled`): each quantize launch (`rime.block_quantize`'s
+    meaning) stores its scales in Blackwell's block-scale tiles, bitwise `mosaic_sm100.scales_tiled` of its
+    scales in rows, either orientation, a matrix's leading axis too, which `scales_untiled` undoes. The
+    template's forward (interpreted) and XLA's read tiled operands to the sums of untiled ones; and a B200's
+    MX step, lowered, transposes no scales, its quantizations writing the tiles its three products read (the
+    XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
     from dew.nn.kernels import bits, mx_quantize, nvfp4_quantize
     from dew.nn.kernels.templates import mosaic_sm100
 
@@ -480,14 +485,12 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     launches = ((functools.partial(mx_quantize.launch, x), 32),
                 (functools.partial(nvfp4_quantize.launch, x, bits.nvfp4_given_scale(jnp.float32(2.0))), 16))
     for (launch, block), transpose in itertools.product(launches, (False, True)):
-        codes, scales = launch(transpose=transpose, interpret=True)
-        tiled_codes, tiles = launch(transpose=transpose, interpret=True, tiled=True)
+        codes, scales = launch(transpose=transpose)
+        tiled_codes, tiles = launch(transpose=transpose, tiled=True)
         assert tiles.shape == (2, 2, 256 // block // 4, 32, 16), tiles.shape
         for got, want in ((tiled_codes, codes), (tiles, mosaic_sm100.scales_tiled(scales)),
                           (mosaic_sm100.scales_untiled(tiles), scales)):
             np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
-    with pytest.raises(ValueError):
-        mx_quantize.launch(x[:, :96], transpose=False, interpret=True, tiled=True)
 
     blocks = jnp.asarray([1, 2], jnp.int32)
     rows = jnp.asarray(rng.standard_normal((384, 256)), jnp.bfloat16)
@@ -516,72 +519,66 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
 
 @INTERPRETS
 def test_a_joined_products_gated_activation_quantizes_in_one_launch():
-    """`rows.map_blocks`' `parts` (interpreted): a joined product's column ranges read by one launch, its
-    transform given each part's tile, codes and scales bitwise a one-part map's of their combination, either
-    orientation, a matrix's leading axis and a ragged live bound too, refused decoded.
-    `mx_quantize.gated_launch`: a gated MLP's hidden activation of the joined product's halves, in the
-    compute dtype, quantized in that one launch (codes and scales, or tiles, bitwise the quantize launch's of
-    the activation XLA forms); `MxFp8.gated`'s XLA route forms it alike, its halves taken in the compute
-    dtype first (an fp32 activation of bf16 halves). `kept` (row 17029): the values a map codes stored too, in
-    the source's layout, either orientation, zero past the live bound, its codes and scales unmoved; the
-    gated launch's and the XLA route's activation itself."""
+    """`mx_quantize.gated_launch` (`rime.block_quantize`'s meaning, its prologue the activation's element
+    program over the joined product's halves): a gated MLP's hidden activation in the compute dtype, each
+    operation rounded where its jaxpr rounds it (within those roundings of its float64 value), quantized in
+    one launch (codes and scales, or tiles, bitwise the quantize launch's of that activation), four blocks a
+    scale where the blockwise recipe asks (`scale_group_blocks`, its own codes' bitwise); `MxFp8.gated`'s XLA
+    route forms it alike, its halves taken in the compute dtype first (an fp32 activation of bf16 halves).
+    `kept` (row 17029): the activation itself stored too, its codes and scales unmoved."""
+    from dew._rime import hooks
     from dew.nn.kernels import mx_quantize
-    from dew.nn.kernels.templates import mosaic_sm100, rows
+    from dew.nn.kernels.templates import mosaic_sm100
 
     rng = np.random.default_rng(17011)
     joined = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-6, 6, (2, 256, 1)))
     joined = jnp.asarray(joined, jnp.float32)
-    gate, up = joined[..., :128], joined[..., 128:]
-    for transpose in (False, True):
-        mapped = functools.partial(rows.map_blocks, block=32, name="parts", transpose=transpose,
-                                   interpret=True, code_dtype=jnp.float8_e4m3fn, live=jnp.int32(200))
-        got = mapped(joined, lambda gate, up: mx_quantize._coded(gate * up), parts=2)
-        for got_each, want_each in zip(got, mapped(gate * up, mx_quantize._coded), strict=True):
-            np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
-                                          np.asarray(want_each).view(np.uint8))
-        *coded, kept = mapped(joined, lambda gate, up: (*mx_quantize._coded(gate * up), gate * up), parts=2,
-                              kept=jnp.float32)
-        for got_each, want_each in zip(coded, got, strict=True):
-            np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
-                                          np.asarray(want_each).view(np.uint8))
-        live = (jnp.arange(256) < 200)[:, None]
-        np.testing.assert_array_equal(np.asarray(kept), np.asarray(jnp.where(live, gate * up, 0)))
-    with pytest.raises(ValueError):
-        rows.map_blocks(joined, lambda gate, up: gate * up, block=32, name="parts", transpose=False,
-                        interpret=True, code_dtype=jnp.float32, decoded=True, parts=2)
 
     def activation(gate, up):
         return jax.nn.silu(gate) * up
 
     joined = joined.astype(jnp.bfloat16)
-    hidden = activation(joined[..., :128], joined[..., 128:]).astype(jnp.bfloat16)
-    launched = {tiled: mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
-                                                tiled=tiled) for tiled in (False, True)}
+    halves = [each.astype(jnp.float32) for each in jnp.split(joined, 2, axis=-1)]
+    (formed,) = hooks.apply(mx_quantize.gated_program(activation, jnp.bfloat16), halves, (),
+                            rows=jnp.arange(256, dtype=jnp.int32)[:, None],
+                            cols=jnp.arange(128, dtype=jnp.int32)[None, :])
+    hidden = formed.astype(jnp.bfloat16)
+    gate, up = (np.asarray(each, np.float64) for each in halves)
+    # Three bf16 roundings (the logistic's, the silu's, the product's), held where each value the chain
+    # rounds is a normal: a subnormal one flushes to zero, an absolute error no count of roundings bounds.
+    logistic = 1 / (1 + np.exp(-gate))
+    silu = gate * logistic
+    truth = silu * up
+    normal = np.all([np.abs(each) >= float(jnp.finfo(jnp.bfloat16).tiny) for each in (logistic, silu, truth)],
+                    axis=0)
+    assert_within_roundings(np.asarray(hidden, np.float64)[normal], truth[normal], roundings=3,
+                            dtype=jnp.bfloat16)
+    launched = {tiled: mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, tiled=tiled)
+                for tiled in (False, True)}
     for tiled, (codes, scales) in launched.items():
-        for got_each, want_each in zip((codes, scales), mx_quantize.launch(
-                hidden, transpose=False, interpret=True, tiled=tiled), strict=True):
+        want = mx_quantize.launch(hidden, transpose=False, tiled=tiled)
+        for got_each, want_each in zip((codes, scales), want, strict=True):
             np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                           np.asarray(want_each).view(np.uint8))
     np.testing.assert_array_equal(np.asarray(launched[True][1]).view(np.uint8),
                                   np.asarray(mosaic_sm100.scales_tiled(launched[False][1])).view(np.uint8))
-    kept = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True, kept=True)
+    kept = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, kept=True)
     for got_each, want_each in zip(kept, (*launched[False], hidden), strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
     for transpose in (False, True):
         source = hidden.swapaxes(-1, -2) if transpose else hidden
-        for codec, coded in ((projections._blockwise_mx_codes,
-                              projections.as_mx(*projections.rows_quantized(source), tiled=True)),
-                             (None, formats.MxFp8.quantized(source, tiled=True))):
-            fused = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
-                                             tiled=True, kept=True, codec=codec, transpose=transpose)
+        for grouped, coded in ((4, projections.as_mx(*projections.rows_quantized(source), tiled=True)),
+                               (1, formats.MxFp8.quantized(source, tiled=True))):
+            fused = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, tiled=True,
+                                             kept=True, scale_group_blocks=grouped, transpose=transpose)
             for mine, theirs in zip(fused, (coded.codes, coded.scales, hidden), strict=True):
                 np.testing.assert_array_equal(np.asarray(mine).view(np.uint8),
                                               np.asarray(theirs).view(np.uint8))
     # An fp32 activation of bf16 halves: each route multiplies the halves in fp32.
     exact = 1.015625 + rng.integers(0, 4, joined.shape) / 64
     joined = jnp.asarray(exact, jnp.bfloat16)
-    want = mx_quantize.gated_launch(joined, jnp.multiply, out_dtype=jnp.float32, interpret=True, kept=True)
+    want = mx_quantize.gated_launch(joined, jnp.multiply, out_dtype=jnp.float32, kept=True)
     with generation.chosen(mx_quantize="xla"):
         got, hidden = formats.MxFp8.gated(joined, jnp.multiply, out_dtype=jnp.float32, kept=True)
     for got_each, want_each in zip((got.codes, got.scales, hidden), want, strict=True):
@@ -768,7 +765,8 @@ def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(ti
 
 
 def _wide_concatenations(lowered) -> list:
-    """A lowered program's concatenations of 16-bit or wider floats (each one's operands' shapes and types):
+    """A lowered program's concatenations of 16-bit or wider floats a run makes (`reached_operations`: none of
+    a Rime launch's decomposition, which its launch runs in place of; each one's operands' shapes and types):
     values copied whole to be joined, where only their codes need be."""
     from dew.nn.kernels import lowered as lowered_ops
 
@@ -777,7 +775,7 @@ def _wide_concatenations(lowered) -> list:
         return (joined if operation.name == "stablehlo.concatenate"
                 and any(dtype in ("bf16", "f16", "f32") for _, dtype in joined) else None)
 
-    return lowered_ops.read_operations(lowered, wide)
+    return lowered_ops.reached_operations(lowered, wide)
 
 
 @pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
@@ -825,14 +823,11 @@ def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agre
 @pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch(preset):
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
-    quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
+    quantize launch's (`gated_quantizations`), no scale transposed apart, as the down product reads them, and
     its gate and up banks joined as their codes alone (`MxFp8.concatenated`), never copied whole."""
-    from jax.extend.mlir import ir
-    from jax.extend.mlir.dialects import stablehlo
-
-    from dew.nn import moe, programs
+    from dew.nn import moe
     from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.kernels.lowered import kernel_call, kernel_launches, read_operations
+    from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.residuals import Residual, recomputing
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
@@ -861,33 +856,22 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     # The down gradient reads codes blocked over tokens. Its quantizer consumes
     # both projections directly, keeping the hidden rows out of global memory.
     transposed = [(call.signature[0][0], call.signature[1][0]) for call, _ in kernel_launches(trained)
-                  if call.name.startswith("mx_gated_quantize")]
-    assert any(dtype == "bf16" and n == 2 * up.shape[-1] and coded == (up.shape[-1], m)
-               for ((m, n), dtype), (coded, _) in transposed)
+                  if call.name == "block_quantize"]
+    assert any(dtype == "bf16" and shape[-1] == 2 * up.shape[-1] and coded == (up.shape[-1], shape[0])
+               for (shape, dtype), (coded, _) in transposed if len(shape) == 2), transposed
 
-    def reused(op):
-        if op.name != "stablehlo.custom_call":
-            return None
-        call = kernel_call(ir.StringAttr(op.attributes["call_target_name"]).value, op)
-        if call is None or not call.name.startswith("prologue_pullback"):
-            return None
-        if "output_operand_aliases" not in op.attributes:
-            return None
-        alias, = ir.ArrayAttr(op.attributes["output_operand_aliases"])
-        index = stablehlo.OutputOperandAlias(alias).operand_index
-        return call.signature[0][index], call.signature[1]
-
-    # The pullback reuses the packed gate and up input, whose last reader it is.
-    (packed, outputs), = read_operations(trained, reused)
-    assert packed[0][-1] == 2 * up.shape[-1] and outputs == (packed,)
+    # The pullback is Rime's one row map, reading the packed gate and up input and writing their cotangents
+    # as one packed output of its type (row 20250: in its place, once Rime's row map aliases its last read).
+    (pulled,) = [call.signature for call, _ in kernel_launches(trained) if call.name == "row_map"]
+    reads, outputs = pulled
+    (packed,) = {each for each in reads if each[0][-1] == 2 * up.shape[-1]}
+    assert outputs == (packed,), pulled
     assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
                    and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
                    for operands in _wide_concatenations(trained))
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["rime"] * 2, routes
-    names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
-             for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
-    assert sum("mx_gated_quantize" in name for name in names) == 1, names
+    assert gated_quantizations(program) == 1, program
 
     if preset == MXFP8:
         assert not _scale_swizzles(lowered)
@@ -972,3 +956,23 @@ def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():
     assert portable
     assert digest == again != wide
 
+
+def run_equations(jaxpr):
+    """`jaxpr`'s equations as XLA runs them: those of every program within it but a launch's body, which XLA
+    sees nothing of (`programs.bodies`: a Rime composite's meaning, a native kernel's)."""
+    from dew.nn import programs
+
+    for eqn in jaxpr.eqns:
+        yield eqn
+        for body in programs.bodies(eqn):
+            yield from run_equations(body)
+
+
+def gated_quantizations(program) -> int:
+    """`program`'s gated quantize launches: Rime's block quantizations reading a prologue's activation of a
+    joined product (`mx_quantize.gated_launch`)."""
+    from dew.nn import programs
+
+    quantizations = (eqn.params for eqn in programs.equations(program.jaxpr)
+                     if eqn.params.get("name") == "rime.block_quantize")
+    return sum(any(key == "prologue" for key, _, _ in params["attributes"]) for params in quantizations)
