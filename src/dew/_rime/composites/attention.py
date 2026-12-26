@@ -59,7 +59,8 @@ def _present(fields: tuple) -> tuple[jax.Array, ...]:
 class Spans(NamedTuple):
     """Which keys each query sees beside the static mask (`rime.attention`'s `spans`): per batch row and
     query, the `runs` intervals `[start, end)` (int32 `[B, Sq]`, or `[B, Sq, runs]`), a key seen in any of
-    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]`), the document id a key has to share;
+    them; with `query_ids` and `key_ids` (int32 `[B, Sq]`, `[B, Skv]` or the blockwise walk's
+    `[B, Hq, Skv]`), the document id a key has to share;
     with `bits` (int32 `[B, ceil(Skv / 32), Sq]`), the packed words whose bit `k % 32` of word `k // 32` a
     key has to have set."""
 
@@ -79,14 +80,18 @@ class Spans(NamedTuple):
 
     def seen(self, key: jax.Array) -> jax.Array:
         """Whether each query sees each of the keys at positions `key` (int32 `[K]`, each within the call's),
-        `[B, Sq, K]`."""
+        `[B, Hq or 1, Sq, K]`."""
         start, end = (bound if bound.ndim == 3 else bound[..., None] for bound in (self.start, self.end))
         seen = jnp.any((key >= start[..., None]) & (key < end[..., None]), axis=-2)
-        if self.query_ids is not None and self.key_ids is not None:
-            seen = seen & (self.query_ids[:, :, None] == jnp.take(self.key_ids, key, axis=1)[:, None, :])
         if self.bits is not None:
             words = jnp.moveaxis(jnp.take(self.bits, key // 32, axis=1), 1, 2)  # [B, Sq, K]
             seen = seen & (((words >> (key % 32)) & 1) != 0)
+        seen = seen[:, None]
+        if self.query_ids is not None and self.key_ids is not None:
+            ids = jnp.take(self.key_ids, key, axis=-1)
+            if ids.ndim == 2:
+                ids = ids[:, None]
+            seen = seen & (self.query_ids[:, None, :, None] == ids[:, :, None, :])
         return seen
 
 
@@ -271,7 +276,7 @@ class _Walk(NamedTuple):
         q_pos = jnp.arange(self.queries.shape[1], dtype=jnp.int32)[None, None, :, None]
         seen = _visible(self.mask, self.window_size, q_pos, key[None, None, None, :])
         if self.spans is not None:
-            seen = seen & self.spans.seen(held)[:, None]
+            seen = seen & self.spans.seen(held)
         real = (key < self.length)[None, None, None, :]
         hidden = jnp.float32(-jnp.inf if self.fill is None else self.fill)
         logits = jnp.where(real, jnp.where(seen, logits, hidden), jnp.float32(-jnp.inf))

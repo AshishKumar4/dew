@@ -338,13 +338,15 @@ def test_splash_compiles_for_a_v5e_with_libtpu():
         query = jax.ShapeDtypeStruct((1, length, 8, 64), jnp.bfloat16)
         columns = jax.ShapeDtypeStruct((1, 8, 1, length), bool)
         assert route(mask=columns) == "tpu"
-        assert route(mask=columns, query_slots=jax.ShapeDtypeStruct(query.shape[:2], jnp.int32)) == "blockwise"
+        slots = jax.ShapeDtypeStruct(query.shape[:2], jnp.int32)
+        assert route(mask=columns, query_slots=slots) == "blockwise"
 
     def call(masked=False):
         def step(query, key, value, valid=None, columns=None):
             def loss(q, k, v):
-                return jnp.sum(scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True,
-                                                            key_valid=valid, mask=columns).astype(jnp.float32))
+                result = scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True,
+                                                      key_valid=valid, mask=columns)
+                return result.astype(jnp.float32).sum()
             return jax.grad(loss, argnums=(0, 1, 2))(query, key, value)
 
         shape = jax.ShapeDtypeStruct((2 if masked else 1, 2048, 4, 128), jnp.float32)

@@ -63,6 +63,7 @@ from .attention_masks import (
 from .attention_parallel import (
     check_rows,
     four_dimensional,
+    key_axes,
     launched,
     on_attention_shards,
     pad_rows,
@@ -641,7 +642,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                       segment_ids=(segment_ids, ("activation_batch", None)), lengths=(lengths, rows),
                       starts=(starts, rows), block_groups=(block_groups, ("activation_batch", None)),
                       image_groups=(image_groups, ("activation_batch", None)),
-                      key_valid=(key_valid, ("activation_batch", None)),
+                      key_valid=(key_valid, key_axes(key_valid)),
                       key_runs=(key_runs, ("activation_batch", None, None, None)),
                       places=(places, ("activation_batch", None)),
                       query_slots=(query_slots, ("activation_batch", None)), seed=(dropout_seed, (None,)),
@@ -1693,14 +1694,11 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         return checkpoint_name(out, Residual.CONTEXT) if context_named else out
     resolved = 'rime' if route.kernel in RIME_ATTENDED else route.kernel
     gate = None
-    per_head = False
     if mask is not None and (resolved == "tpu" or generation.backend() == "tpu"):
         mask, key_valid, key_runs, gate = tpu_visibility(
             mask, key_valid, key_runs, filled=mask_fill is not None)
-        per_head = key_valid is not None and jnp.ndim(key_valid) == 3
-    query, key, prologues, in_key = _prologues_kept(
-        query, key, prologues, resolved, causal=causal, fill=mask_fill,
-        keep=False if per_head else None, in_key=in_key)
+    query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
+                                                    fill=mask_fill, in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
     if resolved != 'tpu':
         lengths = None if lengths is None else jnp.asarray(lengths, jnp.int32)
@@ -1710,80 +1708,46 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
         dropout_rate=dropout_rate, wide_logits=wide_logits, scale_logits=scale_logits, in_key=in_key,
         decoding=route.choice is generation.Choice.DECODE)
-    hooked = gate is None and not per_head and _hooked_output(output_hook, mask_fill)
-    run = functools.partial(
-        _on_route, call=call, resolved=resolved, facts=facts, mask_fill=mask_fill, prologues=prologues,
-        hook=output_hook if hooked else None, dropout_seed=dropout_seed, mask=mask, segment_ids=segment_ids,
-        lengths=lengths, starts=starts, block_groups=block_groups, image_groups=image_groups,
-        key_runs=key_runs, places=places, query_slots=query_slots)
-    with (composites.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
-        if per_head:
-            out = _by_head(run, query, key, value, bias, sinks, key_valid, dropout_places, dropout_seed)
-        else:
-            out = run(query, key, value, bias, sinks, key_valid, dropout_places)
-    out = _read_nothing(out, gate)
-    out = out if hooked or output_hook is None else _output_applied(out, output_hook)
-    return _named_context(out, route, output_hook, dropout_seed, mask_fill,
-                          quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
-
-
-def _by_head(run, query, key, value, bias, sinks, key_valid, dropout_places, dropout_seed):
-    """Apply each head's key columns as a vector. Keep the grouped keys, logit terms, sink and
-    dropout coordinate of that head, and compute both its visibility and its result under the map."""
-    from .attention_rime import DropPlaces
-
-    heads = query.shape[2]
-    if dropout_seed is not None and dropout_places is None:
-        dropout_places = DropPlaces(jnp.arange(query.shape[0]), jnp.arange(heads))
-    if bias is not None and not isinstance(bias, BandBias | SeparableBias):
-        bias = four_dimensional(jnp.asarray(bias))
-
-    def one(q, valid, head):
-        def term(x):
-            # Separable terms and band values have heads on axis 1. Band origins have no heads.
-            return x if x.ndim < 3 or x.shape[1] == 1 else jax.lax.dynamic_slice_in_dim(x, head, 1, axis=1)
-
-        group = head // (heads // key.shape[2])
-        k, v = (jax.lax.dynamic_slice_in_dim(x, group, 1, axis=2) for x in (key, value))
-        sink = None if sinks is None else jax.lax.dynamic_slice_in_dim(sinks, head, 1, axis=-1)
-        places = None if dropout_places is None else dataclasses.replace(
-            dropout_places, heads=jax.lax.dynamic_slice_in_dim(dropout_places.heads, head, 1))
-        out = run(q[:, :, None], k, v, jax.tree.map(term, bias), sink, valid, places)
-        return out[:, :, 0]
-
-    return jax.vmap(one, in_axes=(2, 1, 0), out_axes=2)(query, key_valid, jnp.arange(heads))
-
-
-def _on_route(query, key, value, bias, sinks, key_valid, dropout_places, *, call, resolved, facts,
-              mask_fill, prologues, hook, dropout_seed, mask, segment_ids, lengths, starts, **visibility):
-    """Execute one decision, with the same visibility in the kernel, the row gate and every derivative."""
-    causal = facts["causal"]
-    # Nested custom JVPs cannot close over integer and boolean tracers.
+    # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
+    # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
-        {"mask": mask, "segment_ids": segment_ids, "lengths": lengths, "starts": starts, **visibility,
-         "key_valid": key_valid, "dropout_seed": dropout_seed, "dropout_places": dropout_places},
-        lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
+        {"mask": mask, "segment_ids": segment_ids, "lengths": lengths, "starts": starts,
+         "block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
+         "key_runs": key_runs, "places": places, "query_slots": query_slots, "dropout_seed": dropout_seed,
+         "dropout_places": dropout_places}, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
     # Rime's launch zeroes a row that sees no key itself (`_ran`); every other arm reads which do.
     on_rime = (resolved == 'rime' and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
                  and primal_alone(resolved) is None)
     live = None if on_rime else visible_rows(
-        query.shape[-3], key.shape[-3], causal, facts["sliding_window"], mask, segment_ids, lengths, starts,
-        key_valid=key_valid, **visibility)
-    sides, hook_of = holes(hook, lambda _: True)
+        query.shape[-3], key.shape[-3], causal, sliding_window, mask, segment_ids, lengths, starts,
+        block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+        places=places, query_slots=query_slots)
+
+    # A declared entrywise output hook (a model's gate) every arm takes; any other the call's output takes
+    # past it all (`_Arms`).
+    hooked = gate is None and _hooked_output(output_hook, mask_fill)
+    sides, hook_of = holes(output_hook if hooked else None, lambda _: True)
     kept, prologues_of = holes(prologues, lambda _: True)
     alive, live_of = holes(live, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
     counts = (len(operands), len(operands) + len(sides), len(operands) + len(sides) + len(kept))
     parameters = (3, 4, *range(5 + counts[1], 5 + counts[2]))
     ran = functools.partial(_ran, _Arms(
         call, resolved, (query, key, value, bias, sinks), (*operands, *sides, *kept, *alive), counts,
-        operands_of, hook_of, prologues_of, live_of, hook is not None, causal, parameters))
-    if mask_fill is None:
-        return ran()
-    if resolved == 'reference':
-        return ran(fill=mask_fill)
-    weighed = _fill_weighed(ran, mask_fill, query, key, facts)
-    return _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
-                   softcap=facts["softcap"], precision=facts["precision"], dropping=dropout_seed is not None)
+        operands_of, hook_of, prologues_of, live_of, hooked, causal, parameters))
+
+    with (composites.meaning() if route.kernel == BLOCKWISE.name else contextlib.nullcontext()):
+        if mask_fill is None:
+            out = ran()
+        elif resolved == 'reference':
+            out = ran(fill=mask_fill)
+        else:
+            weighed = _fill_weighed(ran, mask_fill, query, key, facts)
+            out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
+                          softcap=softcap, precision=precision, dropping=dropout_seed is not None)
+    out = _read_nothing(out, gate)
+    out = out if hooked or output_hook is None else _output_applied(out, output_hook)
+    return _named_context(out, route, output_hook, dropout_seed, mask_fill,
+                          quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
 
 
 class _Arms(NamedTuple):

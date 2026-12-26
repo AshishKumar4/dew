@@ -360,6 +360,12 @@ def query_split(axes, leaf, queries: P, shape: tuple[int, ...]) -> P:
                for axis, length in zip(axes, jnp.shape(leaf), strict=False)))
 
 
+def key_axes(columns):
+    """Key ids and validity split with their batch and, for head-specific columns, query heads."""
+    return (("activation_batch", "activation_heads", None)
+            if columns is not None and jnp.ndim(columns) == 3 else ("activation_batch", None))
+
+
 def four_dimensional(x):
     """A mask or a bias `[.., Q, K]` broadcastable to `[B, H, Q, K]`, as four
     dimensions; a broadcast dimension of 1 divides by no mesh axis, so the

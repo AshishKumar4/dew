@@ -451,18 +451,19 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     form = ("spans" if other or lengths is not None or (windowed and (not causal or positions is not None))
             else "sliding_window" if windowed else "causal" if causal else "full")
     if valid is not None:
-        query_ids, key_ids = valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
-    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
-    # bound but given lengths and starts already (`KeyBits.bounded`).
-    marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
+        valid = jnp.broadcast_to(jnp.asarray(valid, bool), (batch, *jnp.shape(valid)[1:-1], keys))
+        query_ids, key_ids = valid_ids(query_ids, key_ids, valid, batch, queries)
+    # A single column vector clips the bits directly. Head-specific columns stay in the
+    # key ids so even a packed selection needs only one shared set of words.
+    per_head = valid is not None and valid.ndim == 3
     bits = None
     if packed:
         # The words Rime's walks read of the call's keys (`key_words`): a selection's words past them, none
         # set, left (`worded`, none where it wrote as many).
         words = worded(runs.words, key_words(keys))
         held = runs.bounded and lengths is None and starts is None
-        bits = words if held else clipped_bits(words, start, end, marked)
-    if packed and (runs.documented or segment_ids is None):
+        bits = words if held else clipped_bits(words, start, end, None if per_head else valid)
+    if packed and not per_head and (runs.documented or segment_ids is None):
         # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
         # ids beside them, a padding query's interval already empty.
         query_ids = key_ids = None
@@ -595,10 +596,12 @@ def _within_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int,
 
 def valid_ids(query_ids: jax.Array | None, key_ids: jax.Array | None, valid: jax.Array, batch: int,
               queries: int) -> tuple[jax.Array, jax.Array]:
-    """The queries' and keys' ids that hide the keys `valid` `[B, K]` does not mark: a key's own id where it
+    """Keep the ids of keys marked by `valid` `[B, K]` or `[B, H, K]`: a key's own id where it
     is valid, else 0, which no query matches; without documents every query and valid key 1."""
     if query_ids is None or key_ids is None:
         return jnp.ones((batch, queries), jnp.int32), valid.astype(jnp.int32)
+    if valid.ndim == 3:
+        key_ids = key_ids[:, None]
     return query_ids, jnp.where(valid, key_ids, jnp.zeros((), key_ids.dtype))
 
 
@@ -740,7 +743,6 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     if pair[0] is not None and pair[1] is not None:
         positions = (jnp.broadcast_to(jnp.atleast_2d(pair[0]), (rows, query_length)),
                      jnp.broadcast_to(jnp.atleast_2d(pair[1]), (rows, key_length)))
-    valid = None if key_valid is None else jnp.broadcast_to(key_valid, (rows, key_length))
     slots = None if query_slots is None else jnp.broadcast_to(query_slots, (rows, query_length))
     if packed:
         runs = dataclasses.replace(key_runs, words=jnp.broadcast_to(key_runs.words,
@@ -750,21 +752,30 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
             key_runs, (rows, query_length, *jnp.shape(key_runs)[-2:]))
     return spans(query_length, key_length, rows, causal=causal, sliding_window=sliding_window,
                           chunk=chunk, positions=positions, segment_ids=segment_ids, lengths=lengths,
-                          starts=starts, block_groups=block_groups, image_groups=image_groups, valid=valid,
-                          runs=runs, slots=slots)
+                          starts=starts, block_groups=block_groups, image_groups=image_groups,
+                          valid=key_valid, runs=runs, slots=slots)
+
+
+def _by_key_head(read, spans: KeySpans):
+    """Read shared intervals and packed words with each query head's key ids, or one shared set."""
+    if spans.key_ids is None or spans.key_ids.ndim == 2:
+        return read(spans)[:, None]
+    return jax.vmap(lambda ids: read(dataclasses.replace(spans, key_ids=ids)),
+                    in_axes=1, out_axes=1)(spans.key_ids)
 
 
 def visibility_mask(query_length: int, key_length: int, causal: bool, sliding_window: int | None, mask=None,
                     segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *,
                     block_groups=None, image_groups=None, key_valid=None, key_runs=None,
                     places=None, chunk: int | None = None, query_slots=None) -> jax.Array:
-    """The keys each query sees, `[B or 1, 1, Q, K]`: the call's spans (`key_spans`) as a mask
+    """The keys each query sees, `[B or 1, H or 1, Q, K]`: the call's spans (`key_spans`) as a mask
     (`dense`), narrowed by `mask`. It is the mask a call's coordinates mean on the paths
     whose kernel does not read them all."""
-    seen = dense(key_spans(query_length, key_length, causal, sliding_window, segment_ids,
-                                    key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
-                                    image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
-                                    places=places, chunk=chunk, query_slots=query_slots))[:, None]
+    spans = key_spans(query_length, key_length, causal, sliding_window, segment_ids,
+                      key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
+                      image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
+                      places=places, chunk=chunk, query_slots=query_slots)
+    seen = _by_key_head(dense, spans)
     return seen if mask is None else jnp.logical_and(seen, mask)
 
 
@@ -817,7 +828,7 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
                           key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                           query_slots=query_slots)
-        live = reads(spans)[:, :, None, None]
+        live = jnp.swapaxes(_by_key_head(reads, spans), 1, 2)[..., None]
         if mask is None:
             return live
         # A query gate keeps or hides the entire key set.
