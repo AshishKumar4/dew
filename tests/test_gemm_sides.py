@@ -100,6 +100,43 @@ def test_a_side_an_epilogue_reads_keeps_its_own_gradient(epilogue):
     np.testing.assert_array_equal(np.asarray(got), np.full((1, 4), expected, np.float32))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("whole", [False, True], ids=["singleton", "whole"])
+def test_a_sharded_product_reads_the_live_side_at_its_logical_shape(whole):
+    """Plan on abstract local operands, then run each shard's rows and pull its gradient back.
+    Only the second entry of a whole table and the singleton bias contribute to the result."""
+    from generation_support import rime_routes
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Explicit,))
+    rows = jnp.arange(256 * 128, dtype=jnp.int32).reshape(256, 128) % 7
+    matrix = jnp.eye(128, dtype=jnp.bfloat16)
+    table = jnp.broadcast_to(jnp.asarray([[1.0], [3.0]], jnp.float32), (2, 128))
+
+    def project(x, w, side):
+        if whole:
+            hook = Hook(ColumnLocal(lambda acc, t: acc + t[1], rows_local=True),
+                        (Side(side, ("whole", "columns")),))
+        else:
+            def biased(acc, first, second):
+                return acc + (second if second.shape == (1, 128) and acc.shape[-1] == 128 else first)
+
+            hook = Hook(biased, (Side(side[:1], (None, "columns")), Side(side[1:], (None, "columns"))))
+        result = gemm.gemm(x, w, epilogue=hook, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
+        return result.astype(jnp.float32).sum(), result
+
+    with jax.set_mesh(mesh), rime_routes("sm90"), generation.chosen(grouped_matmul="rime"):
+        split = NamedSharding(mesh, P("data", None))
+        shared = NamedSharding(mesh, P())
+        (_, result), gradient = jax.jit(jax.value_and_grad(project, has_aux=True))(
+            jax.device_put(rows.astype(jnp.bfloat16), split),
+            jax.device_put(matrix, shared), jax.device_put(table, shared))
+    np.testing.assert_array_equal(result, np.asarray(rows) + 3)
+    np.testing.assert_array_equal(gradient, np.ones(rows.shape))
+
+
 def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():
     """`jax.custom_jvp` (`_tripled`) on the epilogue's accumulator: the rows' and matrix's gradients
     through the accumulator's path, the side's through its own (row 15227)."""

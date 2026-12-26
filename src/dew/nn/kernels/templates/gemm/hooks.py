@@ -87,21 +87,17 @@ class Hooks:
         `jax.ShapeDtypeStruct`s."""
         from dew.nn.kernels.templates import axes
 
-        def tile(stored: tuple, held: tuple, dtype):
+        positions = getattr(self, name + '_broadcast')
+
+        def tile(stored: tuple, held: tuple, dtype, where):
             by_axis = {**axes.run_columns(extents, stored), **axes.whole_extents(stored)}
-            shape = tuple(by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in held)
-            return axes.entries(jax.ShapeDtypeStruct(shape, dtype), held)
+            shape = [by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in held]
+            for axis in where:
+                shape.insert(axis, 1)
+            return axes.entries(jax.ShapeDtypeStruct(tuple(shape), dtype), held)
 
-        return tuple(tile(stored, held, dtype) for stored, held, dtype in zip(
-            getattr(self, name + '_axes'), self.side_axes(name), dtypes, strict=True))
-
-    def before(self):
-        """The prologue as a kernel traces it: on the squeezed side tiles."""
-        return _unsqueezing(self.prologue, self.prologue_broadcast)
-
-    def after(self):
-        """The epilogue as a kernel traces it: on the squeezed side tiles."""
-        return _unsqueezing(self.epilogue, self.epilogue_broadcast, self.accumulators)
+        return tuple(tile(*args) for args in zip(getattr(self, name + '_axes'), self.side_axes(name),
+                                                 dtypes, positions or ((),) * len(dtypes), strict=True))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -290,40 +286,6 @@ def held_outputs(out, named: tuple, several: bool, residuals: int = 0) -> tuple:
     return (tuple(outs[residuals:]) if several else outs[0]), saved
 
 
-def _unsqueezing(hook: Callable | None, positions: tuple, tiles: int = 1) -> Callable | None:
-    """`hook` given its side tiles' dimensions of one back at `positions` (one tuple per side operand), its
-    first `tiles` arguments the launch's tiles."""
-    if hook is None or not any(positions):
-        return hook
-    return functools.partial(_unsqueezed, hook, positions, tiles)
-
-
-def _unsqueezed(hook, positions: tuple, tiles: int, *arguments):
-    """`hook` on its first `tiles` arguments and the side tiles after them with their dimensions of one
-    back at `positions`, broadcast across its first tile's extent there (aligned to its trailing axes, as
-    the hook's own arithmetic broadcasts them): Mosaic's layout inference lays out a broadcast of a held
-    vector to a tile, as a side by group's (`axes.by_rows`), and no dimension of one."""
-    shape = arguments[0].shape
-
-    def restored(side, where):
-        if not where:
-            return side
-        rank = side.ndim + len(where)
-        offset = len(shape) - rank
-        if offset < 0:
-            raise ValueError(f"a side tile of {rank} dimensions given back beside a tile of {len(shape)}")
-        kept = [axis for axis in range(rank) if axis not in where]
-        target = [0] * rank
-        for axis in where:
-            target[axis] = shape[offset + axis]
-        for place, axis in enumerate(kept):
-            target[axis] = side.shape[place]
-        return jax.lax.broadcast_in_dim(side, tuple(target), tuple(kept))
-
-    sides = (restored(side, where) for side, where in zip(arguments[tiles:], positions, strict=True))
-    return hook(*arguments[:tiles], *sides)
-
-
 NO_HOOKS = Hooks()
 
 
@@ -384,7 +346,7 @@ def local_unit(hook) -> int | None:
     bound so where its whole program's restriction proves it, `locality.proven`), None where it is not
     local, as a launch holds it: through the form every launch takes it in (`tuning.Prepared`'s source; the
     algebra's rewrite computes its function) and its side tiles' dimensions of one given back
-    (`_unsqueezed`, across whatever columns its tile has). A launch's read-out reads it a chunk of whole units
+    with their logical singleton dimensions. A launch's read-out reads it a chunk of whole units
     at a time (`read_out`, `pricing.hook_stagings`)."""
     from dew.nn.kernels import tuning
 
@@ -393,8 +355,6 @@ def local_unit(hook) -> int | None:
     while not isinstance(hook, ColumnLocal):
         if isinstance(hook, tuning.Prepared):
             hook = hook.source
-        elif isinstance(hook, functools.partial) and hook.func is _unsqueezed:
-            hook = hook.args[0]
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
             # activation is none, declared so, or its restriction proves it of any slice (`locality.proven`).

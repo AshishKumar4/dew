@@ -11,6 +11,7 @@ has no program: `Untranslatable` names what it read, and its call keeps XLA's ro
 route is chosen."""
 
 import dataclasses
+import math
 from collections.abc import Callable, Sequence
 
 import jax
@@ -128,14 +129,19 @@ def _entries(tile, axes: Placing, tile_axes: tuple[str, str]) -> list[tuple]:
     return [(each, place(entry)) for entry, each in enumerate(tile)]
 
 
-def side_operands(sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | None]]) -> tuple:
+def side_operands(sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
     """A hook's side operands as its program reads them (`program`'s sides, `_entries`): each as it lies, but
     a side held whole, laid flat (`[entries * extent]`, a free reshape of its leading axis) once for each of
     its entries, each entry its part of it."""
-    operands: list[jax.Array] = []
+    operands: list = []
     for side, axes in zip(sides, axes_of, strict=True):
         at = _whole(axes)
-        operands.extend([side] if at is None else [side.reshape(-1)] * side.shape[at])
+        if at is None:
+            operands.append(side)
+        else:
+            flat = (jax.ShapeDtypeStruct((math.prod(side.shape),), side.dtype)
+                    if isinstance(side, jax.ShapeDtypeStruct) else side.reshape(-1))
+            operands.extend([flat] * side.shape[at])
     return tuple(operands)
 
 
@@ -146,7 +152,7 @@ class Program:
     text: str
     read: tuple[bool, ...]
 
-    def operands(self, sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | None]]) -> tuple:
+    def operands(self, sides: Sequence, axes_of: Sequence[Sequence[str | None]]) -> tuple:
         """The entries the launch passes in the same order as the builder declared them."""
         entries = side_operands(sides, axes_of)
         return tuple(side for side, live in zip(entries, self.read, strict=True) if live)

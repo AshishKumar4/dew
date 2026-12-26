@@ -367,7 +367,8 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             side = pricing.priced(formed.sides, target)
             sides, fused_work = _written(side, formed.side_bytes, xla), side.work
     # Each arm's launch is the product's kernel (`product_work`'s), its epilogue and prologue within it.
-    launch_fused = product + counted(region.consumers) + prologue + cost.Work(
+    consumers = counted(region.consumers)
+    launch_fused = product + consumers + prologue + cost.Work(
         device_bytes=operands + region.captured_bytes + region.output_bytes)
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     fused_seconds = sides + cost.seconds(launch_fused, target)
@@ -404,7 +405,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             unfused_seconds += cost.seconds(work, target)
             unfused_work += work
     elif region.consumers is not None:
-        chain = counted(region.consumers) + cost.Work(
+        chain = consumers + cost.Work(
             device_bytes=written + region.captured_bytes + region.output_bytes, kernels=1.0)
         unfused_seconds += materialized(chain)
         unfused_work += chain

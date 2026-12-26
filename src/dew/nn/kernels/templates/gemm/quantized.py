@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
+from dew.nn.division import correctly_rounded_divide
 from dew.nn.float_bits import largest_magnitude
 from dew.nn.kernels import bits, launches
 from dew.nn.kernels.templates import product as product_formats
@@ -46,20 +47,12 @@ def _block_max(acc: jax.Array, block: int) -> jax.Array:
     return jnp.repeat(peaks, block, axis=1)[:, :columns]
 
 
-def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
-    """Match the scale arithmetic of the operand codec at the rounding boundaries of an encoding."""
-    from dew.nn.precision import lowered_divide
-
-    return lowered_divide(jnp.asarray(numerator, jnp.float32), jnp.asarray(denominator, jnp.float32),
-                          jnp.int32(0))
-
-
 def _quantized_epilogue(minifloat: bits.Minifloat, acc: jax.Array,
                         scale: jax.Array | None = None) -> jax.Array:
     if scale is None:
         return encode_tile(acc, minifloat)
     s = jax.lax.broadcast_in_dim(scale, acc.shape, (0,)) if scale.ndim == 1 else scale
-    return encode_tile(_divided(acc, s), minifloat)
+    return encode_tile(correctly_rounded_divide(acc, s), minifloat)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,23 +85,24 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
           else jnp.broadcast_to(ts_in, acc.shape))
     if bits.nvfp4_fast(jnp.float32):
         return _nvfp4_fast_epilogue(acc, block_max, ts)
-    ratio = _divided(_divided(block_max, ts), float(E2M1_MAX))
+    ratio = correctly_rounded_divide(correctly_rounded_divide(block_max, ts), float(E2M1_MAX))
     nearest = encode_tile(ratio, bits.E4M3).astype(jnp.uint32)
     scale_u32 = bits.scales_rounded_up(nearest, ratio)
     each = bits.scales_decoded(scale_u32)
     pos = each > jnp.float32(0.0)
     safe_each = jnp.where(pos, each, jnp.float32(1.0))
-    scaled = jnp.where(pos, _divided(_divided(acc, ts), safe_each), jnp.float32(0.0))
+    quotients = correctly_rounded_divide(acc, ts)
+    scaled = jnp.where(pos, correctly_rounded_divide(quotients, safe_each), jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
 
 
 def _nvfp4_fast_epilogue(acc: jax.Array, block_max: jax.Array, ts: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`_nvfp4_quantize_epilogue` under the fast forms: `bits.nvfp4_fast_block`'s rule on the tile, its
     block's largest magnitude `block_max` and tensor scale `ts` broadcast over it, by the epilogue's own
-    conversions (`encode_tile`) and quotients (`_divided`), so its bytes are `formats.NvFp4Block`'s."""
+    conversions (`encode_tile`) and the same quotients as `formats.NvFp4Block`."""
     codes, positive, inverse = bits.nvfp4_fast_block(
-        jax.lax.bitcast_convert_type(block_max, jnp.uint32), _divided(1.0, ts),
-        convert=lambda ratio: encode_tile(ratio, bits.E4M3).astype(jnp.uint32), divide=_divided)
+        jax.lax.bitcast_convert_type(block_max, jnp.uint32), bits.nvfp4_encode_scale(ts),
+        convert=lambda ratio: encode_tile(ratio, bits.E4M3).astype(jnp.uint32))
     scaled = jnp.where(positive, acc * inverse, jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), codes.astype(jnp.uint8)
 

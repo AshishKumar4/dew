@@ -1281,7 +1281,8 @@ def _summed_on(route: generation.Route, program: str | None, read: Callable) -> 
 
 
 def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes: tuple,
-                    out_forms: tuple | None) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
+                    out_forms: tuple | None, shape: tuple[int, int]
+                    ) -> tuple[str | None, Callable[[tuple], tuple], str | None]:
     """A scaled product's `epilogue` of its fp32 sums and `sides` (each on its `axes` of the launch's), its
     outputs in `dtypes` stored as `out_forms` state, as Rime's element program in its launch
     (`grouped_matmul.epilogue_program`), beside the sides of a launch's that its launch passes (those the
@@ -1292,14 +1293,14 @@ def _scaled_program(epilogue: Callable | None, sides: tuple, axes: tuple, dtypes
     from dew._rime import hooks as rime_hooks
     from dew.nn.kernels import grouped_matmul
 
-    if epilogue is None:
-        return *NO_PROGRAM, None
     hooks = Hooks(epilogue=epilogue, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
                   out_forms=out_forms)
     try:
-        program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0])
+        program = grouped_matmul.epilogue_program(hooks, sides, dtypes[0], shape)
     except rime_hooks.Untranslatable as untranslatable:
         return *NO_PROGRAM, str(untranslatable)
+    if program is None:
+        return *NO_PROGRAM, None
     return program.text, functools.partial(program.operands, axes_of=axes), None
 
 
@@ -1358,7 +1359,8 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     # Its outputs' forms, refused as every route's where no several outputs state them (`forms_of`).
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms)
+    shape = (lhs.shape[0], kernel.shape[1])
+    program, read, untranslated = _scaled_program(epilogue, _abstract(*sides), axes, dtypes, out_forms, shape)
     per = kernel.shape[1] // column_scales.shape[-1]
 
     def launched(program, read):
@@ -1613,7 +1615,8 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         sides = tiles
         axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
     out_forms = quantized.forms_of(forms, dtypes) or None
-    program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms)
+    shape = (rows[0], matrices.codes.shape[-2])
+    program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
     mode = _scale_mode(lhs.codes)
 
     def launched(lhs, matrices, program, read):

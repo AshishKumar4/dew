@@ -32,6 +32,7 @@ from dew.nn.kernels.targets import (
     GpuTarget,
     architecture,
     capability,
+    register_bundles,
     shared_budget,
     sku_target,
     tpu,
@@ -770,15 +771,8 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         raise ValueError(f"Dew knows no GPU named {part!r}")
     device = target.architecture
     resources = device.multiprocessor
-    # The ordinary bf16 launch keeps its accumulator in registers. The tensor-memory issuer
-    # requires a scoped launch. WGMMA offers both producer and consumer-fed rings.
-    issuer = next((name for name in device.issuers if name != "tcgen05"), None)
-    bundles = ()
-    if issuer is not None:
-        if device.wgmma:
-            bundles = (issuer, issuer + ".fed")
-        else:
-            bundles = (issuer + ".fed" if device.tma else issuer,)
+    # A launch with no accumulator scope keeps its sums in registers.
+    bundles = next((names for issuer in device.issuers if (names := register_bundles(device, issuer))), ())
     return GpuFacts(
         part=target.device_kind, generation=target.generation, capability=capability(target.generation),
         multiprocessors=target.multiprocessors, clock_hz=target.clock_hz,
