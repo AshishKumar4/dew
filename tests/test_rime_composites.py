@@ -1799,10 +1799,14 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
         lambda x, w, c: gemm.gemm(x, w, epilogue=Hook(add_bias, (Side(c, ('columns',)),)),
                                   transpose_rhs=True, out_dtype=jnp.bfloat16))
 
+    a_spec = jax.ShapeDtypeStruct(a.shape, a.dtype)
+    b_spec = jax.ShapeDtypeStruct(b.shape, b.dtype)
+    b0_spec = jax.ShapeDtypeStruct(b.shape[1:], b.dtype)
+    bias_each_spec = jax.ShapeDtypeStruct(bias_each.shape, bias_each.dtype)
     with (generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0])):
-        plain_lowered = jax.jit(plain_fn).lower(a, b)
-        shared_lowered = jax.jit(shared_bias_fn).lower(a, b[0])
-        mapped_lowered = jax.jit(mapped_bias_fn).lower(a, b, bias_each)
+        plain_lowered = jax.jit(plain_fn).lower(a_spec, b_spec)
+        shared_lowered = jax.jit(shared_bias_fn).lower(a_spec, b0_spec)
+        mapped_lowered = jax.jit(mapped_bias_fn).lower(a_spec, b_spec, bias_each_spec)
     assert "batched_gemm" in {call.name.split("__")[0] for call in kernel_calls(plain_lowered) if call.kind == "rime"}
     assert "gemm" in {call.name.split("__")[0] for call in kernel_calls(shared_lowered) if call.kind == "rime"}
     assert "grouped_gmm" in {call.name.split("__")[0] for call in kernel_calls(mapped_lowered) if call.kind == "rime"}
