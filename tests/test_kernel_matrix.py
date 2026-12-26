@@ -5,6 +5,8 @@ whose axes, or whose route's support, change fails here until its cases are rege
 (`kernel_matrix.covering`)."""
 
 import importlib
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -77,24 +79,68 @@ def test_every_kernel_an_op_serves_is_run_under_test_by_a_familys_matrix():
     assert not untested, f"kernels no family's matrix runs under test: {untested}"
 
 
+SCHEDULED = """
+import json
+import os
+
+import pins
+
+
+def pytest_collection_finish(session):
+    with open(os.environ["FLOW_SCHEDULE"], "w") as out:
+        json.dump({item.nodeid: sorted({pins.NATIVE if on == "any" else on.split("x")[0]
+                                        for on in pins.gpus(item)}) for item in session.items}, out)
+"""
+"""A pytest plugin writing each test collected and the generations whose GPUs a GPU tier runs it on, by the
+tier's own reading of its marks (tools/armada/pins.py's `gpus`), to the file `FLOW_SCHEDULE` names."""
+
+
+def _scheduled(flows: dict[str, str], tier: str, tmp_path: Path) -> dict[str, set[str]]:
+    """Each test of `flows` pytest collects under `tier`'s selection (`-m gpu`, `-m tpu`), whole or in parts
+    (`[part0]` and on), by node id: the generations whose GPUs a GPU tier runs it on (`SCHEDULED`)."""
+    (tmp_path / "flow_schedule.py").write_text(SCHEDULED)
+    out = tmp_path / "scheduled.json"
+    path = os.pathsep.join([str(tmp_path), str(TESTS.parent / "tools" / "armada"),
+                            os.environ.get("PYTHONPATH", "")])
+    command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-p",
+               "flow_schedule", "-m", tier, *flows.values()]
+    collected = subprocess.run(command, cwd=TESTS.parent, capture_output=True, text=True, check=False,
+                               env={**os.environ, "PYTHONPATH": path, "FLOW_SCHEDULE": str(out)})
+    assert out.exists(), (collected.stdout[-2000:], collected.stderr[-2000:])
+    return {node: set(generations) for node, generations in json.loads(out.read_text()).items()}
+
+
 @pytest.mark.parametrize(("flows", "tier"), [(kernel_matrix.FLOWS, "gpu"), (kernel_matrix.TPU_FLOWS, "tpu")],
                          ids=["gpu", "tpu"])
-def test_every_matrix_flow_is_a_test_its_tier_selects(flows, tier):
+def test_every_matrix_flow_is_a_test_its_tier_selects(flows, tier, tmp_path):
     """Every family with cells a tier's devices run (`cells_on`) has its flow there (`FLOWS`,
     `TPU_FLOWS`: node ids by family), the one place they run: eleven families once had none, and their cells
     ran nowhere. Each flow is a test pytest collects under the tier's selection (`-m gpu`, `-m tpu`), whole
-    or in parts, so the tier runs what the matrix declares (review: a helper's name, or an unmarked test,
-    would run nothing)."""
+    or in parts, so the tier runs what the matrix declares (a helper's name, or an unmarked test, would run
+    nothing)."""
     unflowed = sorted(family for family in kernel_matrix.CELLS
                       if family not in flows and kernel_matrix.cells_on(family, tier))
     assert not unflowed, f"families whose {tier} cells no flow runs: {unflowed}"
-    command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m", tier]
-    collected = subprocess.run([*command, *flows.values()], cwd=TESTS.parent, capture_output=True, text=True,
-                               check=False)
-    # A flow in parts (`gpu_flow.in_parts`) collects as its parts' ids, `[part0]` and on.
-    found = {line.strip().split("[")[0] for line in collected.stdout.splitlines()}
-    missing = sorted(set(flows.values()) - found)
-    assert not missing, (missing, collected.stdout[-2000:], collected.stderr[-2000:])
+    missing = sorted(set(flows.values()) - {node.split("[")[0] for node in _scheduled(flows, tier, tmp_path)})
+    assert not missing, missing
+
+
+def test_a_gpu_flow_runs_on_the_gpus_of_the_cells_it_holds(tmp_path):
+    """Each GPU flow, whole or each part of it (`gpu_flow.parted`), runs on the GPUs of the generations its
+    cells are pinned to and on no other, as the tier reads its marks: every cell on its own GPU, and no part
+    a GPU runs holding none of its cells (a part marked for its family's every generation ran no cell on an
+    A100, its matrix's cells taken by turn whole)."""
+    scheduled = _scheduled(kernel_matrix.FLOWS, "gpu", tmp_path)
+    wrong = {}
+    for family, flow in kernel_matrix.FLOWS.items():
+        cells = kernel_matrix.cells_on(family, "gpu")
+        nodes = [node for node in scheduled if node.split("[")[0] == flow]
+        for node in nodes:
+            held = cells if node == flow else gpu_flow.parted(cells, int(node[node.index("[part") + 5:-1]),
+                                                              len(nodes))
+            if scheduled[node] != {cell.generation for cell in held}:
+                wrong[node] = (sorted(scheduled[node]), sorted({cell.generation for cell in held}))
+    assert not wrong, wrong
 
 
 @pytest.mark.parametrize("family", [family for family in sorted(kernel_matrix.CELLS)

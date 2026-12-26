@@ -14,7 +14,7 @@ cells to its supported pairs (`covered`). Nothing here needs a GPU.
 import functools
 import importlib
 import itertools
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 import generation_support
 import gpu_flow
@@ -331,7 +331,20 @@ def _place(generation: str | None) -> str:
 def on_its_gpus(family: str):
     """The mark of `family`'s GPU flow: the generations its cells are pinned to (`cells_on`), none where it
     holds none, which no GPU tier selects (tools/armada/pins.py's `gpus`)."""
-    return pytest.mark.generations(*sorted({cell.generation for cell in cells_on(family, "gpu")}))
+    return _pinned_to(cells_on(family, "gpu"))
+
+
+def in_parts_on_its_gpus(family: str, count: int):
+    """`family`'s GPU flow in `count` parts (`gpu_flow.in_parts`), each marked with the generations of the
+    cells it holds (`gpu_flow.parted` of `cells_on`), as `on_its_gpus` marks a whole flow: a tier runs a part
+    on a generation's GPU only where it holds cells of that generation, and a part holding none on no GPU."""
+    cells = cells_on(family, "gpu")
+    return gpu_flow.in_parts(count, marked=lambda part: _pinned_to(gpu_flow.parted(cells, part, count)))
+
+
+def _pinned_to(cells: Iterable) -> pytest.MarkDecorator:
+    """The `generations` mark of the GPUs `cells` are pinned to."""
+    return pytest.mark.generations(*sorted({cell.generation for cell in cells}))
 
 
 FLOWS: dict[str, str] = {

@@ -133,12 +133,11 @@ def test_a_gathered_loops_expert_exchange_moves_a_whole_copy_over_four_gpus():
 
 
 ROUTER_PARTS = 2
-"""The router matrix's parts (`in_parts`), each its own task: a prepare's compile of its cells whole set a
-train's wall (row 15254)."""
+"""The router matrix's parts (`in_parts_on_its_gpus`), each its own task: a prepare's compile of its cells
+whole set a train's wall (row 15254)."""
 
 
-@kernel_matrix.on_its_gpus("router")
-@in_parts(ROUTER_PARTS)
+@kernel_matrix.in_parts_on_its_gpus("router", ROUTER_PARTS)
 def test_the_router_matrix_holds_on_this_gpu(part):
     """The router launch's check-1 matrix run natively (`router_matrix`), every cell on its own GPU:
     a decode step's choice and weights and their derivatives on the kernel on par with XLA's router; and its

@@ -267,11 +267,12 @@ KERNEL_PARTS = 6
 among them, stays within a prepare group's bound beside the join matrix's (rows 12759, 13037)."""
 
 JOIN_PARTS = 2
-"""The join matrix's parts (`in_parts`), so each part's prepare stays within a prepare group's bound."""
+"""The join matrix's parts (`in_parts_on_its_gpus`), so each part's prepare stays within a prepare group's
+bound."""
 
 GEMM_PARTS = 3
-"""The GEMM matrix's parts (`in_parts`), so each part's cells, their first lifts on an emulated GPU among
-them, end within a part's bound."""
+"""The GEMM matrix's parts (`in_parts_on_its_gpus`), so each part's cells, their first lifts on an emulated
+GPU among them, end within a part's bound."""
 
 
 @in_parts(KERNEL_PARTS)
@@ -307,8 +308,7 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
     ]), part, KERNEL_PARTS))
 
 
-@in_parts(GEMM_PARTS)
-@kernel_matrix.on_its_gpus("gemm")
+@kernel_matrix.in_parts_on_its_gpus("gemm", GEMM_PARTS)
 def test_the_gemm_matrix_holds_on_this_gpu(part):
     """GEMM's check-1 matrix (`gemm_matrix`): Rime's launches' training step on par with the reference
     path's, XLA's ragged dot, every cell on its own GPU, a part of them each (`GEMM_PARTS`)."""
@@ -345,8 +345,7 @@ def test_the_mx_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.cells_on("mxfp8", "gpu"))
 
 
-@in_parts(JOIN_PARTS)
-@kernel_matrix.on_its_gpus("join")
+@kernel_matrix.in_parts_on_its_gpus("join", JOIN_PARTS)
 def test_the_join_matrix_holds_on_this_gpu(part):
     """The join's check-1 matrix (`join_matrix`): two projections joined, or q, k, v side by side,
     on par with them apart, every cell on its own GPU, a part of them each (`JOIN_PARTS`)."""
