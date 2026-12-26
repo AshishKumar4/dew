@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -32,7 +33,7 @@ def requirements() -> list[str]:
     ]
 
 
-def build(weights, length):
+def build(weights, length, graph=False):
     import torch
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
     from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
@@ -52,6 +53,7 @@ def build(weights, length):
         **m.core(), normalization="RMSNorm", gated_linear_unit=True, activation_func=torch.nn.functional.silu,
         add_bias_linear=False, attention_dropout=0., hidden_dropout=0., bf16=True,
         params_dtype=torch.bfloat16, perform_initialization=False, apply_rope_fusion=True,
+        cuda_graph_impl="full_iteration" if graph else "none", cuda_graph_modules=[],
         transformer_impl="transformer_engine", bias_activation_fusion=True, bias_dropout_fusion=True,
         cross_entropy_loss_fusion=True, cross_entropy_fusion_impl="native")
     block = (get_transformer_block_with_experimental_attention_variant_spec(config)
@@ -73,7 +75,7 @@ def build(weights, length):
     options = OptimizerConfig(
         optimizer="adam", lr=ADAM["lr"], weight_decay=ADAM["weight_decay"], clip_grad=0.,
         adam_beta1=ADAM["b1"], adam_beta2=ADAM["b2"], adam_eps=ADAM["eps"],
-        params_dtype=torch.bfloat16, bf16=True, decoupled_weight_decay=True)
+        params_dtype=torch.bfloat16, bf16=True, decoupled_weight_decay=True, optimizer_cuda_graph=graph)
     optimizer = get_megatron_optimizer(options, [wrapped])
     if not isinstance(optimizer, ChainedOptimizer):
         raise TypeError("the training reference requires Megatron's global gradient-norm step")
@@ -92,36 +94,58 @@ def train(root: Path, run, pack, packages):
     from reference_runs.causal_lm import MODELS, Weights
 
     weights = Weights(MODELS[run.model], run.seed)
-    network, optimizer, config = build(weights, pack.shape[1])
+    network, optimizer, config = build(weights, pack.shape[1], run.megatron_cuda_graph)
     cu, offsets = pack.thd()
-    length = int(np.diff(cu).max())
     device = torch.device("cuda", 0)
-    cu = torch.as_tensor(cu, device=device)
-    thd = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=length,
-                          max_seqlen_kv=length, total_tokens=offsets.size, pad_between_seqs=False)
+    thd = None
+    batch, _ = pack.shape
+    if not run.megatron_cuda_graph:
+        batch, length = 1, int(np.diff(cu).max())
+        cu = torch.as_tensor(cu, device=device)
+        thd = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=length,
+                              max_seqlen_kv=length, total_tokens=offsets.size, pad_between_seqs=False)
 
     def rows(x):
-        return torch.as_tensor(np.ascontiguousarray(x), device=device, dtype=torch.long).view(1, -1)
+        return torch.as_tensor(np.ascontiguousarray(x), device=device, dtype=torch.long).view(batch, -1)
 
     tokens, labels, positions = rows(pack.text[:, :-1]), rows(pack.text[:, 1:]), rows(offsets)
     mask = rows(pack.targets).float()
     scored = int(pack.targets.sum())
     losses, norms = [], []
     trace = root / "megatron" / "trace.json"
+    def forward_backward(*, model, **kwargs):
+        # The fixed pack is resident for every iteration. No input iterator or staging copies.
+        model.zero_grad_buffer()
+        optimizer.zero_grad()
+        terms = model(tokens, positions, None, labels=labels, packed_seq_params=thd)
+        loss = (terms.float() * mask).sum() / scored
+        loss.backward()
+        model.finish_grad_sync()
+        return loss.detach()
+
+    iteration, update = forward_backward, optimizer.step
+    if run.megatron_cuda_graph:
+        from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+        from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
+
+        warm = run.warmup - 1
+        iteration = FullCudaGraphWrapper(iteration, cuda_graph_warmup_steps=warm, use_single_mempool=True)
+        update = OptimizerCudaGraphWrapper(update, cuda_graph_warmup_steps=warm, use_single_mempool=True)
     window = common.TorchTracedWindow(device, run.total, run.warmup, run.profile)
     for step in range(run.total):
         window.before(step)
-        network.zero_grad_buffer()
-        optimizer.zero_grad()
-        terms = network(tokens, positions, None, labels=labels, packed_seq_params=thd)
-        loss = (terms.float() * mask).sum() / scored
-        loss.backward()
-        network.finish_grad_sync()
-        applied, norm, _ = optimizer.step()
-        if not applied or norm is None:
+        loss = iteration(model=network, data_iterator=None, num_microbatches=1,
+                         seq_length=tokens.shape[1], forward_only=False)
+        # Both graphs use one memory pool. Retain the loss before the optimizer reuses it.
+        if not isinstance(loss, torch.Tensor):
+            raise ValueError("Megatron did not return the captured loss")
+        losses.append(loss.clone() if run.megatron_cuda_graph else loss)
+        result = update()
+        if not isinstance(result, tuple) or not result[0] or not isinstance(result[1], torch.Tensor):
             raise ValueError(f"Megatron skipped update {step}")
-        norms.append(norm)
-        losses.append(loss.detach())
+        norm = result[1]
+        # Replays overwrite the captured scalar outputs.
+        norms.append(norm.clone() if run.megatron_cuda_graph else norm)
     window.close(trace)
     main = [p for group in optimizer.param_groups for p in group["params"]]
     if sum(p.numel() for p in main) != weights.elements or any(p.dtype != torch.float32 for p in main):
@@ -153,20 +177,23 @@ def train(root: Path, run, pack, packages):
 def main(root: Path):
     from importlib.metadata import version
 
+    os.environ.setdefault("CUDNN_FRONTEND_CUDART_LIB_NAME", "libcudart.so.13")
     import torch
     import torch.distributed as dist
     from megatron.core import parallel_state, tensor_parallel
 
-    from reference_runs.causal_lm import MODELS, Pack, Run
+    from reference_runs.causal_lm import MODELS, Run
 
     packages = require(COHORT)
+    packages["torch"] = version("torch")
+    packages["cudnn_frontend_runtime"] = os.environ["CUDNN_FRONTEND_CUDART_LIB_NAME"]
     for name, expected in (("transformer-engine", ENGINE), ("transformer-engine-torch", ENGINE),
                            ("fla-core", FLA), ("flash-linear-attention", FLA)):
         packages[name] = version(name)
         if packages[name] != expected:
             raise ValueError(f"expected {name} {expected}, installed {packages[name]}")
     run = Run(**json.loads((root / "run.json").read_text()))
-    pack = Pack.read(Path(run.data), MODELS[run.model])
+    pack = run.pack(MODELS[run.model])
     if torch.cuda.device_count() != 1:
         raise ValueError("the pair runs with one visible GPU")
     torch.cuda.set_device(0)
