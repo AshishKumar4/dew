@@ -538,7 +538,7 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
                 for instruction in computation.instructions
                 if "output_dims" in instruction.frontend_attributes.map]
     # Portable CPU / non-native dtypes (including float64 under x64) reduce cleanly to `weight_period` groups.
-    with jax.experimental.enable_x64():
+    with jax.enable_x64(new_val=True):
         f64_x = jax.ShapeDtypeStruct((16, 8), jnp.float64)
         f64_stat = jax.ShapeDtypeStruct((16,), jnp.float32)
         f64_w = jax.ShapeDtypeStruct((8,), jnp.float64)
