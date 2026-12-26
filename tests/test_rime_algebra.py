@@ -4,6 +4,7 @@ calls it refuses, its verdict files) Rime's own suite holds (`AshishKumar4/rime`
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import sys
 
@@ -16,6 +17,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
 from dew import algebra
+from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
 from dew.algebra import derive, engine, extract, linear_scan, rules, stored
@@ -88,17 +90,14 @@ def _extraction(region, target, admitted, *, schedule="fused"):
         literals=literals, expected_roots=expected)
 
 
-def _exact_sum(*options):
-    from dew._cache import ALGEBRA
+def _exact_sum():
     from dew.telemetry import derivations
 
     value = ShapedArray((16,), jnp.float32)
     closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(value, value, value, value)
     solve = _extraction(terms.region(closed), setting.target("sm90"), ["identities"])
-    writable, shipped = extract.verdict_cache_dirs()
     with derivations.scope():
-        raw = solve(exact=True, exact_step_budget=0, oracle_options=[*ALGEBRA.value.oracle, *options],
-                    verdict_writable_dir=writable, verdict_fallback_dirs=shipped)
+        raw = solve(exact=True, exact_step_budget=0, **extract.oracle_inputs())
         form, levels, *_ = extract.resolve_native_outcome(raw)
         return [repr(form), float(levels[0]["valued"]), derivations.verdicts()]
 
@@ -119,7 +118,9 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     assert records and cold == {"solved": len(records)}
     replay = [form, price, {"held": len(records)}]
     assert in_process(2) == replay
-    assert _exact_sum(("time_limit", 1e6)) == [form, price, cold]
+    limited = (*ALGEBRA.value.oracle, ("time_limit", 1e6))
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=limited)):
+        assert _exact_sum() == [form, price, cold]
 
     with monkeypatch.context() as other:
         other.setenv("DEW_DERIVED_DIR", str(tmp_path / "elsewhere"))
@@ -143,14 +144,12 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B,
     and in-process HiGHS MILP (`exact_step_budget=0`)."""
     def shared_expr(a, b, c):
-        # Shared subexpression `(a * c) + (b * c)` with a second consumer reusing `(a * c)`
-        # creates a genuine shared-DAG tradeoff under `linear` distributivity.
+        # Factoring c into one product would lose the other output's reuse of a * c.
         prod_ac = a * c
         return prod_ac + (b * c), prod_ac + c
 
-    closed = jax.make_jaxpr(shared_expr)(
-        *(jax.ShapeDtypeStruct((32, 32), jnp.float32) for _ in range(3))
-    )
+    value = ShapedArray((32, 32), jnp.float32)
+    closed = jax.make_jaxpr(shared_expr)(value, value, value)
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
     solve = _extraction(region, setting.target("sm90"), ["identities", "linear"])
     unchecked = solve(exact=False, checked=False, exact_step_budget=50_000)
@@ -163,11 +162,11 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert milp["verdict_telemetry"]["solved"] >= 1
     assert checked_milp["verdict_telemetry"]["solved"] >= 1
 
-    node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_native_outcome(bnb)
-    node_milp, levels_milp, work_milp, _, _ = extract.resolve_native_outcome(milp)
-    node_chk, _, work_chk, _, _ = extract.resolve_native_outcome(checked_milp)
+    node_bnb, levels_bnb, work_bnb, *_ = extract.resolve_native_outcome(bnb)
+    node_milp, levels_milp, work_milp, *_ = extract.resolve_native_outcome(milp)
+    node_chk, _, work_chk, *_ = extract.resolve_native_outcome(checked_milp)
     assert node_bnb is not None and node_milp is not None and node_chk is not None
-    assert float(levels_bnb[0]["valued"]) == float(levels_milp[0]["valued"])
+    assert levels_bnb[0]["valued"] == levels_milp[0]["valued"]
     assert work_bnb == work_milp
     assert work_chk == greedy["total_work"]
 

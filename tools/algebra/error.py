@@ -13,6 +13,7 @@ import logging
 from collections.abc import Callable, Hashable, Sequence
 
 import jax
+import rime as _rime
 
 from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
@@ -102,39 +103,25 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = setting.target()
-    admitted = rules.admitted(accurate=False, dev=True)
+    builtin, extra = engine.split_native_rulesets(rules.admitted(accurate=False, dev=True))
     tree = jax.tree.structure(shaped)
     builder = TypedJobBuilder()
-    _, roots = pricing.emit_bundle(builder, region, root_name="main", include_summed=True)
+    _, roots = pricing.emit_bundle(builder, region)
     for output, operand in equal:
         if (made := region.outputs[output]) is not None:
             builder.emit_union(made, terms.Term.leaf(len(closed.consts) + operand))
-    nodes, seeds, root_bindings = builder.build()
-    leaves_payload, params_payload = cost.region_payload(region, facts)
-    literals_contract, expected_roots = cost.region_contract(region, roots=roots)
-    outcome = engine.saturate_and_extract_native(
-        nodes,
-        seeds,
-        root_bindings,
-        region,
-        admitted,
-        facts,
-        "fused",
-        leaves_payload,
-        params_payload,
-        saturation=saturation,
-        root_name="main",
-        compute_before=True,
-        also_extract_stable=True,
-        per_root_variants=variants,
-        literals=literals_contract,
-        expected_roots=expected_roots,
+    literals, expected = cost.region_contract(region, roots=roots)
+    outcome = _rime.native_algebra_saturate_and_extract(
+        *builder.build(), region.equations, region.depth, builtin, facts, "fused",
+        *cost.region_payload(region, facts), growth=saturation.growth, iter_depth=saturation.depth,
+        extra_rulesets=extra, root_name="main", compute_before=True, also_extract_stable=True,
+        per_root_variants=variants, literals=literals, expected_roots=expected,
     )
     before_cost = outcome["before_cost"]
     if before_cost is None:
         raise RuntimeError("compute_before=True returned no before_cost")
     written_seconds = float(before_cost[0]["valued"])
-    cheapest_bundle, _, _, _, _ = extract.resolve_native_outcome(outcome)
+    cheapest_bundle, *_ = extract.resolve_native_outcome(outcome)
     cheapest = engine.extract_bundle_forms(cheapest_bundle)
     proposed_forms: dict[str, list[terms.Term]] = {"cheapest": cheapest}
     if (stable_pair := outcome["stable"]) is not None:

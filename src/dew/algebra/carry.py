@@ -6,7 +6,6 @@ rulesets, `PriceSchedule::Carry`) with zero Python e-graph rules or callbacks.""
 
 from __future__ import annotations
 
-import dataclasses
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
@@ -16,30 +15,13 @@ import jax.numpy as jnp
 import rime as _rime
 
 from dew._cache import ALGEBRA
-from dew._rime import cost, facts, pricing, terms
+from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder
-from dew._rime.cost import Level
 from dew._rime.terms import Term
 from dew.algebra import engine, extract, forms, rules, walks
 from dew.algebra.forms import Refused
 from dew.nn.kernels import setting
 from dew.telemetry import derivations
-
-
-@dataclasses.dataclass(frozen=True, order=True)
-class Priced:
-    """A carried form's price, compared in order: its work that reads the state (once a chunk, in sequence),
-    then the rest (every chunk's at once), each in seconds under XLA's schedule (`dew._rime.facts.Fused`)."""
-
-    sequential: cost.Seconds
-    parallel: cost.Seconds
-
-    def __add__(self, other: Priced) -> Priced:
-        return Priced(self.sequential + other.sequential, self.parallel + other.parallel)
-
-    def levels(self) -> tuple[Level, ...]:
-        """The sequential work's levels, then the parallel's (`extract.Linear`)."""
-        return self.sequential.levels() + self.parallel.levels()
 
 
 class Split(NamedTuple):
@@ -75,7 +57,6 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     roots = [term for term in outputs if term is not None]
     emitted_indices = [index for index in range(len(roots)) if index not in carried]
     target = setting.target()
-    schedule = facts.Fused(target)
     checked = ALGEBRA.value.checked
 
     began = time.perf_counter()
@@ -95,7 +76,6 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     literals_contract, carry_expected = cost.region_contract(region, roots=carry_roots)
     _, emit_expected = cost.region_contract(region, roots=emit_roots)
     step_rulesets = [rules.CARRIED.name] if rules.admits(rules.CARRIED) else []
-    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
     extracted_multi = _rime.native_algebra_saturate_and_extract_multi(
         nodes,
         seeds,
@@ -126,17 +106,16 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
         literals=literals_contract,
         growth=saturation.growth,
         iter_depth=saturation.depth,
-        oracle_options=list(ALGEBRA.value.oracle),
-        verdict_writable_dir=writable_dir,
-        verdict_fallback_dirs=fallback_dirs,
+        **extract.oracle_inputs(),
     )
     carry_out, emit_out = extracted_multi["extractions"]
-    carry_bundle, _, par_work, seq_work, _ = extract.resolve_native_outcome(carry_out)
-    emit_bundle, _, _, _, _ = extract.resolve_native_outcome(emit_out)
+    carry_bundle, levels, *_ = extract.resolve_native_outcome(carry_out)
+    emit_bundle, *_ = extract.resolve_native_outcome(emit_out)
     carry_forms = engine.extract_bundle_forms(carry_bundle)
     emit_forms = engine.extract_bundle_forms(emit_bundle)
-    carried_price = Priced(cost.Seconds(seq_work, schedule), cost.Seconds(par_work, schedule))
-    after = carried_price.sequential.value + carried_price.parallel.value
+    # PriceSchedule::Carry gives the seconds and tiebreak for the sequential and parallel work.
+    sequential, _, parallel, _ = levels
+    after = sequential["valued"] + parallel["valued"]
     derivations.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
 
     return _build_split_callables(region, list(closed.consts), first, reading, carry_forms, emit_forms)

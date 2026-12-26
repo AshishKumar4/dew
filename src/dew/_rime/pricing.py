@@ -20,7 +20,7 @@ from jax._src import ad_util
 
 from dew import _keys
 from dew._rime import algebra_proofs as _rime_proofs, cost, facts, terms
-from dew._rime.algebra import TypedJobBuilder, TypedNodeEntry, TypedSeedEntry
+from dew._rime.algebra import TypedJobBuilder
 from dew.nn import programs
 from dew.nn.kernels import targets
 
@@ -137,33 +137,6 @@ def emit_bundle(
     return bundle, resolved
 
 
-def price_traced_fused_native(
-    nodes: Sequence[TypedNodeEntry],
-    seeds: Sequence[TypedSeedEntry],
-    roots: Sequence[tuple[str, int]],
-    target: targets.GpuTarget,
-    leaves_payload: Mapping[int, Mapping[str, object]],
-    params_payload: Sequence[Mapping[str, object]],
-    *,
-    literals: Sequence[tuple[Sequence[int], str]] | None = None,
-    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
-) -> cost.Seconds:
-    """Prices an already-emitted unsaturated typed region under the fused schedule."""
-    traced = _rime.native_algebra_price_traced_region(
-        list(nodes),
-        list(seeds),
-        list(roots),
-        target,
-        "fused",
-        leaves_payload,
-        params_payload,
-        root_name="main",
-        literals=literals,
-        expected_roots=expected_roots,
-    )
-    return cost.Seconds(traced["work"], facts.Fused(target), float(traced["cost"][0]["added"]))
-
-
 def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     """`closed` as XLA's fusion runs it on `target`: the equations its outputs read (`programs.pruned`: none
     it leaves dead) as terms (`terms.region`) in their e-graph, extracted greedily at XLA's schedule
@@ -186,17 +159,13 @@ def price_fused_unsaturated(
 ) -> cost.Seconds:
     """Prices `region` (or `roots`) on `target` under the fused schedule without running rewrite rules."""
     builder = TypedJobBuilder()
-    _, resolved = emit_bundle(builder, region, roots=roots, root_name="main", include_summed=True)
-    nodes, seeds, root_bindings = builder.build()
-    leaves_payload, params_payload = cost.region_payload(region, target)
-    literals_contract, inferred_roots = cost.region_contract(
-        region, roots=None if expected_roots is not None else resolved
+    _, resolved = emit_bundle(builder, region, roots=roots)
+    literals, inferred = cost.region_contract(region, roots=None if expected_roots is not None else resolved)
+    traced = _rime.native_algebra_price_traced_region(
+        *builder.build(), target, "fused", *cost.region_payload(region, target), root_name="main",
+        literals=literals, expected_roots=expected_roots if expected_roots is not None else inferred,
     )
-    return price_traced_fused_native(
-        nodes, seeds, root_bindings, target, leaves_payload, params_payload,
-        literals=literals_contract,
-        expected_roots=expected_roots if expected_roots is not None else inferred_roots,
-    )
+    return cost.Seconds(traced["work"], facts.Fused(target), traced["cost"][0]["added"])
 
 
 def reach_of(dtype) -> int:
