@@ -16,10 +16,10 @@ import jax
 
 from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
-from dew.algebra import engine, extract, factored, rules, walks
+from dew.algebra import engine, extract, rules, walks
 from dew.nn import programs
 from dew.nn.kernels import setting
-from tools.algebra import printed
+from tools.algebra import factored, printed
 
 _log = logging.getLogger(__name__)
 

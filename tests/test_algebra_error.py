@@ -90,3 +90,32 @@ def test_a_form_an_equation_outside_the_language_reads_is_the_one_its_candidate_
     admits = gate(sliced, small)
     choice = choose(sliced, OPERANDS, accurate=True, saturation=algebra.SATURATION, admits=admits)
     assert not admits(sliced, choice.chosen.function)
+
+
+def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
+    """A reciprocal squared 16 times is read as an atom past the factored view's degree (row 15818)."""
+    from dew._rime import terms
+    from tools.algebra import factored
+
+    def chain(x):
+        made = 1.0 / x
+        for _ in range(16):
+            made = made * made
+        return made
+
+    def divisions(found):
+        seen, count, frontier = set(), 0, list(found)
+        while frontier:
+            term = frontier.pop()
+            if (key := terms.key(term)) in seen:
+                continue
+            seen.add(key)
+            args = terms.args_of(term, terms.Term.binary)
+            count += args is not None and terms.text(args[1]) == "div"
+            frontier.extend(terms.arguments(term))
+        return count
+
+    region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
+    roots = [root for root in region.outputs if root is not None]
+    found = factored.normalized(region, roots) or roots
+    assert divisions(found) <= factored.DEGREE, divisions(found)

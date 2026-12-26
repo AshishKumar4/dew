@@ -136,35 +136,6 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     assert _ran_in_a_process(store)[2] == {"held": cold["solved"]}
 
 
-def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
-    """A reciprocal squared 16 times is read as an atom past the factored view's degree (row 15818)."""
-    from dew._rime import terms
-    from dew.algebra import factored
-
-    def chain(x):
-        made = 1.0 / x
-        for _ in range(16):
-            made = made * made
-        return made
-
-    def divisions(found):
-        seen, count, frontier = set(), 0, list(found)
-        while frontier:
-            term = frontier.pop()
-            if (key := terms.key(term)) in seen:
-                continue
-            seen.add(key)
-            args = terms.args_of(term, terms.Term.binary)
-            count += args is not None and terms.text(args[1]) == "div"
-            frontier.extend(terms.arguments(term))
-        return count
-
-    region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
-    roots = [root for root in region.outputs if root is not None]
-    found = factored.normalized(region, roots) or roots
-    assert divisions(found) <= factored.DEGREE, divisions(found)
-
-
 def test_a_programs_portable_description_resolves_each_shared_body_once():
     """A program calling one jitted program twice at each of six levels, its innermost a host callback (an
     identity-only parameter, which `_keys.opaque` asks its resolver to name, as a hooked kernel's key does):
