@@ -145,7 +145,8 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
     assert not any(q["list"][0].startswith(f"{root}{cpu}/") for q in lists for root in roots)
 
 
-def test_a_recut_uses_this_gpus_largest_run_unless_the_whole_file_was_incomplete(ci, monkeypatch, cache_worker):
+def test_a_recut_uses_this_gpus_largest_run_unless_the_whole_file_was_incomplete(
+        ci, monkeypatch, cache_worker):
     url, stored, _ = cache_worker
     cached(monkeypatch, url)
     python, held, file = ci.PYTHONS[0], "NVIDIA-A10-GenuineIntel-6-106", "tests/test_a.py"
