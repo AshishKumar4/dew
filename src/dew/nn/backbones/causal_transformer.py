@@ -1761,7 +1761,8 @@ class CausalTransformer(LinearProducts):
         held = stacks_run(dict(store).get('params', {}))
         scans = decoder_stages.stored_scanned(self) or (stages == 1 and held)
         with generation.chosen(layer_scan="scanned" if scans else "plain"):
-            view = read_over(self, store, lambda module: decoder_stages.stage_view(module, stages))
+            view = read_over(self, store, lambda module: decoder_stages.stage_view(module, stages),
+                             placed=True)
         if stages == 1 and not (scans and view.repeats):
             return ()
         frozen = (stages == 1 and not view.holds(dict(store).get('params', {}))

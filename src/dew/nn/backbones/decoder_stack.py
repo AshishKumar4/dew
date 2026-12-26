@@ -84,6 +84,7 @@ from .layer_names import (
     layer_index,
     mapped_leaves,
     on_layers,
+    placements,
     stacked_rows,
     stacks_run,
     stage_count,
@@ -917,12 +918,12 @@ class PassView:
 
 
 def _run_module(block: Block, specs: Sequence[LayerSpec], first: int, count: int,
-                period: int) -> "DecoderBlock | PipelineStage":
+                period: int | None) -> "DecoderBlock | PipelineStage":
     """The module a scanned run of `count` layers from `first` repeats: one layer for like layers,
     for a periodic run its `period` layers as a pipeline's stage holds its own (`PipelineStage`), each
     run alone, named for the run's range. No layer of a period leaves what a later one reads (a
     provider), so it threads no store."""
-    if period == 1:
+    if period is None:
         return block(first, group_name(first, count))
     return PipelineStage(block=block, specs=tuple(specs[first:first + period]),
                          groups=tuple((index, 1) for index in range(period)), offset=first,
@@ -1062,21 +1063,19 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 fetching=fetching, store=store, inputs=inputs):
             # A run reading a pass's bank scans as below: the in-backward run applies a layer on its weights
             # and the call's metadata alone (`_updated_in_backward`), its carry placed as below's.
-            x = _updated_in_backward(run, residual_carry(x), attention_metadata=attention_metadata,
-                                     remat=remat, first=first, period=len(run.specs) if periodic else 1)
+            x = _updated_in_backward(run, residual_carry(x), attention_metadata, remat, first)
         elif len(runs) == 1 and _spans_alone(prior_bank, run, x, periodic=periodic, train=train,
                                              decode=decode, fetching=fetching, store=store, inputs=inputs):
             kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
             return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
-                               read_rows, attention_metadata=attention_metadata, first=first,
-                               period=len(run.specs) if periodic else 1, kept=kept,
+                               read_rows, attention_metadata=attention_metadata, first=first, kept=kept,
                                chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None,
                                store=store)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
             x = residual_carry(x)
-            with scanned_run(run.path, first, len(run.specs) if periodic else 1):
+            with scanned_run(run.path, first):
                 carry = SpanCarry(x, prior_bank.state) if isinstance(prior_bank, SpanReads) else x
                 x = _scanned_run(run, carry, stepped, store, inputs, count=count, periodic=periodic,
                                  fetching=fetching, train=train, decode=decode, remat=remat,
@@ -1284,8 +1283,8 @@ def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
     return with_gathered(name for name in RESIDUALS if name not in recomputed)
 
 
-def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,
-                         period: int) -> jax.Array:
+def _updated_in_backward(run: nn.Module, x, attention_metadata, remat: RematPolicy | None,
+                         first: int) -> jax.Array:
     """A scanned run as `dew.nn.in_backward.scanned_run` computes it: each layer the run's own module
     applied on its row of the run's weights, its dropout drawn from a key of its own split from the run's,
     under the layer's rung, or where it names none or recomputes named residuals itself every named residual
@@ -1311,7 +1310,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
             # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
             # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
             # layer again after that context closed.
-            with scanned_remat(), scanned_run(run.path, first, period), ambient_as(held):
+            with scanned_remat(), scanned_run(run.path, first), ambient_as(held):
                 return apply({"params": weights_i, **constants_i}, rng_i, carry, train=True, decode=False,
                              kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
 
@@ -1330,7 +1329,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
               groups: Sequence[tuple[int, int]], x, *, train: bool, decode: bool,
               kv_store, per_layer_input, attention_metadata=None, banked: bool = False,
-              periods: Sequence[int] = (), prior_bank=None, publishes: bool = True):
+              periods: Sequence[int | None] = (), prior_bank=None, publishes: bool = True):
     """Run resident layers through the same boundary regardless of period. Providers publish
     into `kv_store` from singleton runs, and a run reading it is handed it (`_run_store`); a period's
     layers (`publishes` False) read it alone. Training, and a pass reading its bank a row a layer
@@ -1339,10 +1338,10 @@ def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[Laye
     bank as a layer's call takes it (`prior_bank`: the one the pass before left, which each layer reads
     whole; row 19389)."""
     runs = [layers[first] if count == 1 else _run_module(block, specs, first, count, period)
-            for (first, count), period in zip(groups, periods or (1,) * len(groups), strict=True)]
+            for (first, count), period in zip(groups, periods or (None,) * len(groups), strict=True)]
     # Periodic bodies are selected only for resident layers. Avoid opening a second
     # view of every bound variable to decide whether they can stay there.
-    periodic = any(period > 1 for period in periods)
+    periodic = any(periods)
     streaming = not periodic and any('streaming' in run.variables for run in runs)
     if streaming and train:
         raise ValueError("disk streaming is inference-only")
@@ -1753,10 +1752,10 @@ class StackView:
     """The first stored layer a pipeline's stages run (`StageSplit.prefix`); the layers before it
     and after its stages stay as they are stored."""
     staged: tuple[str, ...] = ()
-    periods: tuple[int, ...] = ()
-    """Each run's period (`layer_plan.scan_plan`), one per group; empty for runs of like layers. A
-    periodic run's leaves are stacked per position of its period, `layers_3_10/layers_0` holding
-    layers 3, 5, 7 and 9 of a period of two, as its scanned body reads them (`_run_module`)."""
+    periods: tuple[int | None, ...] = ()
+    """Each run's period, None for a flat scan. A residual-read sub-block has its own reads and carry
+    even at period one (`SpanReads`, `_run_module`). Each position gets its own bank, e.g.
+    `layers_3_10/layers_0` holds layers 3, 5, 7 and 9 at period two."""
 
     @classmethod
     def planned(cls, keys, spans, *, limit=None, periodic=False, base: int = 0):
@@ -1764,7 +1763,7 @@ class StackView:
         runs = [run for start, end in spans
                 for run in scan_plan(keys, start, end, limit=limit, periodic=periodic)]
         return cls(tuple((base + start, count) for (start, count), _ in runs),
-                   periods=tuple(period for _, period in runs))
+                   periods=tuple(period if period > 1 else None for _, period in runs))
 
     @classmethod
     def plain(cls, first: int, end: int):
@@ -1801,18 +1800,19 @@ class StackView:
         """Enumerate the physical runs once. A period contributes one stacked row per position,
         with that position's layers in repeat order. A pipeline orders its rows stage first."""
         groups = []
-        periods = self.periods or (1,) * len(self.groups)
+        periods = self.periods or (None,) * len(self.groups)
         for (first, count), period in zip(self.groups, periods, strict=True):
             for prefix in self.prefixes:
                 name = self._inside_name(first, count, prefix)
                 if name is None:
                     continue
-                repeats = count // period
-                for position in range(period):
-                    keys = (name,) if period == 1 else (name, f"{prefix}{position}")
+                stride = period or 1
+                repeats = count // stride
+                for position in range(stride):
+                    keys = (name,) if period is None else (name, f"{prefix}{position}")
                     layers = [f"{prefix}{self.offset + stage * self.per_stage + index}"
                               for stage in range(self.stages)
-                              for index in range(first + position, first + count, period)]
+                              for index in range(first + position, first + count, stride)]
                     groups.append(_Stacked(keys, layers, self.staged_shape(repeats),
                                            self.stacked_shape(repeats)))
         return tuple(groups)
@@ -1859,14 +1859,14 @@ class StackView:
     def layer_structures(variables: Mapping[str, Mapping], layers: int) -> tuple[tuple, ...]:
         """Group layers only where their variable trees agree after removing leading storage
         axes. Preserve bank identity and position even if projection packing makes two positions
-        look alike. An already banked collection dictates the grouping of any unstacked rows."""
+        look alike. An already banked collection dictates the grouping of any unstacked rows. Layers no
+        bank holds group where they lie alike (`placements`; row 20398)."""
         staged = {collection: tree['stages'] for collection, tree in variables.items()
                   if isinstance(tree.get('stages'), Mapping) and stage_count(tree) == 1}
         banks: list[tuple[str, ...]] = [()] * layers
         read = list(range(layers))
         for name in sorted({name for tree in (*variables.values(), *staged.values()) for name in tree}):
-            run = group_layers(name)
-            if run is None or len(run) < 2:
+            if (run := group_layers(name)) is None or len(run) < 2:
                 continue
             banked = any(name in tree for collection, tree in variables.items() if collection != 'cache')
             for index in range(run.start, min(run.stop, layers)):
@@ -1882,10 +1882,9 @@ class StackView:
         for collection, tree in variables.items():
             for key, value in tree.items():
                 if (index := layer_index(key)) is not None and index < layers:
-                    own[index].append((collection, *held(value)))
+                    own[index].append((collection, *held(value), () if banks[index] else placements(value)))
         for name in sorted({key for runs in staged.values() for key in runs}):
-            run = group_layers(name)
-            if run is None:
+            if (run := group_layers(name)) is None:
                 continue
             stacked = {collection: runs[name] for collection, runs in staged.items() if name in runs}
             period = _stacked_period(stacked.values())

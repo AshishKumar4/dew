@@ -36,7 +36,6 @@ from dew.batch import sows_appended
 from ..attention_residuals import (
     SpanCarry,
     SpannedBundle,
-    SpannedRecord,
     SpanReads,
     SpanState,
     merge_period_rows,
@@ -119,8 +118,7 @@ def in_recomputed_pass() -> bool:
 
 
 def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | None, rows, *,
-                attention_metadata, first: int, period: int,
-                kept: tuple[str, ...] | None = None,
+                attention_metadata, first: int, kept: tuple[str, ...] | None = None,
                 chunk: int | None = None, store=None) -> SpanCarry | jax.Array:
     """`carry`'s stream through `run`'s repeats of its `period` of layers from `first`, each a sub-block,
     as the run's scan steps them (`decoder_stack._scanned_runs`), bound with the write-once reverse (the
@@ -168,8 +166,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     # from `endpoints` before invoking the pullback; row 16804, 17070).
     pulled = not _RECOMPUTED.get()
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
-    row_groups = (tuple(run.groups) if isinstance(run, _ChunkedStage) else ((0, period),)) if (
-        pulled and reading is not None) else ()
+    row_groups = (tuple(run.groups) if pulled and reading is not None and isinstance(run, _ChunkedStage)
+                  else ())
 
     def sub_block(apply, index, others_i, rng_i, metadata, weights_i, row_i, opened, finished, fixed,
                   weighing, read):
@@ -192,7 +190,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             given[place] = leaf
         # Applied over its own row in the run's own scope (`applied_in_scope`), at its layers (`scanned_run`),
         # as `decoder_stack._updated_in_backward` applies a run's layer.
-        with scanned_remat(), scanned_run(path, first, period), _cache.ambient_as(held):
+        with scanned_remat(), scanned_run(path, first), _cache.ambient_as(held):
             return apply({"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False,
                          kv_store=store_of(given), per_layer_input=None,
                          attention_metadata=metadata_of(given), prior_bank=reads)
@@ -221,7 +219,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         else:
             run_block = None
             call_operands, hoisted, step_fwd, replayed = _chunked_step(
-                apply, slices, path, first, period, reading, moving, arrays, given_of, operands)
+                apply, slices, path, first, reading, moving, arrays, given_of, operands)
 
         capture_bundle = bool(not pulled and reading is not None and reading.capture_bundle)
         replay_record = reading.replay_record if (not pulled and reading is not None) else None
@@ -255,7 +253,7 @@ def _span_operands(attention_metadata, store):
 
 def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count: int,
                   moving: tuple[int, ...], pulled: bool, row_groups: tuple[tuple[int, int], ...] = (), *,
-                  capture_bundle: bool = False, replay_record: SpannedRecord | None = None):
+                  capture_bundle: bool = False, replay_record: tuple[jax.Array, SpannedBundle] | None = None):
     """Build the scanned forward and write-once custom reverse binding for `spanned_run`."""
     def scanned(w_in, o_in, rngs_in, r_in, stream_in, initial_in, fixed_in, rw_in, metadata, hoisted_in,
                 *, is_vjp: bool):
@@ -301,7 +299,7 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
             w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c, arrays, hoisted, is_vjp=False)
         return endpoints, sown, SpannedBundle(sown, saved_steps)
     if replay_record is not None:
-        r_endpoints, r_sown, r_saved = replay_record.endpoints, replay_record.sown, replay_record.saved_steps
+        r_endpoints, (r_sown, r_saved) = replay_record
 
         def replay_value(*given):
             return value(*given[:-3])
@@ -385,7 +383,8 @@ def _closed(stream: jax.Array, state: SpanState, endpoints: jax.Array, *,
 
     last, opened = endpoints[-1], _opened(stream, endpoints)
     finished = None if state.finished is None else (endpoints - opened).astype(state.finished.dtype)
-    written = SpanOffsets(stream[None].astype(endpoints.dtype), endpoints, bundle=bundle)
+    written = SpanOffsets(stream[None].astype(endpoints.dtype), endpoints,
+                          () if bundle is None else (bundle,))
     return SpanCarry(last, SpanState(last, finished, written, jnp.asarray(endpoints.shape[0], jnp.int32)))
 
 
@@ -565,7 +564,7 @@ def _merge_sown(parts: tuple[dict, ...]) -> dict:
 
 
 def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], first: int,
-                  period: int, reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
+                  reading: SpanReads | None, moving: tuple[int, ...], arrays: list,
                   given_of, operands: tuple) -> tuple[tuple, list, Callable, Callable]:
     """Chunked sub-block forward and serialized pullback helpers for the shared `spanned_run` scan/reverse:
     `given_of` rebuilds the call's metadata and the publications its layers read (`spanned_run`'s)."""
@@ -587,7 +586,7 @@ def _chunked_step(apply, slices: tuple[_Chunk, ...], path: tuple[str, ...], firs
             for place, leaf in zip(moving, read, strict=True):
                 given[place] = leaf
             metadata_c, store = given_of(given)
-            with scanned_remat(), scanned_run(path, first, period), _cache.ambient_as(held):
+            with scanned_remat(), scanned_run(path, first), _cache.ambient_as(held):
                 return apply({"params": weights_c, **others_c}, rng_i, x_in, train=True, decode=False,
                              kv_store=None if store is None else dict(store), per_layer_input=None,
                              attention_metadata=metadata_c, prior_bank=reads, running=running)

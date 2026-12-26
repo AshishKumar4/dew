@@ -199,8 +199,8 @@ def _declared_over(model: Serving, signature: _Signature
     groups = model.inference_projection_groups(layered)
 
     def holds(path: tuple[str, ...], group: ProjectionGroup) -> bool:
-        return any(member in _node(tree, collection, path) for collection in ("params", QUANTIZATION)
-                   for member in group.members)
+        return any(name in _node(tree, collection, path) for collection in ("params", QUANTIZATION)
+                   for name in (*group.members, group.packed))
 
     # Where a run holds each layer's group: in its bank, on the layer's own entry, or split between them (a
     # one-stage fit's trained kernels in the bank beside its frozen biases on the layer, or the reverse). A
@@ -387,7 +387,8 @@ def _handed_rows(rows: Sequence, shape: tuple[int, ...]):
     if not all(isinstance(row, jax.Array) for row in rows):
         return stacked_rows(rows, shape)
     sharding = first.sharding
-    apart = next((row.sharding for row in rows if row.sharding != sharding), None)
+    apart = next((row.sharding for row in rows
+                  if not row.sharding.is_equivalent_to(sharding, row.ndim)), None)
     if apart is not None:
         raise ValueError(f"a run's layers are placed apart ({sharding} and {apart}), and its scan reads them "
                          "stacked as one; place a run's layers alike")

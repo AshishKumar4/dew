@@ -434,7 +434,7 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     width, rows = capacity // layout.page_size, slots // groups
     # Each group's part: its rows' every page, or its share of those named.
     part = rows * width if layout.pages is None else layout.pages // groups
-    if layout.pages not in (None, part * groups) or not part:
+    if layout.pages is not None and (not part or layout.pages != part * groups):
         raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows into, "
                          "each holding one at least")
     # The host holds the pages waiting to be written: at most those of two calls that read them out
