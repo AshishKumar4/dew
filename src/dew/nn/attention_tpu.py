@@ -135,16 +135,21 @@ def tpu_visibility(mask, key_valid, key_runs, *, filled, abstract=False):
     if keys == 1 and not filled:
         gate = None if abstract else jnp.swapaxes(four_dimensional(jnp.asarray(mask, bool)), 1, 2)
         return None, key_valid, key_runs, gate
-    if heads != 1 or queries != 1:
+    if queries != 1:
         return mask, key_valid, key_runs, None
     if isinstance(key_runs, KeyBits) and key_runs.bounded:
         # These columns were not part of the original clipping.
         key_runs = dataclasses.replace(key_runs, bounded=False)
     if abstract:
         also = () if key_valid is None else np.shape(key_valid)
-        valid = jax.ShapeDtypeStruct(np.broadcast_shapes((batch, keys), also), bool)
+        rows, length = np.broadcast_shapes((batch, keys), also)
+        valid = jax.ShapeDtypeStruct((rows, length) if heads == 1 else (rows, heads, length), bool)
     else:
-        columns = four_dimensional(jnp.asarray(mask, bool))[:, 0, 0]
+        columns = four_dimensional(jnp.asarray(mask, bool))[:, :, 0]
+        if heads == 1:
+            columns = columns[:, 0]
+        elif key_valid is not None:
+            key_valid = jnp.expand_dims(key_valid, -2)
         valid = columns if key_valid is None else jnp.logical_and(key_valid, columns)
     return None, valid, key_runs, None
 
@@ -172,6 +177,9 @@ def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segm
     rows = visibility_rows(segment_ids=segment_ids, key_valid=key_valid,
                            key_value_seq_lengths=key_value_seq_lengths,
                            key_value_seq_starts=key_value_seq_starts, **visibility)
+    # A dynamic row predicate combined with per-head key columns needs a mask per head.
+    if key_valid is not None and jnp.ndim(key_valid) == 3:
+        count = key_valid.shape[1]
     return max(rows, math.prod(batch)), count
 
 

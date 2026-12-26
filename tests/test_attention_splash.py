@@ -199,8 +199,7 @@ def test_splash_reads_device_visibility_as_operands():
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(grad, pull)
 
-    def bounded(q, k, v, keys, lo, hi, docs, *, implementation="tpu"):
-        gate = (jnp.arange(128) % 3 != 1)[None, None, :, None]
+    def bounded(q, k, v, keys, lo, hi, docs, gate, *, implementation="tpu"):
         y = scaled_dot_product_attention(q, k, v, causal=True, sliding_window=32, softcap=1., mask=gate,
                                          implementation=implementation, segment_ids=docs, key_valid=keys,
                                          key_value_seq_starts=lo, key_value_seq_lengths=hi)
@@ -210,26 +209,31 @@ def test_splash_reads_device_visibility_as_operands():
     at = jnp.arange(128)
     ids = jnp.broadcast_to(1 + at // 64, (2, 128))
     keys = (at[None, :] % 64 == jnp.array([[2], [5]])) | (at[None, :] % 64 == 8)
-    operands = q, q, values, keys, jnp.array([4, 0]), jnp.array([128, 64]), ids
+    bounds = keys, jnp.array([4, 0]), jnp.array([128, 64]), ids
     step = jax.value_and_grad(bounded, argnums=(0, 1, 2), has_aux=True)
-    (_, actual), grads = jax.jit(step)(*operands)
-    (_, expected), pulls = step(*operands, implementation="reference")
-    np.testing.assert_array_equal(actual, expected)
-    for found, wanted in zip(grads, pulls, strict=True):
-        np.testing.assert_array_equal(found, wanted)
+    # Four grouped heads read distinct columns of the same keys, the last one none.
+    columns = (at % 64 == jnp.array([2, 5, 8, 9])[:, None])[None, :, None]
+    grouped = jnp.ones((2, 128, 4, 64))
+    for operands in ((q, q, values, *bounds, (at % 3 != 1)[None, None, :, None]),
+                     (grouped, q, values.at[:, :, 1].multiply(2), *bounds, columns)):
+        (_, actual), grads = jax.jit(step)(*operands)
+        (_, expected), pulls = step(*operands, implementation="reference")
+        np.testing.assert_array_equal(actual, expected)
+        for found, wanted in zip(grads, pulls, strict=True):
+            np.testing.assert_array_equal(found, wanted)
 
     # A per-row key vector must not grow into a score matrix, in either direction.
     length = 4096
     rows = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
     vector = jax.ShapeDtypeStruct((2, length), bool)
-    def loss(x, valid):
-        gate = (np.arange(length) % 3 != 1)[None, None, :, None]
+    def loss(x, valid, gate):
         return scaled_dot_product_attention(x, x, x, key_valid=valid, mask=gate, causal=True,
                                             softcap=1.0, implementation="tpu").sum()
 
-    lowered = jax.jit(jax.grad(loss)).lower(rows, vector)
-    assert not [op for op, _, _, written in _operations(lowered)
-                if any(shape[-2:] == (length, length) for shape, _ in written)]
+    for shape in ((1, 1, length, 1), (2, 2, 1, length)):
+        lowered = jax.jit(jax.grad(loss)).lower(rows, vector, jax.ShapeDtypeStruct(shape, bool))
+        assert not [op for op, _, _, written in _operations(lowered)
+                    if any(shape[-2:] == (length, length) for shape, _ in written)]
 
 
 @on_tpu
