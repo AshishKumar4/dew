@@ -18,14 +18,21 @@ class CuptiHeld(RuntimeError):
 lifecycle = threading.Lock()
 capture: Profiler | None = None
 reading = False
-detach: Callable[[], None] | None = None
+_detach: Callable[[], None] | None = None
 _owners = 0
+
+
+def set_capture(owner: Profiler | None) -> None:
+    """Transfer CUPTI ownership under the lifecycle lock, together with the profiler's phase change."""
+    global capture, _detach
+    capture = owner
+    _detach = None
 
 
 @contextmanager
 def session() -> Iterator[None]:
     """Detach once the last timer and its last read have both ended."""
-    global _owners, detach
+    global _owners, _detach
     with lifecycle:
         _owners += 1
     try:
@@ -33,8 +40,8 @@ def session() -> Iterator[None]:
     finally:
         with lifecycle:
             _owners -= 1
-            if not _owners and detach is not None:
-                release, detach = detach, None
+            if not _owners and _detach is not None:
+                release, _detach = _detach, None
                 release()
 
 
@@ -44,7 +51,7 @@ def measurement(held: type[Exception], finalize: Callable[[], None] | None) -> I
 
     A rejected subscription means an external profiler took over, even if an earlier call succeeded.
     """
-    global reading, detach
+    global reading, _detach
     with session():
         with lifecycle:
             if capture is not None:
@@ -53,12 +60,12 @@ def measurement(held: type[Exception], finalize: Callable[[], None] | None) -> I
                 raise CuptiHeld("another device timing is reading CUPTI")
             reading = True
             if finalize is not None:
-                detach = finalize
+                _detach = finalize
         try:
             yield
         except held as error:
             with lifecycle:
-                detach = None
+                _detach = None
             raise CuptiHeld(str(error)) from error
         finally:
             with lifecycle:

@@ -405,8 +405,7 @@ class Profiler:
                 raise ProfileRunning("A Dew profile is already running in this process")
             if _cupti.reading:
                 raise ProfileRunning("A device timing is using CUPTI in this process")
-            _cupti.detach = None
-            _cupti.capture = self
+            _cupti.set_capture(self)
             self._phase = "starting"
         session: jax.profiler.ProfileSession | None = None
         try:
@@ -465,7 +464,7 @@ class Profiler:
     def _released(self) -> None:
         """Hold no capture, so another profiler may start one in this process."""
         with _cupti.lifecycle:
-            _cupti.capture = None
+            _cupti.set_capture(None)
             self._phase = None
             self._capture = None
             self._converter = None
