@@ -942,17 +942,21 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     tokens fill a tile of them (`_under_a_tile`: a decode step's token does not). A read of
     one and no adapters is one pass over the sources where Rime's launch runs (`kernels.mixed_sources`,
     `mixed_sources.launches`: a GPU's, its sources in a dtype it computes), the offset formed where it reads
-    it and the shifted stream its one write; any other (a CPU's or a TPU's, or a float64 read's at its own
-    width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which
-    XLA fuses into the read and its consumers as it fuses the adapters' products: a kernel's operands and fp32
-    departure formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row
-    17566)."""
-    from .kernels import mixed_sources
+    it and the shifted stream its one write; a read of whole sources XLA's arithmetic unless the run names the
+    mixed read's kernel (`generation.chosen(mixed_sources=...)`), which its selector then admits or refuses,
+    as it does any read the run names it for (a CPU's, a float64 one's); any other (a CPU's or a TPU's, or a
+    float64 read's at its own width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed
+    as `state - opened`, which XLA fuses into the read and its consumers as it fuses the adapters' products: a
+    kernel's operands and fp32 departure formed around them moved a looped 40-layer B300 step's XLA traffic
+    from 368.6 to 730.8 GB (row 17566)."""
+    from .kernels import generation, mixed_sources, selection
 
     values = tuple(values)
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
+    partial = _is_partial(values[-1])
+    shifted_partial = state is not None and partial and state is values[-1].state
     # Priced only where a shift is offered (adapters): a decode step's tokens or a scalar time's read XLA's.
     on_xla = adapted and (_under_a_tile(values)
                           or (fixed_scores is not None and scalar_time_prefers_xla(values, at)))
@@ -963,7 +967,6 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         # Preserve `Partial(state, anchor)` into `rows_per_shard` so an Explicit shard with one local example
         # forms the offset inside `adapted_read.adapted_shift_bound` and reuses `state` without eager
         # materialization; only form whole sources locally if the shard's grouped GEMM actually runs.
-        shifted_partial = state is not None and _is_partial(values[-1]) and state is values[-1].state
         # A site's starts, its stated floats, a constant of the shift's program; an array of them (a scan's
         # layer row, concrete or traced) an operand of its map.
         stated = isinstance(starts, tuple)
@@ -979,8 +982,12 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
                     *(() if stated else (jnp.asarray(starts),)))
         return mixed_sources.rows_per_shard(shifting, operands, residual_axes(_leaf(values[0])), (True,),
                                             rowed=2)[0]
-    whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
-    if whole or adapted or not mixed_sources.launches(values):
+    whole = not partial or (state is not None and not shifted_partial)
+    # Whole sources, or a read no launch takes, read XLA's arithmetic by default, which fuses it into the read
+    # and its consumers; a run naming the mixed read's kernel has its selector take any read (admitted, or
+    # refused, by it). An adapted read is its shift's (the grouped products' choice), never the mixed read's.
+    named = selection.forced(generation.Choice.MIXED_SOURCES)
+    if adapted or (named is None and (whole or not mixed_sources.launches(values))):
         # XLA's arithmetic. Of tables held as one copy a device (a training step's on a mesh,
         # `sharding.Replicas`) on each shard's own rows with its own copy (`mixed_sources.rows_per_shard`), so
         # the tables' gradients stay in the copies, summed once a step where XLA summed them over the devices
@@ -996,15 +1003,16 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         axes = residual_axes(_leaf(values[0]))
         departure = (mixed_sources.rows_per_shard(departed, operands, axes, (True,), rowed=1)
                      if held_as_copies(tables) else departed(*whole_tables(operands)))[0]
-        if state is None:
+    else:
+        leaf = _leaf(values[0])
+        known = _known(tables, at_least_fp32(leaf.dtype), values)
+        departure, = mixed_sources.whole_mixed_sources(
+            values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
+            bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
+            shifted=shifted_partial, axes=residual_axes(leaf))
+        if shifted_partial:
             return departure
-        return (state.astype(departure.dtype) + departure).astype(state.dtype)
-    leaf = _leaf(values[0])
-    known = _known(tables, at_least_fp32(leaf.dtype), values)
-    return mixed_sources.whole_mixed_sources(
-        values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
-        bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
-        shifted=state is not None, axes=residual_axes(leaf))[0]
+    return departure if state is None else (state.astype(departure.dtype) + departure).astype(state.dtype)
 
 
 def _formed(source):

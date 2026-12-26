@@ -323,6 +323,7 @@ def seeded_cells(family: str) -> list:
 
 FLOWS: tuple[str, ...] = (
     "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu",
+    "tests/test_gpu_attention.py::test_the_mixed_sources_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_gemm_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu",
     "tests/test_gpu_gemm.py::test_the_low_rank_matrix_holds_on_this_gpu",

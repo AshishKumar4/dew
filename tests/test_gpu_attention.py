@@ -131,3 +131,12 @@ def test_the_decode_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.seeded_cells("decode"))
 
 
+@pytest.mark.generations("sm80", "sm90")
+def test_the_mixed_sources_matrix_holds_on_this_gpu():
+    """The mixed read's check-1 matrix run natively (`mixed_sources_matrix`), each cell of this GPU's
+    generation: an anchored read's departure and a mixture's, forward and backward, on Rime's launch on par
+    with XLA's arithmetic from float64 truth. The mixed read's selector gives a GPU's reads the launch, which
+    only this run checks natively (row 20339)."""
+    run_cells(cells_of(kernel_matrix.check("mixed_sources")))
+
+

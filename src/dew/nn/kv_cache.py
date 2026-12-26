@@ -1739,13 +1739,15 @@ def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | N
     """Why Rime's plan declines a shard's part of `case`'s step on `sm` (`attention_rime.decode_planned`), or
     a work list's (`listed`, each of whose queries reads its own span of its row's keys); None if admitted."""
     from dew.nn import attention_rime
+    from dew.nn.attention import products_precision
 
     planned = attention_rime.decode_planned(
         sm, case.rows, case.queries, case.keys, case.heads // case.head_shards,
         case.kv_heads // case.head_shards, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
         accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
-        sources=listed and case.page_size is None, quantized=case.quantized, query_sinks=case.query_sinks)
+        sources=listed and case.page_size is None, quantized=case.quantized, query_sinks=case.query_sinks,
+        precision=products_precision(case.dtype, None))
     return None if planned else (f"no decode of {case.rows} rows over {case.keys} keys" if listed
                                  else f"no decode over pages of {case.page_size} keys")
 
