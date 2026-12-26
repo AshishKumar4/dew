@@ -570,28 +570,39 @@ def mxfp8_normalized(blocks: jax.Array, axis: int, dtype) -> tuple[jax.Array, ja
     return blocks.astype(dtype) * exact_power2(-exponent, dtype), stored
 
 
-SCALE_ROWS, SCALES_A_ROW, _LANES, _TILE_ORDER = _rime.block_scale_layout()
-"""Block-scale geometry and axis order shared with the quantizer and GEMM emitters."""
-SCALE_TILE = (_LANES, SCALE_ROWS * SCALES_A_ROW // _LANES)
+class ScaleTile(NamedTuple):
+    rows: int
+    columns: int
+    lanes: int
+    order: tuple[int, ...]
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.lanes, self.rows * self.columns // self.lanes
+
+
+@functools.cache
+def scale_tile() -> ScaleTile:
+    """Read the shared block-scale layout when a quantizer or product first needs it."""
+    return ScaleTile(*_rime.block_scale_layout())
 
 
 def scale_tiles(rows: int, scales: int) -> tuple[int, int, int, int]:
-    """The shared-memory shape of `rows` rows' `scales` scales each as the block-scaled products read them
-    (`tcgen05.scales_layout`; `async_copy_scales_to_tmem`'s `(MN // 128, K // 4, 32, 16)`): a tile
-    (`SCALE_TILE`) each 128 rows' four scales."""
-    return (rows // SCALE_ROWS, scales // SCALES_A_ROW, *SCALE_TILE)
+    """The shared-memory shape of tiled scales for a block-scaled product."""
+    tile = scale_tile()
+    return (rows // tile.rows, scales // tile.columns, *tile.shape)
 
 
 def scales_tileable(shape: tuple[int, ...]) -> bool:
-    """Whether block scales `[..., rows, scales]` lay out in whole tiles (`scales_tiled`): whole 128s of rows
-    (`SCALE_ROWS`) and whole fours of scales a row (`SCALES_A_ROW`)."""
+    """Whether block scales [..., rows, scales] fill whole tiles."""
     *_, rows, columns = shape
-    return rows % SCALE_ROWS == 0 and columns % SCALES_A_ROW == 0
+    tile = scale_tile()
+    return rows % tile.rows == 0 and columns % tile.columns == 0
 
 
 def _in_tile_order(split: jax.Array, lead: int) -> jax.Array:
-    """`split`'s five tile axes past its `lead` ones in `_TILE_ORDER`."""
-    return jnp.transpose(split, (*range(lead), *(lead + axis for axis in _TILE_ORDER)))
+    """Permute the five tile axes following the batch axes."""
+    return jnp.transpose(split, (*range(lead), *(lead + axis for axis in scale_tile().order)))
 
 
 def scales_tiled(scales: jax.Array, placed: jax.sharding.NamedSharding | None = None) -> jax.Array:
@@ -601,10 +612,10 @@ def scales_tiled(scales: jax.Array, placed: jax.sharding.NamedSharding | None = 
     (`sharding.explicit_spec`) where an axis splits them, each device's share whole tiles: its rows' split
     the tiles' rows', its scales' the tiles' columns'."""
     *lead, rows, columns = scales.shape
-    lanes = SCALE_TILE[0]
+    tile = scale_tile()
     *lead_p, rows_p, columns_p = (None,) * scales.ndim if placed is None else placed.spec
-    split = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
-                           SCALES_A_ROW,
+    split = scales.reshape(*lead, rows // tile.rows, tile.rows // tile.lanes, tile.lanes,
+                           columns // tile.columns, tile.columns,
                            out_sharding=_placed(placed, *lead_p, rows_p, None, None, columns_p, None))
     return _in_tile_order(split, len(lead)).reshape(
         *lead, *scale_tiles(rows, columns),
@@ -617,10 +628,11 @@ def scales_untiled(tiled: jax.Array, placed: jax.sharding.NamedSharding | None =
     placement where an axis splits them (`scales_tiled`'s)."""
     *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
     *lead_p, rows_p, columns_p, _, _ = (None,) * tiled.ndim if placed is None else placed.spec
-    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW,
+    tile = scale_tile()
+    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, tile.rows // lanes, tile.columns,
                           out_sharding=_placed(placed, *lead_p, rows_p, columns_p, None, None, None))
     rows = _in_tile_order(split, len(lead))
-    return rows.reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW,
+    return rows.reshape(*lead, row_tiles * tile.rows, column_tiles * tile.columns,
                         out_sharding=_placed(placed, *lead_p, rows_p, columns_p))
 
 
@@ -663,8 +675,7 @@ def scales_in_tiles(scales):
 def tiled_on_devices(scales: jax.Array) -> bool:
     """Whether block scales `[..., rows, scales]` lay out in their tiles where they lie (`scales_in_tiles`):
     no Explicit axis splitting their rows or their scales, or each device's share of them whole tiles
-    (`SCALE_ROWS` rows, `SCALES_A_ROW` scales a row), which is then its own tiles; a share
-    of a part of a tile lays out in rows, as the block-scaled products read them too."""
+    from the same layout. A partial tile stays in row order."""
     from dew.mesh import mesh_axes
     from dew.nn.sharding import explicit_spec
 
@@ -677,16 +688,15 @@ def tiled_on_devices(scales: jax.Array) -> bool:
     def devices(entry) -> int:
         return math.prod(placed.mesh.shape[axis] for axis in mesh_axes(entry))
 
-    return (rows_p is None or rows % (SCALE_ROWS * devices(rows_p)) == 0) and (
-        columns_p is None or columns % (SCALES_A_ROW * devices(columns_p)) == 0)
+    tile = scale_tile()
+    return (rows_p is None or rows % (tile.rows * devices(rows_p)) == 0) and (
+        columns_p is None or columns % (tile.columns * devices(columns_p)) == 0)
 
 
 def _tiled_extents(rows: int, scales: int) -> tuple[int, int]:
-    """Block scales' rows and scales a row as their tiles hold them (`scales_in_tiles`): whole 128s of rows
-    (`SCALE_ROWS`) and fours of scales a row (`SCALES_A_ROW`)."""
-
-    return (-(-rows // SCALE_ROWS) * SCALE_ROWS,
-            -(-scales // SCALES_A_ROW) * SCALES_A_ROW)
+    """Round both logical axes up to whole block-scale tiles."""
+    tile = scale_tile()
+    return (-(-rows // tile.rows) * tile.rows, -(-scales // tile.columns) * tile.columns)
 
 
 @overload

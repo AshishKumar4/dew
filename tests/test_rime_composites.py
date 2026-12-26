@@ -391,9 +391,12 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
 
 @NATIVE_RIME
 def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
-    def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks):
+    def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks, *, split=False):
         cache = composites.DecodeCache(keys, values, table=pages, head_major=True, scales=(k_scale, v_scale))
-        return composites.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks)
+        if split:
+            return composites.attention_decode_split(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
+                                                     splits=2)
+        return composites.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks)[0]
 
     shape = jax.ShapeDtypeStruct
     pool, scale = shape((4, 2, 16, 128), jnp.int8), shape((4, 2, 16), jnp.float32)
@@ -403,8 +406,12 @@ def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
     # One live value at 1/2 competes with a zero sink at equal logits.
     values = [jnp.full(x.shape, v, x.dtype)
               for x, v in zip(args, (0, 1, 1, 1, 0.5, 1, 1, 0), strict=True)]
-    out, _ = decode(*values)
-    np.testing.assert_array_equal(out, jnp.full_like(out, 0.25), strict=True)
+    sinks = values.pop()
+    for split in (False, True):
+        step = functools.partial(decode, *values, split=split)
+        out, tangent = jax.jvp(step, (sinks,), (jnp.ones_like(sinks),))
+        np.testing.assert_array_equal(out, jnp.full_like(out, 0.25), strict=True)
+        np.testing.assert_array_equal(tangent, jnp.full_like(out, -0.125), strict=True)
 
 
 def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
@@ -948,18 +955,22 @@ def test_a_steps_flop_count_sizes_each_rime_launch_as_its_kind_counts_its_work()
 
     reads = 32
 
-    def selected(q, k, v, cotangent, start, end):
-        spans = composites.Spans(start, end)
-        out, lse, tail = composites.attention_surface(q, k, v, spans=spans, reads=reads, **given)
-        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail, spans=spans,
-                                                      **given)
-        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, spans=spans,
-                                                           reads=reads, **given)
+    def selected(q, k, v, cotangent, start, end, *, fill=None):
+        bounds = dict(given, spans=composites.Spans(start, end), reads=reads, reached=(reads - 1, 0),
+                      fill=fill)
+        out, lse, tail = composites.attention_surface(q, k, v, **bounds)
+        (delta,) = composites.attention_surface_delta(q, k, v, cotangent, out, lse, tail,
+                                                      products=fill is not None, **bounds)
+        return out, *composites.attention_surface_backward(q, k, v, cotangent, lse, tail, delta, **bounds)
 
     chosen = 2.0 * batch * sum(min(query + 1, reads) for query in range(length))
     hardware = 3 * chosen * (head + head) + chosen * head
-    counted(selected, [*operands, *[((batch, length), jnp.int32)] * 2], three,
-            (3 * chosen * (head + head), hardware, 0, hardware))
+    selected_specs = [*operands, *[((batch, length), jnp.int32)] * 2]
+    counted(selected, selected_specs, three, (3 * chosen * (head + head), hardware, 0, hardware))
+    square = 2.0 * batch * length * length
+    full = square * (head + head)
+    counted(lambda *xs: selected(*xs, fill=0.0), selected_specs, three,
+            (3 * full, 4 * full + square * head, 0, 0))
 
     tokens, columns, groups = 512, 128, 4
     product = 2.0 * tokens * depth * columns
