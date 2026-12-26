@@ -484,7 +484,7 @@ class Trainer(Generic[Loss, Effects]):
         self._update_known()
         initializer = self.objective.initializer if initializer is None else initializer
         from dew.nn.inputs import request_key
-        ready_process()  # A key given here opens the backend as the run's does (`key`).
+        self._ready()  # A key given here opens the backend as the run's does (`key`).
         key = self.key if key is None else request_key(key)
         if not self.host_master and jax_core.trace_state_clean():
             # One program of this body (`drawn_once`), kept by the class only over the objective's own
@@ -561,12 +561,12 @@ class Trainer(Generic[Loss, Effects]):
 
     @property
     def key(self) -> jax.Array:
-        """The run's PRNG key: the one it was given, or its seed's, made when first read, which every
-        path that builds state does, after readying the process (`ready_process`) and outside any
-        trace: constructing a trainer opens no backend before its flags and cache are set."""
+        """The run's PRNG key: the one it was given, or its seed's, made when first read, which every path
+        that builds state does, after readying the process (`_ready`) and outside any trace: constructing a
+        trainer opens no backend before its flags and cache are set."""
         if self._key is None:
             from dew.nn.inputs import request_key
-            ready_process()
+            self._ready()
             with jax.ensure_compile_time_eval():
                 self._key = request_key(self._given_key)
         return self._key
@@ -842,7 +842,7 @@ class Trainer(Generic[Loss, Effects]):
         the step holds it, which `compile` takes: a pipelined run's layers stacked by stage, and a one-stage
         scan's runs of parameters stacked as the scan reads them; `stored` reads it on its stored layers.
         """
-        ready_process()
+        self._ready()
         _restoring.reset_objective(self)
         with selecting(self.checkpoints):
             start = self._started()
@@ -884,13 +884,19 @@ class Trainer(Generic[Loss, Effects]):
         ahead runs the programs compiled with it as compiled (`AheadOfTime.taking`), compiling none."""
         return contextlib.nullcontext() if self._compiler.ahead is None else self._compiler.ahead.taking()
 
+    def _ready(self) -> None:
+        """Ready the process (`ready_process`) on the runtime probes of a step compiled ahead it holds."""
+        from dew.training.ahead import probes_handed
+        ahead = self._ahead_handed or self._compiler.ahead
+        with probes_handed(*(() if ahead is None else (ahead.probes, ahead.built, ahead.calls))):
+            ready_process()
+
     def _handed_ahead(self) -> None:
-        """Take the step compiled ahead this trainer was handed, once the process is readied
-        (`ready_process`, the backend opened at the run's share): every rank agrees on target admission
-        and local refusal (`agreed_values`) before entering later collectives (row 18990)."""
+        """Take the step compiled ahead this trainer was handed once the process is readied (`_ready`): every
+        rank agrees on target admission and local refusal before later collectives (row 18990)."""
         if self._ahead_handed is None:
             return
-        ready_process()
+        self._ready()
         handed, devices = self._ahead_handed, list(self.device_mesh.devices.flat)
         admitted, verdicts = _coordination.agreed_values(
             "ahead-of-time target admission", lambda: handed.runnable(devices), lambda s: s is not None)
@@ -1265,14 +1271,9 @@ class Trainer(Generic[Loss, Effects]):
         the run trains (`Observe`). `device_prefetch` training batches are placed on the devices ahead of
         the step, which the step's memory plan holds room for. The process is readied first
         (`dew._process.ready_process`), as `prepare_process` readies it: a program that never called
-        that gets Dew's log handler, and one whose JAX opened on the CPU beside an NVIDIA GPU stops. A run
-        handed a step compiled ahead holds its runtime probes while it runs (`ahead.probes_handed`).
+        that gets Dew's log handler, and one whose JAX opened on the CPU beside an NVIDIA GPU stops.
         """
-        from dew.training.ahead import probes_handed
-
-        ahead = self._ahead_handed or self._compiler.ahead
-        with probes_handed(*(() if ahead is None else (ahead.probes, ahead.built, ahead.calls))):
-            return self._fit(dataset, state=state, resume=resume, **asked)
+        return self._fit(dataset, state=state, resume=resume, **asked)
 
     @in_trainer_scope
     @ruled
@@ -1282,7 +1283,7 @@ class Trainer(Generic[Loss, Effects]):
         """Continue at the step and cursor admitted by `RunConfig.train`, or admit them once here."""
         startup = Startup()
         directory = None if self.checkpoints is None else self.checkpoints.directory
-        ready_process()
+        self._ready()
         cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
         with (_faults.recording(directory), signal_wake(),
               selecting(self.checkpoints if state is None else None) as scope):

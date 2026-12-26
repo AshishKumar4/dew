@@ -484,7 +484,8 @@ class AheadOfTime:
 
         @functools.cache
         def load(digest: str) -> jax.stages.Compiled:
-            return self.starts[digest].loaded(devices())
+            with probes_handed(self.probes, self.built, self.calls):
+                return self.starts[digest].loaded(devices())
 
         return taking({digest: functools.partial(load, digest) for digest in self.starts})
 
@@ -567,7 +568,8 @@ class AheadOfTime:
         self.held(found)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
             raise ValueError((AT_RUN if self.at_run else UNTUNED) % self.generation)
-        return self.executable.loaded(found)
+        with probes_handed(self.probes, self.built, self.calls):
+            return self.executable.loaded(found)
 
     def held(self, devices: Sequence) -> None:
         """Refused, naming what differs, where `devices` are not the target the step was built for
@@ -1092,10 +1094,8 @@ class AheadPrograms:
 
 
 _OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own", "probes", "calls"})
-"""Optional cache-only `AheadOfTime` fields added after initial release; prior artifacts migrate cleanly with
-defaults (`None`, `()`, `False`) so they still reach trace-and-fingerprint admission (row 18795). A step that
-ran its commit apart was never saved before one could say so (`AheadOfTime.commit`), nor one its own run
-compiled (`AheadOfTime.own`)."""
+"""Optional `AheadOfTime` fields added after initial release, which prior artifacts migrate with defaults
+(`None`, `()`, `False`), still reaching trace-and-fingerprint admission (row 18795)."""
 
 
 class _AheadUnpickler(pickle.Unpickler):
@@ -1374,11 +1374,10 @@ def probes_built(device, programs: Sequence[jax.stages.Compiled]
 def probes_handed(probes: Mapping[str, Executable] | None = None, target: BuildTarget | None = None,
                   calls: Sequence[str] | None = None) -> contextlib.AbstractContextManager[None]:
     """The block a run of programs compiled ahead holds their runtime probes (`probes_built`) and readies
-    their library calls (`calls`) alone in (`runtime_calls.handing`), each GPU a probe runs on taking them as
-    it probes it, opening no backend: loaded onto it by their fingerprints there (`options.placed`) where it
-    is one of `target`'s (`BuildTarget.differences` of it none), else none. A file that states no calls,
-    saved before probes were admitted as programs are (one may hold a convolution's left to run time), hands
-    none and its run readies every handle as a run without a file does."""
+    their library calls (`calls`) alone in (`runtime_calls.handing`), each GPU a probe runs on taking them,
+    opening no backend: loaded onto it by their fingerprints there (`options.placed`) where it is one of
+    `target`'s (`BuildTarget.differences` of it none). A file stating no calls, saved before probes were
+    admitted as programs are (a convolution's left to run time among them), hands none."""
     if calls is None or target is None:
         return contextlib.nullcontext()
     one = dataclasses.replace(target, devices=1)
@@ -1528,12 +1527,13 @@ def handed(ahead: AheadOfTime | None) -> Iterator[None]:
     kernel launch configs refused are its compiles' alone (`AheadOfTime.refusals`), in a scope of their
     own (`refusals.scope`), whatever this process or its cache refused of other programs, each launch
     derives for the GPU it was compiled for (`AheadOfTime.derived_for`), whatever this GPU's own facts,
-    and its window commits in its step's program (`stepping_whole`). Without one, the process's own
-    refusals and facts."""
+    and its window commits in its step's program (`stepping_whole`), its runtime probes held
+    (`probes_handed`). Without one, the process's own refusals and facts."""
     if ahead is None:
         yield
         return
-    with refusals.scope(), reproducing(ahead.derived_for(gpu_target())):
+    with (refusals.scope(), reproducing(ahead.derived_for(gpu_target())),
+          probes_handed(ahead.probes, ahead.built, ahead.calls)):
         refusals.refuse(ahead.refusals)
         yield
 

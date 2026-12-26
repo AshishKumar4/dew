@@ -36,7 +36,7 @@ from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
 from dew.nn.kernels.templates import assembled, compiling, refusals
-from dew.nn.protocols import Looped
+from dew.nn.protocols import GATHERED_COPY, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
@@ -777,7 +777,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     banked: dict[tuple[str, int], int] = dataclasses.field(default_factory=dict)
     """By rung and split, a batch preparation's misses: the copies resident beside it (`released`)."""
     unproven: list[Rung] = dataclasses.field(default_factory=list)
-    """The copy-free releases a GPU miss priced at nothing (`copies_measured`): last (`unproven_asked`)."""
+    """The copy-free releases a GPU miss priced at nothing, asked last (`deferred_release`)."""
     jump: dict[str, JSON] = dataclasses.field(default_factory=dict)
     """What its jump read (`jumped`): the place and split every process read as fitting off the start's
     schedule, what the start was short by there and what the place frees, or why it read none; empty where its
@@ -1102,13 +1102,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self.sampled = None
         if fit and candidate.sampled is not None:
             if ahead is not None and ahead.sampled is not None:
-                # The sampled step compiled ahead with the step, lowered as its compile lowered it
-                # (`handed`), which its target compiles none of.
+                # The sampled step compiled ahead with the step, lowered and loaded as its compile lowered it
+                # (`handed`, its runtime probes held), which its target compiles none of.
                 with handed(ahead):
                     sampled = candidate.sampled()
-                sampled_ahead = ahead.sampled
-                loaded = admitted_or_missed(
-                    lambda: sampled_ahead.taken(sampled, jax.devices(), options), self.refusals)
+                    sampled_ahead = ahead.sampled
+                    loaded = admitted_or_missed(
+                        lambda: sampled_ahead.taken(sampled, jax.devices(), options), self.refusals)
                 self.sampled = None if loaded is None else Companion(sampled, loaded)
                 fit, headroom, admitted = self.fitting(loaded, candidate, options)
             else:
@@ -1124,23 +1124,23 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if ahead is not None and ahead.prepare is not None:
                 with handed(ahead):
                     prep_lowered = candidate.prepare()
-                prep_ahead = ahead.prepare
-                loaded_prep = admitted_or_missed(
-                    lambda: prep_ahead.taken(prep_lowered, jax.devices(), options), self.refusals)
+                    prep_ahead = ahead.prepare
+                    loaded_prep = admitted_or_missed(
+                        lambda: prep_ahead.taken(prep_lowered, jax.devices(), options), self.refusals)
                 self.prepare = None if loaded_prep is None else Companion(prep_lowered, loaded_prep)
-                prep_fit, prep_room, prep_admitted = self.fitting(loaded_prep, candidate, options,
-                                                                  role="prepare")
+                prep_fit, prep_room, prep_admitted = self.fitting(
+                    loaded_prep, candidate, options, role="prepare")
             else:
                 self.prepare, (prep_fit, prep_room, prep_admitted) = self._companion(
                     split, candidate, candidate.prepare(), options, kind="prepare")
             if not prep_fit:
-                # A miss of its preparation's, judged by that program's memory and admission (`banked`).
-                judged = judged if self.prepare is None else self.prepare.executable
-                fit, self.prepare, admitted = False, None, prep_admitted
-                headroom = prep_room if headroom is None else (
-                    headroom if prep_room is None else min(headroom, prep_room))
-                compute = candidate.prepared.compute
-                self.banked[(self.rung(), split)] = placed_bytes(compute, memory="device") if compute else 0
+                # Its preparation's miss, judged by its own memory, admission and room (none where refused).
+                judged = None if self.prepare is None else self.prepare.executable
+                fit, self.prepare, admitted, headroom = False, None, prep_admitted, prep_room
+                # Its copies' own bytes, beside which a looped block's gathered copy stays whatever it reads.
+                bank = {name: tree for name, tree in (candidate.prepared.compute or {}).items()
+                        if name != GATHERED_COPY and candidate.copies}
+                self.banked[(self.rung(), split)] = placed_bytes(bank, memory="device")
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
             self.commit, (committed, commit_room, _) = self._companion(
@@ -1252,14 +1252,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         _log.log(logging.INFO if fit else logging.WARNING, SEARCHED, key[1], split, probe.rows,
                  probe.compile_seconds, probe)
         if not fit and headroom is not None and probe.temp is not None:
-            # The measured program's peak, the sampled variant's too; none of a preparation's, which prepares
-            # the whole batch whatever the split, so a finer split frees none of its miss (`banked`).
+            # The measured program's peak, the sampled variant's too; none of a preparation's, whose schedule
+            # no remat or step place reads (`banked`): its temporaries, each microbatch's, scale whole.
             prepared = (key[1], split) in self.banked
             live = None if judged is None or prepared else LiveSet.of(
                 judged, batch_rows(candidate), profiled=not self.asked or self.rung_now() == self.jumping)
             # Its temporaries a microbatch's rows scale, as its live set states them, those it states no
             # provenance of among them (the most a split can free of them); every one where it states none.
-            scaled = 0 if prepared else probe.temp if live is None else live.scaled + live.unknown
+            scaled = probe.temp if live is None else live.scaled + live.unknown
             self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom,
                                                       None if live is None else live.profile)
             if live is not None:
@@ -2007,23 +2007,22 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return bool(found) and all(freed < short for freed, short in found)
 
     def copies_measured(self, rung: str) -> bool:
-        """Whether a GPU's step at `rung` releasing its narrow copies frees none of its measured peaks on any
-        process (`released`), casting its weights whole without them: a model that defers it (row 20352)."""
+        """Whether a GPU's release of `rung`'s copies frees none of its peaks on any process (`released`)."""
         found = released(self.probes, self.live, rung, self.banked)
         gpu = is_gpu(self.mesh.devices.flat[0].platform)
         return all(self.gather(gpu and bool(found) and not any(freed for freed, _ in found)))
 
     def deferred_release(self, start: Rung, begun: str) -> bool:
-        """Whether the release of `start`'s narrow copies, a resident bank its step reads (`copies`), which
-        its miss at `begun` priced at nothing (`copies_measured`), is deferred, asked last (`unproven`)."""
-        deferred = start.narrow and self.copies and self.copies_measured(begun)
+        """Whether the release of `start`'s narrow copies, a bank its step at `begun` holds (its lowerings'
+        `Candidate.copies`), which its miss there priced at nothing (`copies_measured`), is asked last."""
+        held = any(candidate.copies for (_, rung), candidate in self.lowered.items() if rung == begun)
+        deferred = start.narrow and held and self.copies_measured(begun)
         if deferred and (release := dataclasses.replace(start, narrow=False)) not in self.unproven:
             self.unproven.append(release)
         return deferred
 
     def unproven_asked(self, ask: Ask, parted: Parted) -> int | None:
-        """The split the first release deferred (`unproven`) fits at, asked once each, last, before the search
-        refuses or keeps state in the host's memory (row 20352); None where none fits."""
+        """The split the first release deferred (`unproven`) fits at, each asked last, once (row 20352)."""
         for release in self.unproven:
             if release not in self.asked and (split := ask(
                     release, "no other rung fits the devices; compiling it again without its narrow copies, "
@@ -2257,8 +2256,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # so a second jump that reads no place keeps the first's miss.
         missed = {"missed": self.jump} if self.jump is not None and self.jump.get("jumped") else {}
         ladder = self.ladder(start, narrow, ns_group, remat_set=self.remat_set, defaults=self.own_defaults())
-        # Each place once where the step reads no copies (`placed`, row 14129); the source's copy-free twin
-        # asked last where its miss priced their release at nothing (`copies_measured`).
+        # Each place once (`placed`, row 14129); a copy-free twin priced at nothing last (`deferred_release`).
         places = placed(start, [rung for rungs in ladder for rung in rungs], self.copies,
                         released=not self.deferred_release(start, begun))
         profiles = {split: live.profile for (rung, split), live in self.live.items()

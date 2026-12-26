@@ -97,8 +97,8 @@ def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_ba
 
 def test_a_release_its_miss_priced_at_nothing_is_deferred_only_where_its_step_reads_a_resident_bank():
     """A copy-free release the start's miss priced at nothing (`copies_measured`) is asked last (`unproven`)
-    only where the step reads a resident bank of narrow copies (`FitSearch.copies`): a step reading none
-    lowers one program either way, asked once (row 14129), and defers no second ask of it (row 20352)."""
+    only where the start's lowerings hold a bank of narrow copies (`Candidate.copies`): a step holding none
+    (an fp32 model's) lowers one program either way, asked once (row 14129), and defers no second ask."""
     from types import SimpleNamespace
 
     from dew.training.planning import FitSearch, Rung
@@ -106,7 +106,8 @@ def test_a_release_its_miss_priced_at_nothing_is_deferred_only_where_its_step_re
     model = lm(policy="auto").objective.model
     start = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
     for copies, measured, deferred in ((True, True, True), (False, True, False), (True, False, False)):
-        search = SimpleNamespace(copies=copies, unproven=[],
+        bank = SimpleNamespace(copies={("w",): "bfloat16"} if copies else {})
+        search = SimpleNamespace(lowered={(1, "start"): bank}, unproven=[],
                                  copies_measured=lambda begun, read=measured: read)
         assert FitSearch.deferred_release(search, start, "start") is deferred, (copies, measured)
         assert search.unproven == ([dataclasses.replace(start, narrow=False)] if deferred else []), search
