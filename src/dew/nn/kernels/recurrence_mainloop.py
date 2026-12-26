@@ -262,7 +262,7 @@ def walk_once(form: Transition, recomputed: bool, context: tuple, *, held: int =
     """Trace once within a layer stack. A split depends on the target and numerics in `setting.context`.
     The portable walk launches no kernel and records no route, so its trace needs no receipt identity."""
     del context
-    walked = _walk(_delta_forms(form), form.width, recomputed, held, documents, added, turned)
+    walked = _walk(form, recomputed, held, documents, added, turned)
 
     @nested
     def recurrence_walk(operands, h):
@@ -351,7 +351,7 @@ def _headed_entry(entry, heads: int, work, *varying) -> tuple:
                                                      jnp.moveaxis(weight, 2, 1)))
 
 
-def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0, added: bool = False,
+def _walk(form: Transition, recomputed: bool, held: int = 0, documents: int = 0, added: bool = False,
           turned: bool = False):
     """`xla_mainloop`'s walk over every row's and head's chunks (`[rows, heads, chunks, C, ...]` operands and
     the memory entering), by the token update's derived `forms` (`dew.algebra.scan`): each chunk's values
@@ -371,11 +371,13 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
     document that took it up and joins the walk's at the token that stored it; a given memory's is its own,
     the walk's last memory's cotangent the row's. Its sizes are the tokens' and the table's, none the
     documents' bound's but the operands' own."""
-    def entered(operands, h, segments):
+    # Close over the transition alone. The derived functions also hold the mutable cache of carry
+    # splits, which is private to the derivation and never part of a walk's identity.
+    def entered(forms, operands, h, segments):
         memory, forked = taken_up(h, added, turned)
         # The walk's decay in the forms' own carry dtype (`Derived.init`'s, the state's float32 at least).
         empty = forms.init({})[0]
-        decayed = varying_like(jnp.zeros((width,), empty.dtype), *jax.tree.leaves(operands))
+        decayed = varying_like(jnp.zeros((form.width,), empty.dtype), *jax.tree.leaves(operands))
         if forked is not None:
             outputs, entering, last, table = forked_steps(forms, operands, memory, forked, held, documents,
                                                            decayed, segments)
@@ -390,11 +392,11 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
         carried, (entering, kept) = jax.lax.scan(one, (decayed, memory), prepared)
         return jax.vmap(forms.mapped)(prepared, entering, kept), carried[1], entering[1]
 
-    def walking_one(operands, h, segments=None):
-        outputs, last, kept = entered(operands, h, segments)
+    def walking_one(forms, operands, h, segments=None):
+        outputs, last, kept = entered(forms, operands, h, segments)
         return (outputs, last), None if recomputed else kept
 
-    def replayed_one(operands, h):
+    def replayed_one(forms, operands, h):
         # The walk token by token (`Derived.replay`), the derivative's arithmetic at every order.
         memory, forked = taken_up(h, added, turned)
         if forked is None:
@@ -406,10 +408,10 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
             return outputs, h
         return forked_replay(forms.replay, operands, memory, forked, held)
 
-    def adjoint_one(operands, h, kept, d_outputs, d_final, segments=None):
+    def adjoint_one(forms, operands, h, kept, d_outputs, d_final, segments=None):
         memory, forked = taken_up(h, added, turned)
         if kept is None:
-            kept = entered(operands, h, segments)[2]
+            kept = entered(forms, operands, h, segments)[2]
         if forked is None:
             def one(d_h, chunk):
                 chunk, h, d_out = chunk
@@ -423,7 +425,7 @@ def _walk(forms, width: int, recomputed: bool, held: int = 0, documents: int = 0
     def each(function):
         # Over every row and head at once: the derivative's rule outside the batch, which a second order
         # transposes as one map.
-        return jax.vmap(jax.vmap(function))
+        return jax.vmap(jax.vmap(functools.partial(function, _delta_forms(form))))
 
     def walking(operands, h):
         # Every row's most segments outside the rows' map, the walk's skip a conditional, not a select.

@@ -101,9 +101,9 @@ def _shift(acc: jax.Array, *sides: jax.Array, count: int, stated: bool, rowed: i
 
 
 @dataclasses.dataclass(frozen=True)
-class _PreparedShift:
-    """Prepared operands shared across forward and pullback inside `adapted_shift_bound`, so operand
-    flattening happens once."""
+class _ShiftPlan:
+    """The static facts of a shift. Sources, weights and dynamic starts are arguments of its bound
+    functions so a cached trace never holds a previous call's operands."""
 
     lead: tuple[int, ...]
     width: int
@@ -116,16 +116,15 @@ class _PreparedShift:
     anchored: bool
     state_is_partial: bool
     extra_state: bool
-    sources: tuple
     partials: tuple[bool, ...]
     tokens: int
     device_rows: int
     """The rows a device holds of its sources as they were placed (`mixed_sources._source_rows`), before
     they were flattened: what its XLA mixes of knots are sized by."""
-    weights_and_per: tuple[jax.Array, int] | None
+    per: int
 
 
-def _prepare_shift(values, at, bias, adapter_b, *, state=None) -> _PreparedShift:
+def _prepare_shift(values, at, bias, adapter_b, *, state=None) -> tuple[_ShiftPlan, tuple, jax.Array]:
     """Flatten `values` and compute `row_weights` once."""
     from . import mixed_sources
 
@@ -149,28 +148,27 @@ def _prepare_shift(values, at, bias, adapter_b, *, state=None) -> _PreparedShift
     partials = tuple(isinstance(source, mixed_sources.Partial) for source in sources)
     leaves = mixed_sources._rowed(sources)
     tokens = leaves[0].shape[0]
-    weights_and_per = mixed_sources.row_weights(jnp.asarray(at, wide), lead, knots)
-    return _PreparedShift(
+    weights, per = mixed_sources.row_weights(jnp.asarray(at, wide), lead, knots)
+    plan = _ShiftPlan(
         lead=lead, width=width, count=count, knots=knots, rank=rank, compute=compute, wide=wide,
         out_dtype=out_dtype, anchored=anchored, state_is_partial=state_is_partial, extra_state=extra_state,
-        sources=sources, partials=partials, tokens=tokens, device_rows=mixed_sources._source_rows(values),
-        weights_and_per=weights_and_per)
+        partials=partials, tokens=tokens, device_rows=mixed_sources._source_rows(values), per=per)
+    return plan, sources, weights
 
 
-def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, adapter_b, *,
+def _packed_shifted_with_plan(prep: _ShiftPlan, sources, weights, shares, starts, bias, low, adapter_b, *,
                               state=None, interpret=None) -> jax.Array:
     """Execute the shift of `prep`'s operands (`_prepare_shift`) without re-flattening them."""
     from . import mixed_sources
 
     width, count, knots, rank = prep.width, prep.count, prep.knots, prep.rank
     wide, compute, out_dtype = prep.wide, prep.compute, prep.out_dtype
-    sources, tokens = prep.sources, prep.tokens
+    tokens = prep.tokens
     shares_flat = jnp.asarray(shares, wide).reshape(tokens, count)
     low_flat = jnp.asarray(low, compute).reshape(tokens, knots * rank)
     adapter_b_flat = jnp.asarray(adapter_b, compute).reshape(knots * rank, width)
     folded = starts if isinstance(starts, tuple) else None
     weighed = None if folded is not None else jnp.asarray(starts, wide).reshape(1, count)
-    weights_and_per = prep.weights_and_per if prep.anchored else None
 
     sides: list[Side] = []
     if prep.extra_state:
@@ -180,8 +178,8 @@ def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, a
         assert isinstance(sources[-1], mixed_sources.Partial)
         sides.append(Side(sources[-1].state, ("rows", "columns")))
     single_knot = False
-    if weights_and_per is not None:
-        weights, per = weights_and_per
+    if prep.anchored:
+        per = prep.per
         if weights.shape[0] == 1:
             # Scalar or single-batch-row `at` (`R_a == 1`): pre-contract `weights @ bias` into `n` tables
             # once instead of mixing `r` knots per token in the store epilogue (row 18759).
@@ -212,9 +210,8 @@ def _packed_shifted_with_plan(prep: _PreparedShift, shares, starts, bias, low, a
         state_is_partial=prep.state_is_partial, anchored=prep.anchored, single_knot=single_knot,
         folded=folded)
     epilogue = Hook(ColumnLocal(shift, rows_local=True), tuple(sides))
-    out = gemm.gemm(low_flat, adapter_b_flat, None, epilogue=epilogue, out_dtype=out_dtype,
-                    interpret_on_cpu=bool(interpret))
-    return out.reshape(*prep.lead, width)
+    return gemm.gemm(low_flat, adapter_b_flat, None, epilogue=epilogue, out_dtype=out_dtype,
+                     interpret_on_cpu=bool(interpret))
 
 
 def _packed_shift(acc: jax.Array, *sides, partials: tuple[bool, ...], stated: bool,
@@ -621,13 +618,11 @@ def adapted_shift_bound(
     del axes
     values = tuple(values)
     held_in = values[-1].state if shifted_partial else state
-    prep = _prepare_shift(values, at, bias, adapter_b, state=held_in)
+    prep, sources, weights = _prepare_shift(values, at, bias, adapter_b, state=held_in)
     lead, width, n = prep.lead, prep.width, prep.count
     knots, rank, compute, wide = prep.knots, prep.rank, prep.compute, prep.wide
-    anchored, sources, tokens, out_dtype = prep.anchored, prep.sources, prep.tokens, prep.out_dtype
-    assert prep.weights_and_per is not None
-    weights, per = prep.weights_and_per
-    stated = isinstance(starts, tuple)
+    anchored, per, tokens, out_dtype = prep.anchored, prep.per, prep.tokens, prep.out_dtype
+    folded = starts if isinstance(starts, tuple) else None
     starts_arr = jnp.asarray(starts, wide).reshape(1, n)
     state_flat = None if (shifted_partial or state is None) else state.reshape(-1, width)
     fixed_flat = (None if fixed_scores is None
@@ -668,13 +663,12 @@ def adapted_shift_bound(
             betas = None if bs is None else jnp.einsum("ar,rnd->and", ws, bs)
             out = shifted(
                 formed, shares, low.reshape(tokens, knots * rank), b_m.reshape(knots * rank, width),
-                starts=starts if stated else st_arr[0], betas=betas, state=held,
+                starts=folded if folded is not None else st_arr[0], betas=betas, state=held,
                 interpret_on_cpu=interpret is not None)
         else:
-            step_prep = dataclasses.replace(prep, lead=(tokens,), sources=srcs, weights_and_per=(ws, per))
             out = _packed_shifted_with_plan(
-                step_prep, shares, starts if stated else st_arr[0], bs, low, b_m, state=held,
-                interpret=interpret)
+                prep, srcs, ws, shares, folded if folded is not None else st_arr[0], bs, low, b_m,
+                state=held, interpret=interpret)
         return out, (given, shares, dots, rms_inv, stream_rms_inv, low)
 
     def value(*given):
@@ -682,7 +676,7 @@ def adapted_shift_bound(
 
     pulled = functools.partial(
         _adapted_shift_pulled, tokens=tokens, width=width, knots=knots, rank=rank, per=per, pre=pre,
-        scaled=scaled, compute=compute, wide=wide, out_dtype=out_dtype, stated=stated,
+        scaled=scaled, compute=compute, wide=wide, out_dtype=out_dtype, stated=folded is not None,
         shifted_partial=shifted_partial, use_shifted=use_shifted, interpret=interpret)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
                 Realization(value, forward=forward, pulled=pulled))

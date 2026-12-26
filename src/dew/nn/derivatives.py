@@ -30,9 +30,9 @@ import copy
 import dataclasses
 import functools
 import inspect
-import json
 import logging
 import math
+import operator
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -522,7 +522,7 @@ class Statement:
             from dew._stated import Unestablished, stated
 
             try:
-                return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
+                return stated(self, "a protected span's declaration")
             except Unestablished as unstated:
                 _log.debug("a protected span keys by its identity alone: %s", str(unstated))
                 derivations.record_span("identified")
@@ -1258,22 +1258,27 @@ class _BoundSpan:
             return function(*args, **kwargs)
         held = [leaves[index] for index in places]
         statics = tuple((position, arg) for position, arg in enumerate(values) if position in fixed)
-        # Only constants and their positions belong in the layout. Holding a caller's arrays
-        # prevents the span from being reused across layers.
-        for index in places:
-            leaves[index] = None
-        layout = functools.partial(
-            _bound_span, structure, places, tuple(leaves),
-            tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held), statics)
+        arrays = tuple(map(_array, held))
+        plain = not named and len(leaves) == len(arrays) == len(operands) and all(
+            array is operand for array, operand in zip(arrays, operands, strict=True))
+        # A positional call of arrays is already a marked call. Stating a second tree of the same
+        # operands would walk its layout and every leaf at every use, even on a cache hit.
+        if plain and not statics:
+            layout = operator.call
+            call = function
+        else:
+            for index in places:
+                leaves[index] = None
+            flags = tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held)
+            layout = functools.partial(_bound_span, structure, places, tuple(leaves), flags, statics)
+            call = functools.partial(layout, function)
         declared = kind
         if isinstance(kind, KernelGlue) and kind.declared is not None:
             declared = dataclasses.replace(kind, statics=statics, layout=layout,
-                                           operands=tuple(jax.typeof(_array(leaf)) for leaf in held))
+                                           operands=tuple(map(jax.typeof, arrays)))
         elif isinstance(kind, Protected) and kind.declared is not None:
-            plain = not named and len(leaves) == len(places) == len(operands) and all(
-                leaf is operand for leaf, operand in zip(held, operands, strict=True))
             declared = _called(kind, statics, plain)
-        return marked(declared, functools.partial(layout, function), saving=self.saving)(*map(_array, held))
+        return marked(declared, call, saving=self.saving)(*arrays)
 
 
 def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed: tuple,
@@ -1480,7 +1485,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
     pullbacks = tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
     known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
-        statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
+        statement = stated(function, f"a marked span of {type(kind).__name__}", known)
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
         derivations.record_span("unkeyed")
