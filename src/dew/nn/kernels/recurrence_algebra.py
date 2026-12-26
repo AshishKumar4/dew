@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._devices import on_cuda
 from dew.nn import derivatives, float_bits
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels import generation
@@ -81,17 +82,35 @@ def exp2(x) -> jax.Array:
     return accurate_exp(x, base2=True)
 
 
+READOUTS = frozenset({"readout_memory", "readout_local"})
+"""The portable math's readouts (`dew.algebra.carry.EMIT_ROLES`): the memory a chunk entered read through its
+decayed queries, and its corrected values through its scores, the products of the output a call returns."""
+
+
 def portable(name: str, left, right):
     """XLA's product, the portable math's issuer: `left @ right` at `state_precision`, a CPU's float32
     products summed in float64 and rounded once in every process (`float64_summed`); the portable math takes
     its operands in at least float32 (`recurrence_mainloop.xla_mainloop`), a `Transposed` one transposed.
     Summed in XLA:CPU's float32 order, its state and readout contractions put the delta rule's final memory
     under aligned keys past check 1's bound from the token recurrence's error on an AVX2 CPU, where no
-    blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product."""
-    del name
+    blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product. A
+    GPU takes its readouts (`READOUTS`) at IEEE float32, as fla's output kernel takes its fp32 products
+    (`fla_gdn`'s chunk_fwd_o, its `ieee`) where its other kernels take TF32: read through the run's TF32,
+    the local readout put the portable gradient past fla's port's distance from float64 on an H100, whose
+    XLA takes the run's TF32 exactly where cuBLAS had given these narrow products fp32 (row 20312)."""
     left, right = (jnp.swapaxes(x.value, -1, -2) if isinstance(x, Transposed) else
                    x.value if isinstance(x, Exact) else x for x in (left, right))
-    return float64_summed(functools.partial(jnp.matmul, precision=state_precision()), left, right)
+
+    def product(left, right):
+        return float64_summed(functools.partial(jnp.matmul, precision=state_precision()), left, right)
+
+    if name not in READOUTS:
+        return product(left, right)
+
+    def ieee(left, right):
+        return jnp.matmul(left, right, precision=jax.lax.Precision.HIGHEST)
+
+    return jax.lax.platform_dependent(left, right, **on_cuda(ieee), rocm=ieee, default=product)
 
 
 def portable_einsum(subscripts: str, *operands):
