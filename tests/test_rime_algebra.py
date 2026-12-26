@@ -760,16 +760,19 @@ def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_id
         assert sess.lookup_i64_vec(func_id("shape"), [tb.handle_of(leaf)]) == [16, 32]
 
 
-def test_a_broadcast_constants_facts_are_read_over_its_values_once():
-    """A written-out attention's fill, one value broadcast `[8, 8, 512, 512]`, has its magnitude and its
-    sign and size facts read over that value, its rank kept (`algebra_proofs._held_values`): as a
-    `[1, 1, 1, 1]` array of it reads, and no read allocates its every entry (256 MB and 128 MB a read
-    where each read it whole)."""
+@pytest.mark.parametrize("written", [False, True], ids=["a broadcast view", "written out"])
+def test_a_broadcast_constants_facts_are_read_over_its_values_once(written):
+    """A written-out attention's fill, one value over `[8, 8, 512, 512]`, a broadcast view or every entry
+    written, has its magnitude and its sign and size facts read over that value, its rank kept
+    (`algebra_proofs._held_values`): as a `[1, 1, 1, 1]` array of it reads, and no read allocates its every
+    entry (256 MB and 128 MB a read where each read it whole; a written-out one's bits compared a slice at a
+    time, `dew._keys.repeats`)."""
     import tracemalloc
 
     from dew._rime import algebra_proofs
 
     fill = np.broadcast_to(np.float32(-3.0), (8, 8, 512, 512))
+    fill = np.array(fill) if written else fill
     tracemalloc.start()
     try:
         facts = algebra_proofs._magnitude(fill), algebra_proofs._constant_apart(fill)
@@ -778,5 +781,4 @@ def test_a_broadcast_constants_facts_are_read_over_its_values_once():
         tracemalloc.stop()
     one = np.full((1, 1, 1, 1), -3.0, np.float32)
     assert facts == (algebra_proofs._magnitude(one), algebra_proofs._constant_apart(one)), facts
-    assert peak < fill.nbytes // 64, peak
-
+    assert peak < fill.nbytes // 16, peak

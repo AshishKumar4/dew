@@ -1039,16 +1039,14 @@ def literal_key(atom: jcore.Literal) -> Hashable:
 
 
 def repeats(value: np.ndarray, axis: int) -> bool:
-    """Whether every entry of `value` along `axis` holds the same bits, by which -0.0 and 0.0 are two values.
-    Its first two entries tell most values that do not repeat; the rest are read whole, as bytes, which NumPy
-    compares many at once."""
+    """Whether every entry of `value` along `axis` holds the same bits, by which -0.0 and 0.0 are two values:
+    each entry read as its bytes (a view, no copy), each slice along the axis against the first, one at a
+    time (a value that does not repeat told by its second), so no read holds more than a slice's comparison
+    beside the value."""
+    held = value.view(np.dtype((np.void, value.dtype.itemsize)))
     along = (slice(None),) * axis
-    for part in (value[(*along, slice(2))], value):
-        held = np.ascontiguousarray(part)
-        bits = held.view(np.uint8).reshape(*held.shape, held.itemsize)
-        if not np.array_equal(bits[(*along, slice(1, None))], bits[(*along, slice(None, -1))]):
-            return False
-    return True
+    first = held[(*along, 0)]
+    return all(np.array_equal(held[(*along, at)], first) for at in range(1, value.shape[axis]))
 
 
 def compact(value: np.ndarray) -> np.ndarray:
