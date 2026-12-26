@@ -145,6 +145,30 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
     assert not any(q["list"][0].startswith(f"{root}{cpu}/") for q in lists for root in roots)
 
 
+def test_a_recut_uses_this_gpus_largest_run_unless_the_whole_file_was_incomplete(ci, monkeypatch, cache_worker):
+    url, stored, _ = cache_worker
+    cached(monkeypatch, url)
+    python, held, file = ci.PYTHONS[0], "NVIDIA-A10-GenuineIntel-6-106", "tests/test_a.py"
+    monkeypatch.setenv("DEW_SPLIT_DURATIONS", "durations.json")
+    gib = 2 ** 30
+    cuts = {f"{file}#{group}": (file, group, "") for group in ("1/2", "2/2")}
+
+    def record(group, **values):
+        key = ci.record_key(python, ci.row(python, file, group), held)
+        stored["/" + key] = json.dumps({"depends": [file], "peak": gib, **values}).encode()
+
+    def reservations():
+        runs = ci.lane_measures(python, cuts, held, os.environ["DEW_XLA_CACHE_TOKEN"])
+        return [ci.gpu_needs(runs[name], 20 * gib)[1] for name in cuts]
+
+    record("", arena=20 * gib)
+    record("1/2", gpu_pools=0, gpu_arena=8 * gib)
+    record("2/2", gpu_pools=0, gpu_arena=10 * gib)
+    assert reservations() == [10 * gib, 10 * gib]
+    record("", depends=None, gpu_pools=0)
+    assert reservations() == [20 * gib, 20 * gib]
+
+
 def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(
         ci, tmp_path, monkeypatch, cache_worker):
     url, stored, _ = cache_worker

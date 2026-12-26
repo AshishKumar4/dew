@@ -268,10 +268,9 @@ def lane_measures(python: str, units: dict[str, tuple[str, str, str]], held: str
     cut = bool(os.environ.get("DEW_SPLIT_DURATIONS"))
 
     def last(file: str, group: str) -> dict | None:
-        """The last record of `group` of `file`, none where it is an older one, its `pools` summed over its
-        run's GPUs: no measure of one, nor a run that measured nothing."""
+        """Only per-GPU records can size a lane. Even an incomplete run writes the gpu_pools field."""
         found = ci.recorded(ci.record_key(python, ci.row(python, file, group), held), token, until=until)
-        return None if found is not None and "pools" in found else found
+        return found if found is not None and "gpu_pools" in found else None
 
     def needs(name: str) -> dict | None:
         file, group, variant = units[name]
