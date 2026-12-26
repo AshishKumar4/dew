@@ -849,9 +849,8 @@ class Admitted:
     slot `cursors[a]`; the pieces come group by group, as the rows do, and `slots` counts within the group. A
     slot past the group's rows is padding. Attention writes every valid token's
     keys into its row and reads that row's cache (`CausalSelfAttention`), so
-    pieces that follow one another in a row may share the call, as a prompt's lanes do
-    (`laned`, `dew.nn.lanes`), where every other layer that reads other tokens hands its
-    row's state from one to the next (`dew.nn.mixer_base.MixerBase.lane_states`);
+    pieces that follow one another in a row may share the call where every layer
+    that reads other tokens is attention;
     every other layer works token by token, so the step's projections read
     their weights once for the decoding rows and the prompts together.
     Unless `continuing`, every piece starts its row (the cursors are 0), and
@@ -869,8 +868,6 @@ class Admitted:
     keys: jax.Array | None = None
     fed: int = struct.field(pytree_node=False, default=1)
     groups: int = struct.field(pytree_node=False, default=1)
-    laned: bool = struct.field(pytree_node=False, default=False)
-    """Whether the pieces are lanes, a prompt's one after another (`dew.nn.lanes`)."""
 
 
 MIXING = (*(field.name for field in dataclasses.fields(AttentionMetadata) if field.metadata.get(MIXES)),
