@@ -35,10 +35,11 @@ if TYPE_CHECKING:
 
 
 def admission_counts(waiting: int, share: int) -> list[int]:
-    """The counts of rows a group's `share` of an admitting step may take of `waiting` pieces, the most first:
-    what each number of them is padded to (`admission_share`), so a step tries those `prepare` compiles."""
-    return sorted({admission_share(count, share) for count in range(1, min(waiting, share) + 1)},
-                  reverse=True)
+    """The counts of rows a group's `share` of an admitting step may take of `waiting` pieces, one or more,
+    the most first: what each number of them is padded to (`admission_share`), so a step tries those
+    `prepare` compiles."""
+    return [admission_share(1 << power, share)
+            for power in reversed(range((min(waiting, share) - 1).bit_length() + 1))]
 
 
 def admission_share(waiting: int, share: int) -> int:
@@ -482,12 +483,10 @@ class PagedRows:
     Of the groups with a free slot it takes the one holding the longest
     cached prefix of its prompt, then the one with the most pages free. A
     prompt prefills in pieces of at most `chunk` tokens, one piece a step.
-    Each part holds at most `most` pages, the pool it grows to
-    (`Server._grow_pool`).
     """
 
     def __init__(self, pages: list[Pages], chunk: int | None, width: int, *, states: int = 0,
-                 every: int | None = None, ahead: int = 0, most: int | None = None) -> None:
+                 every: int | None = None, ahead: int = 0, named: bool = True) -> None:
         self.pages = pages
         self.chunk = chunk
         self.width = width
@@ -495,20 +494,15 @@ class PagedRows:
         self.ahead = ahead
         """The slots past its prompt the call that seats a row writes (`admitted_writes`), which its pages
         hold."""
-        self.opened = pages[0].count
-        """The pages a group's part holds as the server opens."""
-        self.named = most is None
-        """Whether the caller named the pool's pages, which it holds from the first step and no more."""
-        self.most = self.opened if most is None else most
-        """The pages a group's part holds at most: the pool it starts with, or the one it grows to."""
+        self.named = named
+        """Whether the caller named the pool's pages, which it holds whatever the devices have room for
+        (`Programs.fitted`)."""
         self.states = states
         """The row states each group keeps for a shared prefix where its rows hold state beside pages."""
         self.every = every
         """The pages between the states a prompt keeps; None keeps its deepest shared boundary's alone."""
         self.placement: Placement = Paged(len(pages), continuing=chunk is not None
                                           or any(part.prefix_cache for part in pages))
-        self.short = 0
-        """The pages the last seating lacked for a request a free slot waited for (`seat`)."""
         self.unended: tuple[Row, ...] = ()
         """The waiting requests whose look or reads the last `fetch_ahead` found unended (`Row.unread`), whose
         end alone gives a later one more to take."""
@@ -561,34 +555,25 @@ class PagedRows:
                 *(() if part is None else (part.parting(row.prompt, row.salt),))}
         return tuple(sorted(page * size for page in kept if page * size > row.prefilled))
 
-    def held_to(self, most: int) -> bool:
-        """Hold each group's part to `most` pages, before any row is seated: whether it opens at fewer."""
-        self.most = most
-        if self.opened <= most:
-            return False
-        self.opened = most
+    @property
+    def count(self) -> int:
+        """The pages a group's part holds."""
+        return self.pages[0].count
+
+    def held_to(self, count: int) -> None:
+        """Hold each group's part to `count` pages, before any row is seated."""
         for part in self.pages:
-            part.restart(most)
-        return True
+            part.restart(count)
 
     def refuse(self, length: int, budget: int) -> None:
         needed = self.needed(written_slots(length, budget))
-        if needed > self.most:
+        if needed > self.count:
             where = "" if len(self.pages) == 1 else f" in each of its {len(self.pages)} groups"
-            raise ValueError(f"the request needs {needed} pages; the pool holds {self.most}{where}")
+            raise ValueError(f"the request needs {needed} pages; the pool holds {self.count}{where}")
 
     def needed(self, slots: int) -> int:
         """The pages that hold a row's first `slots` slots."""
         return -(-slots // self.pages[0].size)
-
-    def wanted(self, short: int, held: int | None = None) -> int:
-        """The pages a group's part of a growing pool holds to take on `short` more than `held`, its own where
-        None: doubled until it does, so a pool grows a handful of times over a server's life, at most its most
-        (`most`)."""
-        held = wanted = self.pages[0].count if held is None else held
-        while wanted < held + short and wanted < self.most:
-            wanted *= 2
-        return min(wanted, self.most)
 
     def grow(self, row: Row) -> bool:
         """Give `row` the pages its next call's writes reach (`Row.due`), whether its group's part had them;
@@ -658,12 +643,10 @@ class PagedRows:
         (cancelled while it waited) gives its reservation back before any later prompt names its pages, and
         leaves the queue unseated. A request whose prefix the store is reading, or has still to look for
         (`fetch_ahead`), waits for it, the requests after it seated past it in the free slots but one for each
-        that waits, so none takes the seat its read is for. `short` is the pages a part lacked for the request
-        that stopped the seating while a slot was free, 0 where none did: the pages a pool that grows takes on
-        (`Server._grow_pool`)."""
+        that waits, so none takes the seat its read is for."""
         seated: list[tuple[int, Row]] = []
         taken = [0] * len(free)
-        self.short, reading = 0, 0
+        reading = 0
         for row in list(queue):
             if all(taken[group] >= len(slots) for group, slots in enumerate(free)):
                 break
@@ -705,10 +688,6 @@ class PagedRows:
                     part.leaving(row.leaving)
                     break
             else:
-                if open_groups:
-                    # A free slot, and no part's pages to seat it in.
-                    available = max(self.pages[group].available for group in open_groups)
-                    self.short = max(1, self.needed(total) - available)
                 break
             # By identity: a row is one request, and its arrays compare by value.
             queue.remove(row)
@@ -804,12 +783,9 @@ class PagedRows:
         for part in self.pages:
             part.forget()
 
-    def restarted(self) -> bool:
-        """Begin each group's part again as the server opened it, no row seated: whether it had grown."""
-        grown = self.pages[0].count != self.opened
-        for part in self.pages:
-            part.restart(self.opened)
-        return grown
+    def restarted(self) -> None:
+        """Begin each group's part again as the server opened it, no row seated."""
+        self.held_to(self.count)
 
 
 Rows = DenseRows | PagedRows

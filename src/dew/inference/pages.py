@@ -608,16 +608,6 @@ class Pages:
         return next((depth for depth, digest in enumerate(names)
                      if self._located(digest) is None or digest in self._drawn), len(names))
 
-    def promised(self, prompt: np.ndarray, salt: bytes = b"") -> int:
-        """The full pages `prompt` shares under `salt` once each row still writing some of them, or still to
-        leave its state after one, has (`waits`)."""
-        names = self._shareable(prompt, salt)
-        if self.states is not None:
-            return max(len(self._read(names)), *(
-                depth for depth, digest in enumerate(names, 1) if digest in self._leaving_states), 0)
-        return next((depth for depth, digest in enumerate(names)
-                     if self._located(digest) is None and digest not in self._writing), len(names))
-
     def waits(self, prompt: np.ndarray, salt: bytes = b"") -> bool:
         """Whether `prompt`, under `salt`, shares its next full page past those it can name with a row that
         is writing it in a later step, so it reads that page once the row publishes it (`publish`) instead
@@ -788,13 +778,6 @@ class Pages:
             return False
         pages.extend(self._take() for _ in range(extra))
         return True
-
-    def extend(self, count: int) -> None:
-        """The pool grown to `count` pages, the new ones free past the old: every page a table names keeps its
-        index, as its keys keep their place (`dew.inference.serving_kernel.grown_program`)."""
-        self._free.extend(range(self.pool, count + 1))
-        self._holders = np.concatenate([self._holders, np.zeros(count - self.count, np.int32)])
-        self.count = count
 
     def restart(self, count: int) -> None:
         """Begin again as a ledger of `count` pages none of which is held, each free in order, whatever was

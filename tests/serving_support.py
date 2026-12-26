@@ -289,14 +289,15 @@ def narrowing(server: Server) -> Server:
     return server
 
 
-def clocked(server: Server, drawing: float, prompt: float) -> Server:
+def clocked(server: Server, drawing: float, prompt: float | Mapping[int, float]) -> Server:
     """`server`, its steps judged by the seconds given of an iteration that only draws and of each of a
-    prompt's tokens beside it, whatever a machine's clock reads (`_Clocked`)."""
+    prompt's tokens beside it, or of so many of them, whatever a machine's clock reads (`_Clocked`)."""
     whole = server.sizes.whole
+    past = prompt if isinstance(prompt, Mapping) else {tokens: prompt * tokens
+                                                       for tokens in (1 << power for power in range(18))}
     server.programs.padding = _Clocked(server.programs.padding.compile_s, {
         (None, whole): drawing * server.sizes.iterations(None),
-        **{(AdmittedSize(1, Piece(tokens)), whole): drawing + prompt * tokens
-           for tokens in (1 << power for power in range(18))}})
+        **{(AdmittedSize(1, Piece(tokens)), whole): drawing + took for tokens, took in past.items()}})
     return server
 
 

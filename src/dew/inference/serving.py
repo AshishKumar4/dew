@@ -51,10 +51,11 @@ requests that repeat prompts under `shared`, `Server.from_task`, and a
 server's own choice where its caller names none and its rows are long)
 the rows share one page pool whose ledger is `dew.inference.pages.Pages`, and a prompt runs over
 the pool through its row's page table from the row's cursor. A row takes its
-pages as its draws reach them, as vLLM's blocks are taken, and a pool whose
-caller names no size starts small and doubles as its rows' pages need, so a
-short request holds a short row; a pool at its most preempts the row seated
-last, which prefills its prompt and draws again and draws on from them. A
+pages as its draws reach them, as vLLM's blocks are taken, so a short request
+holds a short row; where the pool has none left the row seated last is
+preempted, which prefills its prompt and draws again and draws on from them.
+The pool is opened whole, at the pages its caller names or as many as its rows
+could come to, held to two thirds of the devices' room (`PagedKV.pages`). A
 decoding step reads its rows to the power of two their slots reach
 (`Dense.reach`), so a short context reads, scores and attends that much of
 the cache. A prompt can
@@ -90,7 +91,6 @@ import functools
 import hashlib
 import itertools
 import logging
-import math
 import threading
 import time
 import weakref
@@ -302,8 +302,8 @@ class Server:
         self.prefix_hits = 0
         """The number of prompt tokens served from shared prefix pages instead of prefilled."""
         self.preempted = 0
-        """The rows a pool at its most pages preempted so a row seated before them drew on (`_grown`), each
-        prefilled again with its draws and drawing on from them."""
+        """The rows preempted so a row seated before them drew on in their pages (`_grown`), each prefilled
+        again with its draws and drawing on from them."""
         self._seats = 0
         """Rows seated so far, each row's place among them its `Row.seat`."""
         self.sizes = StepSizes(rows, capacity, self.admission // self.groups, decode_steps,
@@ -362,8 +362,7 @@ class Server:
     def prepare(self, prompts: Iterable[int | Prompt] = ()) -> None:
         """Compile now what serving would wait on as it met it: the decoding step, and the admitting step for
         `prompts`, each a count of tokens or a prompt as `submit` takes it, seated alone and as many as a step
-        seats of a burst that fills the server (`serving_sizes.Padding`), both over every size the server's
-        pool grows to (`PagedKV.pages`), with the moves between them.
+        seats of a burst that fills the server (`serving_sizes.Padding`).
         They read every slot of every row and feed each the plan's whole block, so a served step waits on no
         compile, however far its rows draw and however many come together. A step that reads fewer slots, runs
         fewer rows or seats another number compiles behind them once they have spent as long in its place as
@@ -511,17 +510,7 @@ class Server:
             groups=self.groups)
         doublings = ((width - 1) // LEAST_PIECE).bit_length() if cuts else 0
         widths = [width, *(LEAST_PIECE << power for power in reversed(range(doublings)))]
-        fewest, rows, least = math.inf, counts[0], width
-        for padded in widths:
-            at_width = math.inf
-            for count in counts:
-                # Fewer rows at a width lose less down to some count, and more past it. Taken so: a second
-                # such count past the first would be missed, a worse choice of a step and never a wrong one.
-                if (loses := lost(count, padded)) > at_width:
-                    break
-                at_width = loses
-                if loses < fewest:
-                    fewest, rows, least = loses, count, padded
+        least, rows = min(itertools.product(widths, counts), key=lambda size: lost(size[1], size[0]))
         return [count for count in counts if count <= rows], least, lost
 
     def _in_a_burst(self, sizes: list[AdmittedSize]) -> list[AdmittedSize]:
@@ -667,16 +656,10 @@ class Server:
 
     def _anew(self) -> None:
         """Begin a batch of a repeatable server, no row seated, from what it opened with: no page named by an
-        earlier prompt, every page free in one order, and a pool of the size it opened with, whose programs it
-        keeps as it does those of each size it grew to (`Programs.restarted`)."""
+        earlier prompt and every page free in one order."""
         self._seated_again()
-        if isinstance(self.rows, PagedRows) and self.rows.restarted():
-            self._resident, self._carried = abstract(self._resident), abstract(self._carried)
-            self.programs.restarted()
-            self.model = self.programs.over.model
-            if not self._released:
-                with self.programs.context():
-                    self._open()
+        if isinstance(self.rows, PagedRows):
+            self.rows.restarted()
 
     def idle(self) -> bool:
         """Whether no request waits or runs, and no call's draws wait to be read (`busy`), on any process the
@@ -817,11 +800,10 @@ class Server:
         prefix cache kept wherever it pages and the server can reuse a prefix,
         and pages a model's rows of no pages of its own where rows of at least
         `SHARED_PAGES_FROM` slots sample a token a step, each row taking pages
-        as its draws reach them, the pool growing as they do, and no prefix
-        cache. A pool of pages a row's request outgrows preempts the row seated
-        last, which runs again from its prompt and draws and draws on as it
-        would have; a step reads its rows to the power of two their slots reach
-        (`Dense.reach`).
+        as its draws reach them, and no prefix cache. A row that needs a page
+        the pool has none left of preempts the one seated last, which runs again
+        from its prompt and draws and draws on as it would have; a step reads
+        its rows to the power of two their slots reach (`Dense.reach`).
         `chunk` prefills a prompt in pieces of at most that many tokens, one
         piece a step, so a long prompt does not stall the rows beside it. It
         also works over a dense cache where the admitting step is mixed.
@@ -1297,11 +1279,6 @@ class Server:
             if retired:
                 self._stopped(retired)
             self._moved_down([tuple(pair) for held in said for pair in held["moves"]])
-            if part := max(held["part"] for held in said):
-                # A pool its rows' pages outgrow grows on every process, which then seat again (`_seated`).
-                self._grow_pool(part, self._larger_sizes(said))
-                continue
-            self.programs.agreed_ready = all(held["ready"] for held in said)
             steps = held_by_all(held["decodes"] for held in said)
             self.programs.narrowest = 1 if self.sizes.repeatable else min(
                 (step.rows for step in steps), default=self.sizes.group)
@@ -1391,8 +1368,6 @@ class Server:
             self._captures = []
         if timed is not None:
             self.programs.padding.timed(timed[0], max(held["took"] for held in said))
-        if ahead := max(held["ahead"] for held in said):
-            self.programs.compile_ahead(ahead, self._larger_sizes(said))
         self.programs.call_ahead(said, call, waiting_step)
         self.steps += self.sizes.iterations(call.size)
         self._settle(landing=False)
@@ -1560,19 +1535,14 @@ class Server:
         every process stops before the step (`step`); and whether a row runs here, and whether a slot here
         waits only for the call in flight to be read (`_retiring`), which `step` reads and seats again.
 
-        Before it seats, each drawing row takes the pages its next call's draws reach (`_grown`), a pool at
-        its most preempting the rows seated last. Where a pool that grows lacks them, or lacks a waiting
-        request's while a slot is free, it seats nothing more and asks for the part that holds them (`part`,
-        0 for none), which every process grows its pool to before it seats again (`step`): once every process
-        has a larger pool's programs ready (`Programs.grows`), a waiting request keeping its place until then
-        unless nothing runs. `ahead` is the part to compile behind the steps (`Programs.foreseen`). `reach` is
-        the most slots one of its rows holds once the call runs, which a decoding step reads to
-        (`Dense.reach`)."""
+        Before it seats, each drawing row takes the pages its next call's draws reach (`_grown`), the rows
+        seated last preempted where the pool lacks them. `reach` is the most slots one of its rows holds once
+        the call runs, which a decoding step reads to (`Dense.reach`)."""
         retired, self._unseated = [*self._unseated, *self._retired()], []
         self._waiting.check()
         if isinstance(self.rows, PagedRows):
             self.rows.sessions.settled([*self._rows.values(), *list(self._waiting.queue)])
-        part = self._grown(retired)
+        self._grown(retired)
         size, share = self.slots // self.groups, self.admission // self.groups
         # Another process's groups hold no slot this one seats; none is looked for while no request waits.
         waiting = bool(self._waiting.queue)
@@ -1585,13 +1555,8 @@ class Server:
         for slot, _ in self._prefilling():
             room[slot // size] -= 1
         self.rows.fetch_ahead(self._waiting.queue, self.slots)
-        seated = [] if part else self.rows.seat(self._waiting.queue, free, room, self._claimed)
-        if not part:
-            self.rows.prefetch(self._waiting.queue, self.slots)
-        if (not part and isinstance(self.rows, PagedRows) and self.rows.short
-                and self.rows.pages[0].count < self.rows.most
-                and (self.programs.grows or not (self._rows or seated or self._retiring or self._holding))):
-            part = self.rows.wanted(self.rows.short)
+        seated = self.rows.seat(self._waiting.queue, free, room, self._claimed)
+        self.rows.prefetch(self._waiting.queue, self.slots)
         # After seating: a request another thread submitted while the queue
         # was read is seated too, and is admitted after it was submitted.
         now = time.perf_counter()
@@ -1623,8 +1588,7 @@ class Server:
         return pending, {"busy": busy, "pieces": pieces,
                          "restores": [list(pair) for pair in self._restores], "counted": counted,
                          "retired": retired, "running": len(self._rows), "retiring": bool(self._retiring),
-                         "holding": bool(self._holding), "part": part, "ready": self.programs.larger_ready(),
-                         "ahead": self.programs.foreseen(), "deepest": self._deepest(),
+                         "holding": bool(self._holding), "deepest": self._deepest(),
                          "drawing": len(self._rows) - len(prefilling), "served": list(self._served),
                          "decodes": [list(held) for held in sorted(self.programs.over.decodes)],
                          "admits": ({repr(size): [list(held) for held in sorted(compiled)]
@@ -1828,15 +1792,12 @@ class Server:
         read = isinstance(self.rows, PagedRows) or self.sizes.apart or self.mixed_refusal is None
         return read and unserved_modes(self.model, chunked=True) is None
 
-    def _grown(self, retired: list[int]) -> int:
+    def _grown(self, retired: list[int]) -> None:
         """Each drawing row's slots once the next call runs (`Row.due`: the slots its call writes,
         `written`, to its most), oldest seated first, and over a paged cache the pages they reach
-        (`PagedRows.grow`). Where its group's part lacks them, a pool that grows asks for the part that
-        holds them (returned; 0 where none is asked, and `_seated` seats nothing more), and one at its most,
-        or whose larger size still compiles behind the steps (`Programs.grows`), preempts the row its group
-        seated last (`_preempted`), as vLLM's scheduler preempts its newest request. A row none was seated
-        after asks a pool that grows whether or not its programs are ready, and at its most gives way itself:
-        a pool never holds less than a lone row's most (`PagedRows.refuse`)."""
+        (`PagedRows.grow`). Where its group's part lacks them, the row the group seated last is preempted
+        (`_preempted`), as vLLM's scheduler preempts its newest request, itself where none was seated after
+        it: a pool never holds less than a lone row's most (`PagedRows.refuse`)."""
         rows, written = self.rows, self.sizes.written
         size = rows.pages[0].size if isinstance(rows, PagedRows) else None
         reaching = []
@@ -1848,37 +1809,17 @@ class Server:
             if size is not None and row.due > len(row.pages) * size:
                 reaching.append((slot, row))
         if not isinstance(rows, PagedRows):
-            return 0
-        short = [0] * self.groups
+            return
         for slot, row in sorted(reaching, key=lambda pair: pair[1].seat):
             if slot not in self._rows:
                 continue
             while not rows.grow(row):
                 last = max(((other, held) for other, held in self._rows.items() if held.group == row.group),
                            key=lambda pair: pair[1].seat)
-                if rows.pages[row.group].count < rows.most and (self.programs.grows or last[0] == slot):
-                    short[row.group] += rows.needed(row.due) - len(row.pages)
-                    break
                 self._preempted(*last, retired)
                 self.preempted += 1
                 if last[0] == slot:
                     break
-        return rows.wanted(max(short)) if any(short) else 0
-
-    def _grow_pool(self, part: int, sizes: Sequence[AdmittedSize]) -> None:
-        """Grow each group's part of the pool to `part` pages or the least size past it compiled already,
-        every process together (`step`): the server's programs those over the larger pool (`Programs.grown`),
-        the ledgers' new pages free (`Pages.extend`), and the state moved onto it, every page where its table
-        names it."""
-        assert isinstance(self.rows, PagedRows)
-        with self.programs.context():
-            part, moved = self.programs.grown(part, sizes)
-            for pages in self.rows.pages:
-                pages.extend(part)
-            _log.info("a server's pool grew to %d pages a group of rows, as its rows' draws reached them",
-                      part)
-            self._resident, self._carried = moved(self.variables, self._resident, self._carried)
-        self.model = self.programs.over.model
 
     def _tables(self) -> tuple[list[np.ndarray], bool]:
         """The pages a drawing row took since the device's table last held its pages (`Row.synced`), each at
@@ -1942,82 +1883,8 @@ class Server:
         depths = [opening if row.acceptance is None else row.acceptance for row in self._rows.values()]
         return min(block, max((int(depth[2]) for depth in depths), default=1) + unread)
 
-    def _waiting_sizes(self) -> dict[str, JSON]:
-        """The admitting steps this process's rows still prefilling come to (`StepSizes.admitted`), and its
-        waiting requests, as many as its slots, each by what is left of its prompt in each group of rows that
-        may seat it, whichever's slot comes free: past the group's pages it shares now, past those it will
-        once another row has written them (`Pages.promised`) or the prefix store read them (`Fetch.pages`;
-        every full page of the prompt until the store has looked for them, begun or not: a request behind the
-        one just seated was planned as if none were stored), and past any fewer of the store's, where a file
-        proves gone or damaged (row 19582) or the deepest row state it holds lies at fewer, which its look
-        says: what a pool compiled behind the steps is compiled for beside the calls made (`_sizes_said`)."""
-        paged = self.rows if isinstance(self.rows, PagedRows) else None
-        parts = () if paged is None else paged.pages
-        stored = [part for part in parts if part.store is not None]
-
-        def unread(row: Row) -> int:
-            """The full pages the store may still read for a waiting row; one whose read has ended is told by
-            the pages it left (`shared`), looked at after it."""
-            if row.fetch is not None:
-                return 0 if row.fetch.ready else row.fetch.pages
-            return max((part.whole(len(row.prompt) - 1) for part in stored), default=0)
-
-        def starts(row: Row) -> dict[tuple[int, tuple[int, ...]], int]:
-            """Where a waiting `row`'s prompt may go on from, each with the boundaries it keeps a state past
-            (`PagedRows.boundaries`), and how far a stored page may still take it from there."""
-            read = unread(row)
-            found: dict[tuple[int, tuple[int, ...]], int] = {} if parts else {(0, ()): 0}
-            for part in parts:
-                now = len(part.shared(row.prompt, row.salt)) * part.size
-                kept = () if paged is None else paged.boundaries(row, part)
-                partly = read * part.size if part.states is None or row.fetch is None else 0
-                found[now, kept] = max(found.get((now, kept), 0), partly)
-                if (later := max(part.promised(row.prompt, row.salt), read) * part.size) > now:
-                    found.setdefault((later, kept), 0)
-            return found
-
-        # What a seated row shares its seat settled: its prompt goes on from where it is prefilled.
-        prefilling = [row for row in self._rows.values() if row.prefilled < len(row.prompt)]
-        waiting = list(self._waiting.queue)[:self.slots]
-        if self.sizes.lane is not None:
-            sizes = self._lanes_taken(
-                [len(row.prompt) - row.prefilled for row in prefilling]
-                + [len(row.prompt) - start for row in waiting for start, _ in starts(row)],
-                len(prefilling) + len(waiting),
-                counted=any(row.passes is not None for row in (*prefilling, *waiting)))
-            return {"sizes": self._sizes_told(sizes)}
-        rows = [(row, self._pieces(row, start=row.prefilled, kept=row.snapshots)) for row in prefilling]
-        rows += [(row, self._pieces(row, start=start, reaches=reaches, kept=kept))
-                 for row in waiting for (start, kept), reaches in starts(row).items()]
-        return {"sizes": self._sizes_told(self.sizes.admitted(rows, len(prefilling) + len(waiting)))}
-
-    @staticmethod
-    def _sizes_told(sizes: Iterable[AdmittedSize]) -> JSON:
-        """`sizes` as every process hears them (`_sizes_said`)."""
-        return [[size.rows, [*size.piece], [*size.fields], size.counted, size.alone] for size in sizes]
-
-    def _larger_sizes(self, said: Sequence[Mapping]) -> list[AdmittedSize]:
-        """The admitting steps a larger pool is compiled for (`_sizes_said`), as any process `said` this step
-        it grows or will: every process then says what its own prompts come to, in a round of their own,
-        whether or not its own rows are short."""
-        _, waiting = self.programs.agreed("a larger pool's steps", self._waiting_sizes, lambda held: held)
-        return self._sizes_said(waiting, counted=any(held["counted"] for held in said))
-
-    def _sizes_said(self, waiting: Sequence[Mapping], *, counted: bool) -> list[AdmittedSize]:
-        """The admitting steps the `waiting` requests of every process come to (`_waiting_sizes`), at rows'
-        own counts of a loop's passes too where a row drawing on any gives one (`counted`): of each piece,
-        one prompt's step and that of as many of those that wait as one takes (`_in_a_burst`), as `prepare`
-        compiles them, alike on every process."""
-        sizes = {AdmittedSize(rows, Piece(*piece), tuple(fields), own, alone) for held in waiting
-                 for rows, piece, fields, own, alone in held["sizes"]}
-        if counted:
-            sizes |= {size._replace(counted=True) for size in sizes}
-        bursts = [self._in_a_burst(list(alike)) for _, alike in itertools.groupby(
-            sorted(sizes, key=lambda size: (size[1:], size.rows)), key=lambda size: size[1:])]
-        return sorted({size for burst in bursts for size in (burst[0], burst[-1])})
-
     def _preempted(self, slot: int, row: Row, retired: list[int]) -> None:
-        """Preempt `row` from `slot`, so a row seated before it in a pool at its most takes its pages, or it
+        """Preempt `row` from `slot`, so a row seated before it takes its pages, or it
         reads the weights a reload installed (`_seated_again`): its pages go back (`PagedRows.release`), its
         slot held until the call in flight there is read (`_retiring`) and stopped before the next
         (`_stopped`), as a withdrawn row's; the row heads the queue again, its prompt its request's and
