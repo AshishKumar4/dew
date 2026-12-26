@@ -147,21 +147,9 @@ def lazily(closed, values: Sequence) -> Callable[[jcore.Var], jax.Array]:
 
 def aval(atom) -> ShapedArray:
     """An atom's array type: every value of the language's equations has one."""
-    if not is_array(atom):
+    if not isinstance(atom.aval, ShapedArray):
         raise Refused(f"a value of no array type ({atom.aval}) in the declaration")
     return atom.aval
-
-
-def is_array(atom) -> bool:
-    """Whether `atom` is a value of an array type (`aval`'s): not a ref, a token or another abstract value."""
-    return isinstance(atom.aval, ShapedArray)
-
-
-def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStruct:
-    """An atom's array type (or the type itself) as an operand a program is traced at again
-    (`programs.typed`), the one converter the algebra traces with: a value of no array type refused
-    (`aval`)."""
-    return programs.typed(atom if isinstance(atom, ShapedArray) else aval(atom), placed=placed, weak=weak)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
