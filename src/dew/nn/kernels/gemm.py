@@ -120,7 +120,7 @@ from dew.nn.kernels.templates.product import (
 )
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
-from dew.nn.sharding import launched_whole, varying_like
+from dew.nn.sharding import launched_whole, placed_zeros, varying_like
 
 _UNBUILT: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar('gemm_unbuilt', default=False))
@@ -384,11 +384,10 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     places = (1, *range(after, after + len(matrices) - 1))
     # An output no reverse pass reaches has no cotangent (None: `Realization.zero_cotangents`).
     cotangents = cotangent if several else (cotangent,)
-    acc_shape = ((tokens if gather is None else gather).shape[0], rhs.shape[1 if transpose_rhs else 2])
     rows_of = None if gather is None else gather_rows(gather)  # each row's token, as XLA's gathers read it
     d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), matrices, group_sizes, prologue,
                                              prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
-                                             epilogue_axes, cotangents, dtypes, compute, acc_shape,
+                                             epilogue_axes, cotangents, dtypes, compute, rows_of,
                                              {**options, 'gather': gather},
                                              dict(zip(call.named, saved, strict=True)), scatter=scatter)
     # Each accumulator's cotangent meets the forward's rounded operands as the portable program's
@@ -434,7 +433,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     active_wanted = tuple(i for i, p in enumerate(places) if p in wanted and d_products[i] is not None)
     by_index = _gradients_together(multiplied, active_wanted, (d_products, matrices, given), group_sizes,
                                    compute, unnarrowed, tabled) or {}
-    gradients = [None if p not in wanted else jnp.zeros(own.shape, own.dtype) if dp is None
+    gradients = [None if p not in wanted else jnp.zeros_like(own) if dp is None
                  else by_index[i] if i in by_index else as_given(_kernel_gradient(
                      multiplied[0], dp, m, group_sizes, *multiplied[1:], compute, w, tabled), own)
                  for i, (p, dp, m, own, w) in enumerate(zip(places, d_products, matrices, given, unnarrowed,
@@ -1143,7 +1142,7 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         d_rows = wide_transpose(cotangent, matrices[0] if dense else matrices, None if dense else sizes,
                                 interpret_on_cpu=interpret)
         if gather is not None:
-            d_rows = jnp.zeros(rows.shape, d_rows.dtype).at[gather].add(d_rows)
+            d_rows = jnp.zeros_like(rows, dtype=d_rows.dtype).at[gather].add(d_rows)
         leaves = (d_rows.astype(rows.dtype), zero_from_primal(words), zero_from_primal(scales),
                   zero_from_primal(sizes), *(() if gather is None else (zero_from_primal(gather),)),
                   *(() if first is None else (zero_from_primal(first),)))
@@ -1887,7 +1886,7 @@ def _worked(d_accs: tuple, narrow: tuple, compute) -> tuple[tuple, tuple]:
 
 
 def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
-                epilogue_arrays, epilogue_axes, cotangents: tuple, dtypes: tuple, compute, acc_shape: tuple,
+                epilogue_arrays, epilogue_axes, cotangents: tuple, dtypes: tuple, compute, gathered_rows,
                 plain: dict, saved: dict | None = None, scatter=None) -> tuple[tuple, tuple, tuple]:
     """Each accumulator's cotangent (one a matrix of `matrices`: the product's, and its `paired`'s), the
     epilogue side operands' and whether each accumulator's passes an output's through in `compute`'s dtype
@@ -1915,6 +1914,9 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
         outs = as_tuple(epilogue(*args))
         return tuple(quantized.stored(outs[at], forms[at]) for at in reached)
 
+    row_source = lhs if gathered_rows is None else gathered_rows
+    column_axis = -2 if plain['transpose_rhs'] else -1
+    acc_shape = (row_source.shape[0], matrices[0].shape[column_axis])
     rows = functools.partial(hook_sides.rows, axes_of=epilogue_axes, group_sizes=group_sizes,
                              rows=acc_shape[0])
     sides = jax.eval_shape(rows, epilogue_arrays)
@@ -1929,8 +1931,12 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     operands = (lhs, *matrices, *jax.tree.leaves(prologue_arrays),
                 *(table for table in (group_sizes, plain.get('gather'), scatter) if table is not None))
 
+    # The VJP consumes the stored output's cotangent, including its explicit placement. Even
+    # when it reads no primal sum, its stand-in must occupy the product's rows and columns.
+    placement = xla_products.ragged_placement(((row_source, 0), (matrices[0], column_axis)), group_sizes)
+
     def zero() -> jax.Array:
-        return varying_like(jnp.zeros(acc_shape, at_least_fp32(compute)), *operands)
+        return varying_like(placed_zeros(acc_shape, at_least_fp32(compute), placement, *operands), *operands)
 
     acc = jax.eval_shape(zero)
     # The epilogue's VJP, traced once, its accumulators' reads and pass-through cotangents read from it.
@@ -2021,7 +2027,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                     summed_as=(operand_dtype,), **options))
         d_operand = product if d_operand is None else (d_operand + product).astype(out)
     if d_operand is None:
-        return jnp.zeros(lhs.shape, lhs.dtype), tuple(_as_cotangent(jnp.zeros(a.shape, wide), a)
+        return jnp.zeros_like(lhs), tuple(_as_cotangent(jnp.zeros_like(a, dtype=wide), a)
                                                       for a in prologue_arrays), None
     if prologue is None:
         d_lhs = d_operand.astype(rounded if wide_rows else lhs.dtype)
@@ -2111,7 +2117,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] and not turned else gradient
     if plain['first'] is None:
         return gradient
-    return jax.lax.dynamic_update_slice_in_dim(jnp.zeros(matrix.shape, gradient.dtype), gradient,
+    return jax.lax.dynamic_update_slice_in_dim(jnp.zeros_like(matrix, dtype=gradient.dtype), gradient,
                                                plain['first'], 0)
 
 
