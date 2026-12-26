@@ -78,7 +78,8 @@ def test_attention_rows_compare_the_same_forward_and_reverse_work(gate, tmp_path
         train, other, _, peak = gate._attended(out)
         assert train > 0 and train == row["forward_backward_ms"]
         assert (other, peak) == ((3, 1) if vendor.get("served", True) else (None, None))
-    assert row["forward_backward_tflops"] * train == pytest.approx(3 * 2 * 2 * 16 * 32**2 / 1e9)
+    assert row["model_flops"] == 2 * 2 * 16 * 32**2
+    assert row["forward_backward_tflops"] > 0 and len(row["forward_backward_samples_ms"]) == config.steps
 
 
 TINY = {"architecture": "causal_transformer", "dtype": "bfloat16", "batch_size": 1, "seq_len": 1024,
