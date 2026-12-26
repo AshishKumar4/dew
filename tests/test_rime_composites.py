@@ -391,12 +391,18 @@ def _check_gemm_and_attention_composites(rng: np.random.Generator) -> None:
 
 @NATIVE_RIME
 def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
-    def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks, *, split=False):
-        cache = composites.DecodeCache(keys, values, table=pages, head_major=True, scales=(k_scale, v_scale))
+    def decode(q, keys, values, k_scale, v_scale, lengths, pages, sinks, *, split=False, band=None):
+        if band is None:
+            cache = composites.DecodeCache(keys, values, table=pages, scales=(k_scale, v_scale))
+            bias = None
+        else:
+            cache = composites.DecodeCache(keys, table=pages, scales=(k_scale,), value_dim=q.shape[-1])
+            bias = composites.Bias("band", (band,), jnp.zeros(q.shape[:2], jnp.int32))
         if split:
             return composites.attention_decode_split(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
-                                                     splits=2)
-        return composites.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks)[0]
+                                                     splits=2, bias=bias)
+        return composites.attention_decode_direct(q, cache, lengths, scale=128 ** -0.5, sinks=sinks,
+                                                  bias=bias)[0]
 
     shape = jax.ShapeDtypeStruct
     pool, scale = shape((4, 2, 16, 128), jnp.int8), shape((4, 2, 16), jnp.float32)
@@ -412,6 +418,12 @@ def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
         out, tangent = jax.jvp(step, (sinks,), (jnp.ones_like(sinks),))
         np.testing.assert_array_equal(out, jnp.full_like(out, 0.25), strict=True)
         np.testing.assert_array_equal(tangent, jnp.full_like(out, -0.125), strict=True)
+        # The keys double as values. The band's log(3) against the zero sink gives the key 3/4 mass.
+        band = jnp.full((1, 16, 1, 32), jnp.log(3.), jnp.float32)
+        scored = functools.partial(step, band=band)
+        out, tangent = jax.jvp(scored, (sinks,), (jnp.ones_like(sinks),))
+        np.testing.assert_array_equal(out, jnp.full_like(out, 0.75), strict=True)
+        np.testing.assert_array_equal(tangent, jnp.full_like(out, -0.1875), strict=True)
 
 
 def _check_recurrence_and_extended_composites(rng: np.random.Generator) -> None:
@@ -1773,7 +1785,7 @@ def test_a_paged_decodes_plan_is_its_devices_own_not_another_of_its_tag():
     case = PagedCase(heads=8, kv_heads=2, head_dim=128, value_dim=128, dtype=jnp.bfloat16, pool=jnp.bfloat16,
                      page_size=64, quantized=None, groups=1, head_shards=1, softcap=None, arithmetic=False,
                      named="auto", rows=2, queries=1, keys=256, windowed=False, sinks=False,
-                     query_sinks=False, biased=False)
+                     query_sinks=False)
     with generation.assumed("sm90"):
         assert selection.select(PAGED, case, "rime").kernel == "rime"
     with (generation.assumed(generation.gpu_target("sm90").replace(shared_limit=1024)),

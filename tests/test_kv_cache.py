@@ -302,7 +302,7 @@ def test_a_pool_goes_to_rimes_decode_where_its_kernels_read_what_the_pool_holds(
                          pool=KVCache(page_size=16, quantized=quantized).storage(jnp.dtype(jnp.bfloat16)),
                          page_size=16, quantized=quantized, groups=1, head_shards=1, softcap=None,
                          arithmetic=False, named="auto", rows=4, queries=1, keys=64, windowed=False,
-                         sinks=False, query_sinks=False, biased=False)
+                         sinks=False, query_sinks=False)
         with generation.assumed("sm90"):
             return decided(PAGED, case).kernel
 

@@ -265,11 +265,40 @@ def test_a_relative_bias_layer_decodes_each_step_through_its_band_on_rime():
               if isinstance(var.aval, ShapedArray)}
     assert (ROWS, HEADS, 1, band.band_width(spec.extent)) in staged
     assert not {(ROWS, HEADS, 1, capacity), (ROWS, 1, 1, capacity)} & staged, staged
+    _paged_band_steps(spec)
     wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
     assert_as_exact(attending("rime")(jax.jit(decoded)),
                     attending("reference")(prefixes_forward(layer, prefill)),
                     draw, "a relative bias decoded through its band", seeds=SEEDS,
                     truth_fn=attending("reference")(jax.jit(wide.apply)))
+
+
+def _paged_band_steps(spec):
+    """Both an admitting prompt and a single subsequent token read the page table and band."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kv_cache import KVCache
+
+    ctx = MixerContext(emb_features=128, num_heads=8, num_kv_heads=2, head_dim=64, max_seq_len=1024,
+                       qk_norm=False, dtype=jnp.bfloat16, kv_cache=KVCache(page_size=64, documents=False))
+    layer = CausalSelfAttention(ctx, nope=True, relative_bias=spec)
+
+    def step(variables, x):
+        return layer.apply(variables, x, MixerCall(decode=True), mutable=["cache"])
+
+    token = jax.ShapeDtypeStruct((2, 1, 128), jnp.bfloat16)
+    params = _weights(layer, token)
+    _, opened = jax.eval_shape(step, params, token)
+    for queries in (1, 4):
+        x = jax.ShapeDtypeStruct((2, queries, 128), jnp.bfloat16)
+        lowered = lowered_for(step, ({**params, **opened}, x), "sm90")
+        walks = [call for call in kernel_calls(lowered)
+                 if call.name in ("attention_decode_direct", "attention_decode_split_kv")]
+        walk, = walks
+        assert (2, 8, queries, band.band_width(spec.extent)) in walk.operands
+        assert (2, 16) in walk.operands
+        lowered.compile()
 
 
 _BAND_CASES = {
