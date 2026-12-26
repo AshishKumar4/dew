@@ -157,42 +157,11 @@ def sku_catalog() -> Mapping[tuple[str, str], TargetHandle]:
 
 
 @functools.cache
-def _sku_index() -> tuple[tuple[str, str, bool], ...]:
-    """Lightweight `(sku_id, device_kind, has_pinned_facts)` index derived once from `sku_catalog()`."""
-    return tuple(
-        (sku_id, handle.device_kind, any(row[0] == "clockMHz" for row in handle.provenance))
-        for (sku_id, _isa), handle in sku_catalog().items()
-    )
-
-
-@functools.cache
 def sku_for_device(identifier: str, *, pinned_only: bool = False) -> str | None:
-    """Canonical SKU id (`'b200'`, `'h100'`, `'gh200'`, ...) for `identifier`, or `None` if unknown
-    (or lacking pinned hardware facts when `pinned_only=True`)."""
-    entries = _sku_index()
-    matched: tuple[str, bool] | None = None
-    for sku_id, device_kind, pinned in entries:
-        if identifier == device_kind:
-            matched = (sku_id, pinned)
-            break
-    if matched is None:
-        lowered = identifier.lower()
-        for sku_id, _device_kind, pinned in entries:
-            if lowered == sku_id:
-                matched = (sku_id, pinned)
-                break
-    if matched is None:
-        prefix_matches = [
-            (len(device_kind), sku_id, pinned)
-            for sku_id, device_kind, pinned in entries
-            if identifier.startswith(device_kind)
-        ]
-        if prefix_matches:
-            _, sku_id, pinned = max(prefix_matches, key=lambda entry: entry[0])
-            matched = (sku_id, pinned)
-    if matched is None or (pinned_only and not matched[1]):
-        return None
-    return matched[0]
+    """The canonical SKU id (`'b200'`, `'h100'`, `'gh200'`, ...) Rime's catalog keys `identifier`'s facts by
+    (`facts_sku_of`: a device kind, a SKU id, a device kind's longer name), or None where it knows none, or,
+    with `pinned_only`, none of pinned hardware facts."""
+    return _rime.facts_sku_of(identifier, None, pinned_only)
 
 
 def _device_kind_of(target: TargetLike | str) -> str:
@@ -315,18 +284,11 @@ _log = logging.getLogger(__name__)
 
 
 def is_valid_sm_clock(target: TargetLike | str, sm_clock_mhz: float | None) -> bool:
-    """Whether `sm_clock_mhz` is a physically valid operating clock for `target`'s pinned SKU
-    (rejecting idle P8 spikes and non-finite readings via `NodeSiliconProfile.from_probe`)."""
-    if sm_clock_mhz is None or not math.isfinite(sm_clock_mhz) or sm_clock_mhz <= 0.0:
-        return False
+    """Whether `sm_clock_mhz` is a physically valid operating clock for `target`'s pinned SKU (Rime's
+    `NodeSiliconProfile.is_valid_sm_clock`: an idle P8 spike or a non-finite reading is not)."""
     sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    if sku is None:
-        return False
-    try:
-        NodeSiliconProfile.from_probe(sku, float(sm_clock_mhz))
-    except ValueError:
-        return False
-    return True
+    return (sm_clock_mhz is not None and sku is not None
+            and NodeSiliconProfile.is_valid_sm_clock(sku, float(sm_clock_mhz)))
 
 
 def validated_silicon_profile(
@@ -339,68 +301,20 @@ def validated_silicon_profile(
     tensor16_flops_per_s: float | None = None,
     launch_gap_seconds: float | None = None,
 ) -> NodeSiliconProfile | None:
-    """Build or update a pinned-SKU `NodeSiliconProfile` through native physical-range validation,
-    discarding out-of-range idle clock or throughput samples cleanly while retaining prior valid
-    `base` scales (or catalog defaults) instead of raising `ValueError`."""
+    """A pinned-SKU `NodeSiliconProfile` of `target`'s probe (Rime's `from_validated_probe`): its clock and
+    each rate validated on its own, one out of range left out and reported, never the others with it, a
+    prior `base` of the SKU reclocked where no rate is probed, else the catalog's; None for a device of no
+    pinned SKU."""
     sku = sku_for_device(_device_kind_of(target), pinned_only=True)
     if sku is None:
         return None
-    catalog = NodeSiliconProfile.catalog(sku)
-    prior = base if base is not None and base.sku == sku else None
-    fallback_clock = prior.measured_clock_mhz if prior is not None else catalog.spec_clock_mhz
-    valid_clock = fallback_clock
-    if is_valid_sm_clock(sku, sm_clock_mhz):
-        assert sm_clock_mhz is not None
-        valid_clock = float(sm_clock_mhz)
-    elif sm_clock_mhz is not None:
-        _log.debug("discarding out-of-range SM clock %s MHz for %s", sm_clock_mhz, sku)
-
-    def _reclock(existing: NodeSiliconProfile, clock_mhz: float) -> NodeSiliconProfile:
-        new_scale = clock_mhz / float(existing.spec_clock_mhz)
-        ratio = new_scale / float(existing.clock_scale)
-        updated = dict(existing.to_dict())
-        updated["measured_clock_mhz"] = clock_mhz
-        updated["clock_scale"] = new_scale
-        # L2 and tensor units are SM-clocked; HBM DRAM bandwidth and launch gap stay independent.
-        # Validate each projected scale independently so one out-of-range rate never discards valid
-        # HBM DRAM, launch gap, or sibling scales.
-        for field, base_val in (("l2_scale", existing.l2_scale), ("tensor_scale", existing.tensor_scale)):
-            scaled = float(base_val) * ratio
-            candidate = dict(updated)
-            candidate[field] = scaled
-            try:
-                NodeSiliconProfile.from_dict(candidate)
-                updated[field] = scaled
-            except ValueError:
-                updated[field] = new_scale
-        return NodeSiliconProfile.from_dict(updated)
-
-    has_rates = any(
-        val is not None
-        for val in (dram_bytes_per_s, l2_bytes_per_s, tensor16_flops_per_s, launch_gap_seconds)
-    )
-    if prior is not None and not has_rates:
-        return _reclock(prior, valid_clock)
-    if has_rates:
-        # Each probed rate on its own: one out of range is reported and left out, never the others with it.
-        probed = {"dram_bytes_per_s": dram_bytes_per_s, "l2_bytes_per_s": l2_bytes_per_s,
-                  "tensor16_flops_per_s": tensor16_flops_per_s, "launch_gap_seconds": launch_gap_seconds}
-        kept, dropped = {}, {}
-        for name, value in probed.items():
-            if value is None:
-                continue
-            try:
-                NodeSiliconProfile.from_probe(sku, valid_clock, **{name: value})
-                kept[name] = value
-            except ValueError as err:
-                dropped[name] = f"{value!r} ({err})"
-        if dropped:
-            _log.warning("silicon probe of %s: out-of-range rates left out: %s", sku, dropped)
-        if kept:
-            return NodeSiliconProfile.from_probe(sku, valid_clock, **kept)
-    if prior is not None:
-        return _reclock(prior, valid_clock)
-    return NodeSiliconProfile.from_probe(sku, valid_clock)
+    profile, rejected = NodeSiliconProfile.from_validated_probe(
+        sku, sm_clock_mhz=sm_clock_mhz, base=base if base is not None and base.sku == sku else None,
+        dram_bytes_per_s=dram_bytes_per_s, l2_bytes_per_s=l2_bytes_per_s,
+        tensor16_flops_per_s=tensor16_flops_per_s, launch_gap_seconds=launch_gap_seconds)
+    if rejected:
+        _log.warning("silicon probe of %s: out-of-range readings left out: %s", sku, rejected)
+    return profile
 
 
 def normalize_measured_to_catalog(

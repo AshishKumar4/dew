@@ -20,7 +20,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew._devices import deterministic_ops_requested
 from dew._rime import composites
 from dew._rime.composites.attention import LOG2E
-from dew._rime.rows_dispatch import accepts, target_facts, target_sm
+from dew._rime.rows_dispatch import target_facts, target_sm
 from dew.nn.derivatives import Realization, Statement, bind, zero_cotangent
 from dew.nn.kernels import generation
 from dew.nn.kv_formats import KVDtype, format_of
@@ -349,22 +349,38 @@ def _query_pulled(statics: Statics, parts: Parts, query: jax.Array, norm: jax.Ar
 
 
 @functools.lru_cache(maxsize=512)
-def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
-                  accurate: bool) -> int:
+def decode_plans(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                 value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
+                 accurate: bool) -> tuple[int, str | None]:
     """The splits Rime's plan takes a decode step's keys in on `sm` (`codegen_plan_attention_launch`'s
-    `kv_splits`, the count left to it), raising where it admits no launch. A split's sinks join at its merge
-    (`attention_decode_merge`, `decode`), so its parts are planned without them; one split is the direct
-    launch, which takes them itself, as its own plan admits."""
+    `kv_splits`, the count left to it), and why it declines them (its verdict's reason, None where it takes
+    them). A split's sinks join at its merge (`attention_decode_merge`, `decode`), so its parts are planned
+    without them; one split is the direct launch, which takes them itself, as its own plan admits."""
     def planned(kind: str, has_sinks: bool):
         return _rime.codegen_plan_attention_launch(
             sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind=kind, dtype=dtype,
             page_size=page_size, mask="full", softcap=softcap, has_sinks=has_sinks, has_doc_ids=ids,
             accurate=accurate, requested_splits=0)
 
-    splits = planned("decode_split", has_sinks=False)["kv_splits"]
-    if splits == 1 and sinks:
-        planned("decode_direct", has_sinks=True)
+    split = planned("decode_split", has_sinks=False)
+    if not split["admitted"]:
+        return 0, split["reason"]
+    if split["kv_splits"] == 1 and sinks:
+        direct = planned("decode_direct", has_sinks=True)
+        if not direct["admitted"]:
+            return 0, direct["reason"]
+    return split["kv_splits"], None
+
+
+def decode_splits(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                  value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, ids: bool,
+                  accurate: bool) -> int:
+    """The splits a decode step's launches take its keys in on `sm` (`decode_plans`), a step its selector
+    admitted (`decode_declined`): one Rime's plan declines reached no launch."""
+    splits, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype,
+                                  page_size, softcap=softcap, sinks=sinks, ids=ids, accurate=accurate)
+    if reason is not None:
+        raise ValueError(f"a decode step reached Rime's launch its plan declines: {reason}")
     return splits
 
 
@@ -374,42 +390,43 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
     """The queries of a row, at most its `queries`, that one tile of Rime's decode takes on `sm`: its plan's
     rows over the query heads of a key head it packs (`gqa_group_tile`, not all of them where their count is
     no power of two); all of them where it plans none, or on its vector kernels, which tile no queries."""
-    planned = functools.partial(
-        _rime.codegen_plan_attention_launch, sm, 1, queries, keys, heads, kv_heads, head_dim,
-        value_dim=value_dim, kind="decode_direct", dtype=dtype, page_size=page_size, mask="full",
-        softcap=softcap, has_sinks=sinks)
-    if not accepts(planned):
+    plan = _rime.codegen_plan_attention_launch(
+        sm, 1, queries, keys, heads, kv_heads, head_dim, value_dim=value_dim, kind="decode_direct",
+        dtype=dtype, page_size=page_size, mask="full", softcap=softcap, has_sinks=sinks)
+    if not plan["admitted"] or not plan["uses_tensor_core"]:
         return queries
-    plan = planned()
-    return min(queries, plan["block_q"] // plan["gqa_group_tile"]) if plan["uses_tensor_core"] else queries
+    return min(queries, plan["block_q"] // plan["gqa_group_tile"])
 
 
-def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                   value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
-                   spans: bool, sources: bool = False, in_key: bool = False,
-                   quantized: KVDtype | None = None, query_sinks: bool = False,
-                   precision: str) -> bool:
-    """Whether Rime's planner takes on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
+def decode_declined(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
+                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
+                    spans: bool, sources: bool = False, in_key: bool = False,
+                    quantized: KVDtype | None = None, query_sinks: bool = False,
+                    precision: str) -> str | None:
+    """Why Rime's planner declines on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
     their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
-    The planner is asked of the launches themselves, traced abstractly on no mesh, as a device runs them
-    (`composites.declined`): a kernel for these heads may take one of those forms and not another."""
-    return _decode_planned(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim,
-                           value_dim, dtype, page_size, softcap=softcap, sinks=sinks, accurate=accurate,
-                           spans=spans, sources=sources, in_key=in_key, quantized=quantized,
-                           query_sinks=query_sinks, precision=precision)
+    The planner is asked of its split (`decode_plans`, its verdict's reason), then of the launches
+    themselves, traced abstractly on no mesh, as a device runs them (`composites.declined`, their verdicts'
+    reasons), its products at `precision` as `decode`'s launches take them (`attention.products_precision`):
+    a kernel for these heads may take one of those forms and not another. None where it takes them."""
+    return _decode_declined(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim, value_dim,
+                            dtype, page_size, softcap, sinks, accurate, spans, sources, in_key, quantized,
+                            query_sinks, precision)
 
 
 @functools.lru_cache(maxsize=512)
-def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
-                    kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, *,
-                    softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
-                    quantized: KVDtype | None, query_sinks: bool, precision: str) -> bool:
-    """`decode_planned`'s verdict held by the device it is planned for: `sm` and its `facts`
-    (`rows_dispatch.target_facts`, its multiprocessors and the shared memory a block opts into), which its
-    composites' plans read (`composites.common._plan_of`), so no device's verdict serves another of its tag
-    (row 20162)."""
+def _decode_declined(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
+                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, softcap: bool,
+                     sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
+                     quantized: KVDtype | None, query_sinks: bool, precision: str) -> str | None:
+    """Hold the verdict by the multiprocessors and opt-in shared memory `composites.common._plan_of`
+    reads. Two devices of one SM tag can admit different launches."""
+    _, reason = decode_plans(sm, rows, queries, keys, heads, kv_heads, head_dim, value_dim, dtype, page_size,
+                             softcap=softcap, sinks=sinks, ids=False, accurate=accurate)
+    if reason is not None:
+        return reason
     if page_size:
         pages = keys // page_size
         lead, owner = (kv_heads, rows * pages, page_size), (rows, pages)
@@ -433,13 +450,8 @@ def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, ke
         return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None,
                         softcap=1.0 if softcap else None, scale=None, precision=precision)
 
-    def asked() -> None:
-        with meshless():
-            reason = composites.declined(sm, launch, *operands)
-        if reason is not None:
-            raise ValueError(reason)
-
-    return accepts(asked)
+    with meshless():
+        return composites.declined(sm, launch, *operands)
 
 
 def furthest(ends: jax.Array) -> jax.Array:
@@ -462,7 +474,7 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its products at
     the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
     `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
-    alike."""
+    and its planner's probe alike."""
     from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,

@@ -173,11 +173,10 @@ def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct
         raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
     try:
         return _built(traced, lanes, unsigned, entries, out_dtypes)
-    except Untranslatable:
-        raise
-    except ValueError as refused:
+    except _rime.HookRefused as refused:
         # Rime's builder refuses what no element program states (`hooks::HookError`: an operation of a kind
-        # it does not take, a program past its nodes or sides, a side held whole of too many entries).
+        # it does not take, a program past its nodes or sides, a side held whole of too many entries); any
+        # other error is a fault of the build, raised as it is.
         raise Untranslatable(f"a hook Rime's element programs do not state: {refused}") from refused
 
 

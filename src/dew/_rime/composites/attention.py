@@ -703,20 +703,27 @@ _BIAS_TERMS = {"key": 1, "dense": 1, "separable": 2, "band": 1}
 """Each bias form's terms (`Bias.terms`), a band's origins beside its one."""
 
 
-def _counted(deterministic: bool, *, turned: bool) -> int:
-    """The counters a reverse call of `rime.attention` takes, each a zero operand after its first gradient's
-    (a backward's `dq`, a delta's `D` terms) that its launch returns aliased after its gradients and before a
-    bias's: the turns, where it is `deterministic` or pulls its queries' rotations back (`turned`), then the
-    ticket, where `deterministic`."""
-    return int(deterministic or turned) + int(deterministic)
+def _counted(deterministic: bool) -> int:
+    """The counters a delta call of `rime.attention` takes where `deterministic`, each a zero operand after
+    its `D` terms that its launch returns aliased after its gradients and before a bias's: the turns, then
+    the ticket. A backward takes none: a deterministic one, or one pulling its queries' rotations back, runs
+    as Rime's two passes, the queries' gradient a pass of its own (`_dq_summed`)."""
+    return 2 if deterministic else 0
 
 
-def _counters(stats: tuple[int, int, int], layout: str, *, deterministic: bool,
-              turned: bool) -> tuple[jax.Array, ...]:
-    """`_counted`'s zeros for a call of `stats` `(B, Hq, Sq)`: the turns int32 laid as its statistics, the
-    ticket int32 `[1]`."""
-    turns = (_stats(jnp.zeros(stats, jnp.int32), layout),) if deterministic or turned else ()
-    return (*turns, *((jnp.zeros((1,), jnp.int32),) if deterministic else ()))
+def _counters(stats: tuple[int, int, int], layout: str, *, deterministic: bool) -> tuple[jax.Array, ...]:
+    """`_counted`'s zeros for a delta call of `stats` `(B, Hq, Sq)`: the turns int32 laid as its statistics,
+    the ticket int32 `[1]`."""
+    if not deterministic:
+        return ()
+    return _stats(jnp.zeros(stats, jnp.int32), layout), jnp.zeros((1,), jnp.int32)
+
+
+def _dq_summed(deterministic: bool, turned: bool) -> bool:
+    """Whether a backward call of `rime.attention` sums its queries' gradient into a zero operand `dq` its
+    launch returns aliased (its atomic adds); a `deterministic` one, or one pulling its queries' rotations
+    back (`turned`), writes it whole, a pass of its own over the keys, and takes none."""
+    return not (deterministic or turned)
 
 
 def _stripped(found: tuple[jax.Array, ...], lead: int, taken: int) -> tuple[jax.Array, ...]:
@@ -777,10 +784,12 @@ def _surface_decomp(*operands: jax.Array, direction: str, mask: str, scale: floa
             # The output form reads the ungated output; the products form neither it nor a gate.
             (out,), at = _take_optional(operands, at, not products)
             reverse, at = (dout, lse, tail, out, operands[at]), at + 1
+            taken = _counted(bool(deterministic))
+            counters, at = tuple(operands[at:at + taken]), at + taken
         else:
-            reverse, at = (dout, lse, tail, *operands[at:at + 2]), at + 2
-        taken = _counted(deterministic, turned=direction == "backward" and bool(prologue.get("query_rope")))
-        counters, at = tuple(operands[at:at + taken]), at + taken
+            # The delta, then the zero `dq` a summing backward adds its queries' gradient into.
+            taken = 1 + int(_dq_summed(bool(deterministic), bool(prologue.get("query_rope"))))
+            reverse, at = (dout, lse, tail, *operands[at:at + taken]), at + taken
     walked, at = _walked_parts(operands, at, layout, heads, spans=spans, ids=ids, bits=bits, bias=bias,
                                dropout=dropout, drop_queries=drop_queries, drop_keys=drop_keys,
                                query_scales=query_scales, key_scales=key_scales)
@@ -868,8 +877,9 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
     """The backward direction's results (`_surface_decomp`): `dq`, then `dk` and `dv` (each query head's
     summed over its key head's group, the values' within the keys' where they are its columns), then its
     `counters` as given (`_counted`'s), then each bias term's; the queries' and keys' rotated back where
-    `rotary` names theirs."""
-    dout, lse, tail, delta, dq_init = reverse
+    `rotary` names theirs; `dq` added to the zero operand a summing backward takes (`_dq_summed`), after its
+    delta among its `reverse` operands."""
+    dout, lse, tail, delta, *summed = reverse
     dq, dk, dv, dterms = _surface_backward_f32(
         walk, _bshd(dout, layout, heads), _stats_bhs(lse, layout, heads), _stats_bhs(tail, layout, heads),
         _stats_bhs(delta, layout, heads), keys_too=keys_too)
@@ -881,7 +891,7 @@ def _surface_backward_decomp(operands: tuple[jax.Array, ...], reverse: tuple, wa
             dk = _rotated(dk, rotary.key_angles, rotary.rope, rotary.span, back=True)
     if rotary is not None and rotary.query_angles is not None:
         dq = _rotated(dq, rotary.query_angles, rotary.rope, rotary.span, back=True)
-    found = (_laid(dq, layout) + dq_init.astype(jnp.float32),)
+    found = (_laid(dq, layout) + summed[0].astype(jnp.float32) if summed else _laid(dq, layout),)
     if dk is not None and dv is not None:
         found += (_laid(dk, layout),) + (() if in_key else (_laid(dv, layout),))
     found += counters
@@ -1074,7 +1084,7 @@ def attention_surface_delta(q: jax.Array, k: jax.Array, v: jax.Array | None, dou
         cotangent = _bshd(dout, layout, heads).astype(jnp.float32)
         rowed = jnp.sum(cotangent * _bshd(carried.acc, layout, heads).astype(jnp.float32), axis=-1)
         terms = terms + _stats(weight * jnp.moveaxis(rowed, 1, 2), layout)
-    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=False)
+    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic)
     ops = [q, k, *(() if v is None else (v,)), *(() if gate is None else (gate.values,)), dout, lse, lse_tail,
            *(() if products else (out.astype(jnp.float32),)), terms, *counters, *_taken(spans, bias, dropout)]
     return _stripped(tuple(_emit_working(
@@ -1104,18 +1114,17 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
     `dk` holding the values' gradient where V is K's leading columns (no `dv`), `dq` alone with `dq_only`, a
     gradient of each of `bias`'s terms after them, laid out as its term; a prologued call's `q` and `k` its
     prologued queries and keys, whose gradients `rotary` rotates back to before their rotations, and a gated
-    call's `dout` the delta's `dO_eff`. A `deterministic` call sums the queries' gradient in a fixed order
-    over two counters of zeros (turns `[B, Hq, Sq]` and a ticket, int32). `reads` and `reached` as
-    `attention_surface`'s."""
+    call's `dout` the delta's `dO_eff`. A `deterministic` call, or one rotating its queries' gradient back,
+    writes that gradient whole in a pass of its own (Rime's two passes); any other sums it into a zero
+    operand (`_dq_summed`). `reads` and `reached` as `attention_surface`'s."""
     terms = () if bias is None else bias.terms
     turned = rotary is not None and rotary.query_angles is not None
-    counters = _counters(_stats_shape(q, layout, heads), layout, deterministic=deterministic, turned=turned)
+    summed = _dq_summed(deterministic, turned)
     ops = [q, k, *(() if v is None else (v,)), dout, lse, lse_tail, delta,
-           jnp.zeros(q.shape, jnp.float32), *counters, *_taken(spans, bias, dropout),
+           *((jnp.zeros(q.shape, jnp.float32),) if summed else ()), *_taken(spans, bias, dropout),
            *(() if rotary is None else rotary.operands()),
            *(jnp.zeros(term.shape, jnp.float32) for term in terms)]
-    lead = 1 if dq_only else 2 if v is None else 3
-    return _stripped(_emit_working(
+    return tuple(_emit_working(
         "rime.attention", _surface_decomp, _SurfaceWork(reads, reached), *ops, direction="backward",
         grads="dq" if dq_only else None,
         bias_grads=True if bias is not None else None, deterministic=True if deterministic else None,
@@ -1123,8 +1132,7 @@ def attention_surface_backward(q: jax.Array, k: jax.Array, v: jax.Array | None, 
         **_surface_attributes(q, layout=layout, heads=heads, mask=mask, scale=scale, window_size=window_size,
                               softcap=softcap, spans=spans, bias=bias, fill=fill, dropout=dropout,
                               value_dim=value_dim, accurate=accurate, precision=precision,
-                              uses_pdl=uses_pdl)),
-        lead, len(counters))
+                              uses_pdl=uses_pdl)))
 
 
 def initial_gradients(dout: jax.Array, delta: jax.Array, lse: jax.Array, lse_tail: jax.Array, *,

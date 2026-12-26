@@ -1917,7 +1917,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
 def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_its_states_dtype():
     """A gated delta net's decode token between its own conv and norm (`linear.decode_step` under `STEP`),
     lowered for an sm103 over two rows of two value heads 128 wide: in Rime's staged step of the one token
-    (`recurrence.rime_token_plan`), its gates formed in its launch, whatever its state's dtype (row 19765:
+    (`recurrence.rime_token_declined`), its gates formed in its launch, whatever its state's dtype (row 19765:
     `rime.recurrence_step` took an fp32 state's gates formed in launches of their own), compiled to its
     native kernel; never in the template's step (`templates.recurrence.step`). Mixed streams step in the
     value's and state's working dtype, fp32, the output in the value's dtype: bf16 queries and keys beside

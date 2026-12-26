@@ -643,18 +643,18 @@ class SparseCase:
 
 
 def _rime_declined(case: SparseCase, sm: str) -> str | None:
-    """Why Rime's plan declines `case`'s selection on `sm` (`attention_rime.decode_planned`): a row a query
+    """Why Rime's plan declines `case`'s selection on `sm` (`attention_rime.decode_declined`): a row a query
     over its `top_k` selected latents and rope heads as one-key pages of one key head (`_rime_forward`); None
     where it admits it."""
     from dew.nn import attention_rime
     from dew.nn.attention import products_precision
 
-    planned = attention_rime.decode_planned(
+    return attention_rime.decode_declined(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
         jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
         accurate=generation.numerics().forms == "accurate", spans=False, in_key=True,
         precision=products_precision(case.dtypes[0], case.precision))
-    return None if planned else f"no decode over {case.top_k} selected latents {case.rank + case.rope} wide"
+
 
 
 RIME_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (

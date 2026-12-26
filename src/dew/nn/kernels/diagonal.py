@@ -52,7 +52,7 @@ class DiagonalCase:
     starts: bool
 
     def walk(self, sm: str) -> tuple | None:
-        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`) on
+        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_declined`, `diagonal_span`) on
         `sm`'s device of the target's multiprocessors (`rows_dispatch.target_facts`), None where a dtype is
         none Rime's walk reads."""
         tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
@@ -72,12 +72,12 @@ SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
 
 
 def _rime_diagonal_declined(case: DiagonalCase, sm: str) -> str | None:
-    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_planned`); None where it
-    takes it."""
+    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_declined`, its planner's
+    reason); None where it takes it."""
     walk = case.walk(sm)
     if walk is None:
         return f"the walk reads no {case.shape} rows of {case.dtype} writes and {case.gate_dtype} gates"
-    return None if _rime_rows.diagonal_planned(*walk) else f"the channel walk declines {case.shape} rows"
+    return _rime_rows.diagonal_declined(*walk)
 
 
 RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_declined, "diagonal scan")

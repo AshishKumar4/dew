@@ -303,7 +303,7 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
             with generation.chosen(delta_decode="rime"):
                 assert linear.decode_kernel(state64, groups=2, fuses=True) == "rime"
                 assert linear.decode_kernel(state64, groups=2, fuses=False) == "rime"
-                # A verify's tokens step in Rime's staged launch, its last state kept (`rime_token_plan`).
+                # A verify's tokens step in Rime's staged launch, its last state kept (`rime_token_declined`).
                 assert linear.decode_kernel(state64, groups=2, fuses=True, tokens=4) == "rime"
         else:
             assert linear.decode_kernel(state64, groups=2, fuses=True) == "xla"
