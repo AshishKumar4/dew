@@ -133,12 +133,15 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
     )
     # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
     # and stays untouched when omitted.
+    def double_neg(x):
+        return jax.lax.neg(jax.lax.neg(x))
+
     x_var, p_var = _pattern("x"), _pattern("p", "i64")
     runtime_rs = rules.Rules.declared(
         "test_runtime_compile",
         "exact",
         (rules.RuleFamily("double neg", (_rewrite(_negated(_negated(x_var, p_var), p_var), x_var),),
-                          (lambda x: -(-x), lambda x: x, rules.Drawn(((4,),)))),),
+                          (double_neg, lambda x: x, rules.Drawn(((4,),)))),),
         "test",
     )
     with monkeypatch.context() as scope:
@@ -146,7 +149,7 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
         rules.register(runtime_rs)
         _, runtime = engine.split_native_rulesets(rules.admitted(accurate=True))
     neg_region, _, neg_leaves, neg_params, neg_lits, neg_exp, nn, ns, nr = _pack_traced_region(
-        lambda x: jax.lax.neg(jax.lax.neg(x)),
+        double_neg,
         (jax.ShapeDtypeStruct((16,), jnp.float32),),
         target_h100,
     )
