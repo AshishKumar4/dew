@@ -55,7 +55,7 @@ import dataclasses
 import functools
 import operator
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -64,7 +64,7 @@ import rime as _rime
 from jax.extend import core as jcore
 
 from dew._rime import cost, op_work as _rime_op_work, terms
-from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
+from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag, iter_subterms
 from dew.algebra import engine, extract
 from dew.algebra.forms import Program, Refused, aval
 from dew.telemetry import derivations
@@ -537,6 +537,9 @@ class Form:
     outputs: Chunk
     state: Chunk
     price: cost.Seconds
+    looped: bool
+    prepared: tuple[Chunk, ...]
+    """State-independent work performed once before the carry, in evaluation order."""
     apart: int = 0
     """Its extents' `apart`, by which its token loop reads (`scan._looped`)."""
     across: bool = False
@@ -549,9 +552,24 @@ class Form:
     """Its extents' `readout_stride`, by which its readout and token loop select output rows."""
 
 
-READING = (Chunk.entering, Chunk.loop, Chunk.plain)
-"""The constructors that read the chunk's entering state themselves (`reads_state`, `stateful`): the state,
-and a token loop's, which walks it."""
+_LOOPS = frozenset(map(terms.ref, (Chunk.loop, Chunk.plain)))
+
+
+def _schedule(outputs: Chunk, state: Chunk) -> tuple[bool, tuple[Chunk, ...]]:
+    """Classify the extracted DAG once, including state reads through shared substitutions."""
+    looped = False
+    reads: set[Chunk] = set()
+    prepared = []
+    for node in iter_subterms((outputs, state)):
+        if not isinstance(node, Chunk):
+            continue
+        looped |= node.op in _LOOPS
+        if node.op in _LOOPS or node.op == terms.ref(Chunk.entering) or any(
+                child in reads for child in node.args if isinstance(child, Chunk)):
+            reads.add(node)
+        if inverse(node) or (node.op == terms.ref(Chunk.substituted) and node not in reads):
+            prepared.append(node)
+    return looped, tuple(prepared)
 
 
 def _leaf_shapes(extents: Extents) -> dict[Chunk, tuple[int, int]]:
@@ -635,65 +653,16 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
     price = cost.Seconds(critical_work, schedule)
     derivations.record_rewrite(engine.report_from_rust(raw["report"], began, after=price.value))
-    return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased,
-                extents.readout_stride)
+    return Form(outputs, state, price, *_schedule(outputs, state), extents.apart, extents.across,
+                extents.before, extents.erased, extents.readout_stride)
 
 
 def _depth(node: Chunk) -> int:
-    """The longest chain of nodes from `node` down to a leaf."""
-    return 1 + max(map(_depth, _children(node)), default=0)
-
-
-def _nodes(roots: tuple[Chunk, ...]) -> Iterator[Chunk]:
-    """Each distinct node under `roots`, children first."""
-    seen: set = set()
-
-    def visit(node: Chunk) -> Iterator[Chunk]:
-        if terms.key(node) in seen:
-            return
-        seen.add(terms.key(node))
-        for child in _children(node):
-            yield from visit(child)
-        yield node
-
-    for root in roots:
-        yield from visit(root)
-
-
-def _children(node: Chunk) -> list[Chunk]:
-    return [arg for arg in terms.args_of(node, _CONSTRUCTED) or () if isinstance(arg, Chunk)]
-
-
-CONSTRUCTORS = (
-    Chunk.token, Chunk.entering, Chunk.prefix, Chunk.decay, Chunk.loop, Chunk.plain, Chunk.pair,
-    Chunk.outputs, Chunk.state, Chunk.gram, Chunk.spread, Chunk.applied, Chunk.rows, Chunk.times,
-    Chunk.matmul, Chunk.plus, Chunk.minus, Chunk.decayed, Chunk.written, Chunk.solve, Chunk.doubled,
-    Chunk.substituted, Chunk.across_prefix, Chunk.across, Chunk.weighed, Chunk.columns)
-"""Every constructor of the chunk's language."""
-
-_CONSTRUCTED = frozenset(map(terms.ref, CONSTRUCTORS))
-"""`CONSTRUCTORS` by reference, as `terms.args_of` matches a node's constructor."""
-
-
-def looped(roots: tuple[Chunk, ...]) -> bool:
-    """Whether a form under `roots` runs the token loop (`Chunk.loop`, `Chunk.plain`): the chunk's tokens a
-    step each, in sequence."""
-    return any(terms.args_of(node, constructor) is not None for node in _nodes(roots)
-               for constructor in (Chunk.loop, Chunk.plain))
-
-
-def reads_state(node: Chunk) -> bool:
-    """Whether `node` reads the entering state (`READING`)."""
-    return any(terms.args_of(each, constructor) is not None for each in _nodes((node,))
-               for constructor in READING)
-
-
-def prepared(roots: tuple[Chunk, ...]) -> list[Chunk]:
-    """The nodes under `roots` a chunk's walk prepares before its carry, as no equation of the program's
-    language computes them: each solve's inverse (`doubled`) and each substitution that reads no state."""
-    return [node for node in _nodes(roots)
-            if terms.args_of(node, Chunk.doubled) is not None
-            or (terms.args_of(node, Chunk.substituted) is not None and not reads_state(node))]
+    """The longest path to a leaf, counting each shared node once."""
+    depth = {}
+    for term in iter_subterms((node,)):
+        depth[term] = 1 + max((depth[x] for x in term.args if isinstance(x, Chunk)), default=0)
+    return depth[node]
 
 
 def inverse(node: Chunk) -> bool:
