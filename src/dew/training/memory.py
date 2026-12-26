@@ -46,7 +46,7 @@ from dew._records import JSON, integer, integers, json_value, listed, record, sc
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import LogicalAxes, batch_axes, mesh_axes
+from dew.mesh import LogicalAxes, logical_spec, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
@@ -55,7 +55,7 @@ from dew.nn.kernels.generation import backend, device_generation, gpu_target, xl
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
-from dew.nn.sharding import declared_axes, declared_dispatch, looked_up, spec_partitions
+from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import compiled_memory
@@ -408,11 +408,16 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
                                   mesh: Mesh | AbstractMesh, gathered: int | None = None
                                   ) -> jax.stages.CompilerOptions | None:
     """Compile with the frozen products' local row geometry where the objective states one."""
-    shape = None
-    if FROZEN in variables and (tokens := objective.row_tokens(micro)):
-        shards = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
-        shape = (-(-rows_of(micro) // shards), tokens)
-    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=shape)
+    local = None
+    if FROZEN in variables:
+        shape = objective.loop_input_shape(micro)
+        if shape is None and (tokens := objective.row_tokens(micro)) is not None:
+            shape = rows_of(micro), tokens
+        if shape is not None and all(shape):
+            spec = logical_spec(RESIDUAL[:2], shape, mesh=mesh)
+            rows, length = NamedSharding(mesh, spec).shard_shape(shape)
+            local = rows, length
+    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=local)
 
 
 def climb_to[LossT, EffectsT](objective: Objective[LossT, EffectsT], rung: Mapping[str, object]) -> None:

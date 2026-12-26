@@ -98,18 +98,20 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
                               max_seq_len=16)
     objective = LMObjective(model, 16)
 
-    def merger(target: str, shape=None) -> object:
-        batch, length = (1, 1024) if shape is None else shape
-        micro = {"text": np.zeros((batch * 2, length + 1), np.int32)}
+    def merger(target: str, shape=None, axis="fsdp") -> object:
+        batch, length = (2, 1024) if shape is None else shape
+        task = LMObjective(model.clone(max_seq_len=length), length)
+        micro = {"text": np.zeros((batch, length + 1), np.int32)}
         weights = {} if shape is None else {
             FROZEN: {"projection": jax.ShapeDtypeStruct((32, 64), jnp.bfloat16)}}
         with generation.assumed(target):
-            options = step_options(objective, micro, weights, AbstractMesh((2,), ("fsdp",)))
+            options = step_options(task, micro, weights, AbstractMesh((2,), (axis,)))
         return dict(options or {}).get("xla_gpu_dot_merger_threshold_mb")
 
     assert {target: merger(target) for target in ("sm80", "sm89", "sm90", "sm100")} == {
         "sm80": None, "sm89": 0, "sm90": None, "sm100": 0}
-    assert merger("sm89", (1, 128)) != merger("sm89", (2, 64)) == merger("sm89", (4, 32))
+    assert merger("sm89", (2, 128)) != merger("sm89", (4, 64)) == merger("sm89", (8, 32))
+    assert merger("sm89", (1, 128), "sequence") == merger("sm89", (2, 64)) != merger("sm89", (2, 128))
 
     limit = "xla_gpu_experimental_parallel_collective_overlap_limit"
 
@@ -160,7 +162,7 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
 
     monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3 --xla_gpu_dot_merger_threshold_mb=5")
     assert overlap(mixed, expert=4, fsdp=2) is None
-    assert merger("sm89", (1, 128)) is None
+    assert merger("sm89", (2, 128)) is None
 
 
 def _check_gathered_layer_copy_bytes(model: CausalTransformer, mesh) -> None:
