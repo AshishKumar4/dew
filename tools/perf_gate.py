@@ -104,8 +104,8 @@ STEP_CASES = {
 }
 SLOTS = (32, 128)
 """The serving rows' slot counts."""
-ATTENTION = ("cudnn", "xla")
-"""The attention rows' implementations."""
+ATTENTION = ("rime", "vendor")
+"""One attention comparison. Only Dew's own route is gated across revisions."""
 
 # A checkpoint of lm-dense's whole training state, saved and then restored onto its shardings, and the
 # measured peak of a save and restore in a process of their own (tools/peak_memory.py), taken before this
@@ -257,9 +257,10 @@ def _served(out: Path) -> tuple:
 
 def _attended(out: Path) -> tuple:
     """Each implementation's forward and backward time, then each one's measured peak."""
-    rows = {row["implementation"]: row for row in json.loads(out.read_text()) if "forward_backward_ms" in row}
-    return (*(rows[implementation]["forward_backward_ms"] for implementation in ATTENTION),
-            *(peak(rows[implementation]) for implementation in ATTENTION))
+    rows = json.loads(out.read_text())
+    rime, = [row for row in rows if row["implementation"] == "rime"]
+    vendor, = [row for row in rows if row["implementation"] in ("vendor", "flash", "cudnn")]
+    return rime["forward_backward_ms"], vendor.get("forward_backward_ms"), peak(rime), peak(vendor)
 
 
 def _qwen35_comparison(out: Path) -> tuple:
@@ -316,10 +317,9 @@ PROBES = [
           lambda _, out: (lambda record: (record["construction_seconds"],
                                           *record["by_admission_width"].values(),
                                           record["warm_seconds"]))(json.loads(out.read_text()))),
-    Probe((*(Row(f"attention {implementation} S=2048 D=128 causal fwd+bwd", "ms", "benchmark_attention.py")
-             for implementation in ATTENTION),
-           *(Row(f"peak attention {implementation} S=2048 D=128 causal fwd+bwd", "GiB",
-                 "benchmark_attention.py") for implementation in ATTENTION)),
+    Probe(tuple(Row(f"{prefix}attention {implementation} S=2048 D=128 causal fwd+bwd", unit,
+                    "benchmark_attention.py", gated=implementation == "rime")
+                for prefix, unit in (("", "ms"), ("peak ", "GiB")) for implementation in ATTENTION),
           lambda _, out: ["--implementations", *ATTENTION, "--sequence-lengths", "2048", "--head-dims", "128",
                           "--causal", "True", "--json-out", str(out)],
           lambda _, out: _attended(out)),
