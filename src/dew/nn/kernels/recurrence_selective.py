@@ -108,16 +108,20 @@ SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (RIME_SELECTIVE, PORTAB
 """The selective scan's selector: Rime's walk where it takes the call, else the portable math."""
 
 
-def _rows_dtype(B, C) -> np.dtype:
-    """The one dtype the walk reads B and C in: their promotion, which widens neither's values."""
-    return jnp.dtype(jnp.result_type(B, C))
+def _rows_dtype(B, C, channels) -> np.dtype:
+    """B and C are shared across channels. Keep their shard contributions wide
+    until the transpose of the replication has summed them.
+    """
+    dtype = jnp.dtype(jnp.result_type(B, C))
+    return dtype if channels is None else at_least_fp32(dtype)
 
 
 def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int] | None) -> SelectiveCase:
     # A forked call's walk reads its table's loads, never its documents' starts.
-    local, = shard_shapes((x,), (channel_spec(x, dt),))
+    tokens = channel_spec(x, dt)
+    local, = shard_shapes((x,), (tokens,))
     return SelectiveCase(bool(varying(x, dt, B, C, *operands)), local.shape, jnp.dtype(x.dtype),
-                         jnp.dtype(dt.dtype), _rows_dtype(B, C), A.shape[-1], biased,
+                         jnp.dtype(dt.dtype), _rows_dtype(B, C, tokens[2]), A.shape[-1], biased,
                          starts is not None and slots is None, slots, generation.numerics().forms == 'fast')
 
 
@@ -171,7 +175,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
         tokens = channel_spec(x, dt)
         rows, _, channels = tokens
         shared, memory = P(rows, None, None), P(rows, channels, None)
-        rowed = _rows_dtype(B, C)
+        rowed = _rows_dtype(B, C, channels)
         if carried is None:
             # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
             zero = jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]), jnp.float32)

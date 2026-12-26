@@ -245,10 +245,15 @@ def _compiled_selective(lowered, *, forked: bool):
     """Match the compiled launch multiset against both planned walks, including the gradient reduction."""
     import rime
 
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
     from dew.nn.kernels.templates import assembled
 
     calls = kernel_calls(lowered)
     assert not [call for call in calls if call.kind == "mosaic_gpu"]
+    launched = reached_operations(lowered, lambda op: op if rime_launch(op) else None)
+    operations = {rime_launch(op): op for op in launched}
+    entering = operations["rime.selective_scan"].results[2]
+    assert operations["rime.selective_scan_bwd"].operands[7 if forked else 6] == entering
     forward, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan"]
     reverse, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan_bwd"]
     tokens, rates = forward.operands[0], forward.operands[2]
@@ -584,3 +589,29 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
         assert call.operands[0] == (rows, length, width // 2)
         assert call.operands[1][-1] == operands[-2].shape[-1] // 2
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
+
+
+@pytest.mark.mesh(devices=2)
+def test_selective_row_gradients_round_after_the_channel_sum():
+    """The two halves sum to different bf16 values if either is rounded before the reduction."""
+    from flax import linen as nn
+    from jax.sharding import AxisType
+
+    from dew.nn.kernels import generation, recurrence_selective
+    from dew.nn.mixers.mamba import selective_scan as portable
+
+    mesh = jax.make_mesh((2,), ('tensor',), (AxisType.Explicit,), devices=jax.devices()[:2])
+    x = np.zeros((1, 1, 256), jnp.bfloat16)
+    x[0, 0, [0, 1, 128]] = [1, 3 / 1024, 3 / 1024]
+    row = jnp.ones((1, 1, 16), jnp.bfloat16)
+
+    def total(b, c):
+        y, _ = recurrence_selective.selective_scan(jnp.asarray(x), jnp.ones_like(x), jnp.zeros((256, 16)),
+                                                    b, c, jnp.zeros(256), None, None, portable=portable)
+        return y.astype(jnp.float32).sum()
+
+    with (jax.set_mesh(mesh), generation.assumed('sm90'), nn.logical_axis_rules((('activation_heads', 'tensor'),)),
+          generation.chosen(selective_scan='rime')):
+        gradients = jax.jit(jax.grad(total, argnums=(0, 1)))(row, row)
+    for gradient in gradients:
+        np.testing.assert_array_equal(gradient, jnp.full_like(row, np.sum(x, dtype=np.float32)))
