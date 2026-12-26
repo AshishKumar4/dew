@@ -181,6 +181,17 @@ def as_multiplied(tokens: jax.Array, kernel: jax.Array, precision: PrecisionLike
     return tokens, kernel, precision
 
 
+def _forced_xla_product[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
+    """Wrap a forced-XLA grouped/dense product in `rime.xla_passthrough` on XLA CUDA targets."""
+    from . import selection
+
+    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
+        from dew._rime.composites.common import xla_passthrough
+
+        return xla_passthrough(fn, *args)
+    return fn(*args)
+
+
 def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
             precision: PrecisionLike = None, preferred_element_type: Dtype | None = None) -> jax.Array:
     """A dense product, every row through one matrix (`[depth, width]`, or `[width, depth]` where
@@ -189,10 +200,7 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
     XLA's own dot: no group, so no row masked, and no ragged dot to trace or to expand (a dense call's
     portable branch, `gemm`'s), summed as `precision.accumulated` sums a contraction (XLA's own on a CPU,
     row 5448)."""
-    from dew._rime.composites.common import xla_passthrough
-
     from ..sharding import contracted_alike
-    from . import selection
 
     tokens, matrix, precision = as_multiplied(tokens, matrix, precision)
     numbers = (((1,), (1 if transposed else 0,)), ((), ()))
@@ -206,9 +214,7 @@ def xla_dot(tokens: jax.Array, matrix: jax.Array, *, transposed: bool = False,
                                              precision=precision, **located),
                            lhs, rhs, preferred_element_type=preferred_element_type)
 
-    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
-        return xla_passthrough(run, tokens, matrix)
-    return run(tokens, matrix)
+    return _forced_xla_product(run, tokens, matrix)
 
 
 def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, *,
@@ -231,10 +237,6 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     nor a dropped row's gradient carries them. Its sums are `precision.accumulated`'s (XLA's own on a CPU,
     row 5448).
     """
-    from dew._rime.composites.common import xla_passthrough
-
-    from . import selection
-
     tokens, kernel, precision = as_multiplied(tokens, kernel, precision)
     # bincount widens under x64; TPU ragged-dot only lowers int32 counts.
     # Keep the wider domain for CPU calls whose row count actually needs it.
@@ -254,9 +256,7 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
                      preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
         return jnp.where(grouped, out, 0)
 
-    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
-        return xla_passthrough(run, tokens, kernel, group_sizes)
-    return run(tokens, kernel, group_sizes)
+    return _forced_xla_product(run, tokens, kernel, group_sizes)
 
 
 def _transposed_read(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
@@ -320,8 +320,10 @@ def contracted_rows(left: jax.Array, right: jax.Array, group_sizes: jax.Array, *
     left, right, multiplied = as_multiplied(left, right, precision)
     product = functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS,
                                 precision=multiplied, out_sharding=placed)
-    return ragged(product, left, right, group_sizes, preferred_element_type=preferred_element_type,
-                  summed_wide=summed_wide)
+    return _forced_xla_product(
+        lambda a, b, gs: ragged(product, a, b, gs, preferred_element_type=preferred_element_type,
+                                summed_wide=summed_wide),
+        left, right, group_sizes)
 
 
 CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
@@ -521,16 +523,9 @@ def decoded_dot(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | Non
     fp32, dense (XLA's dot at the configured precision, its transpose too) or grouped by `group_sizes`
     (`_decoded_ragged_dot`); no nested `gemm`, whose native transpose of an fp32 cotangent may round it."""
     if group_sizes is None:
-        from dew._rime.composites.common import xla_passthrough
-
-        from . import selection
-
-        def dot(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
-            return jax.lax.dot(lhs, rhs, preferred_element_type=jnp.float32)
-
-        if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
-            return xla_passthrough(dot, rows, matrix)
-        return dot(rows, matrix)
+        return _forced_xla_product(
+            lambda lhs, rhs: jax.lax.dot(lhs, rhs, preferred_element_type=jnp.float32),
+            rows, matrix)
     return _decoded_ragged_dot(rows, matrix, group_sizes)
 
 

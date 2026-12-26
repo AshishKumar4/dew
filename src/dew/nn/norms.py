@@ -160,8 +160,9 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
                                  weight_first=weight_first)[1]
 
 
-def _xla_norm[T](implementation: str, call: Callable[..., T], *operands: jax.Array | None) -> T:
-    """Keep an explicit XLA norm choice off Stage 5 `rime.row_norm_fwd` recognition on CUDA targets."""
+def _xla_norm[T](implementation: str, call: Callable[..., T],
+                 *operands: jax.typing.ArrayLike | None) -> T:
+    """Keep an explicit XLA norm choice off Stage 5 `rime.row_norm_fwd` recognition on XLA CUDA targets."""
     from .kernels import generation, selection
 
     if implementation == 'xla' or selection.forced(generation.Choice.RMS_NORM) == 'xla':

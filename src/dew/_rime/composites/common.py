@@ -545,30 +545,26 @@ def _xla_passthrough_primitive():
     return prim
 
 
-def xla_passthrough[T](fn: Callable[..., T], *args: jax.Array | None) -> T:
-    """Wrap a forced-XLA call in `_xla_passthrough_primitive()` on CUDA targets so Stage 5 fusion
-    never rewrites it (including under direct `jax.jit`, `jax.grad`, and `jax.vmap`), while leaving
-    CPU/TPU traces, `planned()` probes, and `_MEANING` traces untouched."""
+def xla_passthrough[T](fn: Callable[..., T], *args: jax.typing.ArrayLike | None) -> T:
+    """Wrap a forced-XLA call in `_xla_passthrough_primitive()` on XLA CUDA targets so Stage 5
+    fusion never rewrites it (including under direct `jax.jit`, `jax.grad`, and `jax.vmap`), while
+    leaving Rime PJRT (`rime_cuda`), CPU/TPU, interpreted, `planned()`, and `_MEANING` traces
+    untouched."""
     from jax._src import api_util, core
     from jax._src.lax import lax as lax_internal
 
-    from dew._rime.rows_dispatch import target_sm
+    from dew.nn.kernels import generation
 
-    if (target_sm() is None or _PLANNING.get() is not None or _MEANING.get()
+    if (generation.lowering_capability() is None or _PLANNING.get() is not None or _MEANING.get()
             or not rime_composites_supported()):
         return fn(*args)
-    leaves, treedef = jax.tree_util.tree_flatten(args)
-    if not leaves or not all(isinstance(leaf, jax.Array) for leaf in leaves):
+    flat_args, in_tree = jax.tree_util.tree_flatten(args)
+    if not flat_args:
         return fn(*args)
-
-    def body(*flat: jax.Array) -> T:
-        return fn(*treedef.unflatten(flat))
-
-    flat_args, in_tree = jax.tree_util.tree_flatten(tuple(leaves))
     in_avals = tuple(core.typeof(x) for x in flat_args)
-    debug_info = api_util.debug_info("xla_passthrough", body, tuple(leaves), {})
+    debug_info = api_util.debug_info("xla_passthrough", fn, args, {})
     closed_jaxpr, consts, out_tree = lax_internal._trace_composite_to_jaxpr(
-        body, in_tree, in_avals, XLA_PASSTHROUGH, debug_info)
+        fn, in_tree, in_avals, XLA_PASSTHROUGH, debug_info)
     flat_consts_and_args = core.auto_insert_reshard(*consts, *flat_args)
     out_flat = _xla_passthrough_primitive().bind(*flat_consts_and_args, call_jaxpr=closed_jaxpr)
     return jax.tree_util.tree_unflatten(out_tree, out_flat)

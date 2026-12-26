@@ -374,8 +374,15 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
         with kernels.use(grouped_matmul="xla"):
             return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
 
+    from dew.nn import norms
     from dew.nn.kernels import lowered as lowered_mod
     from dew.telemetry import instrumentation
+
+    host_scale = np.ones((256,), np.float32)
+
+    def inner_xla_norm_numpy(a):
+        return norms.rms_normalized(a, host_scale, 1e-6, jnp.bfloat16, False, False, True,
+                                    implementation="xla")
 
     xb = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
     with compiling_for("sm103", mesh):
@@ -383,8 +390,15 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
         direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
         grad_compiled = jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x, x).compile()
-        vmap_compiled = jax.jit(jax.vmap(inner_xla_only)).lower(xb, xb).compile()
+        vmap_paired_compiled = jax.jit(jax.vmap(inner_xla_only)).lower(xb, xb).compile()
+        vmap_unbatched_rhs_compiled = jax.jit(
+            jax.vmap(inner_xla_only, in_axes=(0, None))).lower(xb, x).compile()
+        norm_numpy_compiled = jax.jit(inner_xla_norm_numpy).lower(x).compile()
         override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
+    with generation.assumed("sm103", rime=True):
+        rime_pjrt_lowered = jax.jit(inner_xla_only).lower(x, x)
+    # Rime PJRT (`rime_cuda`) never emits `rime.xla_passthrough` (its frames refuse declined `rime.*`).
+    assert "stablehlo.composite" not in lowered_mod.operations(rime_pjrt_lowered)
     for compiled in (inner_compiled, direct_compiled):
         (mod,) = hlo.compiled_modules(compiled)
         calls = [op for op in hlo.instructions(mod) if op.custom_call_target == "__rime$kernel"]
@@ -395,8 +409,11 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     # `rime.xla_passthrough` is excluded from `rime_launch` and FLOP accounting walks its body.
     assert not lowered_mod.reached_operations(inner_lowered, lowered_mod.rime_launch)
     assert instrumentation._rime_launched(inner_lowered.compiler_ir("stablehlo")) is None
-    # Autodiff (`jax.grad`) and `jax.vmap` (mapped size > 1) preserve the forced XLA choice on CUDA.
-    for compiled in (grad_compiled, vmap_compiled):
+    # Autodiff (`jax.grad` incl. dense weight grad), paired `vmap` (closed NumPy `group_sizes`),
+    # unbatched-RHS `vmap` (directly exercising `_eval_jaxpr_batch`), and closed NumPy scale in forced
+    # XLA norm all preserve the forced XLA choice on XLA CUDA.
+    for compiled in (grad_compiled, vmap_paired_compiled, vmap_unbatched_rhs_compiled,
+                     norm_numpy_compiled):
         (mod,) = hlo.compiled_modules(compiled)
         assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(mod))
     (override_mod,) = hlo.compiled_modules(override_compiled)
