@@ -227,3 +227,70 @@ def test_a_marked_span_asking_nothing_of_a_looped_walk_is_held_inside_and_outsid
     assert taken.keys() == made.keys() and len(made) == 2, (made, taken)
     assert sorted(taken[key] is entry for key, entry in made.items()) == [False, True], (made, taken)
 
+
+
+def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs():
+    """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
+    alike in another run: one that never asks, or asks only whether it is inside one
+    (`sharding.within_scanned_run`), is taken there, its first program; one reading a parameter's stored path
+    (`sharding.stored_path`), which its run names, holds the answer it read, traced again where the next run
+    answers otherwise, computing by it."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    def plain(x):
+        return x * 2.0
+
+    def inside(x):
+        return x * (3.0 if sharding.within_scanned_run() else 5.0)
+
+    def stored(x):
+        path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
+        layer = sharding.stored_path(path)[1].key
+        return x * (7.0 if layer == "layers_4" else 11.0)
+
+    spans = tuple(derivatives.marked(Algebra(), fn) for fn in (plain, inside, stored))
+    x = jnp.ones((4,), jnp.float32)
+
+    def run(name: str, first: int) -> list[float]:
+        # Traced afresh at each run, a new function no trace of JAX's holds: the spans' held programs alone.
+        with sharding.scanned_run((name,), first, 1):
+            return [float(each[0]) for each in jax.jit(lambda value: tuple(span(value) for span in spans))(x)]
+
+    before = set(derivatives._SPANS.held)
+    fourth = run("layers_4_6", 4)
+    made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    fifth = run("layers_5_6", 5)
+    taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    assert (fourth, fifth) == ([2.0, 3.0, 7.0], [2.0, 3.0, 11.0])
+    assert taken.keys() == made.keys() and len(made) == 3, (made, taken)
+    assert sorted(taken[key] is entry for key, entry in made.items()) == [False, True, True], (made, taken)
+
+
+def test_a_trace_held_around_a_scanned_run_holds_where_its_caller_takes_it():
+    """A trace made around a decoder's scanned run (a server's step around its stack) reads the run's facts
+    inside it (`sharding.within_scanned_run`, `sharding.stored_names`), which the run sets itself: what it
+    holds (`_facts.recording`) holds again where its caller, inside no run, takes it (`_facts.still`), where
+    recorded with the run's own answers it was traced again at every call."""
+    from dew import _facts
+    from dew.nn import sharding
+
+    path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
+    with _facts.recording() as reads, sharding.scanned_run(("layers_4_6",), 4, 1):
+        assert sharding.within_scanned_run()
+        assert sharding.stored_path(path)[1].key == "layers_4"
+    assert _facts.still(reads), dict(reads)
+
+
+def test_a_trace_held_around_a_module_stored_apart_holds_where_its_caller_takes_it():
+    """A trace made where a module applied apart from its tree is stored elsewhere (`sharding.stored_at`, a
+    decision model's backbone, set inside its trace) reads its parameters' stored paths there
+    (`sharding.stored_path`): what it holds (`_facts.recording`) holds again where its caller, at no such
+    location, takes it (`_facts.still`), the location its question's own."""
+    from dew import _facts
+    from dew.nn import sharding
+
+    path = tuple(jax.tree_util.DictKey(name) for name in ("params", "mlp", "kernel"))
+    with _facts.recording() as reads, sharding.stored_at("backbone"):
+        assert [key.key for key in sharding.stored_path(path)] == ["params", "backbone", "mlp", "kernel"]
+    assert _facts.still(reads), dict(reads)

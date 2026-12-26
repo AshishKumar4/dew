@@ -56,7 +56,7 @@ from jax._src.lax import lax as lax_internal
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray, Tracer
 
-from dew import _cache, _facts
+from dew import _cache, _facts, _records
 from dew.batch import FROZEN
 from dew.mesh import (
     SEQUENCE_AXIS,
@@ -177,11 +177,8 @@ def pipeline_microbatches(count: int | None) -> Iterator[Schedule]:
     a pipeline runs. The schedule yielded says, once the step has traced,
     whether a pipeline ran."""
     schedule = Schedule(count)
-    token = _SCHEDULE.set(schedule)
-    try:
+    with _records.scoped(_SCHEDULE, schedule):
         yield schedule
-    finally:
-        _SCHEDULE.reset(token)
 
 
 def microbatches() -> int:
@@ -203,11 +200,8 @@ def pipeline_stage(stack: tuple[str, ...], view: StackView) -> Iterator[None]:
     """Trace one stage's body inside a pipeline over the stage axis, whose vmap places the stage axis
     (`dew.nn.backbones.decoder_stack.run_pipeline`): the stage of the stack at module path `stack`,
     whose layers `view` stacks."""
-    token = _STAGED.set((stack, view))
-    try:
+    with _records.scoped(_STAGED, (stack, view)):
         yield
-    finally:
-        _STAGED.reset(token)
 
 
 def in_pipeline_stage() -> bool:
@@ -240,11 +234,8 @@ _STAGE_SITES: contextvars.ContextVar[tuple[DecoderBank, ...]] = contextvars.Cont
 def held_by_stage(sites: Sequence[DecoderBank]) -> Iterator[None]:
     """Trace over a state that holds `sites`' runs stacked by stage (`StackView.stage_form`), for the
     rules that read a leaf as the stored layers it stacks (`stacked_layers`)."""
-    token = _STAGE_SITES.set(tuple(sites))
-    try:
+    with _records.scoped(_STAGE_SITES, tuple(sites)):
         yield
-    finally:
-        _STAGE_SITES.reset(token)
 
 
 def stage_sites() -> tuple[DecoderBank, ...]:
@@ -346,11 +337,8 @@ def layered_parts(value: jax.Array, count: int) -> jax.Array:
 def measured_links(links: Mapping[str, Link]) -> Iterator[Mapping[str, Link]]:
     """Trace with `links`, each mesh axis's measured interconnect by axis name, for the projections that
     decide from them; each link yielded says, once the step traced, whether a projection spread over it."""
-    token = _LINKS.set(links)
-    try:
+    with _records.scoped(_LINKS, links):
         yield links
-    finally:
-        _LINKS.reset(token)
 
 
 class ParameterLayout(Protocol):
@@ -2360,8 +2348,10 @@ def declared_dispatch(path) -> str:
 # Where a module's parameters are stored, which no kernel's body reads: outside a kernel's price and launch.
 _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_launch(
     contextvars.ContextVar("stored_at", default=()))
-_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_launch(
-    contextvars.ContextVar("scanned_runs", default=()))
+_SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.read_as_fact(
+    _cache.outside_launch(contextvars.ContextVar("scanned_runs", default=())))
+"""The decoder's scanned runs the trace is inside (`scanned_run`), read only as facts (`within_scanned_run`,
+`stored_names`): a span that asks neither keys alike in every run, where each run's name keyed it apart."""
 
 
 @contextlib.contextmanager
@@ -2369,11 +2359,8 @@ def stored_at(*names: str) -> Iterator[None]:
     """Within the block, a module applied apart from the tree it is stored in (a decision model's backbone
     over its `backbone` subtree) is stored at `names` under its collections, past where an enclosing
     block's is: where a parameter it reads by its own scope's path is stored (`stored_path`)."""
-    token = _STORED_AT.set((*_STORED_AT.get(), *names))
-    try:
+    with _records.scoped(_STORED_AT, (*_STORED_AT.get(), *names)):
         yield
-    finally:
-        _STORED_AT.reset(token)
 
 
 @contextlib.contextmanager
@@ -2382,14 +2369,16 @@ def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
     decoder_stack`) whose iterations each run the layers of one repeat of its `period`, its first repeat
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
-    read as one."""
-    token = _SCANNED_RUNS.set((*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period)))
-    try:
+    read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`) are kept from the
+    recordings around it (`_facts.answering`): a trace held around the run (a server's step) reads the run
+    the block sets itself, never its caller's, so it is taken again under its caller's own, where recorded it
+    was traced again at every call."""
+    runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period))
+    with _facts.answering(within_scanned_run, stored_names), _records.scoped(_SCANNED_RUNS, runs):
         yield
-    finally:
-        _SCANNED_RUNS.reset(token)
 
 
+@_facts.traced_fact
 def within_scanned_run() -> bool:
     """Whether the trace is inside a decoder's scanned run's body (`scanned_run`): its layers' values are a
     scan's, carried or saved per iteration."""
@@ -2407,10 +2396,19 @@ def stored_path(path) -> tuple:
     missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
     another's declaration. Read at the module's own scope, the map asked for each weight on its widest
     dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
+    return tuple(jax.tree_util.DictKey(name) for name in stored_names(parameter_path(path), _STORED_AT.get()))
+
+
+@_facts.traced_fact
+def stored_names(names: Suffix, at: Suffix) -> Suffix:
+    """`stored_path` by names: the stored path of the parameter at `names` (`parameter_path`'s, its
+    collection first) of a module applied apart at `at` (`stored_at`, which a trace may set itself: the
+    question's own, so a trace held around it holds where its caller takes it), read as a fact of the scanned
+    runs in context, its question and answer names alone, which a held program's record states for a restart
+    to ask again (`dew.nn.kernels.restarts.facts_told`)."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
-    names = parameter_path(path)
-    tail = (*_STORED_AT.get(), *names[1:])
+    tail = (*at, *names[1:])
     for run, first, period in _SCANNED_RUNS.get():
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
@@ -2420,7 +2418,7 @@ def stored_path(path) -> tuple:
         position = 0 if repeat is None else repeat.start
         tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
         break
-    return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
+    return (names[0], *tail)
 
 
 def with_stacked_axes(tree, count: int):
