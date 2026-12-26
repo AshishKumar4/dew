@@ -592,7 +592,8 @@ def ran_in_processes(base: list[str], environment_of: Callable[[Path | None], di
     report, pid, collection = files
     python, tests, group = named
     elig_file = root / "eligibility.json"
-    command = [*base, "-p", "eligibility",
+    tier = os.environ.get(ci.TIER_GPU)
+    command = [*base, "-p", "eligibility", *(["-p", "pins", f"--tier-gpu={tier}"] if tier else []),
                *(["-p", "progress", "-p", "recycle"] if recycle_at is not None else [])]
     environment = {**environment_of(aside if recycle_at is not None else None),
                    "DEW_SKIP_ELIGIBILITY": str(elig_file)}

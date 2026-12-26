@@ -50,6 +50,7 @@ def test_the_attention_kernels_run_on_this_gpu_part3():
     ])
 
 
+@pytest.mark.generations("sm90", beside=True)
 def test_the_attention_kernels_run_on_this_gpu_part6():
     run_cells([
         Cell("Rime's paged decode holds every order",

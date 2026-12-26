@@ -271,6 +271,7 @@ JOIN_PARTS = 2
 
 
 @in_parts(KERNEL_PARTS)
+@pytest.mark.generations("sm90", "sm100", *gate_generations(), beside=True)
 def test_the_gemm_kernels_run_on_this_gpu(part):
     """`gpu_flow.covering`: each kept for a GPU-only fault by name, the fewest others covering native axes,
     the rest the CPU's, interpreted and compile-gated; failures raised together; `_toolkit_cells` apart."""
@@ -308,12 +309,14 @@ def test_the_gemm_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.seeded_cells("gemm"))
 
 
+@kernel_matrix.seeded_on("fused_gemm")
 def test_the_fused_gemm_matrix_holds_on_this_gpu():
     """Check-1 matrix: producer and consumers fused into the template's stages
     vs XLA's; a GPU-only red seeded per case, each cell on its own GPU, other pairs the CPU's."""
     run_cells(kernel_matrix.seeded_cells("fused_gemm"))
 
 
+@kernel_matrix.seeded_on("nvfp4")
 def test_the_nvfp4_matrix_holds_on_this_gpu():
     """Seeded cells: check-1 training step, matrix decoded in mainloop vs once a call;
     a GPU-only red seeded at each case, each cell on its own GPU; the other pairs are the CPU's."""
@@ -328,6 +331,7 @@ def test_the_prologue_pullback_matrix_holds_on_this_gpu():
     run_cells(cells_of(kernel_matrix.check("prologue_pullback")))
 
 
+@pytest.mark.generations(*kernel_matrix.AXES["mxfp8"]["generation"])
 def test_the_mx_matrix_holds_on_this_gpu():
     """Check-1 matrix: the template's MXFP8 and NVFP4 products against decoded operands' product in XLA;
     Blackwell's block-scaled MMA and scale loads, which no interpreter runs, though no red seeded them, and
@@ -339,6 +343,7 @@ def test_the_mx_matrix_holds_on_this_gpu():
 
 
 @in_parts(JOIN_PARTS)
+@pytest.mark.generations(*kernel_matrix.AXES["join"]["generation"])
 def test_the_join_matrix_holds_on_this_gpu(part):
     """tests/join_matrix.py check-1: two projections joined, or q, k, v side by side, matching them apart.
     Hopper's side-by-side forward and chained input gradient use warpgroup MMA, only interpreted on CPU: a
@@ -348,12 +353,14 @@ def test_the_join_matrix_holds_on_this_gpu(part):
         native=lambda case: {"join": case[1], "activation": case[2], "dtype": case[5]})), part, JOIN_PARTS))
 
 
+@kernel_matrix.seeded_on("blockwise_fp8")
 def test_the_blockwise_matrix_holds_on_this_gpu():
     """Seeded cells, check 1: the template's step-scaled walk against the scaled blocks
     summed in XLA, seeded where only the GPU went red, each cell on its own GPU; other pairs the CPU's."""
     run_cells(kernel_matrix.seeded_cells("blockwise_fp8"))
 
 
+@kernel_matrix.seeded_on("low_rank")
 def test_the_low_rank_matrix_holds_on_this_gpu():
     """Seeded cells check-1: a LoRA-adapted projection's training step, base product and
     update fused vs apart; seeded GPU-only red per case, each cell on its own GPU; other pairs on CPU."""

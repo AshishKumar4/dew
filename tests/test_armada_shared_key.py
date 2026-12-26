@@ -90,7 +90,7 @@ def test_a_new_fixture_epoch_rebuilds_the_image_and_rekeys_no_row_where_another_
     assert ci.shared("3.12") != before
 
 
-def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path):
+def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path, monkeypatch):
     """A CPU task's shared key holds the lock its environment is built from (.armada.json's key) and no other,
     so a CUDA or site lock's change reuses every CPU row; a GPU lane's (`lane_inputs`) holds every lock, so
     the same change reruns its files on the new wheels (2026-11-20: a CUDA wheel bump ran a train's CPU suite
@@ -125,6 +125,15 @@ def test_a_cuda_lock_rekeys_a_gpu_lanes_files_and_no_cpu_tasks(ci, tmp_path):
     cpu, gpu = ci.shared("3.12"), ci.lane_inputs("3.12")
     lanes.write_text(environ.format(8))
     assert ci.shared("3.12") == cpu and ci.lane_inputs("3.12") != gpu
+    # Two emulated GPUs' row, which skips a four-GPU test, is not four's.
+    for name in ci.EMULATOR:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+    keys = {ci.lane_inputs("3.12")}
+    for emulated in ("h100x2", "h100x4"):
+        monkeypatch.setenv("NVGPU_LEAN_GPU", emulated)
+        keys.add(ci.lane_inputs("3.12"))
+    assert len(keys) == 3
 
 
 def test_a_pin_rekeys_the_rows_that_imported_its_distribution_and_a_shared_pin_runs_cold(ci, tmp_path):

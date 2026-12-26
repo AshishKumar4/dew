@@ -45,6 +45,7 @@ AT_RUN = "a training run's behavior on this GPU, its steps steering what it comp
 
 
 @attending("xla")
+@pytest.mark.generations("sm90", beside=True)
 def test_a_runs_training_reads_this_gpu(tmp_path_factory):
     """Every training cell above on this GPU (`gpu_flow.run_cells`), each run as the suite runs a test
     (`gpu_flow.isolated`), each one's failure kept and all raised together."""

@@ -185,11 +185,16 @@ def _deferred(label: str, error: BaseException, frames: list[tuple[str, int]],
     return True
 
 
+NAMED: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar("named", default=None)
+"""In a GPU tier's run, the generations the running test's marks name (tools/armada/pins.py's `Tier`)."""
+
+
 def run_cells(cells: Iterable[Cell]) -> list[str]:
     """Run every cell in order (`Cell`): each label printed first; every failure kept and raised together
     after the last, but in a GPU tier part's prepare, where a cell that computes is deferred to its run
     (`_deferred`); the cells this device cannot run, or that skip themselves, reported skipped, their
-    labels returned; an outermost flow's counts reported (`REPORTED`)."""
+    labels returned, but one pinned to a GPU its test's marks do not name, which no GPU of the tier would run,
+    is a failure (`NAMED`); an outermost flow's counts reported (`REPORTED`)."""
     # Read when the flow runs: generation_support reads, in a prepare, model_flows' node target, whose
     # module imports this one, so importing it here made a flow module imported first refuse to import in
     # every GPU tier part's prepare (a circular import: its sites went unprepared).
@@ -212,6 +217,10 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
             if cell.generation is not None and not (
                     cell.generation == current if current.startswith("sm")
                     else (lowers_as if cell.mosaic else runnable)(cell.generation)):
+                named = NAMED.get()
+                if named is not None and cell.generation.startswith("sm") and cell.generation not in named:
+                    failed.append((cell.label, f"pinned to {cell.generation}, which its test's marks do not "
+                                               "name (`generations`): no GPU of the tier runs it", []))
                 skipped.append(cell.label)
                 continue
             if preparing and cell.at_run is not None:

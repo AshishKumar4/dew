@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 class Selection(NamedTuple):
     nodes: dict[str, dict[str, list[str]]]
-    gpu: dict[str, dict[str, dict]]
+    gpu: dict[str, dict[str, bool]]
     errors: list[str]
     diagnostics: Mapping[str, str] = MappingProxyType({})
     skipped_imports: Mapping[str, str] = MappingProxyType({})
@@ -50,15 +50,11 @@ def _nodes_map(value: object) -> dict[str, dict[str, list[str]]] | None:
     return value
 
 
-def _gpu_map(value: object) -> dict[str, dict[str, dict]] | None:
+def _gpu_map(value: object) -> dict[str, dict[str, bool]] | None:
     if not isinstance(value, dict):
         return None
-    for tests in value.values():
-        if not isinstance(tests, dict) or not all(
-                isinstance(held, dict) and isinstance(held.get("needs"), list)
-                and all(isinstance(need, dict) and _str_list(need.get("generations")) is not None
-                        and isinstance(need.get("devices"), int) for need in held["needs"])
-                and isinstance(held.get("prepares"), bool) for held in tests.values()):
+    for needed in value.values():
+        if not isinstance(needed, dict) or not all(isinstance(each, bool) for each in needed.values()):
             return None
     return value
 

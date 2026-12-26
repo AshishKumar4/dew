@@ -1,20 +1,58 @@
-"""Pytest's structured selection report for the CPU planner (collection.py)."""
+"""Which GPUs each GPU-marked test needs (`gpus`): in pytest's structured selection report for the CPU planner
+(collection.py), and in a GPU tier's run on one of them, which keeps the tests that need it (`Tier`)."""
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import grading
 import host
+import pytest
 
 
 def pytest_addoption(parser):
     parser.addoption("--selection-out", help="write the selected nodes, GPU tests and file errors here")
+    parser.addoption("--tier-gpu", help="run the GPU tests that need this GPU alone, as `gpus` names it")
 
 
 def pytest_configure(config):
     if path := config.getoption("selection_out"):
         config.pluginmanager.register(Selected(Path(path)))
+    if gpu := config.getoption("tier_gpu"):
+        config.pluginmanager.register(Tier(gpu))
+
+
+def gpus(item) -> set[str]:
+    """The GPUs a GPU tier runs `item` on, by its marks: `any` one; those of each generation it is pinned to
+    (`generations`), two or as many as its `mesh` takes, alone or, where the mark says `beside=True`, beside
+    any one's; and, pinned to none, as many H100s as its mesh takes, which no one GPU runs."""
+    mesh = item.get_closest_marker("mesh")
+    devices = mesh.kwargs.get("devices", host.lane_environment().MESH_DEVICES) if mesh else 1
+    pinned = list(item.iter_markers("generations"))
+    found = {f"{name}x{max(devices, 2)}" for mark in pinned for name in mark.args}
+    if all(mark.kwargs.get("beside") for mark in pinned):
+        found.add("any" if devices == 1 else f"sm90x{devices}")
+    return found
+
+
+class Tier:
+    """A GPU tier's run on `gpu`: the tests that need it (`gpus`), each telling its flow the generations its
+    marks name (`gpu_flow.NAMED`), so a cell pinned to another, which no GPU of the tier would run, is red."""
+
+    def __init__(self, gpu: str):
+        self.gpu = gpu
+
+    def pytest_collection_modifyitems(self, config, items):
+        needed = {id(item) for item in items if item.get_closest_marker("gpu") and self.gpu in gpus(item)}
+        config.hook.pytest_deselected(items=[item for item in items if id(item) not in needed])
+        items[:] = [item for item in items if id(item) in needed]
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_call(self, item):
+        if flow := sys.modules.get("gpu_flow"):
+            flow.NAMED.set(frozenset(name for mark in item.iter_markers("generations") for name in mark.args))
+        yield
 
 
 class Selected:
@@ -42,10 +80,9 @@ class Selected:
 
     def pytest_collection_finish(self, session):
         nodes: dict[str, dict[str, list[str]]] = {}
-        # Each GPU-marked test: what its parameters need, each need once, the GPU generations one is pinned to
-        # (none, every one) and how many GPUs its mesh takes; and whether its run reads what its prepare made
-        # (`prepares`).
-        gpu: dict[str, dict[str, dict]] = {}
+        # The GPUs each file's GPU-marked tests need (`gpus`): whether the run of one there reads
+        # what its prepare made (`prepares`).
+        gpu: dict[str, dict[str, bool]] = {}
         for item in session.items:
             name = grading.owning(item.nodeid)
             if name in self.errors:
@@ -54,14 +91,8 @@ class Selected:
             nodes.setdefault(name, {}).setdefault(mode, []).append(item.nodeid)
             if item.get_closest_marker("gpu") is None:
                 continue
-            mesh = item.get_closest_marker("mesh")
-            pins = {str(g) for mark in item.iter_markers("generations") for g in mark.args}
-            devices = mesh.kwargs.get("devices", host.lane_environment().MESH_DEVICES) if mesh else 1
-            need = {"generations": sorted(pins), "devices": devices}
-            held = gpu.setdefault(name, {}).setdefault(item.nodeid.partition("[")[0],
-                                                       {"needs": [], "prepares": False})
-            held["needs"] += [need] * (need not in held["needs"])
-            held["prepares"] |= item.get_closest_marker("prepares") is not None
+            held, prepares = gpu.setdefault(name, {}), item.get_closest_marker("prepares") is not None
+            held.update({on: held.get(on, False) or prepares for on in gpus(item)})
         payload = json.dumps({
             "nodes": nodes,
             "errors": sorted(self.errors),
