@@ -2,7 +2,7 @@ name: Keep the test shards' compiled programs
 
 # A train's test shards (train-gha.yml) only read the caches of compiled programs: an unlanded or red commit writes none.
 # The commit a train tested is main's next tip as it is, so this push finds the archives that name it and joins the
-# programs in them to their CPU classes' caches (tools/armada/compiled.py).
+# programs in them to the caches of the machines they are compiled for (tools/armada/compiled.py).
 on:
   push:
     branches: [main]
@@ -45,8 +45,9 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      # One class at a time, its older programs dropped once its new are saved: past the repository's 10 GB GitHub
-      # would drop what was read longest ago, the environments and fixtures before the programs just restored here.
+      # One target at a time, its older programs dropped once its new are saved: past the repository's 10 GB
+      # GitHub would drop what was read longest ago, the environments and fixtures before the programs just
+      # restored here.
       max-parallel: 1
       matrix:
         include: ${{ fromJson(needs.find.outputs.left) }}
@@ -60,39 +61,38 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew-programs
-          key: &kept compiled-${{ matrix.class }}-${{ github.sha }}
+          key: &kept compiled-${{ matrix.target }}-${{ github.sha }}
           restore-keys: |
-            compiled-${{ matrix.class }}-
+            compiled-${{ matrix.target }}-
       - name: Fetch what its shards left
         shell: bash
         run: python3 tools/armada/compiled.py fetch "$RUNNER_TEMP/left" $ARCHIVES
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVES: ${{ matrix.archives }}
-      - name: Join them to the class's programs
+      - name: Join them to the target's programs
         shell: bash
         run: |
           shopt -s nullglob
           python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/*.tar
         env:
-          # A class's programs plain, about a tenth of it as GitHub compresses them: six full classes are 4.4 GB of
-          # the repository's 10.7, beside the 5.3 of environments and fixtures every shard starts from. A class's
-          # programs are worth keeping for weeks: a third of a train's shard time is on tests its CPU class last
-          # ran three trains ago or less, two thirds within ten and four fifths within thirty.
-          KEPT_BYTES: "7000000000"
+          # A target's programs: six full ones, one of each CPU GitHub gives, are 4.8 GB of the repository's
+          # 10.7, beside the 5.3 of environments and fixtures every shard starts from. All that main's tests
+          # read of one JAX is some 2.7 GB (2026-12-25).
+          KEPT_BYTES: "800000000"
       # A later landing's programs stay the newest: an older landing's job, run again, adds none after them.
       - id: order
         env: &asking
           GH_TOKEN: ${{ github.token }}
-          CLASS: ${{ matrix.class }}
+          TARGET: ${{ matrix.target }}
         shell: bash
-        run: python3 tools/armada/compiled.py superseded "$CLASS" | tee -a "$GITHUB_OUTPUT"
+        run: python3 tools/armada/compiled.py superseded "$TARGET" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/cache/save@v4
         if: steps.order.outputs.superseded == 'false'
         with:
           path: ~/.cache/dew-programs
           key: *kept
-      - name: Drop the class's programs of earlier landings
+      - name: Drop the target's programs of earlier landings
         env: *asking
         shell: bash
-        run: python3 tools/armada/compiled.py replace "$CLASS"
+        run: python3 tools/armada/compiled.py replace "$TARGET"
