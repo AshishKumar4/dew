@@ -35,6 +35,7 @@ from dew._devices import (
     attached,
     device_memory,
     gpu_free_bytes,
+    is_gpu,
     pool_at,
     pool_share,
     pool_statement,
@@ -671,7 +672,7 @@ class FirstRunFailed(RuntimeError):
     """A newly compiled step's first run its devices refused: what they said (`refusal`, the error it is
     raised from, its text first in its own, so a reader of its message alone tells an out-of-memory from
     any other failure), the record of the check that said it fits (`fitted`, `memory_record`) and what this
-    process's devices of its mesh hold now (`now`), each GPU's bytes free outside XLA's pool
+    process's devices of its mesh hold now (`now`), each GPU's bytes free outside its pool
     (`outside_pool`) among it."""
 
     def __init__(self, step: int, refusal: BaseException, fitted: JSON, now: list[JSON]):
@@ -717,25 +718,26 @@ def first_run(loss: jax.Array, step: int, fitted: JSON, mesh: Mesh) -> dict[str,
                if device.id in checked and (free := outside_pool(device)) is not None}
     observed = {"checked": {device: checked[device] for device in current}, "now": current}
     if current:
-        _log.info("the GPUs' free bytes outside XLA's pool: %s as the step's fit check read them, %s after "
+        _log.info("the GPUs' free bytes outside their pool: %s as the step's fit check read them, %s after "
                   "its first run, which takes its collectives' communicators there", observed["checked"],
                   current)
     return observed
 
 
 def noted_outside(mesh: Mesh, after: str) -> None:
-    """Log each of this process's GPUs' bytes free outside XLA's pool (`outside_pool`) after `after`: what
+    """Log each of this process's GPUs' bytes free outside their pool (`outside_pool`) after `after`: what
     the programs that ran first since took there, their collectives' communicators (NCCL) and their CUDA
     graphs among it. A host's measurement cannot include another host's network transport."""
     free = {device.id: room for device in local_devices(mesh) if (room := outside_pool(device)) is not None}
     if free:
-        _log.info("the GPUs' free bytes outside XLA's pool after %s: %s", after, free)
+        _log.info("the GPUs' free bytes outside their pool after %s: %s", after, free)
 
 
 def outside_pool(device) -> int | None:
-    """The bytes free on a GPU of this process outside XLA's pool, as its CUDA driver reports them
-    (`gpu_free_bytes`), every process's allocations counted; None for any other device."""
-    if device.platform != 'gpu' or not attached(device):
+    """The bytes free on a GPU of this process outside its pool, XLA's or Rime's plugin's (`is_gpu`), as its
+    CUDA driver reports them (`gpu_free_bytes`), every process's allocations counted; None for any other
+    device."""
+    if not is_gpu(device.platform) or not attached(device):
         return None
     return gpu_free_bytes(device.local_hardware_id)
 
