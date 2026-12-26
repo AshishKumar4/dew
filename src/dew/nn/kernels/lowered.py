@@ -306,6 +306,13 @@ def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation
     return [made for made, _ in _read(lowered, read, unrun=True, weighted=False)]
 
 
+def reached_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:
+    """What `read` makes of each operation some run of a lowered program may make (`_read` with
+    `every_branch`, as `reached_calls` reads its kernel calls): none of a Rime launch's decomposition, which
+    no call reaches, the launch running in its place, nor of a function no call reaches."""
+    return [made for made, times in _read(lowered, read, every_branch=True) if times > 0]
+
+
 def frontend_attributes(operation: ir.Operation) -> dict[str, str]:
     """An operation's frontend attributes (`mhlo.frontend_attributes`), each its string."""
     return _frontend(operation.attributes)

@@ -753,7 +753,7 @@ def piece_bits(spec: QSA, query, blocks, firsts, slots, starts, held, indexer: Q
     win_firsts, win_count = _windows_winners(spec, query, blocks, firsts, own, slots, indexer)
     kept_slots, kept_count = _slots_from_winners(win_firsts, win_count, own, slots,
                                                  ratio=ratio, kept=spec.blocks)
-    return selected_slot_bits(kept_slots, kept_count, starts.shape[1], documents)
+    return selected_slot_bits(kept_slots, kept_count, documents)
 
 
 def seen_windows(spec: QSA, query, keys, key_docs, places, query_docs, turn, indexer: QSAIndexer, *,

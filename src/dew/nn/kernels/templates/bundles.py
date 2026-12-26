@@ -79,14 +79,12 @@ class Launch:
     accumulators (`stated`, `Transport.persist`'s `accumulators`), its program scopes the issuer's product
     scratch (`scoped`, `Issuer.products_in`), it is written wholly against the family's seams (`tpu`), it
     streams its operands through a producer warpgroup on any issuer the device has (`produced`; a family
-    whose consumers feed their own rings cannot run it, `MmaProduced`), it walks its products placed on a
-    role that issues them (`walked`)."""
+    whose consumers feed their own rings cannot run it, `MmaProduced`)."""
 
     stated: bool = False
     scoped: bool = False
     tpu: bool = False
     produced: bool = False
-    walked: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,10 +101,8 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
     # persists a tile in full-lane tensor memory, read out in chunks; one holding its 64-row tiles in
     # registers between products, whose program scopes the issuer's product scratch, scopes a product in
     # half-lane tensor memory read back into registers in the WGMMA layout; a consumer holding a row a thread
-    # in tensor memory's own layout takes products issued by a warp of their own (`placed.ROWS`), as do the
-    # backward's launches, dK/dV keys first and dQ queries first (`placed.KEYS`, `placed.QUERIES`), the dK/dV
-    # walk also over a pair (`placed.PAIRED_KEYS`; at 64 key rows a CTA, `placed.PAIRED_KEYS_64`, a walked
-    # launch's alone, never another's). A launch stating neither takes the next issuer. A launch
+    # in tensor memory's own layout takes products issued by a warp of their own (`placed.ROWS`). A launch
+    # stating neither takes the next issuer. A launch
     # stating its accumulators also takes the pair (`mosaic_sm100.PAIR`, a cluster of two each product spans),
     # by its tile's config, after the one CTA's, and one CTA's 64-row tiles (`mosaic_sm100.RINGS_64`).
     mosaic_sm100.RINGS.name: (Composition(lambda dtype: mosaic_sm100.RINGS, lambda launch: launch.stated),
@@ -115,12 +111,7 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
                               Composition(lambda dtype: mosaic_sm100.CHUNKS,
                                           lambda launch: launch.scoped and not launch.stated),
                               Composition(lambda dtype: placed.ROWS,
-                                          lambda launch: launch.scoped and not launch.stated
-                                          and not launch.walked),
-                              Composition(lambda dtype: placed.KEYS, lambda launch: launch.walked),
-                              Composition(lambda dtype: placed.PAIRED_KEYS, lambda launch: launch.walked),
-                              Composition(lambda dtype: placed.PAIRED_KEYS_64, lambda launch: launch.walked),
-                              Composition(lambda dtype: placed.QUERIES, lambda launch: launch.walked)),
+                                          lambda launch: launch.scoped and not launch.stated)),
     # wgmma: TMA rings a producer fills, then rings its consumers fill.
     mosaic_sm90.WGMMA.name: (Composition(lambda dtype: mosaic_sm90.WGMMA),
                              Composition(lambda dtype: mosaic_sm90.FED)),
@@ -144,22 +135,22 @@ def _mxu() -> mosaic.Family:
     return mosaic_tpu.MXU
 
 def groups(generation_name: str, dtype, *, stated: bool = False, scoped: bool = False, tpu: bool = False,
-           produced: bool = False, walked: bool = False) -> tuple[tuple[mosaic.Family, ...], ...]:
+           produced: bool = False) -> tuple[tuple[mosaic.Family, ...], ...]:
     """The bundles a launch on a device of `generation_name` (`'sm80'`, the assumed or a real one's) may run
     for operands of `dtype`, by matrix issuer, most capable first (`targets.Architecture.issuers`, stated
     per device, never implied by a generation's number): each issuer's compositions (`COMPOSITIONS`) that
-    take the launch (`Launch`: `stated`, `scoped`, `tpu`, `produced`, `walked`) and the device runs
+    take the launch (`Launch`: `stated`, `scoped`, `tpu`, `produced`) and the device runs
     (`legal`), in the issuer's order. A launch takes the first group whose bundles take its call. None where
     the device issues none of them."""
-    return _groups(generation_name, jnp.dtype(dtype), stated, scoped, tpu, produced, walked)
+    return _groups(generation_name, jnp.dtype(dtype), stated, scoped, tpu, produced)
 
 
 @functools.cache
-def _groups(generation_name: str, dtype: jnp.dtype, stated: bool, scoped: bool, tpu: bool, produced: bool,
-            walked: bool) -> tuple[tuple[mosaic.Family, ...], ...]:
+def _groups(generation_name: str, dtype: jnp.dtype, stated: bool, scoped: bool, tpu: bool, produced: bool
+            ) -> tuple[tuple[mosaic.Family, ...], ...]:
     """`groups`, once a device, dtype and launch: a function of them and the declarations alone, its bundles
     frozen, which a derivation asks of each config it prices."""
-    launch = Launch(stated=stated, scoped=scoped, tpu=tpu, produced=produced, walked=walked)
+    launch = Launch(stated=stated, scoped=scoped, tpu=tpu, produced=produced)
     architecture = targets.architecture(generation_name)
     if architecture is None or (architecture.family != "tpu"
                                 and targets.capability(generation_name) is None):
@@ -199,15 +190,13 @@ def useful_rows(family: mosaic.Family, rows: int) -> float:
 
 
 def layouts(generation_name: str, dtype, rows: int | None = None, *, stated: bool = False,
-            scoped: bool = False, tpu: bool = False, produced: bool = False,
-            walked: bool = False) -> tuple[mosaic.Family, ...]:
+            scoped: bool = False, tpu: bool = False, produced: bool = False) -> tuple[mosaic.Family, ...]:
     """The bundles a launch on a device of `generation_name` may take for operands of `dtype`, in preference
     order: its most capable issuer's (`groups`' first), a producer's layout before one whose consumers fill
     their own rings. Given a launch's `rows`, every issuer's, ordered by the share of its padded rows the
     launch fills (`useful_rows`; a launch's tile pads its rows to the bundle's least), the issuers' order on
-    a tie. None where the device has none; `stated`, `scoped`, `tpu`, `produced` and `walked` as `groups`'."""
-    found = groups(generation_name, dtype, stated=stated, scoped=scoped, tpu=tpu, produced=produced,
-                   walked=walked)
+    a tie. None where the device has none; `stated`, `scoped`, `tpu` and `produced` as `groups`'."""
+    found = groups(generation_name, dtype, stated=stated, scoped=scoped, tpu=tpu, produced=produced)
     if rows is None:
         return found[0] if found else ()
     flat = [family for group in found for family in group]

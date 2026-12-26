@@ -4,6 +4,7 @@ is coverage, not proof (its waits are no-ops); each kernel also lowers here and 
 import contextlib
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -510,42 +511,6 @@ def test_products_issue_in_place_into_a_carried_accumulator():
     # The slot's rewrite: a plain store, or the ordered one a staging block's barriers bracket.
     rewrite = next(i for i in range(use + 1, after) if events[i].primitive in (state.swap_p, gpu.store_p))
     assert any(eq.primitive is gpu.wgmma_wait_p and eq.params["n"] == 0 for eq in events[use + 1:rewrite])
-
-
-def _merged(partials, combine):
-    """Merge one tile's partials in the program that walks last."""
-    from dew.nn.kernels.templates import mosaic_sm90
-
-    family = mosaic_sm90.FED  # one warpgroup, no producer
-    slices, block = partials.shape[0], partials.shape[1:]
-
-    def body(partials_gmem, out_gmem, slots_gmem):
-        # The interpreter walks the grid in order, so the tile's first program is its last.
-        program = slices - 1 - jax.lax.axis_index("programs")
-
-        def store(merged):
-            out_gmem[...] = merged
-
-        family.fixed_up(plgpu.load(partials_gmem.at[program], optimized=False), slots_gmem, None, program,
-                        0, slices, store, combine=combine)
-
-    out = (jax.ShapeDtypeStruct(block, jnp.float32), jax.ShapeDtypeStruct(partials.shape, jnp.float32))
-    return family.kernel(body, out_type=out, grid=(slices,), grid_names=("programs",), consumers=1,
-                         interpret=True, name="merged")(partials)[0]
-
-
-@INTERPRETS
-@pytest.mark.parametrize("slices", [2, 3, 5, 9])
-@pytest.mark.parametrize("block", [(16, 8), (64, 32), (128, 64)])
-def test_a_tiles_partials_merge_in_the_programs_order_whatever_their_count(block, slices):
-    """Partials merged by `3 * running + partial`, which neither commutes nor associates: exactly its fold
-    over the programs in order, a partial a read or several, at counts the reads do not divide."""
-    def combine(running, partial):
-        return 3 * running + partial
-
-    partials = jax.random.randint(jax.random.key(4), (slices, *block), -4, 4).astype(jnp.float32)
-    np.testing.assert_array_equal(np.asarray(_merged(partials, combine)),
-                                  functools.reduce(combine, np.asarray(partials)))
 
 
 PERSISTED_TILES, PERSISTED_STEPS, PERSISTED_DEPTH = 3, 2, 64
@@ -2228,3 +2193,23 @@ def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_
                      if equation.primitive in programs.NATIVE_KERNELS)
         (role,) = emission.emitted_of(launch, cost.Stated(steps=1, tiles=tiles)).roles
     assert role.tiled.device_bytes == 128 * 4, role.tiled
+
+
+def test_a_mosaic_grid_folded_past_z_is_ordered_within_cudas_grid():
+    """A packed recurrence walk's grid (16,392 sequences, 8 heads, 64 blocks and 64 key blocks): Mosaic GPU
+    folds all but its last two axes into z, 131,136 blocks as laid, past CUDA's 65,535, though no axis alone
+    passes it. Ordered, each axis keeps its name and its extent, and the order's folded z, its y and its x
+    fit CUDA's grid; refused as laid before."""
+    grid, names = (16_392, 8, 64, 64), ("sequences", "heads", "blocks", "key_blocks")
+    ordered, named = launches.launch_order(grid, names)
+    assert dict(zip(named, ordered, strict=True)) == dict(zip(names, grid, strict=True))
+    *folded, y, x = ordered
+    assert (math.prod(folded) <= launches.CUDA_GRID[2] and y <= launches.CUDA_GRID[1]
+            and x <= launches.CUDA_GRID[0]), ordered
+
+
+def test_a_mosaic_grid_no_order_launches_within_cudas_grid_is_refused():
+    """A Mosaic GPU grid of two axes past 65,535 blocks, which no order of its axes launches within CUDA's
+    grid (one axis alone past y's and z's bound): refused as it is laid, never launched."""
+    with pytest.raises(ValueError):
+        launches.launch_order((70_000, 70_000), ("tokens", "experts"))

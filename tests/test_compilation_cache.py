@@ -1,7 +1,5 @@
 """Native JAX cache reuse across fresh interpreters."""
 
-import importlib.util
-
 import pytest
 
 
@@ -108,8 +106,10 @@ import collections, contextvars, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
-from dew.nn.kernels import generation, norm_swiglu
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+from dew.nn.mixers.lightning import LIGHTNING
 from dew.training.runtime import ready_process
 
 served = []
@@ -118,26 +118,24 @@ monitoring.register_event_listener(lambda event, **_: served[-1].update([event.r
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
 placed = NamedSharding(devices, PartitionSpec())
-x = jax.ShapeDtypeStruct((96, 256), jnp.bfloat16, sharding=placed)
-scale = jax.ShapeDtypeStruct((256,), jnp.float32, sharding=placed)
+heads = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16, sharding=placed)
+decay = jnp.broadcast_to(-jnp.asarray([0.02, 0.05], jnp.float32), (1, 128, 2))
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
 
 
-def plain(x, scale):
-    wide = x.astype(jnp.float32)
-    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+def chunked(q, k, v):
+    return chunk(LIGHTNING, Chunk(q, k, v, log_decay=decay), chunk_size=64)[0]
 
 
-with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")),
+      generation.chosen(gated_delta_rule="mosaic_gpu")):
     for at, spec in enumerate(sys.argv[1].split(",")):
         precision, _, unstated = spec.partition(":")
         served.append(collections.Counter())
         token = opaque.set(object()) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                normed = jax.jit(lambda x, scale: norm_swiglu.rms_norm(
-                    x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False, portable=plain) + at)
-                normed.trace(x, scale).lower()
+                jax.jit(lambda q, k, v: chunked(q, k, v) + at).trace(heads, heads, heads).lower()
         finally:
             if token is not None:
                 opaque.reset(token)
@@ -147,8 +145,8 @@ print(json.dumps([dict(counts) for counts in served]))
 
 def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_program_and_process(tmp_path):
     """A run whose compilation cache directory the user or a launcher names (JAX_COMPILATION_CACHE_DIR)
-    keeps each Pallas Mosaic GPU lowering (a row norm's warpgroup launch, its rows a power of two wide)
-    beside its programs, as Dew's own directory does: a second program
+    keeps each Pallas Mosaic GPU lowering (a lightning layer's chunked recurrence on Mosaic GPU,
+    `gated_delta_rule='mosaic_gpu'`) beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
     where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
     (`kept_lowerings.Keyed`): another matmul precision's kernels take a distinct context-keyed name, so both
@@ -197,7 +195,7 @@ import collections, json, sys
 import jax, jax.numpy as jnp
 from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
-from dew.nn.kernels import generation, norm_swiglu
+from dew.nn.kernels import fla_gdn, generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.training.runtime import ready_process
 
@@ -206,21 +204,15 @@ monitoring.register_event_listener(lambda event, **_: served[-1].update([event.r
                                    if "/dew/triton/lowerings/" in event else None)
 ready_process()
 devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
-x = jax.ShapeDtypeStruct((96, 1000), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
-scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
-
-
-def plain(x, scale):
-    wide = x.astype(jnp.float32)
-    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
-
-
+whole = NamedSharding(devices, PartitionSpec())
+keys = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16, sharding=whole)
+decay = jax.ShapeDtypeStruct((1, 128, 2), jnp.float32, sharding=whole)
+beta = jax.ShapeDtypeStruct((1, 128, 2), jnp.bfloat16, sharding=whole)
 with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at in range(int(sys.argv[1])):
         served.append(collections.Counter())
-        jax.jit(lambda x, scale: norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False,
-                                                      after_cast=False, portable=plain) + at
-                ).trace(x, scale).lower()
+        jax.jit(lambda keys, decay, beta: fla_gdn.kkt_solve(keys, decay, beta) + at
+                ).trace(keys, decay, beta).lower()
 print(json.dumps([dict(counts) for counts in served]))
 """
 
@@ -258,18 +250,16 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
-@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
-                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
 @pytest.mark.parametrize("script", [TRITON_LOWERED, FREE_LOWERED], ids=["a launch's", "no launch's"])
 def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(
         tmp_path, script):
     """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
-    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a masked row norm's Triton launch lowered by a second
-    program of the process and by a second process is read back, where every process lowered every Triton
-    kernel again, about a second each; and a kernel called outside any launch (a free-standing
-    `launches.pallas_call`, as a sparse selection's or an indexer's are), its name no launch's, by its own
-    body (`kept_lowerings.body_identity`), where every lowering of it was unkeyed (row 17183: a recomputed
-    frontier step lowered its free kernels again in each program)."""
+    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a launch's Triton kernel (the gated delta rule's chunk
+    solve, `fla_gdn.kkt_solve`) lowered by a second program of the process and by a second process is read
+    back, where every process lowered every Triton kernel again, about a second each; and a kernel called
+    outside any launch (a free-standing `launches.pallas_call`, as a sparse selection's or an indexer's
+    are), its name no launch's, by its own body (`kept_lowerings.body_identity`), where every lowering of it
+    was unkeyed (row 17183: a recomputed frontier step lowered its free kernels again in each program)."""
     from process_support import fresh
 
     def lowered(programs: int) -> list[dict]:
@@ -325,8 +315,6 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
-@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
-                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
 def test_a_free_kernels_lowering_is_kept_by_its_blocks_index_maps_too(tmp_path):
     """A kernel no launch names, kept by its own body (`kept_lowerings.body_identity`), is kept by the index
     maps its blocks are read at too: the same body over the same blocks of the same grid, its rows read in

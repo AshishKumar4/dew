@@ -22,9 +22,10 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import pytest
 from jax import ad_checkpoint
 from jax._src.ad_checkpoint import checkpoint_key
-from live_buffers_support import empty_assignment, module_bytes
+from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
 
 from dew._cache import uncached
 from dew.nn.kernels import generation
@@ -178,6 +179,25 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
     assert any(value.name == "conv" and value.bytes == 512 * 256 * 4 and value.dims is not None
                and (0, 0) in (value.dims[0] or ()) for value in made), [
         (interval.instruction, interval.op_name, interval.names, interval.fused) for interval in intervals]
+
+
+@pytest.mark.parametrize("target", ["sm80", "sm90"])
+def test_a_scans_stack_is_named_by_its_row_whichever_fusion_holds_the_precision_anchor_over_it(target):
+    """A scan's stacked residual, live at its gradient's peak, is named by the row its body writes (row
+    13304) on a GPU of either generation. An Ampere GPU's compile fuses the named tanh into its GEMM, and with
+    it the reduce-precision JAX's remat writes over each residual's producer at its own precision, the
+    fusion's root, which passes the named value on as it is (an A10's and an A100's peak read the stack
+    unnamed). Compiled for compile-only GPUs, whose heap simulation states the peak."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    placed = NamedSharding(Mesh(generation.compile_only_gpus(target, 1), ("x",)), PartitionSpec())
+    rows = jax.ShapeDtypeStruct((16, 512, 256), jnp.float32, sharding=placed)
+    weight = jax.ShapeDtypeStruct((256, 256), jnp.float32, sharding=placed)
+    with uncached():
+        live = peak_live(jax.jit(jax.grad(scanned_hidden, argnums=1)).lower(rows, weight).compile())
+    assert live is not None
+    stacked = [buffer for buffer in live if buffer.shape == (16, 512, 256) and buffer.kind != "parameter"]
+    assert stacked and all(buffer.names == ("hidden",) for buffer in stacked), live
 
 
 def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():

@@ -9,8 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from arm_forms import without_ynn
-from reference_error import ahead_arm, as_given, assert_as_exact
-from truths_ahead import UNPREPARED, compiled_truths
+from reference_error import as_given, assert_as_exact
+from truths_ahead import compiled_truths
 
 
 def noised(scale: float, noise: str, own: float = 0.0):
@@ -96,37 +96,6 @@ def test_the_arms_arithmetic_is_that_of_where_their_calls_are_placed():
     with jax.default_device(compile_only_gpus("sm90", 1)[0]):
         on_a_gpu = preset()
     assert on_a_cpu == FP32_SUMS and on_a_gpu == jax.config.jax_default_matmul_precision
-
-
-def test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store(tmp_path):
-    """An arm whose launch takes a hook no module holds (a lambda epilogue of the fused norm, which the launch
-    its prepare's trace took holds, `tuning.shaped`) prepares into its store and runs from it, computing
-    what it does outside a part, nothing unprepared: its held record keeps the hook by its name
-    (`truths_ahead.HeldName`), which its run never calls (rows 9584, 9600: a held launch refused the store,
-    its arms compiled nothing ahead)."""
-    from dew.nn.kernels import norm_swiglu, tuning
-    from dew.nn.norms import rms_normalized
-
-    x = np.random.default_rng(9584).standard_normal((64, 128)).astype(np.float32)
-    scale = np.linspace(0.5, 1.5, 128, dtype=np.float32)
-
-    def doubled(x, scale):
-        def portable(x, scale):
-            return rms_normalized(x, scale, 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                                  fp32_statistics=True, implementation="xla") * 2
-
-        return norm_swiglu.rms_norm(x, scale, 1e-6, x.dtype, offset=False, after_cast=False,
-                                    portable=portable, epilogue=lambda y: y * 2)
-
-    # On a CPU the fused norm's launch interprets, as Pallas Triton runs it there (no callbacks).
-    expected = np.asarray(ahead_arm(doubled, "a doubled norm")(x, scale))
-    with compiled_truths(tmp_path, prepare=True, stamp="hooked"), tuning.seen() as launched:
-        ahead_arm(doubled, "a doubled norm, stored")(x, scale)
-    assert any(isinstance(each.op, norm_swiglu.RmsForward) for each in launched), launched
-    with compiled_truths(tmp_path, prepare=False, stamp="hooked"):
-        found = np.asarray(ahead_arm(doubled, "a doubled norm, stored")(x, scale))
-    assert not (tmp_path / UNPREPARED).exists(), (tmp_path / UNPREPARED).read_text()
-    np.testing.assert_array_equal(found, expected)
 
 
 def test_a_held_record_names_a_custom_derivative_of_a_callable_value_by_its_type():

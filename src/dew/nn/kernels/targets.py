@@ -348,10 +348,6 @@ class GpuTarget(_facts.TargetView):
         return self.architecture.vmem_bytes
 
     @property
-    def kernel_vmem(self) -> int | None:
-        return None if self.vmem_bytes is None else self.vmem_bytes // 2
-
-    @property
     def deep_left_copy(self) -> float:
         return self.architecture.deep_left_copy
 
@@ -396,10 +392,6 @@ class GpuTarget(_facts.TargetView):
         return self.clocks.kernel_step
 
     @property
-    def product_latency(self) -> tuple[float, float] | None:
-        return self.clocks.product
-
-    @property
     def mma_latency(self) -> tuple[float, float] | None:
         return self.clocks.mma
 
@@ -431,10 +423,6 @@ class GpuTarget(_facts.TargetView):
     @property
     def fence_latency(self) -> tuple[float, float] | None:
         return self.clocks.fence
-
-    @property
-    def barrier_seconds(self) -> float | None:
-        return self.clocks.barrier
 
     @property
     def l2_rate(self) -> float | None:

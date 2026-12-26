@@ -309,13 +309,13 @@ def test_a_selection_of_no_keys_packs_no_word():
     assert bits.words.shape == (2, 0, 4), bits.words.shape
 
 
-def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
-    """`packed_bits`, a GPU's own launch packing a selection's keys (row 17106: XLA's packing took 6.13 ms of
-    a B200's QSA step at 32768 queries, the launch 1.26 ms), interpreted over blocks it fills in part (100
-    queries, 11 words): key k's bit of a query's word is its entry's choice, a key of no entry none's, or
-    within the query's own run where it has one; with documents, for the queries of its id alone, a key of
-    id 0 for none."""
-    from dew.nn.kernels.packed_bits import packed_bits
+def test_a_packing_sets_each_keys_bit_as_its_entrys_choice():
+    """Rime's packing of a selection's keys (`composites.packed_bits`, a GPU's own launch: row 17106, XLA's
+    packing took 6.13 ms of a B200's QSA step at 32768 queries), its meaning here, over blocks a launch fills
+    in part (100 queries, 11 words), its own runs and ids each given or not (the operands' count): key k's bit
+    of a query's word is its entry's choice, a key of no entry none's, or within the query's own run where it
+    has one; with documents, for the queries of its id alone, a key of id 0 for none."""
+    from dew._rime import composites
 
     rng = np.random.default_rng(17106)
     rows, queries, entries, words = 2, 100, 80, 11
@@ -341,13 +341,13 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
                                       (None, (query_ids, key_ids), picked & alike)):
         held = None if documents is None else tuple(map(jnp.asarray, documents))
         bounds = None if runs is None else jnp.asarray(runs)
-        got = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held, interpret=True)
+        got = composites.packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held)
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
     # Disjoint document IDs across query tiles and word blocks must short-circuit to exact zeros (row 19032).
     disjoint_q = np.full((rows, queries), 5, np.int32)
     disjoint_k = np.full((rows, keys), 2, np.int32)
-    got_empty = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
-                            (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)), interpret=True)
+    got_empty = composites.packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
+                                       (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)))
     np.testing.assert_array_equal(np.asarray(got_empty), np.zeros_like(np.asarray(got_empty)))
     # Multi-document packed sequence with both contiguous blocks and an interleaved document ID (row 19032).
     p_rows, p_queries, p_entries, p_words = 2, 256, 64, 16
@@ -366,8 +366,8 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
     p_expected = ((p_picked & p_alike).reshape(p_rows, p_queries, p_words, 32).astype(np.uint64)
                   << np.arange(32, dtype=np.uint64)).sum(-1).astype(np.uint32).view(np.int32).transpose(
                       0, 2, 1)
-    p_got = packed_bits(jnp.asarray(p_chosen), jnp.asarray(p_entry), None,
-                        (jnp.asarray(p_q_ids), jnp.asarray(p_k_ids)), interpret=True)
+    p_got = composites.packed_bits(jnp.asarray(p_chosen), jnp.asarray(p_entry), None,
+                                   (jnp.asarray(p_q_ids), jnp.asarray(p_k_ids)))
     np.testing.assert_array_equal(np.asarray(p_got), p_expected)
 
 
@@ -421,17 +421,14 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
 @COMPILES_ON_CPU
 def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     """A QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024 windows of
-    4 keys, with documents): on a B300 its words a `packed_bits` launch's, which compiles, where XLA's
-    reduction laid them out down the selection's columns; on two B300s whose automatic data axis splits its
-    rows, the launch on each device's own; on two whose tensor axis splits a QSA layer's heads, the launch
-    on each, its words whole as the template takes them; on four whose Explicit tensor axis sits beside two
-    Auto data replicas, each launch on its replica's own batch row; on a T4, whose compiler Pallas Triton
-    does not take, XLA's."""
+    4 keys, with documents): on a B300 its words Rime's launch's (`rime.packed_bits`), where XLA's reduction
+    laid them out down the selection's columns; on two B300s whose automatic data axis splits its rows, the
+    launch on each device's own; on two whose tensor axis splits a QSA layer's heads, the launch on each, its
+    words whole as the attention takes them; on four whose Explicit axis sits beside two Auto data replicas,
+    each launch on its replica's own batch row; on a T4, which Rime launches nothing on, XLA's."""
     from kernel_compile import lowered_for
 
-    from dew.nn import programs
-    from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
-    from dew.nn.kernels.templates import assembled, compiling
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.sparse_selection import selected_bits
 
     queries, entries = 4096, 1024
@@ -446,95 +443,16 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     def packed(chosen, groups, own, docs):
         return selected_bits(chosen, groups, own, (docs, docs)).words
 
-    lowered = lowered_for(jax.jit(packed), args, "sm103")
-    assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
-    compiled_docs = compiling.xla_compiled(lowered, None)
-    doc_bins = [b for b in assembled.binaries(compiled_docs, named=("packed_bits",))
-                if "packed_bits" in b.kernel]
-    assert doc_bins and all(b.spills == 0 for b in doc_bins), doc_bins
-    # Row 19125: verify the documented CTA document-overlap guard emits a real `cond` in the kernel body and
-    # compare matched Blackwell `sm103` binaries (registers, spills, frames) against the unguarded documented
-    # 32-gather baseline on the exact same documented inputs `(chosen, groups, own, (docs, docs))`.
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import triton
+    def packings(target: str) -> list:
+        return [call for call in kernel_calls(lowered_for(jax.jit(packed), args, target))
+                if call.kind == "rime" and call.name == "packed_bits"]
 
-    from dew.nn.kernels import generation, launches, packed_bits as packed_bits_mod
-    from dew.nn.kernels.templates import outputs as kernel_outputs
-
-    with generation.assumed("sm103"):
-        traced_docs = jax.jit(packed).trace(*args).jaxpr.jaxpr
-    pallas_doc = [eq for eq in programs.equations(traced_docs) if "pallas_call" in eq.primitive.name]
-    assert pallas_doc and any(
-        eq.primitive.name == "cond" for eq in programs.equations(pallas_doc[0].params["jaxpr"])
-    ), pallas_doc
-    # Rows 19032(b) & 19554: 4K fits in two B300 waves (direct per-block grid); 32K uses resident splits.
-    doc_grid = pallas_doc[0].params["grid_mapping"].grid
-    assert doc_grid[1] == pl.cdiv(jax.eval_shape(packed, *args).shape[1], packed_bits_mod.WORDS), doc_grid
-    long_args = (jax.ShapeDtypeStruct((1, 32768, entries), jnp.bool_),
-                 *(jax.ShapeDtypeStruct(s, jnp.int32) for s in ((1, 32768), (1, 32768, 2), (1, 32768))))
-    with generation.assumed("sm103"):
-        long_p = [eq for eq in programs.equations(jax.jit(packed).trace(*long_args).jaxpr.jaxpr)
-                  if "pallas_call" in eq.primitive.name]
-    assert 1 < long_p[0].params["grid_mapping"].grid[1] < pl.cdiv(32768 // 32, packed_bits_mod.WORDS)
-
-    def _unguarded_doc_packed(chosen, groups, own, docs):
-        rows_b, queries_b, entries_b = chosen.shape
-        words_b = groups.shape[-1] // 32
-        ops_b = (chosen.astype(jnp.int8), groups.astype(jnp.int32), own.astype(jnp.int32),
-                 docs.astype(jnp.int32), docs.astype(jnp.int32))
-        q_tile, w_tile = packed_bits_mod.QUERIES, packed_bits_mod.WORDS
-
-        def _base_kernel(c_ref, e_ref, own_ref, qid_ref, kid_ref, out_ref):
-            row, block, tile = pl.program_id(0), pl.program_id(1), pl.program_id(2)
-            q_i = tile * q_tile + jnp.arange(q_tile)
-            w_i = block * w_tile + jnp.arange(w_tile)
-            held_b, within_b = q_i < queries_b, w_i < words_b
-            run_b = tuple(triton.load(own_ref.at[row, q_i, end], mask=held_b, other=0)[:, None]
-                          for end in (0, 1))
-            own_id = triton.load(qid_ref.at[row, q_i], mask=held_b, other=0)[:, None]
-            acc = jnp.zeros((q_tile, w_tile), jnp.int32)
-            for bit in range(32):
-                key = w_i * 32 + bit
-                at = triton.load(e_ref.at[row, key], mask=within_b, other=-1)
-                named = (at >= 0) & (at < entries_b)
-                key_id = triton.load(kid_ref.at[row, key], mask=within_b, other=0)[None, :]
-                same_doc = (key_id == own_id) & (key_id != 0)
-                seen = triton.load(c_ref.at[row, q_i[:, None], jnp.clip(at, 0, entries_b - 1)[None, :]],
-                                   mask=held_b[:, None] & named[None, :] & same_doc, other=0) != 0
-                seen = (seen | ((key[None, :] >= run_b[0]) & (key[None, :] < run_b[1]))) & same_doc
-                acc = acc | jnp.where(seen, jnp.left_shift(jnp.int32(1), bit), 0)
-            triton.store(out_ref.at[row, w_i[:, None], q_i[None, :]], acc.T,
-                         mask=within_b[:, None] & held_b[None, :])
-
-        return launches.pallas_call(
-            _base_kernel, name="packed_bits_base",
-            grid=(rows_b, pl.cdiv(words_b, w_tile), pl.cdiv(queries_b, q_tile)),
-            out_shape=kernel_outputs.output(
-                jnp.int32, kernel_outputs.axis(ops_b[0], 0), words_b, kernel_outputs.axis(ops_b[0], 1)),
-            compiler_params=triton.CompilerParams(num_warps=4, num_stages=1),
-        )(*ops_b)
-
-    lowered_base_doc = lowered_for(jax.jit(_unguarded_doc_packed), args, "sm103")
-    base_doc_bins = [b for b in assembled.binaries(compiling.xla_compiled(lowered_base_doc, None),
-                                                   named=("packed_bits_base",))
-                     if "packed_bits_base" in b.kernel]
-    assert base_doc_bins and all(b.spills == 0 for b in base_doc_bins), base_doc_bins
-    assert all(b.frame == 0 for b in doc_bins) and all(b.frame == 0 for b in base_doc_bins), (
-        doc_bins, base_doc_bins)
-    assert max(b.registers for b in doc_bins) <= max(b.registers for b in base_doc_bins) + 16, (
-        doc_bins, base_doc_bins)
-    # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
-    # branch the one a weighed inventory takes): XLA compiles every branch.
-    words = jax.eval_shape(packed, *args)
-    branched = lowered_for(jax.jit(lambda take, *operands: jax.lax.cond(
-        take, jax.jit(packed), lambda *_: jnp.zeros(words.shape, words.dtype), *operands)),
-        (jax.ShapeDtypeStruct((), jnp.bool_), *args), "sm103")
-    assert compiling.reads_binaries(branched)
+    assert len(packings("sm103")) == 1, packings("sm103")
     # One launch a device, each of the mixed meshes' on a device's one batch row.
     # The rows placed as the attention reads its words, the layout's batch axes in its order.
-    launched = _launched_on_meshes(packed, selection, TRITON_TARGET)
+    launched = _launched_on_meshes(packed, selection, "rime.packed_bits")
     assert launched == ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"]), launched
-    assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
+    assert not packings("sm75")
 
 
 @pytest.mark.parametrize("label", ["indexer scores", "indexer scores, one query"])
@@ -818,10 +736,10 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
     """QSA's selection (`qsa_bits`) of bf16 queries over windows of four traced for a B300: both 32768 queries
     over 8192 windows and 131072 over 32768 take Rime's top-k launch (`rime.top_k_mask`, forming its order
     keys from `scores` and `keep` in its walk, no standalone selection-sized `int32` order-key buffer); its
-    bits packed by their own launch (`packed_bits`): the search's uint8 choice `[B, S, G]` read by the packer
-    as the search wrote it (`top_k_chosen`), no comparison or conversion of a selection-sized array between
-    them, where the mask's `!= 0` and the packer's `astype` each formed one, and its `& keep` another pass
-    (20.4 GB a step at 32768 tokens of a 40-layer model on eight B300s)."""
+    bits packed by Rime's launch (`rime.packed_bits`): the search's uint8 choice `[B, S, G]` read by the
+    packer as the search wrote it (`top_k_chosen`), no comparison or conversion of a selection-sized array
+    between them, where the mask's `!= 0` and the packer's `astype` each formed one, and its `& keep` another
+    pass (20.4 GB a step at 32768 tokens of a 40-layer model on eight B300s)."""
     from dew.nn import programs
     from dew.nn.kernels import generation
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
@@ -853,7 +771,7 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
                if eq.primitive in programs.NATIVE_KERNELS or programs.is_rime_composite(eq)]
     assert "rime.top_k_mask" in kernels, kernels
     packers = [eq for eq in equations
-               if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("name") == "packed_bits"]
+               if programs.is_rime_composite(eq) and eq.params.get("name") == "rime.packed_bits"]
     assert len(packers) == 1, (packers, kernels)
     choice_inputs = [v for v in packers[0].invars if selection_sized(v)]
     assert len(choice_inputs) == 1, (choice_inputs, packers[0])
@@ -1011,12 +929,10 @@ def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_i
 def _check_sm103_chunked_qsa_compile():
     """Verify `sm103` `decode_slots` ranks a decode step's few queries in one pass, no loop or branch whose
     predicate the host would read (row 19031), long-budget `B=1, Q=32, budget=2048, T=16384` `piece_bits`
-    emits chunk-bounded `indexer_scores` (`< total` windows) and multi-CTA word-block `packed_slot_bits`
-    (honoring `selected_bits='triton'`, 64 word-block CTAs over 512 words), and each has zero spills and zero
-    frame."""
+    emits chunk-bounded `indexer_scores` (`< total` windows), with zero spills and zero frame, and Rime's
+    `packed_slot_bits` launch (`selected_bits='rime'`) of the piece's 512 words."""
     from kernel_compile import lowered_for
 
-    from dew.nn import programs
     from dew.nn.attention_masks import key_words
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls, operations
@@ -1053,13 +969,12 @@ def _check_sm103_chunked_qsa_compile():
         return big_idx.apply(v, q, b, f, s, p, method=lambda m, *a: decode_slots(big_spec, *a, m))
 
     def compiled_piece(v, q, b, f, p, st, hd):
-        with generation.chosen(selected_bits="triton"):
+        with generation.chosen(selected_bits="rime"):
             return v_idx.apply(v, q, b, f, p, st, hd, method=lambda m, *a: piece_bits(v_spec, *a, m))
 
     with generation.assumed("sm103"):
         lowered = lowered_for(jax.jit(compiled_decode), (big_vars, s_q, s_b, s_f, s_p, s_p), "sm103")
         lowered_p = lowered_for(jax.jit(compiled_piece), (v_vars, vq, vb, vf, vp, vst, vhd), "sm103")
-        piece_traced = jax.make_jaxpr(compiled_piece)(v_vars, vq, vb, vf, vp, vst, vhd)
     assert not {"stablehlo.while", "stablehlo.case", "stablehlo.if"} & set(operations(lowered))
     score_calls = [c for c in kernel_calls(lowered, unrun=True) if c.name.startswith("indexer_scores")]
     assert score_calls, [c.name for c in kernel_calls(lowered, unrun=True)]
@@ -1067,43 +982,12 @@ def _check_sm103_chunked_qsa_compile():
     v_calls = kernel_calls(lowered_p, unrun=True)
     v_scores = [c for c in v_calls if c.name.startswith("indexer_scores")]
     assert v_scores and all(out_shape[-1] == 1024 for c in v_scores for out_shape, _ in c.signature[1])
-    v_pack = [c for c in v_calls if c.name.startswith("packed_slot_bits")]
+    v_pack = [c for c in v_calls if c.kind == "rime" and c.name == "packed_slot_bits"]
     assert v_pack, [c.name for c in v_calls]
     expected_words = key_words(16384)
     assert all(out_shape == (1, expected_words, 32)
                for c in v_pack for out_shape, _ in c.signature[1]), v_pack
-    pack_grids = [e.params["grid_mapping"].grid for e in programs.equations(piece_traced.jaxpr)
-                  if e.params.get("name") == "packed_slot_bits"]
-    assert pack_grids == [(1, (expected_words + 7) // 8, 1)], pack_grids
-    # Row 19554: `packed_bits` derives split parallelism from usable CTA residency on B300:
-    # unpacked B=1 Q=8192 launches full (1, 32, 128) = 4096 CTAs with zero `filled` kernel;
-    # long B=1 Q=32768 launches resident splits (1, 5, 512) = 2560 CTAs over document-local spans.
-    from dew.nn.kernels.packed_bits import packed_bits
-
-    def _compile_packed(length: int):
-        words = key_words(length)
-        chosen_s = jax.ShapeDtypeStruct((1, length, length // 4), jnp.int8)
-        entry_s = jax.ShapeDtypeStruct((1, 32 * words), jnp.int32)
-        q_doc = jax.ShapeDtypeStruct((1, length), jnp.int32)
-        k_doc = jax.ShapeDtypeStruct((1, 32 * words), jnp.int32)
-        kept_tr: list = []
-        low = lowered_for(lambda c, e, qd, kd: packed_bits(c, e, documents=(qd, kd)),
-                          (chosen_s, entry_s, q_doc, k_doc), "sm103", kept=kept_tr)
-        grids = [e.params["grid_mapping"].grid for e in programs.equations(kept_tr[0].jaxpr)
-                 if e.params.get("name") == "packed_bits"]
-        return low, grids
-
-    low_8k, grids_8k = _compile_packed(8192)
-    assert grids_8k == [(1, (key_words(8192) + 7) // 8, 128)], grids_8k
-    low_32k, grids_32k = _compile_packed(32768)
-    assert len(grids_32k) == 1 and grids_32k[0][0] == 1 and grids_32k[0][2] == 512, grids_32k
-    assert 1 < grids_32k[0][1] < (key_words(32768) + 7) // 8, grids_32k
-    for mod, names in (
-        (lowered, ("indexer_scores",)),
-        (lowered_p, ("indexer_scores", "packed_slot_bits")),
-        (low_8k, ("packed_bits",)),
-        (low_32k, ("packed_bits",)),
-    ):
+    for mod, names in ((lowered, ("indexer_scores",)), (lowered_p, ("indexer_scores",))):
         compiled = compiling.xla_compiled(mod, None)
         bins = [b for b in assembled.binaries(compiled, named=names)
                 if any(k in b.kernel for k in names)]
@@ -1112,26 +996,28 @@ def _check_sm103_chunked_qsa_compile():
 
 def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged,
                                           start, place, ref_sl, ref_ct, starts_row, held_row, ref_bits):
-    """Verify multi-row `slice_at(live=None)`, `packed_slot_bits` interpreted parity, multi-chunk `float64`
-    portable scores (`lax.while_loop` carry dtype), and row-sharded multi-document decode/piece_bits with
-    rank-2 scalar `INDEX_FIRSTS` pools (both `Auto` and `Explicit` row meshes)."""
+    """Verify multi-row `slice_at(live=None)`, `rime.packed_slot_bits`' meaning's parity, multi-chunk
+    `float64` portable scores (`lax.while_loop` carry dtype), and row-sharded multi-document decode/piece_bits
+    with rank-2 scalar `INDEX_FIRSTS` pools (both `Auto` and `Explicit` row meshes)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
-    from dew.nn.kernels.packed_bits import packed_slot_bits
+    from dew._rime import composites
     from dew.nn.qsa import QSAIndexer, decode_slots, piece_bits
+    from dew.nn.sparse_selection import _laid_keys
 
     # Multi-row slice_at with live=None must broadcast cleanly without reshape failure.
     sliced_all = blocks_paged.slice_at(4, 16, live=None)
     assert sliced_all.shape == (blocks_paged.table.shape[0], 16, blocks_paged.pool.shape[-1])
     np.testing.assert_array_equal(np.asarray(sliced_all), np.asarray(blocks_paged.gathered()[:, 4:20]))
 
-    # `packed_slot_bits` interpreted matches XLA bit-for-bit (same zero-start document layout as `ref_bits`).
-    docs = (jnp.ones_like(place), held_row.astype(jnp.int32))
+    # Rime's slot packing's meaning matches XLA's bit for bit (the zero-start document layout `ref_bits`'), of
+    # the keys' ids laid as the selection lays them.
+    docs = (jnp.ones_like(place), _laid_keys(held_row.astype(jnp.int32), held_row.shape[0], 0))
     piece_sl, piece_ct = indexer.apply(
         vars_idx, q_arr, blocks_paged, firsts_paged, jnp.zeros_like(place), place,
         method=lambda m, *a: decode_slots(spec, *a, m))
-    triton_words = packed_slot_bits(piece_sl, piece_ct, starts_row.shape[1], docs, interpret=True)
-    np.testing.assert_array_equal(np.asarray(triton_words), np.asarray(ref_bits.words))
+    slot_words = composites.packed_slot_bits(piece_sl, piece_ct, docs)
+    np.testing.assert_array_equal(np.asarray(slot_words), np.asarray(ref_bits.words))
 
     # Multi-chunk float64 portable scores carry float64 through `lax.while_loop` without dtype mismatch.
     with jax.enable_x64(new_val=True):
@@ -1186,20 +1072,11 @@ def _check_row_sharded_and_fp64_paged_qsa(spec, indexer, vars_idx, q_arr, blocks
                     np.testing.assert_array_equal(np.asarray(sh_bits.words), np.asarray(ref_bits.words))
 
 
-def _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity: int, held_row) -> None:
-    """Verify row 19554 (CPU `packed_bits(..., interpret=True)` without assumed GPU) and row 19557 (direct
-    Explicit XLA `_packed_slots_xla` and `_shard_pack`-backed `selected_slot_bits` value + sharding)."""
-    from dew.nn.kernels.packed_bits import packed_bits
-    from dew.nn.sparse_selection import _packed_slots_xla, _packed_xla, selected_slot_bits
+def _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, held_row) -> None:
+    """Verify row 19557 (direct Explicit XLA `_packed_slots_xla` and `_shard_pack`-backed
+    `selected_slot_bits` value + sharding)."""
+    from dew.nn.sparse_selection import _laid_keys, _packed_slots_xla, selected_slot_bits
 
-    ch_i = jnp.asarray([[[1, 0, 1, 0], [0, 1, 0, 1]]], jnp.int8)
-    ent_i = jnp.pad(jnp.arange(16, dtype=jnp.int32) // 4, (0, 16), constant_values=-1)[None]
-    qd_i = jnp.asarray([[1, 2]], jnp.int32)
-    kd_i = jnp.pad(jnp.asarray([1] * 8 + [2] * 8, jnp.int32), (0, 16))[None]
-    np.testing.assert_array_equal(
-        np.asarray(packed_bits(ch_i, ent_i, documents=(qd_i, kd_i), interpret=True)),
-        np.asarray(_packed_xla(ch_i, ent_i, None, (qd_i, kd_i))),
-    )
     if len(jax.devices()) < 4:
         return
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
@@ -1209,7 +1086,7 @@ def _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity: int, held_row
     sl_e = jnp.pad(ref_sl, ((0, 0), (0, 1), (0, 0)))
     ct_e = jnp.pad(ref_ct, ((0, 0), (0, 1)))
     qd_e, kd_e = jnp.ones_like(ct_e), held_row.astype(jnp.int32)
-    ref_e = np.asarray(_packed_slots_xla(sl_e, ct_e, capacity, (qd_e, kd_e)))
+    ref_e = np.asarray(_packed_slots_xla(sl_e, ct_e, (qd_e, _laid_keys(kd_e, kd_e.shape[0], 0))))
     want = NamedSharding(mesh4, P("data", None, "seq"))
     with jax.set_mesh(mesh4):
         args_e = (
@@ -1218,10 +1095,11 @@ def _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity: int, held_row
             jax.device_put(qd_e, NamedSharding(mesh4, P("data", "seq"))),
             jax.device_put(kd_e, NamedSharding(mesh4, P("data", None))),
         )
-        direct_e = jax.jit(lambda s, c, qd, kd: _packed_slots_xla(s, c, capacity, (qd, kd)))(*args_e)
-        got_e = jax.jit(lambda s, c, qd, kd: selected_slot_bits(s, c, capacity, (qd, kd)).words)(*args_e)
+        direct_e = jax.jit(lambda s, c, qd, kd: _packed_slots_xla(
+            s, c, (qd, _laid_keys(kd, kd.shape[0], 0))))(*args_e)
+        got_e = jax.jit(lambda s, c, qd, kd: selected_slot_bits(s, c, (qd, kd)).words)(*args_e)
     # The same placed operands with no ambient mesh, as a cached call hands them (row 19617).
-    outside_got = jax.jit(lambda s, c, qd, kd: selected_slot_bits(s, c, capacity, (qd, kd)).words)(*args_e)
+    outside_got = jax.jit(lambda s, c, qd, kd: selected_slot_bits(s, c, (qd, kd)).words)(*args_e)
     for arr in (direct_e, got_e, outside_got):
         assert arr.sharding.is_equivalent_to(want, 3)
         np.testing.assert_array_equal(np.asarray(arr), ref_e)
@@ -1229,7 +1107,7 @@ def _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity: int, held_row
 
 def _check_observed_live_chunks_and_explicit_slots(
     spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
-    ref_sl, ref_ct, ref_sc, ref_agr, ref_comp, ref_col, capacity: int, held_row,
+    ref_sl, ref_ct, ref_sc, ref_agr, ref_comp, ref_col, held_row,
 ) -> None:
     """Verify rows 19555 (explicit `selection_bounds` dispatched by `selection_margins.margin`), 19556
     (runtime chunk count with `effects_barrier` + unordered counts), plus 19554/19557."""
@@ -1297,7 +1175,7 @@ def _check_observed_live_chunks_and_explicit_slots(
                 live_hi, seen_offsets)
     finally:
         qsa._scores = orig_scores
-    _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, capacity, held_row)
+    _check_explicit_slots_and_cpu_packed(ref_sl, ref_ct, held_row)
 
 
 def _asked(rows, times: int) -> jax.Array:
@@ -1330,8 +1208,8 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
     unobserved and `mutable=[SELECTIONS]` modes (row 19555), executes only live chunks (verified via runtime
     offset trace at short vs medium live cursor on a 512-window table, row 19556), handles recycled foreign
     pages and cross-chunk equal-score ties bit-for-bit identically to full-table ranking, shares Explicit
-    `(data, seq)` sharding with `selected_bits` (row 19557), and compiles `sm103` `indexer_scores`,
-    `packed_slot_bits`, and residency-scaled `packed_bits` (row 19554) with zero spills."""
+    `(data, seq)` sharding with `selected_bits` (row 19557), and compiles `sm103` `indexer_scores` with zero
+    spills beside Rime's `packed_slot_bits`."""
     from collections.abc import Mapping
 
     from dew.nn.attention_masks import KeyBits
@@ -1431,7 +1309,7 @@ def test_chunked_live_paged_qsa_selection_emits_winning_entries_without_full_tab
     np.testing.assert_array_equal(np.asarray(got_bits.words), np.asarray(ref_bits.words))
     _check_observed_live_chunks_and_explicit_slots(
         spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
-        ref_sl, ref_ct, ref_sc, ref_agr, ref_comp, ref_col, capacity, held_row)
+        ref_sl, ref_ct, ref_sc, ref_agr, ref_comp, ref_col, held_row)
     _check_row_sharded_and_fp64_paged_qsa(
         spec, indexer, vars_idx, q_arr, blocks_paged, firsts_paged, start, place,
         ref_sl, ref_ct, starts_row, held_row, ref_bits)

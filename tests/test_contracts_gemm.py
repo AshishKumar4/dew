@@ -1262,9 +1262,10 @@ ROUTES = np.asarray([3, 0, 5, 1, 4, 2], np.int32)
 """Three tokens' two routes each, slot `2 t + k`, sorted by expert: the order the routes' contracts walk."""
 
 
-ROUTED_KERNELS = ("xla", "pallas")
-"""The routed sums' kernels (`routed.ROUTED`): XLA's gather and reduction, and the rows' launches, interpreted
-as an H100 runs them (`rows.gather_sum`, `rows.gather_dot`)."""
+ROUTED_KERNELS = ("xla", "rime")
+"""The routed sums' kernels (`routed.ROUTED`): XLA's gather and reduction, and Rime's launch as an H100 lowers
+it (`rime.gather_row`'s sums and dots, their decomposition run off a GPU), its target the H100's itself (an
+interpreted one names no Rime target)."""
 
 
 @pytest.mark.parametrize("kernel", ROUTED_KERNELS)
@@ -1278,7 +1279,7 @@ def test_an_expert_routes_gather_holds_every_order(kernel):
     (tokens,) = normal_draw(16705, (3, 4))
     (direction,) = normal_draw(16706, (3, 4))
     (cotangent,) = normal_draw(16707, (6, 4))
-    with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
+    with generation.assumed("sm90", interpreted=kernel != "rime"), generation.chosen(routed_sum=kernel):
         assert_contract(lambda tokens: moe._routes(tokens, ROUTES // 2, inverse.reshape(-1, 2)), (tokens,),
                         (direction,), cotangent, "an expert routes gather",
                         plain_fn=lambda tokens: tokens[ROUTES // 2],
@@ -1306,7 +1307,7 @@ def test_an_expert_routes_combine_holds_every_order(kernel, started):
         summed = jnp.einsum("tkd,tk->td", projected[inverse].reshape(3, 2, 4), weights)
         return summed + initial[0] if initial else summed
 
-    with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
+    with generation.assumed("sm90", interpreted=kernel != "rime"), generation.chosen(routed_sum=kernel):
         assert_contract(combined, operands, directions, cotangent, "an expert routes combine", plain_fn=plain,
                         taking=BOUND_ORDERS)
 
@@ -1373,7 +1374,7 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
         summed = jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 5), weights)
         return summed + initial[0] if initial else summed
 
-    with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
+    with generation.assumed("sm90", interpreted=kernel != "rime"), generation.chosen(routed_sum=kernel):
         assert_contract(combined, operands, directions, cotangent, f"a combined grouped gemm, {form}",
                         plain_fn=plain, taking=BOUND_ORDERS)
 
@@ -1518,7 +1519,7 @@ def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their
     groups = np.repeat(np.arange(3), np.asarray(sizes))
     products = np.einsum("rd,rdw->rw", np.asarray(rows), np.asarray(matrices)[groups])
     expected = np.einsum("tkw,tw->tk", products[np.asarray(inverse)].reshape(3, 2, 5), np.asarray(cotangent))
-    with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
+    with generation.assumed("sm90", interpreted=kernel != "rime"), generation.chosen(routed_sum=kernel):
         got = jax.grad(combined)(weights)
     np.testing.assert_array_equal(np.asarray(got), expected)
 

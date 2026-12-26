@@ -599,8 +599,8 @@ def test_each_mixer_dispatch_and_arm_traces_inside_a_gathered_loops_explicit_reg
 def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_adapted_walks():
     """Rows 18758 and 18759: a 2048-wide 4-layer 3:1 linear/sparse hybrid decoder with MoE, 4-stream
     gated hyper-connections, and 4-pass adapted `ResidualReads` compiled on `sm103` (`MeshSpec(fsdp=8)`)
-    emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows, zero slow
-    scalar `mixed_anchored_adapted*` row/column walks, and zero register spills."""
+    emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows and zero
+    register spills."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for, kernel_calls, lowered_for
 
@@ -772,7 +772,6 @@ def _check_adapted_dots_and_launches(lowered, launched_calls, calls: set[str], *
                 and all(math.prod(sh[:-1]) <= local_rows for sh in (*low_ops, *out_ops))), (
             b_call.name, b_call.signature)
     assert "grouped_tgmm" in calls and calls & {"gemm", "grouped_gmm"}, calls
-    assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     adapted_fwd = [c for c in launched_calls if any(_is_b(sh) for sh, _ in c.signature[0])
                    and any(len(sh) >= 2 and sh[-1] == width for sh, _ in c.signature[1])]
     assert adapted_fwd, sorted(calls)

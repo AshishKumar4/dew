@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import NotRequired, Protocol
+from typing import NamedTuple, NotRequired, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +22,7 @@ from dew.nn.kernels.selection import Kernel, Requirement
 
 
 class RowNormAttrs(TypedDict):
+    """The `row_norm` attributes both directions state alike."""
     kind: str
     residual: str
     gate_form: str
@@ -34,11 +35,35 @@ class RowNormAttrs(TypedDict):
     inject_group_size: int
 
 
+class ForwardNormAttrs(RowNormAttrs):
+    """A forward's: whether it reads each row's sum of squares, and the activation's program after it."""
+    has_total: bool
+    hook: str | None
+
+
+class BackwardNormAttrs(RowNormAttrs):
+    """A reverse's: the activation's slope's program, which multiplies the output's cotangent."""
+    epilogue_hook: str | None
+
+
+class OperandDtypes(TypedDict, total=False):
+    """The operands' dtype tags that are not the rows', as Rime's planner takes them."""
+    out_dtype: str
+    weight_dtype: str
+    gate_dtype: str
+    branch_dtype: str
+
+
 class CollapsedNormAttrs(TypedDict):
+    """The `mhc_collapsed_norm` attributes of one direction: an activation's program after the norm forward,
+    its slope's reverse (`epilogue_hook`)."""
     streams: int
     has_weight: bool
     weight_offset: bool
     after_cast: bool
+    weight_first: bool
+    inverse_rounded: bool
+    epilogue_hook: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,13 +82,36 @@ class RowNormDesc:
     weight_period: int = 1
     inject_group_size: int = 1
     collapsed_streams: int | None = None
+    out_dtype: str | None = None
+    """The output's (and its cotangent's) dtype tag where it is not the rows' (`io_dtype`)."""
+    weight_dtype: str | None = None
+    """The weight's dtype tag where it is not the rows' (an fp32 scale beside bf16 rows)."""
+    gate_dtype: str | None = None
+    """The gate's dtype tag where it is not the rows'."""
+    branch_dtype: str | None = None
+    """The residual branch's dtype tag where it is not the rows'."""
+    has_total: bool = False
+    """Whether the forward reads each row's sum of squares as an operand (a projection's epilogue's), its
+    first pass skipped."""
+    epilogue: tuple[str, str] | None = None
+    """An elementwise activation after the norm (`epilogue_programs`): its program on the fp32 normalized
+    rows, which the forward applies before its one cast (its `hook`), and its slope's, which the reverse
+    multiplies into the output's cotangent (its `epilogue_hook`); None for none."""
 
-    def row_norm_attrs(self, *, backward: bool) -> RowNormAttrs:
-        """Exact `row_norm` attributes shared by native planner admission and composite emission."""
+    def forward_attrs(self) -> ForwardNormAttrs:
+        """Exact `row_norm_fwd` attributes shared by native planner admission and composite emission."""
+        return {**self._shared_attrs(self.residual), "has_total": self.has_total,
+                "hook": None if self.epilogue is None else self.epilogue[0]}
+
+    def backward_attrs(self) -> BackwardNormAttrs:
+        """Exact `row_norm_bwd` attributes shared by native planner admission and composite emission."""
+        return {**self._shared_attrs("injected" if self.residual == "injected" else "none"),
+                "epilogue_hook": None if self.epilogue is None else self.epilogue[1]}
+
+    def _shared_attrs(self, residual: str) -> RowNormAttrs:
         return {
             "kind": "rmsnorm",
-            "residual": ("injected" if self.residual == "injected" else "none")
-            if backward else self.residual,
+            "residual": residual,
             "gate_form": self.gate_form,
             "gate_activation": self.gate_activation,
             "weight_offset": self.weight_offset,
@@ -74,7 +122,21 @@ class RowNormDesc:
             "inject_group_size": self.inject_group_size,
         }
 
-    def collapsed_attrs(self) -> CollapsedNormAttrs:
+    def operand_dtypes(self) -> OperandDtypes:
+        """The operands' dtype tags that are not the rows', as Rime's planner takes them (a composite reads
+        them off its operands)."""
+        tags: OperandDtypes = {}
+        if self.out_dtype is not None:
+            tags["out_dtype"] = self.out_dtype
+        if self.weight_dtype is not None:
+            tags["weight_dtype"] = self.weight_dtype
+        if self.gate_dtype is not None:
+            tags["gate_dtype"] = self.gate_dtype
+        if self.branch_dtype is not None:
+            tags["branch_dtype"] = self.branch_dtype
+        return tags
+
+    def collapsed_attrs(self, *, backward: bool) -> CollapsedNormAttrs:
         """Exact `mhc_collapsed_norm` attributes shared by native planner admission and emission."""
         assert self.collapsed_streams is not None
         return {
@@ -82,14 +144,13 @@ class RowNormDesc:
             "has_weight": self.has_weight,
             "weight_offset": self.weight_offset,
             "after_cast": self.after_cast,
+            "weight_first": self.weight_first,
+            "inverse_rounded": self.inverse_rounded,
+            "epilogue_hook": None if self.epilogue is None else self.epilogue[int(backward)],
         }
 
 
 class _RimeNormCase(Protocol):
-    @property
-    def dtypes(self) -> Sequence[DTypeLike]: ...
-    @property
-    def supplied_total(self) -> bool: ...
     @property
     def rime_desc(self) -> RowNormDesc | None: ...
 
@@ -122,6 +183,12 @@ class _RimeBlendCase(Protocol):
 class _NormSpec(Protocol):
     @property
     def epsilon(self) -> float: ...
+    @property
+    def dtype(self) -> str: ...
+    @property
+    def stored(self) -> str: ...
+    @property
+    def epilogue(self) -> Callable[[jax.Array], jax.Array] | None: ...
     @property
     def offset(self) -> bool: ...
     @property
@@ -190,29 +257,25 @@ def row_norm_planned(sm: str, desc: RowNormDesc) -> bool:
     return (
         accepts(
             _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=False,
-            has_weight=desc.has_weight, **desc.row_norm_attrs(backward=False),
+            has_weight=desc.has_weight, **desc.forward_attrs(), **desc.operand_dtypes(),
         )
         and accepts(
             _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=True,
             has_weight=desc.has_weight, has_stream_cotangent=desc.residual != "none",
-            **desc.row_norm_attrs(backward=True),
+            **desc.backward_attrs(), **desc.operand_dtypes(),
         )
     )
 
 
 @functools.lru_cache(maxsize=512)
 def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
-    """Whether Rime's native `mhc_collapsed_norm` planner admits both forward and backward for `desc`."""
-    if (desc.collapsed_streams is None or desc.weight_first
-            or desc.inverse_rounded or desc.gate_form != "none"):
-        return False
-    attrs = desc.collapsed_attrs()
-    return (
-        accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
-                 backward=False, **attrs)
-        and accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype,
-                     backward=True, has_read_cotangent=True, **attrs)
-    )
+    """Whether Rime's native `mhc_collapsed_norm` planner admits both forward and backward for `desc`: its
+    output's and weight's dtypes and an activation after it among what it reads (row 20144)."""
+    return all(
+        accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype, backward=backward,
+                has_read_cotangent=backward, out_dtype=desc.out_dtype, weight_dtype=desc.weight_dtype,
+                **desc.collapsed_attrs(backward=backward))
+        for backward in (False, True))
 
 
 @functools.lru_cache(maxsize=256)
@@ -234,6 +297,13 @@ def memory_blend_planned(sm: str, io_dtype: str, streams: int, branch_dtype: str
     of `io_dtype` beside a total of `branch_dtype`."""
     return accepts_both(_rime.codegen_emit_mhc_stream_mix_ptx, sm, io_dtype, kind="memory_blend",
                         streams=streams, branch_dtype=branch_dtype)
+
+
+@functools.lru_cache(maxsize=256)
+def gated_read_planned(sm: str, io_dtype: str, up_dtype: str, out_dtype: str, ways: int) -> bool:
+    """Whether Rime's native `gated_read` planner admits a contiguous read of `ways` streams both ways."""
+    return accepts_both(_rime.codegen_emit_gated_read_ptx, sm, io_dtype, ways=ways, up_dtype=up_dtype,
+                        out_dtype=out_dtype)
 
 
 @functools.lru_cache(maxsize=256)
@@ -417,18 +487,61 @@ def recurrence_step_staged_planned(sm: str, batch: int, tokens: int, heads: int,
 type _ArrayLike = jax.Array | jax.ShapeDtypeStruct
 
 
+class Epilogue(NamedTuple):
+    """An elementwise activation after a norm as Rime's row norm takes it (`epilogue_programs`): its program
+    on the fp32 normalized rows and its slope's, or why Rime's element programs state none (`untranslated`),
+    the whole norm then XLA's."""
+
+    programs: tuple[str, str] | None
+    untranslated: str | None
+
+
+@functools.lru_cache(maxsize=256)
+def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
+    """A norm's elementwise activation as Rime's row norm takes it (`RowNormDesc.epilogue`): its program on
+    the fp32 normalized rows and its slope's (`jax.jvp` of it, entrywise); none, and why, where either is none
+    of Rime's element programs: it reads something else than its entry (`hooks.Untranslatable`), or its rows'
+    shape (`y / y.shape[-1]`), its program at another tile another program."""
+    from dew._rime import hooks
+
+    def slope(rows: jax.Array) -> jax.Array:
+        return jax.jvp(fn, (rows,), (jnp.ones_like(rows),))[1]
+
+    def made(each: Callable, tile: tuple[int, int]) -> str:
+        return hooks.program(each, 1, (), ("rows", "columns"), jnp.float32, (jnp.float32,), tile=tile)
+
+    try:
+        programs, elsewhere = ((made(fn, tile), made(slope, tile)) for tile in (hooks.TILE, (5, 7)))
+    except hooks.Untranslatable as untranslatable:
+        return Epilogue(None, str(untranslatable))
+    if programs != elsewhere:
+        return Epilogue(None, "it reads its rows' shape, which no one program at every tile states")
+    return Epilogue(programs, None)
+
+
 def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, dtype: DTypeLike,
                    branch: _ArrayLike | None = None, gate: _ArrayLike | None = None,
-                   has_epilogue: bool = False, inject: _ArrayLike | None = None, *,
-                   activation: str | None = None, gate_first: bool = False, rounded: bool = False,
-                   weight_offset: bool = False, after_cast: bool = False,
-                   inverse_rounded: bool = False, weight_first: bool = False) -> RowNormDesc | None:
-    """Build the shared `RowNormDesc` for planning and emission, or None when shapes/dtypes diverge."""
-    x_dt = jnp.dtype(x.dtype)
-    tag = io_dtype_tag(x_dt)
-    if (tag is None or has_epilogue or jnp.dtype(dtype) != x_dt
-            or any(jnp.dtype(op.dtype) != x_dt for op in (scale, gate, branch) if op is not None)):
+                   epilogue: Callable[[jax.Array], jax.Array] | None = None,
+                   inject: _ArrayLike | None = None, *, activation: str | None = None,
+                   gate_first: bool = False, rounded: bool = False, weight_offset: bool = False,
+                   after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False,
+                   has_total: bool = False) -> RowNormDesc | None:
+    """Build the shared `RowNormDesc` for planning and emission: the rows', output's, weight's, gate's and
+    branch's dtypes each as Rime reads it, the activation after the norm as its programs; None where one of
+    them is none Rime's row norm reads (a dtype it takes no rows of, an activation of no element program)."""
+    tag = io_dtype_tag(x.dtype)
+    present = (op.dtype for op in (scale, gate, branch) if op is not None)
+    tags = [io_dtype_tag(each) for each in (dtype, *present)]
+    programs = None if epilogue is None else epilogue_programs(epilogue).programs
+    if tag is None or None in tags or (epilogue is not None and programs is None):
         return None
+
+    def apart(operand: _ArrayLike | DTypeLike | None) -> str | None:
+        if operand is None:
+            return None
+        found = io_dtype_tag(getattr(operand, "dtype", operand))
+        return None if found == tag else found
+
     collapsed = (x.shape[-2] if x.ndim >= 2 else 0) if (branch is None and inject is not None) else None
     residual = "none" if branch is None else ("injected" if inject is not None else "add")
     period = scale.shape[0] if (scale is not None and scale.ndim == 2) else 1
@@ -446,12 +559,18 @@ def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, dtype: DTypeLike,
         weight_period=period,
         inject_group_size=igroup,
         collapsed_streams=collapsed,
+        out_dtype=apart(dtype),
+        weight_dtype=apart(scale),
+        gate_dtype=apart(gate),
+        branch_dtype=apart(branch),
+        has_total=has_total,
+        epilogue=programs,
     )
 
 
 def plan_norm_case(case: _RimeNormCase, sm: str) -> bool:
     """Query Rime's native planner for a `NormCase` using its shared `RowNormDesc`."""
-    if case.supplied_total or case.rime_desc is None:
+    if case.rime_desc is None:
         return False
     desc = case.rime_desc
     if desc.collapsed_streams is not None:
@@ -531,24 +650,34 @@ def _gate_form(has_gate: bool, gate_first: bool, rounded: bool) -> str:
     return "gate_after_rounded" if rounded else "gate_after"
 
 
-def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None,
-                 gate: jax.Array | None, inject: jax.Array | None,
-                 norm: _NormSpec) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
-    """Run RMSNorm / stream RMSNorm / gated RMSNorm forward via `rime.row_norm_fwd`."""
-    x_2d = x.reshape(-1, x.shape[-1])
-    br_2d, g_2d = _flat_opt(branch), _flat_opt(gate)
-    w_io = None if scale is None else scale.astype(x.dtype)
+def _norm_desc(x: jax.Array, weight: jax.Array | None, norm: _NormSpec, *, branch: jax.Array | None = None,
+               gate: jax.Array | None = None, inject: jax.Array | None = None,
+               has_total: bool = False) -> RowNormDesc:
+    """The launch's `RowNormDesc` of a norm whose selector took Rime's (`norm_rime_desc` of its operands)."""
     desc = norm_rime_desc(
-        x, w_io, x.dtype, branch=branch, gate=gate, inject=inject, activation=norm.activation,
-        gate_first=norm.gate_first, rounded=norm.rounded, weight_offset=norm.offset,
-        after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
-        weight_first=norm.weight_first)
+        x, weight, norm.dtype, branch=branch, gate=gate, epilogue=norm.epilogue, inject=inject,
+        activation=norm.activation, gate_first=norm.gate_first, rounded=norm.rounded,
+        weight_offset=norm.offset, after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
+        weight_first=norm.weight_first, has_total=has_total)
     assert desc is not None
-    accurate = generation.numerics().forms == "accurate"
+    return desc
+
+
+def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None,
+                 gate: jax.Array | None, inject: jax.Array | None, norm: _NormSpec, *,
+                 total: jax.Array | None = None) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+    """Run RMSNorm / stream RMSNorm / gated RMSNorm forward via `rime.row_norm_fwd`: the weight in its
+    stored dtype and the output in the norm's, each row's sum of squares read from `total` where a
+    projection supplies it."""
+    x_2d = x.reshape(-1, x.shape[-1])
+    weight = None if scale is None else scale.astype(norm.stored)
+    desc = _norm_desc(x, weight, norm, branch=branch, gate=gate, inject=inject, has_total=total is not None)
     out = composites.row_norm_fwd(
-        x_2d, weight=w_io, branch=br_2d,
-        inject=None if inject is None else inject.reshape(-1).astype(jnp.float32), gate=g_2d,
-        eps=norm.epsilon, accurate=accurate, **desc.row_norm_attrs(backward=False))
+        x_2d, weight=weight, branch=_flat_opt(branch),
+        inject=None if inject is None else inject.reshape(-1).astype(jnp.float32), gate=_flat_opt(gate),
+        total=None if total is None else total.reshape(-1).astype(jnp.float32), out_dtype=norm.dtype,
+        eps=norm.epsilon, accurate=generation.numerics().forms == "accurate",
+        **desc.forward_attrs())
     if desc.residual == "none":
         y, msq = out
         return (x, y.reshape(x.shape)), msq
@@ -558,22 +687,17 @@ def rime_rms_fwd(x: jax.Array, branch: jax.Array | None, scale: jax.Array | None
 
 def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | None,
                  mean_square: jax.Array, dy: jax.Array, ds: jax.Array | None, norm: _NormSpec,
-                 branch: jax.Array | None = None) -> tuple[
-                     jax.Array, jax.Array | None, jax.Array | None, jax.Array | None, tuple[()]]:
-    """Run RMSNorm / stream RMSNorm / gated RMSNorm backward via `rime.row_norm_bwd`."""
-    s_2d, dy_2d = stream.reshape(-1, stream.shape[-1]), dy.reshape(-1, dy.shape[-1])
-    g_2d, ds_2d, br_2d = _flat_opt(gate), _flat_opt(ds), _flat_opt(branch)
-    w_io = None if scale is None else scale.astype(stream.dtype)
-    desc = norm_rime_desc(
-        stream, w_io, stream.dtype, branch=branch, gate=gate, inject=branch,
-        activation=norm.activation, gate_first=norm.gate_first, rounded=norm.rounded,
-        weight_offset=norm.offset, after_cast=norm.after_cast,
-        inverse_rounded=norm.inverse_rounded, weight_first=norm.weight_first)
-    assert desc is not None
-    accurate = generation.numerics().forms == "accurate"
+                 branch: jax.Array | None = None
+                 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
+    """Run RMSNorm / stream RMSNorm / gated RMSNorm backward via `rime.row_norm_bwd`: the stream's, the
+    gate's, the weight's and an injected `branch`'s injection's cotangents."""
+    weight = None if scale is None else scale.astype(norm.stored)
+    desc = _norm_desc(stream, weight, norm, branch=branch, gate=gate, inject=branch)
     bwd_out = composites.row_norm_bwd(
-        s_2d, dy_2d, mean_square.astype(jnp.float32), weight=w_io, gate=g_2d, d_stream=ds_2d,
-        branch=br_2d, accurate=accurate, **desc.row_norm_attrs(backward=True))
+        stream.reshape(-1, stream.shape[-1]), dy.reshape(-1, dy.shape[-1]).astype(norm.dtype),
+        mean_square.astype(jnp.float32), weight=weight, gate=_flat_opt(gate), d_stream=_flat_opt(ds),
+        branch=_flat_opt(branch), accurate=generation.numerics().forms == "accurate",
+        **desc.backward_attrs())
     cursor = 0
     dx = bwd_out[cursor].reshape(stream.shape)
     cursor += 1
@@ -586,7 +710,7 @@ def rime_rms_bwd(stream: jax.Array, scale: jax.Array | None, gate: jax.Array | N
         dinject = bwd_out[cursor].reshape(stream.shape[:-1])
         cursor += 1
     dscale = None if scale is None else jnp.sum(bwd_out[cursor].reshape(-1, *scale.shape), axis=0)
-    return dx, dgate, dscale, dinject, ()
+    return dx, dgate, dscale, dinject
 
 
 def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | None, norm: _NormSpec):
@@ -594,11 +718,8 @@ def _collapsed_inputs(streams: jax.Array, pre: jax.Array, scale: jax.Array | Non
     rows = math.prod(lead)
     x_2d = streams.reshape(rows, parts * width)
     pre_2d = pre.reshape(rows, parts).astype(jnp.float32)
-    w_io = None if scale is None else scale.astype(streams.dtype)
-    desc = norm_rime_desc(
-        streams, w_io, streams.dtype, inject=pre, weight_offset=norm.offset,
-        after_cast=norm.after_cast)
-    assert desc is not None
+    w_io = None if scale is None else scale.astype(norm.stored)
+    desc = _norm_desc(streams, w_io, norm, inject=pre)
     return (*lead, width), rows, width, x_2d, pre_2d, w_io, desc
 
 
@@ -609,17 +730,17 @@ def rime_collapsed_fwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     extra = () if w_io is None else (w_io,)
     accurate = generation.numerics().forms == "accurate"
     y, read, msq = composites.mhc_collapsed_norm(
-        x_2d, pre_2d, *extra, backward=False, eps=norm.epsilon, accurate=accurate,
-        **desc.collapsed_attrs())
+        x_2d, pre_2d, *extra, backward=False, out_dtype=norm.dtype, eps=norm.epsilon, accurate=accurate,
+        **desc.collapsed_attrs(backward=False))
     return (read.reshape(shape), y.reshape(shape)), msq
 
 
 def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | None,
                        mean_square: jax.Array, dy: jax.Array, dread: jax.Array | None,
-                       norm: _NormSpec) -> tuple[jax.Array, jax.Array, jax.Array | None, tuple[()]]:
+                       norm: _NormSpec) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Run collapsed hyper-connection read + RMSNorm backward via `rime.mhc_collapsed_norm`."""
     _, rows, width, x_2d, pre_2d, w_io, desc = _collapsed_inputs(streams, pre, scale, norm)
-    extra: list[jax.Array] = [dy.reshape(rows, width), mean_square.astype(jnp.float32)]
+    extra: list[jax.Array] = [dy.reshape(rows, width).astype(norm.dtype), mean_square.astype(jnp.float32)]
     if w_io is not None:
         extra.append(w_io)
     if dread is not None:
@@ -627,11 +748,11 @@ def rime_collapsed_bwd(streams: jax.Array, pre: jax.Array, scale: jax.Array | No
     accurate = generation.numerics().forms == "accurate"
     bwd_out = composites.mhc_collapsed_norm(
         x_2d, pre_2d, *extra, backward=True, has_read_cotangent=dread is not None,
-        accurate=accurate, **desc.collapsed_attrs())
+        eps=norm.epsilon, accurate=accurate, **desc.collapsed_attrs(backward=True))
     dstreams = bwd_out[0].reshape(streams.shape)
     dpre = bwd_out[1].reshape(pre.shape)
     dscale = None if scale is None else jnp.sum(bwd_out[2].reshape(-1, *scale.shape), axis=0)
-    return dstreams, dpre, dscale, ()
+    return dstreams, dpre, dscale
 
 
 def rime_swiglu_fwd(gate: jax.Array, up: jax.Array | None = None) -> jax.Array:

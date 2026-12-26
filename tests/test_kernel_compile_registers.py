@@ -682,16 +682,18 @@ def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_a
     assert portable and also and doubled != tripled
 
 
-def test_a_kernel_body_marking_a_roles_own_rare_decision_keeps_a_program_every_process_states():
-    """A kernel's body marking a decision one role makes alone at a step (`after_walk.stepwise`, its mark a
-    subclass of a rare verdict's, `Stepwise` of `derivative_kinds.Rare`) has a program every process
-    states, its mark's class its own in it: apart from the same body marking a rare verdict
-    (`after_walk.rare`), where the exact type its key admitted refused the subclass and kept every such
-    kernel's lowering by none (row 17564)."""
+def test_a_kernel_body_marking_a_subclass_of_a_rare_verdict_keeps_a_program_every_process_states():
+    """A kernel's body marking a decision by a subclass of a rare verdict's mark (`derivative_kinds.Rare`)
+    has a program every process states, its mark's class its own in it: apart from the same body marking a
+    rare verdict, where the exact type its key admitted refused the subclass and kept every such kernel's
+    lowering by none (row 17564)."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    from dew.nn import programs
-    from dew.nn.kernels.templates import after_walk, kept_lowerings
+    from dew.nn import derivative_kinds, derivatives, programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    class Own(derivative_kinds.Rare):
+        """A rare decision of a mark's own class."""
 
     def stated(mark) -> tuple[str, bool]:
         def body(x_ref, o_ref):
@@ -702,8 +704,9 @@ def test_a_kernel_body_marking_a_roles_own_rare_decision_keeps_a_program_every_p
         launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
         return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
 
-    (stepwise, stated_stepwise), (rare, stated_rare) = stated(after_walk.stepwise), stated(after_walk.rare)
-    assert stated_stepwise and stated_rare and stepwise != rare
+    (own, stated_own), (rare, stated_rare) = (stated(derivatives.marked(kind, lambda verdict: verdict))
+                                              for kind in (Own(), derivative_kinds.Rare()))
+    assert stated_own and stated_rare and own != rare
 
 
 def test_a_spill_in_a_listing_is_read_to_the_role_whose_code_it_stands_in():

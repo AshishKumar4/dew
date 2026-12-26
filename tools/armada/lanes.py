@@ -94,11 +94,14 @@ def collected(python: str, marks: str, files: list[str] | None = None,
 
 def file_keys(prefix: str, files: list[str], token: str, *, held: str = "", exclude: str = "",
               strict: bool = False, until: float | None = None) -> list[str]:
-    """Only each requested file's object subtree, across the recorded device classes (or just `held`)."""
+    """Only each requested file's object subtree, across the recorded GPU classes (or just `held`): a CPU
+    class's runs measured no GPU, and a file's listing in each took seconds."""
     if not files:
         return []
     store = ci.store(token)
-    classes = [held + "/"] if held else store.prefixes(prefix, until=until)
+    # A GPU class names its models before the CPU's three fields (host.py's `device_class`).
+    classes = [held + "/"] if held else [
+        at for at in store.prefixes(prefix, until=until) if at.count("-") > 2]
     parents = [at + file + "/" for at in classes if at[:-1] != exclude for file in files]
 
     def listed(parent: str) -> list[str]:

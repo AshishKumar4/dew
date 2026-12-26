@@ -34,10 +34,6 @@ class Kept:
         """The sums each block of columns taken by `scale` (of the block and its first column), as stored."""
         return dataclasses.replace(self, scale=scale)
 
-    def with_staged(self, staged: Callable[..., None]) -> "Kept":
-        """The sums transformed in place in their staged SMEM tile before TMA store."""
-        return dataclasses.replace(self, staged=staged)
-
 
 @dataclasses.dataclass(frozen=True)
 class Walk:

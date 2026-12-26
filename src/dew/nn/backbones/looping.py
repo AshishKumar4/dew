@@ -588,7 +588,7 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     return SpanReads(
         fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,
-        reads.differential_attention, reads.read_at.active_rows,
+        reads.differential_attention,
         capture_bundle=span_exchange == "capture",
         replay_record=span_exchange if isinstance(span_exchange, SpannedRecord) else None)
 
@@ -729,7 +729,7 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     weights, tables = ((weights, site.read_parameters(keys)) if called
                        else site.weighed_parameters(weights, keys))
     bank = ReadBank(sources, opened, weights, LayerRows(tables), layer,
-                    site.anchored, site.norm_eps, site.scaled, active_rows=site.active_rows)
+                    site.anchored, site.norm_eps, site.scaled)
     return PassRead(applied, bank, tables, reads.differential_attention, site if called else None)
 
 

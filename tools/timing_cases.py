@@ -29,7 +29,7 @@ its slot).
 `normed`, `swiglu`, `joined`: a standalone kernel's call at a model's width through its selector named by the
 arm, each against XLA's or the projections apart (the receipts norm_swiglu's `RECEIVED` and joined's
 `_join` state): the RMS norm's residual seam
-(`form` "seam") or the linear attention's gated norm (`form` "gated", `heads` of their width), "pallas"
+(`form` "seam") or the linear attention's gated norm (`form` "gated", `heads` of their width), "rime"
 or "xla"; the SiLU product of the MLP's gate and up outputs, "rime" or "xla"; the dense MLP's gate and
 up projections (`join` "gate_up", its MLP apart) or a gated delta net's b and a gates (`join`
 "delta_gates", `heads` each), "joined" or "apart". Each its forward (`kind` "forward") or its output and
@@ -38,7 +38,7 @@ read a cell's `tokens` as its rows (a step's microbatch), `TOKENS` where it name
 
     {"builder": "tools/timing_cases.py:normed", "cells": [{"model": "qwen3.5-4b", "form": "gated",
      "heads": [32, 128], "kind": "train"}],
-     "arms": [{"name": "fused", "implementation": "pallas"}, {"name": "xla", "implementation": "xla"}]}
+     "arms": [{"name": "fused", "implementation": "rime"}, {"name": "xla", "implementation": "xla"}]}
 
 `stepped`: a perf gate step case's training step, compiled and run as a run's step is, with the
 default rule sets (`every`), one excluded (`without <set>`), or one dev-time set enabled
@@ -212,7 +212,7 @@ def _rows(cell: dict) -> int:
 
 def normed(cell: dict, implementation: str) -> tuple:
     """`cell["model"]`'s RMS norm at the cell's rows (`_rows`) through its selector named `implementation`
-    ("pallas", the fused kernel; "xla"): the residual seam (`form` "seam": the stream's add and its norm over
+    ("rime", the fused launch; "xla"): the residual seam (`form` "seam": the stream's add and its norm over
     the model's width, its weight offset by one, its statistics fp32, a decoder's pre-norm's) or the linear
     attention's gated norm (`form` "gated": `cell["heads"]`, their count and width, a SiLU gate): bf16 rows
     and gates, the weight an fp32 master as the norms store it (`RMSNorm`, `RMSNormGated`), which the fused

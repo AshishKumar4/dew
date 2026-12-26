@@ -75,7 +75,6 @@ _log = logging.getLogger(__name__)
 programs.register_call(marked_call_p)
 
 __all__ = [
-    "LogicalShape",
     "Realization",
     "Reverse",
     "Statement",
@@ -410,10 +409,9 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     # launch's own (gemm's) runs its products through its kernels' dispatch, which states none of them.
     pulled = (undeclared(kind) if kind.declared is None
               else dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward),
-                                       hooked=realization.hooked, formed=realization.formed,
+                                       hooked=realization.hooked,
                                        hooked_operands=realization.hooked_operands,
-                                       hooked_scalars=realization.hooked_scalars,
-                                       hooked_parts=realization.hooked_parts))
+                                       hooked_scalars=realization.hooked_scalars))
     return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
@@ -550,16 +548,8 @@ class Realization:
     default, a product's matrix's kernel gradient at 1) before its store (`hooked(saved, operands, cotangent,
     live, *, hook, stored_as, operand) -> (fused, rest)`: `operand` the one whose cotangent the hook takes,
     the hook's results in `stored_as`' dtypes, and the pullback's other results as it returns them, that
-    one's dropped; a scalar a side of no dimension where that operand is among `hooked_scalars`; with
-    `hooked_parts`, a hook on its first operand's collapsed cotangent, `[*rows, parts, columns]`, taking every
-    part of a tile of its rows at once, `formed_rows.AtOnce`, its outputs stored a part each or summed over
-    the parts or along the row: a collapsed norm's reverse; `KernelGlue.hooked`, which its caller fills
-    with that result's consumers), `formed` that
-    pullback with its first operand formed in its pass (`formed(saved, operands, cotangent, live, *, formed)`:
-    `formed` a `templates.hooks.Hook` whose program makes the operand's tiles from its sides', each a part of
-    the operand's rows, that operand's own place among `operands` a zero of its type; its results as the
-    pullback returns them; `hooked` takes `formed` too where both are stated; `KernelGlue.formed`, which the
-    algebra pass fills with the row-local program making that operand where nothing else reads it), and its
+    one's dropped; a scalar a side of no dimension where that operand is among `hooked_scalars`;
+    `KernelGlue.hooked`, which its caller fills with that result's consumers), and its
     `unread` operands (positions no derivative reads), `nested` levels, `primal` value, `live_forward`
     (its forward told the live leaves, `forward(*operands, live=live)`: a leaf no derivative reaches runs its
     kernel statically) and `traced` orders (past the first, its forward and pullback differentiated as
@@ -604,10 +594,8 @@ class Realization:
     forward: Callable | None = None
     zero_cotangents: bool = False
     hooked: Callable | None = None
-    formed: Callable | None = None
     hooked_operands: tuple[int, ...] = (0,)
     hooked_scalars: tuple[int, ...] = ()
-    hooked_parts: bool = False
     differentiated_meaning: bool = False
     tile: Tiling | None = None
     """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
@@ -628,12 +616,11 @@ class Realization:
         if self.placed and self.pulled is not None:
             raise ValueError("a launch stating its own pullback (pulled) places its own gradients")
         if self.pulled is None and (self.forward is not None or self.zero_cotangents
-                                    or self.hooked is not None or self.formed is not None):
+                                    or self.hooked is not None):
             raise ValueError("a reverse's saved values, dropped outputs and hook are its own pullback's "
                              "(pulled)")
-        if self.hooked is None and (self.hooked_operands != (0,) or self.hooked_scalars or self.hooked_parts):
-            raise ValueError("the operand a hook takes, its scalar sides and its parts are its hook's "
-                             "(hooked)")
+        if self.hooked is None and (self.hooked_operands != (0,) or self.hooked_scalars):
+            raise ValueError("the operand a hook takes and its scalar sides are its hook's (hooked)")
         if not set(self.hooked_scalars) <= set(self.hooked_operands):
             raise ValueError(f"a hook takes scalar sides on operands it hooks ({self.hooked_operands}), not "
                              f"{self.hooked_scalars}")
@@ -1918,30 +1905,6 @@ class Tiling(Protocol):
     def evaluate(self, function: Callable, *tiles): ...
 
     def doubled(self) -> Tiling: ...
-
-
-@dataclasses.dataclass(frozen=True)
-class LogicalShape:
-    """Operands that share one logical `shape`, each tile any shape (`programs.on_tile`: a parameter
-    stating the logical shape the tile's): a row kernel's epilogue on a tile of a row's columns. Traced at
-    operands of that shape in the tiles' dtypes, once a function and dtypes."""
-
-    shape: tuple[int, ...]
-
-    def evaluate(self, function: Callable, *tiles):
-        program, shapes = _traced_at(function, self.shape, tuple(jnp.dtype(tile.dtype) for tile in tiles))
-        made = programs.on_tile(program, program.consts, self.shape, tiles[0].shape, *tiles)
-        return jax.tree.unflatten(jax.tree.structure(shapes), made)
-
-    def doubled(self) -> LogicalShape:
-        return self
-
-
-@functools.lru_cache(maxsize=256)
-def _traced_at(function: Callable, shape: tuple[int, ...], dtypes: tuple[np.dtype, ...]):
-    """`function`'s program and output types at operands of `shape` (`LogicalShape`'s) in `dtypes`."""
-    operands = (jax.ShapeDtypeStruct(shape, dtype) for dtype in dtypes)
-    return jax.make_jaxpr(function, return_shape=True)(*operands)
 
 
 @functools.lru_cache(maxsize=256)

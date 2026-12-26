@@ -31,7 +31,7 @@ enable_compilation_cache(sys.argv[1])
 count_compilation_cache()
 x, scale = jnp.ones((4, 128, 1024), jnp.bfloat16), jnp.ones((1024,), jnp.float32)
 jax.jit(lambda x, scale: rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, True,
-                                        implementation="pallas")).lower(x, scale).compile()
+                                        implementation="rime")).lower(x, scale).compile()
 print(json.dumps(compilation_cache_counts()))
 """
 

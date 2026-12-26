@@ -1,11 +1,10 @@
-"""A mixture's routed sums (`ROUTED`): a token's routes' rows read at their slots and summed, each output row
-written once by the program owning it, no atomics (`templates.rows.gather_sum`), or XLA's gather and reduction
-of the same terms. The dispatch's combine and its routes' reverse (`dew.nn.moe`), and a gathered product's
-rows' cotangent summed back into the tokens it read (`gemm.gemm`'s `gathered`), read it alike.
+"""A mixture's routed sums (`ROUTED`): a token's routes' rows read at their slots and summed, each output
+row written once by the program owning it, no atomics (Rime's launch, `rime.gather_row`), or XLA's gather
+and reduction of the same terms. The dispatch's combine and its routes' reverse (`dew.nn.moe`), and a gathered
+product's rows' cotangent summed back into the tokens it read (`gemm.gemm`'s `gathered`), read it alike.
 """
 
 import dataclasses
-import math
 
 import jax
 import jax.numpy as jnp
@@ -40,7 +39,7 @@ class RoutedCase:
 
 
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
-"""The rows the routed sums' launches read (`rows.gather_sum`, `rows.gather_dot`)."""
+"""The rows the routed sums' launches read (`rime.gather_row`'s sums and dots)."""
 
 ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('capability', lambda case: case.placed,
@@ -72,42 +71,20 @@ def _rime_routed_plan(case: RoutedCase, sm: str) -> bool:
 
 def _preferred(case: RoutedCase) -> str:
     """The B200's unweighted pull matched the fused XLA reduction. Compare the
-    scheduled waves including repeated table reads against a single pass. The
-    weighted combine's reverse has a separate dot and conversion and stays on XLA."""
-    from .templates import rows
-
+    scheduled waves including repeated table reads against a single pass: Rime's
+    launch takes one CTA a token on sm80+ at any width. The weighted combine's
+    reverse has a separate dot and conversion and stays on XLA."""
     if case.pull is None or not case.placed or not case.whole:
         return 'xla'
     target = generation.gpu_target()
-    if not target.multiprocessors:
-        return 'xla'
     values, table, out = case.pull
     tokens, count = table.shape
-    width = values.shape[1]
-    if not tokens:
+    if not target.multiprocessors or not tokens or not _rime_rows.rime_planned(case, _rime_routed_plan):
         return 'xla'
     column_bytes = count * values.dtype.itemsize + out.itemsize
-    indices = count * table.dtype.itemsize
-    streamed = tokens * (width * column_bytes + indices)
-    if _rime_rows.rime_planned(case, _rime_routed_plan):
-        # Native `rime.gather_row` launches one CTA per token on sm80+ across any width,
-        # independent of Mosaic's `tcgen05` and 128-column tile restrictions.
-        scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors * (
-            width * column_bytes + indices
-        )
-        if scheduled <= generation.PARITY * streamed:
-            return 'rime'
-    if 'tcgen05' not in target.architecture.issuers:
-        return 'xla'
-    direct, tile, live, grid = rows.gather_plan(target, width, tokens, count)
-    if not direct:
-        return 'xla'
-    slots = target.multiprocessors * rows.residency(target, grid, tile, live)
-    programs = math.prod(grid)
-    scheduled = -(-programs // slots) * slots * (tile * column_bytes + indices)
-    if scheduled <= generation.PARITY * streamed:
-        return 'pallas'
-    return 'xla'
+    token_bytes = values.shape[1] * column_bytes + count * table.dtype.itemsize
+    scheduled = -(-tokens // target.multiprocessors) * target.multiprocessors * token_bytes
+    return 'rime' if scheduled <= generation.PARITY * tokens * token_bytes else 'xla'
 
 
 RIME_ROUTED = _rime_rows.rime_kernel(
@@ -117,16 +94,13 @@ RIME_ROUTED = _rime_rows.rime_kernel(
     kind='handoff')
 
 ROUTED: Op[RoutedCase] = Op(
-    generation.Choice.ROUTED_SUM,
-    (RIME_ROUTED, Kernel('pallas', ROUTED_SUPPORTS),
-     Kernel('xla', (), generic=True, portable=True)),
-    _preferred)
+    generation.Choice.ROUTED_SUM, (RIME_ROUTED, Kernel('xla', (), generic=True, portable=True)), _preferred)
 
 
 def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
                   initial: jax.Array | None = None, against: jax.Array | None = None,
                   output=None) -> str:
-    """Resolve `ROUTED` (`'rime'`, `'pallas'`, or `'xla'`) for a routed sum or weight-gradient dot."""
+    """Resolve `ROUTED` (`'rime'` or `'xla'`) for a routed sum or weight-gradient dot."""
     cuda = generation.capability(generation.device_generation())
     extras = tuple(op for op in (weights, initial, against) if op is not None)
     pull = None
@@ -153,35 +127,18 @@ def routed_kernel(rows: jax.Array, table: jax.Array, weights: jax.Array | None =
     return select(ROUTED, case).kernel
 
 
-def interpreted() -> bool:
-    """Whether the rows' launches interpret: where the platform their code is chosen for is no GPU's
-    (`generation.backend`: an interpreted assumption's placed CPU), not where a step traces for an assumed
-    GPU on a CPU, which lowers them for that GPU as every other launch."""
-    return generation.backend() != 'gpu'
-
-
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
-               name: str, initial: jax.Array | None = None, dtype=None,
-               kernel: str = 'pallas') -> jax.Array:
-    """Gather and sum `rows` at `table` (`kernel='rime'` or `'pallas'`), starting from `initial`."""
-    if kernel == 'rime':
-        w = None if weights is None else weights.astype(jnp.float32)
-        return _rime_composites.gather_row(
-            rows, table.astype(jnp.int32), kind="gather_sum", weights=w, initial=initial, dtype=dtype)
-    from .templates.rows import gather_sum as launched
-
-    return launched(rows, table, weights, initial=initial, dtype=dtype, name=name, interpret=interpreted())
+               initial: jax.Array | None = None, dtype=None) -> jax.Array:
+    """Gather and sum `rows` at `table`, starting from `initial`: Rime's launch (`rime.gather_row`)."""
+    w = None if weights is None else weights.astype(jnp.float32)
+    return _rime_composites.gather_row(
+        rows, table.astype(jnp.int32), kind="gather_sum", weights=w, initial=initial, dtype=dtype)
 
 
-def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *,
-               dtype, name: str, kernel: str = 'pallas') -> jax.Array:
-    """Dot each routed row of `rows` at `table` with `against` (`kernel='rime'` or `'pallas'`)."""
-    if kernel == 'rime':
-        return _rime_composites.gather_row(
-            rows, table.astype(jnp.int32), kind="gather_dot", against=against, dtype=dtype)
-    from .templates.rows import gather_dot as launched
-
-    return launched(rows, table, against, dtype=dtype, name=name, interpret=interpreted())
+def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype) -> jax.Array:
+    """Dot each routed row of `rows` at `table` with `against`: Rime's launch (`rime.gather_row`)."""
+    return _rime_composites.gather_row(
+        rows, table.astype(jnp.int32), kind="gather_dot", against=against, dtype=dtype)
 
 
 def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
@@ -190,9 +147,8 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     (`routed_kernel`), else XLA's gather and sum of the same terms; never a scatter, whose atomic adds JAX's
     transpose of a gather would make (row 16705). The routes' reverse (`moe._routes_pulled`) and a gathered
     product's (`gemm.gemm`'s `gathered`)."""
-    chosen = routed_kernel(cotangent, table, output=dtype)
-    if chosen in ('rime', 'pallas'):
-        return gather_sum(cotangent, table, name="routes_pulled", dtype=dtype, kernel=chosen)
+    if routed_kernel(cotangent, table, output=dtype) == 'rime':
+        return gather_sum(cotangent, table, dtype=dtype)
     # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
     wide = at_least_fp32(dtype, cotangent.dtype)
     slots = cotangent[table.ravel()].astype(wide)

@@ -20,7 +20,7 @@ from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fi
 from dew.nn.kernels import bits, generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.precision import at_least_fp32, rounded_operand
-from dew.nn.sharding import whole_first
+from dew.nn.sharding import placed_alike, whole_first
 
 NVFP4_STAGE = 256
 """The depths an `NvFp4`'s words and scales are held to whole multiples of: each column's block scales a
@@ -665,7 +665,8 @@ def _row_scales(operand) -> jax.Array:
 def whole_scale_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
     `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
-    it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`laid_scales`)."""
+    it quantizes them (`rime.block_quantize`'s `tiled_scales`); else they are padded to tiles after it
+    (`laid_scales`)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     rows, depth = (x.shape[-1], x.shape[-2]) if transpose else x.shape[-2:]
@@ -825,7 +826,12 @@ class MxFp8:
         at their tiles (`tiled`) where every part's but the last is whole tiles along the joined axis; else
         in rows, each part's tiles' padding dropped (`scales_in_rows`), and laid in tiles again (row 17014:
         two 576-row operands, the first's scale rows padded to 640, are 1152 rows of whole tiles). Parts laid
-        apart (one where its devices hold whole tiles, one where they hold none, `laid`) join in rows."""
+        apart (one where its devices hold whole tiles, one where they hold none, `laid`) join in rows.
+        Parts an Explicit mesh places apart (a whole bank's launch beside a split one's) are placed alike
+        first (`sharding.placed_alike`, the joined axis whole where they place it apart)."""
+        def joined_at(arrays: list, axis: int) -> jax.Array:
+            return jnp.concatenate(placed_alike(arrays, whole={axis % arrays[0].ndim}), axis=axis)
+
         if len(parts) == 1:
             return parts[0]
         tiled = all(part.tiled for part in parts)
@@ -833,15 +839,15 @@ class MxFp8:
             parts = [cls(part.codes, _row_scales(part), tiled=False) for part in parts]
         axis = 1 if depth else 0
         codes, scales = (-1, -3 if tiled else -1) if depth else (-2, -4 if tiled else -2)
-        joined = jnp.concatenate([part.codes for part in parts], axis=codes)
+        joined = joined_at([part.codes for part in parts], codes)
         extents = [scale_extents(part) for part in parts]
         # A part's tile padding along the joined axis would lie inside the joined operand: such scales are
         # joined in rows and tiled again. The other axis's padding, common to every part, joins at the
         # tiles, and the decoder drops it.
         if tiled and any(_tiled_extents(*each)[axis] != each[axis] for each in extents[:-1]):
             rows = [scales_in_rows(part.scales, each) for part, each in zip(parts, extents, strict=True)]
-            return cls(joined, *laid(jnp.concatenate(rows, axis=codes), tiled=True))
-        return cls(joined, jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
+            return cls(joined, *laid(joined_at(rows, codes), tiled=True))
+        return cls(joined, joined_at([part.scales for part in parts], scales), tiled)
 
     @staticmethod
     def laid(x, *, transpose: bool = False) -> "Laid":
@@ -860,8 +866,7 @@ class MxFp8:
         x = jnp.asarray(x)
         if mx_quantize.launched(mx_quantize.QUANTIZE, x, transpose=transpose):
             # Its derivative zero, a rounding's: the launch reads `x` past a gradient stop.
-            return mx_quantize.decoded_launch(jax.lax.stop_gradient(x), transpose=transpose,
-                                              interpret=mx_quantize.interpreted(), dtype=dtype)
+            return mx_quantize.decoded_launch(jax.lax.stop_gradient(x), transpose=transpose, dtype=dtype)
         values = cls._arithmetic(x, transpose=transpose).decoded(dtype)
         return values.swapaxes(-1, -2) if transpose else values
 

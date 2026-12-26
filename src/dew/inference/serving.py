@@ -325,8 +325,8 @@ class Server:
         step agreed among them (`Programs.agreed`); an `Engine` steps a server of one process."""
         with self.programs.context():
             self._hold_layout(model, variables)
-            shapes = self.programs.shapes(model, variables)
-            rows.check(shapes.decoder)
+            model, shapes = self.programs.fitted(model, variables)
+            self.model = model
             held = {leaf_name(path) for path, _ in
                     jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}
             self.group_fields = frozenset(name for name, leaf in GROUPS.items() if leaf in held)

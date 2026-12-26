@@ -10,6 +10,7 @@ them). A function that reads anything else (a reduction, a product, a slice acro
 has no program: `Untranslatable` names what it read, and its call keeps XLA's route for it, reported where its
 route is chosen."""
 
+import dataclasses
 from collections.abc import Callable, Sequence
 
 import jax
@@ -26,14 +27,18 @@ _UNARY = {
     "neg": "neg", "abs": "abs", "exp": "exp", "exp2": "exp2", "log": "log", "sqrt": "sqrt", "rsqrt": "rsqrt",
     "tanh": "tanh", "logistic": "sigmoid", "erf": "erf", "floor": "floor", "ceil": "ceil",
 }
-_BINARY = {"add": "add", "sub": "sub", "mul": "mul", "div": "div", "max": "max", "min": "min"}
+_BINARY = {"add": "add", "add_any": "add", "sub": "sub", "mul": "mul", "div": "div", "max": "max",
+           "min": "min"}
+"""Each binary primitive's program operation: a tangent's sum (`add_any`, a linearization's) an add."""
 _COMPARE = {"lt": "lt", "le": "le", "gt": "gt", "ge": "ge", "eq": "eq", "ne": "ne"}
 _LOGIC = {"and": "and", "or": "or"}
 _BITS = {"and": "band", "or": "bor", "xor": "bxor", "shift_left": "shl", "shift_right_logical": "shr",
          "add": "iadd", "sub": "isub", "mul": "imul"}
 """An unsigned word's operations, by the primitive that makes them (`Bits`): wrapping as uint32's do."""
 _SHAPING = frozenset({"broadcast_in_dim", "reshape", "squeeze", "expand_dims", "stop_gradient", "copy",
-                      "copy_p", "reduce_precision_none"})
+                      "copy_p", "reduce_precision_none", "pvary"})
+"""The primitives an element's value passes through unchanged: a shape's, a copy's, a map body's cast of an
+invariant value to one varying over its axes (`pvary`)."""
 _INLINED = frozenset({"jit", "pjit", "closed_call", "custom_jvp_call", "custom_vjp_call",
                       "custom_vjp_call_jaxpr", "remat", "checkpoint", "marked_call"})
 _TAGS = {jnp.dtype(jnp.float32): "f32", jnp.dtype(jnp.bfloat16): "bf16", jnp.dtype(jnp.float16): "f16",
@@ -82,12 +87,27 @@ def _whole(axes: Sequence[str | None]) -> int | None:
     return next((at for at, axis in enumerate(axes) if is_whole(axis)), None)
 
 
-def _entries(tile, axes: Sequence[str | None], tile_axes: tuple[str, str]) -> list[tuple]:
+@dataclasses.dataclass(frozen=True)
+class Parted:
+    """Where a side read along the tile's rows lies whose columns are part `at` of `count` side by side
+    (`[rows, count * columns]`, a packed projection's operands): Rime's `+at/count` place along its
+    columns."""
+    at: int
+    count: int
+
+
+type Placing = Sequence[str | None] | Parted
+"""Where a side lies: the launch axes it spans (`_side_index`), or a part of the columns (`Parted`)."""
+
+
+def _entries(tile, axes: Placing, tile_axes: tuple[str, str]) -> list[tuple]:
     """The sides a program reads of one side operand on `axes` (its tile as the hook takes it, `tile`), each
     beside where it reads it (`_side_index`'s): the side itself; or, held whole (its tile the tuple of its
     entries, `templates.axes.entries`), each entry `at` of `count` as Rime reads the operand laid flat
     (`side_operands`): part `at` of the one launch axis the entries span (`+at/count`), or slot `at` of
-    `count` where they span none (`#at/count`)."""
+    `count` where they span none (`#at/count`); a part of the columns (`Parted`) its part of them."""
+    if isinstance(axes, Parted):
+        return [(tile, (False, "*", f"+{axes.at}/{axes.count}"))]
     at = _whole(axes)
     if at is None:
         return [(tile, _side_index(axes, tile_axes))]
@@ -119,17 +139,18 @@ def side_operands(sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | N
     return tuple(operands)
 
 
-def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
+def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
-            unsigned: Sequence[int] = ()) -> str:
+            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> str:
     """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
     tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
     reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
-    `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
-    entries = [entry for tile, axes in sides for entry in _entries(tile, axes, tile_axes)]
-    traced = _traced(fn, lanes, sides, tile_dtype, unsigned)
+    `('rows', 'columns')`, a prologue's `('rows', 'depth')`). Its lanes traced at `tile` (`TILE`'s where
+    unstated): a hook reading no shape of its own traces one program at any tile."""
+    entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
+    traced = _traced(fn, lanes, sides, tile_dtype, unsigned, tile)
     outs = traced.jaxpr.outvars
     if len(outs) != len(out_dtypes):
         raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
@@ -163,7 +184,7 @@ def _built(traced, lanes: int, unsigned: Sequence[int], entries: list, out_dtype
     return builder.finish()
 
 
-def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
+def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
                tile_dtype, *, unsigned: Sequence[int] = ()) -> tuple[bool, ...]:
     """Whether `fn` reads each of `sides` (`program`'s arguments), each entry of a side held whole its own
     (`_entries`, as `side_operands` lays them): a hook need not read every side its call holds (a cotangent's
@@ -174,12 +195,16 @@ def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStr
     return tuple(var in read for var in jaxpr.invars[lanes:])
 
 
-def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
-            tile_dtype, unsigned: Sequence[int]):
-    """`fn` traced at `lanes` tiles of `tile_dtype` (those `unsigned` names uint32) then each side's tile."""
-    tiles = [jax.ShapeDtypeStruct(TILE, jnp.uint32 if lane in unsigned else tile_dtype)
+def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Placing]],
+            tile_dtype, unsigned: Sequence[int], tile: tuple[int, int] = TILE):
+    """`fn` traced at `lanes` tiles (`tile`) of `tile_dtype` (those `unsigned` names uint32) then each side's
+    tile, its outputs' work alone (`programs.pruned`): a value no output reads (the primal a pullback's
+    forward forms) is no node of its program, nor a side only it reads one the program reads."""
+    from dew.nn import programs
+
+    tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
              for lane in range(lanes)]
-    return jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
+    return programs.pruned(jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides)))
 
 
 def _read_vars(jaxpr) -> set:
@@ -189,11 +214,14 @@ def _read_vars(jaxpr) -> set:
 
 
 def _constant(builder, value) -> int:
-    """A constant the program holds: one value, broadcast however its function laid it; an unsigned word's
-    an unsigned constant (`int`)."""
+    """A constant the program holds: one value, broadcast however its function laid it, a number of any
+    width (a bfloat16's or an fp8's among them, which NumPy's own types do not count) or a predicate; an
+    unsigned word's an unsigned constant (`int`)."""
     values = np.unique(np.asarray(value))
-    if values.size != 1 or not (np.issubdtype(values.dtype, np.number) or values.dtype == np.bool_):
+    if values.size != 1:
         raise Untranslatable("a constant array of several values, which an element's program does not hold")
+    if not (jnp.issubdtype(values.dtype, jnp.number) or values.dtype == np.bool_):
+        raise Untranslatable(f"a constant of {values.dtype}, which an element's program does not hold")
     if np.issubdtype(values.dtype, np.unsignedinteger):
         return builder.integer(int(values[0]))
     return builder.constant(float(values[0]))
@@ -277,6 +305,12 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
         return [_power(builder, args[0], eqn.params["y"], eqn.outvars[0].aval.dtype)]
     if name == "square":
         return [builder.binary("mul", args[0], args[0])]
+    if name == "one_minus_square":
+        # A tanh's slope (`jax.jvp`'s): one less the square as JAX lowers it, `(1 + x)(1 - x)`, which keeps
+        # its bits near |x| = 1, where `1 - x*x` cancels them.
+        one = builder.constant(1.0)
+        return [builder.binary("mul", builder.binary("add", one, args[0]),
+                               builder.binary("sub", one, args[0]))]
     if name == "convert_element_type":
         return [_converted(builder, args[0], eqn.invars[0].aval.dtype, eqn.params["new_dtype"])]
     if name == "round" and eqn.params.get("rounding_method") in (1, "TO_NEAREST_EVEN"):
@@ -298,9 +332,13 @@ def _power(builder, value: int, exponent: int, dtype) -> int:
 def _converted(builder, value: int, source, target) -> int:
     """A conversion between element types: rounding to a narrower float, a predicate's 1 or 0, a float's
     truth, an unsigned word's value as FP32 (`to_f32`) or a float's as one (`to_u32`, toward zero) and a
-    narrower word's low bits; widening is the value itself, as every value a program holds is FP32, a
-    predicate or a 32-bit word."""
+    narrower word's low bits; widening is the value itself, as every value a program holds is FP32 (a signed
+    integer's too), a predicate or a 32-bit word."""
     source, target = jnp.dtype(source), jnp.dtype(target)
+    if jnp.issubdtype(source, jnp.signedinteger):
+        # A signed integer is held as FP32: every one a program reads is a constant's (`_constant`) or made
+        # of them (a Python scalar a jitted call takes in, `jnp.where`'s zero).
+        source = jnp.dtype(jnp.float32)
     if target == jnp.bool_:
         zero = builder.integer(0) if _unsigned(source) else builder.constant(0.0)
         return value if source == jnp.bool_ else builder.binary("ne", value, zero)
@@ -393,6 +431,24 @@ def _spanned(index: jax.Array, axis: str, length: int) -> jax.Array | None:
     if axis[0] == "#":
         return jnp.broadcast_to(np.int32(at), index.shape)
     return index + at * (length // count)
+
+
+def output_dtypes(text: str) -> list[jnp.dtype]:
+    """The dtypes the program whose canonical text is `text` stores its outputs in, in order."""
+    statements = (statement.split(" ") for statement in text.split(";"))
+    return [jnp.dtype(_JNP_TYPES[fields[2]]) for fields in statements if fields[0] == "o"]
+
+
+def extent(text: str, sides: Sequence[jax.Array]) -> tuple[int, int]:
+    """The rows and columns of the places a program of no lanes (a row map's, whose canonical text is `text`)
+    runs at over its `sides`: the rows of a side spanning them (`[rows, ...]`), the columns of a side spanning
+    them or of one part of a side's (`+at/count`)."""
+    declared = (statement.split(" ") for statement in text.split(";") if statement.startswith("s "))
+    placed = [(fields[2], fields[3], side) for fields, side in zip(declared, sides, strict=True)]
+    rows = next(side.shape[0] for row, _, side in placed if row == "*")
+    cols = next(side.shape[-1] // (int(col.split("/")[1]) if col[0] == "+" else 1)
+                for _, col, side in placed if col == "*" or col[0] == "+")
+    return rows, cols
 
 
 def apply(text: str, lanes: Sequence[jax.Array], sides: Sequence[jax.Array], *, rows: jax.Array,

@@ -54,7 +54,6 @@ class Registers:
     synced: Callable[[], None]
 
 
-
 class Output(NamedTuple):
     """An output tile a family stages (`Family.output_staging`, `persist`'s stores): its `shape` (its rows and
     tile columns) and stored `dtype`, `divisor` tile columns a stored column (a packed form's: NVFP4's codes
@@ -334,57 +333,6 @@ def _met() -> None:
     from dew.nn.kernels.templates import mosaic  # it builds on this module
 
     mosaic.synced(bool(launches.interpreting()))
-
-
-EXCHANGED_COLUMNS = 32
-"""An fp32 partial's columns a chunk of its bulk exchange moves (`PartialBuffers`): 128 bytes a row, the
-widest TMA swizzle's, whose box a row of it fills."""
-
-
-class PartialBuffers(NamedTuple):
-    """A consumer's shared buffers a tile's fp32 partial moves through in bulk (`Family.fixed_up`'s exchange,
-    a balanced tail's): two chunks of `EXCHANGED_COLUMNS` of its rows (`smem`, swizzled as TMA copies them)
-    and a barrier each, which a chunk's load from the workspace arrives on: the consumers' barriers
-    (`barriers`) from its own first (`base`), a barrier array taking one index."""
-
-    smem: Any
-    barriers: Any
-    base: Any
-
-
-@dataclasses.dataclass(frozen=True)
-class Stores:
-    """A consumer's `store(output, value, ref, place, within=None)` (what a persistent launch's `finish`
-    takes, `Family.persist`), and the buffers its tile's partial moves through in bulk (`partials`,
-    `Family.fixed_up`'s `exchange`), None where its family moves partials as its threads' loads and stores."""
-
-    write: Callable
-    partials: PartialBuffers | None = None
-
-    def __call__(self, output, value, ref, place, within=None):
-        return self.write(output, value, ref, place, within=within)
-
-
-def exchanged_staging(staging, consumers: int, rows: int):
-    """`staging`, a launch's first output's chunk buffers (`output_staging`'s, `[consumers, ...]`), allocated
-    with the fp32 partial's exchange chunks (`plgpu.RefUnion`: an exchange and its consumer's stores never
-    live at once, the exchange done before its tile's stores and after its last tile's), where a consumer's
-    staging is exactly a consumer's chunks' bytes, so each consumer's exchange lies in its own staging, not a
-    neighbour's, and its shared memory is as its planner sized it; None where it is not (the partials then
-    moved by the threads' loads and stores)."""
-    chunks = plgpu.SMEM((consumers, 2, rows, EXCHANGED_COLUMNS), jnp.float32,
-                        transforms=swizzling.swizzle_transforms(jnp.float32, 128))
-    # A packed dtype's bytes as its allocator counts them (two 4-bit elements a byte).
-    held = math.prod(staging.shape[1:]) * jax.dtypes.itemsize_bits(staging.dtype) // 8
-    if staging.shape[0] != consumers or held != 2 * rows * EXCHANGED_COLUMNS * 4:
-        return None
-    return plgpu.RefUnion(staging, chunks)
-
-
-def exchange_barriers(consumers: int):
-    """The exchange's barriers (`PartialBuffers.barriers`), a pair a consumer, which a persistent launch of a
-    family moving partials in bulk scopes (`RingFamily.persist_scratch`, `persist`)."""
-    return plgpu.Barrier(num_barriers=2 * consumers)
 
 
 def column_chunks(value: jax.Array, width: int) -> list[tuple[int, jax.Array]]:

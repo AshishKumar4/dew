@@ -780,10 +780,8 @@ class BuildTarget:
     and the host architecture their host code was built for (a Mosaic kernel carries host code beside its
     cubin). A GPU of the generation (its compute capability) with as many multiprocessors runs them: an
     A100 of 40 GB as one of 80 (2026-11-02, GS-compile-programs3-a100 was refused on the kind's name
-    alone); an H100 PCIe (114) does not run an SXM's (132): a balanced tail's grid is the target's
-    multiprocessors times its programs (tail.py:62-66, gemm/mosaic_gpu.py:597), and the program starting a
-    tile waits on later programs' partials (mosaic.py:1875-1888), so a grid past the GPU's residency can
-    wait on a program that never starts. A GPU whose multiprocessors are shared (MPS limits, MIG) holds
+    alone); an H100 PCIe (114) does not run an SXM's (132): a persistent launch's grid is the target's
+    multiprocessors times its programs. A GPU whose multiprocessors are shared (MPS limits, MIG) holds
     fewer than it states, and runs none of them. For a CUDA GPU, the plugin that compiled them and the cuBLAS
     and cuDNN the compile loaded are part of it (`plugin`, `libraries`): JAX's own persistent-cache key
     holds the plugin's build, and a compile writes its GEMM algorithms for that cuBLAS and serializes its

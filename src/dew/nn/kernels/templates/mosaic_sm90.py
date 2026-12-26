@@ -302,7 +302,6 @@ class Wgmma(WgmmaIssuer, ring_family.RingFamily):
     # 24 raise 504 of a lane's 512; FlashAttention 3's d64 forward's 192-row tile.
     consumers = 3
     cluster = 2  # TMA multicast to a pair, CUTLASS's grouped GEMM's and cuBLASLt's on an H100
-    bulk_exchange = True
 
 
 WGMMA = Wgmma()

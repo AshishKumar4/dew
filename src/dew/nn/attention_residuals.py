@@ -302,8 +302,6 @@ class DepthAttention(nn.Module):
     """The weight the stream gives each source, where the site reads their departure from it."""
     rows: int = 1
     """The rows an anchored site's query and biases hold (`anchored`)."""
-    active_rows: int | None = None
-    """Maximum nonzero rows of `at` per token, derived from the site's `read_at` rule (None when unknown)."""
     adapter_rank: int = 0
     identity_keys: bool = False
     """Whether an anchored site's rows each hold an identity query (`identity_query_<r>`, drawn at zero),
@@ -436,8 +434,7 @@ class DepthAttention(nn.Module):
         assert self.anchored is not None, "a mixing site's read moves no stream it departs from"
         at, tables = self.weighed_parameters(at, keys)
         operands = (tuple(values), at, valid, tables)
-        read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled,
-                                 active_rows=self.active_rows)
+        read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled)
         return read, operands
 
 
@@ -525,7 +522,6 @@ class ReadBank:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
-    active_rows: int | None = struct.field(pytree_node=False, default=None)
 
     @classmethod
     def over(cls, sources, opened, weights, first, sites, keys=None, mid_sites=(), *, differential=False):
@@ -539,15 +535,14 @@ class ReadBank:
 
         rows = LayerRows(stacked(sites), stacked(mid_sites) if mid_sites else None)
         return cls(sources, opened, jnp.asarray(weights, jnp.float32), rows, first,
-                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential, sites[0].active_rows)
+                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
 
     def read(self, state, parameters):
         """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
-        read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled,
-                                 active_rows=self.active_rows)
+        read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
         return read, ((*self.sources, partial_offset(state, self.opened)), self.weights, None, parameters)
 
 
@@ -664,7 +659,6 @@ class SpanReads:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
-    active_rows: int | None = struct.field(pytree_node=False, default=None)
     capture_bundle: bool = struct.field(pytree_node=False, default=False)
     replay_record: SpannedRecord | None = None
 
@@ -749,7 +743,7 @@ def span_reading_slots(bank: SpanReads, fixed: tuple[jax.Array, ...],
         (jnp.arange(len(finished_slots)) < index).astype(jnp.float32),
     ]))
     return PeriodReads(sources, opened, jnp.asarray(weights, jnp.float32), valid, parameters, 0, bank.eps,
-                       bank.scaled, bank.differential, bank.active_rows, split_groups)
+                       bank.scaled, bank.differential, split_groups)
 
 
 def span_reading(bank: SpanReads, fixed: tuple[jax.Array, ...], weights: jax.Array | None, opened: jax.Array,
@@ -783,7 +777,6 @@ class PeriodReads:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
-    active_rows: int | None = struct.field(pytree_node=False, default=None)
     split_groups: tuple[tuple[int, int], ...] = struct.field(pytree_node=False, default=())
 
     def rows(self, first: int, count: int):
@@ -803,7 +796,7 @@ class PeriodReads:
         else:
             valid = jax.lax.stop_gradient(
                 jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)]))
-        read = functools.partial(_masked, eps=self.eps, scaled=self.scaled, active_rows=self.active_rows)
+        read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
         sources = (*self.sources, partial_offset(state, self.opened))
         return read, (sources, self.weights, starts, valid, fixed_scores, tables)
 
@@ -901,17 +894,16 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None, active_rows=None):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              state=state, active_rows=active_rows)
+                              state=state)
 
 
-def _masked(values, at, starts, valid, fixed_scores, tables, *, eps, scaled, state=None,
-            active_rows=None):
+def _masked(values, at, starts, valid, fixed_scores, tables, *, eps, scaled, state=None):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              state=state, active_rows=active_rows, fixed_scores=fixed_scores)
+                              state=state, fixed_scores=fixed_scores)
 
 
 def _read(read, values, parameters, **options):
@@ -922,7 +914,6 @@ def _read(read, values, parameters, **options):
 @whole_first
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
                        valid: jax.Array | None = None, state: jax.Array | None = None,
-                       active_rows: int | None = None,
                        fixed_scores: jax.Array | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
@@ -949,9 +940,9 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     an adapted read whose time rows weigh each batch row's tokens alike in its second product's epilogue
     (`_adapted_shift`), whichever form its sources take, where its launches run (`_shift_launches`) and its
     tokens fill a tile of them (`_under_a_tile`: a decode step's token does not). A read of
-    one and no adapters is one pass over the sources where its walks run (`kernels.mixed_sources`,
-    `mixed_sources.walks`: a GPU's, its sources in a dtype they compute), the offset formed where it walks it
-    and the shifted stream its one write; any other (a CPU's or a TPU's, or a float64 read's at its own
+    one and no adapters is one pass over the sources where Rime's launch runs (`kernels.mixed_sources`,
+    `mixed_sources.launches`: a GPU's, its sources in a dtype it computes), the offset formed where it reads
+    it and the shifted stream its one write; any other (a CPU's or a TPU's, or a float64 read's at its own
     width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which
     XLA fuses into the read and its consumers as it fuses the adapters' products: a kernel's operands and fp32
     departure formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row
@@ -968,7 +959,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     if adapted and not on_xla and _shift_launches(values) and (
             _batch_rows(at, _leaf(values[0])) is not None
             or tables.bias is None
-            or mixed_sources.walks(values)):
+            or mixed_sources.launches(values)):
         # Preserve `Partial(state, anchor)` into `rows_per_shard` so an Explicit shard with one local example
         # forms the offset inside `adapted_read.adapted_shift_bound` and reuses `state` without eager
         # materialization; only form whole sources locally if the shard's grouped GEMM actually runs.
@@ -977,7 +968,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         # layer row, concrete or traced) an operand of its map.
         stated = isinstance(starts, tuple)
         read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled,
-                                 shifted_partial=shifted_partial, active_rows=active_rows)
+                                 shifted_partial=shifted_partial)
 
         def shifting(values, at, state, fixed_scores, tables, valid, *operand):
             return (read(values, at, state, starts if stated else operand[0], tables, valid,
@@ -989,7 +980,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         return mixed_sources.rows_per_shard(shifting, operands, residual_axes(_leaf(values[0])), (True,),
                                             rowed=2)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
-    if whole or adapted or not mixed_sources.walks(values):
+    if whole or adapted or not mixed_sources.launches(values):
         # XLA's arithmetic. Of tables held as one copy a device (a training step's on a mesh,
         # `sharding.Replicas`) on each shard's own rows with its own copy (`mixed_sources.rows_per_shard`), so
         # the tables' gradients stay in the copies, summed once a step where XLA summed them over the devices
@@ -1009,7 +1000,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
     leaf = _leaf(values[0])
-    known = _known(tables, at_least_fp32(leaf.dtype), math.prod(leaf.shape[:-1]))
+    known = _known(tables, at_least_fp32(leaf.dtype), values)
     return mixed_sources.whole_mixed_sources(
         values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
         bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
@@ -1085,10 +1076,10 @@ def _shift_launches(values) -> bool:
 def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_over: jax.Array, *,
                            eps: float, factor: jax.Array | None, wide) -> jax.Array:
     """Compute `[L, *lead]` fixed-source scores for one source `[*lead, D]` under per-token weights `at_over`
-    a wave's tile of tokens a trip (`mixed_sources.over_row_tiles`, `row_tile`: 1x HBM read per fixed
-    source, bounded `[tile, L, r]` intermediates, ordinary matmul precision, no static `L * r` cap); a
-    source split by its features scores every site at once, its `[L, ..., r]` a few columns a token. Its row
-    map reads each device's own copy of `queries`
+    a tile of tokens a trip (`mixed_sources.over_row_tiles`, `fitting_tile`: 1x HBM read per fixed
+    source, `[tile, L, r]` intermediates within the source's own bytes, ordinary matmul precision, no static
+    `L * r` cap); a source split by its features scores every site at once, its `[L, ..., r]` a few
+    columns a token. Its row map reads each device's own copy of `queries`
     where the loop's passes hold them so (`sharding.Replicas`, `replica_operand`): the map's transpose leaves
     each device's partial gradient in its copy, summed once a program, not at each fixed source's map (row
     19779); every other read takes them whole."""
@@ -1120,7 +1111,7 @@ def _score_per_token_fixed(source: jax.Array, queries: jax.Array | Replicas, at_
 
         rowed = (src_local.reshape(tokens, width),
                  jnp.broadcast_to(at_local, (*lead, knots)).reshape(tokens, knots))
-        _, scored = mixed_sources.over_row_tiles(score_rows, rowed, mixed_sources.row_tile(tokens))
+        _, scored = mixed_sources.over_row_tiles(score_rows, rowed)
         return jnp.moveaxis(scored, -1, 0).reshape(sites, *lead)
 
     src_spec = explicit_spec(source)
@@ -1208,27 +1199,26 @@ def batched_fixed_scores(tables: ReadTables, fixed: tuple[jax.Array, ...], weigh
 
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
                    valid: jax.Array | None, *, norm_eps: float, scaled: bool,
-                   shifted_partial: bool = False, active_rows: int | None = None,
-                   fixed_scores: jax.Array | None = None, interpret=None) -> jax.Array:
+                   shifted_partial: bool = False, fixed_scores: jax.Array | None = None,
+                   interpret=None) -> jax.Array:
     """Unified adapted anchored/mixture read on the shared tensor-core GEMM contraction (rows 17674, 17943,
-    18759, 18901): prepares operands and selects the dense epilogue vs sparse `TableMix.fold` plan once
-    inside `adapted_read.adapted_shift_bound`."""
+    18759, 18901), its operands prepared once inside `adapted_read.adapted_shift_bound`."""
     from .kernels import adapted_read, mixed_sources
 
     assert tables.adapter_a is not None and tables.adapter_b is not None  # an adapted read's (its caller's)
     leaf = _leaf(values[0])
     wide = at_least_fp32(leaf.dtype)
     batch_rows = _batch_rows(at, leaf)
-    gpu_packed = mixed_sources.walks(values, interpret)
+    gpu_packed = mixed_sources.launches(values)
     use_shifted = (
         (batch_rows is not None and tables.bias is not None and (batch_rows > 1 or not gpu_packed))
         or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
     )
     return adapted_read.adapted_shift_bound(
         values, at, state, starts, tables.queries, tables.bias,
-        _known(tables, wide, math.prod(leaf.shape[:-1])), valid,
+        _known(tables, wide, values), valid,
         tables.adapter_a, tables.adapter_b, fixed_scores, norm_eps=norm_eps, scaled=scaled,
-        shifted_partial=shifted_partial, use_shifted=use_shifted, active_rows=active_rows,
+        shifted_partial=shifted_partial, use_shifted=use_shifted,
         axes=residual_axes(leaf), interpret=interpret)
 
 
@@ -1246,7 +1236,7 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed, normed = mixed_sources.portable_departure(
         values, starts, at_over, tables.queries, bias=tables.bias,
-        known=_known(tables, wide, math.prod(values[0].shape[:-1])), valid=valid, norm_eps=norm_eps,
+        known=_known(tables, wide, values), valid=valid, norm_eps=norm_eps,
         scaled=scaled, stream=adapted, normalize_stream=adapted, fixed_scores=fixed_scores,
         stream_dtype=values[0].dtype)
     if normed is not None:
@@ -1273,22 +1263,25 @@ def _adapted_low(normed, at, tables: ReadTables, source) -> jax.Array:
 
 
 @overload
-def _known(tables: ReadTables[jax.Array], wide, tokens: int) -> jax.Array | None: ...
+def _known(tables: ReadTables[jax.Array], wide, values) -> jax.Array | None: ...
 
 
 @overload
-def _known(tables: ReadTables[jax.Array | Replicas], wide, tokens: int) -> jax.Array | Replicas | None: ...
+def _known(tables: ReadTables[jax.Array | Replicas], wide, values) -> jax.Array | Replicas | None: ...
 
 
-def _known(tables: ReadTables, wide, tokens: int) -> jax.Array | Replicas | None:
-    """Each row's identity query against each source's key, `[rows, n]` (the rows of each of `tokens` tokens
-    weighing them), where the read holds identity queries; None, none. Of tables held as one copy a device
+def _known(tables: ReadTables, wide, values) -> jax.Array | Replicas | None:
+    """Each row's identity query against each source's key, `[rows, n]`, where the read holds identity
+    queries; None, none. Its product sized by the tokens each device's read of `values` holds
+    (`mixed_sources.shard_rows`), whose rows weigh it. Of tables held as one copy a device
     (`sharding.Replicas`), each copy's beside the whole tables' (`sharding.over_replicas`)."""
+    from .kernels import mixed_sources
     from .kernels.xla_products import small_product
 
     if tables.identities is None:
         return None
     assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
+    tokens = mixed_sources.shard_rows(values, residual_axes(_leaf(values[0])))
     return over_replicas(lambda identities, keys: small_product(
         '...d,nd->...n', identities.astype(wide), keys.astype(wide), tokens=tokens), tables.identities,
         tables.keys)

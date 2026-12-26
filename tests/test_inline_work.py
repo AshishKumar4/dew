@@ -243,7 +243,7 @@ def test_a_copy_through_the_launch_context_moves_its_shared_tile_once():
 
 
 def test_a_tickets_elected_and_last_lanes_move_their_words_alone():
-    """A ticket's PTX (`across.arrived`'s) guards its atomic by the lane it elects itself (`setp` on an
+    """An atomic ticket's PTX guards its atomic by the lane it elects itself (`setp` on an
     operand whose lanes are known: the first thread) and its reset by the last arriver among it: the atomic
     moves one lane's word, the reset at most that lane's, where a block's own predicate once refused it; its
     two setps and its selp issue on the warpgroup's every lane."""

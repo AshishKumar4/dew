@@ -19,7 +19,7 @@ WHOLE = slice(None)
 
 GROUPS = 'groups'
 """A side operand's axis of one value a group (`dew.nn.kernels.gemm`'s, row 3963): a launch reads the operand
-at its tile's group (`at_group`), the axis indexed away (`held`), and hands its hook the value at each of the
+at its tile's group, the axis indexed away (`held`), and hands its hook the value at each of the
 tile's rows (`by_rows`), as the portable program reads it repeated at each row."""
 
 
@@ -28,8 +28,8 @@ RUNS = 'runs'
 row 16710): `[rows, runs, columns]`, its columns the narrowed output's, each run's laid as its own matrix's.
 A launch interleaving the runs' matrices a column run at a time (`templates.gemm.wide.interleaved`) reads it a
 run at a time: its runs flattened `[rows, runs * columns]`, each run a side of the launch along its own
-column axis (`run_axis`), its tile `[rows, columns / runs]` of the accumulator's columns at the run's own
-(`run_origins`), its hook taking each run's tile in their order where the operand's was; XLA's program reads
+column axis (`run_axis`), its tile `[rows, columns / runs]` of the accumulator's columns at the run's own,
+its hook taking each run's tile in their order where the operand's was; XLA's program reads
 each run's slice (`templates.gemm.sides.rows`): a hyper-connection's streams read beside the product whose
 columns gate them, none copied out of the streams' layout."""
 
@@ -66,11 +66,6 @@ def whole_extents(axes: Sequence[str]) -> dict:
     return {axis: extent for axis in axes if (extent := whole_of(axis)) is not None}
 
 
-def whole_origins(axes: Sequence[str]) -> dict:
-    """Where a launch's copy of a side on `axes` reads along each `whole_axis`: all of it."""
-    return dict.fromkeys(whole_extents(axes), WHOLE)
-
-
 def is_whole(axis) -> bool:
     """Whether `axis` is a side's `WHOLE_AXIS`, as a call or a launch names it."""
     return axis == WHOLE_AXIS or whole_of(axis) is not None
@@ -92,11 +87,6 @@ def entries(value, axes: Sequence[str]):
     # placed as they were), each entry then its own slice.
     whole = whole_along(value, at)
     return tuple(jax.lax.index_in_dim(whole, index, at, keepdims=False) for index in range(value.shape[at]))
-
-
-def entry_axes(axes: Sequence[str]) -> tuple[str, ...]:
-    """The axes of each of a side's `entries`: its own but its `WHOLE_AXIS`."""
-    return tuple(axis for axis in axes if not is_whole(axis))
 
 
 def run_axis(run: int, runs: int) -> str:
@@ -140,11 +130,6 @@ def runs_in(axes: Sequence[str]) -> int:
     return next((found[1] for found in map(run_of, axes) if found is not None), 1)
 
 
-def run_index(axes: Sequence[str]) -> int:
-    """The run a side on `axes` reads (`run_axis`), 0 for a side of no runs."""
-    return next((found[0] for found in map(run_of, axes) if found is not None), 0)
-
-
 def run_columns(by_axis: Mapping, axes: Sequence[str]) -> dict:
     """`by_axis` as a side on `axes` reads it: its 'columns' entry (an extent, a slice or a `pl.ds`) a
     `runs_in`-th of the accumulator's, the narrowed output's columns a run's tile holds (`RUNS`)."""
@@ -166,18 +151,6 @@ def run_columns(by_axis: Mapping, axes: Sequence[str]) -> dict:
     else:
         narrowed = columns // runs
     return {**by_axis, 'columns': narrowed}
-
-
-def run_origins(origins: Mapping, axes: Sequence[str], shape: Sequence[int]) -> dict:
-    """A launch's `origins` of a side on `axes` of `shape` as its copy reads its run (`run_axis`): along the
-    run's axis, the narrowed output's columns (`run_columns`) past the run's first, its operand's flattened
-    columns a `runs`-th each; any other side's as given."""
-    found = next(((at, run) for at, axis in enumerate(axes) if (run := run_of(axis)) is not None), None)
-    if found is None:
-        return dict(origins)
-    at, (run, runs) = found
-    columns = run_columns(origins, axes)['columns']
-    return {**origins, axes[at]: pl.ds(run * (shape[at] // runs) + columns.start, columns.size)}
 
 
 def named[T](axes: Sequence[str], by_axis: Mapping[str, T]) -> tuple[T, ...]:
@@ -225,13 +198,6 @@ def held(axes: Sequence[str]) -> tuple[str, ...]:
     group's; a run's axis (`run_axis`) its tile's columns, a `runs`-th of the accumulator's
     (`run_columns`)."""
     return tuple('columns' if run_of(axis) is not None else axis for axis in axes if axis != GROUPS)
-
-
-def at_group(axes: Sequence[str], shape: Sequence[int], group) -> dict:
-    """The origin along `GROUPS` a launch reads a side operand of `shape` at, none where `axes` name no
-    groups: its tile's `group` modulo the operand's groups, as a stacked layer's call numbers its groups
-    past the layers before it (`dew.nn.kernels.gemm._grouped`)."""
-    return {GROUPS: group % shape[axes.index(GROUPS)]} if GROUPS in axes else {}
 
 
 def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows: int) -> jax.Array:

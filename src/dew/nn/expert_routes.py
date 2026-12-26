@@ -241,9 +241,8 @@ def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, 
     (`routed.ROUTED`), from the `initial` term where given."""
     table = inverse.reshape(weights.shape)
     init = next(iter(initial), None)
-    chosen = routed_kernel(projected, table, weights, initial=init)
-    if chosen in ('rime', 'pallas'):
-        return gather_sum(projected, table, weights, name="combined_routes", initial=init, kernel=chosen)
+    if routed_kernel(projected, table, weights, initial=init) == 'rime':
+        return gather_sum(projected, table, weights, initial=init)
     return _combined_meaning(projected, weights, order, inverse, *initial)
 
 
@@ -262,10 +261,8 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
                 projected.dtype)
         if index == 1:
             table = inverse.reshape(rows, top_k)
-            chosen = routed_kernel(projected, table, against=cotangent, output=weights.dtype)
-            if chosen in ('rime', 'pallas'):
-                return gather_dot(projected, table, cotangent, dtype=weights.dtype, name="combined_weights",
-                                  kernel=chosen)
+            if routed_kernel(projected, table, against=cotangent, output=weights.dtype) == 'rime':
+                return gather_dot(projected, table, cotangent, dtype=weights.dtype)
             slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
             return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
         if index == 4:

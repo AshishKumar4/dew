@@ -366,13 +366,6 @@ class _Calibration:
         self._policies[key] = policy
         return policy
 
-    def calibrator_for(
-        self, sku: str, family: str, *, features: tuple[float, ...] | None = None
-    ) -> tuple[cost.ResidualCalibrator, bool] | None:
-        """`(calibrator, use_features)` for `(sku, family)` at candidate `features`."""
-        policy = self._policy_for(sku, family)
-        return None if policy is None else policy.resolve(features)
-
     def measured(self, rows: Sequence[_CalibrationRow]) -> None:
         """`rows` measured here, the next local fit's."""
         if rows:
