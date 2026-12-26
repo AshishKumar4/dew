@@ -113,7 +113,7 @@ from .expert_routes import (
 from .expert_shares import bank_shares, gated_shares, on_shares, own_bias, summed_shares
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
-from .kept_slices import BankProjection, BankReads, Kept, beside_kept
+from .kept_slices import BankProjection, BankReads, Kept, bank_variants, beside_kept
 from .kernels import formats, gemm, generation, projections, xla_products
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, WEIGHT_SUM_EPSILON, RouterCase, RouterForm, routed
@@ -2300,9 +2300,9 @@ class SparseMLP(nn.Module):
         return True
 
     def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
-        # The router's counts of its slots where it counts them, the experts' group sizes (row 14176).
-        weights, indices, sizes = self.gate.counted(x, tokens, media, routes, blocks,
-                                                    counting=self.capacity_factor is None)
+        # Capacity drops change the slots, and adapter sets group them by (expert, adapter).
+        count = self.capacity_factor is None and bank_variants(self.experts._projections()) is None
+        weights, indices, sizes = self.gate.counted(x, tokens, media, routes, blocks, counting=count)
         shared = None
         if self.shared is not None:
             shared = self.shared_experts(x)
