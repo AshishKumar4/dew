@@ -4,6 +4,7 @@ calls it refuses, its verdict files) Rime's own suite holds (`AshishKumar4/rime`
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import sys
 
@@ -16,6 +17,7 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
 from dew import algebra
+from dew._cache import ALGEBRA
 from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
 from dew.algebra import derive, engine, extract, linear_scan, rules, stored
@@ -77,28 +79,28 @@ def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path):
         assert (directory / notes).read_text() == "user file"
 
 
-def _extraction(region, target, admitted, *, schedule="fused"):
-    """One typed job, including its price tables and root contracts, under each solver being compared."""
+def _job(region, target, admitted, *, schedule="fused"):
+    """Extract and price exactly the same typed nodes, literals and root contracts."""
     builder = TypedJobBuilder()
     _, roots = pricing.emit_bundle(builder, region)
     literals, expected = cost.region_contract(region, roots=roots)
-    return functools.partial(
-        _rime.native_algebra_saturate_and_extract, *builder.build(), region.equations, region.depth,
-        admitted, target, schedule, *cost.region_payload(region, target), root_name="main",
-        literals=literals, expected_roots=expected)
+    nodes = builder.build()
+    prices = (target, schedule, *cost.region_payload(region, target))
+    contract = {"root_name": "main", "literals": literals, "expected_roots": expected}
+    solve = functools.partial(_rime.native_algebra_saturate_and_extract, *nodes, region.equations,
+                              region.depth, admitted, *prices, **contract)
+    price = functools.partial(_rime.native_algebra_price_traced_region, *nodes, *prices, **contract)
+    return solve, price
 
 
-def _exact_sum(*options):
-    from dew._cache import ALGEBRA
+def _exact_sum():
     from dew.telemetry import derivations
 
     value = ShapedArray((16,), jnp.float32)
     closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(value, value, value, value)
-    solve = _extraction(terms.region(closed), setting.target("sm90"), ["identities"])
-    writable, shipped = extract.verdict_cache_dirs()
+    solve, _ = _job(terms.region(closed), setting.target("sm90"), ["identities"])
     with derivations.scope():
-        raw = solve(exact=True, exact_step_budget=0, oracle_options=[*ALGEBRA.value.oracle, *options],
-                    verdict_writable_dir=writable, verdict_fallback_dirs=shipped)
+        raw = solve(exact=True, exact_step_budget=0, **extract.oracle_inputs())
         form, levels, *_ = extract.resolve_native_outcome(raw)
         return [repr(form), float(levels[0]["valued"]), derivations.verdicts()]
 
@@ -119,7 +121,9 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     assert records and cold == {"solved": len(records)}
     replay = [form, price, {"held": len(records)}]
     assert in_process(2) == replay
-    assert _exact_sum(("time_limit", 1e6)) == [form, price, cold]
+    limited = (*ALGEBRA.value.oracle, ("time_limit", 1e6))
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=limited)):
+        assert _exact_sum() == [form, price, cold]
 
     with monkeypatch.context() as other:
         other.setenv("DEW_DERIVED_DIR", str(tmp_path / "elsewhere"))
@@ -143,16 +147,14 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B,
     and in-process HiGHS MILP (`exact_step_budget=0`)."""
     def shared_expr(a, b, c):
-        # Shared subexpression `(a * c) + (b * c)` with a second consumer reusing `(a * c)`
-        # creates a genuine shared-DAG tradeoff under `linear` distributivity.
+        # Factoring c into one product would lose the other output's reuse of a * c.
         prod_ac = a * c
         return prod_ac + (b * c), prod_ac + c
 
-    closed = jax.make_jaxpr(shared_expr)(
-        *(jax.ShapeDtypeStruct((32, 32), jnp.float32) for _ in range(3))
-    )
+    value = ShapedArray((32, 32), jnp.float32)
+    closed = jax.make_jaxpr(shared_expr)(value, value, value)
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
-    solve = _extraction(region, setting.target("sm90"), ["identities", "linear"])
+    solve, _ = _job(region, setting.target("sm90"), ["identities", "linear"])
     unchecked = solve(exact=False, checked=False, exact_step_budget=50_000)
     assert unchecked["certified_global"] is False and unchecked["solver_within_tol"] is False
     greedy = solve(exact=False, checked=True, exact_step_budget=50_000)
@@ -163,11 +165,11 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert milp["verdict_telemetry"]["solved"] >= 1
     assert checked_milp["verdict_telemetry"]["solved"] >= 1
 
-    node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_native_outcome(bnb)
-    node_milp, levels_milp, work_milp, _, _ = extract.resolve_native_outcome(milp)
-    node_chk, _, work_chk, _, _ = extract.resolve_native_outcome(checked_milp)
+    node_bnb, levels_bnb, work_bnb, *_ = extract.resolve_native_outcome(bnb)
+    node_milp, levels_milp, work_milp, *_ = extract.resolve_native_outcome(milp)
+    node_chk, _, work_chk, *_ = extract.resolve_native_outcome(checked_milp)
     assert node_bnb is not None and node_milp is not None and node_chk is not None
-    assert float(levels_bnb[0]["valued"]) == float(levels_milp[0]["valued"])
+    assert levels_bnb[0]["valued"] == levels_milp[0]["valued"]
     assert work_bnb == work_milp
     assert work_chk == greedy["total_work"]
 
@@ -176,23 +178,16 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
     """Native product work (incl. 1-byte/4-bit dtypes), sums planning, runtime rules, and scan schedule."""
     target_h100 = setting.target("sm90")
     target_a100 = setting.target("sm80")
-    pw_f32 = op_work.product_work(64, 128, 64, on=target_h100)
-    assert pw_f32.operations == 64 * 128 * 64
-    pw_bf16 = op_work.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
-    assert pw_bf16.flops > 0.0
-    pw_int4 = op_work.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100)
-    assert pw_int4.kept_bytes == 2.0
+    assert op_work.product_work(64, 128, 64, on=target_h100).operations == 64 * 128 * 64
+    assert op_work.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100).flops > 0.0
+    assert op_work.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100).kept_bytes == 2.0
     pw_e8m0 = _rime.algebra_product_work(
         1, 1, 1, 1, "float8_e8m0fnu", [], asks_default=True, dot_arith=None, target=target_h100
     )
     assert pw_e8m0.kept_bytes == 2.0
     planned = pricing.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
-    assert (
-        planned.extent == (16, 32, 8)
-        and planned.axes == (1,)
-        and planned.spreads == ((0, 1), (1, 2))
-        and planned.laid is None
-    )
+    assert planned.extent == (16, 32, 8) and planned.axes == (1,)
+    assert planned.spreads == ((0, 1), (1, 2)) and planned.laid is None
     # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
     # and stays untouched when omitted.
     def double_neg(x):
@@ -211,7 +206,7 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule(monkeypatch):
         rules.register(runtime_rs)
         _, runtime = engine.split_native_rulesets(rules.admitted(accurate=True))
     closed = jax.make_jaxpr(double_neg)(ShapedArray((16,), jnp.float32))
-    solve = _extraction(terms.region(closed), target_h100, [])
+    solve, _ = _job(terms.region(closed), target_h100, [])
     without_rt, with_rt = solve(), solve(extra_rulesets=runtime)
     assert decode_checked_dag(without_rt["dag"]) != Term.bundle((Term.leaf(0),))
     assert decode_checked_dag(with_rt["dag"]) == Term.bundle((Term.leaf(0),))
@@ -252,7 +247,7 @@ def _extract_through_pipe(path):
     from concurrent.futures import ThreadPoolExecutor
 
     admitted = [rs.name for rs in rules.admitted(accurate=False)]
-    solve = _extraction(_rms_region(), setting.target("sm90"), admitted, schedule="carry")
+    solve, _ = _job(_rms_region(), setting.target("sm90"), admitted, schedule="carry")
     os.mkfifo(path)
     with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader:
         os.set_blocking(reader.fileno(), True)
@@ -282,7 +277,7 @@ def test_proofs_nan_guard_norm_track_and_primitive_identity():
     def proof(fn, shape=(2,), dtype=jnp.float32):
         graph = jax.make_jaxpr(fn)(ShapedArray(shape, dtype)).jaxpr
         _, facts = terms.proven(graph, deep=True)
-        return facts.get(graph.outvars[0])
+        return facts[graph.outvars[0]]
 
     def guarded(op):
         def select(x):
@@ -324,10 +319,16 @@ def test_proofs_nan_guard_norm_track_and_primitive_identity():
     foreign.def_abstract_eval(lambda x: ShapedArray(x.shape, x.dtype))
 
     def sliced(x):
-        return foreign.bind(jnp.tanh(x))
+        value = foreign.bind(jnp.tanh(x))
+        return value, -value
 
-    assert np.isnan(np.asarray(sliced(jnp.asarray([-1., 4.], jnp.float32)))[0])
-    assert proof(sliced) is None
+    x = jnp.asarray([-1., 4.], jnp.float32)
+    assert all(np.isnan(np.asarray(value)[0]) for value in sliced(x))
+    graph = jax.make_jaxpr(sliced)(x).jaxpr
+    _, facts = terms.proven(graph, deep=True)
+    opaque, negated = graph.outvars
+    assert opaque not in facts
+    assert not facts[negated].number and not facts[negated].finite
     real = proof(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)), (4,))
     assert real.finite and real.number
 
@@ -340,8 +341,7 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     reduce = dew.jit(lambda x: jnp.sum(x.astype(jnp.float32), axis=-1))
     for dtype in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
         out = reduce(jnp.ones((4, 8), dtype=dtype))
-        assert out.dtype == jnp.float32
-        np.testing.assert_array_equal(out, np.full((4,), 8.0, dtype=np.float32))
+        np.testing.assert_array_equal(out, np.full((4,), 8.0, dtype=np.float32), strict=True)
 
     def priced(fn, *avals):
         target = setting.target("sm90")
@@ -410,11 +410,10 @@ def _assert_native_scan(target) -> None:
     tok_res = _rime.native_algebra_derive_scan_token(
         coupled=False, nodes=tn, seeds=ts, roots=tr, chain_depth=4, root_names=["update", "readout"],
     )
-    assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
-    assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
-    assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
+    update, readout = tok_res["dags"]
+    for dag in (update, readout):
+        assert dag is not None and isinstance(decode_checked_dag(dag), Affine)
 
-    # Scan chunk derivation.
     extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
     chunk_loop = Chunk.plain(Chunk.token("U"))
     chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
@@ -433,16 +432,11 @@ def _assert_native_scan(target) -> None:
     assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
     assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
 
-    # Unified lossless dtype containment matches Rust `DtypeInfo::lossless_in` (incl. FP8/FP6/complex).
     lossless_cases = (
-        (jnp.bfloat16, jnp.float32, True),
-        (jnp.float16, jnp.bfloat16, False),
-        (jnp.float6_e2m3fn, jnp.float32, True),
-        (jnp.float6_e3m2fn, jnp.float16, True),
-        (jnp.float32, jnp.complex64, True),
-        (jnp.complex64, jnp.float32, False),
-        (jnp.int16, jnp.float32, False),
-        (jnp.int32, jnp.int32, True),
+        (jnp.bfloat16, jnp.float32, True), (jnp.float16, jnp.bfloat16, False),
+        (jnp.float6_e2m3fn, jnp.float32, True), (jnp.float6_e3m2fn, jnp.float16, True),
+        (jnp.float32, jnp.complex64, True), (jnp.complex64, jnp.float32, False),
+        (jnp.int16, jnp.float32, False), (jnp.int32, jnp.int32, True),
     )
     for src_dt, dst_dt, expected in lossless_cases:
         assert dtype_lossless_in(src_dt, dst_dt) is expected
@@ -462,13 +456,14 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
         _rms_region(),
     )
     for region in regions:
-        out = _extraction(region, target, admitted)(
-            compute_before=True, also_extract_stable=True, per_root_variants=4)
+        solve, price = _job(region, target, admitted)
+        out = solve(compute_before=True, also_extract_stable=True, per_root_variants=4)
         assert decode_checked_dag(out["dag"]) is not None
         assert out["before_cost"] is not None
-        assert 0 < out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"]
+        before = out["before_cost"][0]["valued"]
+        assert 0 < out["total_cost"][0]["valued"] <= before
         assert len(out["per_root_variants"]) == len(region.roots())
-        assert pricing.price_fused_unsaturated(region, target).value == out["before_cost"][0]["valued"]
+        assert price()["cost"][0]["valued"] == before == pricing.price_fused_unsaturated(region, target).value
 
     # Distributivity joins the first two roots and keeps the third distinct.
     value = ShapedArray((16, 32), jnp.float32)

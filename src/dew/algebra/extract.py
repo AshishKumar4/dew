@@ -5,15 +5,13 @@ DAG extractor, branch-and-bound exact extractor, in-process HiGHS MILP solver, a
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Protocol, Self
+from typing import TYPE_CHECKING, TypedDict
 
 import rime as _rime
 
 from dew._cache import ALGEBRA
 from dew._rime import algebra as _rime_algebra
 from dew._rime.algebra import ArenaValue, Chunk
-from dew._rime.cost import Level
 from dew._rime.facts import Work
 from dew.algebra import stored
 from dew.telemetry import derivations
@@ -21,38 +19,11 @@ from dew.telemetry import derivations
 if TYPE_CHECKING:
     from rime._rime import CostLevelDict, NativeExtractedRegionDict, NativeScanChunkDict, VerdictTelemetryDict
 
-type CostLevelPayload = CostLevelDict
-
-
-class Linear(Protocol):
-    """A price extraction composes from its nodes' and compares level by level, in order (`levels`)."""
-
-    def __lt__(self, other: Self) -> bool: ...
-    def __le__(self, other: Self) -> bool: ...
-    def __gt__(self, other: Self) -> bool: ...
-    def __ge__(self, other: Self) -> bool: ...
-    def __add__(self, other: Self) -> Self: ...
-    def levels(self) -> tuple[Level, ...]: ...
-
-
-Dearer = _rime.GreedyDearerError
-"""A greedy extraction priced above the exact optimum where the oracle holds it to it."""
-
-
-def valued(level: Level) -> float:
-    """A composed price's `level` as one value: the larger of its pieces and its peak, plus its additions."""
-    return max([*level.summed, level.peak]) + level.added
-
-
-FEASIBLE = 1e-6
-"""The relative slack a solved level's bound keeps for the next: above HiGHS's primal feasibility tolerance
-(1e-7), below any price difference a level resolves (a millionth of its unit)."""
-
 
 def oracle() -> tuple:
     """What a verdict of the oracle is a function of beside its program and Rime's code: HiGHS's version,
     the options the solves set (`Passes.oracle`) and HiGHS's effective defaults for the rest,
-    the slack a level keeps (`FEASIBLE`), and Rime's checker version."""
+    the slack a level keeps (Rime's `FEASIBLE_SLACK`), and Rime's checker version."""
     return _oracle(ALGEBRA.value.oracle)
 
 
@@ -64,47 +35,46 @@ def solver(*, exact: bool) -> tuple | None:
 
 @functools.cache
 def _oracle(options: tuple[tuple[str, float | bool], ...]) -> tuple:
-    identity = _rime.native_algebra_oracle_identity(list(options))
+    identity = _rime.native_algebra_oracle_identity(options)
     if identity is None:
         raise RuntimeError("Rime was built without an in-process MILP oracle")
     return identity
 
 
-def verdict_cache_dirs() -> tuple[str | None, list[str]]:
-    """Returns `(writable_root, fallback_roots)` configured derivation store roots for Rust's
-    root-anchored BLAKE3 `RIMEMLP1` verdict cache (which opens/creates `verdicts/` handle-relative).
-
-    Never writes into the read-only shipped/`DEW_DERIVATIONS` store when both resolve to one directory.
-    """
-    cache_root = stored.directory()
-    shipped_root = stored.shipped()
-    if stored._one_directory(cache_root, shipped_root):
-        return None, [shipped_root]
-    return cache_root, [shipped_root]
+class OracleInputs(TypedDict):
+    oracle_options: tuple[tuple[str, float | bool], ...]
+    verdict_writable_dir: str | None
+    verdict_fallback_dirs: tuple[str, ...]
 
 
-def record_verdict_telemetry(telemetry: VerdictTelemetryDict | Mapping[str, int] | None) -> None:
-    """Replays Rust's per-outcome MILP verdict counters into `derivations.record_verdict`."""
-    if not telemetry:
-        return
+def oracle_inputs() -> OracleInputs:
+    """All runtime solves use the run's options and stores. A cache naming the shipped store is read-only."""
+    cache, shipped = stored.directory(), stored.shipped()
+    return OracleInputs(oracle_options=ALGEBRA.value.oracle,
+                        verdict_writable_dir=None if stored._one_directory(cache, shipped) else cache,
+                        verdict_fallback_dirs=(shipped,))
+
+
+def record_verdict_telemetry(telemetry: VerdictTelemetryDict) -> None:
+    """Record the native solver's outcomes with this derivation."""
     outcomes: tuple[derivations.VerdictOutcome, ...] = (
         "held", "solved", "refused", "unkeyable", "write_failed")
     for kind in outcomes:
-        for _ in range(int(telemetry.get(kind, 0))):
+        for _ in range(telemetry[kind]):
             derivations.record_verdict(kind)
 
 
 def resolve_native_outcome(
     outcome: NativeExtractedRegionDict,
-) -> tuple[ArenaValue, list[CostLevelPayload], Work, Work, float]:
+) -> tuple[ArenaValue, list[CostLevelDict], Work, Work, float]:
     """Resolves a `NativeExtractedRegionDict` into `(node, levels, main_work, seq_work, extra)`."""
     record_verdict_telemetry(outcome["verdict_telemetry"])
     return (
         _rime_algebra.decode_checked_dag(outcome["dag"]),
-        list(outcome["total_cost"]),
+        outcome["total_cost"],
         outcome["total_work"],
         outcome["total_seq_work"],
-        float(outcome["total_extra"]),
+        outcome["total_extra"],
     )
 
 
