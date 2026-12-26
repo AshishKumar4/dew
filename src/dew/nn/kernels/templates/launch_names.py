@@ -242,7 +242,8 @@ def launch_digest() -> str | None:
     if pending.digest is None:
         digest = _digest(pending.signature)
         launch = Launch(pending.identity, pending.op, pending.config, pending.padded(),
-                        context=pending.context, provenance=pending.provenance, shared=pending.shared_identity)
+                        context=pending.context, provenance=pending.provenance,
+                        shared=pending.shared_identity)
         with _GUARD:
             _LAUNCHES.setdefault(digest, launch)
         pending.digest = digest
