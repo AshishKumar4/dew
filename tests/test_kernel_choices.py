@@ -457,7 +457,7 @@ def test_call_scoped_xla_choice_survives_direct_jit_ad_vmap_and_skips_rime_pjrt(
                                  sharding=NamedSharding(exp_mesh, PartitionSpec("data", None)))
     w_exp = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16,
                                  sharding=NamedSharding(exp_mesh, PartitionSpec()))
-    with compiling_for("sm103", exp_mesh):
+    with generation.assumed("sm103"), jax.set_mesh(exp_mesh):
         exp_compiled = jax.jit(inner_xla_only).lower(x_exp, w_exp).compile()
     (exp_mod,) = hlo.compiled_modules(exp_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(exp_mod))
