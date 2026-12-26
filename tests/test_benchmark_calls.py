@@ -258,6 +258,40 @@ def test_device_time_reads_a_calls_kernels_and_hands_cupti_to_a_profiler_however
     assert found == dict.fromkeys(outcomes, True), found
 
 
+def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatch):
+    from jax.experimental.mosaic.gpu import profiler
+
+    from dew.telemetry.benchmark import UNGRAPHED_FLAG, CuptiHeld, NoKernels, device_time
+
+    class Subscriber:
+        attached = False
+
+        def __init__(self, *, finalize=True):
+            self.finalize = finalize
+
+        def measure(self, fn, *, aggregate):
+            def read():
+                if Subscriber.attached:
+                    raise profiler.CuptiHeldError()
+                Subscriber.attached = not self.finalize
+                return fn(), None
+            return read
+
+        @staticmethod
+        def finalize_process():
+            Subscriber.attached = False
+
+    monkeypatch.setattr(profiler, "Cupti", Subscriber)
+    monkeypatch.setenv("XLA_FLAGS", UNGRAPHED_FLAG)
+    with pytest.raises(NoKernels), device_time() as timing:
+        timing.seconds(lambda: None)
+    assert not Subscriber.attached
+    Subscriber.attached = True
+    with pytest.raises(CuptiHeld), device_time() as timing:
+        timing.seconds(lambda: None)
+    assert Subscriber.attached
+
+
 @pytest.mark.compiles_at_run(reason=AT_RUN)
 def test_a_timing_runs_a_call_without_the_command_buffers_its_process_runs(monkeypatch):
     """In a process whose XLA runs command buffers, which CUPTI does not read whole (a conditional node's
