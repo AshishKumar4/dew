@@ -230,10 +230,13 @@ def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
             if decoded or (spills and binary.spills) else binary for binary, elf in entries]
 
 
-def carried(executable, decoded: bool = False, spills: bool = False) -> list[Binary]:
+def carried(executable, name: str, *, spills: bool = False) -> list[Binary]:
     """`binaries`' reading of an executable jaxlib compiled (a kernel's compiled alone,
     `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
-    return decoded_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
+    entries = carried_entries(executable.carried_thunks(), named=(name,))
+    if not any(binary.traced == name for binary, _ in entries):
+        raise ValueError(f"no binary of standalone kernel {name}")
+    return decoded_entries(entries, decoded=False, spills=spills)
 
 
 def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:

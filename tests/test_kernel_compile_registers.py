@@ -186,17 +186,21 @@ def test_a_blackwell_kernels_tensor_memory_past_a_block_is_recorded_as_its_typed
 
 
 @lowers("sm80")
-def test_a_program_keeps_both_uniquified_triton_cubins():
-    """Distinct Triton shapes with the same tagged name must retain both cubins."""
+@pytest.mark.parametrize("tag", ["0123456789", None])
+def test_a_program_keeps_both_uniquified_triton_cubins(tag):
+    """Distinct Triton shapes with the same name must retain both cubins, tagged or plain."""
+    name = kernel_names.launch_name("probe", tag)
     shapes = tuple(jax.ShapeDtypeStruct((n,), jnp.float32) for n in (128, 256))
 
     def program(*xs):
-        return tuple(kc.triton_kernel(lambda row: row + 1.0, x, "probe__l0123456789")(x) for x in xs)
+        return tuple(kc.triton_kernel(lambda row: row + 1.0, x, name)(x) for x in xs)
 
     lowered = kc.lowered_for(program, shapes, "sm80")
-    binaries = assembled.binaries(lowered.compile(), decoded=True)
+    binaries = assembled.binaries(lowered.compile(), decoded=True, named=(name,))
+    record, = kc.compile_kernels([KernelCase("paired", lambda: (program, shapes))], "sm80")
+    assert set(record["resources"]) == {name, f"{name}__1"}
     assert len(binaries) == 2 and {b.index for b in binaries} == {None, "1"}
-    assert {(b.kernel, b.launch) for b in binaries} == {("probe", "0123456789")}
+    assert {(b.kernel, b.launch) for b in binaries} == {("probe", tag)}
     assert not kc.resource_failures(binaries, kc.gpu_target("sm80").shared_limit)
     certified, _, _ = report._assembled_launch(lowered, kc.compile_only_gpus("sm80")[0])
     assert {binary.index for _, binary in certified.values()} == {None, "1"}

@@ -404,7 +404,7 @@ def _lowered_verdict_key(calls) -> str | None:
                          for call in calls if call.kind == "triton")
         if (assembling := assemblers.triton()) is None:
             return None
-        return "indexed standalone", assembling, _verdict_fields(), kernels
+        return "triton entries", assembling, _verdict_fields(), kernels
 
     return verdict_store.sealed_key(stated)
 
@@ -541,12 +541,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
 
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | None, bool]:
-    """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
-    standalone trace share the same IR key even when their enclosing programs differ."""
+    """Key and require the same live inventory across all branches. XLA can erase zero-trip loops."""
     from dew.nn.kernels import verdict_store
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import reached_calls
 
-    calls = kernel_calls(lowered, unrun=True)
+    calls = reached_calls(lowered)
     key = _lowered_verdict_key(calls)
     if key is not None and (verdict := verdict_store.stored_verdict(verdict_target(device), key)) is not None:
         return verdict, key, True
@@ -634,9 +633,12 @@ def _launch_binaries(lowered: jax.stages.Lowered, triton: set[str]) -> dict[str,
         for name in sorted(triton):
             _add_entry(entries, _blocked(name, asked, "triton"))
         return entries
-    for binary in decoded_entries(carried_entries(thunks), decoded=False, spills=True):
+    emitted = carried_entries(thunks, named=triton)
+    for binary in decoded_entries(emitted, decoded=False, spills=True):
         if binary.kind == "triton" and binary.traced in triton:
             _add_entry(entries, binary)
+    if missing := triton - {binary.traced for _, binary in entries.values()}:
+        raise Uninspected(f"no executable binary for {sorted(missing)}")
     return entries
 
 
@@ -916,10 +918,11 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
                       read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None) -> list["Binary"]:
     """The kernels of `executable`, `lowered` compiled, its assembler refuses (`Binary.refused`), read by
     `read` (`binaries` where None), where it runs a template's (`reads_binaries`)."""
-    if not compiling.reads_binaries(lowered):
+    named = compiling.triton_names(lowered)
+    if not named:
         return []
     try:
-        read_binaries = binaries(executable, spills=True) if read is None else read(executable)
+        read_binaries = binaries(executable, spills=True, named=named) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
     return [found for found in read_binaries if found.refused]

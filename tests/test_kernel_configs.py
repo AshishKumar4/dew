@@ -401,7 +401,10 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
     compiled = kernel_calls(lowered, unrun=True)
     weighted = kernel_launches(lowered, unrun=True)
     assert compiled == [call for call, _ in weighted]
-    assert {call.name for call in reached_calls(lowered)} == {"doubled", "decremented"}
+    live = {call.name for call in reached_calls(lowered)}
+    assert live == {"doubled", "decremented"}
+    entries, _, _ = report._assembled_launch(lowered, generation.compile_only_gpus("sm90")[0])
+    assert live <= {binary.traced for _, binary in entries.values()}
     assert {call.name: count for call, count in weighted} == {
         "unrun_kernel": 0, "doubled": 0, "decremented": 3}
     with _watchdog_lines(2) as named:
