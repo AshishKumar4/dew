@@ -227,17 +227,17 @@ def launched_alike(every: list[hlo.Instruction], steps: int) -> list[str] | None
 
 @pytest.mark.parametrize("admitting", [False, True], ids=["drawing", "admitting"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
-@pytest.mark.parametrize("scan", ["plain", "scanned"])
-def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders_alone(
+@pytest.mark.parametrize("scan", ["plain", None])
+def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoder_as_it_loads(
         target, admitting, scan):
     """A server over weights loaded on the host, of more rows than XLA's product takes (16), its step compiled
-    for a GPU, its layers apart or scanned: nothing in it writes a matrix of its weights, which each kernel
-    reads where it lies. Scanned, every such step, and every one that admits a prompt, copied each of them out
-    of its stack first, for the Rime kernels that read them there (row 19991). A step of fewer rows on an H100
-    still turns two a layer (row 20007). Nor does its loop launch what every layer works out alike: one that
-    admits worked out each row's furthest key in every layer. A looped decoder's
-    layers, which each pass of its block scans, are stacked once, as it loads, and its prediction depths,
-    which none does, lie apart."""
+    for a GPU, its layers scanned, as they are by default, or apart: nothing in it writes a matrix of its
+    weights, which each kernel reads where it lies. Scanned, every such step, and every one that admits a
+    prompt, copied each of them out of its stack first, for the Rime kernels that read them there (row 19991).
+    A step of fewer rows on an H100 still turns two a layer (row 20007). Nor does its loop launch what every
+    layer works out alike: one that admits worked out each row's furthest key in every layer. A looped
+    decoder's layers, which each pass of its block scans, and its prediction depths are stacked once, as it
+    loads."""
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.kernels import generation
 
@@ -246,13 +246,13 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
     looped = decoder.clone(loop=Loop(steps=2), num_nextn_predict_layers=2)
     held = TextGeneration(looped, jax.device_get(initialized(looped, jnp.ones((1, 4), jnp.int32))),
                           sampling=GREEDY).placed
-    assert "stages" in held["params"] and not stacks_depths(held, 2)
-    with generation.chosen(layer_scan=scan):
+    assert "stages" in held["params"] and stacks_depths(held, 2)
+    with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
         server = Server.from_task(TextGeneration(decoder, loaded, sampling=GREEDY), slots=32, capacity=1024)
         step = step_compiled(server, target, admitting=admitting)
     matrices = {leaf.shape[-2:] for path, leaf in jax.tree_util.tree_leaves_with_path(server.variables)
                 if leaf_name(path) == "kernel"}
-    assert matrices and ("stages" in server.variables["params"]) == (scan == "scanned")
+    assert matrices and ("stages" in server.variables["params"]) == (scan is None)
     (module,) = hlo.compiled_modules(step)
     every = list(hlo.instructions(module))
     fused = {name for each in every if each.opcode == "fusion" for name in each.called}
@@ -262,7 +262,7 @@ def test_a_servers_step_copies_none_of_its_matrices_and_stacks_a_looped_decoders
               if (*part.dimensions[-2:],) in matrices]
     assert not copied, copied
     alike = launched_alike(every, decoder.num_layers)
-    assert alike == ([] if scan == "scanned" else None), alike
+    assert alike == (None if scan == "plain" else []), alike
 
 
 def loaded_server(depths: int, cache: DenseKV | PagedKV | None = None) -> Server:

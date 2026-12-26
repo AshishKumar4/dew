@@ -164,17 +164,16 @@ class Stacking(NamedTuple):
 
 
 def stacking(model: nn.Module, *, lent: bool = False) -> Stacking:
-    """The layout a decode of `model` reads its store in (`decoding`): a store `lent` on the devices, whose
+    """The layout a decode of `model` reads its store in (`decoding`): its runs of like layers and of like
+    prediction depths stacked, unless the run names its layers `plain`; a store `lent` on the devices, whose
     banks lie beside the rows its caller keeps, stacks its layers only where the run names the scan."""
     from dew.nn.kernels import generation
-    from dew.nn.protocols import Looped, prediction_depths
+    from dew.nn.protocols import prediction_depths
 
     named = generation.kernel_named(generation.Choice.LAYER_SCAN)
     if lent:
         return Stacking(layers=named == "scanned")
-    looped = isinstance(model, Looped) and model.loop is not None
-    return Stacking(layers=named == "scanned" or (named is None and looped),
-                    depths=named == "scanned" and prediction_depths(model) > 1)
+    return Stacking(layers=named != "plain", depths=named != "plain" and prediction_depths(model) > 1)
 
 
 type Run = tuple[tuple[str, ...], tuple[str, ...], StackView]
@@ -194,15 +193,12 @@ def runs(model: nn.Module, store: Variables) -> tuple[Run, ...]:
 
 @contextlib.contextmanager
 def decoding(model: nn.Module, layout: Stacking | None = None) -> Iterator[None]:
-    """Within the block a store is laid out as a decode of `model` reads it (`layer_names.scanned_store`): a
-    looped decoder's runs of like layers stacked for the scan each pass of its block makes of them
-    (`scanned`), which else stacked them in every step, and any other's layers apart. Where the run names the
-    scan, any decoder's runs are stacked, and its like prediction depths (`DECODED`), of which a step held a
-    copy for every token drafted. A scan compiles a run's body once, but XLA hands a loop's slice of a stack
-    where it lies only to a call it has an FFI handler for, and copies it out for a Triton kernel or Rime's:
-    by default a server's step copied every layer's matrices wherever it admitted a prompt or drew more rows
-    than XLA's product takes (`grouped_matmul._decode_dot`, row 19991). In `layout`, where its caller settled
-    one (`stacking`)."""
+    """Within the block a store is laid out as a decode of `model` reads it (`layer_names.scanned_store`): its
+    runs of like layers stacked for the scan it makes of them (`scanned`), which a looped decoder's passes
+    else stacked in every step, and its like prediction depths (`DECODED`), of which a step held a copy for
+    every token drafted; its layers apart where the run names them `plain`. A scan compiles a run's body
+    once, however many layers it holds, and each kernel reads its layer's weights where the stack holds them
+    (row 19991). In `layout`, where its caller settled one (`stacking`)."""
     from dew.nn.kernels import generation
 
     layout = stacking(model) if layout is None else layout
