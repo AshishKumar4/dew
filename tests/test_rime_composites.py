@@ -539,7 +539,7 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     mix = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4, 4)), jnp.float32)
     rate = jnp.asarray(rng.uniform(0.1, 0.4, (8, 4)), jnp.float32)
     xc = jnp.asarray(rng.standard_normal((2, 16, 128)), jnp.bfloat16)
-    tc = jnp.asarray(rng.standard_normal((128, 4)), jnp.float32)
+    tc = jnp.asarray(rng.standard_normal((128, 1, 4)), jnp.float32)
     bc = jnp.asarray(rng.standard_normal((128,)), jnp.float32)
 
     def run_public(xi, wi, gi, ui, ski, xci, tci, bci):

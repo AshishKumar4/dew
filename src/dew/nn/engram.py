@@ -632,9 +632,10 @@ class PLELayer(nn.Module):
             gated = jnp.where(token_mask[..., None], gated, 0).astype(gated.dtype)
             normed = jnp.where(token_mask[..., None], normed, 0).astype(normed.dtype)
         taps, _ = DepthwiseConv1d(features=hc * width, kernel=self.kernel_size, name='conv1d')()
-        # The dilated taps as one causal kernel `(kernel_size - 1) * dilation + 1` wide, zero between them.
+        # The dilated taps as one causal kernel `(kernel_size - 1) * dilation + 1` wide, zero between them,
+        # laid as the module stores its taps (`DepthwiseConv1d`).
         span = (self.kernel_size - 1) * self.dilation + 1
-        dilated = jnp.zeros((hc * width, span), taps.dtype).at[:, ::self.dilation].set(taps)
+        dilated = jnp.zeros((hc * width, 1, span), taps.dtype).at[..., ::self.dilation].set(taps)
         held = None
         if call.decode:
             spec = self.cache_spec(batch)

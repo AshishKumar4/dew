@@ -478,7 +478,7 @@ NONLINEAR = {
     "an fp8 projection by blocks": (_projected(projections.blockwise_fp8_projection), (None, None), BLOCKS),
     "an mxfp8 projection": (_projected(projections.mxfp8_projection), (None, None), BLOCKS),
     "nvfp4 words and scales": (NvFp4.quantized, (None, None, None), BANKS),
-    "an activated convolution": (lambda x: causal_conv1d(x, _drawn(7, 4, 3), activation=True,
+    "an activated convolution": (lambda x: causal_conv1d(x, _drawn(7, 4, 1, 3), activation=True,
                                                          bias=_drawn(8, 4)),
                                  ("fsdp", None, None), CONVOLVED),
 }
@@ -593,7 +593,7 @@ def test_a_b200s_fp8_codes_are_stored_as_packed_words(over):
 
 # --- convolutions, slices and rows over an Explicit mesh ------------------------
 
-FIELDS = {"x": ("row", "position", "channel"), "kernel": ("channel", None), "bias": ("channel",),
+FIELDS = {"x": ("row", "position", "channel"), "kernel": ("channel", "unit", None), "bias": ("channel",),
           "valid": ("row", "position"), "documents": ("row", "position"), "held": ("row", None, "channel"),
           "entering": ("row", None, None, "channel"), "entered": ("row", None)}
 """What each dimension of a convolution's operands ranges over."""
@@ -631,7 +631,7 @@ def test_a_convolution_over_a_split_mesh_is_the_whole_ones(kind, split):
     mesh = explicit(**axes)
     if "Auto" in split:
         mesh = Mesh(mesh.devices, mesh.axis_names, axis_types=(AxisType.Auto, AxisType.Explicit))
-    sizes = {"row": 4, "position": 8, "channel": 4}
+    sizes = {"row": 4, "position": 8, "channel": 4, "unit": 1}
     drawn = {name: _drawn(at,
                           *(sizes.get(ranged, {"kernel": 3, "entered": 1}.get(name, 2)) for ranged in ranges))
              for at, (name, ranges) in enumerate(FIELDS.items())}
@@ -688,16 +688,15 @@ def test_a_convolution_mapped_over_a_split_axis_and_one_of_split_documents_are_t
     """A convolution mapped over an Explicit stage axis (row 19016), and one whose documents are split over
     positions its activations are whole over, their width with the kernel's two taps odd."""
     stages = explicit(stage=2, fsdp=2)
-    bank, kernels = _drawn(1, 2, 2, 4, 4), _drawn(2, 2, 4, 3)
+    bank, kernels = _drawn(1, 2, 2, 4, 4), _drawn(2, 2, 4, 1, 3)
     with jax.set_mesh(stages):
         got = jax.jit(jax.vmap(causal_conv1d, spmd_axis_name="stage"))(
             jax.device_put(bank, NamedSharding(stages, P("stage", "fsdp"))),
             jax.device_put(kernels, NamedSharding(stages, P("stage"))))
     held = jnp.stack([causal_conv1d(*pair) for pair in zip(bank, kernels, strict=True)])
     assert_rows_near(np.asarray(got).reshape(-1, 4), np.asarray(held).reshape(-1, 4), "stages", scaled=1e-5)
-    mesh, x, kernel, ones = explicit(fsdp=2, sequence=2), _drawn(3, 2, 8, 4), _drawn(4, 4,
-                                                                                     2), jnp.ones((2, 8),
-                                                                                                  jnp.int32)
+    mesh, x, kernel = explicit(fsdp=2, sequence=2), _drawn(3, 2, 8, 4), _drawn(4, 4, 1, 2)
+    ones = jnp.ones((2, 8), jnp.int32)
     held = CONVOLUTIONS["by document"](x, kernel, ones.astype(bool), ones)
     with jax.set_mesh(mesh):
         given = [jax.device_put(leaf, NamedSharding(mesh, spec)) for leaf, spec in (

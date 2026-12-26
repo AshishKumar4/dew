@@ -123,7 +123,9 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
 
 def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
                   parts: Pieces | None = None, dtype=None) -> jax.Array | tuple[jax.Array, ...]:
-    """Depthwise causal conv over `[B, S, D]` with the `[D, K]` taps.
+    """Depthwise causal conv over `[B, S, D]` with the taps `[D, 1, K]` as `DepthwiseConv1d` stores them,
+    each channel's `K` read as a row inside the conv's own rule (`short_conv.tap_rows`), so a scanned
+    layer's backward holds the stored taps, never a copy of them.
 
     The reference pads `K - 1` zeros to the left
     (`F.conv1d(padding=kernel_size - 1)`, modeling_qwen3_next.py:345-365) and
@@ -248,7 +250,7 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
     def run(x_in, valid_in, docs_in):
         out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
         _, length, _ = x_in.shape
-        taps_count = kernel.shape[1]
+        taps_count = kernel.shape[-1]
         wide = jnp.promote_types(at_least_fp32(x_in.dtype), out_dtype)
         padded = jnp.pad(x_in, ((0, 0), (taps_count - 1, 0), (0, 0))).astype(wide)
         real = jnp.asarray(valid_in, bool)
@@ -273,7 +275,7 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
             behind = jnp.where((slot >= 0)[..., None], behind, 0)
             return jnp.where((rank >= taps_count - 1 - tap)[..., None], inside, behind)
 
-        taps = kernel.astype(wide)
+        taps = short_conv.tap_rows(kernel).astype(wide)
         spread_bias = None if bias is None else short_conv.conv_bias(bias.astype(wide), x_in.shape[:2])
         windows = short_conv.preactivation([read(tap) for tap in range(taps_count)],
                                            short_conv.spread_taps(taps, x_in.shape[:2]), spread_bias)
@@ -556,7 +558,7 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     held = conv_state = None
     if decode:
         assert spec is not None, "a decode call holds its cache as its module states it"
-        stated(spec, 'conv_state', (batch, taps.shape[1] - 1, mixed.shape[2]), conv_dtype or mixed.dtype)
+        stated(spec, 'conv_state', (batch, taps.shape[-1] - 1, mixed.shape[2]), conv_dtype or mixed.dtype)
         stated(spec, state, (batch, *state_shape), state_dtype or mixed.dtype)
         holding = cache_variables(module, spec)
         conv_state, held = holding['conv_state'], holding[state]
@@ -755,7 +757,7 @@ def _forked_conv(x, kernel, coordinates: Coordinates, history, bias, *, parts, d
     real = (jnp.ones(segments.shape, bool) if coordinates.valid is None
             else jnp.asarray(coordinates.valid, bool)) & (segments > 0)
     entered = jnp.asarray(forks.parents, jnp.int32) + 1
-    width = kernel.shape[1] - 1
+    width = kernel.shape[-1] - 1
     if coordinates.valid is None or coordinates.right_padded:
         held = fork_histories(x, segments, real, forks, width, history)
         # Each document enters its parent's history, the row's start's at slot 1 (`entered_conv1d`).
@@ -967,7 +969,7 @@ def sequence_conv(mixed, taps, bias, segments, valid, *, parts=None, dtype=None)
     fewer real tokens than the conv reads passes on the ones before it; without, every slot is real and
     the previous shard's last `K-1` tokens and segments come by one `ppermute` (zeros on the first).
     `parts` and `dtype` are `causal_conv1d`'s."""
-    width = taps.shape[1] - 1
+    width = taps.shape[-1] - 1
     length = mixed.shape[1]
     if length < width:
         raise LayoutRefused(
@@ -1102,7 +1104,7 @@ def _masked_conv1d(x, kernel, valid, state=None, bias=None, segments=None, parts
     `causal_conv1d`'s, applied to the real tokens' outputs; with `each`, the history after each token
     (`stream_histories`).
     """
-    width = kernel.shape[1] - 1
+    width = kernel.shape[-1] - 1
     valid = jnp.asarray(valid, bool)
     read = _stream(x, width, valid, state, segments, right_padded=False)
     rank, history = read.rank, stream_histories(read, width, valid) if each else read.history
@@ -1347,7 +1349,8 @@ class FusedToken:
                  *(P(split) for _ in self.per_head))
         out, history, state = manual_map(local, specs, (
             P(*lead, split, None), P(*left, None, split), P(*left, split, None, None)))(
-            ordered(own(mixed), -1), ordered(history, 2), ordered(self.taps, 0), held, active,
+            ordered(own(mixed), -1), ordered(history, 2), ordered(short_conv.tap_rows(self.taps), 0), held,
+            active,
             *(value for value, _ in extras.values()), *per_token.values(), *self.per_head.values())
         history = history if shards == 1 else jnp.take(history, inverse, axis=-1)
         return None if out is None else out.reshape(batch, count, -1), history, state
@@ -2153,9 +2156,12 @@ class DepthwiseConv1d(nn.Module):
     channel-major input, and the leaf is `weight` so a translation does not
     transpose it as a Linear's kernel. `use_bias` adds `conv1d.bias` [D], as
     Mamba 2's depthwise conv has (modeling_mamba2.py:392-399). Returns the
-    [D, K] taps and the bias (or None) as stored: every conv widens them to
-    at least fp32 where it sums (the kernels in registers), so parameters
-    held in bf16 are not converted in memory on each decoding step.
+    [D, 1, K] taps and the bias (or None) as stored, which every conv takes
+    (`causal_conv1d`, read as rows inside its rule, `short_conv.tap_rows`): a
+    scanned layer's backward holds the stored taps, never a [D, K] copy of
+    them (row 19956); every conv widens them to at least fp32 where it sums
+    (the kernels in registers), so parameters held in bf16 are not converted
+    in memory on each decoding step.
     """
 
     features: int
@@ -2171,7 +2177,7 @@ class DepthwiseConv1d(nn.Module):
             'kernel_init'], (self.features, 1, self.kernel))
         bias = (self.param('bias', nn.initializers.zeros, (self.features,), jnp.float32)
                 if self.use_bias else None)
-        return weight[:, 0, :], bias
+        return weight, bias
 
 
 class RMSNormGated(nn.Module):
