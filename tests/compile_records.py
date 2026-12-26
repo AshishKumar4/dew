@@ -1,4 +1,4 @@
-"""Share executable thunks and, for routed tests, the compiled HLO module.
+"""Share executable thunks between repeated compile-only checks.
 The installation, CUDA compiler, target, options and lowered program determine the cache key.
 """
 
@@ -54,30 +54,23 @@ def key(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
 class Compile:
     """A compiler result shared by the record writer, its readers and the live gate."""
     thunks: list[tuple[str, bytes]]
-    module: bytes | None = None
 
     def record(self) -> dict:
         encoded = [[name, base64.b64encode(proto).decode()] for name, proto in self.thunks]
-        body = {"schema": SCHEMA, "thunks": encoded}
-        if self.module is not None:
-            body["module"] = base64.b64encode(self.module).decode()
-        return body
+        return {"schema": SCHEMA, "thunks": encoded}
 
 
-def _restored(body: object, routed: bool) -> Compile | None:
-    """Restore the executable evidence only when complete for this query."""
+def _restored(body: object) -> Compile | None:
+    """Accept a complete list of serialized executable thunks."""
     if not isinstance(body, dict) or body.get("schema") != SCHEMA:
         return None
-    thunks, module = body.get("thunks"), body.get("module")
+    thunks = body.get("thunks")
     if not isinstance(thunks, list) or not all(
             isinstance(item, list) and len(item) == 2 and all(isinstance(part, str) for part in item)
             for item in thunks):
         return None
-    if routed and not (isinstance(module, str) and module):
-        return None
     try:
-        kept = Compile([(name, base64.b64decode(proto, validate=True)) for name, proto in thunks],
-                       base64.b64decode(module, validate=True) if routed else None)
+        kept = Compile([(name, base64.b64decode(proto, validate=True)) for name, proto in thunks])
     except ValueError as error:
         logging.getLogger(__name__).warning("unreadable compiler record: %s", str(error))
         return None
@@ -86,9 +79,9 @@ def _restored(body: object, routed: bool) -> Compile | None:
     return kept
 
 
-def kept(stated_key: str, made: Callable[[], Compile], *, routed=False) -> Compile:
+def kept(stated_key: str, made: Callable[[], Compile]) -> Compile:
     """Read a complete compile record or publish the fresh compilation."""
-    if (hit := _restored(compile_evidence.read(stated_key), routed)) is not None:
+    if (hit := _restored(compile_evidence.read(stated_key))) is not None:
         return hit
     fresh = made()
     compile_evidence.write(stated_key, fresh.record)

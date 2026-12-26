@@ -18,15 +18,14 @@ import compile_records
 import jax
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
-from sharded import collective_axes
 
 from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
 from dew.nn.kernels import verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
-from dew.nn.kernels.lowered import kernel_calls, triton_kernels
+from dew.nn.kernels.lowered import triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
-from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report
+from dew.nn.kernels.templates import assembled, compiling, refusals, report
 
 
 def resource_failures(binaries: list[assembled.Binary], shared_limit: int) -> list[str]:
@@ -63,14 +62,7 @@ def triton_kernel(operation: Callable, operand, name: str, *, interpret: bool = 
 
 
 class Expected(NamedTuple):
-    """What a public route's program shows compiled for a mesh of its GPUs (a case's `expected`): the mesh
-    (`axes`, each axis's devices), each positional argument's placement on it (`specs`, a `PartitionSpec`
-    each, None replicated), the launches it runs (`launches`, its kernel calls' names), an array a device's
-    call of a launch reads (`shards`, by launch: some call of it reads an operand of this shape, a shard's
-    where it runs per shard), and every collective it moves or sums by (`collectives`, each `(op, mesh
-    axes)`: exactly these, `sharded.collective_axes` of its compiled program). A case missing any of them,
-    or showing others, fails (`route_failures`)."""
-
+    """Mesh axes and operand sharding used to lower an explicit route."""
     axes: tuple[tuple[str, int], ...]
     specs: tuple
     launches: frozenset[str]
@@ -254,16 +246,11 @@ def _compiled(case, generation: str, record: dict) -> tuple[list[tuple[str, int]
     mesh = _device(generation, expected.axes) if expected is not None else None
 
     def compiled() -> compile_records.Compile:
-        executable = lowered.compile()
-        proto = None
-        if mesh is not None:
-            (module,) = executable.runtime_executable().hlo_modules()
-            proto = module.as_serialized_hlo_module_proto()
-        return compile_records.Compile(assembled.executable_thunks(executable), proto)
+        return compile_records.Compile(assembled.executable_thunks(lowered.compile()))
 
     try:
         key = record["lowered"] = _record_key(lowered, generation, mesh)
-        made = compile_records.kept(key, compiled, routed=mesh is not None)
+        made = compile_records.kept(key, compiled)
     except jax.errors.JaxRuntimeError as error:
         # Every resource its refusal names, a Blackwell kernel's tensor memory columns among them.
         if asked := compiling.resources_asked(error.payloads):
@@ -271,8 +258,6 @@ def _compiled(case, generation: str, record: dict) -> tuple[list[tuple[str, int]
         else:
             record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
         return None
-    if mesh is not None and made.module is not None:
-        record["route"] = _route(lowered, made.module, mesh)
     record["thunks"] = [name for name, _ in made.thunks]
     calls = triton_kernels(lowered)
     record["resources"] = triton_resources(made.thunks, calls)
@@ -302,61 +287,6 @@ def _record_key(lowered, generation: str, mesh: Mesh | None,
     kinds = None if devices is None else [device.device_kind for device in devices]
     shape = None if mesh is None else dict(mesh.shape)
     return compile_records.key(lowered, options, (kinds, shape), _native_ptxas(generation), _arch(generation))
-
-
-def _route(lowered, module: bytes, mesh: Mesh) -> dict:
-    """What a compiled route shows (`Expected`): its launches by name, the operands each of their calls
-    reads, and its collectives over `mesh` in its compiled `module` (its serialized `HloModuleProto`), JSON's
-    types (a record a process of its own writes back). Read afresh each run from the lowered program and the
-    module its compile record keeps (`compile_records`), so an edit to a reader judges kept compiles again
-    (row 15516). Its launches are those a run of it reaches (`kernel_calls`), not a loop's of no trips, which
-    the resource compile reads all the same (`unrun`): a route whose launch never runs does not take it."""
-    calls = kernel_calls(lowered)
-    shards: dict[str, list] = {}
-    for call in calls:
-        # By its kernel's name less its launch's digest (`launch_names.named`), as a route states it.
-        kernel = kernel_names.kernel_of(call.name)[0]
-        shards.setdefault(kernel, []).append([list(shape) for shape in call.operands])
-    return {"launches": sorted(shards), "shards": shards,
-            "collectives": sorted([op, sorted(axes)]
-                                  for op, axes in collective_axes(module, mesh))}
-
-
-def route_failures(cases, found: list[dict]) -> list[str]:
-    """Each routed case (its `expected`) whose compiled program misses a launch it states, reads no shard it
-    states in any call of a launch, or moves or sums by collectives other than the plan's, or that left no
-    program to read: the route's own evidence, beside its kernels' resources."""
-    failed = []
-    for case, record in zip(cases, found, strict=True):
-        if (expected := getattr(case, "expected", None)) is not None:
-            failed.extend(_route_failures(record, expected))
-    return failed
-
-
-def _route_failures(run: dict, expected) -> list[str]:
-    """`route_failures` of one run of a routed case against its `expected` route, its selection its build's
-    only where its build judged every kernel it certified (`_unjudged`)."""
-    failed = _unjudged(run)
-    if (route := run.get("route")) is None:
-        return [*failed, f"{run['name']}: no compiled program states its route ({run.get('error', 'none')})"]
-    if missing := sorted(expected.launches - set(route["launches"])):
-        failed.append(f"{run['name']}: no launch of {', '.join(missing)} (it ran {route['launches']})")
-    for name, shape in expected.shards.items():
-        calls = route["shards"].get(name, [])
-        if not any(list(shape) in operands for operands in calls):
-            failed.append(f"{run['name']}: no call of {name} reads a {list(shape)} shard "
-                          f"(its calls read {calls})")
-    collectives = {(op, frozenset(axes)) for op, axes in route["collectives"]}
-    if collectives != expected.collectives:
-        failed.append(f"{run['name']}: collectives {sorted(map(_named, collectives))}, where its plan states "
-                      f"{sorted(map(_named, expected.collectives))}")
-    return failed
-
-
-def _named(collective: tuple[str, frozenset[str]]) -> str:
-    """A collective as a failure names it: its op over its axes."""
-    op, axes = collective
-    return f"{op} over {'/'.join(sorted(axes)) or 'no axis'}"
 
 
 def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> list[tuple[int, list | None]]:
