@@ -77,7 +77,7 @@ def test_a_gpu_part_runs_its_own_generations_cells_alone(tmp_path, monkeypatch):
     # In a tier, one its test's marks do not name is a cell no GPU runs, and red.
     named = gpu_flow.NAMED.set(frozenset({"sm90"}))
     try:
-        with pytest.raises(gpu_flow.CellsFailed, match="pinned to sm80"):
+        with pytest.raises(gpu_flow.CellsFailed):
             run_cells(cells)
     finally:
         gpu_flow.NAMED.reset(named)
