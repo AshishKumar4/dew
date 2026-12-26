@@ -35,6 +35,10 @@ _PLAIN = frozenset({str, int, float, bool, bytes, type(None)})
 and answers is made of them."""
 
 
+def _plain(items: tuple) -> bool:
+    return all(type(item) in _PLAIN for item in items)
+
+
 def stated(value) -> Hashable:
     """`value` as a fact's answer or question is held and compared: by its contents, equal wherever they
     are however often its holder is built anew (a reader returning a fresh mapping): a hashable value by
@@ -46,49 +50,48 @@ def stated(value) -> Hashable:
     holding itself, which no contents state, by itself (`Same`). A plain value (`_PLAIN`), and a tuple of
     plain values, are their own statement, told before any part is walked: most questions and answers a trace
     reads are one (a trace's context states 40 of them a call, `options.trace_context`)."""
-    if type(value) in _PLAIN or (type(value) is tuple and all(type(member) in _PLAIN for member in value)):
+    if type(value) in _PLAIN or (type(value) is tuple and _plain(value)):
         return value
     import jax
 
     from dew._cache import Same
     from dew.nn.kernels.targets import GpuTarget
 
-    # Each part stated whole, by its id, with its place among them, held so no part made and freed within
-    # the statement (a field's fresh value) lends its id to another; those being stated now (`entered`).
-    first: dict[int, tuple[int, object]] = {}
-    entered: set[int] = set()
+    # Keep each part alive while walking the graph. Its index becomes readable once
+    # stated, so a back edge to an unfinished part still means the object itself.
+    first: dict[int, tuple[object, int | None]] = {}
 
     def state(value) -> Hashable:
-        if type(value) in _PLAIN:
+        kind = type(value)
+        if kind in _PLAIN:
             return value
-        if isinstance(value, jax.Array):
-            return Same(value)
-        if isinstance(value, GpuTarget):
-            return value._rime_handle
-        if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
-                not dataclasses.is_dataclass(value) or isinstance(value, type)):
-            return value if isinstance(value, Hashable) else Same(value)
+        sequence = kind is tuple or kind is list
+        if not sequence and kind is not dict:
+            if isinstance(value, jax.Array):
+                return Same(value)
+            if isinstance(value, GpuTarget):
+                return value._rime_handle
+            if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
+                    not dataclasses.is_dataclass(value) or isinstance(value, type)):
+                return value if isinstance(value, Hashable) else Same(value)
         at = id(value)
-        if at in entered:
-            return Same(value)
         if (held := first.get(at)) is not None:
-            return Again(held[0])
-        first[at] = (len(first), value)
-        entered.add(at)
-        try:
-            # A mapping's entries and a set's members in one order, their keys' and their own, before any is
-            # stated: a part they hold again is numbered alike however they were built.
-            if isinstance(value, Mapping):
-                return tuple((key, state(answer)) for key, answer in sorted(value.items(),
-                                                                            key=lambda entry: repr(entry[0])))
-            if isinstance(value, list | tuple):
-                return tuple(state(element) for element in value)
-            if isinstance(value, set | frozenset):
-                return frozenset(state(member) for member in sorted(value, key=repr))
+            return Same(value) if held[1] is None else Again(held[1])
+        position = len(first)
+        first[at] = (value, None)
+        if kind is dict or (not sequence and isinstance(value, Mapping)):
+            # Sort before numbering the parts, independently of insertion order.
+            result = tuple((key, state(answer)) for key, answer in sorted(
+                value.items(), key=lambda entry: repr(entry[0])))
+        elif sequence or isinstance(value, list | tuple):
+            result = tuple(map(state, value))
+        elif isinstance(value, set | frozenset):
+            result = frozenset(map(state, sorted(value, key=repr)))
+        else:
             fields = dataclasses.fields(value)
-            return type(value), tuple(state(getattr(value, field.name)) for field in fields)
-        finally:
-            entered.discard(at)
+            result = kind, tuple(state(getattr(value, field.name)) for field in fields)
+        first[at] = (value, position)
+        return result
 
     return state(value)
 
@@ -204,7 +207,10 @@ def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Calla
     def read(*question: Question.args, **named: Question.kwargs) -> Answer:
         answer = reader(*question, **named)
         if recordings := _RECORDINGS.get():
-            key = name, stated((question, named))
+            # A positional question made of scalars has no shared parts. Its empty
+            # keyword mapping states as (), just as a restored recording expects.
+            args = (question, ()) if not named and _plain(question) else stated((question, named))
+            key = name, args
             answered = (lambda: stated(reader(*question, **named))), stated(answer)
             with _LOCK:
                 for recorded in recordings:
