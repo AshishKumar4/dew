@@ -40,8 +40,6 @@ from .attention_kernels import (
     DECODE,
     RIME_ATTENDED,
     RIME_NAMES,
-    SPLASH_LANES,
-    TPU_BACKEND,
     VALUE_BLOCK,
     AttentionCase,
     cudnn_packs,
@@ -49,6 +47,7 @@ from .attention_kernels import (
     flash_target,
     primal_alone,
     reverse_only,
+    splash_takes,
     unlowered,
 )
 from .attention_masks import (
@@ -73,7 +72,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_refused,
 )
-from .attention_tpu import splash_mask_descriptor, tpu_attention
+from .attention_tpu import compact_mask, splash_mask_descriptor, tpu_attention
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
 from .documents import (
     CrossDocuments,
@@ -1305,6 +1304,8 @@ def _scaled_dot_product_attention_body(
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False):
     value, in_key = _value_of(key, value)
+    # Retain shared axes before a sequence exchange or any device transfer.
+    mask = compact_mask(mask)
     shards = sequence_shards()
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
@@ -1574,8 +1575,6 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                                  fill=mask_fill, in_key=in_key, prologues=prologues, output=output,
                                  decoding=decoding, precision=precision)
     else:  # 'tpu'
-        if key_value_seq_lengths is not None:
-            mask = with_key_lengths(mask, key_value_seq_lengths, key.shape[-3])
         out = tpu_attention(query, key, value, bias, mask, causal, sliding_window,
                             softcap=softcap, sinks=sinks, segment_ids=segment_ids,
                             interpret=generation.backend() != 'tpu', descriptor=tpu_descriptor)
@@ -1586,7 +1585,8 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
 def forward_mode_attention():
     """Trace the attention calls inside for `jax.jvp`.
 
-    cuDNN's and the TPU's fused kernels are reverse-mode only (`jax.custom_vjp`).
+    Splash takes its own derivative at every order. TPU Flash and GPU
+    kernels with only a reverse-mode rule need a forward-mode tangent.
     Inside this context each such call keeps the fused kernel for its value and
     takes its tangent from the reference path's JVP, which materializes the
     `[B, H, Q, K]` probabilities once. Consistency models (sCM, rCM) run their
@@ -1617,7 +1617,7 @@ def _regrouped(query, key, route: Route | None, implementation: str,
     and its route is another kernel's (cuDNN's, XLA's) than Rime's decode, which packs a grouped query's
     heads itself. A route asked of the call here is decided once, published where the call takes it."""
     hidden = ("mask", "bias", "sinks", "segment_ids", "key_valid", "key_runs", "block_groups", "image_groups",
-              "places")
+              "places", "query_slots")
     if (facts["key_value_seq_lengths"] is None or query.shape[-3] != 1 or facts["causal"]
             or facts["sliding_window"] is not None or query.shape[-2] <= key.shape[-2]
             or query.shape[-2] % key.shape[-2] or facts["dropout"]
@@ -1657,8 +1657,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
-    lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
-    starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
+    lengths, starts = key_value_seq_lengths, key_value_seq_starts
     masked = with_key_starts(
         mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
@@ -1701,6 +1700,9 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
+    if resolved != 'tpu':
+        lengths = None if lengths is None else jnp.asarray(lengths, jnp.int32)
+        starts = None if starts is None else jnp.asarray(starts, jnp.int32)
     call = functools.partial(
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
@@ -1954,17 +1956,10 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     """Run one whole-sequence attention call on the kernel `attention_kernel` resolved, a decode step's where
     the decode selector chose it (`decoding`, `attention_kernels.DECODE`).
 
-    `masked` is `mask` with the key `lengths` and `starts` in it. Splash takes sinks, a softcap and packed
-    segment ids itself, flash and cudnn take a call's own ids as their packed sequences given `max_segments`,
-    and Rime's attention reads the ids (`CrossDocuments` included) as its spans; elsewhere segment ids become
-    the document mask, and sinks and a softcap run `reference_attention`, since `jax.nn.dot_product_attention`
-    has neither. The rest goes to `_fused_attention`. Key lengths reach cudnn, xla and Rime's attention as
-    they are and every other path as the mask they mean, which splash cannot describe, so 'auto' never picks
-    'tpu' for them. Key starts reach the decode kernel and Rime's attention as they are and every other path
-    as the mask they mean. Block and image groups, key validity and counted places reach Rime's attention
-    alone; every other path takes the call's spans as the mask they mean (`visibility_mask`). A `mask_fill`
-    reaches the reference and Rime's attention, which weighs it as its `fill`; the other kernels weigh a
-    masked key nothing (`_filled`).
+    `masked` includes the key lengths and starts. Splash uses static intervals and packed IDs directly
+    and Rime accepts dynamic spans too. Flash and cuDNN take packed sequences where their indexing
+    matches the call. Other routes combine visibility into the mask. The reference and Rime also
+    accept a masked logit fill, handled by `_filled` for other kernels.
     """
     if implementation != 'rime':
         # A separable bias reaches Rime's attention as its two terms alone, a band as its band
@@ -1973,40 +1968,28 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
         if prologues is not None:
             query, key = _prologued(query, key, prologues)
             prologues = None
-    spanned = (block_groups, image_groups, key_valid, key_runs, places, query_slots)
-    tpu_descriptor = None
+    visibility = {"block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
+                  "key_runs": key_runs, "places": places, "query_slots": query_slots}
     aligned = isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None)
-    if any(x is not None for x in spanned) and implementation != 'rime':
-        from jax.core import Tracer
-
-        q_len, kv_len = query.shape[-3], key.shape[-3]
-        span_inputs = (lengths, starts, block_groups, image_groups, key_valid, key_runs, places, query_slots)
-        # Splash's descriptor reads concrete runs and a head's sinks; packed keys' bits are their mask.
-        if (implementation == 'tpu' and bias is None and not aligned and not isinstance(key_runs, KeyBits)
-                and (sinks is None or jnp.ndim(sinks) == 1)
-                and not (q_len % SPLASH_LANES or kv_len % SPLASH_LANES)
-                and (segment_ids is None or (block_groups is None and image_groups is None))
-                and not any(isinstance(x, Tracer) for x in span_inputs)):
-            with jax.ensure_compile_time_eval():
-                candidate = key_spans(q_len, kv_len, causal, sliding_window, None, lengths, starts,
-                                      block_groups=block_groups, image_groups=image_groups,
-                                      key_valid=key_valid, key_runs=key_runs, places=places,
-                                      query_slots=query_slots)
-            # Resolve the complete Splash descriptor once (including any broadcastable concrete `mask`).
-            tpu_descriptor = splash_mask_descriptor(
-                q_len, kv_len, shard_heads(query), causal=False, sliding_window=None, mask=mask,
-                spans=candidate)
-            if tpu_descriptor is not None:
-                mask = masked = None
-                causal, sliding_window, lengths, starts = False, None, None, None
-                block_groups = image_groups = key_valid = key_runs = places = query_slots = None
-        if tpu_descriptor is None:
-            mask = masked = visibility_mask(q_len, kv_len, causal, sliding_window, mask,
-                                            segment_ids, lengths, starts, block_groups=block_groups,
-                                            image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
-                                            places=places, query_slots=query_slots)
-            causal, sliding_window, segment_ids, lengths, starts = False, None, None, None, None
-            block_groups = image_groups = key_valid = key_runs = places = query_slots = None
+    tpu_descriptor = None
+    q_len, kv_len = query.shape[-3], key.shape[-3]
+    if implementation == 'tpu' and splash_takes(
+            q_len, kv_len, bias=bias is not None, query_sinks=sinks is not None and sinks.ndim > 1):
+        tpu_descriptor = splash_mask_descriptor(
+            q_len, kv_len, shard_heads(query), causal, sliding_window, mask, segment_ids=segment_ids,
+            key_value_seq_lengths=lengths, key_value_seq_starts=starts, **visibility)
+        if isinstance(tpu_descriptor, jax.Array):
+            # Dynamic visibility already includes the documents, including cache alignment.
+            segment_ids = None
+    if tpu_descriptor is not None:
+        mask = masked = None
+        causal, sliding_window, lengths, starts = False, None, None, None
+    elif implementation != 'rime' and any(x is not None for x in visibility.values()):
+        mask = masked = visibility_mask(q_len, kv_len, causal, sliding_window, mask,
+                                        segment_ids, lengths, starts, **visibility)
+        causal, sliding_window, segment_ids, lengths, starts = False, None, None, None, None
+    if implementation != 'rime':
+        block_groups = image_groups = key_valid = key_runs = places = query_slots = None
     # Another sequence's documents under causality or a window align each document's queries with
     # its last keys (`CrossDocuments`), which splash does not; elsewhere the mask carries them.
     packed = (implementation == 'rime' or (implementation == 'tpu' and not aligned)
@@ -2026,9 +2009,11 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
         # (`kernel_for_materialized_mask`): a cache's aligned ones as it took a cache's mask, a call's own
         # unbounded ones where cuDNN is named.
         segment_ids = None
-    if implementation == 'reference' or (implementation == 'xla' and (
-            sinks is not None or softcap is not None or dropout_seed is not None)):
-        mask = combined_attention_mask(query.shape[-3], key.shape[-3], causal, sliding_window, masked)
+
+    def reference(query, key, value, bias, sinks, mask, segment_ids):
+        if segment_ids is not None:
+            mask = with_documents(mask, segment_ids)
+        mask = combined_attention_mask(query.shape[-3], key.shape[-3], causal, sliding_window, mask)
         # The default (`mask_fill` None) excludes a hidden key as Rime's attention and the kernels do
         # (`excluded`), where its dtype's least would tie a visible key whose own logit was that least.
         return reference_attention(query, key, value, mask=mask, bias=bias, sinks=sinks, softcap=softcap,
@@ -2038,12 +2023,17 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                    dropout_seed=dropout_seed, dropout_places=dropout_places,
                                    excluded=mask_fill is None)
 
-    # Rime's attention reads key starts as its own spans; elsewhere they are the mask.
-    if implementation != 'rime':
+    if implementation == 'reference' or (implementation == 'xla' and (
+            sinks is not None or softcap is not None or dropout_seed is not None)):
+        return reference(query, key, value, bias, sinks, masked, segment_ids)
+
+    if implementation == 'tpu':
+        mask, lengths, starts = masked, None, None
+    elif implementation != 'rime':
         mask = with_key_starts(mask, starts, key.shape[-3])
         starts = None
 
-    def fused(query, key, value, bias, sinks):
+    def fused(query, key, value, bias, sinks, mask, segment_ids):
         return _fused_attention(query, key, value, bias, mask, causal, sliding_window,
                                 implementation, softcap=softcap, sinks=sinks,
                                 segment_ids=segment_ids, max_segments=max_segments,
@@ -2054,15 +2044,15 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                 dropout_places=dropout_places, mask_fill=mask_fill, in_key=in_key,
                                 tpu_descriptor=tpu_descriptor, prologues=prologues, output=output,
                                 decoding=decoding, precision=precision)
-    # A kernel whose products take no precision of their own (jax.nn's xla attention, Pallas dots: splash and
-    # its flash fallback) multiplies at the call's stated precision: a reverse-only kernel's backward, traced
-    # after the call, held at it too (`at_precision`), and JAX's own products by the forward's scope alone,
-    # which their tangents and transposes keep, so forward mode differentiates them as written. A stated
-    # default is a floor the run's configured precision meets, and a kernel that states its own keeps it.
-    if reverse_only(implementation) and implementation != 'tpu' and not asks_default_precision(precision):
-        return at_precision(precision, parameters=(3, 4))(fused)(query, key, value, bias, sinks)
+    # Standalone reverse-only kernels need to hold the precision over their backward trace.
+    # TPU Flash handles that at its own launch. Splash binds its own products at every order.
+    operands = (query, key, value, bias, sinks, mask, segment_ids)
+    if reverse_only(implementation) and not asks_default_precision(precision):
+        return at_precision(precision, parameters=(3, 4))(fused)(*operands)
     with configured_precision(precision):
-        return fused(query, key, value, bias, sinks)
+        if implementation == 'tpu' and tpu_descriptor is None and _cache.FORWARD_MODE_ATTENTION.value:
+            return forward_differentiable(fused, reference, *operands, parameters=(3, 4))
+        return fused(*operands)
 
 
 def score_precision(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLike:
@@ -2156,7 +2146,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         # jax.nn's xla attention rounds float64 softmax to fp32 and names BF16_BF16_F32 on pre-sm80 GPUs.
         narrows=(query.dtype == jnp.float64 or (
             query.dtype == jnp.bfloat16 and generation.backend() == 'gpu' and not bf16_dot_runs())),
-        splash_mask=False, shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
+        shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
@@ -2172,12 +2162,6 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
             segment_ids=segment_ids, lengths=key_value_seq_lengths, starts=key_value_seq_starts,
             block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
             places=places, query_slots=query_slots, dropout_places=dropout_places, precision=precision))
-    # Splash's descriptor reads a concrete mask on the host, so it is built only where splash may run,
-    # under a name that may choose it on a TPU (`TPU_BACKEND`); its tiling and every other requirement
-    # read the case (`TPU_SUPPORTS`).
-    if named in ('auto', 'tpu') and TPU_BACKEND.holds(case):
-        described = splash_mask_descriptor(q_len, kv_len, shard_heads(query), causal, sliding_window, mask)
-        case = dataclasses.replace(case, splash_mask=described is not None)
     return case
 
 

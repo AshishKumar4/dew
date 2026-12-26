@@ -35,14 +35,10 @@ def _zero_rows(implementation, structure, rows, dtype, **extra):
         return scaled_dot_product_attention(query, key, value, implementation=implementation,
                                             **structure, **extra)
 
-    # A loss such as sum(output**2) supplies zero cotangents at excluded queries.
-    # Drive every row so a backward that leaks the incoming gradient fails here.
     operands = (*qkv(SHAPE, dtype), jnp.ones(SHAPE, dtype))
     traced = jax.jit(with_gradients(read)).trace(*operands)
     output, dq, *_ = traced.lower().compile()(*operands)
-    assert rows.any()
-    for name, array in (("output", output), ("query gradient", dq)):
-        assert not np.any(np.asarray(array)[rows]), (implementation, name)
+    assert rows.any() and not any(np.any(np.asarray(x)[rows]) for x in (output, dq)), implementation
     return traced.jaxpr
 
 
@@ -70,9 +66,21 @@ def _on_par(implementation, case, dtype, seeds):
         _zero_rows(implementation, structure, rows, dtype, **extra)
 
 
+@pytest.mark.parametrize("impl, limits", [
+    ("tpu", {"key_runs": np.empty((0, 2), np.int32)}), ("tpu", {"key_valid": np.zeros(128, bool)}),
+    ("reference", {"query_slots": np.array([[-1]]), "key_value_seq_lengths": np.array([128])})])
+def test_an_empty_selection_has_no_output_or_gradient(impl, limits):
+    def attend(q, k, v):
+        return scaled_dot_product_attention(q, k, v, implementation=impl, **limits)
+
+    query = (1, 128 if impl == "tpu" else 1, 4, 64)
+    inputs = qkv(query, kv_shape=(1, 128, 2, 64))
+    for array in jax.jit(with_gradients(attend))(*inputs, jnp.ones_like(inputs[0])):
+        assert not np.any(np.asarray(array))
+
+
 @pytest.mark.parametrize("case", ["mask", "padding"])
 def test_a_row_that_sees_no_key_reads_nothing(case):
-    """Every CPU implementation (`reference`, `xla`, `tpu`) zeros dead rows and holds Check 1."""
     for implementation in ("reference", "xla", "tpu"):
         _on_par(implementation, case, jnp.float32, 8)
 
@@ -80,7 +88,6 @@ def test_a_row_that_sees_no_key_reads_nothing(case):
 @pytest.mark.parametrize("implementation, case", GPU, ids=[f"{i}-{c}" for i, c in GPU])
 def a_row_that_sees_no_key_reads_nothing_on_the_fused_gpu_kernels(implementation, case,
                                                                   without_deterministic_ops):
-    """GPU cell (`test_gpu_attention.py`): fused GPU kernels zero dead rows and hold Check 1 in bf16."""
     _on_par(implementation, case, jnp.bfloat16, FEWEST_SEEDS)
 
 
@@ -121,9 +128,7 @@ def test_a_template_call_reads_a_row_of_no_mass_as_the_reference_path():
 
 
 def test_reference_attention_mask_fill_preserves_scalar_and_array_promotion():
-    """Explicit `mask_fill` preserves weak-float fp32 rounding for Python floats and array promotion."""
-    q = jnp.zeros((1, 2, 1, 4), jnp.float16)
-    k = jnp.zeros((1, 2, 1, 4), jnp.float16)
+    q = k = jnp.zeros((1, 2, 1, 4), jnp.float16)
     v = jnp.asarray([[[[1.0, 0.0, 0.0, 0.0]], [[0.0, 1.0, 0.0, 0.0]]]], jnp.float16)
     mask = jnp.asarray([[[[True, False], [True, True]]]])
     fill = -(1.0 + 2.0 ** -11 + 2.0 ** -25)

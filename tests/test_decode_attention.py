@@ -19,6 +19,7 @@ from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import selection
 from dew.nn.kernels.generation import assumed, chosen, gpu_mesh
+from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 BLOCK = 32
 """The keys a dense cache's lengths are drawn about: one, a block, a block and one, past it."""
@@ -59,7 +60,6 @@ def decode_step(lengths):
 
 
 def a_decode_call_naming_cudnn_differentiates_under_deterministic_ops():
-    """GPU cell (`test_gpu_attention_kernels.py`): cuDNN decode VJP holds Check 1 under deterministic ops."""
     lengths = np.asarray([512, 300], np.int32)
 
     def gradients(implementation):
@@ -117,7 +117,6 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
 
 def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(
         without_deterministic_ops, window):
-    """GPU cell (`test_gpu_attention.py`): FlashAttention over cache `CrossDocuments` matches xla mask."""
     from dew.nn.attention_masks import causal_attention_mask
     from dew.nn.documents import CrossDocuments
 
@@ -150,7 +149,6 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(
 
 
 def _lower_grouped(query, key, mesh):
-    """Lower the ordinary decode and resolve the grouped layout on each GPU target."""
     lengths = jnp.asarray([1, 20], jnp.int32)
     attend = jax.jit(decode_step(lengths)[0])
     for gen in ("sm80", "sm90"):
@@ -169,9 +167,7 @@ def test_a_grouped_query_in_its_own_layout_reaches_rime():
 
 
 def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kernel_would_run():
-    """A decode step the decode kernel takes no launch of falls back whole: one of reference-only softmax or
-    precision options, and one on fp32 heads, whose launch reads neither key starts nor values within the
-    keys (each raised as it was traced, on a GPU whose fp32 decodes are Rime's)."""
+    """Starts and value views preserve the requested softmax and product precision."""
     lengths, starts = jnp.asarray([2, 40, 64], jnp.int32), jnp.asarray([1, 8, 0], jnp.int32)
     keys = jnp.arange(64)
     draw = normal_drawn(6, (3, 1, 4, 16), (3, 64, 2, 16), (3, 64, 2, 16))
@@ -229,9 +225,7 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
 
 
 def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
-    """A decode step whose sinks are each query's own (`[B, T, H]`, a projected sink's), on an H100: Rime's
-    decode takes it, its launch folding them a query at a time (`composites.attention_decode_direct`'s
-    `sinks`), and it computes as the reference path does (check 1)."""
+    """Check the H100 decode launch and its per-query sinks against the reference."""
     from dew.nn.kernels.lowered import kernel_calls
 
     lengths = jnp.asarray([3, 40, 64], jnp.int32)
@@ -256,10 +250,6 @@ def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
 
 @pytest.mark.parametrize("heads, kv_heads", [(32, 8), (48, 4), (36, 2)])
 def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
-    """The queries a serving step's work list gives an item (`decode_tile`), at the heads of a key head the
-    launch's tile packs, are the tile's rows, whether the heads over a key head are a power of two or not: 36
-    over 2 took items of 7 queries where a tile holds 64. On the vector kernels, which an fp32 step takes, an
-    item holds a row's every query, fewer than the heads over a key head included."""
     import rime
 
     from dew._rime.rows_dispatch import target_sm
@@ -275,23 +265,18 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
-    """Grouped decode splits FLOPs across a 2-device tensor axis (`kv_heads=2,1`) and lowers for GPU."""
+@pytest.mark.parametrize("wide", [False, True])
+def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu(monkeypatch, wide):
     from jax.sharding import PartitionSpec
 
     from dew.training import MeshSpec
 
+    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, str(int(wide)))
     lengths = jnp.asarray([5, 32], jnp.int32)
     mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
 
-    def attend(query, key, value):
-        return scaled_dot_product_attention(query, key, value, implementation="reference",
-                                            key_value_seq_lengths=lengths)
-
-    def flops(compiled):
-        analysis = compiled.cost_analysis()
-        return (analysis[0] if isinstance(analysis, list) else analysis)["flops"]
-
+    attend = functools.partial(scaled_dot_product_attention, implementation="reference",
+                               key_value_seq_lengths=lengths)
     for kv_heads, seeds in ((2, 16), (1, FEWEST_SEEDS)):
         def draw(seed, kv_heads=kv_heads):
             rng = np.random.default_rng([4, seed])
@@ -300,10 +285,10 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
 
         specs = [PartitionSpec(None, None, "tensor") if op.shape[2] % 2 == 0 else PartitionSpec()
                  for op in draw(0)]
-        split = assert_runs_per_shard(attend, draw, specs, mesh,
-                                      f"lone query 8/{kv_heads} split over tensor", seeds=seeds,
-                                      truth_fn=attend)
-        assert flops(split) <= 0.6 * flops(jax.jit(attend).lower(*draw(0)).compile())
+        split = assert_runs_per_shard(attend, draw, specs, mesh, f"lone query 8/{kv_heads} split over tensor",
+                                      seeds=seeds, truth_fn=attend)
+        whole = jax.jit(attend).lower(*draw(0)).compile()
+        assert split.cost_analysis()["flops"] <= 0.6 * whole.cost_analysis()["flops"]
 
     _lower_grouped(jax.ShapeDtypeStruct((2, 1, 8, 64), jnp.bfloat16),
                    jax.ShapeDtypeStruct((2, 256, 1, 64), jnp.bfloat16),
