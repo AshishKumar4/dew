@@ -517,7 +517,7 @@ def rime_composites_supported() -> bool:
     )
 
 
-def xla_passthrough[T](fn: Callable[..., T], *args: object) -> T:
+def xla_passthrough[T](fn: Callable[..., T], *args: jax.Array | None) -> T:
     """Wrap a forced-XLA call in an unadmitted `rime.xla_passthrough` composite on CUDA targets so
     XLA:GPU's Stage 5 `RimeFusionRewriter` leaves it untouched even under direct `jax.jit().compile()`,
     while `RimeCompositeRewriter` cleanly declines it (absent `output_dims`) and `CallInliner` restores the

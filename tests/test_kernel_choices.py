@@ -373,9 +373,10 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     for compiled in (inner_compiled, direct_compiled):
         (mod,) = hlo.compiled_modules(compiled)
         calls = [op for op in hlo.instructions(mod) if op.custom_call_target == "__rime$kernel"]
-        # Explicit grouped GEMM + unmarked `a @ a` lower to Rime (2), while call-scoped XLA stays XLA.
+        # Explicit grouped GEMM + unmarked `a @ a` lower to Rime (2), while call-scoped XLA stays XLA
+        # and `rime.xla_passthrough` is cleanly inlined (no leftover `call` op).
         assert len(calls) == 2, calls
-        assert "rime.declined" not in compiled.as_text()
+        assert not any(op.opcode == "call" for op in hlo.instructions(mod))
     (override_mod,) = hlo.compiled_modules(override_compiled)
     assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
 
