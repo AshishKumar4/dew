@@ -634,25 +634,25 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
                 votes.extend(ours)
             return [ours]
 
-        agreed = report._agreed_refusals([(key, refusal)], program, gathered)
+        agreed = report._Sites(program).agreed([(key, refusal)], gathered, set())
         assert set(agreed) == {(alias, refusal) for alias in (key, *additional)}
         return votes
 
     portable, local = sent(lowered, spilled), sent(first, sending)
-    assert report._agreed_refusals([], lowered, None) == []
+    assert not report._Sites(lowered).agreed([], None, set())
     for program, key, votes in ((lowered, spilled, portable), (peer, peer_spill, portable),
                                 (second, receiving, local),
                                 (lowered, spilled, local), (first, sending, portable)):
-        assert report._agreed_refusals([], program, beside(votes)) == [(key, refusal)]
+        assert set(report._Sites(program).agreed([], beside(votes), set())) == {(key, refusal)}
     aliases = {key for key in refusals._launches(separated) if key[1] == other}
     another, = aliases - {partial}
     split_vote = sent(separated, partial, additional=(another,))
-    assert report._agreed_refusals([], first, beside(split_vote)) == [(sending, refusal)]
-    assert set(report._agreed_refusals([], separated, beside(local))) == {
+    assert set(report._Sites(first).agreed([], beside(split_vote), set())) == {(sending, refusal)}
+    assert set(report._Sites(separated).agreed([], beside(local), set())) == {
         (key, refusal) for key in aliases}
     for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True))):
         with pytest.raises(RuntimeError):
-            report._agreed_refusals([], program, pool)
+            report._Sites(program).agreed([], pool, set())
 
     # A peer alone spills on the replacement's isolated compile. Both local aliases
     # must still remember the rejected tile once the third program is kept.
