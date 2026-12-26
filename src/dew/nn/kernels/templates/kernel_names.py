@@ -30,7 +30,7 @@ _BINDINGS: dict[int, dict] = {}
 _BINDING_LOCK = threading.Lock()
 
 
-def bind_caller(module, result, digest: str) -> None:
+def bind_caller(module, output, digest: str) -> None:
     """Remember a local launch by the Triton call's SSA result, not by its shared symbol.
 
     A module's attributes can change while lowering, so use its lifetime, not its hash.
@@ -41,7 +41,7 @@ def bind_caller(module, result, digest: str) -> None:
         if key not in _BINDINGS:
             _BINDINGS[key] = {}
             weakref.finalize(module, _BINDINGS.pop, key)
-        _BINDINGS[key][result] = digest
+        _BINDINGS[key][output] = digest
 
 
 def callers(lowered) -> dict:

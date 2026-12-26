@@ -128,7 +128,8 @@ with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_m
         token = opaque.set(contexts[unstated]) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                lowered = jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at).trace(keys, decay, beta).lower()
+                step = jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at)
+                lowered = step.trace(keys, decay, beta).lower()
                 served[-1]["vote"] = compiling._program_identity(lowered)
         finally:
             if token is not None:

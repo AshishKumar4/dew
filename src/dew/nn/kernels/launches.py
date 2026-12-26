@@ -52,7 +52,7 @@ class _LocalTriton:
 
 def _lower_local(ctx, *operands, compiler_params: _LocalTriton, jaxpr, name, **params):
     """Give JAX the common symbol for both the custom call and the embedded Triton function."""
-    from jax._src.pallas.triton.pallas_call_registration import pallas_call_lowering
+    from jax._src.pallas import pallas_call as pallas
 
     from dew.nn.kernels.templates import kept_lowerings
 
@@ -60,11 +60,12 @@ def _lower_local(ctx, *operands, compiler_params: _LocalTriton, jaxpr, name, **p
     _, digest, _ = kernel_names.kernel_of(name)
     body = jaxpr.replace(debug_info=jaxpr.debug_info.replace_func_name(symbol))
     with _records.scoped(kept_lowerings.LOCAL, digest):
-        results = pallas_call_lowering(ctx, *operands, compiler_params=compiler_params.params, jaxpr=body,
-                                       name=symbol, **params)
+        # The original compiler parameters route through Pallas's platform dispatcher.
+        outputs = pallas._pallas_call_lowering(ctx, *operands, compiler_params=compiler_params.params,
+                                                jaxpr=body, name=symbol, **params)
     if digest is not None:
-        kernel_names.bind_caller(ctx.module_context.module, results[0], digest)
-    return results
+        kernel_names.bind_caller(ctx.module_context.module, outputs[0], digest)
+    return outputs
 
 
 def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
