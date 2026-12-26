@@ -285,9 +285,10 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
 
 
 @COMPILES_ON_CPU
-def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context(monkeypatch):
+def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context():
     import contextvars
-    import dataclasses
+
+    from test_kernel_compile_registers import _shared_refusal
 
     from dew import _records
     from dew.nn.kernels import mamba_ssd, options, refusals, report
@@ -296,16 +297,15 @@ def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context(m
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in ((1, 256, 8), (8,)))
     op = mamba_ssd.ChunkCumsum()
-    settings = dict(chunk=64, exact_sums=False, interpret=False)
+    settings = {"chunk": 64, "exact_sums": False, "interpret": False}
     opaque = contextvars.ContextVar("client")
     contexts = iter((object(), object()))
-    publish = report._kept_certification
+    refusal = _shared_refusal()
 
-    def first_spills(key, op, kernels, stored, device, *, read):
-        if key.config == first:
-            kernels = {name: (source, dataclasses.replace(binary, spilled=64))
-                       for name, (source, binary) in kernels.items()}
-        return publish(key, op, kernels, stored, device, read=read)
+    def constrained(lowered, compile_it):
+        if any(config == first for _, config in refusals._launches(lowered)):
+            raise refusal
+        return compile_it(lowered)
 
     def step(dt, a):
         with _records.scoped(opaque, next(contexts)):
@@ -313,8 +313,8 @@ def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context(m
 
     with kc.compiling_for("sm90", mesh), refusals.scope(), kc.certifying_aside_afresh(mesh.devices.flat[0]):
         first = op.remaining(op.bind(*args, None, **settings))
-        monkeypatch.setattr(report, "_kept_certification", first_spills)
-        lowered = options.owned_program(step).lower(*args)
+        with report.compiling_alone(constrained):
+            lowered = options.owned_program(step).lower(*args)
         launched = refusals._launches(lowered)
         assert launched and all(config != first for _, config in launched)
         assert any(miss.config == first and miss.stepped for miss in refusals.misses())
