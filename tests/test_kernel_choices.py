@@ -351,40 +351,43 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
             options.RIME_COMPOSITE_PASS} <= written_disabled, written
 
     # Call-scoped `kernels.use(grouped_matmul="xla")` inside a traced function expires before compile;
-    # the lowered module carries the mark so `targeted()` still turns off Stage 5 while keeping explicit
-    # `rime.*` composites active, preserves embedded `xla_disable_hlo_passes` on the jit, and an inner
-    # override back to `"rime"` lifts the mark.
+    # wrapping the forced-XLA product in `rime.xla_passthrough` keeps it on XLA under BOTH
+    # `options.program(...).compiled(...)` AND direct `jax.jit(...).lower(...).compile()` while
+    # preserving explicit `rime.*` composites and Stage 5 fusion on unmarked dots right beside it,
+    # and an inner override back to `"rime"` restores Rime lowering.
     def inner_xla_mixed(a, b, s):
         rime_out = gemm.gemm(a, b, s, out_dtype=jnp.bfloat16)
         with kernels.use(grouped_matmul="xla"):
             xla_out = gemm.gemm(a, a, out_dtype=jnp.bfloat16)
-        return rime_out, xla_out
+        fused_out = a @ a
+        return rime_out, xla_out, fused_out
 
     def inner_overridden(a, b):
         with kernels.use(grouped_matmul="xla"), kernels.use(grouped_matmul="rime"):
-            return a @ b
+            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
 
     with compiling_for("sm103", mesh):
-        inner_lowered = jax.jit(inner_xla_mixed).lower(x, w, sizes)
-        inner_opts = compiling.targeted(inner_lowered, options.compiler_options())
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
+        direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
+        override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
+    for compiled in (inner_compiled, direct_compiled):
+        (mod,) = hlo.compiled_modules(compiled)
+        calls = [op for op in hlo.instructions(mod) if op.custom_call_target == "__rime$kernel"]
+        # Explicit grouped GEMM + unmarked `a @ a` lower to Rime (2), while call-scoped XLA stays XLA.
+        assert len(calls) == 2, calls
+        assert "rime.declined" not in compiled.as_text()
+    (override_mod,) = hlo.compiled_modules(override_compiled)
+    assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
+
+    # Preserves embedded `xla_disable_hlo_passes` on lowered jits when ambient `kernels.use(...="xla")`
+    # merges `RIME_FUSION_PASS` in `compiling.targeted`.
+    with compiling_for("sm103", mesh), kernels.use(grouped_matmul="xla"):
         embedded_lowered = jax.jit(
-            inner_xla_mixed,
+            lambda a, b: a @ b,
             compiler_options=options.without_pass(None, options.RIME_REWRITER_PASS),
-        ).lower(x, w, sizes)
+        ).lower(x, x)
         embedded_opts = compiling.targeted(embedded_lowered, None)
-        override_lowered = jax.jit(inner_overridden).lower(x, x)
-        override_opts = compiling.targeted(override_lowered, options.compiler_options())
-    assert inner_opts is not None
-    inner_disabled = set(str(inner_opts[options.DISABLED_PASSES]).split(","))
-    assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS} <= inner_disabled, inner_opts
-    assert options.RIME_COMPOSITE_PASS not in inner_disabled, inner_opts
-    (inner_mod,) = hlo.compiled_modules(inner_compiled)
-    inner_rime_calls = [op for op in hlo.instructions(inner_mod) if op.custom_call_target == "__rime$kernel"]
-    assert len(inner_rime_calls) == 1, inner_rime_calls
     assert embedded_opts is not None
     embedded_disabled = set(str(embedded_opts[options.DISABLED_PASSES]).split(","))
     assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS,
             options.RIME_COMPOSITE_PASS} <= embedded_disabled, embedded_opts
-    override_disabled = set(str((override_opts or {}).get(options.DISABLED_PASSES, "")).split(","))
-    assert options.RIME_FUSION_PASS not in override_disabled, override_opts

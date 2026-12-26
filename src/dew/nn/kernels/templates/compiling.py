@@ -782,8 +782,7 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return options
     from dew.nn.kernels import options as kernel_options
 
-    if (disabled := kernel_options.rime_passes_disabled(
-            xla_choice=_requirements(lowered).xla_choice)) is not None:
+    if (disabled := kernel_options.rime_passes_disabled()) is not None:
         embedded = overrides(lowered, None).get(kernel_options.DISABLED_PASSES)
         base = {kernel_options.DISABLED_PASSES: embedded} if isinstance(embedded, str) and embedded else None
         options = kernel_options.without_pass(kernel_options.merged(base, options), disabled)
@@ -813,9 +812,6 @@ class _Requirements:
     ieee: bool = False
     triton: set[str] = dataclasses.field(default_factory=set)
     """Symbols of all Triton calls, including those inside other control flow regions."""
-    xla_choice: bool = False
-    """Whether any operation was traced under a `kernels.use(...="xla")` block (`RIME_XLA_CHOICE_ATTR`),
-    so `targeted` still disables `RIME_FUSION_PASS` even after a call-scoped block exits."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -824,10 +820,6 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     needs = _Requirements()
 
     def visit(op: ir.Operation) -> ir.WalkResult:
-        if (not needs.xla_choice and "mhlo.frontend_attributes" in op.attributes
-                and any(named.name == generation.RIME_XLA_CHOICE_ATTR
-                        for named in ir.DictAttr(op.attributes["mhlo.frontend_attributes"]))):
-            needs.xla_choice = True
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True

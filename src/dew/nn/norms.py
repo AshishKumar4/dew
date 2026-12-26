@@ -230,8 +230,15 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
     operands = (x, output, scale) if injection is None else (x, output, injection, scale)
-    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))(*operands)
+    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))
+    from .kernels import generation, selection
+
+    if selection.forced(generation.Choice.RMS_NORM) == 'xla':
+        from dew._rime.composites.common import xla_passthrough
+
+        return xla_passthrough(call, *operands)
+    return call(*operands)
 
 
 @rows_weighed_first
@@ -314,8 +321,15 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
     if chosen == 'rime':
         return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
                                           form=form)
-    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))(x, gate, scale)
+    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))
+    from .kernels import generation, selection
+
+    if selection.forced(generation.Choice.RMS_NORM) == 'xla':
+        from dew._rime.composites.common import xla_passthrough
+
+        return xla_passthrough(call, x, gate, scale)
+    return call(x, gate, scale)
 
 
 @functools.partial(normalized_in_fp32, static_argnums=(3, 4, 5, 6, 7))

@@ -517,6 +517,26 @@ def rime_composites_supported() -> bool:
     )
 
 
+def xla_passthrough[T](fn: Callable[..., T], *args: object) -> T:
+    """Wrap a forced-XLA call in an unadmitted `rime.xla_passthrough` composite on CUDA targets so
+    XLA:GPU's Stage 5 `RimeFusionRewriter` leaves it untouched even under direct `jax.jit().compile()`,
+    while `RimeCompositeRewriter` cleanly declines it (absent `output_dims`) and `CallInliner` restores the
+    plain XLA operation."""
+    from dew._rime.rows_dispatch import target_sm
+
+    if (target_sm() is None or _PLANNING.get() is not None or _MEANING.get()
+            or not rime_composites_supported()):
+        return fn(*args)
+    leaves, treedef = jax.tree_util.tree_flatten(args)
+    if not leaves or not all(isinstance(leaf, jax.Array) for leaf in leaves):
+        return fn(*args)
+
+    def body(*flat: jax.Array) -> T:
+        return fn(*treedef.unflatten(flat))
+
+    return lax.composite(body, name="rime.xla_passthrough", version=COMPOSITE_VERSION)(*leaves)
+
+
 def _logistic_f32(x: jax.Array) -> jax.Array:
     """Logistic sigmoid in float32 without `jax.nn.sigmoid`."""
     return jnp.reciprocal(jnp.float32(1.0) + jnp.exp(-x))

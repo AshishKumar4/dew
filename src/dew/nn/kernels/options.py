@@ -109,16 +109,15 @@ def _run_passes() -> dict[str, Option]:
     return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
-def rime_passes_disabled(*, xla_choice: bool = False) -> str | None:
+def rime_passes_disabled() -> str | None:
     """The Rime XLA:GPU pass(es) the current compile context disables, or None: both `RIME_REWRITER_PASS`
     where a block open here compiles as XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`,
-    a reference arm's), else `RIME_FUSION_PASS` alone on any explicit `xla` kernel choice (ambient or carried
-    on the lowered module from a call-scoped `kernels.use(...="xla")` block) so explicit `rime.*` composites
-    stay active (`RIME_COMPOSITE_PASS`)."""
+    a reference arm's), else `RIME_FUSION_PASS` alone on any explicit `xla` kernel choice so explicit
+    `rime.*` composites stay active (`RIME_COMPOSITE_PASS`)."""
     disabled = set(str(compiler_options().get(DISABLED_PASSES, "")).split(","))
     if {RIME_FUSION_PASS, RIME_COMPOSITE_PASS} <= disabled:
         return RIME_REWRITER_PASS
-    if xla_choice or any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
+    if any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
         return RIME_FUSION_PASS
     return None
 
@@ -1981,15 +1980,11 @@ def kernel_context() -> KernelContext:
     by where they run (`_price_device`'s `provenance`): a kernel's body is one lowered for an attached GPU
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
-    from jax.experimental.xla_metadata import set_xla_metadata
-
-    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import compiling
 
     with (_records.scoped(_PASSING, value=True),
           _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
-          _cache.KERNEL_CHOICES(()), set_xla_metadata(**{generation.RIME_XLA_CHOICE_ATTR: None}),
-          _cache.KERNEL_PINS(()), _cache.unrecorded(),
+          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
