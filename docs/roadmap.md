@@ -28,7 +28,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Model consumers fused through the template's hooks. [1376, 3422, 14084]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
-- Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
@@ -92,7 +91,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [16588]
 - Final post18 native wheels and Python correction. [19945]
-- Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580, 15633, 20321]
+- Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580, 20321]
 - P1 findings. [19771, 20167, 20184]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]
