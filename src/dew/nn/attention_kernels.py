@@ -53,6 +53,10 @@ def cudnn_max_head_dim() -> int:
     return 256 if named is not None and named >= (9, 0) else 128
 
 
+CUDNN_ATTENTION_LEAST = (8, 0)
+"""The least CUDA compute capability whose GPUs take cuDNN's fused attention, in bf16 and fp16
+(`CUDNN_SUPPORTS`; the runtime's cuDNN probe, `dew.runtime_calls._probe`)."""
+
 FLASH_MAX_HEAD_DIM = 256
 # FlashAttention backward >192 requires sm80 or sm90+.
 FLASH_MAX_BACKWARD_HEAD_DIM = 192
@@ -256,8 +260,8 @@ def cudnn_packs(own: bool, bounded: bool, hidden: bool) -> bool:
 CUDNN_SUPPORTS = (
     _WHOLE_PRODUCTS,
     _ON_GPU,
-    _Need('capability', lambda case: generation.cuda_at_least(8, 0), "cuDNN takes bf16 and fp16 from sm80",
-                row=INHERENT),
+    _Need('capability', lambda case: generation.cuda_at_least(*CUDNN_ATTENTION_LEAST),
+                "cuDNN takes bf16 and fp16 from sm80", row=INHERENT),
     _Need('dtype', lambda case: cudnn_takes(case.dtype), lambda case: f"the query is {case.dtype}",
                 row=INHERENT),
     _Need('head_dim', lambda case: case.head_dim % 8 == 0 and case.head_dim <= cudnn_max_head_dim(),
