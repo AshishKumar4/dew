@@ -83,9 +83,10 @@ def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tens
     any config whose kernel asks more of the B200's 512 columns of tensor memory than it holds (960 at 32-wide
     value blocks; row 19543, where row 16783's port refused the gradient whole)."""
 
+    args = _delta_operands(16, 48, per_key=False)
     with generation.chosen(gated_delta_rule="fla"):
         for run in (_gated_delta, _delta_gradients):
-            found = _measured_routes(Choice.GATED_DELTA_RULE, "sm100", run, *_delta_operands(16, 48, False))
+            found = _measured_routes(Choice.GATED_DELTA_RULE, "sm100", run, *args)
             assert {kernel for kernel, _ in found} == {"fla"}, (run.__name__, found)
 
 
