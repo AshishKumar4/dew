@@ -927,7 +927,7 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
                 with generation.assumed("sm90"), generation.routes() as taken:
                     check(jax.eval_shape(read_norm, {"params": {"scale": scale}}, streams, shared), split)
                 chosen = {r.kernel for r in taken if r.choice is generation.Choice.RMS_NORM}
-                assert chosen == {"rime"}, taken
+                assert chosen == ({"rime"} if composites.rime_composites_supported() else {"xla"}), taken
     # An Explicit split of the features beside an Auto batch axis the read's logical axes name: the map
     # places the weights as the rows, no reshard naming the Auto axis.
     mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
@@ -1242,6 +1242,7 @@ def _summed_across(kernel: str, at: int, operands, cotangent) -> tuple | None:
         total.shape[-1] + lanes.shape[0]
 
 
+@RIME_LAUNCHES
 @pytest.mark.parametrize("name", ["sm90", "sm100"])
 def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
     """The read and its norm at a hyper-connected 4-stream model's width, forward and reverse, lowered for
@@ -1266,6 +1267,7 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
     assert [(call.kind, call.name) for call in calls] == [("rime", "mhc_collapsed_norm")] * 2, calls
 
 
+@RIME_LAUNCHES
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
     """Grouped and injected residuals run one Rime launch each way. The reverse computes
     the injection gradient itself, leaving only the reduction over streams for the branch."""

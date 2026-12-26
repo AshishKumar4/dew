@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from generation_support import RIME_LAUNCHES
 from interop_support import assert_restores
 from model_support import attending
 from reference_error import assert_as_exact, dew_path
@@ -165,6 +166,7 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(on
         assert len(jax.tree.leaves(state["intermediates"])) == model.num_layers * len(sites) > 0
 
 
+@RIME_LAUNCHES
 def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     """A bf16 Qwen4-Exp gated site (`hyper_connections.GatedResidual`) lowered for H100s under a trainer's
     layout, forward and reverse, the fused norm chosen: on an automatic data axis splitting its rows it runs
@@ -212,6 +214,7 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
+@RIME_LAUNCHES
 @pytest.mark.parametrize("factors", [jnp.bfloat16, jnp.float32])
 def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(factors):
     """The grouped write accepts fp32 factors on bf16 streams, and the down projection
@@ -249,6 +252,7 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(fact
     assert (8192, 260) in reads and (8192, 4) not in reads, reads
 
 
+@RIME_LAUNCHES
 def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
     """The bf16 Qwen4-Exp decoder's training step (its gated sites and its per-layer n-gram embedding's key,
     query and gated norms, `engram.PLELayer`) lowered for H100s on an automatic data axis splitting its rows,
@@ -281,6 +285,7 @@ def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
     assert norms and all(kernel == "rime" for _, kernel in norms), norms
 
 
+@RIME_LAUNCHES
 def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
     """A decoder over hyper-connection streams (each site's read its streams summed at the site's weights,
     `HyperConnections`), its training step lowered for an H100 with the fused norm chosen: each sublayer's
@@ -335,6 +340,7 @@ def test_a_collapsed_norm_reads_streams_of_any_leading_rank(groups):
         np.testing.assert_array_equal(np.asarray(held).reshape(6, 8), np.asarray(flattened))
 
 
+@RIME_LAUNCHES
 def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
     """Rows' unweighted RMS norm (`norms.unweighted_rmsnorm`, as a DeepSeek V4 query's reads it) in fp32,
     differentiated forward and lowered for an H100 with the fused norm chosen: the launch's portable path is
