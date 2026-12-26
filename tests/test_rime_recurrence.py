@@ -418,7 +418,7 @@ def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind)
     bf16, fp32 = jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)
     if kind == "diagonal":
         operands = (shaped(rows, length, channels), shaped(rows, length, channels, dtype=jnp.float32))
-        case = diagonal.DiagonalCase(varying=False, shape=(rows, length, channels), dtype=bf16,
+        case = diagonal.ChannelCase(varying=False, shape=(rows, length, channels), dtype=bf16,
                                      gate_dtype=fp32, group=1, starts=False)
 
         def scanned(*operands):
@@ -429,7 +429,7 @@ def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind)
         operands = (tokens, tokens, shaped(channels, states, dtype=jnp.float32), laid, laid, channel)
         case = recurrence_selective.SelectiveCase(
             varying=False, shape=(rows, length, channels), dtype=bf16, step_dtype=bf16, rows_dtype=bf16,
-            states=states, biased=False, starts=False, forked=False, fast=True)
+            states=states, biased=False, starts=False, slots=None, fast=True)
 
         def scanned(*operands):
             return recurrence_selective.selective_scan(*operands, None, None, portable=portable)[0]
@@ -452,3 +452,73 @@ def test_a_channel_walk_plans_its_spans_on_the_devices_own_multiprocessors(kind)
     state = (channels,) if kind == "diagonal" else (channels, states)
     assert entering == ((rows, -(-length // device), *state), "f32")
     assert reverse.signature[0][len(operands)] == entering
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
+    """Train a Mamba-1 scan with three documents per row, two given states and a slot for the state a
+    document leaves behind. The H100 program reads the fork table at run time. Both directions use
+    Rime's native channel walk without spilling."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import recurrence_selective
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.mixers.mamba import selective_scan as portable
+
+    tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((2, 128, 16), jnp.bfloat16)
+    rates = jax.ShapeDtypeStruct((256, 16), jnp.float32)
+    channel = jax.ShapeDtypeStruct((256,), jnp.float32)
+    given = jax.ShapeDtypeStruct((2, 2, 256, 16), jnp.float32)
+    boundaries = jax.ShapeDtypeStruct((2, 128), jnp.bool_)
+    slots = jax.ShapeDtypeStruct((2, 3), jnp.int32)
+
+    def trained(x, pre, a, b, c, skip, bias, state, starts, loads, stores):
+        def scan(x, pre, a, b, c, skip, bias, state):
+            return recurrence_selective.selective_scan(x, pre, a, b, c, skip, state, starts,
+                                                       portable=portable, loads=loads, stores=stores, held=1,
+                                                       dt_bias=bias)
+        outputs, pulled = jax.vjp(scan, x, pre, a, b, c, skip, bias, state)
+        return pulled(outputs)
+
+    operands = (tokens, tokens, rates, rows, rows, channel, channel, given, boundaries, slots, slots)
+    lowered = lowered_for(trained, operands, "sm90")
+    calls = kernel_calls(lowered)
+    names = sorted(call.name for call in calls if call.kind == "rime")
+    assert names == ["selective_scan", "selective_scan_bwd"], names
+    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+    assert native and all(each.spills == 0 for each in native), native
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
+    """A packed RWKV4 step with bf16 keys and fp32 values. Keep three fp32 carry components per turn,
+    including the last partial turn, and train directly from those checkpoints."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.nn.kernels.templates import assembled
+
+    channels, length = 128, 301
+    channel = jax.ShapeDtypeStruct((channels,), jnp.float32)
+    keys = jax.ShapeDtypeStruct((2, length, channels), jnp.bfloat16)
+    values = jax.ShapeDtypeStruct(keys.shape, jnp.float32)
+    state = jax.ShapeDtypeStruct((2, 3, channels), jnp.float32)
+    starts = jax.ShapeDtypeStruct((2, length), jnp.bool_)
+
+    def trained(*inputs):
+        outputs, pull = jax.vjp(lambda *args: wkv4(*args, inputs[-1]), *inputs[:-1])
+        return outputs, pull(outputs)
+
+    lowered = lowered_for(trained, (channel, channel, keys, values, state, starts), "sm90")
+    calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
+    forward, = [call for call in calls if call.name == 'wkv4']
+    reverse, = [call for call in calls if call.name == 'wkv4_bwd']
+    (rows, turns, components, width), dtype = forward.signature[1][2]
+    assert (rows, components, width, dtype) == (*state.shape, 'f32')
+    assert 1 < turns < length
+    assert reverse.signature[0][4] == forward.signature[1][2]
+    binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
+    assert len(binaries) == 2 and all(binary.spills == 0 for binary in binaries), binaries
