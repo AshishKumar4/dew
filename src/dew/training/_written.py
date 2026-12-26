@@ -108,6 +108,37 @@ def saved_checkpoint[L, E](
     return time.perf_counter() - began
 
 
+def warmed_programs[L, E](trainer: Trainer[L, E], interval: Interval, state: TrainState) -> None:
+    """The programs a run compiling its own first runs on its results and state past its first steps,
+    compiled over their shapes and admitted to a pool's communicators as an evaluation's are (`admitting`)
+    as its first step ends (`Trainer._warmed`), on the loop, where the step's other results' programs first
+    ran: a later log's token sum and a save's (`saved_programs`)."""
+    from dew.nn.kernels.options import shapes_of
+    from dew.training.evaluation import admitting
+    from dew.training.interval import added_tokens
+
+    def compiled() -> None:
+        if interval.tokens_counted and interval.book is not None:
+            tokens = shapes_of(interval.book.tokens)
+            added_tokens(tokens, tokens)
+        if trainer.checkpoints is not None:
+            saved_programs(trainer, shapes_of(state))
+
+    admitting(trainer.device_mesh, "the programs past a run's first steps", compiled)
+
+
+def saved_programs[L, E](trainer: Trainer[L, E], state: TrainState) -> None:
+    """The programs a save of the run's `state` runs (`saved_checkpoint`), compiled over its shapes where
+    programs are collected (`options.collecting`): its refusal's check (`first_non_finite`) and its layout's
+    cut of what it holds (`_Laid.cut`), its window left out as a save leaves it out. A run compiling its own
+    compiles them as its first step ends (`Trainer._warmed`), and a build compiled ahead with its step
+    (`dew.training.ahead`), so no save compiles on the loop."""
+    from dew.nn.finite import first_non_finite
+
+    first_non_finite(state)
+    _Laid(staging=trainer._staging).cut(state.with_window(None))
+
+
 def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
                               position: _position.Place, interval: Interval, run: FitRun, *,
                               weights_only: bool = False) -> Envelope:

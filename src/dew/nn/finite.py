@@ -15,7 +15,7 @@ import optax
 
 from dew._coordination import read_by_holders
 from dew.nn.host_memory import lying
-from dew.nn.kernels.options import program
+from dew.nn.kernels.options import collected, program
 from dew.optim_schedules import injected_edited
 
 if TYPE_CHECKING:
@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 
 
 def _inexact(leaf) -> bool:
-    """Whether `leaf` is an array of floating or complex values, the only ones that can be non-finite."""
-    return isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.inexact)
+    """Whether `leaf` is an array of floating or complex values, the only ones that can be non-finite, or the
+    shape of one (`first_non_finite`'s programs compiled over a state's shapes)."""
+    return isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and jnp.issubdtype(leaf.dtype, jnp.inexact)
 
 
 @lying
@@ -91,7 +92,9 @@ def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
     each check, took 0.19 s a check of the 4B's 1,493 leaves on a GH200 (UB-6861-FIT2). A placement no device
     of this process's holds (a pipeline stage's mesh another process's devices make, `StageLocal.saved`) is
     read by the processes that hold it, and every process takes their verdicts in one round, so each answers
-    alike (row 10780: each rank read each stage's scalar, those outside a stage holding none of it)."""
+    alike (row 10780: each rank read each stage's scalar, those outside a stage holding none of it). Over
+    leaves' shapes where programs are collected (`options.collecting`: a run's warm-up, a build compiled
+    ahead) its programs compile and every flag reads true."""
     groups: dict[tuple, list[int]] = {}
     for index, leaf in enumerate(leaves):
         sharding = leaf.sharding
@@ -103,8 +106,8 @@ def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
         if not leaves[members[0]].sharding.addressable_devices:
             read.append(None)
         elif memory not in (None, "device"):
-            read.append([_held_flag(program(leaf_finite)(jax.device_put(
-                leaves[index], leaves[index].sharding.with_memory_kind("device")))) for index in members])
+            read.append([_held_flag(program(leaf_finite)(_in_device_memory(leaves[index])))
+                         for index in members])
         else:
             held = [leaves[index] for index in members]
             read.append([True] * len(members) if _held_flag(program(all_finite)(held)) else
@@ -117,9 +120,18 @@ def finite_flags(leaves: Sequence[jax.Array]) -> list[bool]:
     return flags
 
 
+def _in_device_memory(leaf: jax.Array | jax.ShapeDtypeStruct) -> jax.Array | jax.ShapeDtypeStruct:
+    """`leaf`, held in host memory, brought to its devices' memory, or its shape there."""
+    sharding = leaf.sharding.with_memory_kind("device")
+    if isinstance(leaf, jax.ShapeDtypeStruct):
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
+    return jax.device_put(leaf, sharding)
+
+
 def _held_flag(finite: jax.Array) -> bool:
-    """A verdict replicated over its placement's devices, read from one this process holds."""
-    return bool(jax.device_get(finite.addressable_data(0)))
+    """A verdict replicated over its placement's devices, read from one this process holds; true where
+    programs are collected, which hand back shapes (`options.collecting`)."""
+    return collected() or bool(jax.device_get(finite.addressable_data(0)))
 
 
 def first_non_finite(state: TrainState) -> str | None:

@@ -59,7 +59,7 @@ from dew._keys import parameter_key, parameters_key
 from dew.distributed.held_rows import HeldRows
 from dew.mesh import STAGE_AXIS, LayoutRefused
 from dew.nn import programs
-from dew.nn.kernels.options import owned_program, program
+from dew.nn.kernels.options import collected, owned_program, program
 from dew.nn.kernels.templates.layout import entrywise
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
 from dew.nn.sharding import boxed, held_by_stage, spec_partitions, with_partitions
@@ -458,30 +458,31 @@ class StageLocal:
         """`state` as a checkpoint holds it, every layer `layers_N`, each row an array on its own
         stage's devices made from that stage's shards: a device copies its own rows, and nothing
         moves between stages. Compiles the restore restack (`restored`) and, on one stage, the fit's
-        donated unstack (`whole`) ahead off the step, so a resume compiles nothing new."""
-        def cut(path, leaf: jax.Array, shape: tuple[int, ...]) -> list[jax.Array]:
+        donated unstack (`whole`) ahead off the step, so a resume compiles nothing new. Over `state`'s
+        shapes where programs are collected (`options.collecting`: a run's warm-up and a build compiled
+        ahead, `dew.training._written.saved_programs`) its cuts compile, and its resume's (`resumed`), which
+        a save of arrays compiles, do not."""
+        resumed = not collected()
+
+        def cut(path, leaf: jax.Array | jax.ShapeDtypeStruct, shape: tuple[int, ...]) -> list:
             sharding = leaf.sharding
             assert isinstance(sharding, NamedSharding), "a stacked leaf is placed on the stage axis"
             rows, count = [], math.prod(shape) // self.stages
             for stage in range(self.stages):
                 devices = stage_mesh(self.mesh, stage)
-                held = set(devices.devices.flat)
-                # A process outside the stage holds none of its piece, whose dtype it states (row 10780).
-                piece = jax.make_array_from_single_device_arrays(
-                    (1, *leaf.shape[1:]),
-                    _sharded(sharding, devices, (None, *spec_partitions(sharding.spec)[1:])),
-                    [shard.data for shard in leaf.addressable_shards if shard.device in held],
-                    dtype=leaf.dtype)
+                piece = _stage_piece(leaf, devices,
+                                     _sharded(sharding, devices, (None, *spec_partitions(sharding.spec)[1:])))
                 row = _sharded(sharding, devices, spec_partitions(sharding.spec)[len(shape):])
                 # Each row a checkpoint holds on its own stage's devices, on part of a pool (`apart`).
                 rows.extend(program(_cut_piece, static_argnames="stacked", out_shardings=(row,) * count)(
                     piece, stacked=len(shape)))
-                _stacked_ahead(count, leaf.shape[len(shape):], leaf.dtype, row, shape[1:],
-                               _piece_sharding(row, devices, len(shape)))
+                if resumed:
+                    _stacked_ahead(count, leaf.shape[len(shape):], leaf.dtype, row, shape[1:],
+                                   _piece_sharding(row, devices, len(shape)))
             return rows
 
         def saved_tree(tree):
-            if self.stages == 1:
+            if self.stages == 1 and resumed:
                 self._whole_ahead(tree)
             return self.layered(tree, cut)
 
@@ -575,6 +576,20 @@ class _Unstacked(dict):
 
 _MIRRORS = ("variables", "opt_state", "ema", "compute")
 """The train-state fields that hold or mirror the variables, which a stage-local state stacks alike."""
+
+
+def _stage_piece(leaf: jax.Array | jax.ShapeDtypeStruct, devices: Mesh, sharding: NamedSharding
+                 ) -> jax.Array | jax.ShapeDtypeStruct:
+    """A stage's piece of a stacked `leaf`, placed by `sharding` on the stage's `devices`: an array of the
+    shards it holds there, or its shape where `leaf` is one. A process outside the stage holds none of its
+    piece, whose dtype it states (row 10780)."""
+    shape = (1, *leaf.shape[1:])
+    if isinstance(leaf, jax.ShapeDtypeStruct):
+        return jax.ShapeDtypeStruct(shape, leaf.dtype, sharding=sharding)
+    held = set(devices.devices.flat)
+    return jax.make_array_from_single_device_arrays(
+        shape, sharding, [shard.data for shard in leaf.addressable_shards if shard.device in held],
+        dtype=leaf.dtype)
 
 
 def _cut_piece(piece: jax.Array, *, stacked: int) -> tuple[jax.Array, ...]:

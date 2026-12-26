@@ -413,15 +413,16 @@ def test_a_run_compiled_ahead_for_this_gpu_compiles_nothing_on_it_and_is_refused
     """A run handed its step compiled ahead for this GPU where no GPU is visible, two microbatches a step and
     sampled every second step, trains eight steps, evaluated, previewed and saved every third, in a fresh
     process compiling nothing on the GPU: its start, its window's allocation, its split step's whole, its
-    counters, its latest sample, its log's copies, its logged tokens' sum, its evaluations' keys, loss, sums
-    and reduction and its previews' sampling (the evaluation warm-up's one program list,
-    `evaluation.warmed_ahead`, T83) were compiled with the step (`AheadOfTime.starts`; row 4752), and its
-    bf16 compute's narrow copies, which it makes, were too (row 4777); the evaluation warm-up starts past its
-    first step's result. A fresh process resuming it from its sixth step's save reads its cursor and its rung
-    there and ends on the same weights, bit for bit. The run compiling its own programs (`plain`) compiles its
-    evaluations' and previews' on the warm-up's thread beside training: past its second step its own thread
-    compiles nothing, the evaluating steps' none. A fresh process whose XLA computes otherwise is refused that
-    step by the trainer's loader: the one rule every loader holds (row 3606)."""
+    counters, its latest sample, its log's copies, its logged tokens' sum, its saves' check and cut, its
+    evaluations' keys, loss, sums and reduction and its previews' sampling (the evaluation warm-up's one
+    program list, `evaluation.warmed_ahead`, T83) were compiled with the step (`AheadOfTime.starts`; row
+    4752), and its bf16 compute's narrow copies, which it makes, were too (row 4777); the evaluation warm-up
+    starts past its first step's result. A fresh process resuming it from its sixth step's save reads its
+    cursor and its rung there and ends on the same weights, bit for bit. The run compiling its own programs
+    (`plain`) compiles its saves' and later logs' as its first step ends and its evaluations' and previews'
+    on the warm-up's thread beside training: past its second step its own thread compiles nothing, the
+    evaluating steps' none. A fresh process whose XLA computes otherwise is refused that step by the
+    trainer's loader: the one rule every loader holds (row 3606)."""
     own = BuildTarget.of(jax.devices()[:1])
     for name, text in (("quiet_build.py", QUIET_BUILD), ("fine_tune.py", FINE_TUNE),
                        ("refused.py", TRAIN_REFUSED)):

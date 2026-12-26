@@ -200,6 +200,59 @@ def test_a_fit_compiled_ahead_with_no_tracker_compiles_the_preview_it_asks_for()
     assert previewed > plain, (sorted(previewed - plain), sorted(plain - previewed))
 
 
+def test_a_fit_compiled_ahead_that_saves_compiles_its_saves_programs_with_its_step(tmp_path):
+    """A fit compiled ahead by a trainer that saves compiles its saves' check and cut with its step
+    (`saved_programs`), more programs than the same fit saving nothing, so the run handed them compiles
+    none at its first save (the GPU tier's fine-tune: they compiled there where JAX's cache held none)."""
+    from dew.checkpoints import Checkpoints, Keep
+    from dew.data.sources.memory import Memory
+    from dew.training.ahead import compile_ahead
+
+    batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
+    validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
+
+    def programs(checkpoints) -> set[str]:
+        trainer = fine_tune(MeshSpec().build(gpus("sm80")), samples=PREVIEW, checkpoints=checkpoints)
+        fit = {**previewing_fit(validation), "checkpoint_every": 3 if checkpoints else None}
+        return set(compile_ahead(trainer, batch, fit=fit).starts)
+
+    saved = programs(Checkpoints(str(tmp_path / "run"), keep=Keep(ranked=False)))
+    unsaved = programs(None)
+    assert saved > unsaved, (sorted(saved - unsaved), sorted(unsaved - saved))
+
+
+def test_a_fit_compiling_its_own_programs_compiles_none_on_its_loop_past_its_second_step(tmp_path):
+    """A fine-tune compiling its own programs, logged every second step, evaluated, previewed and saved every
+    third (`previewing_fit`), compiles nothing on its loop's thread past its second step: its later logs'
+    token sum and its saves' check and cut compiled as its first step ended (`Trainer._warmed`), its
+    previews' placement of their weights beside its evaluations' programs on the warm-up's thread
+    (`_packed_leaf`), as the GPU tier's fine-tune asks of its plain run."""
+    import threading
+
+    from dew.checkpoints import Checkpoints, Keep
+    from dew.data.sources.memory import Memory
+    from dew.training import Inspection, LocalTracker
+
+    loop, heard = threading.current_thread().name, []
+
+    class Heard(LocalTracker):
+        def log(self, scalars, step):
+            super().log(scalars, step)
+            heard.append((step, sum(program.thread == loop for program in compiles.programs
+                                    if program.kind == "compiled")))
+
+    with Compiles(None) as compiles:
+        run = fine_tune(MeshSpec().build(jax.devices()[:1]), split=2, inspection=Inspection(every=2),
+                        dtype="bfloat16", samples=PREVIEW, tracker=Heard(tmp_path / "tracked"),
+                        checkpoints=Checkpoints(str(tmp_path / "run"), keep=Keep(ranked=False)))
+        data = Memory(token_rows(VOCAB, 4 * BATCH, SEQ_LEN + 1, seed=2)).batch(BATCH)
+        validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
+        run.fit(data, **previewing_fit(validation))
+    made = [(program.name, program.where) for program in compiles.programs
+            if program.kind == "compiled" and program.thread == loop]
+    assert len({count for _, count in heard}) == 1, (heard, made[heard[0][1]:])
+
+
 def test_a_fit_planned_ahead_with_no_tracker_reads_a_validation_its_previews_alone_consume():
     """A fit planned ahead (`ahead.fit_plan`) by a trainer holding no tracker, as a run's configuration
     plans one (`RunConfig.compiled_ahead`), over a validation its previews alone consume (an objective of no

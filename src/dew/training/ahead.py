@@ -1382,14 +1382,9 @@ def probes_handed(probes: Mapping[str, Executable], target: BuildTarget) -> None
     loaded onto the one GPU a probe runs on, by its fingerprint there (`options.placed`), where that GPU is
     one of `target`'s (`BuildTarget.differences` of it none); none on another's, whose probes compile."""
     one = dataclasses.replace(target, devices=1)
-
-    def handed(devices: Sequence) -> dict[str, Callable[[], jax.stages.Compiled]]:
-        if not devices or one.differences(BuildTarget.of(devices[:1])):
-            return {}
-        return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
-                for digest, probe in probes.items() for device in devices}
-
-    hand_probes(handed)
+    hand_probes({options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
+                 for device in jax.local_devices() if device.platform == "gpu"
+                 and not one.differences(BuildTarget.of([device])) for digest, probe in probes.items()})
 
 
 class Compile(Protocol):
@@ -2455,6 +2450,7 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
     from dew.distributed.placement import allocated_bytes, placed_shapes
     from dew.state import apart, taken, together
     from dew.training._windows import allocated_window
+    from dew.training._written import saved_programs
     from dew.training.interval import added_tokens, book_shapes, booked, bookkeep, copied, latest, streak_of
 
     candidate, split = planned.candidate, planned.split
@@ -2485,12 +2481,13 @@ def _results_programs[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], start:
             added_tokens(counted.tokens, counted.tokens)
             with _collected(programs, _arguments):
                 copied(together(moving, frozen))
-    if trainer._staging.stages == 1:
-        # One stage's fit unstacks its returned state onto its stored layers (`Trainer.fit`, row 7322).
-        moving = compiled_output_shapes(planned.executable)[0]
-        with _collected(programs, _arguments):
-            trainer._staging.stored(dataclasses.replace(together(moving, frozen), compute=None),
-                                    consumed=True)
+    returned = together(compiled_output_shapes(planned.executable)[0], frozen)
+    with _collected(programs, _arguments):
+        if trainer.checkpoints is not None:
+            saved_programs(trainer, returned)
+        if trainer._staging.stages == 1:
+            # One stage's fit unstacks its returned state onto its stored layers (`Trainer.fit`, row 7322).
+            trainer._staging.stored(dataclasses.replace(returned, compute=None), consumed=True)
     if plan is not None:
         with _collected(programs, _weights_among(trainer.objective._pipeline_weights(placed, None))):
             trainer._evaluator().warmed_ahead(plan, placed, start.shardings,

@@ -143,7 +143,7 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
-from dew.training._written import read_taken, reported_outcome, saved_checkpoint
+from dew.training._written import read_taken, reported_outcome, saved_checkpoint, warmed_programs
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import AtSteps, Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
@@ -1050,28 +1050,28 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Warm validation over its shapes once a rung, beside training where it may, reading the autotuner's
-        picks the run's own compiles made and measuring none (`Evaluator.warmed`); where it may not (a pool's,
-        a profiled or tuned run's), or with no shapes, the evaluation compiles where it first runs."""
-        if (not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed
-                or (batches := run.validation_shapes) is None):
+        """Once a rung, as its first step ends, the programs the run first runs past its first steps: its
+        results' and state's here, on the loop (`warmed_programs`), its validation's beside training where
+        it may, reading the autotuner's picks the run's own compiles made and measuring none
+        (`Evaluator.warmed`); where it may not (a pool's, a profiled or tuned run's), or with no shapes,
+        each evaluation compiles where it first runs. A run handed programs compiled ahead takes them."""
+        if (rung := self._compiler.current()) == run.warmed:
             return
         from dew.telemetry.profile import active_profile
 
+        run.warmed, began = rung, time.perf_counter()
+        warmed_programs(self, interval, state)
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
                       and not self.tune_kernels and not pgle_runs() and self.profile is None)
-        run.warmed = rung
-        if not background:
-            # A warm the loop would wait out, every process's beside a pool's or a profile's: each evaluation
-            # compiles its own programs where it first runs, the loop never blocked for it.
-            return
-        state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
-                                              compute=None, inner=None))
-        warm = functools.partial(self._evaluator().warmed, run, plan, rung, state, shardings,
-                                 self._compiler.links(self.device_mesh), batches)
-        began = time.perf_counter()
-        run.startup.warm.start(warm)
+        # A warm the loop would wait out, every process's beside a pool's or a profile's, is none: each
+        # evaluation compiles its own programs where it first runs, the loop never blocked for it.
+        if background and plan.evaluates_midway and (batches := run.validation_shapes) is not None:
+            evaluated = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
+                                                      compute=None, inner=None))
+            run.startup.warm.start(functools.partial(
+                self._evaluator().warmed, run, plan, rung, evaluated, shardings,
+                self._compiler.links(self.device_mesh), batches))
         run.other += (blocked := time.perf_counter() - began)
         interval.compiling += blocked
 
