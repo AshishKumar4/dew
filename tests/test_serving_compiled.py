@@ -2,7 +2,9 @@
 weights, and which stored picks and refusals they take."""
 
 import collections
+import contextlib
 import dataclasses
+import itertools
 import math
 
 import jax
@@ -14,6 +16,7 @@ from kernel_compile import compiling_for
 from model_support import allocated_cache, initialized
 from serving_support import MESHES, placed
 
+from dew import _cache
 from dew._rime import composites
 from dew.inference import TextGeneration, serving_kernel
 from dew.inference.serving import DenseKV, PagedKV, Server
@@ -21,7 +24,7 @@ from dew.inference.serving_programs import Programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import stacks_depths
 from dew.nn.host_memory import on_host
-from dew.nn.kernels import generation, options
+from dew.nn.kernels import generation, options, tuning
 from dew.nn.kv_cache import CURSOR, TABLE, KVCache, leaf_name
 from dew.sampling import Sampling
 from dew.telemetry import hlo
@@ -488,3 +491,102 @@ def test_a_step_refused_its_settled_reads_has_the_next_of_its_kind_compile_once(
     assert tried == stated
 
 
+def carried(compiled) -> set[tuple[str, str | None]]:
+    """The kernels an executable carries, each with the launch it was made for."""
+    from dew.nn.kernels.templates.assembled import binaries
+
+    return {(each.kernel, each.launch) for each in binaries(compiled)}
+
+
+def usable_picks(launch):
+    """Each config of `launch` but its own that a stored timing may pick for it, in one order on every run: a
+    launch's configs are a set."""
+    import tokamax
+
+    from dew.nn.kernels import tuning_run
+
+    for config in sorted(launch.keyed.autotuning_configs, key=repr):
+        timed = tuning.Timings({config: tokamax.BenchmarkData(
+            compile_time_ms=0.0, lower_time_ms=0.0, evaluation_times_ms=(1.0,), metadata={})})
+        if config != launch.config and (pick := tuning_run._usable(timed, [launch])) is not None:
+            yield pick
+
+
+@contextlib.contextmanager
+def stored_pick(launch, pick):
+    """`pick` stored for `launch` within the block."""
+    from dew.nn.kernels import tuning_run
+
+    stored = launch.op.get_autotuning_cache(tuning_run._mesh_kind(launch.placed))
+    key = launch.keyed.autotuning_cache_key
+    stored[key] = pick
+    _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
+    try:
+        yield
+    finally:
+        del stored[key]
+        _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
+
+
+def test_a_servers_programs_launch_the_picks_stored_for_their_launches():
+    """A server's program (`serving_kernel.Dispatched`), compiled for an A100, launches the config stored for
+    one of its launches where its server tunes, alone or as one of a pool, as a program with that config
+    pinned does, and its launches' own where it does not, before and after (row 18968: a tuned lowering was
+    dropped for the untuned program's executable; row 19117: a pool's steps read none)."""
+    from test_tuning import _shapes, loss
+
+    mesh, _, placed = on_gpus("sm80")
+    program = options.program(lambda x, dt, a, b, c, d, h0, settled: jax.grad(
+        loss, argnums=(0, 1, 2, 3, 4, 5, 6))(x, dt, a, b, c, d, h0), static_argnums=(7,))
+
+    def compiled(**tuned) -> set[tuple[str, str | None]]:
+        dispatched = serving_kernel.Dispatched(program, varying=(), **tuned)
+        return carried(dispatched.prepared(*placed(_shapes(64)))[0])
+
+    with compiling_for("sm80", mesh):
+        with tuning.seen() as found:
+            own = compiled()
+        launch, pick = next((each, pick) for each in found for pick in usable_picks(each))
+        with tuning.pinned({type(launch.op): next(iter(pick))}):
+            pinned = compiled()
+        with stored_pick(launch, pick):
+            read = [compiled(read_picks=True, pooled=pooled) for pooled in (False, True)]
+            assert compiled() == own != pinned
+    assert read == [pinned, pinned]
+
+
+def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
+    """The launches a pool's compile lowers again are every process's spills together (row 19211): one that
+    found none takes the launch its peer reports, of the two configs its program launches alike the one the
+    peer names, with the roles that spilled; a spill either process's program launches nowhere is refused on
+    both; and a process compiling alone keeps its own list."""
+    from kernel_compile import lowered_for
+    from test_tuning import _shapes, picked, step, traced
+
+    from dew.nn.kernels import mamba_ssd
+    from dew.nn.kernels.templates import refusals, report
+
+    # A chunk state's launch at another config of its space than its own, beside its own.
+    state = next(launch for launch in traced(64) if isinstance(launch.op, mamba_ssd.ChunkState))
+    other = picked(state)
+
+    def twice(*given):
+        own = step()(*given)
+        with tuning.pinned({mamba_ssd.ChunkState: other}):
+            return own, step()(*given)
+
+    lowered = lowered_for(twice, _shapes(64), "sm80")
+    spilled = next(first for first, second in itertools.permutations(refusals._launches(lowered), 2)
+                   if first[0] == second[0])
+    vote = [spilled[0], tuning.encoded(spilled[1]), "kernel", ["consumer"]]
+
+    def beside(peer, lost=False):
+        """A pool of this process and one that votes `peer`, and says whether it `lost` a launch."""
+        return lambda ours: [ours, peer if isinstance(ours, list) else lost]
+
+    monkeypatch.setattr(jax, "process_count", lambda: 2)
+    assert report._agreed_refusals([], lowered, beside([vote])) == [(spilled, ("kernel", ("consumer",)))]
+    assert report._agreed_refusals([], lowered, None) == []
+    for pool in (beside([["another launch", *vote[1:]]]), beside([vote], lost=True)):
+        with pytest.raises(RuntimeError):
+            report._agreed_refusals([], lowered, pool)

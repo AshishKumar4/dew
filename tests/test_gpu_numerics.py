@@ -163,4 +163,4 @@ def seams_cells(without_deterministic_ops) -> list[Cell]:
     return [Cell(f"a GPU host's CPU runs the seams its placement chooses: {implementation}",
                  functools.partial(norm_swiglu_tests.a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses,
                                    without_deterministic_ops, implementation), at_run=ON_THE_HOST)
-            for implementation in ("auto", "pallas")]
+            for implementation in ("auto", "rime")]
