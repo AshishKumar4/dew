@@ -3,9 +3,8 @@ token's Sinkhorn-normalized matrix and blended toward the pass's total at the la
 (`norm_swiglu.memory_blend`), forward and backward through the kernel on par with XLA's arithmetic from
 float64, at a narrow width and a 2048-wide stream's.
 
-The kernel under test is the Pallas one, named where the cells run it (its selector,
-`norm_swiglu.MEMORY_BLEND`, takes XLA's arithmetic until a receipt measures it): the cells' `CHOICES` are
-`memory_blend`.
+The kernel under test is Rime's launch (`rime.mhc_stream_mix`), named where the cells run it: the cells'
+`CHOICES` are `memory_blend`.
 """
 
 import jax
@@ -21,8 +20,8 @@ LANES, ROWS = 4, (2, 37)
 """A memory's lanes and a call's rows: a step's batch and a ragged count of its tokens."""
 CHOICES = frozenset({"memory_blend"})
 """The `generation.CHOICES` entries the cells run: each cell asserts that the routes it records run
-`memory_blend` `pallas` and every choice outside `CHOICES` at XLA."""
-KERNELS = {"memory_blend": frozenset({"pallas", "rime"})}
+`memory_blend` `rime` and every choice outside `CHOICES` at XLA."""
+KERNELS = {"memory_blend": frozenset({"rime"})}
 """The kernels under test of each choice the cells run: the memory blend's kernel."""
 
 
@@ -30,9 +29,8 @@ def _entry(kernel: str):
     """The blend as its caller takes it, its selector asked (`norm_swiglu.blend_kernel`), `kernel` named."""
     def call(lanes, mixing, rate, total):
         with generation.chosen(memory_blend=kernel):
-            chosen = norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total)
-            if chosen in ("rime", "pallas"):
-                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable, kernel=chosen)
+            if norm_swiglu.blend_kernel("auto", lanes, mixing, rate, total) == "rime":
+                return norm_swiglu.memory_blend(lanes, mixing, rate, total, portable)
             return portable(lanes, mixing, rate, total)
     return call
 
@@ -52,29 +50,26 @@ def supported(case: dict[str, str]) -> bool:
     generation, the kernel named, reports the kernel for `memory_blend` (a refusal, a call it does not
     serve)."""
     try:
-        routes = traced_routes(case["generation"], with_gradients(_entry("pallas")), *_specs(case))
+        routes = traced_routes(case["generation"], with_gradients(_entry("rime")), *_specs(case))
     except selection.KernelRefused:
         return False
-    return {route.kernel for route in routes if route.choice == "memory_blend"} == {"pallas"}
+    return {route.kernel for route in routes if route.choice == "memory_blend"} == {"rime"}
 
 
 CASES = (
     ('sm90', 'bfloat16', '64'),
-    ('sm90', 'bfloat16', '2048'),
-    ('sm90', 'float32', '64'),
     ('sm90', 'float32', '2048'),
-    ('sm80', 'bfloat16', '64'),
     ('sm80', 'bfloat16', '2048'),
     ('sm80', 'float32', '64'),
-    ('sm80', 'float32', '2048'),
 )
-"""The cells' cases, each its axis values in `AXES`' order: every combination the route serves."""
+"""The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
+(the matrices' covering of the family, regenerated where the axes or the route's support change)."""
 
 
 @matrix_cell("memory_blend", CASES)
 def a_memory_blend_is_on_par(case: tuple[str, ...]) -> None:
     """The blend of `case` on its GPU through the kernel, forward and backward, on par with XLA's arithmetic
-    (check 1) from float64 truth. The routes it records run `memory_blend` `pallas` and every other choice
+    (check 1) from float64 truth. The routes it records run `memory_blend` `rime` and every other choice
     at XLA."""
     combination = dict(zip(AXES["memory_blend"], case, strict=True))
     specs = _specs(combination)
@@ -92,6 +87,6 @@ def a_memory_blend_is_on_par(case: tuple[str, ...]) -> None:
             return with_gradients(portable)(*operands)
 
     with generation.routes() as routes:
-        assert_as_exact(jax.jit(with_gradients(_entry("pallas"))), jax.jit(with_gradients(_entry("xla"))),
+        assert_as_exact(jax.jit(with_gradients(_entry("rime"))), jax.jit(with_gradients(_entry("xla"))),
                         draw, "-".join(case), seeds=32, truth_fn=truth)
-    ran_alone(routes, ("memory_blend", "pallas"), CHOICES)
+    ran_alone(routes, ("memory_blend", "rime"), CHOICES)

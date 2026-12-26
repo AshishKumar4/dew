@@ -768,8 +768,8 @@ def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     from .kernels import norm_swiglu
 
     chosen = norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes)
-    if chosen in ('rime', 'pallas'):
-        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, axes=axes, kernel=chosen)
+    if chosen == 'rime':
+        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, axes=axes)
     return mixed_lanes(lanes, mixing, rate, total)
 
 

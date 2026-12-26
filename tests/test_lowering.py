@@ -20,24 +20,6 @@ from dew.training import TrainerAdvanced
 from dew.training._lowering import kernel_report
 
 
-@pytest.mark.parametrize("generation", ["sm80", "sm90"])
-def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(generation):
-    """A residual stream's RMSNorm over rows no warpgroup's tile divides (200 wide: a masked Triton launch),
-    its gradient lowered for the GPU: its forward and backward launches state the work they do, no matrix
-    product, so the kernel report reads each at no FLOPs and the step's FLOP count sizes every launch (a
-    Triton call stated no estimate, the fork's Pallas-Triton lowering dropping it: an H100 hybrid step counted
-    its 710 norm launches unsized)."""
-    loss, shapes = _norm_step(64, width=200)
-    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
-    with assumed(generation), jax.sharding.use_abstract_mesh(mesh), routes() as found:
-        lowered = jax.jit(jax.grad(loss)).trace(*shapes).lower(lowering_platforms=("cuda",))
-    record = kernel_report(found, lowered).record()
-    normed = [entry for entry in record["launches"] if entry["name"].startswith("rms_norm")]
-    assert normed and all(entry["kind"] == "triton" and entry["flops"] == 0 for entry in normed), normed
-    counted = instrumentation.hlo_flops(lowered.as_text(dialect="hlo"))
-    assert counted is not None and counted.unsized == 0 == record["unsized"], (counted, record["unsized"])
-
-
 def test_a_roofline_takes_a_gpus_kernels_at_the_work_and_the_bytes_they_state():
     """A dense projection lowered for a GPU, where it is one kernel's launch: its roofline is no less than its
     product takes at the GPU's peak, nor than its weights take to read, which XLA's cost analysis sees
@@ -348,27 +330,13 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
         return tuning_run.tune(lower)
 
 
-def test_two_layers_of_a_row_kernel_lower_its_launches_once():
-    """Two same-shape layers of a fused norm, forward and backward, lowered for an H100 at a width whose
-    tiles are whole, each on its launch (a plain norm's one wide row a program on Triton's masked launch,
-    `norm_swiglu._row_warps`): as many as one layer's, which both layers call (`tuning.lowered_once`)."""
-    loss, args = _norm_step(384, 2048)
-
-    def launched(layers: int) -> list:
-        def stacked(*operands):
-            return sum(loss(*(operand * (layer + 1) for operand in operands)) for layer in range(layers))
-        return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm",))[0]
-
-    one = launched(1)
-    assert any(call.kind == "triton" for call in one) and len(launched(2)) == len(one), one
-
-
 def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():
-    """A norm with ELU after it, its forward and its reverse lowered for an H100 inside a step's gradient: the
-    reverse launch's trace runs within the step's own backward pass, where a pullback of the activation
-    did not trace."""
-    loss, args = _norm_step(384, 2048, jax.nn.elu)
-    assert _kernel_launches(loss, args, "sm90", 1, ("rms_norm",))[0]
+    """A norm with SiLU after it, its forward and its reverse lowered for an H100 inside a step's gradient:
+    Rime's launches each way, the activation's program in the forward and its slope's in the reverse
+    (`rows_dispatch.epilogue_programs`), the reverse traced within the step's own backward pass."""
+    loss, args = _norm_step(384, 2048, jax.nn.silu)
+    launched = _kernel_launches(loss, args, "sm90", 1, ("row_norm",))[0]
+    assert {call.name for call in launched} == {"row_norm_fwd", "row_norm_bwd"}, launched
 
 
 def test_two_mamba_layers_lower_the_template_scans_launches_once():

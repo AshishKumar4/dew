@@ -13,7 +13,7 @@ from lowered_reads import mosaic_grid
 from dew.nn import programs
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, compiling, emission, outputs, refusals, rows, scan
+from dew.nn.kernels.templates import assembled, compiling, emission, refusals, rows, scan
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
@@ -35,35 +35,6 @@ def _check(call, args, expected, chip="sm90"):
         executable = compiling.compiled(lowered, relower=lower)
         assert not refusals.misses()
         return assembled.binaries(executable)
-
-
-def test_a_padded_rows_first_two_choices_and_total_share_one_warpgroup():
-    def choose(row, x):
-        indices = row.iota(x.size)
-        empty = row.full(x.size, 0, jnp.int32)
-
-        def step(i, state):
-            scores, ranks = state
-            _, best = row.argmax(scores)
-            return jnp.where(indices == best, -jnp.inf, scores), jnp.where(indices == best, i + 1, ranks)
-
-        _, ranks = jax.lax.fori_loop(0, 2, step, (x, empty))
-        return ranks, x + row.sum(jnp.where(x > 0, x, 0))
-
-    def launch(x, *, interpret):
-        def result(source):
-            return tuple(outputs.output(t, outputs.axis(source, 0), outputs.axis(source, 1))
-                         for t in (jnp.int32, jnp.float32))
-
-        return rows.map_rows(x, choose, out_type=result, name="rank", pad=-jnp.inf)
-
-    x = np.ones((2, 257), np.float32)
-    x[:, (3, 256)] = 7
-    ranks = np.zeros((2, 384), np.int32)
-    ranks[:, (3, 256)] = (1, 2)
-    expected = np.pad(x + x.sum(1, keepdims=True), ((0, 0), (0, 127)), constant_values=-np.inf)
-    kernel, = _check(launch, (x,), (ranks, expected))
-    assert kernel.threads == 128
 
 
 @pytest.mark.parametrize("live", [37, None], ids=["bounded", "whole"])
@@ -392,94 +363,16 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     assert not binary.spills and (binary.shared or 0) < width * jnp.dtype(jnp.bfloat16).itemsize
 
 
-@pytest.mark.parametrize(("chip", "width", "gated"), [
-    ("sm80", 64, False), ("sm90", 128, True), ("sm100", 256, False), ("sm103", 128, True),
-    ("sm103", 6656, False)])
-def test_norms_share_rows_within_warps_or_stage_their_partials(chip, width, gated):
-    """The normalized rows, their input gradients and their accumulated scale gradient all
-    use the same row boundaries, including several different rows sharing one warpgroup."""
-    from reference_error import assert_fp32_reduction_bound
-
-    from dew.nn.kernels import norm_swiglu
-    from dew.nn.norms import gated_rms_normalized, rms_normalized
-
-    def step(x, scale, gate, dy):
-        def norm(a, w, g):
-            if gated:
-                return gated_rms_normalized(a, g, w, 1e-6, a.dtype, "silu", implementation="pallas")
-            return rms_normalized(a, w, 1e-6, a.dtype, scale_offset=False, scale_after_cast=False,
-                                  fp32_statistics=True, implementation="pallas")
-
-        y, pull = jax.vjp(norm, x, scale, gate)
-        return y, *pull(dy)
-
-    rng = np.random.default_rng(width)
-    count = 33 if gated else 32
-    x, gate, dy = (jnp.asarray(rng.choice([-1, 1], (count, width)), jnp.bfloat16) for _ in range(3))
-    # Vary each row's statistic and each column's scale independently.
-    x = x * jnp.asarray(rng.choice([1, 2, 4], (count, 1)), x.dtype)
-    args = (x, jnp.asarray(rng.choice([-1, 1], width), jnp.float32), gate, dy)
-    with generation.assumed(chip, interpreted=True):
-        got = step(*args)
-        # Same arithmetic on the masked engine: each program owns one row.
-        with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 8),
-                            norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, x.shape[0], 8)}):
-            want = step(*args)
-    for index, (actual, ref) in enumerate(zip(got, want, strict=True)):
-        if index == 2:
-            # dscale sums one product per row. Normalized inputs, SiLU and dy are
-            # each bounded by one for these rows. Packed lanes change the sum order.
-            assert_fp32_reduction_bound(actual, ref, x.shape[0], x.shape[0])
-        else:
-            np.testing.assert_array_equal(actual, ref)
-    with generation.assumed(chip), refusals.scope():
-        def lower():
-            return lowered_for(step, tuning.shapes(args), chip)
-
-        with tuning.seen() as calls:
-            lowered = lower()
-        if gated:
-            blocks = [each.config.rows for each in calls if isinstance(
-                each.config, (norm_swiglu.RowsConfig, norm_swiglu.ReverseConfig))]
-            assert blocks and all(height > 1 for height in blocks)
-        assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
-        binaries = assembled.binaries(compiling.compiled(lowered, relower=lower))
-        assert len(binaries) == 2 and all(not b.spills for b in binaries) and not refusals.misses()
-
-
 def test_routes_sum_in_fp32_and_store_the_token_dtype_directly():
+    """Each token's routes' rows summed wide and rounded once to the tokens' dtype (row 12396: routes' 256 and
+    -255.5, each rounded first, summed 0, not 0.5), as Rime's launch computes them."""
     from dew.nn.kernels import routed
-
-    def pull(values, slots):
-        return routed.routes_summed(values, slots, jnp.bfloat16)
 
     table = jnp.array([[2, 1], [0, 2]], jnp.int32)
     values = jnp.broadcast_to(jnp.array([2., -255.5, 256.], jnp.float32)[:, None], (3, 128))
-    with generation.assumed("sm103", interpreted=True), generation.chosen(routed_sum="pallas"):
-        got = pull(values, table)
+    got = routed.gather_sum(values, table, dtype=jnp.bfloat16)
     expected = jnp.broadcast_to(jnp.array([0.5, 258.], jnp.bfloat16)[:, None], got.shape)
     np.testing.assert_array_equal(got, expected, strict=True)
-
-    # The template's waves, a nearly full first one on the B200, then many on the B300 (an f32 sum stored
-    # as bf16 is Rime's launch by default, its planner admitting an output of another dtype).
-    for chip, tokens in (("sm100", 144), ("sm103", 8192)):
-        specs = (jax.ShapeDtypeStruct((tokens * 8, 2048), jnp.float32),
-                 jax.ShapeDtypeStruct((tokens, 8), jnp.int32))
-        with generation.routes() as choices, generation.chosen(routed_sum="pallas"):
-            executable = lowered_for(pull, specs, chip).compile()
-        assert [r.kernel for r in choices if r.choice == generation.Choice.ROUTED_SUM] == ["pallas"]
-        assert executable.memory_analysis().temp_size_in_bytes == 0
-
-    # A top-two gather fits one 52-element vector per thread. No second
-    # program may reread the routing table for the other half of a token.
-    specs = (jax.ShapeDtypeStruct((16384, 6656), jnp.float32),
-             jax.ShapeDtypeStruct((8192, 2), jnp.int32))
-    with generation.chosen(routed_sum="pallas"):
-        lowered = lowered_for(pull, specs, "sm103")
-    call, = kernel_calls(lowered)
-    assert math.prod(mosaic_grid(call.ir)) == 8192
-    binary, = assembled.binaries(lowered.compile(), spills=True)
-    assert not binary.spills and not binary.frame
 
 
 def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
@@ -496,143 +389,6 @@ def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
                  rows.whole_programs(target, 4096, 151, 1, 342, mosaic=True),
                  rows.whole_programs(target, 4096, 8192, 1, 342, mosaic=False))
     assert found == (342, 3, None, None, None)
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
-def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(stream):
-    """An ungated norm's training step over bf16 rows on an sm90, one wide row a program, a plain norm's and a
-    stream's seam's (its branch joined, both its outputs read): forward and reverse on Triton's masked launch
-    at the fewest warps whose threads hold at most `norm_swiglu.ROW_SHARE` of the row each, two at 2560 wide
-    and eight at 4096, where four took the row engine's warpgroup walk, which ran slower on an H100 at both;
-    256-wide heads, several rows a program, reduced within each of the four warps."""
-    from dew.nn.kernels import norm_swiglu
-    from dew.nn.norms import RMSNorm, Squared, rms_normalized
-
-    def step(x, branch, scale, cotangent):
-        def forward(x, branch, scale):
-            if stream:
-                # Adding a branch invalidates a projection's saved statistic.
-                # The seam must still read both rows and pull both gradients.
-                saved = jax.lax.stop_gradient(jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True))
-                layer = RMSNorm(epsilon=1e-6, dtype=jnp.bfloat16, implementation="pallas")
-                return layer.apply({"params": {"scale": scale}}, Squared(x, saved), branch, method=layer.seam)
-            return (rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
-                                   fp32_statistics=True, implementation="pallas"),)
-
-        outs, pull = jax.vjp(forward, x, branch, scale)
-        return outs, *pull((cotangent,) * len(outs))
-
-    found, reverses = {}, {}
-    for width in (2560, 4096, 256):
-        rows = jax.ShapeDtypeStruct((12288, width), jnp.bfloat16)
-        with generation.assumed("sm90"), tuning.seen() as seen:
-            scale = jax.ShapeDtypeStruct((width,), jnp.float32)
-            lowered = lowered_for(step, (rows, rows, scale, rows), "sm90")
-            count = generation.gpu_target().multiprocessors
-        configs = [each.config for each in seen]
-        found[width] = ({config.warps for config in configs if isinstance(config, norm_swiglu.RowsConfig)},
-                        {config.warps for config in configs if isinstance(config, norm_swiglu.ReverseConfig)},
-                        [call.kind for call in kernel_calls(lowered, unrun=True)])
-        reverses[width] = {config.programs for config in configs
-                           if isinstance(config, norm_swiglu.ReverseConfig)}
-    assert found == {2560: ({2}, {2}, ["triton"] * 2), 4096: ({8}, {8}, ["triton"] * 2),
-                     256: ({4}, {4}, ["mosaic_gpu"] * 2)}, found
-    if not stream:
-        # A plain norm's one-row reverse: two programs a multiprocessor at 4096 wide, four at 2560.
-        assert (reverses[4096], reverses[2560]) == ({2 * count}, {4 * count}), reverses
-
-
-def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors_hold():
-    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90 (4096 and 2560
-    wide, the wide rows' test's, `test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps`):
-    two programs a multiprocessor at eight warps at 4032, a width the warpgroup walk refuses; a weight a row
-    of each 4 (a hyper-connection's streams' norm), whose launch runs a residue's programs 4 times over, a
-    quarter of them each; over 1024 rows, fewer than such a grid walks twelve each, twelve rows a program as
-    before."""
-    from dew.nn.kernels import norm_swiglu
-    from dew.nn.norms import rms_normalized
-
-    def step(x, scale, cotangent):
-        def forward(x, scale):
-            return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
-                                  fp32_statistics=True, implementation="pallas")
-
-        return jax.vjp(forward, x, scale)[1](cotangent)
-
-    found, count = {}, 0
-    for shape, weight in (((1024, 4096), (4096,)), ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
-        x = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
-        with generation.assumed("sm90"), tuning.seen() as seen:
-            lowered_for(step, (x, jax.ShapeDtypeStruct(weight, jnp.float32), x), "sm90")
-            count = generation.gpu_target().multiprocessors
-        [config] = {each.config for each in seen if isinstance(each.config, norm_swiglu.ReverseConfig)}
-        found[shape] = (config.programs, config.warps)
-    expected = {(1024, 4096): (86, 8), (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
-    assert found == expected, found
-
-
-@pytest.mark.parametrize(("width", "weighted", "chip"), [(256, True, "sm90"), (256, False, "sm100"),
-                                                         (200, True, "sm90")])
-def test_a_gathered_sum_adds_each_rows_routes_in_order_and_rounds_once(width, weighted, chip):
-    """Each output row is its routes' rows summed in fp32 in route order, each scaled by its weight, rounded
-    once to the rows' dtype, whatever repeats its table holds (an MoE combine's inverse permutation, and a
-    row taken twice): a whole warpgroup tile, or a masked launch for a width no warpgroup tile divides."""
-    generator = np.random.default_rng(width)
-    tokens, routes = 16, 4
-    source = generator.standard_normal((tokens * routes, width)).astype(jnp.bfloat16)
-    table = generator.permutation(tokens * routes).astype(np.int32).reshape(tokens, routes)
-    table[3] = table[2]
-    weights = generator.random((tokens, routes)).astype(np.float32)
-    total = source[table[:, 0]].astype(np.float32) * (weights[:, :1] if weighted else 1)
-    for k in range(1, routes):
-        total = total + source[table[:, k]].astype(np.float32) * (weights[:, k:k + 1] if weighted else 1)
-
-    def call(*operands, interpret):
-        return rows.gather_sum(*operands, name="combine", interpret=interpret)
-
-    _check(call, (source, table, weights) if weighted else (source, table), total.astype(jnp.bfloat16), chip)
-
-
-@pytest.mark.parametrize(("width", "chip"), [(256, "sm90"), (256, "sm100"), (200, "sm90")])
-def test_a_gathered_sum_starts_from_its_tokens_initial_rows(width, chip):
-    """With initial rows (a shared expert's output beside the routed ones), each output row is its initial
-    row, then its routes' rows each scaled by its weight, summed in fp32 in that order and rounded once to
-    the rows' dtype: on a whole warpgroup tile and on a masked launch for a width no warpgroup tile
-    divides."""
-    generator = np.random.default_rng(width + 1)
-    tokens, routes = 16, 4
-    source = generator.standard_normal((tokens * routes, width)).astype(jnp.bfloat16)
-    table = generator.permutation(tokens * routes).astype(np.int32).reshape(tokens, routes)
-    weights = generator.random((tokens, routes)).astype(np.float32)
-    initial = generator.standard_normal((tokens, width)).astype(jnp.bfloat16)
-    total = initial.astype(np.float32)
-    for k in range(routes):
-        total = total + source[table[:, k]].astype(np.float32) * weights[:, k:k + 1]
-
-    def call(source, table, weights, initial, *, interpret):
-        return rows.gather_sum(source, table, weights, initial=initial, name="combine", interpret=interpret)
-
-    _check(call, (source, table, weights, initial), total.astype(jnp.bfloat16), chip)
-
-
-def test_a_gathered_sum_over_more_tokens_than_a_grids_y_takes_launches_them_along_its_x():
-    """A routed combine over 65,536 tokens (two 32,768-token sequences a GPU, as a validation step's), its
-    tokens a program each: launched along its blocks' x, the axis CUDA takes past 65,535 blocks
-    (`launches.CUDA_GRID`), and nothing past y's or z's. Laid as its body names its axes, tokens first, Mosaic
-    GPU launched them along y, which CUDA refused (`CUDA_ERROR_INVALID_VALUE`)."""
-    tokens, routes, width = 65_536, 4, 2048
-    args = (jax.ShapeDtypeStruct((tokens * routes, width), jnp.bfloat16),
-            jax.ShapeDtypeStruct((tokens, routes), jnp.int32),
-            jax.ShapeDtypeStruct((tokens, routes), jnp.float32))
-
-    def combined(*operands):
-        return rows.gather_sum(*operands, name="combine", interpret=False)
-
-    with generation.assumed("sm100"), refusals.scope():
-        lowered = lowered_for(combined, args, "sm100")
-    grids = [mosaic_grid(call.ir) for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
-    assert grids and all(x >= tokens and y <= launches.CUDA_GRID[1] and z <= launches.CUDA_GRID[2]
-                         for x, y, z in grids), grids
 
 
 def test_a_mosaic_grid_folded_past_z_is_ordered_within_cudas_grid():
@@ -655,20 +411,3 @@ def test_a_mosaic_grid_no_order_launches_within_cudas_grid_is_refused():
         launches.launch_order((70_000, 70_000), ("tokens", "experts"))
 
 
-@pytest.mark.parametrize(("width", "chip"), [(256, "sm90"), (8192, "sm100"), (200, "sm90")])
-def test_a_gathered_dot_takes_each_routes_row_against_its_tokens(width, chip):
-    """Each route's output is the dot of the row its table names with its token's row, summed in fp32 and
-    rounded once: a routed combine's weights' cotangent, on a whole warpgroup tile, a row of several tiles,
-    and a masked launch for a width no warpgroup tile divides (small integers, so every order sums alike)."""
-    generator = np.random.default_rng(width)
-    tokens, routes = 16, 4
-    source = generator.integers(-4, 5, (tokens * routes, width)).astype(jnp.bfloat16)
-    table = generator.permutation(tokens * routes).astype(np.int32).reshape(tokens, routes)
-    table[5] = table[4]
-    against = generator.integers(-4, 5, (tokens, width)).astype(jnp.bfloat16)
-    expected = np.einsum("tkd,td->tk", source[table].astype(np.float32), against.astype(np.float32))
-
-    def call(*operands, interpret):
-        return rows.gather_dot(*operands, dtype=jnp.float32, name="combine_weights", interpret=interpret)
-
-    _check(call, (source, table, against), expected.astype(np.float32), chip)

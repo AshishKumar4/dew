@@ -168,12 +168,12 @@ def test_a_captured_scalars_effect_is_never_computed_before_the_launch():
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():
-    """An RMS norm's fused launch (`norms.rms_normalized`'s Pallas kernel) before a product: its meaning
+    """An RMS norm's fused launch (`norms.rms_normalized`'s Rime launch) before a product: its meaning
     split as a written norm's (`norm_swiglu.norm_stage`), the rows' statistic in XLA and their scaling the
     launch's prologue, its value and its gradients holding check 1 against the norm launched apart."""
     def region(x, scale, w):
         normed = norms.rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False,
-                                      scale_after_cast=False, fp32_statistics=True, implementation="pallas")
+                                      scale_after_cast=False, fp32_statistics=True, implementation="rime")
         return fused_gemm.product(normed, w, out_dtype=jnp.float32).astype(jnp.bfloat16)
 
     def draw(seed):
@@ -201,7 +201,7 @@ def test_a_fused_norms_launch_is_its_products_prologue():
     x, scale, w, _ = draw(0)
     with generation.assumed("sm90"), generation.routes() as routes:
         jax.eval_shape(region, x, scale, w)
-    assert (generation.Choice.RMS_NORM, "pallas") in {(r.choice, r.kernel) for r in routes}, routes
+    assert (generation.Choice.RMS_NORM, "rime") in {(r.choice, r.kernel) for r in routes}, routes
     with generation.assumed("sm90"):
         found = fused_gemm.analysis(region, x, scale, w)
     assert (found.prologue.kernel, found.refused) == ("fused", None), found

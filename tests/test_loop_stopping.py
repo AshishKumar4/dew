@@ -382,10 +382,16 @@ class _WholeRowCompacted(nn.Module):
         return compacted(body, self, x, (x, meta), plan, x.shape[1])[0]
 
 
+LAUNCHES = frozenset({"__rime$kernel", "mosaic_gpu_v2"})
+"""The custom calls a fused kernel's launch lowers to: Rime's (`librime_xla`'s, a `rime.*` composite's) and a
+Mosaic GPU kernel's."""
+
+
 def _compaction_branch_ops(exe) -> list[tuple[int, set[str]]]:
     """Return `(all_gathers, launching)` for each branch of the inner compaction `conditional`: the modules
-    that launch a Mosaic kernel in it, by name. A module's launches may number otherwise at each branch's
-    rows, each priced at its own (attention takes a row's queries whole in one launch, or split in two)."""
+    that launch a fused kernel in it (`LAUNCHES`), by name. A module's launches may number otherwise at each
+    branch's rows, each priced at its own (attention takes a row's queries whole in one launch, or split in
+    two)."""
     from dew.telemetry import hlo
     from dew.telemetry.instrumentation import hlo_module
 
@@ -407,7 +413,7 @@ def _compaction_branch_ops(exe) -> list[tuple[int, set[str]]]:
             for inst in by_comp.get(name, ()):
                 if inst.opcode == "all-gather":
                     ag += 1
-                elif inst.opcode == "custom-call" and inst.custom_call_target == "mosaic_gpu_v2":
+                elif inst.opcode == "custom-call" and inst.custom_call_target in LAUNCHES:
                     launching.add(inst.proto.metadata.op_name.partition("/shard_map/")[0].rpartition("/")[2])
                 stack.extend(inst.called)
         return ag, launching

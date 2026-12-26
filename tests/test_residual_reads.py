@@ -300,10 +300,10 @@ def _streamed_memory_loop() -> CausalTransformer:
 RIME = composites.rime_composites_supported()
 """Whether this jaxlib lowers Rime's composites, its Sinkhorn launch's (an aarch64 host's lowers none)."""
 
-FUSED_MIXES = {"sinkhorn": "rime" if RIME else "xla", "memory_blend": "pallas"}
+FUSED_MIXES = {"sinkhorn": "rime" if RIME else "xla", "memory_blend": "rime" if RIME else "xla"}
 """The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
-Rime's where this jaxlib lowers it, and `norm_swiglu.memory_blend`), named so a test's route is theirs
-whatever its selectors would take."""
+`norm_swiglu.memory_blend`, Rime's where this jaxlib lowers them), named so a test's route is theirs whatever
+its selectors would take."""
 
 
 def _stepped(model):
@@ -336,18 +336,17 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
              jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
     placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
                                                                  PartitionSpec("data")), frozenset())
-    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="pallas"):
+    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="rime" if RIME else "xla"):
         lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
         calls = kernel_calls(lowered, unrun=True)
     names = [call.name for call in calls]
-    launches = ("memory_blend_forward", "memory_blend_backward", "rms_norm_forward")
-    assert all(any(launch in name for name in names) for launch in launches), names
-    # Rime's Sinkhorn launches, forward and reverse alike (`rime.sinkhorn`, its direction an attribute).
-    sinkhorns = [call for call in calls if call.kind == "rime" and call.name == "sinkhorn"]
-    assert len(sinkhorns) >= 2 if RIME else not sinkhorns, names
+    # Rime's blend, norm and Sinkhorn launches, forward and reverse alike (their direction an attribute).
+    launched = [call.name for call in calls if call.kind == "rime"]
+    wanted = ("mhc_stream_mix", "mhc_stream_mix", "row_norm_fwd", "sinkhorn", "sinkhorn") if RIME else ()
+    assert all(launched.count(name) >= wanted.count(name) for name in wanted), names
 
 
-@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's and Pallas Triton's, on a GPU")
+@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Rime's, on a GPU")
 def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas():
     """The streamed memory loop (`_streamed_memory_loop`) run with the fused launches chosen
     (`FUSED_MIXES`): its logits and every parameter's gradient are as exact as XLA's arithmetic gives them
@@ -1220,12 +1219,12 @@ def test_a_differential_loops_reference_norm_launches_on_each_shards_rows():
     def launches(placed: Expected | None) -> list[str]:
         # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
         with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-              generation.chosen(rms_norm="pallas")):
+              generation.chosen(rms_norm="rime")):
             calls = kernel_calls(lowered_for(step, (variables, tokens), "sm90", placed), unrun=True)
         return sorted(call.name.split("__l")[0] for call in calls)
 
     whole = launches(None)
-    assert "rms_norm_forward" in whole, whole
+    assert "row_norm_fwd" in whole, whole
     assert launches(Expected((("data", 2),), (None, PartitionSpec("data")), frozenset())) == whole
 
 

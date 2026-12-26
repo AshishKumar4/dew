@@ -547,9 +547,9 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
     def run_seams(xi, wi, gi, ui, ski, lgi, tbi, lni, mxi, rti, xci, tci, bci):
         with generation.assumed("sm100"):
             y_norm, y_sw, y_sk, yc = run_public(xi, wi, gi, ui, ski, xci, tci, bci)
-        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane, kernel="rime")
+        y_bl = norm_swiglu.memory_blend(lni, mxi, rti, xi, lambda lane, m, r, t: lane)
         rw, ri, rs, rc = router.routed(lgi, top_k=4, normalized=True, counted=True)
-        yg = routed.gather_sum(xi, tbi, name="seam_gather", kernel="rime")
+        yg = routed.gather_sum(xi, tbi)
         return y_norm, y_sw, y_sk, y_bl, rw, ri, rs, rc, yg, yc
 
     if composites.rime_composites_supported():
@@ -561,39 +561,31 @@ def test_dew_public_kernel_seams_emit_rime_composites(monkeypatch):
             })
         assert all(jnp.all(jnp.isfinite(o)) for o in outs if jnp.issubdtype(o.dtype, jnp.floating))
 
-    # Named Pallas/Mosaic routes stay honored (never intercepted by Rime); a CrossPassMemory's fp32 `total`
-    # beside bf16 `lanes` takes Rime's launch, whose planner admits a total of its own dtype, and a routed
-    # sum from a wider `initial` into its rows' dtype stays on Pallas.
+    # A CrossPassMemory's fp32 `total` beside bf16 `lanes` takes Rime's launch, whose planner admits a total
+    # of its own dtype; a routed sum from a wider `initial` into its rows' dtype, which Rime's declines, and a
+    # plain norm named Pallas's, whose launch takes a collapsed read alone, run XLA's arithmetic.
     with generation.assumed("sm100"):
-        assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+        assert norm_swiglu.rms_kernel("pallas", x, w, jnp.bfloat16, fp32_statistics=True) == "xla"
         mixed = norm_swiglu.blend_kernel("auto", lanes, mix, rate, x.astype(jnp.float32))
-        assert mixed == ("rime" if composites.rime_composites_supported() else "pallas"), mixed
-        with generation.chosen(routed_sum="pallas"):
-            assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
-        if composites.rime_composites_supported():
-            with generation.chosen(routed_sum="rime"):
-                assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "pallas"
-        with generation.chosen(rms_norm="pallas", routed_sum="pallas", memory_blend="pallas"):
-            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
-            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
-            assert routed.routed_kernel(x, tbl) == "pallas"
+        assert mixed == ("rime" if composites.rime_composites_supported() else "xla"), mixed
+        with generation.chosen(routed_sum="rime"):
+            assert routed.routed_kernel(x, tbl, initial=jnp.zeros((4, 64), jnp.float32)) == "xla"
 
-    # Fallback contract (post31 / non-linux-x86_64): public seams select Pallas/Mosaic without Rime, and XLA
-    # where Rime alone launches the family (SwiGLU, Sinkhorn).
+    # Fallback contract (post31 / non-linux-x86_64): every family Rime alone launches selects XLA without
+    # Rime, never in silence: each route states its refusal, this jaxlib's.
     with monkeypatch.context() as mp:
         mp.setattr(composites, "rime_composites_supported", lambda: False)
         with generation.assumed("sm100"), generation.routes() as fallen:
-            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "pallas"
+            assert norm_swiglu.rms_kernel("auto", x, w, jnp.bfloat16, fp32_statistics=True) == "xla"
             assert norm_swiglu.swiglu_kernel("auto", g, u) == "xla"
             assert norm_swiglu.sinkhorn_kernel("auto", sk, 4) == "xla"
             plain = router.RouterCase(whole=True, plain=True, experts=8, top_k=2, dtype=np.dtype(np.float32))
             assert selection.select(router.ROUTER, plain).kernel == "xla"
-            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "pallas"
-        # Never silent: each route Rime alone launches states its refusal, this jaxlib's.
-        alone = [route for route in fallen if route.choice in (generation.Choice.SWIGLU,
-                                                               generation.Choice.SINKHORN,
-                                                               generation.Choice.ROUTER)]
-        assert len(alone) == 3 and all(route.preferred == "rime" and route.refusal is not None
+            assert norm_swiglu.blend_kernel("auto", lanes, mix, rate, x) == "xla"
+        alone = [route for route in fallen if route.choice in (
+            generation.Choice.RMS_NORM, generation.Choice.SWIGLU, generation.Choice.SINKHORN,
+            generation.Choice.ROUTER, generation.Choice.MEMORY_BLEND)]
+        assert len(alone) == 5 and all(route.preferred == "rime" and route.refusal is not None
                                        and route.refusal.code == "rime_runtime" for route in alone), alone
         with generation.assumed("sm100", interpreted=True):
             fb_lowered = jax.jit(run_public).lower(x, w, g, u, sk, xc, tc, bc)

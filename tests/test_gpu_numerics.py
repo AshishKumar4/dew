@@ -118,16 +118,14 @@ def _quad_sums_on_gpu() -> None:
 
 
 def norm_cells(_) -> list[Cell]:
-    """Every config of the norm kernels."""
+    """Every config of the collapsed read's Pallas launches, and the norms' launches on this GPU."""
     return [
-        *(Cell(f"every config of {kernel.__name__} holds the float64 gate: {dtype.__name__} {operands}",
-               functools.partial(norm_swiglu_tests.every_config_of_the_norm_kernels_holds_the_float64_gate,
-                                 kernel, dtype, operands),
-               # Its operands native: a step's rows, rows two tiles wide and rows for the tallest tiles
-               # each take launches of their own.
-               native={"kernel": kernel.__name__, "dtype": dtype.__name__, "operands": operands})
-          for kernel in (norm_swiglu.RmsForward, norm_swiglu.RmsBackward) for dtype in DTYPES
-          for operands in ("full step", "wide rows", "narrow rows")),
+        *(Cell(f"every config of {kernel.__name__} holds the float64 gate: 4 streams of {width}",
+               functools.partial(
+                   norm_swiglu_tests.every_config_of_the_collapsed_norm_kernels_holds_the_float64_gate,
+                   kernel, width),
+               native={"kernel": kernel.__name__, "width": width})
+          for kernel in (norm_swiglu.RmsForward, norm_swiglu.RmsBackward) for width in (31, 1000)),
         Cell("a norm with Dew's silu after it holds the float64 gate",
              norm_swiglu_tests.a_norm_with_dews_silu_after_it_holds_the_float64_gate),
         Cell("an anchored residual read preserves exact unit shares under default hardware reciprocal",

@@ -66,12 +66,14 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     """`lhs`'s and the side operands' cotangents from the multiplied operand's `d_operand` through the
     prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from the rows' launch where its
     selector takes it (`PULLED`): each in its operand's dtype, a grouped call's unrouted rows (past
-    `group_sizes`' sum) zeros; None where XLA's pullback runs. Interpreted where the rows' launches are
-    (`routed.interpreted`) or where its call asks `interpret_on_cpu` and the context places it on a CPU
+    `group_sizes`' sum) zeros; None where XLA's pullback runs. Interpreted where the platform its code is
+    chosen for is no GPU's (`generation.backend`: an interpreted assumption's placed CPU, not a step traced
+    for an assumed GPU on a CPU, which lowers it for that GPU) or where its call asks `interpret_on_cpu` and
+    the context places it on a CPU
     (`xla_products.interpreted`), as the call's own launches are. With `packed`, the
     operands are adjacent column ranges of one projection, read and written in
     that layout. The selector still sees their individual logical shapes."""
-    from dew.nn.kernels import routed, xla_products
+    from dew.nn.kernels import xla_products
     from dew.nn.kernels.templates import rows
 
     floating = (d_operand, lhs, *sides)
@@ -88,7 +90,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
                        parts=(1, *parts) + (rows.Scalars(1),) * len(active), output_parts=parts,
                        dtypes=tuple(each.dtype for each in floating[1:]),
                        aliases=((1, 0),) if packed is not None else (),
-                       interpret=routed.interpreted() or xla_products.interpreted(interpret_on_cpu))
+                       interpret=generation.backend() != 'gpu' or xla_products.interpreted(interpret_on_cpu))
 
     if spec is None:
         return launch(*floating, *active)

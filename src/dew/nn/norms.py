@@ -141,7 +141,7 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
     own `(x * inverse) * weight`), with no cast between.
     `fp32_statistics=False` retains the input-dtype arithmetic.
     `implementation` selects the generation's measured kernel by default;
-    off a GPU, 'pallas' too runs XLA's arithmetic. The fused VJP retains only the
+    off a GPU, 'rime' too runs XLA's arithmetic. The fused VJP retains only the
     narrow input, weight and per-row mean square, not fp32 activations.
     Unsupported variants run the checkpointed XLA reference instead
     (`norm_swiglu.rms_kernel`), including float64 and input-dtype statistics.
@@ -165,8 +165,9 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     reads the two addends once and writes the sum beside the norm, and its
     reverse adds the stream's own cotangent to the norm's in the same pass.
     XLA's add and norm are the portable path and the oracle. `activation`
-    (None for none) runs on the norm before its last cast, in the kernel where
-    it is elementwise (`norm_swiglu.elementwise`), else on XLA's path.
+    (None for none) runs on the norm before its last cast, in the launch where
+    it is an element program of its entry (`rows_dispatch.epilogue_programs`),
+    else on XLA's path.
     `weight_first` as `rms_normalized`'s.
 
     An `Injected` branch is a hyper-connection's write joining a grouped
@@ -197,7 +198,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
         return stream, _xla_rms_normalized(stream, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            fp32_statistics, activation, weight_first)
 
-    if chosen in ('rime', 'pallas'):
+    if chosen == 'rime':
         if total is not None and branch is None:
             # This is the projection's own sum of squares. The derivative is
             # the whole norm's, including the dependence of that sum on x.
@@ -206,10 +207,10 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                                      activation=activation, weight_first=weight_first)
             return x, norm_swiglu.rms_norm(x, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            body, axes=axes, total=total, epilogue=activation,
-                                           weight_first=weight_first, kernel='pallas')
+                                           weight_first=weight_first)
         return norm_swiglu.stream_rms_norm(x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            portable, inject=injection, axes=axes, weight_first=weight_first,
-                                           epilogue=activation, kernel=chosen)
+                                           epilogue=activation)
     # The weight's gradient, a reduction over every row, through the rule (a launch of its meaning,
     # `derivatives.bind`): XLA otherwise put it off to the step's end, each layer's normalized rows held to it
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
@@ -297,9 +298,9 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
 
     chosen = norm_swiglu.gated_rms_kernel(implementation, x, gate, scale, dtype, activation, axes=axes,
                                           form=form)
-    if chosen in ('rime', 'pallas'):
+    if chosen == 'rime':
         return norm_swiglu.gated_rms_norm(x, gate, scale, epsilon, dtype, activation, portable, axes=axes,
-                                          form=form, kernel=chosen)
+                                          form=form)
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(x, gate, scale)
 
@@ -385,12 +386,12 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
 
     chosen = norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes,
                                     inverse_rounded=True)
-    if chosen in ('rime', 'pallas'):
+    if chosen == 'rime':
         # Its arithmetic as XLA's alone (`_unweighted_rms`): a portable path asking the selector again took
         # the chosen kernel there too, and a derivative through it bound the launch inside itself (row 16791).
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
                                     portable=lambda x, scale: _unweighted_rms(x, eps), axes=axes,
-                                    inverse_rounded=True, kernel=chosen)
+                                    inverse_rounded=True)
     return _unweighted_rms(x, eps)
 
 

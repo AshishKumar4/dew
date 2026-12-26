@@ -307,8 +307,8 @@ def step_shapes(decoder, rows: int):
 def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
     """A decode step's query and key heads, normed together in one reduction, are what its norm modules'
     calls give a caller who watches them (`capture_intermediates`), to the bit. Under a run naming the
-    norm's kernel, lowered for an H100, the two take two launches of it (row 19397: the joined reduction ran
-    XLA's arithmetic whatever the run named)."""
+    norm's kernel, lowered for an H100, each layer's two take a launch of it each (row 19397: the joined
+    reduction ran XLA's arithmetic whatever the run named)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -328,11 +328,11 @@ def test_a_decode_step_norms_its_heads_as_its_norm_modules_do():
 
     def norms(qk_norm: bool) -> int:
         step, *shapes = step_shapes(decoder.clone(qk_norm=qk_norm), 2)
-        with generation.chosen(rms_norm="pallas"):
+        with generation.chosen(rms_norm="rime"):
             calls = kernel_calls(lowered_for(step, tuple(shapes), "sm90", None), unrun=True)
-        return [call.name.split("__l")[0] for call in calls].count("rms_norm_forward")
+        return [call.name for call in calls].count("row_norm_fwd")
 
-    assert norms(qk_norm=True) - norms(qk_norm=False) == 2
+    assert norms(qk_norm=True) - norms(qk_norm=False) == 2 * decoder.num_layers
 
 
 @pytest.mark.mesh(devices=4)

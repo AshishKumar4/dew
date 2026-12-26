@@ -2,12 +2,12 @@
 experts' order and their rows weighed and summed back to it, on the rows' launches on par with XLA's.
 
 Its cells run generation.CHOICES' `routed_sum` (`routed.ROUTED`), its kernel named (`generation.chosen`,
-'pallas'): `moe._routes`, each slot's token row in the experts' order, whose reverse sums a token's routes'
-cotangents (`rows.gather_sum`); or `moe._combined_routes`, each token's routes' rows weighed and summed
-(`rows.gather_sum` weighted), whose weights' reverse dots each route's row with its token's cotangent
-(`rows.gather_dot`). Each site's value and its operands' gradients are held to the same site on XLA's
-('xla', check 1), the site in float64 the truth. Interpreted off a GPU, as the case's GPU. What it serves is
-its selector's (`routed.ROUTED`, as the dispatch asks it).
+'rime'): `moe._routes`, each slot's token row in the experts' order, whose reverse sums a token's routes'
+cotangents (`routed.gather_sum`, `rime.gather_row`); or `moe._combined_routes`, each token's routes' rows
+weighed and summed (weighted), whose weights' reverse dots each route's row with its token's cotangent
+(`routed.gather_dot`). Each site's value and its operands' gradients are held to the same site on XLA's
+('xla', check 1), the site in float64 the truth. What it serves is its selector's (`routed.ROUTED`, as the
+dispatch asks it).
 """
 
 import contextlib
@@ -31,9 +31,8 @@ KERNELS = {routed.ROUTED.choice: frozenset(kernel.name for kernel in routed.ROUT
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the rows' launches."""
 
-KERNEL = "pallas"
-assert KERNEL in KERNELS[routed.ROUTED.choice]
-"""The routed sums' template kernel each cell holds to XLA's (`rows.gather_sum`, `rows.gather_dot`)."""
+KERNEL = "rime"
+"""The routed sums' launch each cell holds to XLA's (`rime.gather_row`)."""
 
 TOKENS = 96
 """The tokens a cell routes."""
@@ -45,16 +44,16 @@ EXPERTS = 16
 """The experts a cell's tokens route among."""
 
 INTERPRETED = generation_support.interprets()
-"""The launches interpret off a GPU, as the case's GPU."""
+"""Off a GPU: the case's GPU assumed, Rime's launch lowered for it and its meaning run here."""
 
 
 def _site(case: dict[str, str], kernel: str):
-    """`case`'s routed sum on `kernel` (interpreted off a GPU as the case's GPU): its value and its float
-    operands' gradients along `cotangent`, the routes (`order`, `inverse`) as drawn."""
+    """`case`'s routed sum on `kernel` (off a GPU, as the case's GPU lowers it, its launch's meaning run
+    here): its value and its float operands' gradients along `cotangent`, the routes (`order`, `inverse`) as
+    drawn."""
     def taken(function):
         # Natively the target in effect stays, a GPU tier part's prepare's among them.
-        assumed = (generation.assumed(case["generation"], interpreted=True) if INTERPRETED
-                   else contextlib.nullcontext())
+        assumed = generation.assumed(case["generation"]) if INTERPRETED else contextlib.nullcontext()
         with assumed, generation.chosen(routed_sum=kernel):
             return function()
 
@@ -173,9 +172,10 @@ def per_shard(choice: str, kernel: str) -> dict:
 CASES = (
     ('sm90', 'routes', 'bfloat16', '2'),
     ('sm90', 'combine', 'float32', '8'),
-    ('sm80', 'routes', 'float32', '8'),
-    ('sm80', 'combine', 'bfloat16', '8'),
+    ('sm80', 'routes', 'bfloat16', '8'),
     ('sm80', 'combine', 'float32', '2'),
+    ('sm90', 'routes', 'float32', '2'),
+    ('sm90', 'combine', 'bfloat16', '2'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
 (the matrices' covering of the family, regenerated where the axes or the selector's support change)."""

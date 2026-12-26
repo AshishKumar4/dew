@@ -50,17 +50,6 @@ def _strided_partial_sum(values: jax.Array, groups: int, weight_period: int = 1)
     return jnp.sum(padded.reshape(padded.shape[0] // groups, groups, cols), axis=0)
 
 
-def _norm_weight_f32(w: jax.Array, rows: int, weight_period: int, weight_offset: bool,
-                     io_dtype: jnp.dtype) -> jax.Array:
-    wf = w.astype(jnp.float32)
-    if weight_offset:
-        wf = (wf + jnp.float32(1.0)).astype(io_dtype).astype(jnp.float32)
-    if weight_period > 1:
-        period_row = jnp.arange(rows, dtype=jnp.int32) % weight_period
-        return wf[period_row]
-    return wf[None, :]
-
-
 def _norm_bias_f32(b: jax.Array, rows: int, weight_period: int) -> jax.Array:
     bf = b.astype(jnp.float32)
     if weight_period > 1:
@@ -83,27 +72,57 @@ def _gate_act_and_slope_f32(g: jax.Array, activation: str) -> tuple[jax.Array, j
 # 1. Rows & Pointwise (13 composites)
 # ---------------------------------------------------------------------------
 
+def _norm_weight_f32(w: jax.Array, rows: int, weight_period: int, weight_offset: bool) -> jax.Array:
+    """The weight a row multiplies by, in fp32: its offset added and rounded to its own dtype, as the launch
+    reads it; a periodic weight's row a row's residue."""
+    wf = w.astype(jnp.float32)
+    if weight_offset:
+        wf = (wf + jnp.float32(1.0)).astype(w.dtype).astype(jnp.float32)
+    if weight_period > 1:
+        period_row = jnp.arange(rows, dtype=jnp.int32) % weight_period
+        return wf[period_row]
+    return wf[None, :]
+
+
+def _through(program: str | None, rows: jax.Array) -> jax.Array:
+    """`rows` (fp32 `[R, C]`) through a one-lane element program (`dew._rime.hooks.apply`), as a row
+    launch applies it; `rows` themselves where there is none."""
+    if program is None:
+        return rows
+    from dew._rime import hooks
+
+    (made,) = hooks.apply(program, [rows], [], rows=jnp.arange(rows.shape[0], dtype=jnp.int32)[:, None],
+                          cols=jnp.arange(rows.shape[1], dtype=jnp.int32)[None, :])
+    return made
+
+
+def _rounded(value: jax.Array, dtype: jnp.dtype) -> jax.Array:
+    return value.astype(dtype).astype(jnp.float32)
+
+
 def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_form: str,
                          gate_activation: str, epilogue: str, has_weight: bool, has_bias: bool,
                          weight_offset: bool, after_cast: bool, inverse_rounded: bool,
                          weight_first: bool, weight_period: int, inject_group_size: int,
-                         accurate: bool, uses_pdl: bool, eps: float) -> tuple[jax.Array, ...]:
+                         accurate: bool, uses_pdl: bool, eps: float, has_total: bool = False,
+                         hook: str | None = None,
+                         _out_dtype: jnp.dtype | None = None) -> tuple[jax.Array, ...]:
     del accurate, uses_pdl
     x = operands[0]
     has_stream, has_inject, has_gate = residual != "none", residual == "injected", gate_form != "none"
-    (w, b, branch, inject, gate), _ = _take_optional(
-        operands, 1, has_weight, has_bias, has_stream, has_inject, has_gate)
+    (w, b, branch, inject, gate, total), _ = _take_optional(
+        operands, 1, has_weight, has_bias, has_stream, has_inject, has_gate, has_total)
 
     io_dtype = x.dtype
-    rows = x.shape[0]
+    out_dtype = io_dtype if _out_dtype is None else _out_dtype
+    rows, cols = x.shape
     xf = x.astype(jnp.float32)
     stream_out: jax.Array | None = None
     if has_stream and branch is not None:
         if has_inject and inject is not None:
             br = (branch[jnp.arange(rows, dtype=jnp.int32) // inject_group_size]
                   if inject_group_size > 1 else branch)
-            injected = (br.astype(jnp.float32) * inject.astype(jnp.float32)[:, None]).astype(io_dtype)
-            xf = xf + injected.astype(jnp.float32)
+            xf = xf + _rounded(br.astype(jnp.float32) * inject.astype(jnp.float32)[:, None], io_dtype)
         else:
             xf = xf + branch.astype(jnp.float32)
         stream_out = xf.astype(io_dtype)
@@ -112,32 +131,32 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     gate_first = gate_form in ("gate_first", "gate_first_rounded")
     gate_rounded = gate_form in ("gate_after_rounded", "gate_first_rounded")
     if has_gate and gate is not None and gate_first:
-        ga = _apply_gate_f32(gate.astype(jnp.float32), gate_activation)
-        xf = xf * ga
+        xf = xf * _apply_gate_f32(gate.astype(jnp.float32), gate_activation)
 
     if kind == "layernorm":
         mean = jnp.mean(xf, axis=-1)
         centered = xf - mean[:, None]
-        var = jnp.mean(centered * centered, axis=-1)
-        msq = var + jnp.float32(eps)
-        inv = lax.rsqrt(msq)
+        msq = jnp.mean(centered * centered, axis=-1) + jnp.float32(eps)
         normed = centered
     else:
         mean = None
-        msq = jnp.mean(xf * xf, axis=-1) + jnp.float32(eps)
-        inv = lax.rsqrt(msq)
+        # A supplied total is each row's sum of squares (a projection's epilogue's), its first pass skipped.
+        squares = jnp.sum(xf * xf, axis=-1) if total is None else total.reshape(rows).astype(jnp.float32)
+        msq = squares * jnp.float32(1.0 / cols) + jnp.float32(eps)
         normed = xf
-
-    mult = inv.astype(io_dtype).astype(jnp.float32) if inverse_rounded else inv
-    wf = _norm_weight_f32(w, rows, weight_period, weight_offset, io_dtype) if w is not None else None
+    inv = lax.rsqrt(msq)
+    mult = _rounded(inv, out_dtype) if inverse_rounded else inv
+    wf = _norm_weight_f32(w, rows, weight_period, weight_offset) if w is not None else None
+    if wf is not None and gate_rounded:
+        wf = _rounded(wf, out_dtype)
     bf = _norm_bias_f32(b, rows, weight_period) if b is not None else None
 
     if weight_first and wf is not None and not after_cast and not gate_rounded:
-        out_f32 = (normed * wf) * mult[:, None]
+        out_f32 = normed * (mult[:, None] * wf)
     else:
         out_f32 = normed * mult[:, None]
-        if after_cast or gate_rounded:
-            out_f32 = out_f32.astype(io_dtype).astype(jnp.float32)
+        if wf is not None and (after_cast or gate_rounded):
+            out_f32 = _rounded(out_f32, out_dtype)
         if wf is not None:
             out_f32 = out_f32 * wf
     if bf is not None:
@@ -145,8 +164,8 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
 
     if has_gate and gate is not None and not gate_first:
         ga = _apply_gate_f32(gate.astype(jnp.float32), gate_activation)
-        out_f32 = (out_f32.astype(io_dtype).astype(jnp.float32) * ga if gate_rounded
-                   else out_f32 * ga)
+        out_f32 = (_rounded(out_f32, out_dtype) if gate_rounded else out_f32) * ga
+    out_f32 = _through(hook, out_f32)
 
     rets: list[jax.Array] = []
     if epilogue in ("fp8_e4m3", "row_quantize_fp8_e4m3"):
@@ -157,7 +176,7 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
         ).astype(jnp.float8_e4m3fn)
         rets.append(y)
     else:
-        rets.append(out_f32.astype(io_dtype))
+        rets.append(out_f32.astype(out_dtype))
         scale = None
 
     if stream_out is not None:
@@ -171,23 +190,33 @@ def _row_norm_fwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
     return tuple(rets)
 
 
+@functools.cache
+def _row_norm_fwd_of(out_dtype: jnp.dtype | None) -> Callable[..., tuple[jax.Array, ...]]:
+    """`_row_norm_fwd_decomp` of one output dtype: one function a dtype (`_stream_mix_of`'s reason)."""
+    return functools.partial(_row_norm_fwd_decomp, _out_dtype=out_dtype)
+
+
 def row_norm_fwd(x: jax.Array, *, kind: str = "rmsnorm", weight: jax.Array | None = None,
                  bias: jax.Array | None = None, branch: jax.Array | None = None,
                  inject: jax.Array | None = None, gate: jax.Array | None = None,
-                 residual: str = "none", gate_form: str = "none", gate_activation: str = "silu",
-                 epilogue: str = "plain", weight_offset: bool = False, after_cast: bool = False,
-                 inverse_rounded: bool = False, weight_first: bool = False, weight_period: int = 1,
-                 inject_group_size: int = 1, eps: float = 1e-6, accurate: bool = False,
-                 uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.row_norm_fwd` over 2D `[R, C]` rows."""
-    ops = [a for a in (x, weight, bias, branch, inject, gate) if a is not None]
+                 total: jax.Array | None = None, residual: str = "none", gate_form: str = "none",
+                 gate_activation: str = "silu", epilogue: str = "plain", weight_offset: bool = False,
+                 after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False,
+                 weight_period: int = 1, inject_group_size: int = 1, has_total: bool = False,
+                 hook: str | None = None, out_dtype: DTypeLike | None = None, eps: float = 1e-6,
+                 accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+    """Emit `rime.row_norm_fwd` over 2D `[R, C]` rows: its output in `out_dtype` (the rows' where None),
+    each row's sum of squares read from `total` (`f32[R]`, with `has_total`), the normed rows through the
+    element program `hook` (an activation's, before the one cast) where given."""
+    ops = [a for a in (x, weight, bias, branch, inject, gate, total) if a is not None]
+    decomp = _row_norm_fwd_of(None if out_dtype is None else jnp.dtype(out_dtype))
     return _emit(
-        "rime.row_norm_fwd", _row_norm_fwd_decomp, *ops,
+        "rime.row_norm_fwd", decomp, *ops,
         kind=kind, residual=residual, gate_form=gate_form, gate_activation=gate_activation,
         epilogue=epilogue, has_weight=weight is not None, has_bias=bias is not None,
         weight_offset=weight_offset, after_cast=after_cast, inverse_rounded=inverse_rounded,
         weight_first=weight_first, weight_period=weight_period, inject_group_size=inject_group_size,
-        eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
+        has_total=has_total, hook=hook, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_form: str,
@@ -195,26 +224,28 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
                          weight_offset: bool, after_cast: bool, inverse_rounded: bool,
                          weight_first: bool, weight_period: int, inject_group_size: int,
                          has_stream_cotangent: bool, accurate: bool, uses_pdl: bool,
-                         eps: float) -> tuple[jax.Array, ...]:
-    del accurate, uses_pdl, eps, weight_first
+                         eps: float, epilogue_hook: str | None = None) -> tuple[jax.Array, ...]:
+    del accurate, uses_pdl, eps
     x, dy, stat0 = operands[:3]
     is_ln, has_gate, has_inject = kind == "layernorm", gate_form != "none", residual == "injected"
-    (stat1, w, gate, ds, branch), _ = _take_optional(
-        operands, 3, is_ln, has_weight, has_gate, has_stream_cotangent, has_inject)
+    (stat1, w, b, gate, ds, branch), _ = _take_optional(
+        operands, 3, is_ln, has_weight, has_bias and epilogue_hook is not None, has_gate,
+        has_stream_cotangent, has_inject)
 
-    io_dtype = x.dtype
+    io_dtype, out_dtype = x.dtype, dy.dtype
     rows, cols = x.shape
     xf = x.astype(jnp.float32)
     dyf = dy.astype(jnp.float32)
     msq = stat1 if stat1 is not None else stat0
     mean = stat0 if is_ln else jnp.zeros((rows,), dtype=jnp.float32)
     inv = lax.rsqrt(msq)
-    mult = inv.astype(io_dtype).astype(jnp.float32) if inverse_rounded else inv
-    wf = (_norm_weight_f32(w, rows, weight_period, weight_offset, io_dtype)
-          if w is not None else jnp.ones((1, cols), dtype=jnp.float32))
-
+    mult = _rounded(inv, out_dtype) if inverse_rounded else inv
     gate_first = gate_form in ("gate_first", "gate_first_rounded")
     gate_rounded = gate_form in ("gate_after_rounded", "gate_first_rounded")
+    wf = (_norm_weight_f32(w, rows, weight_period, weight_offset)
+          if w is not None else jnp.ones((1, cols), dtype=jnp.float32))
+    if w is not None and gate_rounded:
+        wf = _rounded(wf, out_dtype)
     dgate_out: jax.Array | None = None
 
     if has_gate and gate is not None and gate_first:
@@ -226,14 +257,29 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
 
     centered = eff - mean[:, None] if is_ln else eff
     normed = centered * mult[:, None]
-    normed_w = normed.astype(io_dtype).astype(jnp.float32) if (after_cast or gate_rounded) else normed
+    normed_w = _rounded(normed, out_dtype) if (after_cast or gate_rounded) else normed
+    # A gate after the norm: its activation and slope at the gate, and its dtype.
+    after = (None if not has_gate or gate is None or gate_first
+             else (*_gate_act_and_slope_f32(gate.astype(jnp.float32), gate_activation), gate.dtype))
+    if epilogue_hook is not None:
+        # The activation's slope at the rows it read (`y_pre`, as the forward formed them before it),
+        # times the output's cotangent.
+        if weight_first and w is not None and not after_cast and not gate_rounded:
+            y_pre = centered * (mult[:, None] * wf)
+        else:
+            y_pre = normed_w * wf if w is not None else normed
+        if b is not None:
+            y_pre = y_pre + _norm_bias_f32(b, rows, weight_period)
+        if after is not None:
+            y_pre = (_rounded(y_pre, out_dtype) if gate_rounded else y_pre) * after[0]
+        dyf = dyf * _through(epilogue_hook, y_pre)
 
-    if has_gate and gate is not None and not gate_first:
-        ga2, gs2 = _gate_act_and_slope_f32(gate.astype(jnp.float32), gate_activation)
+    if after is not None:
+        ga2, gs2, gate_dtype = after
         pre_gate = normed_w * wf
         if gate_rounded:
-            pre_gate = pre_gate.astype(io_dtype).astype(jnp.float32)
-        dgate_out = (dyf * pre_gate * gs2).astype(io_dtype)
+            pre_gate = _rounded(pre_gate, out_dtype)
+        dgate_out = (dyf * pre_gate * gs2).astype(gate_dtype)
         dy_norm = dyf * ga2
     else:
         dy_norm = dyf
@@ -252,7 +298,7 @@ def _row_norm_bwd_decomp(*operands: jax.Array, kind: str, residual: str, gate_fo
         deff = u * mult[:, None] - centered * (dot_u_c * inv_cols * (inv * inv * mult)[:, None])
 
     if has_gate and gate is not None and gate_first and ga is not None and gs is not None:
-        dgate_out = (deff * xf * gs).astype(io_dtype)
+        dgate_out = (deff * xf * gs).astype(gate.dtype)
         dx_f = deff * ga
     else:
         dx_f = deff
@@ -283,9 +329,10 @@ def row_norm_bwd(x: jax.Array, dy: jax.Array, stat0: jax.Array, *, stat1: jax.Ar
                  gate_activation: str = "silu", has_bias: bool = False,
                  weight_offset: bool = False, after_cast: bool = False,
                  inverse_rounded: bool = False, weight_first: bool = False, weight_period: int = 1,
-                 inject_group_size: int = 1, eps: float = 1e-6, accurate: bool = False,
-                 uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Emit `rime.row_norm_bwd` over 2D `[R, C]` rows."""
+                 inject_group_size: int = 1, epilogue_hook: str | None = None, eps: float = 1e-6,
+                 accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+    """Emit `rime.row_norm_bwd` over 2D `[R, C]` rows: the output's cotangent `dy` in the output's dtype,
+    taken back through an activation's slope program (`epilogue_hook`) where the forward applied one."""
     ops = [a for a in (x, dy, stat0, stat1, weight, gate, d_stream, branch) if a is not None]
     return _emit(
         "rime.row_norm_bwd", _row_norm_bwd_decomp, *ops,
@@ -293,7 +340,65 @@ def row_norm_bwd(x: jax.Array, dy: jax.Array, stat0: jax.Array, *, stat1: jax.Ar
         has_weight=weight is not None, has_bias=has_bias, weight_offset=weight_offset,
         after_cast=after_cast, inverse_rounded=inverse_rounded, weight_first=weight_first,
         weight_period=weight_period, inject_group_size=inject_group_size,
-        has_stream_cotangent=d_stream is not None, eps=float(eps), accurate=accurate, uses_pdl=uses_pdl)
+        has_stream_cotangent=d_stream is not None, epilogue_hook=epilogue_hook, eps=float(eps),
+        accurate=accurate, uses_pdl=uses_pdl)
+
+
+def _gated_read_decomp(*operands: jax.Array, ways: int, backward: bool, run_cols: int = 0,
+                       has_other: bool = False, accurate: bool, uses_pdl: bool,
+                       _out_dtype: jnp.dtype | None = None) -> CompositeOut:
+    """`rime.gated_read`'s arithmetic: each of `ways` streams (`streams` `[R, ways * D]`) gated by the
+    logistic of its columns of `up` (`[R, ways * D]`, each stream's `D` columns apart, or with `run_cols`
+    its runs of that many taking turns), their mean in `_out_dtype` (the operands' promoted dtype where
+    None); backward, the cotangents of `up` and of the streams given the read's (`d_read` `[R, D]`),
+    `other` added to the streams'."""
+    del accurate, uses_pdl
+    up, streams = operands[:2]
+    rows, width = up.shape[0], up.shape[1] // ways
+
+    def apart(matrix: jax.Array) -> jax.Array:
+        if not run_cols:
+            return matrix.reshape(rows, ways, width)
+        runs = matrix.reshape(rows, width // run_cols, ways, run_cols)
+        return runs.transpose(0, 2, 1, 3).reshape(rows, ways, width)
+
+    def laid(lanes: jax.Array) -> jax.Array:
+        if not run_cols:
+            return lanes.reshape(rows, ways * width)
+        runs = lanes.reshape(rows, ways, width // run_cols, run_cols)
+        return runs.transpose(0, 2, 1, 3).reshape(rows, ways * width)
+
+    gate = _logistic_f32(apart(up).astype(jnp.float32))
+    lanes = streams.reshape(rows, ways, width).astype(jnp.float32)
+    if not backward:
+        out_dtype = jnp.result_type(up, streams) if _out_dtype is None else _out_dtype
+        return (jnp.sum(gate * lanes, axis=1) * jnp.float32(1.0 / ways)).astype(out_dtype)
+    scaled = operands[2].astype(jnp.float32)[:, None, :] * jnp.float32(1.0 / ways)
+    d_up = laid(scaled * lanes * gate * (jnp.float32(1.0) - gate)).astype(up.dtype)
+    d_streams = scaled * gate
+    if has_other:
+        d_streams = d_streams + operands[3].astype(jnp.float32).reshape(rows, ways, width)
+    return d_up, d_streams.astype(streams.dtype).reshape(rows, ways * width)
+
+
+@functools.cache
+def _gated_read_of(out_dtype: jnp.dtype | None) -> Callable[..., CompositeOut]:
+    """`_gated_read_decomp` of one read dtype: one function a dtype (`_stream_mix_of`'s reason)."""
+    return functools.partial(_gated_read_decomp, _out_dtype=out_dtype)
+
+
+def gated_read(up: jax.Array, streams: jax.Array, d_read: jax.Array | None = None,
+               other: jax.Array | None = None, *, ways: int, run_cols: int = 0,
+               out_dtype: DTypeLike | None = None, accurate: bool = False,
+               uses_pdl: bool = False) -> CompositeOut:
+    """Emit `rime.gated_read` over `[R, ways * D]` rows: the read in `out_dtype`, or given its cotangent
+    `d_read` (`[R, D]`), the cotangents of `up` and of the streams, `other` (`[R, ways * D]`) added to the
+    streams'."""
+    backward = d_read is not None
+    decomp = _gated_read_of(None if out_dtype is None else jnp.dtype(out_dtype))
+    ops = [a for a in (up, streams, d_read, other) if a is not None]
+    return _emit("rime.gated_read", decomp, *ops, ways=ways, backward=backward, run_cols=run_cols,
+                 has_other=other is not None, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _swiglu_decomp(*operands: jax.Array, layout: str, backward: bool, accurate: bool,
@@ -798,6 +903,46 @@ def top_k_mask(scores: jax.Array, keep: jax.Array | None = None, *, top_k: int,
         emit_indices=emit_indices, emit_values=emit_values,
         has_keep=True if keep is not None else None,
         mask_output=True if mask_output else None, uses_pdl=uses_pdl)
+
+
+def _packed_bits_decomp(*operands: jax.Array, uses_pdl: bool) -> jax.Array:
+    """`rime.packed_bits` as Dew's packing computes it (`sparse_selection._packed_xla`): a selection
+    `[B, Q, T]` (U8), each laid key's entry `[B, 32 W]`, then where given the queries' own runs `[B, Q, 2]`
+    and the queries' and laid keys' ids `[B, Q]`, `[B, 32 W]` (the operands' count says which: three an own
+    run, four the ids, five both); each query's words `[B, W, Q]`."""
+    from dew.nn.sparse_selection import _packed_xla
+
+    del uses_pdl
+    chosen, entry, *rest = operands
+    own = rest[0] if len(rest) % 2 else None
+    documents = (rest[-2], rest[-1]) if len(rest) >= 2 else None
+    return _packed_xla(chosen, entry, own, documents)
+
+
+def packed_bits(chosen: jax.Array, entry: jax.Array, own: jax.Array | None = None,
+                documents: tuple[jax.Array, jax.Array] | None = None, *, uses_pdl: bool = False) -> jax.Array:
+    """Emit `rime.packed_bits` (`_packed_bits_decomp`'s words) of a selection `chosen` `[B, Q, T]`."""
+    rest = (*(() if own is None else (own,)), *(() if documents is None else documents))
+    return _emit("rime.packed_bits", _packed_bits_decomp, chosen.astype(jnp.uint8), entry.astype(jnp.int32),
+                 *(each.astype(jnp.int32) for each in rest), uses_pdl=uses_pdl)
+
+
+def _packed_slot_bits_decomp(slots: jax.Array, count: jax.Array, query_ids: jax.Array,
+                             key_ids: jax.Array, *, uses_pdl: bool) -> jax.Array:
+    """`rime.packed_slot_bits` as Dew's packing computes it (`sparse_selection._packed_slots_xla`): each
+    query's kept cache slots `[B, Q, K]` (ascending, the first `count` `[B, Q]` live) of the keys of its own
+    id (`[B, Q]` over the keys' `[B, keys]`), as words `[B, ceil(keys / 32), Q]`."""
+    from dew.nn.sparse_selection import _packed_slots_xla
+
+    del uses_pdl
+    return _packed_slots_xla(slots, count, (query_ids, key_ids))
+
+
+def packed_slot_bits(slots: jax.Array, count: jax.Array, documents: tuple[jax.Array, jax.Array], *,
+                     uses_pdl: bool = False) -> jax.Array:
+    """Emit `rime.packed_slot_bits` (`_packed_slot_bits_decomp`'s words) of kept cache `slots` `[B, Q, K]`."""
+    return _emit("rime.packed_slot_bits", _packed_slot_bits_decomp,
+                 *(each.astype(jnp.int32) for each in (slots, count, *documents)), uses_pdl=uses_pdl)
 
 
 def _scan_combine_scalar(op: str, lhs: jax.Array, rhs: jax.Array) -> jax.Array:

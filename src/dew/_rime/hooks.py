@@ -26,7 +26,9 @@ _UNARY = {
     "neg": "neg", "abs": "abs", "exp": "exp", "exp2": "exp2", "log": "log", "sqrt": "sqrt", "rsqrt": "rsqrt",
     "tanh": "tanh", "logistic": "sigmoid", "erf": "erf", "floor": "floor", "ceil": "ceil",
 }
-_BINARY = {"add": "add", "sub": "sub", "mul": "mul", "div": "div", "max": "max", "min": "min"}
+_BINARY = {"add": "add", "add_any": "add", "sub": "sub", "mul": "mul", "div": "div", "max": "max",
+           "min": "min"}
+"""Each binary primitive's program operation: a tangent's sum (`add_any`, a linearization's) an add."""
 _COMPARE = {"lt": "lt", "le": "le", "gt": "gt", "ge": "ge", "eq": "eq", "ne": "ne"}
 _LOGIC = {"and": "and", "or": "or"}
 _BITS = {"and": "band", "or": "bor", "xor": "bxor", "shift_left": "shl", "shift_right_logical": "shr",
@@ -121,15 +123,16 @@ def side_operands(sides: Sequence[jax.Array], axes_of: Sequence[Sequence[str | N
 
 def program(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
             tile_axes: tuple[str, str], tile_dtype, out_dtypes: Sequence, *,
-            unsigned: Sequence[int] = ()) -> str:
+            unsigned: Sequence[int] = (), tile: tuple[int, int] = TILE) -> str:
     """`fn`'s element program's canonical text: `fn` of `lanes` tiles of `tile_dtype` (each `TILE`; those
     `unsigned` names uint32, a packed operand's codes of each stream, `Packing`'s) and of each side's
     tile (`sides`, each its tile as the hook takes it at a `TILE` of the launch, its dimensions of one and
     blocks of the depth one value wide, and the launch axes the side lies on, which say where each element
     reads it), its outputs stored as `out_dtypes`, the tile lying on `tile_axes` (an epilogue's
-    `('rows', 'columns')`, a prologue's `('rows', 'depth')`)."""
-    entries = [entry for tile, axes in sides for entry in _entries(tile, axes, tile_axes)]
-    traced = _traced(fn, lanes, sides, tile_dtype, unsigned)
+    `('rows', 'columns')`, a prologue's `('rows', 'depth')`). Its lanes traced at `tile` (`TILE`'s where
+    unstated): a hook reading no shape of its own traces one program at any tile."""
+    entries = [entry for side, axes in sides for entry in _entries(side, axes, tile_axes)]
+    traced = _traced(fn, lanes, sides, tile_dtype, unsigned, tile)
     outs = traced.jaxpr.outvars
     if len(outs) != len(out_dtypes):
         raise Untranslatable(f"a hook making {len(outs)} outputs where its call stores {len(out_dtypes)}")
@@ -175,9 +178,10 @@ def sides_read(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStr
 
 
 def _traced(fn: Callable, lanes: int, sides: Sequence[tuple[jax.ShapeDtypeStruct, Sequence[str | None]]],
-            tile_dtype, unsigned: Sequence[int]):
-    """`fn` traced at `lanes` tiles of `tile_dtype` (those `unsigned` names uint32) then each side's tile."""
-    tiles = [jax.ShapeDtypeStruct(TILE, jnp.uint32 if lane in unsigned else tile_dtype)
+            tile_dtype, unsigned: Sequence[int], tile: tuple[int, int] = TILE):
+    """`fn` traced at `lanes` tiles (`tile`) of `tile_dtype` (those `unsigned` names uint32) then each side's
+    tile."""
+    tiles = [jax.ShapeDtypeStruct(tile, jnp.uint32 if lane in unsigned else tile_dtype)
              for lane in range(lanes)]
     return jax.make_jaxpr(fn)(*tiles, *(tile for tile, _ in sides))
 
@@ -277,6 +281,12 @@ def _made(builder, eqn, name: str, args: list[int]) -> list[int]:
         return [_power(builder, args[0], eqn.params["y"], eqn.outvars[0].aval.dtype)]
     if name == "square":
         return [builder.binary("mul", args[0], args[0])]
+    if name == "one_minus_square":
+        # A tanh's slope (`jax.jvp`'s): one less the square as JAX lowers it, `(1 + x)(1 - x)`, which keeps
+        # its bits near |x| = 1, where `1 - x*x` cancels them.
+        one = builder.constant(1.0)
+        return [builder.binary("mul", builder.binary("add", one, args[0]),
+                               builder.binary("sub", one, args[0]))]
     if name == "convert_element_type":
         return [_converted(builder, args[0], eqn.invars[0].aval.dtype, eqn.params["new_dtype"])]
     if name == "round" and eqn.params.get("rounding_method") in (1, "TO_NEAREST_EVEN"):

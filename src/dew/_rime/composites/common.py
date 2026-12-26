@@ -74,7 +74,9 @@ def planned(target_sm: str) -> Iterator[list[tuple[str, str | None]]]:
 
 def declined(target_sm: str, launch: Callable, *operands) -> str | None:
     """Why Rime's own planner declines a composite `launch` makes at `operands` (traced abstractly within
-    `planned`), its verdicts' reasons; None where it takes every one, "no composite" where it makes none."""
+    `planned`, afresh each ask: JAX keeps a function's trace by its identity and operand types, which would
+    hand a launch asked of before back with none of its composites' verdicts), its verdicts' reasons; None
+    where it takes every one, "no composite" where it makes none."""
     with planned(target_sm) as verdicts:
         # Fresh wrapper so abstract probing under `planned` never pollutes `launch`'s own JAX trace cache.
         jax.eval_shape(lambda *ops: launch(*ops), *operands)

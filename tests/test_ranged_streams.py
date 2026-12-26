@@ -199,12 +199,12 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     def launches(placed: Expected | None) -> list[str]:
         # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
         with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-              generation.chosen(rms_norm="pallas")):
+              generation.chosen(rms_norm="rime")):
             calls = kernel_calls(lowered_for(step, specs, "sm90", placed), unrun=True)
         return sorted(call.name.split("__l")[0] for call in calls)
 
     whole = launches(None)
-    assert {"rms_norm_forward", "rms_norm_backward", "gemm"} <= set(whole), whole
+    assert {"row_norm_fwd", "row_norm_bwd", "gemm"} <= set(whole), whole
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
@@ -234,11 +234,11 @@ def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
 
     rows = PartitionSpec("data")
     with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-          generation.chosen(rms_norm="pallas"), generation.routes() as taken):
+          generation.chosen(rms_norm="rime"), generation.routes() as taken):
         lowered_for(step, (variables, ids, logits), "sm90", Expected((("data", 2),), (None, rows, rows),
                                                                     frozenset()))
     norms = [(route.site, route.kernel) for route in taken if route.choice == Choice.RMS_NORM]
-    assert norms and all(kernel == "pallas" for _, kernel in norms), norms
+    assert norms and all(kernel == "rime" for _, kernel in norms), norms
 
 
 def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
@@ -253,7 +253,6 @@ def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
 
     streams, batch, length = 4, 2, 8
@@ -267,8 +266,9 @@ def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
     def step(variables, ids, cotangent):
         return with_gradients(lambda variables: model.apply(variables, ids))(variables, cotangent)
 
-    with generation.chosen(rms_norm="pallas"):
-        calls = kernel_calls(lowered_for(step, (variables, ids, logits), "sm90"), unrun=True)
+    # Unnamed: a collapsed read beside its fp32 weight takes Pallas's launch, which Rime's declines (row
+    # 20144), every other norm Rime's.
+    calls = kernel_calls(lowered_for(step, (variables, ids, logits), "sm90"), unrun=True)
     # A launch reading each row's stream weights: the norm's own read of the streams.
     collapsing = {call.name.split("__l")[0] for call in calls if (batch * length, streams) in call.operands}
     assert {"rms_norm_forward", "rms_norm_backward"} <= collapsing, sorted(call.name for call in calls)
@@ -344,9 +344,9 @@ def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
         return jax.jvp(lambda rows: unweighted_rmsnorm(rows, 1e-6, axes=RESIDUAL), (rows,), (direction,))
 
     specs = (rows, rows)
-    with generation.chosen(rms_norm="pallas"):
+    with generation.chosen(rms_norm="rime"):
         names = [call.name for call in kernel_calls(lowered_for(tangent, specs, "sm90"), unrun=True)]
-    assert any("rms_norm_forward" in name for name in names), names
+    assert "row_norm_fwd" in names, names
 
 
 def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
