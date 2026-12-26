@@ -23,14 +23,19 @@ def pytest_configure(config):
         config.pluginmanager.register(Tier(gpu))
 
 
+NATIVE = "sm86"
+"""The generation of the one GPU a tier runs `any` GPU's tests on, an A10 of the train CI's nodes."""
+
+
 def gpus(item) -> set[str]:
     """The GPUs a GPU tier runs `item` on, by its marks: `any` one; those of each generation it is pinned to
-    (`generations`), two or as many as its `mesh` takes, alone or, where the mark says `beside=True`, beside
+    (`generations`; `NATIVE`'s one is `any`'s), two or as many as its `mesh` takes, alone or, where the mark says `beside=True`, beside
     any one's; and, pinned to none, as many H100s as its mesh takes, which no one GPU runs."""
     mesh = item.get_closest_marker("mesh")
     devices = mesh.kwargs.get("devices", host.lane_environment().MESH_DEVICES) if mesh else 1
     pinned = list(item.iter_markers("generations"))
-    found = {f"{name}x{max(devices, 2)}" for mark in pinned for name in mark.args}
+    found = {"any" if name == NATIVE and devices == 1 else f"{name}x{max(devices, 2)}"
+             for mark in pinned for name in mark.args}
     if all(mark.kwargs.get("beside") for mark in pinned):
         found.add("any" if devices == 1 else f"sm90x{devices}")
     return found

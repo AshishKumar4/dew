@@ -862,6 +862,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
             " pytest.param(2, marks=pytest.mark.generations('sm100', beside=True)),"
             " pytest.param(3, marks=pytest.mark.mesh(devices=4))])\ndef test_mixed(n): pass\n"
             "@pytest.mark.gpu\n@pytest.mark.prepares\ndef test_every(): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.generations('sm86')\ndef test_native(): pass\n"
             "def test_cpu(): pass\n"
         ),
         "test_broken.py": "import no_such_module_anywhere\n",
@@ -902,11 +903,11 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
     assert selection.gpu == {"tests/test_marked.py": {
         "any": True, "sm80x2": False, "sm90x2": False, "sm100x2": False, "sm90x4": False}}
-    for gpu, ran in (("any", 3), ("sm80x2", 2), ("sm100x2", 1), ("sm90x4", 1)):
+    for gpu, ran in (("any", 4), ("sm80x2", 2), ("sm100x2", 1), ("sm90x4", 1)):
         done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "pins", f"--tier-gpu={gpu}",
                                "tests/test_marked.py"], capture_output=True, text=True, check=False,
                               env={**os.environ, "PYTHONPATH": str(ROOT / "tools/armada")})
-        assert f"{ran} passed, {7 - ran} deselected" in done.stdout, done.stdout
+        assert f"{ran} passed, {8 - ran} deselected" in done.stdout, done.stdout
 
     bad_payloads = [
         (b"{truncated", "plugin crashed mid-write"),
