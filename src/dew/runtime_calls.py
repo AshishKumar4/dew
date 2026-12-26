@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from dew._builds import CUDA_BUILDS, LEAST_CUBLAS_BESIDE_TENSOR_MEMORY, PACKAGE_INDEX
@@ -97,19 +97,33 @@ target, whose probes compile."""
 
 _HANDED: list[Handed] = []
 """The runtime's probes the files of programs compiled ahead this process read handed it (`hand_probes`), held
-until each of its GPUs holds every call's handle (`runtime_started`), then let go."""
+until each of its GPUs holds every handle it readies (`_readied`), then let go."""
+
+_CALLED: set[frozenset[str]] = set()
+"""The library calls the programs of the files compiled ahead this process read call (`hand_probes`)."""
 
 
-def hand_probes(handed: Handed) -> None:
+def hand_probes(handed: Handed, calls: Iterable[str] | None) -> None:
     """Take the probes `handed` loads onto each of this process's GPUs in place of compiling them
-    (`runtime_started`) until every handle is made: a file of programs compiled ahead hands the ones built
-    with it as it is read (`dew.training.ahead.probes_handed`), opening no backend, so a run reads its file
-    before its process readies (`dew.config.RunConfig.run`, row 20332)."""
+    (`runtime_started`) until every handle it readies is made, and ready those `calls` names, the library
+    calls the file's programs make (every one where None, a file saved before it said them): a file of
+    programs compiled ahead hands the ones built with it as it is read (`dew.training.ahead.probes_handed`),
+    opening no backend, so a run reads its file before its process readies (`dew.config.RunConfig.run`, row
+    20332)."""
     _HANDED.append(handed)
+    _CALLED.add(frozenset(RUNTIME_CALLS if calls is None else calls))
+
+
+def _readied() -> frozenset[str]:
+    """The handles a process makes on each of its GPUs as it readies (`runtime_started` asked for no call in
+    particular): those the programs of the files compiled ahead it was handed call (`hand_probes`), where it
+    was handed any, so it makes none they never call (a decoder's, cuDNN's: row 20333); else every library
+    call's. Any other a program calls is made as it is admitted (`dew.communicators.admit`)."""
+    return frozenset().union(*_CALLED) if _CALLED else frozenset(RUNTIME_CALLS)
 
 
 def _let_go() -> None:
-    """Let the probes handed this process go (`_HANDED`) once each of its GPUs holds every call's handle,
+    """Let the probes handed this process go (`_HANDED`) once each of its GPUs holds every handle it readies,
     whichever backend is its default: nothing asks for one again, and a file read past it hands none to
     keep."""
     from jax.extend.backend import backends
@@ -118,7 +132,7 @@ def _let_go() -> None:
         return
     gpus = [device for backend in backends().values() for device in backend.local_devices()
             if device.platform == "gpu"]
-    if all(set(RUNTIME_CALLS) <= _MADE.get(device.id, set()) for device in gpus):
+    if all(_readied() <= _MADE.get(device.id, set()) for device in gpus):
         _HANDED.clear()
 
 
@@ -215,18 +229,17 @@ def runtime_probe(call: str, device: Device, element: str
         return _library_program(function, options, operands), operands
 
 
-def probes_compiled(device: Device, calls: Mapping[str, Sequence[str]] | None = None) -> None:
+def probes_compiled(device: Device, calls: Mapping[str, Sequence[str]]) -> None:
     """Compile on `device` each probe `runtime_started` makes there for the library calls `calls` names with
-    their operands' types (every one of `RUNTIME_CALLS` where None, as a process readies), each over its
-    operands' shapes and run nowhere: what a build compiles ahead on a compile-only GPU of its target
-    (`dew.nn.kernels.options.collecting`), so its run takes each probe's program in place of compiling it.
-    Each call's types in `runtime_started`'s order, up to the first whose probe calls it alone."""
+    their operands' types (`program_calls`), each over its operands' shapes and run nowhere: what a build
+    compiles ahead on a compile-only GPU of its target (`dew.nn.kernels.options.collecting`), so its run
+    takes each probe's program in place of compiling it. Each call's types in `runtime_started`'s order, up
+    to the first whose probe calls it alone."""
     import jax
 
-    stated: Mapping[str, Sequence[str]] = dict.fromkeys(RUNTIME_CALLS, ()) if calls is None else calls
     placed = jax.sharding.SingleDeviceSharding(device)
-    for call in sorted(set(stated) & set(RUNTIME_CALLS)):
-        for element in _probe_types(call, stated[call], device):
+    for call in sorted(set(calls) & set(RUNTIME_CALLS)):
+        for element in _probe_types(call, calls[call], device):
             function, shapes, options = _probe(call, element, device)
             with _wide(element):
                 operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed)
@@ -243,17 +256,27 @@ def _probe_types(call: str, stated: Sequence[str], device: Device) -> list[str]:
     return [each for each in dict.fromkeys((*stated, *PROBED_TYPES)) if each in _PROBE_DTYPES]
 
 
+CUDNN_DEVICELESS_LEAST = (9, 8)
+"""The least cuDNN, by major and minor version, XLA plans a cuDNN call with where no device is
+(`compiling.CUDNN_DEVICELESS`): an older one refuses each such plan ("Deviceless cuDNN compilation requires
+cuDNN >= 9.8")."""
+
+
 def _attends(device: Device) -> bool:
     """Whether a probe on `device` takes cuDNN's fused attention: a CUDA GPU of the compute capability it
-    needs (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`), in a process whose CUDA plugin loads cuDNN,
-    which its trace reads (`dew._cache.cuda_libraries`; a build host loading none probes by a convolution,
-    which it keeps none of, `compiling.left_at_run`, and the run compiles its own)."""
+    needs (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`), in a process whose CUDA plugin loads a cuDNN,
+    which its trace reads (`dew._cache.cuda_libraries`), one that plans it with no device where `device` is a
+    compile-only GPU (`CUDNN_DEVICELESS_LEAST`). Elsewhere a convolution probes, which a compile with no
+    device leaves to run time, so a build keeps none of it (`compiling.left_at_run`)."""
     from dew import _cache
+    from dew._devices import deviceless
     from dew.nn.attention_kernels import CUDNN_ATTENTION_LEAST
 
     _, capability = _lowering_target(device)
+    cudnn = dict(_cache.cuda_libraries()).get("cudnn")
     return (capability is not None and tuple(map(int, capability.split("."))) >= CUDNN_ATTENTION_LEAST
-            and dict(_cache.cuda_libraries()).get("cudnn") is not None)
+            and cudnn is not None and divmod(cudnn, 100) >= (CUDNN_DEVICELESS_LEAST if deviceless(device)
+                                                              else (0, 0)))
 
 
 def _probe(call: str, element: str, device: Device
@@ -322,8 +345,11 @@ def runtime_started(devices: Sequence[Device],
     if not gpus:
         _let_go()
         return {}
-    stated: Mapping[str, Sequence[str]] = dict.fromkeys(RUNTIME_CALLS, ()) if calls is None else calls()
+    stated: Mapping[str, Sequence[str]] = dict.fromkeys(_readied(), ()) if calls is None else calls()
     wanted = set(stated) & set(RUNTIME_CALLS)
+    if not (gpus := [device for device in gpus if not wanted <= _MADE.get(device.id, set())]):
+        _let_go()
+        return {}
     unmade: dict[int, frozenset[str]] = {}
     _MAKING.on = True
     try:

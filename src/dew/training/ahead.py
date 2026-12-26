@@ -393,6 +393,9 @@ class AheadOfTime:
     """The runtime's probes of a GPU of its target, by their fingerprints (`probes_built`): what its run takes
     in place of compiling each as it readies (`dew._process.ready_process`) and admits its programs; None
     for a file saved before they were built with it, or a target the runtime probes none of."""
+    calls: tuple[str, ...] | None = None
+    """The runtime's library calls its programs make (`programs_calls`), the handles its run readies alone
+    (`runtime_calls.hand_probes`); None for a file saved before it said them, whose run readies every one."""
     pretrace_key: dict[str, JSON] | None = None
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
     threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
@@ -551,8 +554,8 @@ class AheadOfTime:
                 _same_fields(path, companion, label)
                 companions.append(companion.executable)
         _current(path, "step", [step.executable, *companions])
-        if step.probes and step.built is not None:
-            probes_handed(step.probes, step.built)
+        if step.built is not None:
+            probes_handed(step.probes or {}, step.built, step.calls)
         return step
 
     def loaded(self) -> jax.stages.Compiled:
@@ -578,7 +581,7 @@ class AheadOfTime:
             self.built.held(devices)
 
     def _supports_device(self, device: GpuTarget) -> bool:
-        """Whether `device` runs launches derived for `self.target` (`derived_for`, `pretrace_loaded`)."""
+        """Whether `device` runs launches derived for `self.target` (`derived_for`, `load_pretraced`)."""
         if self.target is None or device.generation != self.target.generation:
             return False
         return tpu(self.target) or (
@@ -662,18 +665,6 @@ class AheadOfTime:
                 return None
             loaded[role] = executable
         return loaded
-
-    def pretrace_loaded(
-        self, live_key: dict[str, JSON] | None, *, devices: Sequence,
-        has_sampled: bool, has_prepare: bool = False,
-    ) -> dict[ProgramRole, jax.stages.Compiled] | None:
-        """Load the step and admitted companions without tracing JAX, Rime, or Mosaic when `pretrace_admits`
-        holds (rows 18761, 18939); returns None on legacy artifacts or any mismatch so the caller falls back
-        to trace-and-verify (`taken`)."""
-        if not self.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled,
-                                    has_prepare=has_prepare):
-            return None
-        return self.load_pretraced(devices=devices, has_sampled=has_sampled, has_prepare=has_prepare)
 
 
 def autotune_digest(devices: Sequence, *, picks: bool = True) -> str:
@@ -1058,6 +1049,9 @@ class AheadPrograms:
     """The runtime's probes of a GPU of their target, by their fingerprints (`probes_built`), which their
     load takes in place of compiling each as it admits them; None for programs kept (`keeping`), or a file
     saved before they were built with it."""
+    calls: tuple[str, ...] | None = None
+    """The runtime's library calls the programs make (`programs_calls`), the handles a process loading them
+    readies alone (`runtime_calls.hand_probes`); None for programs kept or filed before it was said."""
 
     def save(self, path: str | Path) -> None:
         """Write the programs to `path`, for `load` in a process of their target."""
@@ -1074,8 +1068,8 @@ class AheadPrograms:
             )
         _current(path, "programs", [*programs.programs.values(),
                                     *(each.executable for each in (programs.kept or {}).values())])
-        if programs.probes:
-            probes_handed(programs.probes, programs.target)
+        if programs.probes is not None:
+            probes_handed(programs.probes, programs.target, programs.calls)
         return programs
 
     def loaded(self) -> dict[str, jax.stages.Compiled]:
@@ -1100,7 +1094,7 @@ class AheadPrograms:
         return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
-_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own", "probes"})
+_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own", "probes", "calls"})
 """Optional cache-only `AheadOfTime` fields added after initial release; prior artifacts migrate cleanly with
 defaults (`None`, `()`, `False`) so they still reach trace-and-fingerprint admission (row 18795). A step that
 ran its commit apart was never saved before one could say so (`AheadOfTime.commit`), nor one its own run
@@ -1150,7 +1144,7 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, 
         held = set(vars(loaded))
         known = {field.name for field in dataclasses.fields(AheadPrograms)}
         missing = known - held
-        if not (held - known) and missing and missing <= {"kept_binding_version", "probes"}:
+        if not (held - known) and missing and missing <= {"kept_binding_version", "probes", "calls"}:
             if "kept_binding_version" in missing and loaded.kept is not None:
                 raise ValueError(
                     f"{path} holds kept programs saved with pre-cutover binding keys "
@@ -1359,28 +1353,34 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
+def programs_calls(programs: Iterable[jax.stages.Compiled]) -> tuple[str, ...]:
+    """The runtime's library calls `programs` make (`program_calls`), each once, sorted: the handles a run of
+    them readies (`AheadOfTime.calls`)."""
+    return tuple(sorted({call for program in programs for call in program_calls(program)}))
+
+
 def probes_built(device, programs: Iterable[jax.stages.Compiled]) -> dict[str, Executable] | None:
     """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`), compiled over
-    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints: every library
-    call's, as a process readies, and those admitting each of `programs` makes, its own calls' types first
-    (`program_calls`). What a run of programs compiled ahead takes in place of compiling each as it readies
-    and admits them (`probes_handed`), admitted as its programs are: none leaving a choice to run time
+    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints: those admitting
+    each of `programs` makes, its own calls' types first (`program_calls`), the only handles a run of them
+    readies (`programs_calls`). What it takes in place of compiling each as it readies and admits them
+    (`probes_handed`), admitted as its programs are: none leaving a choice to run time
     (`compiling.left_at_run`: a convolution's algorithm, row 20333), which its run compiles on its GPU. None
     for a device the runtime probes none of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
     if device.platform not in XLA_GPU_PLATFORMS:
         return None
     with collecting() as collected:
-        probes_compiled(device)
         for program in programs:
             probes_compiled(device, program_calls(program))
     return {digest: Executable.of(executable) for digest, executable in collected.items()
             if not compiling.left_at_run(executable)}
 
 
-def probes_handed(probes: Mapping[str, Executable], target: BuildTarget) -> None:
+def probes_handed(probes: Mapping[str, Executable], target: BuildTarget, calls: Sequence[str] | None) -> None:
     """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`) as each
     GPU a probe runs on takes them, opening no backend: loaded onto it by their fingerprints there
-    (`options.placed`) where it is one of `target`'s (`BuildTarget.differences` of it none), else none."""
+    (`options.placed`) where it is one of `target`'s (`BuildTarget.differences` of it none), else none; and
+    `calls`, the library calls its programs make (`programs_calls`), the handles the process readies."""
     one = dataclasses.replace(target, devices=1)
 
     def on(device) -> dict[str, Callable[[], jax.stages.Compiled]]:
@@ -1389,7 +1389,7 @@ def probes_handed(probes: Mapping[str, Executable], target: BuildTarget) -> None
         return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
                 for digest, probe in probes.items()}
 
-    hand_probes(on)
+    hand_probes(on, calls)
 
 
 class Compile(Protocol):
@@ -1519,7 +1519,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
     probes = None if memory_only else probes_built(gpus[0], executables)
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
-                         built, tuned=tuned, at_run=left, probes=probes)
+                         built, tuned=tuned, at_run=left, probes=probes, calls=programs_calls(executables))
 
 
 @contextlib.contextmanager
@@ -2276,7 +2276,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
         pretrace_key=pretrace_key, copies=copies,
-        probes=probes_built(devices[0], [executable for executable, _, _ in programs]))
+        probes=probes_built(devices[0], [executable for executable, _, _ in programs]),
+        calls=programs_calls(executable for executable, _, _ in programs))
 
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState
