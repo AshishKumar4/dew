@@ -920,8 +920,11 @@ GATED_DELTA: Op[PortCase] = Op(
                   None, False, product)): (FLA_PORT, f"FLA 0.5.2, benchmark_recurrence {shape} on A10")
         for shape, key_heads, per_key in (('qwen3-next-gdn', 16, False), ('kimi-linear-kda', 32, True))
         for product in ('forward', 'training')
+    } | {
+        ('sm90', ('NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), 128, False,
+                  jnp.dtype(jnp.bfloat16), 7, False, 'training')): (FLA_PORT, "FLA 0.5.2, packed GDN on H100")
     })
-"""The delta rule's selector: the measured winner on the A10 calls above, otherwise Rime's chunked
+"""The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
 GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
 calls on TPU, row 7940), else the plain-JAX mainloop (`xla_mainloop`), the forms derived from the token
