@@ -14,7 +14,6 @@ import urllib.parse
 from pathlib import Path
 
 import lane_environment
-import apart_records
 import check1_wire
 import rare_collection
 import tier_wire
@@ -95,12 +94,6 @@ def pytest_runtestloop(session):
         jax.jit(lambda x: x + 1)(0).block_until_ready()
         gc.collect()
         gc.freeze()
-
-
-def pytest_runtest_logreport(report):
-    """In a compile gate's process of its own, each test's outcome beside its records
-    (`apart_records.reported`)."""
-    apart_records.reported(report)
 
 
 _COMPILE_MARK = pytest.StashKey[tuple[int, int]]()
