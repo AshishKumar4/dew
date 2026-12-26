@@ -253,14 +253,17 @@ def _epilogue_through(acc: jax.Array, epilogue: str, program: str, sides: tuple[
 def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                  accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
                  uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
-                 b_layout: str = "nk", output_dtype: str | None = None,
+                 b_layout: str = "nk", b_parts: int = 1, output_dtype: str | None = None,
                  out_tensor_scale: float | None = None, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None,
                  prologue_b_packing: str | None = None, requested_splits: int = 0) -> CompositeOut:
     del persistent, uses_clc, uses_pdl, requested_splits
+    past = b_parts - 1
+    b_in = (jnp.concatenate([operands[1], operands[2]], axis=1 if b_layout == "kn" else 0)
+            if b_parts == 2 else operands[1])
     e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
-        operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
+        operands[0], b_in, operands, 2 + past, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
     a_eff = _read_through(a_eff, prologue_a, a_sides)
     b_rows = _read_through(b.T if b_layout == "kn" else b, prologue_b, b_sides, packed=prologue_b_packing)
@@ -286,28 +289,30 @@ def _parts_asked() -> int | None:
     return 1 if deterministic_ops_requested() else None
 
 
-def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
-         scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
-         tiled_scales: bool = False, persistent: bool = True, uses_clc: bool = False,
-         uses_pdl: bool = False, accurate: bool = False, round_pre_act: bool = False,
-         b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
+def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, b1: jax.Array | None = None,
+         epilogue: str = "plain", scale_mode: str = "none", gather_mode: str = "none",
+         accumulate: bool = False, tiled_scales: bool = False, persistent: bool = True,
+         uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
+         round_pre_act: bool = False, b_layout: str = "nk", output_dtype: jnp.dtype | str | None = None,
          out_tensor_scale: float | None = None, hook: str | None = None, prologue_a: str | None = None,
          prologue_b: str | None = None, prologue_b_packing: str | None = None) -> CompositeOut:
-    """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): its
-    element programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its
-    further outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which
-    lie as their own types, or B packed in words as `prologue_b_packing` states (`packing`); each program's
-    sides its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s."""
+    """Emit `rime.gemm` for `A[M, K] @ B[N, K]^T` (`b_layout='nk'`) or `A[M, K] @ B[K, N]` (`'kn'`): when
+    `b1` is given (`b_parts=2`), `b` and `b1` are the two halves of a gated B side by side; its element
+    programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its further
+    outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which lie as
+    their own types, or B packed in words as `prologue_b_packing` states (`packing`); each program's sides
+    its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     out_tag = (output_dtype if isinstance(output_dtype, str)
                else (_dtype_tag(output_dtype) if output_dtype is not None else None))
     return _emit(
-        "rime.gemm", _gemm_decomp, a, b, *extra,
+        "rime.gemm", _gemm_decomp, a, b, *(() if b1 is None else (b1,)), *extra,
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),
-        b_layout=("kn" if b_layout == "kn" else None), output_dtype=out_tag,
+        b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if b1 is not None else None),
+        output_dtype=out_tag,
         out_tensor_scale=(float(out_tensor_scale)
                           if (out_tag == "nvfp4" and out_tensor_scale is not None) else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
@@ -328,18 +333,21 @@ def _row_groups(offsets: jax.Array, rows: int) -> tuple[jax.Array, jax.Array]:
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
                         uses_pdl: bool, accurate: bool, round_pre_act: bool = False,
-                        b_layout: str = "nk", output_dtype: str | None = None, hook: str | None = None,
-                        prologue_a: str | None = None, prologue_b: str | None = None,
-                        prologue_b_packing: str | None = None, first: bool = False,
-                        scatter: bool = False) -> CompositeOut:
+                        b_layout: str = "nk", b_parts: int = 1, output_dtype: str | None = None,
+                        hook: str | None = None, prologue_a: str | None = None,
+                        prologue_b: str | None = None, prologue_b_packing: str | None = None,
+                        first: bool = False, scatter: bool = False) -> CompositeOut:
     from dew.nn.kernels.xla_products import ragged_placement
 
     del tiled_scales, persistent, uses_clc, uses_pdl, accurate
-    offsets = operands[2]
+    past = b_parts - 1
+    offsets = operands[2 + past]
+    w_in = (jnp.concatenate([operands[1], operands[2]], axis=2 if b_layout == "kn" else 1)
+            if b_parts == 2 else operands[1])
     e_sides, a_sides, b_sides, bank_first, rows_at = _programs_operands(
         operands, hook, prologue_a, prologue_b, first, scatter)
     a_eff, w, bias, residual, accum, out_dt = _prepare_gemm_inputs(
-        operands[0], operands[1], operands, 3, epilogue=epilogue, scale_mode=scale_mode,
+        operands[0], w_in, operands, 3 + past, epilogue=epilogue, scale_mode=scale_mode,
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
     groups = offsets.shape[0] - 1
     if accum is not None and rows_at is not None:
@@ -391,15 +399,16 @@ def _scatter_rows(value: jax.Array, rows_at: jax.Array, *, summed: bool = False)
 
 
 def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: jax.Array,
-                epilogue: str = "plain", scale_mode: str = "none", gather_mode: str = "none",
-                accumulate: bool = False, tiled_scales: bool = False, persistent: bool = True,
-                uses_clc: bool = False, uses_pdl: bool = False, accurate: bool = False,
-                round_pre_act: bool = False, b_layout: str = "nk",
+                w1: jax.Array | None = None, epilogue: str = "plain", scale_mode: str = "none",
+                gather_mode: str = "none", accumulate: bool = False, tiled_scales: bool = False,
+                persistent: bool = True, uses_clc: bool = False, uses_pdl: bool = False,
+                accurate: bool = False, round_pre_act: bool = False, b_layout: str = "nk",
                 output_dtype: jnp.dtype | None = None, hook: str | None = None, prologue_a: str | None = None,
                 prologue_b: str | None = None, prologue_b_packing: str | None = None,
                 first: jax.Array | None = None, scatter: jax.Array | None = None) -> CompositeOut:
     """Emit `rime.grouped_gmm` over `W[G, N, K]` (`b_layout='nk'`; `[G, N, words]` packed as
-    `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`): its element programs as `gemm`'s; where `first`
+    `prologue_b_packing` states) or `W[G, K, N]` (`'kn'`): when `w1` is given (`b_parts=2`), `w` and `w1`
+    are the two halves of a gated weight bank side by side; its element programs as `gemm`'s; where `first`
     (an `int32[1]`) is given, `W` a bank whose matrix `first + g` group `g` multiplies; where `scatter` (an
     `int32[rows]` permutation) is given, the product's row `r` at the output's row `scatter[r]`, every output
     alike; both after every other operand, in that order."""
@@ -407,16 +416,41 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     # Its work its rows' products, each against its group's matrix, the most its groups' sizes take.
     return _emit_working(
-        "rime.grouped_gmm", _grouped_gmm_decomp, bounded_products_work, a, w, group_offsets, *extra,
+        "rime.grouped_gmm", _grouped_gmm_decomp, bounded_products_work, a, w,
+        *(() if w1 is None else (w1,)), group_offsets, *extra,
         *(() if first is None else (jnp.asarray(first, jnp.int32).reshape(1),)),
         *(() if scatter is None else (jnp.asarray(scatter, jnp.int32),)),
         epilogue=epilogue, scale_mode=scale_mode, gather_mode=gather_mode, accumulate=accumulate,
         tiled_scales=tiled_scales, persistent=persistent, uses_clc=uses_clc, uses_pdl=uses_pdl,
         accurate=accurate, round_pre_act=(True if round_pre_act else None),
-        b_layout=("kn" if b_layout == "kn" else None),
+        b_layout=("kn" if b_layout == "kn" else None), b_parts=(2 if w1 is not None else None),
         output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
         first=True if first is not None else None, scatter=True if scatter is not None else None)
+
+
+def _batched_gemm_decomp(*operands: jax.Array, epilogue: str, accumulate: bool, uses_pdl: bool,
+                         accurate: bool, output_dtype: str | None = None) -> jax.Array:
+    del uses_pdl, accurate
+    a, b = operands[0], operands[1]
+    out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
+    (bias, residual, accum), _ = _take_optional(
+        operands, 2, _has_bias_epilogue(epilogue), _has_residual_epilogue(epilogue), accumulate)
+    acc = lax.dot_general(a, b, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+    if accum is not None:
+        acc = acc + accum.astype(jnp.float32)
+    return _apply_gemm_epilogue(acc, epilogue, bias, residual, out_dt)
+
+
+def batched_gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
+                 accumulate: bool = False, uses_pdl: bool = False, accurate: bool = False,
+                 output_dtype: jnp.dtype | None = None) -> jax.Array:
+    """Emit `rime.batched_gemm` for `Y[B, M, N] = A[B, M, K] @ B[B, N, K]^T`."""
+    return _emit(
+        "rime.batched_gemm", _batched_gemm_decomp, a, b, *extra,
+        epilogue=epilogue, accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
+        output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
+    )
 
 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,

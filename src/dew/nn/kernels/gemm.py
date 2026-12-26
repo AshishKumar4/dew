@@ -1825,15 +1825,35 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 
     from .templates.gemm import batched
 
+    def native_batched(lhs_3d, rhs_3d):
+        if several or xla_products.interpreted(interpret_on_cpu) or _UNBUILT.get():
+            return None
+        from dew.nn.kernels import grouped_matmul
+
+        rhs_cast = rhs_3d.astype(lhs_3d.dtype)
+        whole = launched_whole(lhs_3d, rhs_cast)
+        product = declared(lhs_3d.dtype, precision, outputs=summed_as or dtypes,
+                           operands=(lhs_3d.dtype, rhs_3d.dtype))
+        launch = grouped_matmul.batched_launched(
+            lhs_3d, rhs_cast, out_dtype=dtypes[0], trans_rhs=transpose_rhs,
+            product=product, whole=whole, interpret=False)
+        return None if launch is None else launch(lhs_3d, rhs_cast)
+
+    def run_folded(lf, ri, s, pa, ea, *, dense, prologue_axes=prologue_axes, epilogue_axes=epilogue_axes,
+                   paired=None):
+        return _gemm(
+            lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
+            transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
+            dense=dense, paired=paired, summed_as=summed_as, selected=selected, stages=stages,
+            derived=derived)
+
     scoped_kernel = tuning.one_call(kernel)
     call = batched.batched_gemm(
         lambda *a: xla_products.dispatched(scoped_kernel, portable, interpret_on_cpu, *a),
-        lambda lf, ri, s, pa, ea, *, dense: _gemm(
-            lf, ri, s, prologue, pa, prologue_axes, epilogue, ea, epilogue_axes, dtypes, several=several,
-            transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-            dense=dense, summed_as=summed_as, selected=selected, stages=stages, derived=derived),
+        run_folded,
         portable, dense=dense, hooks=(prologue, prologue_axes, epilogue, epilogue_axes),
-        named=selected is not None, required=bool(grouped_matmul.required(stages)))
+        named=selected is not None, required=bool(grouped_matmul.required(stages)),
+        native_batched=native_batched)
     return call(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                 beside)
 

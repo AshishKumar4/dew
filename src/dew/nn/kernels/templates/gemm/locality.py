@@ -390,14 +390,13 @@ def proven(rule) -> int | None:
 
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
-    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s and `wide.Narrowed`'s),
-    whose any fragment computes that fragment of its whole program, bound as it is."""
+    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`, and `BlockCodec`), whose any fragment
+    computes that fragment of its whole program, bound as it is."""
     from .hooks import ColumnLocal
     from .quantized import BlockCodec
-    from .wide import Gated, Narrowed
 
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return isinstance(source, (ColumnLocal, Gated, Narrowed, BlockCodec)) and source.rows_local
+    return isinstance(source, (ColumnLocal, BlockCodec)) and source.rows_local
 
 
 def admitted(hooks, *, epilogue: bool = True) -> bool:

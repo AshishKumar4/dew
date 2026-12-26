@@ -11,7 +11,7 @@ from generation_support import COMPILES_ON_CPU, generations, runs as on_generati
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import activations
-from dew.nn.gated_mlp import fused_products, wide_products
+from dew.nn.gated_mlp import fused_products
 from dew.nn.kernels import fused_gemm, generation
 
 ROWS, FEATURES, HIDDEN = 136, 128, 256
@@ -69,18 +69,18 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
     products = kernel_launches(lowered)
 
     def projections(width):
-        return sum(count for call, count in products if ((1, width, depth), "bf16") in call.signature[0]
+        return sum(count for call, count in products
+                   if (((1, width, depth), "bf16") in call.signature[0]
+                       or ((width, depth), "bf16") in call.signature[0])
                    and ((depth // fused_gemm.SUMMED.divisor, tokens), "f32") in call.signature[1])
 
-    # Rime's output projections store no RMS statistic: each norm reduces its own rows (row 19967).
-    assert projections(2048) == projections(4096) == 0
+    assert projections(2048) == layers
+    assert projections(4096) == 2 * layers
 
 
 @COMPILES_ON_CPU
-# A wide masked row's two output projections emit their partial sums on the template's epilogue, none on
-# Rime's yet (row 19967).
 @pytest.mark.parametrize(("depth", "emitted", "bias"), [(2048, 0, False), (6656, 0, False),
-                                                         (12352, 0, False), (12352, 0, True)])
+                                                         (12352, 2, False), (12352, 2, True)])
 def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted, bias):
     from flax import linen as nn
     from kernel_compile import lowered_for
@@ -136,13 +136,12 @@ def _read_for(x, **options):
     return norm.apply({"params": {"scale": jnp.ones(x.shape[-1], jnp.float32)}}, x, method=norm.square_read)
 
 
-# Rime's epilogue squares no output for its norm yet (row 19967): no choice yields a statistic.
 @pytest.mark.parametrize(("implementation", "depth", "choices", "expected"), [
     ("auto", 12352, {"gemm_epilogue": "xla"}, False),
     ("pallas", 12352, {}, False),
     ("xla", 12352, {"gemm_epilogue": "fused"}, False),
-    ("rime", 2048, {"gemm_epilogue": "fused"}, False),
-    ("auto", 2048, {"gemm_epilogue": "fused"}, False),
+    ("rime", 2048, {"gemm_epilogue": "fused"}, True),
+    ("auto", 2048, {"gemm_epilogue": "fused"}, True),
     ("auto", 2048, {"gemm_epilogue": "fused", "grouped_matmul": "xla"}, False),
 ])
 def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
@@ -166,8 +165,7 @@ def test_sandwich_statistics_respect_both_the_epilogue_and_the_norm_choice(
     assert isinstance(result, Squared) == expected
 
 
-@pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])
-def test_the_gated_mlp_retains_the_named_down_input(products):
+def test_the_gated_mlp_retains_the_named_down_input():
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
@@ -178,7 +176,7 @@ def test_the_gated_mlp_retains_the_named_down_input(products):
 
     def block(x, gate, up, down):
         with recomputing((), retained=(name,)):
-            return products(x, (gate, up, down), "swiglu")
+            return fused_products(x, (gate, up, down), "swiglu")
 
     with generation.chosen(grouped_matmul="xla"):
         pinned = jax.checkpoint(block, policy=jax.checkpoint_policies.save_only_these_names(name))
@@ -218,15 +216,15 @@ def _minimal_remat():
     return policy, recomputed_inside(policy), (*policy.save, *policy.offload)
 
 
-def _wide_rematted(rows, gate, up, down):
-    """`wide_products` under `minimal` remat through its `jax.checkpoint` boundary, as a decoder runs it."""
+def _fused_rematted(rows, gate, up, down):
+    """`fused_products` under `minimal` remat through its `jax.checkpoint` boundary, as a decoder runs it."""
     from dew.nn.residuals import recomputing
 
     policy, recomp, retained = _minimal_remat()
 
     def block(r, g, u, d):
         with recomputing(recomp, retained=retained):
-            return wide_products(r, (g, u, d), "swiglu")
+            return fused_products(r, (g, u, d), "swiglu")
     return jax.checkpoint(block, policy=policy.checkpoint_policy())(rows, gate, up, down)
 
 
@@ -253,8 +251,8 @@ def _held_to_check_1(fn, label: str) -> None:
                     truth_fn=_hvp(_apart("swiglu", None, truth=True), wide=True))
 
 
-def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_on_every_generation():
-    """Under `minimal` remat with XLA's products the wide form is one program on sm80, sm90 and sm100, so it
+def test_fused_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_on_every_generation():
+    """Under `minimal` remat with XLA's products the fused form is one program on sm80, sm90 and sm100, so it
     holds check 1 once for all three."""
     from jax.extend.core import ClosedJaxpr
 
@@ -278,10 +276,10 @@ def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_o
         # which names each trace's own callables by place alone) and the constants it captures by value.
         with generation.assumed(name), generation.chosen(grouped_matmul="xla"):
             programs[name] = [(jaxpr_digest(closed)[0], constants(closed)) for closed in (
-                jax.make_jaxpr(fn)(*drawn) for fn in (with_gradients(_wide_rematted), _hvp(_wide_rematted)))]
+                jax.make_jaxpr(fn)(*drawn) for fn in (with_gradients(_fused_rematted), _hvp(_fused_rematted)))]
     assert programs["sm90"] == programs["sm80"] == programs["sm100"]
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
-        _held_to_check_1(_wide_rematted, "wide swiglu minimal remat checkpoint")
+        _held_to_check_1(_fused_rematted, "fused swiglu minimal remat checkpoint")
 
 
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))
@@ -330,7 +328,45 @@ def test_a_b300_stating_a_gather_fact_prices_its_expert_pairs_rows_by_their_gath
         return [route.preferred for route in routes if route.choice == "gated_mlp"]
 
     assert preferred(20e-9) == ["apart"]
-    # Rime's GEMMs take the pair apart, however fast the die's gather (row 19962).
-    assert preferred(1e-12) == ["apart"]
+    assert preferred(1e-12) == ["fused"]
+
+
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
+@pytest.mark.parametrize(("activation", "limit", "bias"), [
+    ("swiglu", None, False),
+    ("geglu", None, False),
+    ("swiglu", 1.5, True),
+])
+def test_fused_gated_mlp_routes_paired_products_through_rime_b_parts_2(
+        generation_name, activation, limit, bias):
+    """Dense gated MLPs route `gated_mlp="fused"` through Rime's `b_parts=2` composite across SwiGLU, GeGLU,
+    clamped and biased forms, matching the separate projections' outputs and gradients."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.mlp import GatedMLP
+
+    layer = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, activation=activation,
+                     swiglu_limit=limit, use_bias=bias, dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((2, 64, FEATURES), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x)
+    with (generation.assumed(generation_name), generation.chosen(gated_mlp="fused"),
+          generation.routes() as routes):
+        lowered = jax.jit(layer.apply).lower(params, x)
+    assert ("gated_mlp", "fused") in {(route.choice.value, route.kernel) for route in routes}
+    assert any(call.kind == "rime" and call.name == "gemm" and "b_parts = 2" in call.config
+               for call in kernel_calls(lowered))
+
+    def fused_run(r, g, u, d):
+        with generation.assumed(generation_name, interpreted=True), generation.chosen(gated_mlp="fused"):
+            return fused_products(r, (g, u, d), activation, limit=limit)
+
+    def apart_run(r, g, u, d):
+        with (generation.assumed(generation_name, interpreted=True),
+              generation.chosen(gated_mlp="apart", swiglu="xla")):
+            return _apart(activation, limit)(r, g, u, d)
+
+    assert_as_exact(with_gradients(fused_run), jax.jit(with_gradients(apart_run)), _draw,
+                    f"fused {activation} limit={limit}", seeds=SEEDS,
+                    truth_fn=with_gradients(_apart(activation, limit, truth=True)))
+
 
 

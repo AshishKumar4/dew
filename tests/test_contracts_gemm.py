@@ -573,11 +573,11 @@ def _check_ternary_weight_product_contract() -> None:
 
 
 @pytest.mark.parametrize("rung", ["minimal", "ordinary"])
-def test_a_wide_mlp_holds_every_order(rung):
-    """The formed and packed-pull wide rules agree with the separately written MLP through every order."""
+def test_a_fused_mlp_holds_every_order(rung):
+    """The paired fused MLP agrees with the separately written MLP through every order."""
     from dew.nn import activations
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, recomputed_inside
-    from dew.nn.gated_mlp import wide_products
+    from dew.nn.gated_mlp import fused_products
     from dew.nn.residuals import recomputing
 
     policy = REMAT_POLICIES["minimal"]
@@ -592,12 +592,12 @@ def test_a_wide_mlp_holds_every_order(rung):
     def formed(rows, gate, up, down):
         with (generation.assumed("sm80", interpreted=True),
               generation.chosen(grouped_matmul="xla", swiglu="xla"), recomputing(recomp, retained=retained)):
-            return wide_products(rows, (gate, up, down), "swiglu")
+            return fused_products(rows, (gate, up, down), "swiglu")
 
     def plain(rows, gate, up, down):
         return product(rows @ gate, rows @ up) @ down
 
-    assert_contract(formed, primals, direction, cotangent, f"{rung} wide mlp",
+    assert_contract(formed, primals, direction, cotangent, f"{rung} fused mlp",
                     truth_fn=plain, plain_fn=plain)
 
 

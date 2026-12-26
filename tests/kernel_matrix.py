@@ -120,7 +120,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "activation": ("swiglu", "geglu"),
         "limit": ("none", "clamped"),
         "dtype": ("bfloat16", "float16"),
-        "kernel": ("fused", "wide"),
+        "kernel": ("fused",),
     },
     "recurrence": {
         "generation": ("sm90", "sm80"),

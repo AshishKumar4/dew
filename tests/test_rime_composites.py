@@ -1294,13 +1294,13 @@ def _named_step(rows: int, depth: int, width: int, *, transposed: bool = True):
 
 
 @NATIVE_RIME
-@pytest.mark.parametrize("rows", [1, 4])
-def test_a_draws_rows_by_a_depth_contiguous_matrix_take_xlas_product_unless_rimes_gemv_is_named(rows):
+@pytest.mark.parametrize(("rows", "expected_call"), [(1, "splitk_gemv"), (4, "gemm")])
+def test_a_draws_rows_by_a_depth_contiguous_matrix_take_rimes_gemv_or_gemm(rows, expected_call):
     """A draw's rows (`moe.inference_exchanges`) by a matrix lying depth-contiguous (`gemm`'s
-    `transpose_rhs`), its width no whole tile (2080): XLA's product by default, Rime's decode GEMV reading a
-    matrix once a row; named, Rime's decode GEMV (`rime.splitk_gemv`) reads the matrix where it lies, the
-    compiled step writing no matrix-sized copy (no pad, no transpose), its value the product's (sm103,
-    compile-only; its sums interpreted on a CPU)."""
+    `transpose_rhs`), its width no whole tile (2080): Rime's decode GEMV (`rime.splitk_gemv`) at 1 row and
+    `rime.gemm` at multi-row draws (`rows >= 2`) by default, reading the matrix where it lies with no
+    matrix-sized copy (no pad, no transpose), its value the product's (sm103, compile-only; its sums
+    interpreted on a CPU)."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
@@ -1317,15 +1317,10 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_xlas_product_unless_rime
     specs = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16, sharding=on_gpu),
              jax.ShapeDtypeStruct((width, depth), jnp.bfloat16, sharding=on_gpu))
     with compiling_for("sm103", mesh), moe.inference_exchanges(), generation.routes() as routes:
-        default = jax.jit(step).lower(*specs)
-    assert ("grouped_matmul", "xla") in {(route.choice.value, route.kernel) for route in routes}
-    assert not [call for call in kernel_calls(default) if call.kind == "rime"]
-    with (compiling_for("sm103", mesh), moe.inference_exchanges(),
-          generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         lowered = jax.jit(step).lower(*specs)
         compiled = lowered.compile()
     assert ("grouped_matmul", "rime") in {(route.choice.value, route.kernel) for route in routes}
-    assert "splitk_gemv" in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
+    assert expected_call in {call.name for call in kernel_calls(lowered) if call.kind == "rime"}
     # A matrix-sized array the step writes is the matrix copied: padded, transposed or merged.
     (module,) = hlo.compiled_modules(compiled)
     written = [each.name for each in hlo.instructions(module)
@@ -1336,8 +1331,7 @@ def test_a_draws_rows_by_a_depth_contiguous_matrix_take_xlas_product_unless_rime
     rng = np.random.default_rng(19102)
     # Whole numbers, whose fp32 sums are exact in any order.
     x, matrix = (jnp.asarray(rng.integers(-2, 3, spec.shape), jnp.bfloat16) for spec in specs)
-    with (generation.assumed("sm103", interpreted=True), moe.inference_exchanges(),
-          generation.chosen(grouped_matmul="rime")):
+    with (generation.assumed("sm103", interpreted=True), moe.inference_exchanges()):
         got = jax.jit(step)(x, matrix)
     want = jnp.dot(x, matrix.T, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
     np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
@@ -1768,3 +1762,49 @@ def test_a_paged_decodes_plan_is_its_devices_own_not_another_of_its_tag():
     with (generation.assumed(generation.gpu_target("sm90").replace(shared_limit=1024)),
           pytest.raises(selection.KernelRefused)):
         selection.select(PAGED, case, "rime")
+
+
+@NATIVE_RIME
+def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
+    """Vmapped plain `[B, M, K] @ [B, N, K]^T` dispatches to `rime.batched_gemm`, while vmapped GEMM with
+    unbatched or mapped column bias sides folds into a single Rime GEMM launch without dropping to XLA."""
+    from dew.nn.kernels import gemm, generation
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    batch, rows, depth, width = 4, 64, 128, 128
+    rng = np.random.default_rng(20386)
+    a = jnp.asarray(rng.integers(-2, 3, (batch, rows, depth)), jnp.bfloat16)
+    b = jnp.asarray(rng.integers(-2, 3, (batch, width, depth)), jnp.bfloat16)
+    bias_shared = jnp.asarray(rng.integers(-4, 5, (width,)), jnp.float32)
+    bias_each = jnp.asarray(rng.integers(-4, 5, (batch, width)), jnp.float32)
+    add_bias = ColumnLocal(lambda acc, side: (acc + side).astype(jnp.bfloat16), rows_local=True)
+
+    plain_fn = jax.vmap(lambda x, w: gemm.gemm(x, w, transpose_rhs=True, out_dtype=jnp.bfloat16))
+    shared_bias_fn = jax.vmap(
+        lambda x, w: gemm.gemm(x, w, epilogue=Hook(add_bias, (Side(bias_shared, ('columns',)),)),
+                               transpose_rhs=True, out_dtype=jnp.bfloat16),
+        in_axes=(0, None))
+    mapped_bias_fn = jax.vmap(
+        lambda x, w, c: gemm.gemm(x, w, epilogue=Hook(add_bias, (Side(c, ('columns',)),)),
+                                  transpose_rhs=True, out_dtype=jnp.bfloat16))
+
+    with generation.assumed("sm90"):
+        plain_lowered = jax.jit(plain_fn).lower(a, b)
+        shared_lowered = jax.jit(shared_bias_fn).lower(a, b[0])
+        mapped_lowered = jax.jit(mapped_bias_fn).lower(a, b, bias_each)
+    assert "batched_gemm" in {call.name for call in kernel_calls(plain_lowered) if call.kind == "rime"}
+    assert "gemm" in {call.name for call in kernel_calls(shared_lowered) if call.kind == "rime"}
+    assert "grouped_gmm" in {call.name for call in kernel_calls(mapped_lowered) if call.kind == "rime"}
+
+    with generation.assumed("sm90", interpreted=True):
+        got_plain = plain_fn(a, b)
+        got_shared = shared_bias_fn(a, b[0])
+        got_mapped = mapped_bias_fn(a, b, bias_each)
+    ref_plain = jnp.einsum("bmk,bnk->bmn", a.astype(jnp.float32), b.astype(jnp.float32))
+    ref_shared = jnp.einsum("bmk,nk->bmn", a.astype(jnp.float32), b[0].astype(jnp.float32)) + bias_shared
+    ref_mapped = ref_plain + bias_each[:, None, :]
+    np.testing.assert_array_equal(got_plain, ref_plain.astype(jnp.bfloat16))
+    np.testing.assert_array_equal(got_shared, ref_shared.astype(jnp.bfloat16))
+    np.testing.assert_array_equal(got_mapped, ref_mapped.astype(jnp.bfloat16))
+
