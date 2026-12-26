@@ -13,7 +13,6 @@ import dataclasses
 import functools
 import itertools
 import math
-import re
 import types
 
 import jax
@@ -2050,22 +2049,53 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
 @NATIVE_RIME
 def test_deterministic_ops_ask_rimes_products_to_sum_their_depth_in_one_part(monkeypatch):
     """Under `--xla_gpu_deterministic_ops` a product sums its depth in one part (`_parts_asked`): blocks each
-    adding their own part to the output as they end leave a sum no one order, so `rime.gemm` and
-    `rime.grouped_tgmm` ask Rime for one and `tgmm_parts` says so; without the flag neither asks, and Rime's
-    planner splits as it costs least."""
-    rows, depth, width = 64, 256, 128
-    a, b = jnp.ones((rows, depth), jnp.bfloat16), jnp.ones((width, depth), jnp.bfloat16)
-    offsets = jnp.asarray([0, rows], jnp.int32)
+    adding their own part to the output as they end leave a sum no one order. A dense product and a kernel
+    gradient of one output tile over a deep sum, which a B200's planner splits where nothing asks, ask Rime
+    for one part (the composites' `requested_splits`, and the plan Rime makes of each; `tgmm_parts` alike),
+    and two runs make one output bit for bit; without the flag neither asks, and Rime splits them."""
+    import rime
+    from jax._src.lib.mlir import ir
 
-    def asked(flags: str) -> dict[str, int | None]:
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    rows, depth, width, tokens = 64, 16384, 128, 16384
+    rng = np.random.default_rng(20348)
+    x, w, a, b = (jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
+                  for shape in ((rows, depth), (width, depth), (tokens, width), (tokens, width)))
+    offsets = jnp.asarray([0, tokens], jnp.int32)
+    shapes = {"rime.gemm": {"m": rows, "n": width, "k": depth},
+              "rime.grouped_tgmm": {"m": tokens, "n": width, "k": width, "kind": "tgmm"}}
+
+    def products(x, w, a, b, starts):
+        return (composites.gemm(x, w, output_dtype=jnp.float32),
+                composites.grouped_tgmm(a, b, starts, output_dtype=jnp.float32))
+
+    def asked(operation):
+        name = rime_launch(operation)
+        if name not in shapes:
+            return None
+        stated = ir.DictAttr(operation.attributes["composite_attributes"])
+        attrs = {stated[at].name: stated[at].attr for at in range(len(stated))}
+        return name, ir.IntegerAttr(attrs["requested_splits"]).value if "requested_splits" in attrs else 0
+
+    def planned(flags: str) -> dict[str, tuple[int, int]]:
+        """Each product's asked parts (0 where it asks none) and the parts Rime plans of it."""
         monkeypatch.setenv("XLA_FLAGS", flags)
-        lowered = jax.jit(lambda x, w, starts: (
-            composites.gemm(x, w, output_dtype=jnp.float32),
-            composites.grouped_tgmm(x, x, starts, output_dtype=jnp.float32))).lower(a, b, offsets)
-        parts = {call.name: re.search(r"requested_splits = (\d+)", call.config)
-                 for call in kernel_calls(lowered) if call.kind == "rime"}
-        return {name: int(found[1]) if found else None for name, found in parts.items()}
+        # A function of its own each time: JAX keeps a function's trace, which read the flag as it was.
+        lowered = jax.jit(lambda *operands: products(*operands)).lower(x, w, a, b, offsets)
+        made = reached_operations(lowered, asked)
+        return {name: (splits, rime.codegen_plan_gemm_launch(
+                    "sm_100a", **shapes[name], output_dtype="f32", allow_split_k=True,
+                    requested_splits=splits)["splits"])
+                for name, splits in made}
 
-    assert asked("--xla_gpu_deterministic_ops=true") == {"gemm": 1, "grouped_tgmm": 1}
-    assert composites.tgmm_parts("sm_90a", a, a, 1, gather_mode="none") == 1
-    assert asked("") == {"gemm": None, "grouped_tgmm": None}
+    free = planned("")
+    assert free.keys() == shapes.keys(), free
+    assert all(asked == 0 and parts > 1 for asked, parts in free.values()), free
+    assert composites.tgmm_parts("sm_100a", a, b, 1, gather_mode="none") > 1
+    pinned = planned("--xla_gpu_deterministic_ops=true")
+    assert pinned == {"rime.gemm": (1, 1), "rime.grouped_tgmm": (1, 1)}, pinned
+    assert composites.tgmm_parts("sm_100a", a, b, 1, gather_mode="none") == 1
+    first, again = (jax.jit(products)(x, w, a, b, offsets) for _ in range(2))
+    for made, remade in zip(first, again, strict=True):
+        np.testing.assert_array_equal(np.asarray(made), np.asarray(remade))
