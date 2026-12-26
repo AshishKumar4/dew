@@ -20,6 +20,7 @@ building what it built.
 """
 
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -297,6 +298,20 @@ def _closed(tracker, primary: BaseException | None,
                     primary.add_note(note)
     if failed is not None:
         raise failed
+
+
+_AHEAD_READ: contextvars.ContextVar[tuple[str, AheadOfTime] | None] = contextvars.ContextVar(
+    "dew_ahead_read", default=None)
+"""The step compiled ahead a run read as it began, before its process readied (`RunConfig.run`), by its
+path, which its training takes (`_ahead_of`) in place of reading it again."""
+
+
+def _ahead_of(path: str | None) -> AheadOfTime | None:
+    """The step compiled ahead at `path`: the one its run read as it began (`_AHEAD_READ`), else read now."""
+    if path is None:
+        return None
+    read = _AHEAD_READ.get()
+    return read[1] if read is not None and read[0] == path else AheadOfTime.load(path)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1436,10 +1451,18 @@ class RunConfig:
         from dew.training import prepare_process
 
         trainer = self.trainer
-        prepare_process(trainer.wandb, trainer.multi_host, self.diagnostics.xla_flags,
-                        trainer.compilation_cache_dir)
-        prepared = self.prepare()
-        return prepared.train(prepared.run.run_name())
+        # Its step compiled ahead read first (`AheadOfTime.load`, which opens no backend): the runtime's
+        # probes built with it are handed before the process readies, which takes them in place of compiling
+        # them on its GPUs (row 20332), and its training takes the step read (`_ahead_of`).
+        read = None if trainer.ahead is None else (trainer.ahead, AheadOfTime.load(trainer.ahead))
+        token = _AHEAD_READ.set(read)
+        try:
+            prepare_process(trainer.wandb, trainer.multi_host, self.diagnostics.xla_flags,
+                            trainer.compilation_cache_dir)
+            prepared = self.prepare()
+            return prepared.train(prepared.run.run_name())
+        finally:
+            _AHEAD_READ.reset(token)
 
     def run_name(self) -> str:
         """The name the run trains under: `trainer.name`, or `<objective>-<data>/date-<time>`."""
@@ -1765,7 +1788,7 @@ class RunConfig:
             # The trainer (`built`) holds mesh, layout, update, fit policy, loss scaling,
             # profile, tune_kernels and any step compiled ahead; prepare_process read the process fields,
             # and the rest are fit's arguments or built the checkpoints and the tracker.
-            ahead = None if trainer.ahead is None else AheadOfTime.load(trainer.ahead)
+            ahead = _ahead_of(trainer.ahead)
             built = self.built(objective, trainer.mesh, rollout, checkpoints=checkpoints, tracker=tracker,
                                profile=trainer.window(checkpoints.directory, name),
                                lower_for=lower_for, ahead=ahead)

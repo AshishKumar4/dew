@@ -1364,28 +1364,32 @@ def probes_built(device, programs: Iterable[jax.stages.Compiled]) -> dict[str, E
     their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints: every library
     call's, as a process readies, and those admitting each of `programs` makes, its own calls' types first
     (`program_calls`). What a run of programs compiled ahead takes in place of compiling each as it readies
-    and admits them (`probes_handed`). None for a device the runtime probes none of (`runtime_started`: XLA's
-    GPUs alone, a compile-only one's platform its topology's, `cuda`)."""
+    and admits them (`probes_handed`), admitted as its programs are: none leaving a choice to run time
+    (`compiling.left_at_run`: a convolution's algorithm, row 20333), which its run compiles on its GPU. None
+    for a device the runtime probes none of (`runtime_started`: XLA's GPUs alone, `cuda` compile-only)."""
     if device.platform not in XLA_GPU_PLATFORMS:
         return None
     with collecting() as collected:
         probes_compiled(device)
         for program in programs:
             probes_compiled(device, program_calls(program))
-    return {digest: Executable.of(executable) for digest, executable in collected.items()}
+    return {digest: Executable.of(executable) for digest, executable in collected.items()
+            if not compiling.left_at_run(executable)}
 
 
 def probes_handed(probes: Mapping[str, Executable], target: BuildTarget) -> None:
-    """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`): each
-    loaded onto the one GPU a probe runs on, its GPU backend's whichever backend is the default, by its
-    fingerprint there (`options.placed`), where that GPU is one of `target`'s (`BuildTarget.differences` of
-    it none); none on another's, whose probes compile."""
+    """`probes` (`probes_built`) handed to this process's runtime probes (`runtime_calls.hand_probes`) as each
+    GPU a probe runs on takes them, opening no backend: loaded onto it by their fingerprints there
+    (`options.placed`) where it is one of `target`'s (`BuildTarget.differences` of it none), else none."""
     one = dataclasses.replace(target, devices=1)
-    gpus = [device for name, backend in backends().items() if name in XLA_GPU_PLATFORMS
-            for device in backend.local_devices()]
-    hand_probes({options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
-                 for device in gpus if not one.differences(BuildTarget.of([device]))
-                 for digest, probe in probes.items()})
+
+    def on(device) -> dict[str, Callable[[], jax.stages.Compiled]]:
+        if one.differences(BuildTarget.of([device])):
+            return {}
+        return {options.placed(digest, [device.id]): functools.partial(probe.loaded, [device])
+                for digest, probe in probes.items()}
+
+    hand_probes(on)
 
 
 class Compile(Protocol):

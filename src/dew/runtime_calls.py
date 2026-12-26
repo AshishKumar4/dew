@@ -75,7 +75,8 @@ def refuse_unsafe_cublas() -> None:
 
 RUNTIME_CALLS = ("__cublas$gemm", "__cublas$lt$matmul", "__cudnn$conv")
 """The library calls whose first run on a GPU makes the runtime's handles there (`runtime_started`): cuBLAS's,
-cuBLASLt's and cuDNN's, each with its workspace."""
+cuBLASLt's and cuDNN's (by its convolution's name, whichever cuDNN call makes it: `_probe`), each with its
+workspace."""
 
 _MADE: dict[int, set[str]] = {}
 """Each GPU's library calls, by its JAX id, whose handles this process made (`runtime_started`)."""
@@ -89,17 +90,36 @@ class _Making(threading.local):
 
 _MAKING = _Making()
 
-_HANDED: dict[str, Callable[[], jax.stages.Compiled]] = {}
-"""The runtime's probes files of programs compiled ahead handed this process (`hand_probes`), each a load of
-one onto its GPU by its fingerprint there."""
+type Handed = Callable[["Device"], Mapping[str, Callable[[], "jax.stages.Compiled"]]]
+"""The probes a file of programs compiled ahead holds, as one GPU takes them (`hand_probes`): each a load of a
+program onto that GPU, by its fingerprint there (`dew.nn.kernels.options.placed`); none on a GPU of another
+target, whose probes compile."""
+
+_HANDED: list[Handed] = []
+"""The runtime's probes the files of programs compiled ahead this process read handed it (`hand_probes`), held
+until each of its GPUs holds every call's handle (`runtime_started`), then let go."""
 
 
-def hand_probes(handed: Mapping[str, Callable[[], jax.stages.Compiled]]) -> None:
-    """Take the probes `handed` names for this process's GPUs (each a load of a program, by its fingerprint on
-    its GPU: `dew.nn.kernels.options.placed`) in place of compiling them (`runtime_started`): a file of
-    programs compiled ahead hands the ones built with it (`dew.training.ahead.probes_handed`), a file loaded
-    again the same ones, which replace those it handed before."""
-    _HANDED.update(handed)
+def hand_probes(handed: Handed) -> None:
+    """Take the probes `handed` loads onto each of this process's GPUs in place of compiling them
+    (`runtime_started`) until every handle is made: a file of programs compiled ahead hands the ones built
+    with it as it is read (`dew.training.ahead.probes_handed`), opening no backend, so a run reads its file
+    before its process readies (`dew.config.RunConfig.run`, row 20332)."""
+    _HANDED.append(handed)
+
+
+def _let_go() -> None:
+    """Let the probes handed this process go (`_HANDED`) once each of its GPUs holds every call's handle,
+    whichever backend is its default: nothing asks for one again, and a file read past it hands none to
+    keep."""
+    from jax.extend.backend import backends
+
+    if not _HANDED:
+        return
+    gpus = [device for backend in backends().values() for device in backend.local_devices()
+            if device.platform == "gpu"]
+    if all(set(RUNTIME_CALLS) <= _MADE.get(device.id, set()) for device in gpus):
+        _HANDED.clear()
 
 
 RuntimeProbe = Callable[[str, "Device", str], tuple["jax.stages.Compiled", tuple["jax.Array", ...]]]
@@ -163,6 +183,14 @@ def _convolved(image, kernel):
     return jax.lax.conv(image, kernel, (1, 1), "SAME")
 
 
+def _attended(query, key, value):
+    """`query` attending `key` and `value` through cuDNN's fused attention, a cuDNN call on a GPU whose plan
+    its compile serializes (`_probe`)."""
+    import jax
+
+    return jax.nn.dot_product_attention(query, key, value, implementation="cudnn")
+
+
 def _solved(left, right):
     """`right` solved against `left`'s lower triangle, cuBLAS's own call alone (`runtime_probe`): a product
     beside it may call cuBLASLt's, whose handle the probe was not asked to make (row 15997)."""
@@ -173,19 +201,18 @@ def _solved(left, right):
 
 def runtime_probe(call: str, device: Device, element: str
                   ) -> tuple[jax.stages.Compiled, tuple[jax.Array, ...]]:
-    """Compile a library call on one GPU before admission. Force the requested product family
-    through XLA. A floating-point triangular solve additionally covers ordinary cuBLAS on GPUs
-    whose products always use Lt. The caller checks the actual family before dispatch. Its operands are
-    the host's arrays put on the GPU, which compiles nothing (a broadcast made on the device compiled two
-    programs a probe, in a run whose every program was compiled ahead), and its program one a run compiled
-    ahead was handed where it was (`probes_compiled`; `dew.nn.kernels.options.taking`)."""
+    """Compile a library call on one GPU before admission (`_probe`). The caller checks the actual family
+    before dispatch. Its operands are the host's arrays put on the GPU, which compiles nothing (a broadcast
+    made on the device compiled two programs a probe, in a run whose every program was compiled ahead), and
+    its program one a run compiled ahead was handed where it was (`probes_compiled`;
+    `dew.nn.kernels.options.taking`)."""
     import jax
     import numpy as np
 
+    function, shapes, options = _probe(call, element, device)
     with _wide(element):
-        operands = tuple(jax.device_put(np.ones(shape, dtype), device)
-                         for shape, dtype in _operands(call, element))
-        return _library_program(call, element, operands), operands
+        operands = tuple(jax.device_put(np.ones(shape, dtype), device) for shape, dtype in shapes)
+        return _library_program(function, options, operands), operands
 
 
 def probes_compiled(device: Device, calls: Mapping[str, Sequence[str]] | None = None) -> None:
@@ -199,29 +226,59 @@ def probes_compiled(device: Device, calls: Mapping[str, Sequence[str]] | None = 
     stated: Mapping[str, Sequence[str]] = dict.fromkeys(RUNTIME_CALLS, ()) if calls is None else calls
     placed = jax.sharding.SingleDeviceSharding(device)
     for call in sorted(set(stated) & set(RUNTIME_CALLS)):
-        for element in _probe_types(call, stated[call]):
+        for element in _probe_types(call, stated[call], device):
+            function, shapes, options = _probe(call, element, device)
             with _wide(element):
                 operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed)
-                                 for shape, dtype in _operands(call, element))
-                if set(program_calls(_library_program(call, element, operands))) == {call}:
+                                 for shape, dtype in shapes)
+                if set(program_calls(_library_program(function, options, operands))) == {call}:
                     break
 
 
-def _probe_types(call: str, stated: Sequence[str]) -> list[str]:
-    """The element types a probe of `call` tries, in order: the program's own types `stated` first, then
-    the probes' (`PROBED_TYPES`), a convolution's one probe its first."""
-    types = [each for each in dict.fromkeys((*stated, *PROBED_TYPES)) if each in _PROBE_DTYPES]
-    return types if call != "__cudnn$conv" else types[:1]
+def _probe_types(call: str, stated: Sequence[str], device: Device) -> list[str]:
+    """The element types a probe of `call` on `device` tries, in order: the program's own types `stated`
+    first, then the probes' (`PROBED_TYPES`); cuDNN's one probe in its own (`_probe`)."""
+    if call == "__cudnn$conv":
+        return ["bf16" if _attends(device) else "f32"]
+    return [each for each in dict.fromkeys((*stated, *PROBED_TYPES)) if each in _PROBE_DTYPES]
 
 
-def _operands(call: str, element: str) -> tuple[tuple[tuple[int, ...], np.dtype], ...]:
-    """The shapes and dtypes of a probe's operands: a convolution's image and kernel, else two squares of
-    `element`."""
+def _attends(device: Device) -> bool:
+    """Whether `device` takes cuDNN's fused attention: a CUDA GPU of the compute capability it needs
+    (`dew.nn.attention_kernels.CUDNN_ATTENTION_LEAST`)."""
+    from dew.nn.attention_kernels import CUDNN_ATTENTION_LEAST
+
+    _, capability = _lowering_target(device)
+    return capability is not None and tuple(map(int, capability.split("."))) >= CUDNN_ATTENTION_LEAST
+
+
+def _probe(call: str, element: str, device: Device
+           ) -> tuple[Callable, tuple[tuple[tuple[int, ...], np.dtype], ...], dict]:
+    """A probe of `call` on `device` over operands of `element` (XLA's name of a type): the function it
+    compiles, its operands' shapes and dtypes and its options, its library call as the program states it,
+    which Rime's rewriter in XLA (`options.RIME_REWRITER_PASS`) takes none of. cuDNN's handle is made by a
+    fused attention where `device` takes one (`_attends`), whose compile builds and serializes its plan,
+    one without its GPU among them (`compiling.CUDNN_DEVICELESS`); elsewhere by a convolution, whose
+    algorithm a compile without its GPU leaves to run time (`compiling.left_at_run`, row 20333). A product
+    forced through XLA to the family asked; a floating-point triangular solve cuBLAS's own call alone, a
+    product beside it calling cuBLASLt's, whose handle the probe was not asked to make (row 15997)."""
     import jax.numpy as jnp
 
+    from dew.nn.kernels.options import RIME_REWRITER_PASS, without_pass
+
+    written = without_pass(None, RIME_REWRITER_PASS)
     if call == "__cudnn$conv":
-        return ((1, 8, 32, 32), jnp.dtype("float32")), ((8, 8, 3, 3), jnp.dtype("float32"))
-    return (((256, 256), jnp.dtype(_PROBE_DTYPES[element])),) * 2
+        if _attends(device):
+            return _attended, (((1, 16, 1, 64), jnp.dtype(jnp.bfloat16)),) * 3, written
+        image, kernel = ((1, 8, 32, 32), jnp.dtype("float32")), ((8, 8, 3, 3), jnp.dtype("float32"))
+        return _convolved, (image, kernel), written
+    options = {**written, "xla_gpu_enable_triton_gemm": False,
+               "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
+    squares = (((256, 256), jnp.dtype(_PROBE_DTYPES[element])),) * 2
+    if call == "__cublas$gemm" and element in ("f32", "f64"):
+        return _solved, squares, options
+    product = functools.partial(jnp.matmul, preferred_element_type=jnp.int32 if element == "s8" else None)
+    return product, squares, options
 
 
 def _wide(element: str) -> contextlib.AbstractContextManager:
@@ -233,23 +290,11 @@ def _wide(element: str) -> contextlib.AbstractContextManager:
             else contextlib.nullcontext())
 
 
-def _library_program(call: str, element: str, operands: tuple) -> jax.stages.Compiled:
-    """Lower the probe, its library call as the program states it, which Rime's rewriter in XLA
-    (`options.RIME_REWRITER_PASS`) takes none of."""
-    import jax.numpy as jnp
+def _library_program(function: Callable, options: dict, operands: tuple) -> jax.stages.Compiled:
+    """`function` compiled over `operands` under `options` at Dew's compile point (`_probe`)."""
+    from dew.nn.kernels.options import program
 
-    from dew.nn.kernels.options import RIME_REWRITER_PASS, program, without_pass
-
-    written = without_pass(None, RIME_REWRITER_PASS)
-
-    if call == "__cudnn$conv":
-        return program(_convolved, step=written).compiled(*operands)
-    options = {**written, "xla_gpu_enable_triton_gemm": False,
-               "xla_gpu_enable_cublaslt": call == "__cublas$lt$matmul"}
-    if call == "__cublas$gemm" and element in ("f32", "f64"):
-        return program(_solved, step=options).compiled(*operands)
-    product = functools.partial(jnp.matmul, preferred_element_type=jnp.int32 if element == "s8" else None)
-    return program(product, step=options).compiled(*operands)
+    return program(function, step=options).compiled(*operands)
 
 
 def runtime_started(devices: Sequence[Device],
@@ -271,6 +316,7 @@ def runtime_started(devices: Sequence[Device],
             and device.process_index == jax.process_index()
             and not set(RUNTIME_CALLS) <= _MADE.get(device.id, set())]
     if not gpus:
+        _let_go()
         return {}
     stated: Mapping[str, Sequence[str]] = dict.fromkeys(RUNTIME_CALLS, ()) if calls is None else calls()
     wanted = set(stated) & set(RUNTIME_CALLS)
@@ -279,22 +325,24 @@ def runtime_started(devices: Sequence[Device],
     try:
         # Each probe is one GPU's program, never its caller's: a caller compiling under a mesh of its own
         # (`jax.set_mesh`, a scoring server's) holds devices a program placed on one GPU does not match. A
-        # probe a file of programs compiled ahead handed (`hand_probes`) runs as that file built it.
-        with jax.set_mesh(None), taking(dict(_HANDED)):
+        # probe a file of programs compiled ahead handed for this GPU (`hand_probes`) runs as it was built.
+        with jax.set_mesh(None):
             for device in gpus:
                 made = _MADE.setdefault(device.id, set())
-                for call in sorted(wanted - made):
-                    for element in _probe_types(call, stated[call]):
-                        compiled, operands = probe(call, device, element)
-                        calling = set(program_calls(compiled)) == {call}
-                        if calling:
-                            jax.block_until_ready(compiled(*operands))
-                        probed(compiled)
-                        if calling:
-                            made.add(call)
-                            break
+                with taking({key: load for each in tuple(_HANDED) for key, load in each(device).items()}):
+                    for call in sorted(wanted - made):
+                        for element in _probe_types(call, stated[call], device):
+                            compiled, operands = probe(call, device, element)
+                            calling = set(program_calls(compiled)) == {call}
+                            if calling:
+                                jax.block_until_ready(compiled(*operands))
+                            probed(compiled)
+                            if calling:
+                                made.add(call)
+                                break
                 if missing := frozenset(wanted - made):
                     unmade[device.id] = missing
     finally:
         _MAKING.on = False
+    _let_go()
     return unmade
