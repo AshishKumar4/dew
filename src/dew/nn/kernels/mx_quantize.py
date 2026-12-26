@@ -183,7 +183,7 @@ def rime_quantized(x: jax.Array, *sides: jax.Array, **attrs) -> tuple[jax.Array,
     def laid(at: int, each: jax.Array) -> jax.Array:
         if not lead:
             return each
-        tail = (*each.shape[1:-1], *formats.SCALE_TILE) if at in tiled else each.shape[1:]
+        tail = (*each.shape[1:-1], *formats.scale_tile().shape) if at in tiled else each.shape[1:]
         return each.reshape(*lead, *tail)
 
     return tuple(laid(at, each) for at, each in enumerate(made))
