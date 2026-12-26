@@ -1727,7 +1727,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
-          stages: tuple[generation.Choice, ...] = (), derived: bool = False):
+          stages: tuple[generation.Choice, ...] = (), derived: bool = False, bound=None):
     """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
     recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's exact
     sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads (`_grouped`); `gather`,
@@ -1756,7 +1756,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # A paired call, or matrices side by side, its products apart, each through the launch that takes it
         # (`_apart`); a call Rime's GEMMs take their launch; every other XLA's program.
         launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
-                                         stages=stages, derived=derived)
+                                         stages=stages, derived=derived, bound=bound)
         if launch is grouped_matmul.APART:
             return _apart(lhs, (rhs, *(() if paired is None else (paired,)), *beside), group_sizes,
                           prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
@@ -1778,8 +1778,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         from dew.nn.kernels.projections import rows_split
 
         split = rows_split(lhs)
-        if split is None or not _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays,
-                                            first):
+        if split is None:
+            return None
+        programs = _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first)
+        if programs is None:
             return None
         count = len(prologue_arrays)
 
@@ -1787,12 +1789,13 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             return _gemm(lhs, rhs, sizes, prologue, rest[:count], prologue_axes, epilogue,
                          rest[count:count + len(epilogue_arrays)], epilogue_axes, dtypes, several=several,
                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu, precision=precision,
-                         dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived)
+                         dense=dense, first=rest[-1], summed_as=summed_as, stages=stages, derived=derived,
+                         bound=programs)
 
         return device_rows(local, lhs, rhs, group_sizes, (*prologue_arrays, *epilogue_arrays),
                            (*prologue_axes, *epilogue_axes), dense=dense, extra=(first,))
 
-    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first) -> bool:
+    def _local_rime(split, lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, first):
         # Whether Rime's GEMMs take a device's call: its rows a device's share, every operand abstract.
         from dew.nn.kernels.projections import device_rows as rows_held
 
@@ -1813,12 +1816,17 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
             first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
         case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
+        # A hook may read the product's shape. Its program is the whole call's, even when
+        # only a shard of the rows reaches each launch. The probe and launch share that program.
+        logical = dataclasses.replace(case, extents=(lhs.shape[0], *case.extents[1:]))
+        local = dataclasses.replace(case, bound=logical.programs)
         try:
             with _cache.trial():
-                return grouped_matmul._chosen(case, selected=None).kernel == grouped_matmul.RIME.name
+                route = grouped_matmul._chosen(local, selected=None)
         except selection.KernelRefused:
-            # A device's call no kernel takes as asked: the whole call raises it as it is.
-            return False
+            # If a named kernel declines a shard, select on the whole call and report its reason.
+            return None
+        return local.programs if route.kernel == grouped_matmul.RIME.name else None
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):

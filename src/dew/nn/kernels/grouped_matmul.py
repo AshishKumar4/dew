@@ -52,6 +52,9 @@ class RimeLaunch(NamedTuple):
     operands: tuple
 
 
+type HookPrograms = tuple[Program | None, Program | None] | str
+
+
 @dataclasses.dataclass(frozen=True)
 class GroupedCase:
     """A grouped product as the grouped selector reads it (`GROUPED`): whether a GPU kernel runs on its target
@@ -77,6 +80,8 @@ class GroupedCase:
     derived: bool = False
     """Whether a reverse pass asks for the product (`gemm`'s input gradients, every kernel gradient): a role
     its dispatch carries, which a primal's product of the same orientation does not (`_rime_direction`)."""
+    bound: HookPrograms | None = dataclasses.field(default=None, kw_only=True, compare=False, repr=False)
+    """A row shard's hooks translated over the whole product before the split."""
     stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
     """The arguments and options its call was made of (`gmm_call`'s, `tgmm_call`'s), the one statement of the
     call its route and its launch read (`case_launch`)."""
@@ -87,10 +92,10 @@ class GroupedCase:
         return _rime_admitted(self)
 
     @functools.cached_property
-    def programs(self) -> tuple[Program | None, Program | None] | str:
+    def programs(self) -> HookPrograms:
         """Its hooks as Rime's element programs, or the reason Rime's programs do not say one of them
         (`_rime_programs`), asked once."""
-        return _rime_programs(self)
+        return _rime_programs(self) if self.bound is None else self.bound
 
     @property
     def gathered(self) -> bool:
@@ -288,7 +293,7 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple, shape: tuple[int, int]) -
     return list(zip(tiles, stored, strict=True))
 
 
-def _rime_programs(case: GroupedCase) -> tuple[Program | None, Program | None] | str:
+def _rime_programs(case: GroupedCase) -> HookPrograms:
     """`case`'s epilogue and prologue programs (`_rime_epilogue`, `_rime_prologue`), or the reason Rime's
     programs do not say one of them, which its refusal states under its own code (`RIME`'s 'program')."""
     from dew._rime import hooks as rime_hooks
@@ -553,12 +558,12 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, stages: tuple[generation.Choice, ...] = (),
-             derived: bool = False):
+             derived: bool = False, bound: HookPrograms | None = None):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
     (`case_launch`, its case made here)."""
     case = grouped_case(launches, arguments, options, product=product, whole=whole, stages=stages,
                         derived=derived)
-    return case_launch(case, selected=selected)
+    return case_launch(case if bound is None else dataclasses.replace(case, bound=bound), selected=selected)
 
 
 def case_launch(case: GroupedCase, *, selected: generation.Route | None = None):

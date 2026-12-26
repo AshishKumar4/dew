@@ -121,7 +121,7 @@ def test_a_sharded_product_reads_the_live_side_at_its_logical_shape(whole):
                         (Side(side, ("whole", "columns")),))
         else:
             def biased(acc, first, second):
-                return acc + (second if second.shape == (1, 128) and acc.shape[-1] == 128 else first)
+                return acc + (second if second.shape == (1, 128) and acc.shape == (256, 128) else first)
 
             hook = Hook(biased, (Side(side[:1], (None, "columns")), Side(side[1:], (None, "columns"))))
         result = gemm.gemm(x, w, epilogue=hook, out_dtype=jnp.bfloat16, interpret_on_cpu=True)
@@ -130,11 +130,25 @@ def test_a_sharded_product_reads_the_live_side_at_its_logical_shape(whole):
     with jax.set_mesh(mesh), rime_routes("sm90"), generation.chosen(grouped_matmul="rime"):
         split = NamedSharding(mesh, P("data", None))
         shared = NamedSharding(mesh, P())
-        (_, result), gradient = jax.jit(jax.value_and_grad(project, has_aux=True))(
+        step = jax.jit(jax.value_and_grad(project, argnums=(0, 2), has_aux=True))
+        (_, result), (gradient, table_gradient) = step(
             jax.device_put(rows.astype(jnp.bfloat16), split),
             jax.device_put(matrix, shared), jax.device_put(table, shared))
     np.testing.assert_array_equal(result, np.asarray(rows) + 3)
     np.testing.assert_array_equal(gradient, np.ones(rows.shape))
+    np.testing.assert_array_equal(table_gradient, np.broadcast_to([[0.0], [256.0]], table.shape))
+
+
+def test_an_epilogue_permuting_a_square_accumulator_preserves_its_transpose():
+    """A permutation in lax.reshape moves entries even when the two dimensions have the same size."""
+    from generation_support import rime_routes
+
+    x = jnp.arange(128 * 128, dtype=jnp.int32).reshape(128, 128).astype(jnp.bfloat16)
+    matrix = jnp.eye(128, dtype=x.dtype)
+    transposed = Hook(lambda acc: jax.lax.reshape(acc, acc.shape, dimensions=(1, 0)))
+    with rime_routes("sm90"):
+        actual = gemm.gemm(x, matrix, epilogue=transposed, out_dtype=x.dtype, interpret_on_cpu=True)
+    np.testing.assert_array_equal(actual, x.T)
 
 
 def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_both_paths():
