@@ -342,7 +342,10 @@ class DeviceTime:
     def __init__(self, cupti=None):
         from jax.experimental.mosaic.gpu import profiler
 
-        self._cupti = profiler.Cupti(finalize=False) if cupti is None else cupti
+        subscriber = profiler.Cupti(finalize=False) if cupti is None else cupti
+        self._per_kernel: Callable[[Callable], Callable] = functools.partial(
+            subscriber.measure, aggregate=False
+        )
         self._held_error = profiler.CuptiHeldError
         self._finalize = profiler.Cupti.finalize_process if cupti is None else None
         self._joined: dict[tuple[Callable, bool], Callable] = {}
@@ -394,8 +397,8 @@ class DeviceTime:
     def _read(self, fn: Callable, *args) -> tuple[KernelTime, ...]:
         """Time one call, leaving CUPTI to an active capture or another subscriber."""
         with _cupti.measurement(self._held_error, self._finalize):
-            _, timings = self._cupti.measure(fn, aggregate=False)(*args)
-        if not isinstance(timings, Sequence) or not timings:
+            _, timings = self._per_kernel(fn)(*args)
+        if not timings:
             raise NoKernels(f"CUPTI returned no per-kernel times for {fn}, so it has no device time")
         return tuple(KernelTime(name, milliseconds) for name, milliseconds in timings)
 
