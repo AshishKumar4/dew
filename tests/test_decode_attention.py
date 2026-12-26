@@ -221,6 +221,9 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
         with jax.default_matmul_precision("highest"):
             assert products(None) == {"highest"}
             assert products(jax.lax.Precision.HIGH) == {"default"}
+            # DEFAULT leaves the outer scope unchanged. Only the argument passed
+            # through to the decode launch can override it here.
+            assert products(jax.lax.Precision.DEFAULT) == {"default"}
             with pytest.raises(selection.KernelRefused):
                 products(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
 
