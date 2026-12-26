@@ -289,6 +289,7 @@ def device_figures(devices: "list[list[tuple[str, float, float]]]", steps: int) 
     return {"device_window_ms": per_step("window"), "compute_ms": per_step("compute"),
             "communication_ms": per_step("communication"),
             "exposed_communication_ms": per_step("exposed_communication"),
+            "host_copy_ms": per_step("host_copy"), "exposed_host_copy_ms": per_step("exposed_host_copy"),
             "device_idle_ms": per_step("idle_input", "idle_host"), "input_idle_ms": per_step("idle_input"),
             "host_idle_ms": per_step("idle_host")}
 
@@ -342,6 +343,10 @@ class ProfileReport:
     hfu_bound: str = ""
     """What `hfu` is (`StepFlops.bound`, `BOUND_MARKS`), the name the trainer logged it under ending in it
     (`instrumentation.logged_utilization`): "_upper_bound" where a loop was counted at its stated bound."""
+    host_copy_ms: float | None = None
+    """Device time covered by transfers to or from host memory, counting concurrent copies once."""
+    exposed_host_copy_ms: float | None = None
+    """The part of `compute_ms` spent only on host copies, with no other kernel or collective running."""
 
     @classmethod
     def read(cls, directory: Path, name: str, window: Path, *, warmup: int, steps: int) -> "ProfileReport":
@@ -389,6 +394,8 @@ class ProfileReport:
                      device_window_ms=figures["device_window_ms"], compute_ms=figures["compute_ms"],
                      communication_ms=figures["communication_ms"],
                      exposed_communication_ms=figures["exposed_communication_ms"],
+                     host_copy_ms=figures["host_copy_ms"],
+                     exposed_host_copy_ms=figures["exposed_host_copy_ms"],
                      device_idle_ms=figures["device_idle_ms"], input_idle_ms=figures["input_idle_ms"],
                      host_idle_ms=figures["host_idle_ms"],
                      flops=logged.get("train/flops"), mfu=logged.get("train/mfu"),
@@ -399,7 +406,7 @@ class ProfileReport:
     def step_losses(self) -> tuple[tuple[str, float], ...]:
         """The three largest shares of a step, in ms, its analytic work did not take, largest first, each
         disjoint from the others: where the capture holds a device track, the device's idle gaps an input
-        ended and those no input ended (the host's), the collectives no compute ran beside, and the compute
+        ended and those no input ended (the host's), exposed collectives, exposed host copies and the compute
         past the work's time at the device's peak (the compute less `mfu` of the step, the time the work
         takes at peak); with no device track, the loop's input wait in their place, which the device's queue
         can hide; each where the report holds it, and only those that took time."""
@@ -408,8 +415,12 @@ class ProfileReport:
             {"device waiting on input": self.input_idle_ms, "device idle on the host": self.host_idle_ms}
             if device else {"input wait": self.input_wait_ms})
         held["exposed communication"] = self.exposed_communication_ms
+        held["exposed host copies"] = self.exposed_host_copy_ms
         if self.compute_ms is not None and self.mfu is not None:
-            held["compute past the work at peak"] = self.compute_ms - self.mfu * self.step_ms
+            work = self.compute_ms
+            if self.exposed_host_copy_ms is not None:
+                work -= self.exposed_host_copy_ms
+            held["compute past the work at peak"] = work - self.mfu * self.step_ms
         ranked = sorted(((name, value) for name, value in held.items() if value is not None and value > 0),
                         key=lambda named: -named[1])
         return tuple(ranked[:3])
@@ -433,6 +444,11 @@ class ProfileReport:
                       f"beside (of {self.communication_ms:.2f} ms in all)",
                       f"  device idle   {self.device_idle_ms:10.2f} ms  gaps no kernel ran in: dispatch, "
                       "host work, input"]
+            if self.exposed_host_copy_ms is not None and self.host_copy_ms is not None:
+                shares["compute"] -= self.exposed_host_copy_ms
+                shares["exposed host copies"] = self.exposed_host_copy_ms
+                lines.append(f"  host copies   {self.exposed_host_copy_ms:10.2f} ms  of compute spent only "
+                             f"on host transfers ({self.host_copy_ms:.2f} ms in all)")
         if self.compile_s is not None:
             lines.append(f"  compile       {self.compile_s:10.2f} s   the step's first compile, in warmup")
         if self.flops is None:

@@ -128,6 +128,80 @@ def test_a_scheduled_optimizer_keeps_its_rates_on_the_device_and_trains_as_the_r
     assert identical(jax.device_get(on_host.opt_state), jax.device_get(on_device.opt_state))
 
 
+@attending("reference")
+def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tmp_path):
+    """A tower trains on an image and resumes from its checkpoint under the stored block names."""
+    from bank_support import identical as same_arrays
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stages import decoding, stacking, trained
+    from dew.nn.backbones.layer_names import scanned_store, staged_runs, stored_layers
+    from dew.nn.dense import QUANTIZATION
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.vision import Qwen35Projector, Qwen35Vision
+    from dew.objectives.lm import LMObjective
+    from dew.quantization import InputQuantization
+
+    vision = Qwen35Vision(depth=3, hidden_size=16, num_heads=2, intermediate_size=32,
+                          patch_size=2, num_position_embeddings=4)
+    model = MultimodalTransformer(CausalTransformer(num_layers=2, **SHAPE), vision,
+                                  Qwen35Projector(16, 2, 64, 16), family="qwen3_5", image_token_id=1)
+    inputs = ModelInputs(jnp.asarray([[2, 1, 3, 4]]), {"image_indices": jnp.asarray([[-1, 0, -1, -1]])},
+                         {"pixel_values": jnp.arange(48, dtype=jnp.float32).reshape(1, 1, 3, 4, 4)})
+    checkpoints = Checkpoints(str(tmp_path))
+
+    def trainer():
+        return Trainer(LMObjective(model, 3), optax.adamw(1e-3), key=jax.random.key(0), split=1,
+                       mesh=MeshSpec().build(jax.devices()[:1]), checkpoints=checkpoints,
+                       advanced=TrainerAdvanced(layout=HOST))
+
+    data = Loader(train=lambda _: iter([{"text": inputs}]), val=None, batch=1, records=1)
+    whole = trainer().fit(data, steps=1, log_every=1, checkpoint_every=1)
+    checkpoints.wait()
+    run = trainer()
+    state = run.place()[0]
+    for moments, layered in zip(state.opt_state[0][1:], whole.opt_state[0][1:], strict=True):
+        held = moments["tower"]
+        blocks = [layered["tower"][f"blocks_{i}"] for i in range(vision.depth)]
+        assert memory_kinds(held) == {"pinned_host"}
+        assert len(jax.tree.leaves(layered["tower"])) - len(jax.tree.leaves(held)) == (
+            (vision.depth - 1) * len(jax.tree.leaves(blocks[0])))
+        assert all(any(np.asarray(leaf).any() for leaf in jax.tree.leaves(block)) for block in blocks)
+    same_arrays(stored_layers(model, state.variables), whole.variables)
+    same_arrays(run.stored(state).opt_state, whole.opt_state)
+    # An older store kept vision blocks apart beside the stacked text decoder. Loading reads
+    # those paths under eval_shape, before any array is placed.
+    mixed = {**state.variables, "params": {**state.variables["params"],
+                                           "tower": whole.variables["params"]["tower"]}}
+    layered = jax.eval_shape(functools.partial(stored_layers, model), mixed)
+    assert jax.tree.structure(layered) == jax.tree.structure(whole.variables)
+    # A decode borrows the caller's tower. During training, scales on different sites
+    # distinguish otherwise identical blocks even when every block has a scale.
+    with decoding(model, stacking(model, lent=True)):
+        borrowed = scanned_store(model, whole.variables)
+        assert all(given is kept for given, kept in zip(jax.tree.leaves(whole.variables["params"]["tower"]),
+                                                       jax.tree.leaves(borrowed["params"]["tower"]),
+                                                       strict=True))
+    sites = tuple((f"tower/blocks_{i}/mlp/{projection}_proj", "fp8")
+                  for i, projection in enumerate(("up", "down", "up")))
+    scaled = {**whole.variables, QUANTIZATION: InputQuantization(sites=sites).declared()}
+    with trained():
+        made = staged_runs(model.stage_sites(scaled, 1), scaled)
+        same_arrays(stored_layers(model, made), scaled)
+    # The serial tower does not consume its gradients during the scan. The decoder still
+    # reports the first nonfinite layer in its backward, or -1 for this finite update.
+    from dew.distributed.batches import shard_batch
+
+    resident = Trainer(LMObjective(model, 3), optax.adamw(1e-3), key=jax.random.key(0), split=1,
+                       mesh=run.device_mesh, advanced=TrainerAdvanced(layout=DEVICE))
+    start = resident.place()[0]
+    batch = shard_batch(run.device_mesh, {"text": inputs})
+    *_, committed = resident.compile(start, batch)(start, batch)
+    assert committed is not None and committed.unfinite_layer is not None
+    assert int(committed.unfinite_layer) == -1
+
+
 # --------------------------------------------------------------------------
 # The layer stack's parameter banks in pinned host memory
 # --------------------------------------------------------------------------

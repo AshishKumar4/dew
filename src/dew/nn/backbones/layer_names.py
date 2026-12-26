@@ -109,11 +109,11 @@ def stacks_depths(params: Variables, count: int) -> bool:
         f'{DEPTHS}{depth}' in names for depth in range(count))
 
 
-def layer_index(name: str) -> int | None:
+def layer_index(name: str, prefix: str = LAYERS) -> int | None:
     """Return the layer index a single layer's `layers_N` module name holds (`group_layers`), or
     None, a run's `layers_3_7` (or one-layer run's `layers_3_3`) among the rest."""
-    layers = group_layers(name)
-    return layers.start if layers is not None and name == f"{LAYERS}{layers.start}" else None
+    layers = group_layers(name, prefix)
+    return layers.start if layers is not None and name == f"{prefix}{layers.start}" else None
 
 
 def any_layer(path: str, *, pattern: bool = False) -> str:
@@ -399,9 +399,10 @@ def scanned_store(model, variables: Variables, *, stack: RowStack = stacked_rows
     # The sites no collection of `variables` holds a run of under the run's name below their namespace
     # (`layers_3_7`, `dew.inference.banks`), outside `stages`.
     sites = tuple(site for site in model.stage_sites(variables, 1)
-                  if not any(isinstance(node := _below(tree, site.namespace), Mapping)
-                             and any(len(group_layers(name) or ()) > 1 for name in node)
-                             for tree in _below(variables, site.root).values()))
+                  if site.scanned and not any(
+                      isinstance(node := _below(tree, site.namespace), Mapping)
+                      and any(len(group_layers(name) or ()) > 1 for name in node)
+                      for tree in _below(variables, site.root).values()))
     return staged_runs(sites, variables, stack=stack) if sites else variables
 
 

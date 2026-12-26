@@ -13,7 +13,7 @@ from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike
 
 from dew._model_types import wrapper
-from dew.batch import POSITIONS_FIELD, part
+from dew.batch import POSITIONS_FIELD, Variables, part
 from dew.layout import (
     Coordinates,
     cached_coordinates,
@@ -22,6 +22,7 @@ from dew.layout import (
     token_coordinates,
 )
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import DecoderBank, part_stage_sites
 from dew.nn.flops import MissingFlopsCount, counted_flops, parameter_flops
 from dew.nn.inputs import CrossContext, next_position
 from dew.nn.kv_cache import POSITION, CacheSpec, Opened, cache_variables, kept, put_opened
@@ -358,6 +359,10 @@ class MultimodalTransformer(DecoderWrapper):
     def reads_audio(self) -> bool:
         """Whether it reads audio clips: through an audio tower, a projector of raw frames, or both."""
         return self.audio is not None or self.audio_projection is not None
+
+    def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
+        """The shared decoder's banks and any blocks the vision tower keeps together."""
+        return (*super().stage_sites(store, stages), *part_stage_sites("tower", self.vision, store, stages))
 
     @property
     def num_nextn_predict_layers(self) -> int:

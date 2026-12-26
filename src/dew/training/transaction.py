@@ -66,6 +66,7 @@ from dew.nn.sharding import (
     parameter_path,
     reordered_placement,
     rows_spec,
+    stage_sites,
 )
 from dew.objectives.base import (
     EXAMPLE_STREAM,
@@ -211,25 +212,6 @@ def _reset(acc: Accumulation) -> Accumulation:
     """Keep the large buffers the first microbatch overwrites, on commit and rejection alike."""
     empty = cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None))
     return dataclasses.replace(empty, gradient=acc.gradient, batch_statistics=acc.batch_statistics)
-
-
-def _computed(aux: Aux, pending: PendingAttempt, copied: Mapping[tuple[str, ...], jnp.dtype]
-              ) -> tuple[Aux, PendingAttempt]:
-    """`aux` and `pending` as a commit reads them, computed already: each leaf through a barrier of its own
-    (a resident step's commit, which compiles as a host-master step's does), but the gradient of a parameter
-    the step reads through compute copies (`copied`, a one-microbatch window's, which no loss scale divides):
-    its reads' cotangents, each held in the copy's dtype as its read formed it (`dew.nn.copies.compute_read`),
-    widened exactly and summed in its own dtype, which the update reads widening it as it reads it, or the
-    one read's cotangent itself, in the copy's dtype, where the step differentiates at the copy
-    (`dew.training.narrow.at_copies`). Held here, past its widening, it was widened in a pass of its own
-    over the whole matrix, written in fp32 and read back by the update."""
-    def held(path, leaf):
-        return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
-
-    gradient = jax.tree_util.tree_map_with_path(held, pending.gradient)
-    rest = dataclasses.replace(pending, gradient=None)
-    aux, rest = jax.tree.map(jax.lax.optimization_barrier, (aux, rest))
-    return aux, dataclasses.replace(rest, gradient=gradient)
 
 
 def _only_when(due, taken, kept, operand):
@@ -650,13 +632,15 @@ def _at(tree, path: tuple[str, ...]):
 def _stage_runs(params: Variables, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
     """The paths of the runs a one-stage scanned state holds stacked (`dew.training.stages`), whether
     whole or by position of a repeated period: each under a `stages` subtree whose leaves lead with a stage
-    axis of one."""
+    axis of one. A serial stack can share the same storage, but has no scan to update in."""
     found = []
     for name, child in params.items():
         if not isinstance(child, Mapping):
             continue
         if name == "stages" and all(np.shape(leaf)[:1] == (1,) for leaf in jax.tree.leaves(child)):
-            found += [(*path, name, run) for run in child]
+            unrolled = [site.view for site in stage_sites() if site.namespace == path and not site.scanned]
+            found.extend((*path, name, run) for run in child
+                         if not any(view.run_layers(run) for view in unrolled))
         else:
             found += _stage_runs(child, (*path, name))
     return found
@@ -2288,6 +2272,27 @@ class Transaction:
         return state, self.attempt(state, state.variables, batch, attempt, part, slot,
                                    batch_statistics=batch_stats)
 
+    def _computed(self, state: TrainState, aux: Aux, pending: PendingAttempt) -> tuple[Aux, PendingAttempt]:
+        """Keep an inline update's arithmetic separate from its gradient producers, as in a
+        host-master commit. A narrow copy already holds its cotangent at the read's precision,
+        so its exact widening can fuse into the update.
+
+        Host-resident fields have a commit branch and a fetch barrier (`staged`). An extra barrier
+        per gradient forced XLA to allocate whole zero gradients for unused parameters, including
+        every vision block on a text batch.
+        """
+        gradient = pending.gradient
+        if not self.resting:
+            copied = held_copies(state.compute) if self.size == 1 else {}
+
+            def held(path, leaf):
+                return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
+
+            gradient = jax.tree_util.tree_map_with_path(held, gradient)
+        rest = dataclasses.replace(pending, gradient=None)
+        aux, rest = jax.tree.map(jax.lax.optimization_barrier, (aux, rest))
+        return aux, dataclasses.replace(rest, gradient=gradient)
+
     def step(self, *, realize=None, host=False, frozen: Sequence[tuple[str, ...]] = ((FROZEN,),)):
         """Build the function that runs one attempt over the shared phases.
 
@@ -2398,8 +2403,7 @@ class Transaction:
             verdict = (realized.admitted if admitted is None else admitted
                        if realized.admitted is None else (admitted & realized.admitted))
             if not host:
-                copied = held_copies(state.compute) if self.size == 1 else {}
-                aux, pending = _computed(realized.aux, pending, copied)
+                aux, pending = self._computed(state, realized.aux, pending)
                 return finish(state, batch, aux, pending, attempt, tokens, probed, verdict)
             moving, held = apart(state, frozen)
             advanced, loss, aux, committed = finish(

@@ -84,9 +84,12 @@ reduce-scatters fell from 20 of 30 launches to 8 of 26 at O1, while a looped blo
 without it next, before XLA's defaults (`FitSearch.own_defaults`). A run that states its own effort
 (`jax_optimization_level`) keeps it."""
 
+LATENCY_HIDING = "xla_gpu_enable_latency_hiding_scheduler"
+"""Schedule independent DMA and compute together, even on a single GPU with pinned state."""
+
 COLLECTIVES = {
     EFFORT: 'O1',
-    'xla_gpu_enable_latency_hiding_scheduler': True,
+    LATENCY_HIDING: True,
     'xla_gpu_experimental_parallel_collective_overlap_limit': 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
     'xla_gpu_all_gather_combine_threshold_bytes': 1 << 30,
@@ -313,7 +316,7 @@ def _merged_frozen(shape: tuple[int, int]) -> bool:
     return merged_ms < apart_ms
 
 
-def step_compiler_options(objective, devices: int, *, gathered: int | None = None,
+def step_compiler_options(objective, devices: int, *, gathered: int | None = None, hosted: bool = False,
                           frozen_shape: tuple[int, int] | None = None) -> jax.stages.CompilerOptions | None:
     """XLA's options for this step, keeping every flag the run stated.
 
@@ -326,11 +329,13 @@ def step_compiler_options(objective, devices: int, *, gathered: int | None = Non
     """
     generation = device_generation()
     options: dict[str, Option] = {}
+    xla = xla_gpu()
     if collects(devices):
         options.update({name: value for name, value in COLLECTIVES.items() if _stated(name) is None})
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
-    xla = xla_gpu()
+    elif xla and hosted and _stated(LATENCY_HIDING) is None:
+        options[LATENCY_HIDING] = COLLECTIVES[LATENCY_HIDING]
     if (xla and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
             and not gpu_target(generation).dot_merger
             and (frozen_shape is None or not _merged_frozen(frozen_shape))):
@@ -405,8 +410,8 @@ def split_share(params: Variables) -> float:
 
 
 def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: Batch, variables: Variables,
-                                  mesh: Mesh | AbstractMesh, gathered: int | None = None
-                                  ) -> jax.stages.CompilerOptions | None:
+                                  mesh: Mesh | AbstractMesh, gathered: int | None = None, *,
+                                  hosted: bool = False) -> jax.stages.CompilerOptions | None:
     """Compile with the frozen products' local row geometry where the objective states one."""
     local = None
     if FROZEN in variables:
@@ -419,7 +424,7 @@ def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: 
             spec = logical_spec(RESIDUAL[:2], shape, mesh=mesh)
             rows, length = NamedSharding(mesh, spec).shard_shape(shape)
             local = rows, length
-    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=local)
+    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=local, hosted=hosted)
 
 
 def climb_to[LossT, EffectsT](objective: Objective[LossT, EffectsT], rung: Mapping[str, object]) -> None:

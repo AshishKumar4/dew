@@ -1851,7 +1851,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh,
-                gathered_for(candidate.copies)),
+                gathered_for(candidate.copies), hosted=bool(settings.layout.host)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
             remat=self.remat, ahead=self.ahead,
