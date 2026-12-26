@@ -584,6 +584,18 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     for got_each, want_each in zip((got.codes, got.scales, hidden), want, strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
+    # An activation none of Rime's element programs states hands the gated launch off, even where the launch
+    # is named: XLA forms the activation and the quantization is a launch of its own.
+    def running(gate, up):
+        return jnp.cumsum(gate, axis=-1) * up
+
+    with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+          generation.chosen(mx_quantize="rime"), generation.routes() as routes):
+        jax.jit(lambda joined: formats.MxFp8.gated(joined, running, out_dtype=jnp.bfloat16).codes).lower(
+            jax.ShapeDtypeStruct((256, 512), jnp.bfloat16))
+    taken = [(route.kernel, route.refusal and route.refusal.code) for route in routes
+             if route.choice == generation.Choice.MX_QUANTIZE]
+    assert taken == [("xla", "program"), ("rime", None)], taken
 
 
 def _mx_step(blocks):
