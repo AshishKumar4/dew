@@ -105,6 +105,13 @@ def _wide(x):
     return x.astype(jnp.promote_types(x.dtype, jnp.float32))
 
 
+def _carried(*operands) -> jnp.dtype:
+    """The dtype a walk's carried states take of the `operands` its steps read (its chunks, its given states;
+    None where not given): at least fp32, as the launches hold them (`_wide`), and every operand's where one
+    is wider (a float64 reference's tokens over a given fp32 state), so each step's state is its carry's."""
+    return jnp.result_type(jnp.float32, *(x.dtype for x in operands if x is not None))
+
+
 def _grouped(x, heads: int):
     """A key head's operand `[..., Hk, D]` at each of the `heads` value heads reading it (`h // (Hv / Hk)`).
     """
@@ -282,9 +289,11 @@ def _h_decomp(*operands, decay: str, delta_rule: bool = True, has_write_gate: bo
     bc = _chunked(gate, at) if gate is not None else jnp.ones(uc.shape[:4], jnp.float32)
     fall = _fall(gc, last, per_key)
     shape = (batch, heads, k.shape[-1], dv)
-    given = None if forks is None else _wide(h0)
-    h = jnp.zeros(shape, uc.dtype) if h0 is None or forks is not None else _wide(h0)
-    stored = jnp.zeros((batch, slots_held, *shape[1:]), jnp.float32)
+    held_as = _carried(kc, uc, wc, gc, bc, h0, entries)
+    first_held = None if h0 is None else h0.astype(held_as)
+    given = None if forks is None else first_held
+    h = jnp.zeros(shape, held_as) if first_held is None or forks is not None else first_held
+    stored = jnp.zeros((batch, slots_held, *shape[1:]), held_as)
 
     def step(carry, chunk):
         state, stored = carry
@@ -455,10 +464,11 @@ def _dq_dh_decomp(*operands, decay: str, delta_rule: bool, has_state_out: bool =
     fall = _fall(gc, last, per_key)
     kept = _scaled(kc, (fall[:, :, None] if per_key else fall[:, :, None, :]) - gc) * leaving[..., None, None]
     seen = _scaled(qc, _queried(gc, readout)) * entering[..., None, None]
-    carry0 = jnp.zeros((batch, heads, dk, dv), doc.dtype) if dh_final is None else _wide(dh_final)
+    held_as = _carried(qc, kc, doc, wc, gc, dh_final)
+    carry0 = jnp.zeros((batch, heads, dk, dv), held_as) if dh_final is None else dh_final.astype(held_as)
     slots = slots_given + slots_held
-    dslots = jnp.zeros((batch, slots, heads, dk, dv), jnp.float32)
-    dentries = jnp.zeros((batch, slots_entries, heads, dk, dv), jnp.float32)
+    dslots = jnp.zeros((batch, slots, heads, dk, dv), held_as)
+    dentries = jnp.zeros((batch, slots_entries, heads, dk, dv), held_as)
     rows = jnp.arange(batch)
 
     def back(carry, chunk):

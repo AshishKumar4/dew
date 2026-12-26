@@ -155,7 +155,9 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
         given=0 if forks is None else state.shape[1], held=held,
         entries=0 if entries is None else entries.shape[1], decay=decay, delta_rule=delta,
         readout=readout[0], ranks=readout[1])
-    dentries = None if entries is None else rest[-1]
+    # The given states' and entry writes' gradients in their own dtypes, the walk's carried at the widest
+    # its steps read (`composites.chunked._carried`: a float64 reference's tokens over fp32 states).
+    dentries = None if entries is None else rest[-1].astype(entries.dtype)
     dq, dk, *dw_dg = _rime_composites.recurrence_chunk_bwd_wy_key(
         scaled, key, corrected, dout, states, exits, dcorrected if delta else None, exps, chunks=chunks,
         decay=decay, delta_rule=delta, readout=readout[0], ranks=readout[1])
@@ -180,7 +182,8 @@ def _backward(scale: float, decay: str, keep: bool, held: int, delta: bool, read
     dq = _by_key_heads(dq.astype(jnp.float32) * scale, key_heads).astype(scaled.dtype)
     dk = _by_key_heads(dk, key_heads).astype(key.dtype)
     dg = None if dexps is None else _uncumulated(dexps, begins)
-    return dq, dk, dv, dg, dbeta, None if state is None else dh0, dreads, None, None, dentries
+    dstate = None if state is None else dh0.astype(state.dtype)
+    return dq, dk, dv, dg, dbeta, dstate, dreads, None, None, dentries
 
 
 def _primal(query, key, value, g, beta, state, reads, chunks, forks, entries, scale: float, decay: str,
