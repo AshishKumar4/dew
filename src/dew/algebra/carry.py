@@ -16,22 +16,14 @@ import jax.numpy as jnp
 import rime as _rime
 
 from dew._cache import ALGEBRA
-from dew._rime import facts
+from dew._rime import cost, facts, pricing, terms
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost, engine, extract, forms, records, rules, setting, terms, walks
-from dew.algebra.extract import Level
+from dew._rime.cost import Level
+from dew._rime.terms import Term
+from dew.algebra import engine, extract, forms, rules, walks
 from dew.algebra.forms import Refused
-from dew.algebra.terms import Term
-
-CARRIED = rules.Rules(
-    "carried",
-    "reorders",
-    "rs_carried",
-    receipt="docs/design/algebra.md §6.9; tests/test_algebra_scan.py; measured on the recurrence flows' "
-    "train and decode programs with it and without (GH200 and A100): every cell within its A/A",
-)
-"""The split's rules, owned by Rust `rime-algebra` (`carry_rulesets`), never among the engine's sets
-(`rules.admitted`), which a receipt's arm may leave out (`program.ARMS`)."""
+from dew.nn.kernels import setting
+from dew.telemetry import derivations
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -88,7 +80,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
 
     began = time.perf_counter()
     builder = TypedJobBuilder()
-    engine.emit_region(builder, region, include_summed=False)
+    pricing.emit_region(builder, region, include_summed=False)
     _emit_carry_products(builder, region)
     carry_roots = tuple(roots[index] for index in carried)
     emit_roots = tuple(roots[index] for index in emitted_indices)
@@ -102,7 +94,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, carry_expected = cost.region_contract(region, roots=carry_roots)
     _, emit_expected = cost.region_contract(region, roots=emit_roots)
-    step_rulesets = ["carried"] if rules.admits(CARRIED) else []
+    step_rulesets = [rules.CARRIED.name] if rules.admits(rules.CARRIED) else []
     writable_dir, fallback_dirs = extract.verdict_cache_dirs()
     extracted_multi = _rime.native_algebra_saturate_and_extract_multi(
         nodes,
@@ -145,7 +137,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     emit_forms = engine.extract_bundle_forms(emit_bundle)
     carried_price = Priced(cost.Seconds(seq_work, schedule), cost.Seconds(par_work, schedule))
     after = carried_price.sequential.value + carried_price.parallel.value
-    records.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
+    derivations.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
 
     return _build_split_callables(region, list(closed.consts), first, reading, carry_forms, emit_forms)
 

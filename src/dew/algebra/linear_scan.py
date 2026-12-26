@@ -43,7 +43,7 @@ tokens in turn. Each identity holds of every chunk, its side condition a fact of
 
 Every node's work (`templates.cost.Work`) is priced at the chunk's extents, its span its dependent steps (the
 loop's tokens, a substitution's rows), and a candidate costs the work-span model's time
-(`dew.algebra.cost.fused`: the larger of its work at its units' rates and its critical path's steps at a
+(`dew._rime.cost.fused`: the larger of its work at its units' rates and its critical path's steps at a
 dependent step's latency, `GpuTarget.step_seconds`). The e-graph holds every candidate the identities reach;
 each is drawn from it whole (`EGraph.extract_multiple`), priced with its shared nodes counted once and its
 critical path summed along its chains, and the cheapest is the chunk's form, which `scan` evaluates.
@@ -64,10 +64,11 @@ import rime as _rime
 from jax.extend import core as jcore
 
 from dew._cache import ALGEBRA
-from dew._rime import op_work as _rime_op_work
+from dew._rime import cost, op_work as _rime_op_work, terms
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
-from dew.algebra import cost, engine, extract, records, terms
+from dew.algebra import engine, extract
 from dew.algebra.forms import Program, Refused, aval
+from dew.telemetry import derivations
 
 _MINUS_ONE = Token.scalar(Token.literal(-1.0))
 
@@ -190,7 +191,7 @@ def _extracted(
         iter_depth=saturation.depth,
     )
     report = engine.report_from_rust(raw["report"], began)
-    records.record_rewrite(report)
+    derivations.record_rewrite(report)
     stopped = (f" (its saturation stopped at its limits, {report.limits[0]} nodes and "
                f"{report.limits[1]} iterations, short of its fixpoint)" if report.limited else "")
     dags = raw["dags"]
@@ -637,7 +638,7 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     parts = terms.args_of(extracted, Chunk.pair)
     outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
     price = cost.Seconds(critical_work, schedule)
-    records.record_rewrite(engine.report_from_rust(raw["report"], began, after=price.value))
+    derivations.record_rewrite(engine.report_from_rust(raw["report"], began, after=price.value))
     return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased,
                 extents.readout_stride)
 

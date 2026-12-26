@@ -14,7 +14,7 @@ from test_mosaic_toolkit import INTERPRETED, _warp_groups
 
 from dew.nn import programs
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import across, handoffs, mosaic, rings, swizzling
+from dew.nn.kernels.templates import handoffs, mosaic, rings, swizzling
 
 pytestmark = pytest.mark.kernel
 
@@ -173,28 +173,6 @@ def test_a_scheduler_hands_the_tiles_it_claims_to_its_roles():
     # The scheduler's ask and read of each claim's answer, beside its hand-offs' stores.
     _, scheduler = _counted(scheduled, "sm100", warpgroups=2, axis="wg").roles
     assert scheduler.fixed.shared_bytes >= 2 * 16
-
-
-def test_a_pairs_parts_total_on_both_of_its_ctas():
-    """`across.total_across_pair` lowers for a B200's CTA pair and is counted: the partner's part crosses to
-    the leader and the leader's total back, each the tile's bytes in the role that stores it (row 16566 C1:
-    a row wider than one CTA's shared memory reduced over a pair, each half then mapped by its total)."""
-    shape = (64, 128)
-
-    def body(out_gmem):
-        def scoped(out_smem, **scratch):
-            rank = jax.lax.axis_index("cluster").astype(jnp.float32)
-            part = plgpu.layout_cast(jnp.full(shape, 1.0, jnp.float32), plgpu.Layout.WGMMA) * (rank + 1.0)
-            cta = jax.lax.axis_index("cluster")
-            _stored(across.total_across_pair(part, scratch), out_smem, out_gmem.at[cta])
-
-        pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_totaling(shape))
-
-    totaled = _one_pair(body, jax.ShapeDtypeStruct((2, *shape), jnp.float32))
-    _lowers_alone(totaled, "sm100")
-    leader, partner = _counted(totaled, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
-    tile = 64 * 128 * 4
-    assert (leader.fixed.shared_bytes >= tile, partner.fixed.shared_bytes >= tile) == (True, True)
 
 
 def _peer_exchange(fault: str | None = None):

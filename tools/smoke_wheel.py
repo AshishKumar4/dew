@@ -110,16 +110,17 @@ print("served", ticket.result().host().tokens.tolist())
 assert any(Path(jax.config.jax_compilation_cache_dir).glob("dew-program-*")), "no served program was kept"
 # A real native Rime e-graph saturation + exact in-process HiGHS MILP solve inside the installed wheel.
 import rime as _rime
+from dew._rime import cost as _alg_cost, pricing as _alg_pricing, terms as _alg_terms
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost as _alg_cost, engine as _alg_engine, extract as _alg_extract
-from dew.algebra import setting as _alg_setting, terms as _alg_terms
+from dew.algebra import extract as _alg_extract
+from dew.nn.kernels import setting as _alg_setting
 _closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
     *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
 _region = _alg_terms.region(_closed)
 _target = _alg_setting.target("sm90")
 _leaves, _params = _alg_cost.region_payload(_region, _target)
 _builder = TypedJobBuilder()
-_alg_engine.emit_bundle(_builder, _region)
+_alg_pricing.emit_bundle(_builder, _region)
 _outcome = _rime.native_algebra_saturate_and_extract(
     *_builder.build(), _region.equations, _region.depth, ["identities"], _target, "fused",
     _leaves, _params, exact=True, exact_step_budget=0,

@@ -47,12 +47,14 @@ from jax.extend import core as jcore
 from dew import _cache, _keys
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
+from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, func_id, iter_subterms, rel_id
 from dew._rime.algebra_proofs import dtype_name_and_bytes
-from dew.algebra import cost, derive_moments, engine, extract, records, rules, stored, terms
+from dew._rime.terms import Term
+from dew.algebra import derive_moments, engine, extract, rules, stored
 from dew.algebra.forms import Refused, inlined
-from dew.algebra.terms import Term
 from dew.nn.kernels.targets import GpuTarget
+from dew.telemetry import derivations
 
 if TYPE_CHECKING:
     from rime._rime import NativeDerivationPlanDict
@@ -362,7 +364,7 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
         return read
     made = _derived_afresh(tile, admitted)
     if name is None:
-        records.record_stored("unstorable")
+        derivations.record_stored("unstorable")
         return made, None
     return made, stored.stored(name, made.region, *tile.traced, _encoded(made))
 
@@ -644,7 +646,7 @@ def _shape_of(tile: _Tile, parts: Hashable) -> _Shape | None:
     rule reads another's), the order of their values (a table built in it, `engine._products`, and what
     an extraction weighs one extent against another by), each reduction's length's power and whether it
     counts exactly, and each product's contracted length's power and whether it is at most 256
-    (`engine.reduced`, `engine.contracted`, the facts' own); every other value its own.
+    (`pricing.reduced`, `pricing.contracted`, the facts' own); every other value its own.
     Two regions of one key differ in their sizes alone, and a derivation states of each the same facts but
     for its extents (an extent of none or one its own in the key), each rule reading an extent only as one
     (equal to another, ordered, a summed one's power): forms derived at one compute the declaration at the
@@ -675,7 +677,7 @@ def _shape_of(tile: _Tile, parts: Hashable) -> _Shape | None:
     params = [(name, {field: (tuple(symbol(size) for size in value)
                               if field in SIZED_PARAMETERS and value is not None else value)
                       for field, value in values.items()}) for name, values in params]
-    coarse = [(engine.reduced(region, term), engine.contracted(region, term)) for term, _ in region.shapes]
+    coarse = [(pricing.reduced(region, term), pricing.contracted(region, term)) for term, _ in region.shapes]
     held = list(sizes)
     summed = _summed(region)
     outside = [(each.equation.primitive.name, each.equation.params) for each in region.opaque]
@@ -699,9 +701,10 @@ def _shape_of(tile: _Tile, parts: Hashable) -> _Shape | None:
 
 def _summed(region: terms.Region) -> set[int]:
     """The extents a reduction of `region` reduces along or a product of it contracts: the ones whose power a
-    fact a derivation states reads (a sum's or a contraction's length, `engine.reduced`, `engine.contracted`,
-    and `rules.log2_of` of a sum's or a contraction's axis, as a rule's new sum or product sums along one of
-    them), every other extent read by a rule only as itself (equal to another or not)."""
+    fact a derivation states reads (a sum's or a contraction's length, `pricing.reduced`,
+    `pricing.contracted`, and `rules.log2_of` of a sum's or a contraction's axis, as a rule's new sum or
+    product sums along one of them), every other extent read by a rule only as itself (equal to another or
+    not)."""
     found: set[int] = set()
     for term, _ in region.shapes:
         if (args := terms.args_of(term, Term.reduce)) is not None:
@@ -828,7 +831,7 @@ def _class_record(tile: _Tile, admitted: tuple[rules.Rules, ...], parts: Hashabl
     if there is tile:
         own.append(made)
     else:
-        records.record_rewrite(made.report)
+        derivations.record_rewrite(made.report)
     if record is not None:
         return record
     try:
@@ -977,7 +980,7 @@ def _register(
     moments: bool = True,
 ) -> None:
     """Emits all region and derivation walking facts into `builder` and ingests them into `session`."""
-    engine.emit_region(builder, region, include_summed=False)
+    pricing.emit_region(builder, region, include_summed=False)
     _emit_least_facts(builder, region)
     _emit_param_move_facts(builder, region)
     for index in range(len(region.params)):

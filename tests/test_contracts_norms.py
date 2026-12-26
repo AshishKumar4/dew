@@ -609,12 +609,12 @@ def test_a_protected_spans_statics_are_its_calls_whatever_the_caller_does_after(
     """A protected span's statics (`Protected.statics`) are its call's as traced: a list the caller mutates
     past the trace changes neither them nor their key; and a call whose statics no statement holds, or whose
     arrays sit in a tree (a pair), traces as before, its span declaring no statement a reader could not
-    rebuild the call from, the first counted where the algebra's records are read (`records.spans`)."""
+    rebuild the call from, the first counted where the algebra's records are read (`derivations.spans`)."""
     import threading
 
-    from dew.algebra import records
     from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import Realization, Statement, bind
+    from dew.telemetry import derivations
 
     class Unstated:
         """A value no statement holds: an instance of a class made inside this test."""
@@ -631,9 +631,9 @@ def test_a_protected_spans_statics_are_its_calls_whatever_the_caller_does_after(
     axes[0] = 0
     assert kind.statics == ((1, [1]), (2, None)) and kind.declared is not None
     for unheld in (Unstated(), threading.Lock()):
-        with records.scope():
+        with derivations.scope():
             (unstated,) = _protected_kinds(lambda x, unheld=unheld: bound(x, [1], unheld), x)
-            assert records.spans().get("undeclared", 0) >= 1
+            assert derivations.spans().get("undeclared", 0) >= 1
         assert unstated.declared is None and unstated.statics == ()
         np.testing.assert_array_equal(np.asarray(jax.jit(lambda x, unheld=unheld: bound(x, [1], unheld))(x)),
                                       np.asarray(jax.jit(lambda x: summed(x, [1], None))(x)))

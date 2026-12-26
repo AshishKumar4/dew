@@ -81,7 +81,10 @@ def a_decode_call_naming_cudnn_differentiates_under_deterministic_ops():
 
 
 def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(softcap):
-    """GPU cell (`test_gpu_attention_kernels.py`): grouped decode sink gradient & tangent hold Check 1."""
+    """GPU cell (`test_gpu_attention_kernels.py`): grouped decode sink gradient & tangent hold Check 1, an
+    fp32 call declaring IEEE fp32 products (`float32`) as its reference does: its launches' products and
+    their meaning's, whose derivative the sinks' is, at the highest (`attention_rime.decode`). At the
+    default a decode on the forward's tiles takes TF32's, which no fp32 reference holds."""
     with ahead_on_the_host(wherever=True):
         query, key, value, lengths = grouped_case(jnp.float32)
         sinks = jnp.asarray(SINKS, jnp.float32)
@@ -106,7 +109,7 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
                 jax.random.normal(streams[2], value.shape, jnp.float32),
                 jax.random.normal(streams[3], sinks.shape, jnp.float32) * 2.0)
 
-    assert_as_exact(jax.jit(derivatives("auto", "default")), jax.jit(derivatives("reference", "float32")),
+    assert_as_exact(jax.jit(derivatives("auto", "float32")), jax.jit(derivatives("reference", "float32")),
                     draw, f"the sinks' derivatives through the decode kernel, softcap {softcap}",
                     seeds=SINK_SEEDS)
 

@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, rime_routes
+from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES, rime_routes
 from jax.core import ShapedArray
 from kernel_compile import lowered_for
 from reference_error import assert_rows_near
@@ -416,6 +416,45 @@ def test_a_reads_meaning_forms_each_weight_rows_terms_once(path):
             values, at, operands["queries"], operands["starts"], operands["bias"], operands["known"])
     rowed = _token_rowed_products(jaxpr.jaxpr, int(np.prod(lead)))
     assert not rowed, rowed
+
+
+@RIME_LAUNCHES
+def test_a_gpus_read_states_its_route_xlas_arithmetic_with_why_rimes_launch_does_not_take_it():
+    """A read on a GPU (an H100's, its launch's meaning on this host) states its selector's route
+    (`mixed_sources.MIXED_SOURCES`): Rime's launch for a float32 read, and for a float64 one XLA's
+    arithmetic at its own width, the route preferring Rime's and stating why its launch does not take it
+    (row 20306: a read Rime's planner declined ran XLA's arithmetic with no route)."""
+    with jax.enable_x64(new_val=True):
+        for dtype, kernel in ((np.float32, "rime"), (np.float64, "xla")):
+            values, at, operands = _operands("anchored", dtype=dtype)
+            with rime_routes("sm90"), generation.routes() as found:
+                jax.make_jaxpr(lambda sources, at=at, operands=operands: mixed_sources.mixed_sources(
+                    sources, at, kind="anchored", norm_eps=1e-6, scaled=True, **operands))(values)
+            (route,) = [each for each in found if each.choice == generation.Choice.MIXED_SOURCES]
+            assert route.kernel == kernel and route.preferred == "rime", route
+            assert (None if route.refusal is None else route.refusal.code) == (
+                None if kernel == "rime" else "dtype"), route
+
+
+@RIME_LAUNCHES
+def test_reads_alike_ask_rimes_planner_of_their_launch_once():
+    """Two reads alike, each building its static facts anew (`mixed_sources._Read`), ask Rime's planner of
+    their launch once: its verdict is keyed by those facts' fields (`composites.verdict_key`), where keyed by
+    the object's identity every read missed the planner's verdicts, traced the launch again and held one more
+    verdict (row 20308)."""
+    from dew._rime.composites import common
+
+    values, at, operands = _operands("anchored")
+
+    def traced():
+        with rime_routes("sm90"):
+            jax.make_jaxpr(lambda sources: mixed_sources.mixed_sources(
+                sources, at, kind="anchored", norm_eps=1e-6, scaled=True, **operands))(values)
+
+    traced()
+    held = sum(map(len, common._VERDICTS.values()))
+    traced()
+    assert sum(map(len, common._VERDICTS.values())) == held, held
 
 
 @pytest.mark.parametrize("path", ["its launch interpreted", "a B300's model read"])

@@ -52,7 +52,6 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import records
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
@@ -65,6 +64,7 @@ from dew.nn.derivative_kinds import (
     marked_call_p,
     undeclared,
 )
+from dew.telemetry import derivations
 
 if TYPE_CHECKING:
     from dew.nn.kernels.tuning import Seen
@@ -525,7 +525,7 @@ class Statement:
                 return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
             except Unestablished as unstated:
                 _log.debug("a protected span keys by its identity alone: %s", str(unstated))
-                records.record_span("identified")
+                derivations.record_span("identified")
                 return object()
         return self
 
@@ -687,7 +687,7 @@ def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: boo
         held = copy.deepcopy(statics)
     except (Unestablished, TypeError, copy.Error) as unheld:
         _log.debug("a protected span's statics no statement holds: its statement left out: %s", str(unheld))
-        records.record_span("undeclared")
+        derivations.record_span("undeclared")
         return undeclared
     return dataclasses.replace(kind, statics=held)
 
@@ -1436,7 +1436,7 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
             # The pullbacks its outputs hold, which every call taking it holds alike (`_HELD_PULLBACKS`).
             _HELD_PULLBACKS.update(_pullbacks(returned["structure"]))
             return fresh["traced"]
-        records.record_span("unheld")
+        derivations.record_span("unheld")
         return None
 
     entry = _cache.holding(_SPANS.held, key, made, SPANS_HELD)
@@ -1459,7 +1459,8 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
     trace reads (`options.trace_context`: JAX's configuration, meshes, logical axes and environment,
     excluding facts such as the certifying device and launch refusals that `_cache.holding` rechecks
     individually) and NumPy's error policy,
-    which a host split reads; each pullback of JAX's the call holds by its program's identity
+    which a host split reads; the traced values a model's layers read from its own call by their types
+    (`_ambient_types`); each pullback of JAX's the call holds by its program's identity
     (`_pullbacks`); the places among `flat` of the leaves an engine states settled (`settled_places`), whose
     launches read them ahead of their waits. None for a function no statement holds (a value of the
     enclosing trace among its reads) or within a launch's trace, whose span is traced at every call."""
@@ -1482,14 +1483,29 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence,
         statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", str(unstated))
-        records.record_span("unkeyed")
+        derivations.record_span("unkeyed")
         return None
     # Whether a block around it collects what its trace selects or prices, never which collection: a held
     # trace collects again where taken (`_cache.collecting`), each weighing of a region a collection apart.
     with _cache.collecting_as_stated():
-        context = options.trace_context(facts_apart=True)
+        context = options.trace_context(facts_apart=True, ambient=False)
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat), context,
-            _cache.collectors_key(), tuple(sorted(np.geterr().items())), pullbacks, settled)
+            _cache.collectors_key(), tuple(sorted(np.geterr().items())), pullbacks, settled,
+            _ambient_types())
+
+
+def _ambient_types() -> Hashable:
+    """The traced values a model's layers read from its own call (`_cache.ambient`: a loop's later pass's
+    router weights, its message clock) as a marked span's key states them: each traced leaf by its type, any
+    other by itself (`dew._facts.stated`). A span whose trace reads such a leaf closes over the enclosing
+    trace's value and is held for no later call (`_holdable`), so the spans a key holds read none, and are
+    taken alike under any value of those types: every layer's span of a later pass the first's, where by the
+    value's identity each pass's spans were traced again."""
+    from dew import _facts
+
+    leaves, held = jax.tree.flatten(_cache.ambient())
+    return held, tuple(jax.typeof(leaf) if isinstance(leaf, Tracer) else _facts.stated(leaf)
+                       for leaf in leaves)
 
 
 def _pullbacks(*held) -> tuple[Callable, ...]:

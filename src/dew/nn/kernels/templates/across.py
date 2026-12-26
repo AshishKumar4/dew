@@ -1,6 +1,5 @@
-"""Values a launch's warpgroups or CTAs each hold a part of, joined across them: the consumer warpgroups'
-parts of one tile summed in their order and stored once (`summing`, `summed_across`), and a CTA pair's parts
-totalled on both (`total_across_pair`)."""
+"""Values a launch's warpgroups each hold a part of, joined across them: the consumer warpgroups' parts of one
+tile summed in their order and stored once (`summing`, `summed_across`)."""
 
 import dataclasses
 from collections.abc import Callable
@@ -11,8 +10,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments, utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
-
-from dew.nn.kernels.templates import rings
 
 
 def uniform(value) -> jax.Array:
@@ -108,59 +105,3 @@ def summed_across(value, scratch: dict, wg, consumers: int, store: Callable) -> 
             total = total + part(other)[...]
         plgpu.barrier_arrive(read.at[0])
         store(total)
-
-
-def _across_pair(value, scratch: dict, leader: Callable, partner: Callable):
-    """The pair's protocol (`total_across_pair`'s): once both CTAs are in the
-    scope (`entered`), the partner's part stored into the leader's `part` through distributed shared memory,
-    its bytes completing the leader's `landed`, which the leader waits on before it adds; then the leader's
-    continuation on the total (`leader(total)`), the partner's on nothing (`partner()`), each's value
-    returned in its CTA."""
-    def leading():
-        plgpu.barrier_wait(scratch['landed'].at[0])
-        return leader(value + scratch['part'][...])
-
-    def partnering():
-        plgpu.async_store_smem(value, scratch['part'], scratch['landed'].at[0], cluster_idx=jnp.int32(0),
-                               cluster_dim=rings.CLUSTER)
-        return partner()
-
-    plgpu.barrier_arrive(scratch['entered'])
-    plgpu.barrier_wait(scratch['entered'])
-    return jax.lax.cond(jax.lax.axis_index(rings.CLUSTER) == 0, leading, partnering)
-
-
-def pair_summing(shape: tuple[int, ...]) -> dict:
-    """A pair's part's allocations for `pl.run_scoped`, in each CTA of a pair alike: the fp32 buffer the
-    partner's part lands in (the leader's alone read), the barrier its bytes complete, and the cluster's
-    barrier both CTAs arrive at once in the scope."""
-    return {'part': plgpu.SMEM(shape, jnp.float32), 'landed': plgpu.Barrier(num_arrivals=1, num_barriers=1),
-            'entered': plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=1)}
-
-
-def pair_totaling(shape: tuple[int, ...]) -> dict:
-    """`total_across_pair`'s allocations for `pl.run_scoped`, in each CTA of a pair alike: `pair_summing`'s,
-    and the buffer the leader's total lands in in the partner, with the barrier its bytes complete."""
-    return {**pair_summing(shape), 'total': plgpu.SMEM(shape, jnp.float32),
-            'returned': plgpu.Barrier(num_arrivals=1, num_barriers=1)}
-
-
-def total_across_pair(value, scratch: dict) -> jax.Array:
-    """A tile's two fp32 parts, one in each CTA of a pair (`value`), added on the leader and the total
-    handed back to the partner through its distributed shared memory,
-    so both hold it: a row wider than one CTA's shared memory reduced over a pair (QuACK's cluster
-    reduction), each CTA then mapping its own half by the row's total. Its scratch (`pair_totaling`'s) serves
-    total after total: the partner stores its next part only once the leader's total for this one, sent after
-    the leader read this part, has landed, and the leader its next total only once that part has."""
-    def leader(total):
-        plgpu.async_store_smem(total, scratch['total'], scratch['returned'].at[0],
-                               cluster_idx=jnp.int32(1), cluster_dim=rings.CLUSTER)
-        return total
-
-    def partner():
-        plgpu.barrier_wait(scratch['returned'].at[0])
-        return scratch['total'][...]
-
-    return _across_pair(value, scratch, leader, partner)
-
-

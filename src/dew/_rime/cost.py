@@ -13,12 +13,10 @@ from typing import Protocol
 
 import jax.numpy as jnp
 
-from dew._rime import algebra as _rime_algebra, facts as kernel_cost, op_work as operation_work
+from dew._rime import algebra as _rime_algebra, facts as kernel_cost, op_work as operation_work, terms
 from dew._rime.algebra import LeafPricePayload, ParamPricePayload
 from dew._rime.facts import Fused, Work
-from dew.algebra import terms
-from dew.algebra.extract import Level
-from dew.algebra.terms import Region
+from dew._rime.terms import Region
 from dew.nn import programs
 from dew.nn.kernels.targets import GpuTarget
 
@@ -29,6 +27,16 @@ own): a vector lane's fp32, as `LANE_BYTES` keeps it."""
 LANE_BYTES = 4
 """The bytes a reduction's result element takes in what XLA's fusion keeps on chip: a vector lane's,
 32 bits, the width a TPU's vector unit reduces in."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Level:
+    """One level of a node's price (`Linear`): its `summed` pieces, each summed over the chosen nodes, its
+    `peak`, the most of which any chosen node holds counts, and what it `added` beside them, summed."""
+
+    summed: tuple[float, ...] = ()
+    peak: float = 0.0
+    added: float = 0.0
 
 
 def kept(elements: float, itemsize: float = LANE_BYTES) -> float:

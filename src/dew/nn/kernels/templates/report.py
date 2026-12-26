@@ -23,7 +23,6 @@ import numpy as np
 
 from dew import _cache, _facts, _records
 from dew._code import op_provenance, provenance_code
-from dew.algebra import records
 from dew.nn.kernels import generation, targets, verdict_store
 from dew.nn.kernels.templates import assemblers, compiling, lowering_workers, lowerings
 from dew.nn.kernels.templates.assembled import (
@@ -75,6 +74,7 @@ from dew.nn.kernels.templates.refusals import (
     traced,
     unblocked,
 )
+from dew.telemetry import derivations
 
 if TYPE_CHECKING:
     import tokamax
@@ -1031,7 +1031,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
             _kept_launch(*refusal)
         if replacement is None:
             break
-        records.commit(proposal)
+        derivations.commit(proposal)
         for refusal, kernel in [*refusals, *((refusal, (report.kernel, report.spilled_in))
                                              for refusal, report, _ in alone)]:
             _record(refusal, frozenset({kernel}))

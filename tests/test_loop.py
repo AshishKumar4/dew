@@ -1628,8 +1628,7 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
     lowering of a looped step's kernels was kept or reused (row 17007). So does one traced within a recipe
     map's stated row split (`projections.rows_split_over`), whichever axes split the rows: a kernel lowered
     under one split is the one kept for another (row 19647)."""
-    from dew import _records
-    from dew.nn.backbones.decoder_stages import LOOPED
+    from dew.nn.backbones.decoder_stages import walking_a_loop
     from dew.nn.backbones.spanned import recomputed_pass
     from dew.nn.kernels import options, projections
 
@@ -1652,7 +1651,7 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
     Pass().init(jax.random.key(0), jnp.ones((2, 4), jnp.float32))
     outside = options.price_context()
     assert outside is not None and priced and all(context == outside for context in priced), priced
-    with _records.scoped(LOOPED, value=True):
+    with walking_a_loop():
         assert options.price_context() is not None
 
 

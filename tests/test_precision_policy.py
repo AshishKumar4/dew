@@ -315,6 +315,26 @@ def test_a_recording_holds_the_matmul_precision_its_caller_read_past_a_block_set
     assert (read, held_here, held_at_the_blocks) == (["bfloat16", "highest"], True, False)
 
 
+def test_a_block_answering_as_its_caller_leaves_the_callers_answer_to_the_recordings_between():
+    """A block setting JAX's matmul precision (`_facts.at_matmul_precision`) keeps from the recordings around
+    it only the answers it changed: one inside another setting the same precision leaves its read to a
+    recording between the two, which holds on the outer block's precision, where every answer read inside
+    was dropped and the value held between them held on none; the outer block, which changed its caller's
+    (the suite's own precision is whatever its configuration sets, so the caller here sets one), keeps it
+    from the recording outside."""
+    from dew import _facts
+
+    with jax.default_matmul_precision("bfloat16"), _facts.recording() as outside:
+        with _facts.at_matmul_precision("highest"):
+            with _facts.recording() as between, _facts.at_matmul_precision("highest"):
+                _facts.matmul_precision()
+            held_between = _facts.still(between)
+        held_elsewhere = _facts.still(between)
+    found = (len(_facts.of(_facts.matmul_precision, between)), held_between, held_elsewhere)
+    assert found == (1, True, False), found
+    assert not _facts.of(_facts.matmul_precision, outside), dict(outside)
+
+
 def test_a_compensated_running_sum_holds_its_value_rounded_in_its_high_half():
     """Chained `compensated_add`s keep the pair renormalised: after -1 and 63 additions of -2^-25,
     each a quarter of a float32 step of the running sum and so lost from a plain one, the high half

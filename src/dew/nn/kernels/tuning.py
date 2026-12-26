@@ -2,12 +2,12 @@
 with (`dew.telemetry.benchmark.samples`).
 
 A launch is a `KernelOp`, tokamax's `Op` for one `pallas_call` on primal arrays, declaring its config
-dataclass, space (`_get_autotuning_configs`), heuristic (`_get_heuristics_config`) and the arguments whose
-leading axis counts tokens (`ROWS`), bucketed to a power of two in its key. The kernel's `custom_vjp`, shard
-placement and remat names stay around it; the op is never differentiated except where its call carries its
-derivative (`KernelOp.CARRIES_DERIVATIVE`). Tile choice changes a kernel's reduction order and its error is
-not monotone in tiles, warps or programs, so the space declares only proven configs: each kernel's GPU tests
-hold its float64 gate at every config (`pinned`, tests/tuned.py's `each_config`); one that fails is dropped.
+dataclass, space (`_get_autotuning_configs`) and heuristic (`_get_heuristics_config`). The kernel's
+`custom_vjp`, shard placement and remat names stay around it; the op is never differentiated except where its
+call carries its derivative (`KernelOp.CARRIES_DERIVATIVE`). Tile choice changes a kernel's reduction order
+and its error is not monotone in tiles, warps or programs, so the space declares only proven configs: each
+kernel's GPU tests hold its float64 gate at every config (`pinned`, tests/tuned.py's `each_config`); one that
+fails is dropped.
 
 Space, heuristic and measurement are read at the key's shapes (`KernelOp.keyed`), so a pick serves every
 shape its key covers and no other key. At trace time a launch takes its kernel's pinned config (`pinned`),
@@ -561,18 +561,17 @@ class KernelOp(tokamax.Op):
 
     A subclass declares `config_cls` (a frozen dataclass), `_fwd(..., config,
     return_residuals)` returning `(outputs, None)` and `_get_heuristics_config`,
-    states its tunable neighbours in `variants`, and names its token-counted
-    arguments in `ROWS`. `revision` is part of its stored picks' identity: a kernel whose
-    speed changes raises it, and picks measured for the old revision stop
-    matching. A kernel whose inputs must hold more than random values to run
-    (group sizes, indices) overrides `operands`. A template names in `HOOKS`
+    and states its tunable neighbours in `variants`. `revision` is part of its
+    stored picks' identity: a kernel whose speed changes raises it, and picks
+    measured for the old revision stop matching. A kernel whose inputs must
+    hold more than random values to run (group sizes, indices) overrides
+    `operands`. A template names in `HOOKS`
     its fields and arguments that hold the plain functions it traces in (a
     score or epilogue hook, closures as often as not), and keys its picks on
     what each computes (`traced`, through `program`), never on the function
     object, so every launch's picks store and read back alike.
     """
 
-    ROWS: ClassVar[tuple[str, ...]] = ()
     HOOKS: ClassVar[tuple[str, ...]] = ()
     calibration_family: ClassVar[str | None] = None
     TILE_HOOK: ClassVar[str | None] = None
@@ -911,14 +910,9 @@ class KernelOp(tokamax.Op):
 
     def keyed(self, ba: tokamax.BoundArguments) -> tokamax.BoundArguments:
         """`ba` as its key reads it, where its space, heuristic and measurement are read: its arrays
-        as their shapes and dtypes, the token-counted ones at their key's shapes (so a pick holds for
-        every shape a key covers), the op as its picks name it (`_identity`). A launch's GPU model is
+        as their shapes and dtypes, the op as its picks name it (`_identity`). A launch's GPU model is
         then read from the context, never from a traced array: asking one for its devices raises an error."""
-        def shaped(name: str, value):
-            if name in self.ROWS and value is not None:
-                return rows_bucketed(value)
-            return shapes(value)
-        return tokamax.BoundArguments(_identity(self), {name: shaped(name, value)
+        return tokamax.BoundArguments(_identity(self), {name: shapes(value)
                                                         for name, value in ba.arguments.items()})
 
     def get_autotuning_cache(self, device_kind: str | None = None) -> _Picks:
@@ -943,8 +937,7 @@ class KernelOp(tokamax.Op):
             return jax.tree.map(lambda leaf, abstract: Stated.of(leaf) if isinstance(leaf, np.ndarray)
                                 else abstract, given[name], spec)
 
-        return type(key)({name: rows_bucketed(spec) if name in self.ROWS and spec is not None
-                          else self.identified(name, spec) if name in self.HOOKS else stated(name, spec)
+        return type(key)({name: self.identified(name, spec) if name in self.HOOKS else stated(name, spec)
                           for name, spec in key.items()})
 
     def padded(self, ba: tokamax.BoundArguments, config) -> float | None:
@@ -1412,17 +1405,6 @@ def _pick(op: KernelOp, keyed: tokamax.BoundArguments, admission: tuning_evidenc
         if matches:
             return Timings({config: timing})
     return None
-
-
-def bucketed(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
-    """`spec` with its leading (token) axis at the next power of two."""
-    return jax.ShapeDtypeStruct((1 << max(spec.shape[0] - 1, 0).bit_length(), *spec.shape[1:]), spec.dtype)
-
-
-def rows_bucketed(value):
-    """A token-counted argument as a launch's key reads it (`KernelOp.keyed`, its cache key): its shape at
-    its key's rows (`bucketed`), each array's alike in a tuple of them (a hook's side operands)."""
-    return jax.tree.map(lambda leaf: bucketed(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)), value)
 
 
 Launch = tuple[KernelOp, tokamax.BoundArguments]

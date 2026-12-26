@@ -18,8 +18,9 @@ from jax import lax
 from reference_error import assert_as_exact
 from sympy.core.sympify import sympify
 
+from dew._rime import pricing, terms
 from dew._rime.algebra import Term, TypedJobBuilder, func_id, rel_id
-from dew.algebra import engine, rules, terms
+from dew.algebra import rules
 
 _TERM_METHOD = {op: name for name, op in Term._CONSTRUCTOR_OPS.items()}
 
@@ -95,10 +96,10 @@ def _broadcast(x, params):
 
 
 def _summed(name: str, params, left, right, *side):
-    """A product's sums' plan (`engine.sums_plan`) as the summed set reads it (`rules._summed`), of its
+    """A product's sums' plan (`pricing.sums_plan`) as the summed set reads it (`rules._summed`), of its
     parameters and its operands' shapes: the plan's extent, its contracted axes, its sum's and each operand's
     broadcast's and transpose's parameters; whether its operands broadcast as they lie."""
-    plan = engine.sums_plan(params["dimension_numbers"], tuple(left), tuple(right))
+    plan = pricing.sums_plan(params["dimension_numbers"], tuple(left), tuple(right))
     if name == "summed_direct":
         return plan.laid is None
     found = {"summed_extent": plan.extent, "summed_axes": plan.axes, "summed_sum": {"axes": plan.axes}}
@@ -665,7 +666,7 @@ def _dtypes(dtype):
             if terms.key(term) in region.literal_keys or terms.args_of(term, terms.Term.leaf) is not None:
                 builder.emit_set("dtype", (term,), np.dtype(region.dtypes[terms.key(term)]).name)
         for i, (primitive, params) in enumerate(region.params):
-            if (fact := engine.dtype_parameter(region, i, primitive, params)) is not None:
+            if (fact := pricing.dtype_parameter(region, i, primitive, params)) is not None:
                 kind, args, rhs = fact
                 if kind == "rel":
                     builder.emit_relation(str(args[0]), *args[1:])
@@ -847,14 +848,21 @@ def test_each_rule_holds_at_its_admitted_shapes(name):
         _check_rule(name, index, rule)
 
 
-def test_a_timing_arm_leaves_out_a_registered_rule_set_by_name_and_refuses_any_other_name():
+@pytest.mark.parametrize("taken", ["registered", "undifferentiated extrema", "carried"])
+def test_a_timing_arm_leaves_out_a_default_rule_set_by_name_and_refuses_any_other_name(taken):
     """A timing arm leaving a rule set out (`rules.leaving_out`, `tools/timing_cases._algebra_arm`'s
-    "without <set>") admits every set but it, and refuses a name no set is registered under, which left out
-    would leave every set in and time the arm as "every"."""
-    name = next(iter(rules.RULES))
+    "without <set>") admits every set but it, a registered set's, the undifferentiated extrema's or the
+    carried split's alike (`rules.leavable`); it refuses a name no set is registered under, which left out
+    would leave every set in and time the arm as "every", and a development set's, which no derivation
+    takes unless an arm adds it ("with <set>")."""
+    every = (*rules.RULES.values(), rules.UNDIFFERENTIATED, rules.CARRIED)
+    name = (next(group.name for group in rules.RULES.values() if not group.dev) if taken == "registered"
+            else taken)
     with rules.leaving_out(name):
-        admitted = {group.name for group in rules.RULES.values() if rules.admits(group)}
-    assert admitted == set(rules.RULES) - {name}, admitted
-    with pytest.raises(ValueError), rules.leaving_out(f"{name} misspelled"):
-        pass
+        admitted = {group.name for group in every if rules.admits(group)}
+    assert admitted == {group.name for group in every} - {name}, admitted
+    development = next(group.name for group in rules.RULES.values() if group.dev)
+    for refused in (f"{name} misspelled", development):
+        with pytest.raises(ValueError), rules.leaving_out(refused):
+            pass
 

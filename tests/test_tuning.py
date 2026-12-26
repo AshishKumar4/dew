@@ -4,20 +4,318 @@ process has to itself."""
 
 import contextlib
 import dataclasses
+import functools
+import gc
 import json
 import os
 import threading
+import time
+import weakref
+from collections.abc import Hashable
 from types import MappingProxyType
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
 import pytest
+import tokamax
+from lane_environment import DETERMINISTIC_OPS
 from generation_support import lowers
+from process_support import READ_ONLY, fresh, keeping_picks
 
 from dew.nn import sharding
-from dew.nn.kernels import generation, tuning, tuning_run, verdict_store
+from dew.nn.kernels import generation, mamba_ssd, pick_store, tuning, tuning_run, verdict_store
 from dew.nn.kernels.templates import assembled, refusals
 from dew.telemetry.benchmark import CuptiHeld
+
+CHUNK = 64
+"""The scan's chunk (`mamba_ssd.ssd_scan`'s, a power of two of at least 16)."""
+
+
+def scan(x, dt, a, b, c, d, h0):
+    """Mamba-2's chunked SSD scan on its ported Pallas launches (`mamba_ssd.ssd_scan`), interpreted where no
+    CUDA GPU is targeted, as the recurrence's dispatch calls it: its output and final state."""
+    return mamba_ssd.ssd_scan(x, dt, a, b, c, d, h0, None, CHUNK, not generation.cuda_at_least(8, 0),
+                              generation.exact_sums())
+
+
+def loss(x, dt, a, b, c, d, h0):
+    y, final = scan(x, dt, a, b, c, d, h0)
+    return jnp.sum(y) + jnp.sum(final)
+
+
+def step():
+    """A step's gradient of the scan: its forward's launches and its reverse's."""
+    return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6)))
+
+
+def _shapes(rows: int, heads: int = 2, width: int = 16, state: int = 16):
+    """A row of `rows` tokens: bf16 activations `x` `[1, rows, heads, width]` and `B`, `C` `[1, rows, 1,
+    state]` (whose chunk state and product launches each time a measured pick beside their derived config,
+    `mamba_ssd.MEASURED`), fp32 steps `[1, rows, heads]`, `A`, `D` `[heads]` and the initial state."""
+    bf16, fp32 = jnp.bfloat16, jnp.float32
+    return tuple(jax.ShapeDtypeStruct(shape, dtype) for shape, dtype in (
+        ((1, rows, heads, width), bf16), ((1, rows, heads), fp32), ((heads,), fp32),
+        ((1, rows, 1, state), bf16), ((1, rows, 1, state), bf16), ((heads,), fp32),
+        ((1, heads, width, state), fp32)))
+
+
+def operands(rows: int):
+    """Values at `_shapes(rows)`: a worker runs the step on them."""
+    keys = jax.random.split(jax.random.key(0), 7)
+    return tuple(jax.random.normal(key, spec.shape, jnp.float32).astype(spec.dtype)
+                 for key, spec in zip(keys, _shapes(rows), strict=True))
+
+
+def traced(rows: int) -> list[tuning.Observed]:
+    """The launches the step at `rows` tokens makes as it traces, each as the tuner records it
+    (`tuning.seen`)."""
+    with tuning.seen() as found:
+        jax.make_jaxpr(step())(*_shapes(rows))
+    return list(found)
+
+
+def taken(rows: int) -> dict[str, list]:
+    """The config each launch of the step at `rows` tokens takes as it traces, by its op's name, each as its
+    fields."""
+    return {type(each.op).__name__: list(dataclasses.astuple(each.config)) for each in traced(rows)}
+
+
+def picked(launch: tuning.Observed) -> Hashable:
+    """A config of `launch`'s space that is not the one it takes, the first in one order on every run."""
+    return next(config for config in sorted(launch.keyed.autotuning_configs, key=repr)
+                if config != launch.config)
+
+
+def stored_here(text: str) -> str:
+    """The picks `text` (a store's JSON) written where this process reads its device's (`kernel_picks_path`,
+    beside its compilation cache): the path."""
+    from dew import _cache
+    from dew._files import write_atomically
+
+    path = _cache.kernel_picks_path(json.loads(text)["device_kind"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomically(path, text)
+    return path
+
+
+READ = """
+import json, sys
+from test_tuning import taken, _shapes, step, stored_here
+from dew.nn.kernels import tuning, tuning_run
+# The picks argv[1] holds stored first, where given, and the path they are stored at.
+path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
+with tuning.reading():
+    found = taken(64)
+    # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
+    with tuning.seen() as traced:
+        step().lower(*_shapes(64))
+    reach = tuning_run.Reach(tuple(traced), ())
+    settled = bool(traced) and not tuning_run._settle(reach, measurer=None)
+print(json.dumps([found, settled, path]))
+"""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Other:
+    """A config of no launch's type."""
+
+    rows: int
+
+
+def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
+    """A Mamba-2 scan step's launches are recorded as it traces (`tuning.seen`), each keyed at its operands'
+    shapes. Each takes its heuristic; refused there, the next config its relief steps to, and refused at each,
+    its last, kept; a pinned config of its type (another type raises, naming why); and in a fresh process
+    reading picks (`tuning.reading`) its device's stored pick, beside another checkout's kernel, every launch
+    then settled. Nothing measures on a CPU or beside other work; under deterministic ops a process reads
+    none and launches its heuristics."""
+    found, again = traced(64), traced(64)
+    assert found and [each.keyed.autotuning_cache_key for each in found] == [
+        each.keyed.autotuning_cache_key for each in again]
+    with refusals.scope():
+        for launch in found:
+            op, ba = launch.op, launch.arguments
+            assert isinstance(op, tuning.Relieved), op
+            first = op.remaining(ba)
+            walk = op.relief(ba, first)
+            refusals.refuse_launch(op, ba, first, {"kernel"})
+            assert op.remaining(ba) == walk[min(1, len(walk) - 1)], op
+            for config in walk:
+                refusals.refuse_launch(op, ba, config, {"kernel"})
+            assert op.remaining(ba) == walk[-1] and op.keeps(ba, walk[-1]), op
+            assert len(walk) == 1 or not op.keeps(ba, first), op
+    heuristics = taken(64)
+    # A pinned config of the launch's type wins, its others' launches their own; one of another type raises.
+    spaced = next(launch for launch in found if len(launch.keyed.autotuning_configs) > 1)
+    kind, pin = type(spaced.op), picked(spaced)
+    with tuning.pinned({kind: pin}):
+        pinned = taken(64)
+    assert pinned == {**heuristics, kind.__name__: list(dataclasses.astuple(pin))}, pinned
+    with tuning.pinned({kind: _Other(1)}), pytest.raises(tuning.Unpinnable) as refused:
+        taken(64)
+    assert (refused.value.kernel, refused.value.config) == (kind.__name__, _Other(1))
+    # The picks a GPU measured, stored for this device, as a fresh process finds them: each spaced launch's
+    # other config, each other launch its heuristic.
+    timing = tokamax.BenchmarkData(compile_time_ms=1.0, lower_time_ms=1.0, evaluation_times_ms=(1.0,),
+                                   metadata={})
+    chosen = {type(launch.op): picked(launch) if len(launch.keyed.autotuning_configs) > 1 else launch.config
+              for launch in found}
+    picks = pick_store.dumps_picks(jax.devices()[0].device_kind, tuple(
+        (launch.keyed, tuning.Timings({chosen[type(launch.op)]: timing})) for launch in found))
+    flags = f"{keeping_picks()} {READ_ONLY}".strip()
+    stored, tuned, path = fresh(READ, with_foreign(picks), cache_dir=tmp_path / "cache", flags=flags)
+    assert path.startswith(str(tmp_path / "cache" / "autotune" / "jaxlib-")) and path.endswith(".json")
+    assert stored == {kind.__name__: list(dataclasses.astuple(config)) for kind, config in chosen.items()}
+    assert stored != heuristics and tuned is True
+    assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
+    repeatable, _, _ = fresh(READ, cache_dir=tmp_path / "cache", flags=f"{flags} {DETERMINISTIC_OPS}")
+    assert repeatable == heuristics
+
+
+def with_foreign(text: str) -> str:
+    """Also offer an unknown kernel and one missing an operand from its current signature."""
+    stored = json.loads(text)
+    entry = stored["data"][0]
+    arguments = entry["arguments"].copy()
+    del arguments[next(iter(arguments))]
+    unknown = {**entry["op"], "dataclass": "dew.nn.kernels.another_branch:Kernel"}
+    stored["data"].extend(({**entry, "arguments": arguments}, {**entry, "op": unknown}))
+    return json.dumps(stored)
+
+
+def test_a_step_settles_each_distinct_launch_once():
+    """A second scan with the same signatures adds calls without adding tuning work: a held span's replay
+    reports its first launch to each scan's tuner, and a launch refused at its config takes another."""
+    def scans(*args):
+        return loss(*args) + loss(2 * args[0], *args[1:])
+
+    def observed(function):
+        with generation.assumed("sm80"), tuning.seen() as calls:
+            jax.make_jaxpr(jax.grad(function, argnums=(0, 1, 2, 3, 4, 5, 6)))(*_shapes(64))
+        return calls
+
+    def signatures(calls):
+        return [(type(call.op), call.keyed.autotuning_cache_key) for call in calls]
+
+    with refusals.scope(), generation.assumed("sm80"):
+        one = observed(loss)
+        # A launch a refusal steps to another config (`Relieved.relief`), and each launch of its kind.
+        kind = next(type(call.op) for call in one if isinstance(call.op, tuning.Relieved)
+                    and len(call.op.relief(call.arguments, call.config)) > 1)
+
+        def states(calls):
+            return [call for call in calls if type(call.op) is kind]
+
+        firsts = states(one)
+        refusals.refuse([("unrelated", 1, {"another"})])
+        two = observed(scans)
+        # Replaying a held span reports its original keyed launch to each scan's tuner.
+        both = states(two)
+        assert firsts and len(both) == 2 * len(firsts)
+        assert {id(each.keyed) for each in both} == {id(first.keyed) for first in firsts}
+        first = firsts[0]
+        refusals.refuse_launch(first.op, first.arguments, first.config, {"kernel"})
+        assert states(observed(loss))[0].config != first.config
+    expected = set(signatures(one))
+    assert expected and len(two) > len(one)
+    for calls in (one, two):
+        reached = tuning_run.Reach(tuple(calls), ())
+        choices = signatures(reached.launches)
+        assert len(choices) == len(expected) and set(choices) == expected
+        _, groups = tuning_run._agreed_reach(reached)
+        assert signatures(group[0] for group in groups) == choices
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_only_competing_compiles_need_the_host_slot_count(capacity):
+    """A compile takes a slot of the process's (`CompileSlots`), whose count is read once a second wants
+    one: work a server runs behind its steps (`engine.compiled_behind`) where one is free beside the slot
+    held, and where none is after every compile a step waits on, in whatever order they came. One a step
+    waits on waits for no work behind it, nor does work behind it that a step comes to wait on, whole or for
+    one program it compiles (`compiling.reserved`)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dew.inference.engine import compiled_behind
+    from dew.nn.kernels.templates import compiling
+
+    asked = threading.Event()
+    def slots():
+        asked.set()
+        return capacity
+
+    gate = compiling.CompileSlots(slots)
+    with gate.held():
+        assert not asked.is_set()
+    with compiling.behind(compiling.Behind()), gate.held():
+        assert not asked.is_set()
+    order = []
+
+    def compiles(name: str) -> None:
+        with gate.held():
+            order.append(name)
+
+    def begun(work):
+        return compiled_behind(contextlib.nullcontext, work, name="compiles-behind")
+
+    with ThreadPoolExecutor(4) as pool:
+        with gate.held():
+            # Their threads joined, no outcome waited on, so each stays behind.
+            threads = []
+            for turn in range(1, 5):
+                threads.append(begun(functools.partial(compiles, "behind"))[0])
+                assert asked.wait(10)
+                if capacity == 2:
+                    threads[-1].join(10)
+                    continue
+                pool.submit(compiles, "a step's")
+                while gate._waiting < turn:
+                    time.sleep(1e-3)
+        for thread in threads:
+            thread.join(10)
+    assert order == (["behind"] * 4 if capacity == 2 else ["a step's"] * 4 + ["behind"] * 4)
+    running, stepped = threading.Semaphore(0), threading.Event()
+
+    def held() -> bool:
+        with gate.held():
+            running.release()
+            return stepped.wait(10)
+
+    each_behind = [begun(held)[1] for _ in range(capacity)]
+    assert all(running.acquire(timeout=10) for _ in each_behind)
+    with gate.held():
+        order.clear()
+    begun(functools.partial(compiles, "waited on"))[1].result(timeout=10)
+    left: list[compiling.Behind[None]] = []
+
+    def part() -> None:
+        left.append(compiling.reserved())
+        compiles("a part waited on")
+        left[0].set_result(None)
+
+    whole = weakref.ref(begun(part)[1])
+    while not left:
+        time.sleep(1e-3)
+    left[0].result(timeout=10)
+    assert order == ["waited on", "a part waited on"]
+    # A program holds its compile for the process, and not with it what the work that began it left.
+    until = time.monotonic() + 10
+    while whole() is not None and time.monotonic() < until:
+        gc.collect()
+        time.sleep(1e-3)
+    assert whole() is None
+    stepped.set()
+    assert all(each.result(timeout=10) for each in each_behind)
+
+
+def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
+    """A launch recorded as it traces within an inner trace of the record's block (`tuning.seen`, as a marked
+    span's jit traces within its caller's record) holds its operands' shapes:
+    the record held the inner trace's tracers past that trace's end, which `jax.checking_leaks` reports, so
+    no kernel-cache leak witness ran within a session's record."""
+    with generation.assumed("sm90"), tuning.seen() as launches, jax.checking_leaks():
+        jax.eval_shape(jax.jit(scan), *_shapes(64))
+    assert launches, "no launch recorded: the premise fails"
 
 
 def test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals():
@@ -202,6 +500,116 @@ def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
         before = records()
         verdict_store.store_verdict("sm90", "launch key", _certified(0))
         assert records() == before and verdict_store.stored_verdict("sm90", "launch key") == _certified(64)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Blocks:
+    """`_Facted`'s config: the rows a program takes and its warps."""
+
+    rows: int
+    warps: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _Facted(tuning.KernelOp):
+    """A launch whose space and pins are read at the GPU in effect: on 76 multiprocessors its space lacks a
+    config (`UNSPACED`), refuses another as a pin (`REFUSED`) and derives another, each GPU it was read at
+    recorded (`asked`). A sweep's choices of it are the tuner's alone: it launches no kernel."""
+
+    config_cls: ClassVar[type] = _Blocks
+    REFUSED: ClassVar = None
+    UNSPACED: ClassVar = None
+    asked: ClassVar[list] = []
+
+    def _fwd(self, x, *, config, return_residuals=False):
+        del config, return_residuals
+        return x, None
+
+    def _get_heuristics_config(self, ba):
+        return _Blocks(4 if generation.gpu_target().multiprocessors == 76 else 8, 4)
+
+    def _get_autotuning_configs(self, ba):
+        target = generation.gpu_target()
+        _Facted.asked.append(target.multiprocessors)
+        lacking = {_Facted.UNSPACED} if target.multiprocessors == 76 else set()
+        return {_Blocks(rows, warps) for rows in (1, 2, 4, 8, 16) for warps in (1, 2, 4, 8)} - lacking
+
+    def pinnable(self, ba, config):
+        target = generation.gpu_target()
+        _Facted.asked.append(target.multiprocessors)
+        refused = config == _Facted.REFUSED and target.multiprocessors == 76
+        return not refused and super().pinnable(ba, config)
+
+
+def _facted_calls(*placements: tuning.Placement) -> list[tuning.Observed]:
+    """One call of `_Facted` at each of `placements`: its keyed arguments its key's, its own the call's."""
+    op = _Facted()
+    arguments = op.bind(jax.ShapeDtypeStruct((16, 64), jnp.float32))
+    keyed = op.keyed(arguments)
+    # Two of the configs an RTX 4080's catalog placement spaces, neither placement's heuristic (which every
+    # space holds, tokamax's `autotuning_configs`), restricted at 76 multiprocessors.
+    _Facted.REFUSED = _Facted.UNSPACED = None
+    spaces, heuristics = [], set()
+    for placed in _rtx_4080_placements():
+        with tuning_run._placed_in(placed):
+            probe = tokamax.BoundArguments(op, keyed.arguments)
+            spaces.append(probe.autotuning_configs)
+            heuristics.add(probe.heuristics_config)
+    _Facted.REFUSED, _Facted.UNSPACED = sorted(spaces[0] - heuristics, key=repr)[:2]
+    return [tuning.Observed(op, keyed, None, arguments, None, placed) for placed in placements]
+
+
+def test_a_sweep_whose_ranked_picks_are_refused_measures_the_next_ranked_configs():
+    """A sweep (`_swept`) wanting two configs of a launch whose first-ranked its call refuses at its placement
+    (`_Facted`'s pin at 76 multiprocessors, certification's `_timeable_at`) and whose next its measurement
+    refuses: it compiles and measures the next ones in rank order until it holds two, so a refused shortlist
+    and derived config never leave it measuring nothing while a viable config remains (row 17604)."""
+    catalog, own = _rtx_4080_placements()
+    _, call = _facted_calls(catalog, own)
+    viable = tuning_run._space(call.op, call.keyed, [call])
+    assert _Facted.REFUSED not in viable and len(viable) >= 3
+    compiled, measured = [], []
+
+    def measure(candidates):
+        compiled.append(list(candidates))
+        kept = [config for config in candidates if config != viable[0]]
+        measured.extend(kept)
+        return len(kept)
+
+    tuning_run._swept(call.op, call.keyed, [call], lambda config: config, [_Facted.REFUSED, *viable], 2,
+                      measure)
+    assert compiled == [[viable[0]], viable[1:3]] and measured == viable[1:3], compiled
+
+
+def test_a_held_profiler_stops_a_sweep_keeping_what_it_read():
+    """A sweep (`_swept`) measuring through `_measured`'s batch measurement (`_measuring`) whose first batch
+    reads one of its two configs (the other refused as it runs) and whose second session finds a profile
+    capture holding CUPTI (`CuptiHeld`): the sweep stops there, its error the held batch's config's, the
+    config read before it kept, and no config past it compiled (row 17604)."""
+    catalog, own = _rtx_4080_placements()
+    _, call = _facted_calls(catalog, own)
+    viable = tuning_run._space(call.op, call.keyed, [call])
+    assert len(viable) >= 4
+    read, timings, compiled, sessions = {}, {}, [], iter([False, True])
+
+    @contextlib.contextmanager
+    def timing():
+        if next(sessions):
+            raise CuptiHeld("a profile capture holds CUPTI")
+        yield "a session"
+
+    def timed_on(timer, candidates):
+        read[viable[0]] = timer
+
+    def compiling(config):
+        compiled.append(config)
+        return config
+
+    measure = tuning_run._measuring(read, timings, timed_on, timing)
+    with pytest.raises(CuptiHeld):
+        tuning_run._swept(call.op, call.keyed, [call], compiling, viable, 2, measure)
+    assert sorted(compiled, key=viable.index) == viable[:3], compiled
+    assert read == {viable[0]: "a session"} and isinstance(timings[viable[2]], CuptiHeld), timings
 
 
 def test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alone():
@@ -741,5 +1149,29 @@ def test_the_oracles_switch_is_read_and_its_processes_are_stopped(nvgpu_home, mo
         shutil.rmtree(started_dirs[-1], ignore_errors=True)
 
 
+def test_a_thread_reads_the_picks_its_own_stream_settled():
+    """A launch lowered over a pool takes the pick its thread's stream of agreements settled (`settled_only`)
+    and none another stream did, which its peers may not have reached."""
+    from dew._coordination import agreeing_apart
 
+    with generation.assumed("sm80"), tuning.reading(), tuning.seen() as found:
+        jax.make_jaxpr(step())(*_shapes(64))
+        observed, pick = next((observed, held) for observed in found
+                              for config in observed.keyed.autotuning_configs
+                              if (held := tuning_run._usable(tuning.Timings({config: tokamax.BenchmarkData(
+                                  compile_time_ms=0.0, lower_time_ms=0.0, metadata={},
+                                  evaluation_times_ms=(1.0,))}), [observed])) is not None)
 
+        def taken():
+            with tuning.settled_only():
+                return tuning_run._effective(observed)
+
+        identity, key = tuning_run._launch_key(observed.keyed)
+        settled = tuning.settled_picks(identity, tuning_run._mesh_kind(observed.placed), "beside")
+        settled[key] = pick
+        try:
+            with agreeing_apart("beside"):
+                beside = taken()
+            assert (taken(), beside) == (None, next(iter(pick)))
+        finally:
+            settled.clear()

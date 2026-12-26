@@ -10,10 +10,11 @@ import pytest
 from algebra_support import shaped, walked
 from reference_error import assert_as_exact, assert_within_roundings
 
-from dew.algebra import SATURATION, derive, records, walks
+from dew.algebra import SATURATION, derive, walks
 from dew.algebra.forms import Derived
 from dew.nn import precision
 from dew.nn.kernels.templates import refusals
+from dew.telemetry import derivations
 
 QUERIES, KEYS, WIDTH, TILE = 16, 96, 32, 32
 
@@ -124,7 +125,7 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
     q, k, v = draw(0)
     with refusals.scope():
         jax.make_jaxpr(walked_whole(derived))(q, k, v)
-        fired = [made.fired for made in records.rewrites()]
+        fired = [made.fired for made in derivations.rewrites()]
     assert any(counts.get("linear", 0) > 0 for counts in fired), fired
     assert_as_exact(jax.jit(walked_whole(derived)), jax.jit(whole(row_scaled_attention)), draw,
                     "row-scaled contraction rewritten", seeds=8)
@@ -307,53 +308,6 @@ def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
     np.testing.assert_array_equal(found, expected)
 
 
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-def test_masked_moments_ignore_empty_tiles_and_merge_their_neighbors(mode):
-    from dew.algebra import moments
-
-    # Dyadic means and variances. Empty tiles contain only inactive observations.
-    rows = jnp.asarray([[1., 3., -9., 11., 5., 7.], [2., 4., 6., 8., 10., 12.]], jnp.float32)
-    mask = jnp.asarray([[True, True, False, False, True, True], [False] * 6])
-    mean, variance = moments.chunked_moments(rows, mask, tile=2, mode=mode)
-    np.testing.assert_array_equal(mean, [4., 0.])
-    np.testing.assert_array_equal(variance, [5., 0.])
-
-
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-def test_a_zero_mass_tiles_observations_keep_their_one_sided_weight_derivatives(mode):
-    """A tile of no weight adds nothing, and its finite observations keep the weight derivatives the written
-    law gives them at every order: `x = [2, 2, 3, 3]` under `w = [1, 0, v, 0]` in tiles of two has the
-    variance `v / (1 + v)^2`, its derivatives at `v = 0` one and minus four."""
-    from dew.algebra import moments
-
-    x = jnp.asarray([[2., 2., 3., 3.]], jnp.float32)
-    w = jnp.asarray([[1., 0., 0., 0.]], jnp.float32)
-
-    def variance(w):
-        return moments.chunked_moments(x, w, tile=2, mode=mode)[1].sum()
-
-    np.testing.assert_array_equal(np.asarray(jax.grad(variance)(w)), [[0., 0., 1., 1.]])
-    second = jax.grad(jax.grad(lambda v: variance(w.at[0, 2].set(v))))(jnp.float32(0))
-    assert_within_roundings(np.asarray(second), np.asarray(-4.0), roundings=8, dtype=np.float32)
-
-
-@pytest.mark.parametrize("mode", ["walk", "merge"])
-def test_a_masked_nan_reaches_no_moments_gradient(mode):
-    """A NaN under a false mask reaches no gradient of the masked moments: each live observation's is the
-    written law's, the masked one's zero."""
-    from dew.algebra import moments
-
-    rows = jnp.asarray([[1., np.nan, 3., 5., 7., np.nan]], jnp.float32)
-    mask = jnp.asarray([[True, False, True, True, True, False]])
-
-    def total(walk):
-        return lambda rows: sum(jnp.sum(each) for each in walk(rows))
-
-    found = jax.grad(total(lambda r: moments.chunked_moments(r, mask, tile=2, mode=mode)))(rows)
-    expected = jax.grad(total(lambda r: moments.masked_moments(r, mask)))(rows)
-    assert_within_roundings(np.asarray(found), np.asarray(expected), roundings=8, dtype=np.float32)
-
-
 def test_a_walk_reducing_different_ranks_along_the_same_axis():
     """The time axis survives the feature reduction on the higher-rank input."""
     def project(x, y):
@@ -375,7 +329,7 @@ def test_a_quotient_divides_at_the_divisions_own_shape():
     """A quotient under a numerator of no row axis divides at the division's own shape, bit for bit."""
     from jax.extend import core as jcore
 
-    from dew.algebra import terms
+    from dew._rime import terms
 
     def reciprocal(total):
         return 1.0 / jnp.broadcast_to(total[:, None], (4, 3))
@@ -410,9 +364,9 @@ def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(t
         tile = {"values": jnp.asarray(np.random.default_rng(seed).standard_normal((4, 3)), jnp.float32)}
         with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=checked, oracle=oracle)):
             forms = exact or walks.derive(declaration, accurate=False, saturation=SATURATION)
-            before = dict(records.stored())
+            before = dict(derivations.stored())
             state = forms.step(forms.init(shaped(tile)), tile)
-            after = records.stored()
+            after = derivations.stored()
         events = {key for key in after if after[key] > before.get(key, 0)}
         return state, events
 

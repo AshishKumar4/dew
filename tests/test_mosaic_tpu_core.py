@@ -243,11 +243,11 @@ def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_
 
 
 def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():
-    """An algebra walk's pieces on a TPU core (`algebra.cost.Walk.pieces`), whose longest the exact extraction
-    and its oracle minimize, are its tile's units as `cost.walked` prices them: its vector and transcendental
-    work one piece, which a softmax tile takes both of, so both extractions read the greedy one's price."""
-    from dew._rime import facts as cost
-    from dew.algebra import cost as algebra_cost
+    """An algebra walk's pieces on a TPU core (`dew._rime.cost.Walk.pieces`), whose longest the exact
+    extraction and its oracle minimize, are its tile's units as `cost.walked` prices them: its vector and
+    transcendental work one piece, which a softmax tile takes both of, so both extractions read the greedy
+    one's price."""
+    from dew._rime import cost as algebra_cost, facts as cost
     from dew.nn.kernels import targets
 
     work = cost.Work(operations=1 << 24, exponentials=1 << 22)

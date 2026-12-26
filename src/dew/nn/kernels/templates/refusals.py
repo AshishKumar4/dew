@@ -26,11 +26,11 @@ import numpy as np
 
 from dew import _cache, _facts, _records
 from dew._devices import deterministic_ops_requested
-from dew.algebra import records
-from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import lowerings
 from dew.nn.kernels.templates.kernel_names import kernel_of
+from dew.telemetry import derivations
+from dew.telemetry.derivations import RECORDS_HELD
 from dew.telemetry.instrumentation import LAUNCH
 
 if TYPE_CHECKING:
@@ -128,9 +128,9 @@ class _Registry:
 
 
 @dataclasses.dataclass
-class Recorded(records.Recorded):
+class Recorded(derivations.Recorded):
     """The misses recorded within a `recording` scope beside the algebra's rewrites, pass timings and stored
-    lookups (`dew.algebra.records.Recorded`), every one: one search's own, which its plan reports."""
+    lookups (`dew.telemetry.derivations.Recorded`), every one: one search's own, which its plan reports."""
     missed: list[Miss] = dataclasses.field(default_factory=list)
 
 
@@ -637,8 +637,8 @@ class _Settlement:
 
 def _reporting() -> tuple:
     """This context's `scope` registry (None: the process's) and open `recording`s: what deferred work
-    records (refusals and misses), not the algebra's records' scope (`dew.algebra.records`), which no deferred
-    work records into; work that records a rewrite or a stored lookup carries that scope too."""
+    records (refusals and misses), not the algebra's records' scope (`dew.telemetry.derivations`), which no
+    deferred work records into; work that records a rewrite or a stored lookup carries that scope too."""
     return _SCOPE.get(), _RECORDING.get()
 
 
@@ -810,19 +810,19 @@ def misses() -> tuple[Miss, ...]:
 @contextlib.contextmanager
 def recording() -> Iterator[Recorded]:
     """Within the block, every miss this context records and the algebra's rewrites, pass timings and
-    stored lookups (`Recorded`, `dew.algebra.records.recording`), as well as all its registry's, not only a
-    search's own; a replacement's are recorded once it is kept (`records.commit`)."""
+    stored lookups (`Recorded`, `dew.telemetry.derivations.recording`), as well as all its registry's, not
+    only a search's own; a replacement's are recorded once it is kept (`derivations.commit`)."""
     recorded = Recorded()
-    with _records.scoped(_RECORDING, (*_RECORDING.get(), recorded)), records.recording(recorded):
+    with _records.scoped(_RECORDING, (*_RECORDING.get(), recorded)), derivations.recording(recorded):
         yield recorded
 
 
 @contextlib.contextmanager
 def scope() -> Iterator[None]:
     """Within the block, this context's compiles refuse and record apart from the process's: its refusals,
-    misses and the algebra's records (`dew.algebra.records.scope`) start empty and go with it, other
+    misses and the algebra's records (`dew.telemetry.derivations.scope`) start empty and go with it, other
     threads' and the process's left as they are."""
-    with _records.scoped(_SCOPE, _Registry()), records.scope():
+    with _records.scoped(_SCOPE, _Registry()), derivations.scope():
         yield
 
 
@@ -830,7 +830,7 @@ def scope() -> Iterator[None]:
 def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[Recorded]:
     """Refusals visible while deriving and compiling a replacement, each kernel with its roles (`Refused`),
     without changing the kept program's registry or its file; every rewrite and pass the replacement's trace
-    records, which a successful replacement commits after this scope ends (`records.commit`)."""
+    records, which a successful replacement commits after this scope ends (`derivations.commit`)."""
     registry = _registry()
     with _GUARD:
         proposed = dict(registry.refused)
@@ -838,7 +838,7 @@ def _proposing(entries: list[tuple[tuple[str, Hashable], Refused]]) -> Iterator[
         proposed[identity] = _joined(proposed.get(identity, frozenset()) | {kernel})
     # Record lookup work immediately, and the replacement's rewrites only once it is kept.
     proposal = Recorded()
-    with _reported_in((_Registry(refused=proposed), (proposal,))), records.proposing(proposal):
+    with _reported_in((_Registry(refused=proposed), (proposal,))), derivations.proposing(proposal):
         yield proposal
 
 

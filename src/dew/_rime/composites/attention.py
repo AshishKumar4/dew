@@ -6,7 +6,7 @@ import contextlib
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -1244,9 +1244,11 @@ class DecodeCache(NamedTuple):
 
 
 def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None, sinks: jax.Array | None,
-                       carried: Carried | None, softcap: float | None, accurate: bool,
+                       carried: Carried | None, softcap: float | None, accurate: bool, precision: str,
                        uses_pdl: bool) -> dict:
-    """The attributes `rime.attention_decode_direct` and `_split_kv` state alike (none where unset)."""
+    """The attributes `rime.attention_decode_direct` and `_split_kv` state alike (none where unset): its
+    products' `precision` as a surface's (`attention_surface`), which a decode on the forward's tiles takes
+    (TF32's at the default, an fp32 call's IEEE accuracy at the highest) and its vector kernels exceed."""
     sc_on, sc_val = _softcap_pair(softcap)
     return {
         "scale": float(scale), "mask": "full", "page_size": cache.page_size,
@@ -1259,7 +1261,8 @@ def _decode_attributes(cache: DecodeCache, *, scale: float, spans: Spans | None,
         "sinks": None if sinks is None else ("head" if sinks.ndim == 1 else "query"),
         "initial": _initial(carried), "kv_scales": cache.scale_form, "codes": cache.codes,
         "values": "key" if cache.value_dim is not None else None, "value_dim": cache.value_dim,
-        "softcap": sc_on, "softcap_val": sc_val, "accurate": accurate, "uses_pdl": uses_pdl}
+        "softcap": sc_on, "softcap_val": sc_val, "accurate": accurate,
+        "precision": None if precision == "default" else precision, "uses_pdl": uses_pdl}
 
 
 def _initial(carried: Carried | None) -> str | None:
@@ -1267,6 +1270,7 @@ def _initial(carried: Carried | None) -> str | None:
     return None if carried is None else ("carried" if carried.acc is None else "carried_values")
 
 
+@_at_its_precision
 def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_head_major_pages: bool = False,
                    sources: bool = False, spans: bool = False, ids: bool = False, bits: bool = False,
                    sinks: str | None = None, initial: str | None = None, kv_scales: str | None = None,
@@ -1278,7 +1282,8 @@ def _decode_decomp(*operands: jax.Array, scale: float, page_size: int = 0, kv_he
     `rime.attention`'s walk takes them (`_surface_forward_f32`). Direct (`requested_splits` None) its output
     in the query's dtype `[B, T, H, Dv]` and base-2 log-sum-exp `[B, H, T]` from its sinks and carried
     state; split, its partials `[B * H, T, splits, Dv]` and their base-2 log-sum-exps (the walk's whole the
-    first split's), the sinks and carried state the merge's."""
+    first split's), the sinks and carried state the merge's. Its products at the launch's `precision`
+    (`_at_its_precision`), so its declared tangent is the derivative of what the launch computes."""
     del unread
     q, k = operands[:2]
     in_key = values == "key"
@@ -1342,7 +1347,8 @@ def _decode_operands(q: jax.Array, kv_lens: jax.Array, cache: DecodeCache, spans
 def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
                             spans: Spans | None = None, sinks: jax.Array | None = None,
                             carried: Carried | None = None, softcap: float | None = None,
-                            accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+                            accurate: bool = False, precision: str = "default",
+                            uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_direct`, one launch: `q` `[B, T, H, D]` over each batch row's first
     `kv_lens` (int32 `[B]`) keys of its `cache` (`DecodeCache`), within `spans` where given, from `sinks`
     (`[H]` or `[B, T, H]`, each one more key) and a `carried` state (`[B, H, T]` natural statistics,
@@ -1351,19 +1357,73 @@ def attention_decode_direct(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array
     return _emit_working("rime.attention_decode_direct", _decode_decomp, bounded_products_work,
                          *_decode_operands(q, kv_lens, cache, spans, sinks, carried),
                          **_decode_attributes(cache, scale=scale, spans=spans, sinks=sinks, carried=carried,
-                                              softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+                                              softcap=softcap, accurate=accurate, precision=precision,
+                                              uses_pdl=uses_pdl))
 
 
 def attention_decode_split_kv(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
                               splits: int, spans: Spans | None = None, softcap: float | None = None,
-                              accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
+                              accurate: bool = False, precision: str = "default",
+                              uses_pdl: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit `rime.attention_decode_split_kv` at `splits` (Rime's plan's, `attention_decode_merge` folding the
     sinks and carried state): `attention_decode_direct`'s call's partials `[B * H, T, splits, Dv]` f32 and
     their base-2 log-sum-exps `[B * H, T, splits]`."""
-    return _emit_working("rime.attention_decode_split_kv", _decode_decomp, bounded_products_work,
-                         *_decode_operands(q, kv_lens, cache, spans, None, None), requested_splits=splits,
-                         **_decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
-                                              softcap=softcap, accurate=accurate, uses_pdl=uses_pdl))
+    return _split_kv(_decode_operands(q, kv_lens, cache, spans, None, None), splits,
+                     _decode_attributes(cache, scale=scale, spans=spans, sinks=None, carried=None,
+                                        softcap=softcap, accurate=accurate, precision=precision,
+                                        uses_pdl=uses_pdl))
+
+
+def _split_kv(operands: Sequence[jax.Array], splits: int,
+              attrs: Mapping[str, AttrInput]) -> tuple[jax.Array, jax.Array]:
+    """`rime.attention_decode_split_kv` of its `operands` and `attrs` (`_decode_operands`,
+    `_decode_attributes`) at `splits`."""
+    return _emit_working("rime.attention_decode_split_kv", _decode_decomp, bounded_products_work, *operands,
+                         requested_splits=splits, **attrs)
+
+
+def attention_decode_split(q: jax.Array, cache: DecodeCache, kv_lens: jax.Array, *, scale: float,
+                           splits: int, spans: Spans | None = None, sinks: jax.Array | None = None,
+                           softcap: float | None = None, accurate: bool = False, precision: str = "default",
+                           uses_pdl: bool = False) -> jax.Array:
+    """A decode step of `q` `[B, T, H, D]` over each batch row's first `kv_lens` keys of its `cache` in
+    `splits` launches (`attention_decode_split_kv`) and their merge folding the `sinks`
+    (`attention_decode_merge`): `[B, T, H, Dv]` in `q`'s dtype. Its derivative is the direct walk's
+    (`_decode_decomp` of every key at once), of the one function the launches compute: the merge weighs its
+    partials at their base-2 log-sum-exps, each rounded once, which holds its value to the launches'
+    accuracy but took a sink's tangent (`-out p_sink`, its weight's gap from those anchors) to three times
+    an fp32 reference's error from float64, whatever the splits."""
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.derivatives import contracted, declared_tangent
+
+    given = {"scale": scale, "spans": spans, "carried": None, "softcap": softcap, "accurate": accurate,
+             "precision": precision, "uses_pdl": uses_pdl}
+    split_attrs = _decode_attributes(cache, sinks=None, **given)
+    # The attributes the composite states, its unset ones left at the decomposition's defaults.
+    whole = {name: value for name, value in _decode_attributes(cache, sinks=sinks, **given).items()
+             if value is not None}
+    # The sinks' place among the whole walk's operands: after the reads, before the cache's scales.
+    at = len(_decode_operands(q, kv_lens, cache, spans, None, None)) - len(cache.scales or ())
+    sunk = 0 if sinks is None else 1
+    rows, queries, heads, _ = q.shape
+
+    def launched(*operands: jax.Array) -> jax.Array:
+        partials, sums = _split_kv((*operands[:at], *operands[at + sunk:]), splits, split_attrs)
+        merged, _ = attention_decode_merge(partials, sums, out_dtype=q.dtype,
+                                           sinks=operands[at] if sunk else None, accurate=accurate,
+                                           uses_pdl=uses_pdl)
+        return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
+
+    def walked(*operands: jax.Array) -> jax.Array:
+        return _decode_decomp(*operands, **whole)[0]
+
+    def tangent(primals, tangents):
+        # The value the declared function's own, so a derivative of this rule meets the rule again.
+        return declared(*primals), jax.jvp(walked, primals, tangents)[1]
+
+    declared = contracted("test_the_paged_decode_kernel_holds_every_order")(
+        declared_tangent(KernelGlue(), launched, tangent))
+    return declared(*_decode_operands(q, kv_lens, cache, spans, sinks, None))
 
 
 def _attention_decode_merge_decomp(partial_o: jax.Array, partial_lse: jax.Array, *rest: jax.Array,

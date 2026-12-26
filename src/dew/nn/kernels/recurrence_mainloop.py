@@ -14,12 +14,12 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache
-from dew.algebra import scan, setting
+from dew.algebra import scan
 from dew.algebra.derive import FORMS_HELD
 from dew.algebra.scan import Reads
 from dew.mesh import mesh_axes
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import recurrence_coupled
+from dew.nn.kernels import recurrence_coupled, setting
 from dew.nn.nested import nested
 from dew.nn.precision import at_least_fp32
 from dew.nn.residuals import recomputed_memory

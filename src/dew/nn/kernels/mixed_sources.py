@@ -16,13 +16,13 @@ read does not read (`valid` zero) is no term of it, its score minus infinity. Ev
 sources' cotangents in their dtype. A read's last source may be a `Partial` (a stream less the one its
 sub-block opened at), formed where the launch reads it, and the read may hand on that stream shifted by the
 departure (`shifted`), rounded once to its dtype. On a mesh, each shard reads its own whole rows
-(`row_maps.whole_rows`), the tables whole on each and their gradients summed over the shards. Wherever
-Rime's launch does not run (`launches`: a CPU's, a TPU's, a float64 read's, or a read its planner declines)
-the read is XLA's arithmetic of it, its meaning (`_reference`)."""
+(`row_maps.whole_rows`), the tables whole on each and their gradients summed over the shards. Its selector
+(`MIXED_SOURCES`) runs Rime's launch on a GPU; any other read is XLA's arithmetic of it, its meaning
+(`_reference`): a CPU's, a TPU's, and on a GPU a float64 read's or one Rime's planner declines, its route
+stating the refusal."""
 
 import dataclasses
 import functools
-import logging
 import math
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
@@ -30,14 +30,17 @@ from typing import NamedTuple
 import jax
 import jax.extend.core as jcore
 import jax.numpy as jnp
+import numpy as np
 from jax.core import eval_jaxpr
 
 from dew._rime import composites, rows_dispatch
 from dew.nn import programs
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
+from dew.nn.kernels.generation import INHERENT, Choice
 from dew.nn.kernels.norm_swiglu import DTYPES
 from dew.nn.kernels.row_maps import whole_rows, whole_rows_plan
+from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import rms_statistics
 from dew.nn.sharding import (
     Replicas,
@@ -51,8 +54,6 @@ from dew.nn.sharding import (
     whole_first,
     whole_tables,
 )
-
-_log = logging.getLogger(__name__)
 
 KINDS = ("anchored", "mixture")
 """The reads a call takes (`mixed_sources`' `kind`)."""
@@ -163,10 +164,8 @@ def whole_mixed_sources(values, at, queries, *, kind: str, starts, bias=None, kn
         raise ValueError("a read hands on a shifted stream of its partial source alone: its last source is "
                          "a Partial")
     operands = (values, jnp.asarray(at), queries, jnp.asarray(starts), *map(_table, (bias, known, valid)))
-    launched = launches(values)
-    read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
-                             launched=launched)
-    return (rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if launched
+    read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted)
+    return (rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if launches(values)
             else read(*whole_tables(operands)))
 
 
@@ -449,12 +448,48 @@ def _adapted_reference(read: "_Read", dtype, sources, weights, queries, starts, 
 
 
 def launches(values) -> bool:
-    """Whether a read of `values` takes Rime's launch (`rime.mixed_sources`): a target naming Rime's GPU
-    (`rows_dispatch.target_sm`), its sources of one dtype the launch reads (`norm_swiglu.DTYPES`: each load
-    widened to float32, each store rounded). Any other read is its meaning (`_reference`): a CPU's, a
-    TPU's, a T4's, and a float64 read's at its own width (row 17743)."""
-    dtypes = {jnp.dtype(leaf.dtype) for leaf in _rowed(values)}
-    return rows_dispatch.target_sm() is not None and len(dtypes) == 1 and dtypes <= set(DTYPES)
+    """Whether a read of `values` is one Rime's launch (`rime.mixed_sources`) may take, each shard's then
+    selected (`MIXED_SOURCES`, its planner asked of the shard's launch): a target naming Rime's GPU
+    (`rows_dispatch.target_sm`), its sources of one dtype the launch reads (`_launch_dtypes`). Any other
+    read is its meaning (`_reference`): a CPU's, a TPU's, a T4's, and a float64 read's at its own width (row
+    17743)."""
+    return rows_dispatch.target_sm() is not None and _launch_dtypes(_dtypes(values))
+
+
+def _dtypes(values) -> frozenset[np.dtype]:
+    """The dtypes of a read's sources' rowed operands (`_rowed`)."""
+    return frozenset(jnp.dtype(leaf.dtype) for leaf in _rowed(values))
+
+
+def _launch_dtypes(dtypes: frozenset[np.dtype]) -> bool:
+    """Whether Rime's launch reads sources of `dtypes`: one dtype it computes (`norm_swiglu.DTYPES`, each
+    load widened to float32, each store rounded)."""
+    return len(dtypes) == 1 and dtypes <= set(DTYPES)
+
+
+@dataclasses.dataclass(frozen=True)
+class MixedCase:
+    """A shard's read as its selector reads it (`MIXED_SOURCES`): its sources' `dtypes` and its launch as
+    Rime's planner is asked of it (`launch`, `_launch` at the shard's operands)."""
+
+    dtypes: frozenset[np.dtype]
+    launch: composites.Launch = dataclasses.field(compare=False, repr=False)
+
+
+SUPPORTS: tuple[Requirement[MixedCase], ...] = (
+    Requirement('dtype', lambda case: _launch_dtypes(case.dtypes),
+                lambda case: f"sources of {sorted(map(str, case.dtypes))}: the launch reads sources of one "
+                             f"of {sorted(map(str, DTYPES))}", row=INHERENT),
+)
+
+
+MIXED_SOURCES: Op[MixedCase] = Op(
+    Choice.MIXED_SOURCES,
+    (rows_dispatch.rime_kernel(SUPPORTS, rows_dispatch.launch_declined, "mixed sources"),
+     Kernel('xla', (), generic=True, portable=True)),
+    lambda case: 'rime' if rows_dispatch.target_sm() is not None else 'xla')
+"""A read's selector: Rime's launch (`rime.mixed_sources`) on a GPU, else XLA's arithmetic (`_reference`); a
+GPU's read of another dtype, or one Rime's planner declines, XLA's with that refusal on its route."""
 
 
 def shard_rows(sources, axes) -> int:
@@ -527,16 +562,15 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
 
 
 def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool,
-           stream: bool, shifted: bool, launched: bool) -> tuple:
-    """The read of a shard's (or a device's) operands: Rime's launch (`_launched`) where `launched` and its
-    planner takes it at these operands, else its meaning (`_reference`); its outputs a tuple, each
-    `[..., D]`."""
+           stream: bool, shifted: bool) -> tuple:
+    """The read of a shard's (or a device's) operands on the kernel its selector gives it (`MIXED_SOURCES`):
+    Rime's launch (`_launched`), its planner asked of it at these operands, or its meaning (`_reference`);
+    its outputs a tuple, each `[..., D]`."""
     read, operands, lead = _prepared(values, at, queries, starts, bias, known, valid, kind=kind, eps=eps,
                                      scaled=scaled, stream=stream, shifted=shifted)
-    declined = composites.declined_here(functools.partial(_launch, read), *operands) if launched else None
-    if declined is not None:
-        _log.info("a mixed-sources read runs XLA's arithmetic: %s", declined)
-    run = _launched(read) if launched and declined is None else functools.partial(_reference, read)
+    case = MixedCase(_dtypes(values), composites.launch(functools.partial(_launch, read), *operands))
+    run = (_launched(read) if select(MIXED_SOURCES, case).kernel == 'rime'
+           else functools.partial(_reference, read))
     out = run(*operands)
     return tuple(each.reshape(*lead, read.width) for each in out)
 

@@ -53,12 +53,12 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew._rime import facts
-from dew.algebra import carry, contraction, derive, engine, linear_scan, setting, terms
+from dew._rime import facts, terms
+from dew.algebra import carry, contraction, derive, engine, linear_scan
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import targets
+from dew.nn.kernels import setting, targets
 from dew.nn.nested import nested
 from dew.nn.precision import (
     EXACT_FLOAT32,

@@ -49,22 +49,25 @@ EXTRACTED_IN_A_PROCESS = """import dataclasses, json, sys
 import jax, jax.numpy as jnp
 import rime as _rime
 from dew._cache import ALGEBRA
+from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost, engine, extract, records, setting, terms
+from dew.algebra import extract
+from dew.nn.kernels import setting
+from dew.telemetry import derivations
 
 closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
     *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
 region = terms.region(closed)
 target = setting.target("sm90")
 builder = TypedJobBuilder()
-_, roots = engine.emit_bundle(builder, region, root_name="main")
+_, roots = pricing.emit_bundle(builder, region, root_name="main")
 leaves, params = cost.region_payload(region, target)
 literals, expected = cost.region_contract(region, roots=roots)
 nodes, seeds, root_refs = builder.build()
 limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
 with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
     writable_dir, fallback_dirs = extract.verdict_cache_dirs()
-    with records.scope():
+    with derivations.scope():
         raw = _rime.native_algebra_saturate_and_extract(
             nodes, seeds, root_refs, region.equations, region.depth, ["identities"], target, "fused",
             leaves, params, root_name="main", exact=True, exact_step_budget=0,
@@ -74,7 +77,7 @@ with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *
             verdict_fallback_dirs=fallback_dirs,
         )
         form, levels, *_ = extract.resolve_native_outcome(raw)
-        verdicts = records.verdicts()
+        verdicts = derivations.verdicts()
 print(json.dumps([repr(form), float(levels[0]["valued"]), verdicts]))
 """
 
@@ -131,34 +134,6 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     assert (f_fix, p_fix) == (form, price)
     assert v_fix == {"refused": cold["solved"]}
     assert _ran_in_a_process(store)[2] == {"held": cold["solved"]}
-
-
-def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
-    """A reciprocal squared 16 times is read as an atom past the factored view's degree (row 15818)."""
-    from dew.algebra import factored, terms
-
-    def chain(x):
-        made = 1.0 / x
-        for _ in range(16):
-            made = made * made
-        return made
-
-    def divisions(found):
-        seen, count, frontier = set(), 0, list(found)
-        while frontier:
-            term = frontier.pop()
-            if (key := terms.key(term)) in seen:
-                continue
-            seen.add(key)
-            args = terms.args_of(term, terms.Term.binary)
-            count += args is not None and terms.text(args[1]) == "div"
-            frontier.extend(terms.arguments(term))
-        return count
-
-    region = terms.region(jax.make_jaxpr(chain)(jax.ShapeDtypeStruct((4,), jnp.float32)))
-    roots = [root for root in region.outputs if root is not None]
-    found = factored.normalized(region, roots) or roots
-    assert divisions(found) <= factored.DEGREE, divisions(found)
 
 
 def test_a_programs_portable_description_resolves_each_shared_body_once():

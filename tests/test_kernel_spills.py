@@ -707,19 +707,16 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
 def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
     """A Dew kernel called under a plain jit on this GPU, no mesh and no run naming a target, is certified
     on the device the call runs on (JAX's default device) and runs there: a target a run names
-    (`refusals.targeting`) leaves a plain call's certification where it was. Its arithmetic is
-    test_norm_swiglu's: a hyper-connection's read and its norm on Pallas's launch, its fp32 weight beside
-    bf16 streams."""
-    from dew.nn.norms import collapsed_rms_normalized
+    (`refusals.targeting`) leaves a plain call's certification where it was. Its launch is the gated delta
+    rule's chunk solve, a Pallas Triton launch (`fla_gdn.kkt_solve`)."""
+    from dew.nn.kernels import fla_gdn
 
-    # Rows of no other test's, so this process certifies the launch here.
-    streams = jax.random.normal(jax.random.key(0), (232, 4, 384), jnp.bfloat16)
-    pre = jnp.full((232, 4), 0.25, jnp.float32)
-    scale = jnp.ones((384,), jnp.float32)
+    # A length of no other test's, so this process certifies the launch here.
+    keys = jax.random.normal(jax.random.key(0), (1, 232, 2, 64), jnp.bfloat16)
+    decay = jnp.full((1, 232, 2), -0.02, jnp.float32)
+    beta = jnp.full((1, 232, 2), 0.5, jnp.bfloat16)
     before = {id(each) for each in report.certifications()}
-    jax.jit(lambda streams, pre, scale: collapsed_rms_normalized(
-        streams, pre, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
-        fp32_statistics=True, implementation="pallas")[1])(streams, pre, scale).block_until_ready()
+    jax.block_until_ready(jax.jit(fla_gdn.kkt_solve)(keys, decay, beta))
     certified = [each for each in report.certifications() if id(each) not in before]
     assert certified and {each.device for each in certified} == {jax.devices()[0]}, certified
 

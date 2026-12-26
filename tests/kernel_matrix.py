@@ -90,6 +90,11 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "dtype": ("bfloat16", "float32"),
         "width": ("64", "2048"),
     },
+    "mixed_sources": {
+        "generation": ("sm90", "sm80"),
+        "dtype": ("bfloat16", "float32"),
+        "kind": ("anchored", "mixture"),
+    },
     "nvfp4": {
         "generation": ("sm90", "sm80"),
         "width": ("128", "256"),
@@ -290,6 +295,7 @@ CELLS: dict[str, tuple[str, str]] = {
     "linear_ce": ("linear_ce_matrix", "a_linear_ce_loss_is_on_par"),
     "sinkhorn": ("sinkhorn_matrix", "a_sinkhorn_normalized_softmax_is_on_par"),
     "memory_blend": ("memory_blend_matrix", "a_memory_blend_is_on_par"),
+    "mixed_sources": ("mixed_sources_matrix", "a_mixed_read_is_on_par"),
     "recurrence": ("recurrence_matrix", "a_recurrences_training_step_is_on_par"),
     "recurrence_tpu": ("recurrence_matrix", "a_recurrences_training_step_on_a_tpu_is_on_par"),
     "short_conv": ("short_conv_matrix", "a_short_convs_training_step_is_on_par"),

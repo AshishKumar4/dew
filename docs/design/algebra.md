@@ -842,7 +842,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
 The engine's e-graph is one module (`dew.algebra.engine`): its graph made fresh for each saturation, a
 region's terms and facts stated in it, its sets run to their limits and its forms extracted, each saturation's
 report (`AlgebraReport`) beside them. The derivations (§6.9) saturate through it, and it imports neither them
-nor the kernels' report (`dew.algebra.records` holds what the algebra
+nor the kernels' report (`dew.telemetry.derivations` holds what the algebra
 records, §6.8).
 
 ```python
@@ -884,8 +884,8 @@ class Saturation:
 
 ### 6.8 The report
 
-`AlgebraReport` joins the one kernel report (`dew.algebra.records.rewrites`), beside the kernels'
-misses, as each program traces, recorded by the algebra (`dew.algebra.records`), whose records the report reads
+`AlgebraReport` joins the one kernel report (`dew.telemetry.derivations.rewrites`), beside the kernels'
+misses, as each program traces, recorded by the algebra (`dew.telemetry.derivations`), whose records the report reads
 and scopes; a relowering's rewrites join it only where its replacement compiles. A compiled
 step records its search's rewrites with its kernels (`StepCompiled.plan`'s `kernels`: its `rewrites`). It is
 one record a region a derivation read (`records.rewrites`), each holding:
@@ -1066,8 +1066,8 @@ a derived form replaces a hand-written one only where it states the walk, passes
   derivation reads of the sizes beside it (`derive._shape_of`): the power of two (`log2_of`) of each
   extent a reduction reduces or a product contracts (`derive._summed`, the only extents whose power a rule's
   fact reads), the order of all their values, each reduction's length's power and whether it counts exactly,
-  each product's contracted length's power and whether it is at most 256 (`engine.reduced`,
-  `engine.contracted`, the facts' own), and every other value as it is (an extent of none or one, a literal, a
+  each product's contracted length's power and whether it is at most 256 (`pricing.reduced`,
+  `pricing.contracted`, the facts' own), and every other value as it is (an extent of none or one, a literal, a
   bound, a captured constant a host holds) beside what every derivation reads (`setting.context`, 64-bit
   values and JAX's promotion modes among it); every rule reads an extent only as that (equal to another,
   ordered, a summed one's power), so forms derived at one size of a class compute the declaration at every

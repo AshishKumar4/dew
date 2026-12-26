@@ -525,6 +525,16 @@ def _load_sourced_rulesets() -> Rules:
 UNDIFFERENTIATED = _load_sourced_rulesets()
 _SOURCED: dict[str, Rules] = {**RULES, UNDIFFERENTIATED.name: UNDIFFERENTIATED}
 
+CARRIED = Rules(
+    "carried",
+    "reorders",
+    "rs_carried",
+    receipt="docs/design/algebra.md §6.9; tests/test_algebra_scan.py; measured on the recurrence flows' "
+    "train and decode programs with it and without (GH200 and A100): every cell within its A/A",
+)
+"""The carried split's rules (`dew.algebra.carry`), owned by Rust `rime-algebra` (`carry_rulesets`), never
+among the engine's sets (`admitted`), which a timing arm may leave out (`leaving_out`)."""
+
 
 def _matches_head(
     patterns: set[tuple[tuple[str, int], ...]],
@@ -576,13 +586,24 @@ def enabling_dev(*names: str) -> Iterator[None]:
 
 @contextlib.contextmanager
 def leaving_out(*names: str) -> Iterator[None]:
-    """Within the block, every derivation without the named registered rule sets (`Passes.without`, a timing
-    arm's), refused for a name no set is registered under; none named, every set."""
-    unknown = [name for name in names if name not in RULES]
+    """Within the block, every derivation without the named rule sets (`Passes.without`, a timing arm's),
+    refused for a name no set a derivation takes by default is registered under (`leavable`); none named,
+    every set."""
+    held = leavable()
+    unknown = [name for name in names if name not in held]
     if unknown:
-        raise ValueError(f"no rule sets registered as {unknown}: they are {sorted(RULES)}")
+        raise ValueError(f"no rule sets a derivation takes by default are named {unknown}: they are "
+                         f"{sorted(held)}")
     with ALGEBRA(dataclasses.replace(ALGEBRA.value, without=frozenset(names))):
         yield
+
+
+def leavable() -> frozenset[str]:
+    """The rule sets a derivation takes by default, which a timing arm may leave out (`leaving_out`): every
+    registered set but the development ones (which only `enabling_dev` adds), the undifferentiated extrema's
+    (`UNDIFFERENTIATED`) and the carried split's (`CARRIED`)."""
+    return frozenset({*(name for name, group in RULES.items() if not group.dev), UNDIFFERENTIATED.name,
+                      CARRIED.name})
 
 
 def admitted(accurate: bool, *, dev: bool = False, post_ad: bool = False) -> tuple[Rules, ...]:

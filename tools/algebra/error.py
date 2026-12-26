@@ -14,10 +14,12 @@ from collections.abc import Callable, Hashable, Sequence
 
 import jax
 
+from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
-from dew.algebra import cost, engine, extract, factored, rules, setting, terms, walks
+from dew.algebra import engine, extract, rules, walks
 from dew.nn import programs
-from tools.algebra import printed
+from dew.nn.kernels import setting
+from tools.algebra import factored, printed
 
 _log = logging.getLogger(__name__)
 
@@ -103,7 +105,7 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     admitted = rules.admitted(accurate=False, dev=True)
     tree = jax.tree.structure(shaped)
     builder = TypedJobBuilder()
-    _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
+    _, roots = pricing.emit_bundle(builder, region, root_name="main", include_summed=True)
     for output, operand in equal:
         if (made := region.outputs[output]) is not None:
             builder.emit_union(made, terms.Term.leaf(len(closed.consts) + operand))
@@ -289,7 +291,7 @@ def _priced(
 ) -> float:
     """The price of `chosen` together on `target`, each shared value once: extracted from an unsaturated
     graph of `region`'s facts holding them, where no rule has made another form of theirs."""
-    return engine.price_fused_unsaturated(
+    return pricing.price_fused_unsaturated(
         region, target, roots=chosen, expected_roots=expected_roots
     ).value
 

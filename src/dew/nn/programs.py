@@ -371,8 +371,8 @@ def dot_arithmetic(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype) -> Do
     JAX lowers it: a preset's by JAX's own conversion of it (`_preset_arithmetic`), a `jax.lax.DotAlgorithm`'s
     by its fields; None where `precision` names no algorithm (none stated, a `jax.lax.Precision` or a pair of
     them, the default preset), the backend's choice by the operands. The one reading of a preset: the
-    algebra's cost prices a product's mode by it (`dew.algebra.cost`) and its rounding bound admits a
-    contraction by it (`dew.algebra.terms`), no list of preset names beside JAX's."""
+    algebra's cost prices a product's mode by it (`dew._rime.cost`) and its rounding bound admits a
+    contraction by it (`dew._rime.terms`), no list of preset names beside JAX's."""
     named = canonical_precision(precision)
     if isinstance(named, jax.lax.DotAlgorithm):
         sides = (named.lhs_precision_type, named.rhs_precision_type)
@@ -1984,6 +1984,27 @@ def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnCont
 
 _X64_ONLY = frozenset(map(np.dtype, (np.float64, np.int64, np.uint64, np.complex128)))
 """The dtypes JAX keeps only under x64 (`jax_enable_x64`), narrowing each to its 32-bit kind outside it."""
+
+
+def typed(held: jax_core.AbstractValue, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStruct:
+    """An array type `held` as an operand a program is traced at again (a value of no array type, a ref's or
+    a token's, refused). Its shape and dtype, its weak type
+    with `weak`. Inside a manual mesh's body, its sharding, its manual axis type (the axes it varies over, a
+    reduced or unreduced placement, an outer checked map's an unchecked one inherits) and its weak type as the
+    body holds them, so a region's call or a window's form traced over them binds its inputs as the body does
+    (row 6578: binders typed the same on every device beside the body's varying values, which JAX's check of
+    the body refused). Outside one, its sharding with `placed`, so a region read under an Explicit mesh traces
+    as it was typed (a dot's batch axes sharded alike on both operands, where one input traced unsharded met a
+    value the region resharded); and none without (a program's windows), whose product regions replayed over
+    sharded operands contract over the sharded axis with no output sharding, which JAX refuses (a JEPA step on
+    an explicit data axis, row 10691)."""
+    if not isinstance(held, ShapedArray):
+        raise TypeError(f"a program is traced again at array types, not {held}")
+    if jax.sharding.get_abstract_mesh().manual_axes:
+        return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=held.weak_type, sharding=held.sharding,
+                                    manual_axis_type=held.mat)
+    return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=weak and held.weak_type,
+                                sharding=held.sharding if placed else None)
 
 
 def typed_widths(equation: jcore.JaxprEqn) -> contextlib.AbstractContextManager:

@@ -18,7 +18,7 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache
-from dew.algebra import terms
+from dew._rime import terms
 from dew.nn import programs
 from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
 from dew.nn.kernels.templates.placements import PLACEMENTS
@@ -158,23 +158,10 @@ def is_array(atom) -> bool:
 
 
 def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStruct:
-    """An atom's array type (or the type itself) as an operand a program is traced at again, the one
-    converter the algebra traces with. Its shape and dtype, its weak type with `weak`. Inside a manual mesh's
-    body, its sharding, its manual axis type (the axes it varies over, a reduced or unreduced placement, an
-    outer checked map's an unchecked one inherits) and its weak type as the body holds them, so a region's
-    call or a window's form traced over them binds its inputs as the body does (row 6578: binders typed the
-    same on every device beside the body's varying values, which JAX's check of the body refused). Outside
-    one, its sharding with `placed`, so a region read under an Explicit mesh traces as it was typed (a dot's
-    batch axes sharded alike on both operands, where one input traced unsharded met a value the region
-    resharded); and none without (a program's windows), whose product regions replayed over sharded operands
-    contract over the sharded axis with no output sharding, which JAX refuses (a JEPA step on an explicit data
-    axis, row 10691)."""
-    held = atom if isinstance(atom, ShapedArray) else aval(atom)
-    if jax.sharding.get_abstract_mesh().manual_axes:
-        return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=held.weak_type, sharding=held.sharding,
-                                    manual_axis_type=held.mat)
-    return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=weak and held.weak_type,
-                                sharding=held.sharding if placed else None)
+    """An atom's array type (or the type itself) as an operand a program is traced at again
+    (`programs.typed`), the one converter the algebra traces with: a value of no array type refused
+    (`aval`)."""
+    return programs.typed(atom if isinstance(atom, ShapedArray) else aval(atom), placed=placed, weak=weak)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
