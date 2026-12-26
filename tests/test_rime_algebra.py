@@ -59,7 +59,7 @@ def test_a_stored_derivation_reads_back_under_its_own_name_alone(tmp_path):
     body = json.dumps({"format": 1, "forms": []})
     digest = hashlib.blake2b(f"{old.stem}\n{body}".encode(), digest_size=20).hexdigest()
     (directory / old).write_text(f"{digest}\n{body}")
-    with run_from("derived_catalogue") as catalogue:
+    with run_from("derived_catalogue", "tools") as catalogue:
         held = {current: "file", old: "file"}
         assert not catalogue._foreign({}, held, directory)
         (directory / old).write_bytes(framed)
