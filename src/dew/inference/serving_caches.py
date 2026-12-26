@@ -85,7 +85,8 @@ class PagedKV:
     pages: int | None = None
     """The pool's pages over the model's own layout, a pool at its most from the first step; None, a pool
     that starts at every slot's `SHARED_PAGES_FROM` slots of pages and doubles as its rows' draws reach them,
-    to a row's capacity of pages for every slot. Each size's programs compile behind the steps before the pool
+    to a row's capacity of pages for every slot, or as many as the devices have room for beside the weights
+    (`dew.inference.serving_room.pages_held`). Each size's programs compile behind the steps before the pool
     grows to it, or all before serving (`Server.prepare`); a row that needs its pages sooner preempts the one
     seated last, as in a pool at its most."""
     layout: KVCache | None = None
@@ -407,8 +408,8 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
     prompt the call seating a row writes, `admitted_writes`, `lookahead` the tokens past a page its keys
     depend on, `Pages.lookahead`). A pool its layout names no pages of starts at every row's
     `SHARED_PAGES_FROM` slots, what whole rows short of the crossover hold, and grows with the pages its rows
-    take (`Server._grow_pool`) to every row's whole capacity, which it never needs past; a pool of named
-    pages holds those."""
+    take (`Server._grow_pool`) to every row's whole capacity, which it never needs past, both no more than
+    the devices have room for (`Programs.fitted`); a pool of named pages holds those."""
     if (host or stored is not None) and not prefix_cache:
         raise ValueError(f"a {'host tier' if host else 'prefix store'} keeps a prefix cache's pages; serve "
                          "with cache=PagedKV(prefix_cache=True)")
@@ -424,7 +425,7 @@ def _cache_rows(model: nn.Module, layout: KVCache, slots: int, capacity: int, gr
         most = rows * width
         part = min(most, rows * -(-min(capacity, SHARED_PAGES_FROM) // layout.page_size))
     else:
-        most = part = layout.pages // groups
+        most, part = None, layout.pages // groups
         if part * groups != layout.pages or not part:
             raise ValueError(f"pages ({layout.pages}) split over the {groups} groups the mesh splits rows "
                              "into, each holding one at least")

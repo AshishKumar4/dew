@@ -88,6 +88,7 @@ from dew.inference.serving_room import (
     least_spare,
     least_times,
     next_size,
+    pages_held,
     placed_after,
     stand_in,
 )
@@ -96,6 +97,7 @@ from dew.inference.serving_sizes import Padding, Step, StepSizes
 from dew.mesh import batch_axes
 from dew.nn.kernels import generation, restarts
 from dew.nn.kernels.options import Fetched, OuterProgram, compiled_together, compiler_options, shapes_of
+from dew.nn.kv_cache import pooled_in
 from dew.nn.numerics import Numerics
 from dew.nn.progress import Progress
 from dew.nn.protocols import Layered, Looped
@@ -321,6 +323,37 @@ class Programs:
         return jax.eval_shape(functools.partial(
             opened, model, pad_id=self.pad_id, slots=self.slots, capacity=self.sizes.capacity,
             plan=self.rows.placement.plan, impl=self.prng, types=self.types), weights)
+
+    def fitted(self, model: nn.Module, weights: Variables) -> tuple[nn.Module, Slots]:
+        """`model`, and the shapes of the state over its cache (`shapes`), which its rows take
+        (`PagedRows.check`), over a pool that every process's devices have room for as the server opens,
+        `weights` on them (`pages_held`), the rows' ledgers held to it (`PagedRows.held_to`); as it is where
+        the caller named the pool's pages. A pool sized by its rows alone asked for 77 GB beside an 8B
+        decoder's weights on an 80 GB GPU, at 256 rows of 2,048 slots (row 20303)."""
+        rows, shapes = self.rows, self.shapes(model, weights)
+        rows.check(shapes.decoder)
+        if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
+            return model, shapes
+        lies = state_shardings(self.mesh, shapes, offloaded=model.kv_cache.offloaded)
+        pooled = pooled_in(shapes.decoder.cache)
+        leaves = [(leaf, lie) for (path, leaf), lie in zip(
+            jax.tree_util.tree_leaves_with_path(shapes.decoder.cache),
+            jax.tree.leaves(lies.decoder.cache), strict=True) if pooled(path)]
+        pool = placed_bytes([leaf for leaf, _ in leaves], [lie for _, lie in leaves], memory="device")
+        # A device holds its own group's part of the pool, the null page among its pages.
+        page = pool // laid(rows.opened)
+        beside = placed_bytes(shapes, lies, memory="device") - pool + page * laid(0)
+        _, said = self.agreed("a server's pool", lambda: pages_held(
+            list(self.landing.addressable_devices), rows.opened, rows.most, page=page, beside=beside), int)
+        if (most := min(said)) == rows.most:
+            return model, shapes
+        _log.info("a server's pool holds at most %d pages a group of rows, what its devices have room for, "
+                  "of the %d its rows could come to", most, rows.most)
+        if rows.held_to(most):
+            model = model.with_kv_cache(dataclasses.replace(
+                model.kv_cache, pages=laid(rows.opened) * self.groups))
+            shapes = self.shapes(model, weights)
+        return model, shapes
 
     def made(self, model: nn.Module, shapes: Slots, weights: Variables) -> PoolPrograms:
         """The programs the server's steps run over a state of `shapes`, `model`'s, and `weights`, arrays or
