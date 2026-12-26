@@ -33,7 +33,6 @@ _log = logging.getLogger(__name__)
 COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
-DEFAULT_NORM_BWD_GROUPS: int = 128
 
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
@@ -445,7 +444,7 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
     once for each composite, attributes, operand types and device."""
     from dew._rime.rows_dispatch import target_facts
 
-    return _plan_of(sm, target_facts(), name, decomposition, tuple(sorted(attrs.items())),
+    return _plan_of(sm, target_facts(sm), name, decomposition, tuple(sorted(attrs.items())),
                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
 
 

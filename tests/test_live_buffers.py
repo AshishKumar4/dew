@@ -488,9 +488,11 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     """Each buffer a Rime launch makes (`__rime$kernel`, a composite Rime's lowering takes) scales with the
     step's rows as its kernel's contract states its outputs' dimensions (Rime's output dims, which `_emit`
     states on the launch): a SwiGLU's output with them; a weighted RMSNorm backward's input gradient with
-    them, its weight's partial sums, 128 groups of rows at most however many rows it reads, not, as a finer
-    split keeps them. The composite alone states them, no operation of its decomposition. Lowered for a CPU,
-    which inlines the decomposition, no op states the composite's dimensions."""
+    them, its weight's partial sums, bounded by the target's persistent CTA count however many rows it reads,
+    not, as a finer split keeps them. The composite alone states them, no operation of its decomposition.
+    Lowered for a CPU, which inlines the decomposition, no op states the composite's dimensions."""
+    import rime as _rime
+
     from dew._rime import composites
 
     rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
@@ -508,7 +510,41 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((1024,), jnp.float32),
              jax.ShapeDtypeStruct((512,), jnp.bfloat16))
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
-    assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
+    expected_groups = _rime.codegen_plan_row_launch(
+        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1,
+    )["persistent_ctas"]
+    assert expected_groups == 528 and found[(1024, 512)] is True and found[(528, 512)] is not True, found
+    # Same-SM targets with distinct SM counts (132 vs 114 SMs on H100) get distinct persistent CTA counts
+    # in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` uses catalog facts.
+    h100_114 = generation.gpu_target("sm90").replace(multiprocessors=114)
+    with generation.assumed(h100_114):
+        _, dw_114 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+        assert dw_114.shape == (456, 512), dw_114.shape
+        with composites.planned("sm_90a") as same_verdicts:
+            _, dw_planned_same = jax.eval_shape(
+                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+            assert dw_planned_same.shape == (456, 512), dw_planned_same.shape
+        assert same_verdicts == [("rime.row_norm_bwd", None)], same_verdicts
+        with composites.planned("sm_103a") as b300_verdicts:
+            _, dw_planned_b300 = jax.eval_shape(
+                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+            expected_b300 = _rime.codegen_plan_row_launch(
+                "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
+                weight_period=1,
+            )["persistent_ctas"]
+            assert isinstance(expected_b300, int) and expected_b300 != 456
+            assert dw_planned_b300.shape == (expected_b300, 512), dw_planned_b300.shape
+        assert b300_verdicts == [("rime.row_norm_bwd", None)], b300_verdicts
+    # Admission (`composite_plan`) and sizing share target-fact selection: a 32 KiB SMEM H100 declines
+    # dim=8 Sinkhorn backward on `sm_90a` while an unrelated `sm_103a` probe admits under catalog facts.
+    sink_spec = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+    with generation.assumed(h100_114.replace(shared_limit=32768)):
+        assert composites.declined(
+            "sm_90a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
+            sink_spec, sink_spec) is not None
+        assert composites.declined(
+            "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
+            sink_spec, sink_spec) is None
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for
@@ -532,6 +568,14 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions
                 if "output_dims" in instruction.frontend_attributes.map]
+    # Portable CPU / non-native dtypes (including float64 under x64) reduce cleanly to `weight_period` groups.
+    with jax.enable_x64(new_val=True):
+        f64_x = jax.ShapeDtypeStruct((16, 8), jnp.float64)
+        f64_stat = jax.ShapeDtypeStruct((16,), jnp.float32)
+        f64_w = jax.ShapeDtypeStruct((8,), jnp.float64)
+        dx64, dw64 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w),
+                                    f64_x, f64_x, f64_stat, f64_w)
+        assert dx64.shape == (16, 8) and dw64.shape == (1, 8), (dx64.shape, dw64.shape)
 
 
 @COMPILES_ON_CPU
