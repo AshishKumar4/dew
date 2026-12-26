@@ -51,6 +51,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20350]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Serving and RL measured where users run them. [5568, 20108, 20246]
@@ -74,6 +75,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
+- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20330, 20345]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
@@ -90,7 +92,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - P0 findings. [16588]
-- Unified physics-guided probabilistic cost model, minimum-regret autotuner, and nvgpu-lean single source of truth. [19612, 20330, 20341, 20342, 20345]
 - Final post18 native wheels and Python correction. [19945]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580, 15633, 20321]
 - P1 findings. [19771, 20167, 20184]
