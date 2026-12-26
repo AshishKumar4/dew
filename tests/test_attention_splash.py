@@ -234,11 +234,13 @@ def test_splash_reads_device_visibility_as_operands():
     length = 4096
     rows = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
     vector = jax.ShapeDtypeStruct((2, length), bool)
-    def loss(x, valid, gate):
-        return scaled_dot_product_attention(x, x, x, key_valid=valid, mask=gate, causal=True,
-                                            softcap=1.0, implementation="tpu").sum()
+    packed = KeyBits(np.full((1, length // 32, length), -1, np.int32))
 
-    for shape in ((1, 1, length, 1), (2, 2, 1, length)):
+    columns = (2, 2, 1, length)
+    for shape, runs in (((1, 1, length, 1), None), (columns, None), (columns, packed)):
+        def loss(x, valid, gate, runs=runs):
+            return scaled_dot_product_attention(x, x, x, key_valid=valid, mask=gate, causal=True,
+                                                key_runs=runs, softcap=1.0, implementation="tpu").sum()
         lowered = jax.jit(jax.grad(loss)).lower(rows, vector, jax.ShapeDtypeStruct(shape, bool))
         assert not [op for op, _, _, written in _operations(lowered)
                     if any(shape[-2:] == (length, length) for shape, _ in written)]

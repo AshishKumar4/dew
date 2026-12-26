@@ -271,7 +271,7 @@ def _reads(spans: KeySpans) -> jax.Array:
         # narrow them further.
         if spans.query_ids is None or spans.key_ids is None:
             return jnp.any(spans.bits != 0, axis=1)
-        return jnp.any(_dense(spans), axis=-1)
+        return _reads_words(spans.query_ids, spans.key_ids, spans.bits)
     start, end = spans.start, spans.end
     runs = start.ndim == 3
     if spans.query_ids is None or spans.key_ids is None:
@@ -285,6 +285,21 @@ def _reads(spans: KeySpans) -> jax.Array:
         start, end = start.reshape(batch, -1), end.reshape(batch, -1)
     held = _searched(order, lo, hi, end, "left") > _searched(order, lo, hi, start, "left")
     return jnp.any(held.reshape(batch, queries, -1), axis=-1) if runs else held
+
+
+def _reads_words(queries, keys, words):
+    """Intersect each packed word with the document predicate, retaining one bit per query."""
+    batch, count, _ = words.shape
+    ids = jnp.pad(keys, ((0, 0), (0, 32 * count - keys.shape[1]))).reshape(batch, count, 32)
+    bits = jax.lax.shift_left(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
+
+    def visit(live, block):
+        word, documents = block
+        same = queries[:, :, None] == documents[:, None, :]
+        return live | jnp.any(same & ((word[:, :, None] & bits) != 0), axis=-1), None
+
+    blocks = jnp.swapaxes(words, 0, 1), jnp.swapaxes(ids, 0, 1)
+    return jax.lax.scan(visit, jnp.zeros_like(queries, dtype=bool), blocks)[0]
 
 
 def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int,
