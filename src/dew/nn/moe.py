@@ -189,16 +189,14 @@ def passed_with(weights: RowWeights | None) -> Iterator[None]:
     """Within the block, a loop's later pass's `weights` over its routers' pass rows (`Router.pass_delta`,
     `Loop.router_deltas`): `[rows]` a pass's alike over its tokens, or `[..., rows]` a token's own, either as
     the run of rows it weighs (`ActiveRows`); None, a first pass's, which reads its routers as stored."""
-    token = _PASS_WEIGHTS.set(weights)
-    try:
+    with _cache.ambient_at(_PASS_WEIGHTS, weights):
         yield
-    finally:
-        _PASS_WEIGHTS.reset(token)
 
 
 def pass_weights() -> RowWeights | None:
-    """The weights the open later pass gives its routers' pass rows (`passed_with`), None outside one."""
-    return _PASS_WEIGHTS.get()
+    """The weights the open later pass gives its routers' pass rows (`passed_with`), None outside one, read
+    as a fact of their types (`_cache.read_ambient`)."""
+    return _cache.read_ambient(_PASS_WEIGHTS)
 
 
 def pass_weighed(path: tuple[str, ...]) -> bool:

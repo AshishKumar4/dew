@@ -159,11 +159,13 @@ def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_un
 
 
 def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_read():
-    """A marked span traced within a loop's later pass (`moe.passed_with`: its routers' weights, a traced
-    value of the model's own call, `_cache.traced_ambient`) is keyed by the weights' type alone
-    (`derivatives._ambient_types`): one reading none is traced once and taken at a later call under other
-    weights, and one reading them, closing over its call's value, is held as none and computes by each
-    call's weights."""
+    """A marked span keys on a loop's later pass's router weights (`moe.passed_with`: a traced value of the
+    model's own call, `_cache.traced_ambient`) only where its trace reads them (`moe.pass_weights`, a fact of
+    their types, `_cache.read_ambient`): one reading none is traced once, outside any pass, and taken within
+    one and at a later call under other weights; one reading them, closing over its call's value, is held as
+    none and computes by each call's weights. A recording around the pass holds none of the types the pass
+    alone set (`_cache.ambient_at`)."""
+    from dew import _cache, _facts
     from dew.nn import derivatives, moe
     from dew.nn.derivative_kinds import Algebra
 
@@ -184,13 +186,16 @@ def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_re
         return [float(each[0]) for each in jax.jit(stepped)(x, jnp.full((4,), scale, jnp.float32))]
 
     before = set(derivatives._SPANS.held)
-    first = run(1.0)
+    alone = float(jax.jit(lambda value: spans[0](value))(x)[0])
     made = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
+    with _facts.recording() as around:
+        first = run(1.0)
     second = run(3.0)
-    assert (first, second) == ([2.0, 1.0], [2.0, 3.0])
+    assert (alone, first, second) == (2.0, [2.0, 1.0], [2.0, 3.0])
     taken = {key: derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before}
-    assert taken.keys() == made.keys() and sorted(entry is None for entry in made.values()) == [False, True]
-    assert all(taken[key] is entry for key, entry in made.items() if entry is not None), (made, taken)
+    assert len(made) == 1 and all(taken[key] is entry for key, entry in made.items()), (made, taken)
+    assert sorted(entry is None for entry in taken.values()) == [False, True], taken
+    assert not _facts.of(_cache.ambient_types, around), dict(around)
 
 
 def test_a_marked_span_asking_nothing_of_a_looped_walk_is_held_inside_and_outside_one():
