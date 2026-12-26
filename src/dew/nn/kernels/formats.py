@@ -907,19 +907,6 @@ def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
     return (values * jnp.where(invalid, jnp.asarray(jnp.nan, wide), powers)).astype(dtype)
 
 
-def decode_mx_tile(codes: jax.Array, scales_u8: jax.Array, compute_dt: jnp.dtype) -> jax.Array:
-    """Decode `[..., M, K]` OCP E4M3 codes and `[..., M, K // depth]` E8M0 scale bytes into `compute_dt`
-    through the canonical MXFP8 `BlockFormat` and `_mxfp8_scale_arithmetic` (handling exponent `-127`
-    without subnormal flush and OCP `0xFF` NaN scale)."""
-    depth = formats_of.MXFP8.depth
-    exponents, invalid = e8m0_exponents(scales_u8)
-    prefix, k_dim = codes.shape[:-1], codes.shape[-1]
-    groups = k_dim // depth
-    decoded = _mxfp8_scale_arithmetic(
-        compute_dt, codes.reshape(*prefix, groups, depth), exponents[..., None], invalid[..., None])
-    return decoded.reshape(*prefix, k_dim)
-
-
 def _mxfp8_decoded(dtype, codes, exponents, invalid):
     """The codes at their blocks' scales (`_mxfp8_scale_arithmetic`), each NaN OCP MX's: a NaN code's its
     stored sign, the NaN scale's positive; an integer `dtype`'s values the fp32 ones converted."""

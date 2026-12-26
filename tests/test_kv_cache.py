@@ -376,18 +376,10 @@ def test_a_tpu_decode_steps_paged_kernel_is_one_branch_of_a_conditional_on_a_mes
     assert not launches(traced.jaxpr, prune=conditional)
 
 
-def test_a_block_scaled_tile_decodes_the_formats_edge_scales_as_the_format_does():
-    """An MXFP8 tile (`formats.decode_mx_tile`, a scale of a power of two a block of 32, as a grouped
-    product's loads decode it) holds the format's edge scales, 2^-127 and the NaN of 0xFF, as the format's own
-    decode does; and a width no block divides is refused (row 19379)."""
-    from dew.nn.kernels import formats
-
+def test_an_mxfp8_cache_refuses_a_width_no_block_divides():
+    """An MXFP8 cache's width is whole blocks of 32 (row 19379): one no block divides is refused."""
     with pytest.raises(ValueError):
         kv_formats.format_of("mxfp8").validate_width(48)
-    codes, edges = jnp.ones((2, 64), jnp.float8_e4m3fn), jnp.asarray([[0x00, 0x7F], [0xFF, 0x80]], jnp.uint8)
-    np.testing.assert_array_equal(
-        formats.decode_mx_tile(codes, edges, jnp.float32),
-        formats.MxFp8(codes, jax.lax.bitcast_convert_type(edges, jnp.float8_e8m0fnu)).decoded(jnp.float32))
 
 
 def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():

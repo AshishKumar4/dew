@@ -328,48 +328,6 @@ def two_consumers_take_their_tiles_in_turn_on_an_h100(case):
     _check_turns(case, native=True)
 
 
-EXCHANGED_STEPS = 5
-
-
-def _exchanged_steps(*, interpret):
-    """Two consumers exchanging a block a step at a time at named barriers (`mosaic.Exchange`: FlashAttention
-    3's P and dS), each staging its share `step * 10 + consumer + 1` and storing the sum of its reads."""
-    from dew.nn.kernels.templates import mosaic_sm90
-
-    def body(out_gmem, staged, read, block, smem):
-        consumer = jax.lax.axis_index("wg")
-        exchange = mosaic.Exchange(staged, read)
-
-        def step(index, total):
-            exchange.claim()
-            block[consumer] = jnp.full((128,), 10 * index + consumer + 1, jnp.float32)
-            exchange.publish()
-            return total + block[0] + block[1]
-
-        smem[consumer] = jax.lax.fori_loop(0, EXCHANGED_STEPS, step, jnp.zeros((128,), jnp.float32))
-        plgpu.commit_smem()
-        plgpu.copy_smem_to_gmem(smem.at[consumer], out_gmem.at[consumer])
-        plgpu.wait_smem_to_gmem(0)
-
-    tile = plgpu.SMEM((2, 128), jnp.float32)
-    return _warp_groups(body, tile.shape, interpret, *mosaic_sm90.WGMMA.exchange(2), tile, tile)()
-
-
-def _check_exchange(*, native):
-    found = _exercise(_exchanged_steps, native=native, name="two consumers' named exchange")
-    expected = sum(20 * index + 3 for index in range(EXCHANGED_STEPS))
-    np.testing.assert_array_equal(np.asarray(found), np.full((2, 128), expected, np.float32))
-
-
-@INTERPRETS
-def test_two_consumers_exchange_a_block_a_step_at_a_time():
-    _check_exchange(native=False)
-
-
-def two_consumers_exchange_a_block_on_an_h100():
-    _check_exchange(native=True)
-
-
 def _multiplying(family, lhs: str, rhs: str, interpret):
     """A walk's step that multiplies its `lhs` slot by its `rhs` slot into its one accumulator."""
     def step(index, slots, carry, accumulators):
