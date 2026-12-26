@@ -13,8 +13,8 @@ import jax.numpy as jnp
 from dew._rime.composites import packing
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, gemm_words, xla_products
+from dew.nn.kernels.axes import GROUPS, depth_blocks
 from dew.nn.kernels.formats import WINDOW as LAYOUT, Bf16Window, window_bits
-from dew.nn.kernels.templates.axes import GROUPS, depth_blocks
 from dew.nn.sharding import launched_whole
 
 WINDOW_ROW = "ledger 5387"

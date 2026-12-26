@@ -33,7 +33,6 @@ _log = logging.getLogger(__name__)
 COMPOSITE_VERSION: int = 1
 DEFAULT_SCAN_THREADS: int = 256
 SCAN_TILE_ELEMS: int = DEFAULT_SCAN_THREADS * 4
-DEFAULT_NORM_BWD_GROUPS: int = 128
 
 type AttrInput = bool | int | float | str | tuple[int, ...] | list[int] | None
 
@@ -344,7 +343,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     from dew._rime.rows_dispatch import target_sm
     from dew.nn.derivative_kinds import KernelGlue
     from dew.nn.derivatives import contracted, declared_tangent
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.kernels.outputs import OUTPUT_DIMS
 
     clean = {k: v for k, raw in attrs.items() if (v := _normalize_attr(raw)) is not None}
     planning = _PLANNING.get()
@@ -445,7 +444,7 @@ def composite_plan(sm: str, name: str, decomposition: Callable, attrs: Mapping[s
     once for each composite, attributes, operand types and device."""
     from dew._rime.rows_dispatch import target_facts
 
-    return _plan_of(sm, target_facts(), name, decomposition, tuple(sorted(attrs.items())),
+    return _plan_of(sm, target_facts(sm), name, decomposition, tuple(sorted(attrs.items())),
                     tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands))
 
 

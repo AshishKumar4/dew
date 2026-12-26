@@ -15,10 +15,9 @@ from typing import TYPE_CHECKING, overload
 
 from dew import _cache, _records
 from dew._code import op_provenance
-from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.templates import kept_lowerings, kernel_names
-from dew.nn.kernels.templates.kernel_names import kernel_of, launch_name
-from dew.nn.kernels.templates.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
+from dew.nn.kernels import generation, kept_lowerings, kernel_names, verdict_store
+from dew.nn.kernels.kernel_names import kernel_of, launch_name
+from dew.nn.kernels.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
 
 if TYPE_CHECKING:
     import tokamax
@@ -46,6 +45,12 @@ class _Pending:
     @functools.cached_property
     def identity(self) -> str:
         return self.describe(self.caller)
+
+    @functools.cached_property
+    def shared_identity(self) -> str:
+        """The selector identity compared both at compilation and at spill settlement."""
+        selector = self.caller.symbol
+        return self.identity if selector is self.caller else self.describe(selector)
 
     @functools.cached_property
     def signature(self) -> str:
@@ -177,6 +182,16 @@ def named(name: str | None) -> str | None:
     return took
 
 
+def emitted_name(name: str) -> str:
+    """A rank-independent Triton symbol. The local name still identifies a spill and its config."""
+    pending = _TRACING.get()
+    if pending is None or pending.shared_identity == pending.identity:
+        return name
+    identity = pending.shared_identity
+    kernel, _, index = kernel_of(name)
+    return launch_name(kernel, _digest(f"{identity}|{pending.config!r}"), index)
+
+
 def kernel_identity(name: str) -> str | None:
     """What decides the body of the kernel this process named `name` (`named`), the same in every process:
     the full digest of all it is traced from (`kernel_names.stated`) and of Dew's code it runs
@@ -223,7 +238,8 @@ def launch_digest() -> str | None:
     if pending.digest is None:
         digest = _digest(pending.signature)
         launch = Launch(pending.identity, pending.op, pending.config, pending.padded(),
-                        context=pending.context, provenance=pending.provenance)
+                        context=pending.context, provenance=pending.provenance,
+                        shared=pending.shared_identity)
         with _GUARD:
             _LAUNCHES.setdefault(digest, launch)
         pending.digest = digest

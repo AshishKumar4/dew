@@ -137,7 +137,7 @@ def test_a_mapped_products_bias_epilogue_keeps_its_hooks_signature(route):
     map over a batch of calls, its hook branching on its side's shape: the product and both gradients the
     plain sum's, bitwise, the hook reading its side as one call's (row 15221: folded to a groups' side, it
     read another shape)."""
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.hooks import Hook, Side
 
     rows, matrix = _integers(31, 3, 64, 128), _integers(32, 128, 64)
     bias = _integers(33, 3, 1, 64).astype(jnp.float32)
@@ -205,7 +205,7 @@ def test_a_kernel_gradient_of_normed_rows_is_the_normed_rows_own(route, grouped)
     own product (check 1, against float64), on XLA's route whichever route the call names."""
     from reference_error import assert_as_exact
 
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.hooks import Hook, Side
 
     sizes_of = (0, 70, 1, 129, 56, 0) if grouped else (256,)
     sizes = jnp.asarray(sizes_of, jnp.int32) if grouped else None

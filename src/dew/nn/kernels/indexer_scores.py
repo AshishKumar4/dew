@@ -12,8 +12,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 
-from dew.nn.kernels import launches
-from dew.nn.kernels.templates import outputs
+from dew.nn.kernels import launches, outputs
 from dew.nn.paged_entries import PagedEntries
 
 QUERIES = 64

@@ -176,7 +176,10 @@ def test_splash_counts_packed_windows_in_each_document():
 
 
 def test_splash_reads_device_visibility_as_operands():
+    from test_lowering import _operations
+
     from dew.nn.attention_masks import KeyBits
+    from dew.nn.kernels import generation
 
     q = jnp.zeros((2, 128, 2, 64))
     valid = jax.device_put(np.arange(128) < 2)
@@ -196,6 +199,82 @@ def test_splash_reads_device_visibility_as_operands():
     (_, expected), pull = derivative(q, values, valid, KeyBits(words), implementation="reference")
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(grad, pull)
+
+    def bounded(q, k, v, keys, lo, hi, docs, gate, *, implementation="tpu", query_slots=None):
+        y = scaled_dot_product_attention(q, k, v, causal=True, sliding_window=32, softcap=1., mask=gate,
+                                         implementation=implementation, segment_ids=docs, key_valid=keys,
+                                         key_value_seq_starts=lo, key_value_seq_lengths=hi,
+                                         query_slots=query_slots)
+        return y.sum(), y
+
+    # Each document can see at most two distinct values here. Empty rows and gaps are exact.
+    at = jnp.arange(128)
+    ids = jnp.broadcast_to(1 + at // 64, (2, 128))
+    keys = (at[None, :] % 64 == jnp.array([[2], [5]])) | (at[None, :] % 64 == 8)
+    bounds = keys, jnp.array([4, 0]), jnp.array([128, 64]), ids
+    step = jax.value_and_grad(bounded, argnums=(0, 1, 2), has_aux=True)
+    # Four grouped heads read distinct columns of the same keys, the last one none.
+    columns = (at % 64 == jnp.array([2, 5, 8, 9])[:, None])[None, :, None]
+    grouped = jnp.ones((2, 128, 4, 64)), q, values.at[:, :, 1].multiply(2), *bounds, columns
+
+    for operands in ((q, q, values, *bounds, (at % 3 != 1)[None, None, :, None]), grouped):
+        jax.tree.map(np.testing.assert_array_equal, jax.jit(step)(*operands),
+                     step(*operands, implementation="reference"))
+
+    # Query slots force a dynamic mask. Exercise the bounded walk where a
+    # complete mask would exceed device memory.
+    slots = jnp.broadcast_to(at, ids.shape)
+    with generation.assumed(generation.gpu_target("v5e").replace(memory=64 << 10)):
+        walk = jax.jit(lambda *args: step(*args, implementation="auto", query_slots=slots))
+        actual = walk(*grouped)
+    jax.tree.map(np.testing.assert_array_equal, actual, step(*grouped, implementation="reference",
+                                                             query_slots=slots))
+
+    # A per-row key vector must not grow into a score matrix, in either direction.
+    length = 4096
+    rows = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
+    vector = jax.ShapeDtypeStruct((2, length), bool)
+    packed = KeyBits(np.full((1, length // 32, length), -1, np.int32))
+
+    columns = (2, 2, 1, length)
+    for shape, runs in (((1, 1, length, 1), None), (columns, None), (columns, packed)):
+        def loss(x, valid, gate, runs=runs):
+            return scaled_dot_product_attention(x, x, x, key_valid=valid, mask=gate, causal=True,
+                                                key_runs=runs, softcap=1.0, implementation="tpu").sum()
+        lowered = jax.jit(jax.grad(loss)).lower(rows, vector, jax.ShapeDtypeStruct(shape, bool))
+        assert not [op for op, _, _, written in _operations(lowered)
+                    if any(shape[-2:] == (length, length) for shape, _ in written)]
+
+
+@pytest.mark.mesh(devices=2)
+def test_splash_sums_grouped_head_gradients_before_rounding_on_each_shard():
+    from jax.sharding import PartitionSpec as P
+    from sharded import MOVES, collective_axes, layer_scope, placed_on, tpu_mesh
+
+    def pull(q, kv, columns, dy):
+        def read(v):
+            return scaled_dot_product_attention(q, kv, v, causal=True, mask=columns, implementation="tpu")
+        return jax.vjp(read, kv)[1](dy)[0]
+
+    q = np.zeros((1, 128, 4, 64), jnp.bfloat16)
+    kv = q[:, :, ::2]
+    # Both heads of each group contribute to its first value. Rounding either
+    # contribution to bf16 before adding the other would lose their sum's low bit.
+    dy = q.copy()
+    dy[:, 0, ::2] = 1
+    dy[:, 1, ::2] = dy[:, 0, 1::2] = 3 / 1024
+    columns = np.zeros((1, 4, 1, 128), bool)
+    columns[..., 0] = columns[:, 1::2, :, 2] = True
+    mesh = tpu_mesh(tensor=2)
+    split = P(None, None, "tensor")
+    with layer_scope(), jax.set_mesh(mesh):
+        args = placed_on((q, kv, columns, dy), (split, split, P(None, "tensor"), split), mesh)
+        compiled = jax.jit(pull).lower(*args).compile()
+        grad = compiled(*args)
+    assert not {op for op, _ in collective_axes(compiled, mesh, values=True)}.intersection(MOVES)
+    expected = np.zeros_like(kv)
+    expected[:, 0] = 1 + 6 / 1024
+    np.testing.assert_array_equal(grad, expected)
 
 
 @on_tpu

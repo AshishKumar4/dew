@@ -19,8 +19,8 @@ from ahead_programs import arguments
 from jax.experimental import topologies
 
 from dew._devices import pool_share
+from dew.nn.kernels import refusals
 from dew.nn.kernels.generation import assumed
-from dew.nn.kernels.templates import refusals
 from dew.telemetry.compiles import compiled_in, dumps
 from dew.training.ahead import BuildTarget
 
@@ -33,6 +33,7 @@ HERE = """
 import pickle
 import sys
 
+import jax
 import numpy as np
 from ahead_programs import programs
 
@@ -43,10 +44,15 @@ generation, multiprocessors = sys.argv[1], int(sys.argv[2])
 with open(sys.argv[3], "rb") as file:
     arrays = pickle.load(file)
 here = {}
-for name, (function, _) in programs(generation).items():
-    # Under the facts the build used: this GPU's generation and its own multiprocessors.
-    with assumed(built_target(generation, multiprocessors)):
-        here[name] = np.asarray(owned_program(function)(*arrays[name]))
+device = jax.devices()[0]
+mesh = jax.sharding.Mesh(np.array([device]), ("devices",))
+placement = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+# Match compile_programs' input and output placements. XLA keys a fusion's tuned choice
+# on its result sharding, even for a single device.
+with assumed(built_target(generation, multiprocessors, device_kind=device.device_kind)), jax.set_mesh(mesh):
+    for name, (function, _) in programs().items():
+        run = owned_program(function, out_shardings=placement)
+        here[name] = np.asarray(run(*jax.device_put(arrays[name], placement)))
 with open(sys.argv[4], "wb") as file:
     pickle.dump(here, file)
 """
@@ -58,12 +64,12 @@ UNTUNED = 3
 BUILD = f"""
 import sys
 
-from dew.nn.kernels.templates import compiling
+from dew.nn.kernels import compiling
 from dew.training.ahead import compile_programs
 from ahead_programs import programs
 
 try:
-    built = compile_programs(programs(sys.argv[1]), sys.argv[1], int(sys.argv[3]), topology=sys.argv[4])
+    built = compile_programs(programs(), sys.argv[1], int(sys.argv[3]), topology=sys.argv[4])
 except ValueError as refused:
     if isinstance(refused.__cause__, compiling.Untuned):
         sys.exit({UNTUNED})
@@ -388,7 +394,7 @@ def test_programs_built_with_no_gpu_run_on_this_gpu_with_nothing_compiled_bit_fo
         environment.get("XLA_FLAGS", ""), "--xla_gpu_autotune_level", "--xla_gpu_deterministic_ops", picks,
         mode), f"{picks}={tmp_path / 'picks'}"))
     environment["JAX_COMPILATION_CACHE_DIR"] = str(tmp_path / "cache")
-    arrays = {name: [np.asarray(array) for array in drawn] for name, drawn in arguments(generation).items()}
+    arrays = {name: [np.asarray(array) for array in drawn] for name, drawn in arguments().items()}
     (tmp_path / "arguments.pkl").write_bytes(pickle.dumps(arrays))
     topology = tmp_path / "topology.bin"
     topology.write_bytes(topologies.get_attached_topology("cuda").serialize())
@@ -551,7 +557,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.kernels.options import RIME_REWRITER_PASS, without_pass
-from dew.nn.kernels.templates import compiling
+from dew.nn.kernels import compiling
 
 lowered = jax.jit(jnp.matmul).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16)
                                       for shape in ((1004, 1020), (1020, 1036))))
@@ -707,8 +713,7 @@ def test_a_program_compiled_ahead_for_compile_only_gpus_of_no_stated_memory_comp
     from reference_error import with_gradients
     from truths_ahead import named
 
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, generation
     from dew.training.ahead import Executable
 
     hooks = stability.PORTABLE_SITES["scalar delta"]

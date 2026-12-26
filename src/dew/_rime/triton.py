@@ -15,8 +15,7 @@ from jax.extend import core as jcore
 from dew._rime import facts, op_work
 from dew.nn import programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
-from dew.nn.kernels import targets
-from dew.nn.kernels.templates import kernel_names
+from dew.nn.kernels import kernel_names, targets
 
 _FORMS = {**dict.fromkeys(op_work.APPROXIMATED, facts.Work(exponentials=1)),
           correctly_rounded_divide_p: facts.IEEE_DIVISION}

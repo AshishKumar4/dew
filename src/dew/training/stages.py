@@ -56,12 +56,13 @@ import optax
 from jax.sharding import Mesh, NamedSharding
 
 from dew._keys import parameter_key, parameters_key
+from dew.batch import FROZEN, Variables, everything, select
 from dew.distributed.held_rows import HeldRows
-from dew.mesh import STAGE_AXIS, LayoutRefused
+from dew.mesh import STAGE_AXIS, LayoutRefused, kept_axes
 from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
-from dew.nn.sharding import boxed, held_by_stage, spec_partitions, with_partitions
+from dew.nn.sharding import boxed, held_by_stage, spec_partitions, stored_at, with_partitions
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -69,9 +70,21 @@ if TYPE_CHECKING:
     from dew.distributed.placement import Layout
     from dew.nn.backbones.decoder_stack import DecoderBank, RowCut, RowStack
     from dew.nn.sharding import Schedule
+    from dew.objectives.base import Objective
     from dew.state import TrainState
 
 _log = logging.getLogger(__name__)
+
+
+def ema_fields[L, E](objective: Objective[L, E], variables: Variables) -> Variables | None:
+    """The mirror a fresh state holds, on the original paths of the draw, before stacking."""
+    from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING
+
+    ema = objective.ema
+    if ema is None:
+        return None
+    return select(variables, lambda path: path[0] != NVFP4_PENDING
+                  and (path[0] != NVFP4_HISTORY or objective.ema_is_reference) and ema.follows(path))
 
 
 def _walked(tree, sites: Sequence[DecoderBank], convert: Callable[[DecoderBank, str, Mapping], Mapping],
@@ -152,14 +165,15 @@ class StageLocal:
            optimizer: optax.GradientTransformation | None = None, progressed: bool = False,
            layout: Layout | None = None) -> StageLocal:
         """`_of`'s stage-local runs, and the host tables `layout` holds padded (`HeldRows.of`)."""
-        staged = cls._of(objective, mesh, local=local, optimizer=optimizer, progressed=progressed)
+        staged = cls._of(objective, mesh, layout=layout, local=local, optimizer=optimizer,
+                         progressed=progressed)
         if layout is None or not layout.host_parameters:
             return staged
         with boxed(objective.parameter_axes):
             return dataclasses.replace(staged, tables=HeldRows.of(layout, mesh, objective.drawn_shapes()))
 
     @classmethod
-    def _of(cls, objective, mesh: Mesh, *, local: bool = True,
+    def _of(cls, objective, mesh: Mesh, *, layout: Layout | None, local: bool = True,
             optimizer: optax.GradientTransformation | None = None, progressed: bool = False) -> StageLocal:
         """How a trainer over `mesh` keeps `objective`'s pipelined runs, or on one stage the runs its
         decoder's scan reads (`Objective.stage_sites` at one stage), from its tree's shapes, traced only
@@ -185,19 +199,28 @@ class StageLocal:
                           "its state keeps every layer whole on every stage", type(objective).__name__,
                           stages)
             return cls((), mesh)
-        if stages == 1 and kernel_named(Choice.LAYER_SCAN) is None and gathering_planned(objective, shapes):
-            # Its plan may read the looped block gathered once, which reads the state's stored layers beside
-            # no run stacked of any decoder (`StepCompiler.stated_gathering`): one stage's scan keeps every
-            # run on its layers (the scanned default's review: a PPO critic stacked beside a looped actor kept
-            # the actor's block from its gathered read).
-            return cls((), mesh)
         # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
         # every collection, which the pipeline restacks as it would any stored layers; so does a looped
         # block whose passes read it gathered by layer (`DecoderBank.gathered`).
         from dew.inference.banks import in_namespace
 
-        staged = cls(tuple(site for site in declared if not site.gathered and not any(
-            site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values())), mesh)
+        gather = (gathering_planned(objective, shapes, mesh, layout=layout)
+                  if stages == 1 and kernel_named(Choice.LAYER_SCAN) is None else None)
+        selected = (ema_fields(objective, shapes) if objective.ema is not None
+                    and objective.ema.select is not everything else None)
+        sites = []
+        for site in declared:
+            if site.gathered or (gather is not None and site.namespace == gather.root):
+                continue
+            if any(site.view.splits(tree) for tree in in_namespace(shapes, site.namespace).values()):
+                continue
+            if selected is not None:
+                view = site.view.mirrored(in_namespace(selected, site.namespace))
+                if view is None:
+                    continue
+                site = dataclasses.replace(site, view=view)
+            sites.append(site)
+        staged = cls(tuple(sites), mesh)
         whole = whole_reading(optimizer, shapes, staged, progressed=progressed)
         if whole and stages == 1:
             # One stage's state keeps its runs on their layers, which its step runs apart (`scanned`).
@@ -254,14 +277,18 @@ class StageLocal:
         alike; a state on its layers, or stacked as this run stacks, as it is."""
         from dew.nn.backbones.layer_names import stacked_by_stage, stage_count
 
-        held = stage_count(state.variables)
-        if not stacked_by_stage(state.variables) or (self.sites and held == self.stages):
-            # A host table it holds padded taken at its own rows, as a run hands it on, onto its placement's.
-            return self.state(state, self.tables.padded) if self.tables.entries else state
-        shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(np.shape(leaf), leaf.dtype), state.variables)
-        sites = objective.stage_sites(shapes, held)
-        return self.state(state, lambda tree: _walked(
-            tree, sites, lambda site, where, node: site.view.layer_form(node, _layer_rows)))
+        if stacked_by_stage(state.variables):
+            held = stage_count(state.variables)
+            # The same stage count can still hold different banks, e.g. both actor and
+            # critic stacked where this run only stacks the critic.
+            if (not self.sites or held != self.stages or jax.tree.structure(state.variables)
+                    != jax.tree.structure(self.staged_shapes(objective.drawn_shapes()))):
+                shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(np.shape(x), x.dtype), state.variables)
+                sites = objective.stage_sites(shapes, held)
+                state = self.state(state, lambda tree: _walked(
+                    tree, sites, lambda site, where, node: site.view.layer_form(node, _layer_rows)))
+        # A supplied table takes the destination's vocabulary padding, like all its mirrors.
+        return self.state(state, self.tables.padded) if self.tables.entries else state
 
     def holds(self, variables) -> bool:
         """Whether `variables` hold their runs stacked by stage."""
@@ -634,14 +661,75 @@ def _layered_entries(sites: tuple[DecoderBank, ...], stacked: tuple[Mapping, ...
                  for site, held in zip(sites, stacked, strict=True))
 
 
-def gathering_planned(objective, variables) -> bool:
-    """Whether `objective`'s looped decoder over `variables` (arrays or shapes) leaves its block's read to the
-    plan (`Loop.gathered` unstated), which may read it gathered once (`FitSearch.gathered_copy`)."""
+@dataclasses.dataclass(frozen=True)
+class GatheredLeaf:
+    """A gathered read, the extra elements per device and the gradient it keeps until the last pass."""
+    path: tuple[str, ...]
+    shape: tuple[int, ...]
+    extra: int
+    itemsize: int
+    summed: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class GatheredLoop:
+    root: tuple[str, ...]
+    span: tuple[int, int]
+    leaves: tuple[GatheredLeaf, ...]
+
+
+def gathering_planned[L, E](objective: Objective[L, E], variables: Variables, mesh: Mesh, *,
+                             layout: Layout | None = None, token_axes: Sequence[str] = ()
+                             ) -> GatheredLoop | None:
+    """The loop's FSDP reads, if any grows on this mesh. Before placement, use the run's layout
+    on the draw. During fit search, read the shardings already on the candidate. An independent
+    stack in another part of the objective has no bearing on the choice."""
+    from dew.nn.backbones.layer_names import stacks_run
+    from dew.nn.backbones.loop_gathering import gathered_axes, gathered_passes, stream_axes
     from dew.nn.protocols import Looped
+    from dew.training.narrow import dict_keys, stored_root
 
     looped = objective.looped(variables)
-    decoder = None if looped is None else looped[0]
-    return isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.planned_read
+    if looped is None:
+        return None
+    decoder, store = looped
+    if (not isinstance(decoder, Looped) or decoder.loop is None or not decoder.loop.planned_read
+            or decoder.loop.steps < 2 or stacks_run(store.get("params", {}))):
+        return None
+    span = gathered_passes(decoder, store, mesh, planned=True)
+    if span is None:
+        return None
+    root = stored_root(variables, store) or ()
+    with objective.boxes(), stored_at(*root):
+        if layout is not None:
+            from dew.distributed.placement import placed_shapes
+
+            token_axes = stream_axes(layout.axis_rules)
+            placed = placed_shapes(variables, layout.shardings(mesh, variables))
+            # An objective can omit subtrees even at the same root, such as a distillation's
+            # feature projections beside the student.
+            selected = objective.looped(placed)
+            if selected is None:
+                return None
+            decoder, store = selected
+        dropped = gathered_axes(tuple(axis for axis in token_axes if mesh.shape.get(axis, 1) > 1))
+        reads = []
+        for collection in ("params", FROZEN):
+            for path, leaf in jax.tree_util.tree_leaves_with_path(store.get(collection, {})):
+                keys = dict_keys(path)
+                if not decoder.gathered_reads(keys, leaf.ndim):
+                    continue
+                if isinstance(leaf.sharding, NamedSharding):
+                    spec = leaf.sharding.spec
+                    kept = kept_axes(spec, lambda axis: axis not in dropped)
+                    held = NamedSharding(mesh, kept).shard_shape(leaf.shape)
+                    local = NamedSharding(mesh, spec).shard_shape(leaf.shape)
+                else:
+                    held = local = leaf.shape
+                reads.append(GatheredLeaf(keys, held, math.prod(held) - math.prod(local),
+                                          leaf.dtype.itemsize, collection == "params"
+                                          and decoder.summed_reads(keys, leaf.ndim)))
+    return GatheredLoop(root, span, tuple(reads)) if any(read.extra for read in reads) else None
 
 
 def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local: StageLocal, *,
@@ -667,20 +755,19 @@ def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local:
     with local.held():
         layer_params = shapes["params"]
         layer_state = jax.eval_shape(optimizer.init, layer_params)
-        # The state as a run holds it: built over the layer tree, then stacked (`StageLocal.state`).
-        state = local.staged_shapes(layer_state)
-        if solves_equations(state):
+        if solves_equations(layer_state):
             # Its update is a solve of the step's system over every parameter at once (`dew.gauss_newton`),
             # read from the statistics the step hands it, not its gradient a layer at a time.
             return ["a Gauss-Newton solve, over every parameter at once"]
-        if clips_qk(state):
+        if clips_qk(layer_state):
             return ["a QK-Clip, which reads the attention maxima its forward reports for each layer"]
         params = local.staged_shapes(shapes)["params"]
         try:
             built = jax.eval_shape(optimizer.init, params)
+            # A mask can split the optimizer's mirrors even where its parameters stack.
+            state = local.staged_shapes(layer_state)
         except ValueError:
-            # optax refuses a tree its build was given for another (a mask of the layers' paths).
-            return ["a transformation built against the layer tree, which builds over no stacked one"]
+            return ["a transformation whose parameter or optimizer tree differs across layers"]
         if _schema(built) != _schema(state):
             return ["a transformation whose build reads its tree's shapes, deciding otherwise when stacked"]
         held_leaves = len(jax.tree.leaves((layer_params, layer_state, layer_params)))

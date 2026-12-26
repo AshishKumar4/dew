@@ -92,7 +92,7 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.sharding import boxed
     from dew.training import Layout
-    from dew.training.memory import gathered_layer_bytes, step_options
+    from dew.training.memory import ASYNC_COMPUTE, LATENCY_HIDING, gathered_layer_bytes, step_options
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
                               max_seq_len=16)
@@ -115,6 +115,15 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
     assert merger("sm89", (8, 32), "diloco") == merger("sm89", (8, 32)) != merger("sm89", (16, 32))
 
     limit = "xla_gpu_experimental_parallel_collective_overlap_limit"
+    single = AbstractMesh((1,), ("fsdp",))
+    gpu, = compile_only_gpus("sm90", 1)
+    host = jax.sharding.make_single_device_sharding(gpu, memory_kind="pinned_host")
+    placement = {"opt_state": (host, host, host.with_memory_kind("device")), "ema": host}
+    with generation.assumed("sm90"):
+        assert ASYNC_COMPUTE not in (step_options(objective, {}, {}, single) or {})
+        for mesh in (single, AbstractMesh((2,), ("fsdp",))):
+            options = dict(step_options(objective, {}, {}, mesh, hosted=placement) or {})
+            assert options[LATENCY_HIDING] and options[ASYNC_COMPUTE] == 6
 
     mixed = LMObjective(CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2,
                                           mlp_features=64, max_seq_len=16, mixture=Mixture(experts=8)), 16)
@@ -161,7 +170,11 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
 
     _check_gathered_layer_copy_bytes(model, mesh)
 
-    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3 --xla_gpu_dot_merger_threshold_mb=5")
+    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3 --xla_gpu_dot_merger_threshold_mb=5 "
+                                   f"--{LATENCY_HIDING}=false --{ASYNC_COMPUTE}=3")
+    with generation.assumed("sm90"):
+        explicit = step_options(objective, {}, {}, single, hosted=placement) or {}
+        assert LATENCY_HIDING not in explicit and ASYNC_COMPUTE not in explicit
     assert overlap(mixed, expert=4, fsdp=2) is None
     assert merger("sm89", (2, 128)) is None
 

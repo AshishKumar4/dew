@@ -104,8 +104,8 @@ def test_two_lowerings_of_one_text_reading_other_arguments_or_typing_other_resul
     each pair is two programs to every match within a process (`program_key`) and across them
     (`program_digest`), so a block compiling programs once (`compiling.compiled_once`) hands each its own
     executable, which answers its own sum and its own type, never the other's."""
+    from dew.nn.kernels import compiling
     from dew.nn.kernels.options import program_digest, program_key, text_digest
-    from dew.nn.kernels.templates import compiling
 
     x, y = jnp.arange(4.0), jnp.arange(4.0) + 10.0
     pairs = [((jax.jit(lambda a, b: a * 2.0).lower(x, y), jax.jit(lambda a, b: b * 2.0).lower(x, y)), (x, y)),
@@ -127,8 +127,8 @@ def test_two_traces_computing_one_host_table_are_one_program_and_another_tables_
     a new array each trace: two traces of it are one program within a process (`program_key`), so a
     relowered step takes the executable its first lowering compiled, while a table of other content is
     another program, which a block compiling programs once (`compiling.compiled_once`) compiles apart."""
+    from dew.nn.kernels import compiling
     from dew.nn.kernels.options import constants, program_key
-    from dew.nn.kernels.templates import compiling
 
     def step(x, scale):
         positions = np.arange(64, dtype=np.float32)[:, None] * np.arange(32, dtype=np.float32)[None, :]

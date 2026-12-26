@@ -27,8 +27,7 @@ from jax.extend.mlir.dialects import sdy, stablehlo
 
 from dew import _cache, _records, communicators
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
-from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import generation, refusals, targets
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
 
@@ -1019,7 +1018,7 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     neither loaded nor read. `first` is its first compile where another thread made it (`attempts`);
     `kept_from` given, the lowering the kept executable was compiled from is appended to it."""
     if triton_names(lowered):
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels import report
 
         executable = report.kept(lowered, options, relower=relower, first=first, kept_from=kept_from,
                                  pool_gather=pool_gather)

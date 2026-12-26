@@ -76,10 +76,11 @@ jobs:
           shopt -s nullglob
           python3 tools/armada/compiled.py join ~/.cache/dew-programs "$KEPT_BYTES" "$RUNNER_TEMP"/left/*/*.tar
         env:
-          # A target's programs: six full ones, one of each CPU GitHub gives, are 4.8 GB of the repository's
-          # 10.7, beside the 5.3 of environments and fixtures every shard starts from. All that main's tests
-          # read of one JAX is some 2.7 GB (2026-12-25).
-          KEPT_BYTES: "800000000"
+          # The one target's programs, twice while a landing's replace the last's, are 4.4 GB of the
+          # repository's 10.7, beside the 5.6 of environments and fixtures every shard starts from. A shard
+          # restores them in some 10 s. All that main's tests read of one JAX is some 2.7 GB (2026-12-25), a
+          # cold train's shards 0.7 of it.
+          KEPT_BYTES: "2200000000"
       # A later landing's programs stay the newest: an older landing's job, run again, adds none after them.
       - id: order
         env: &asking

@@ -436,8 +436,8 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
 
     from dew.distributed.placement import unboxed
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import assembled, refusals
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import assembled, refusals
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import MeshSpec
 

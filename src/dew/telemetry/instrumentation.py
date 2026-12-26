@@ -16,6 +16,7 @@ import functools
 import importlib
 import importlib.util
 import json
+import logging
 import math
 import re
 import weakref
@@ -129,7 +130,7 @@ class _Call:
 
 
 _RIME_KERNEL = "__rime$kernel"
-"""The custom call `librime_xla` lowers a Rime launch (a `rime.*` composite, `lowered.rime_launch`) to."""
+"""The custom call XLA emits for both planned composites and regions Rime fuses after partitioning."""
 
 _XLA_CALLS: dict[str, _Call] = {
     _RIME_KERNEL: _Call("rime"),
@@ -195,7 +196,7 @@ PALLAS = ("triton", "mosaic_gpu", "mosaic_tpu")
 
 def kernel_launch(target: str) -> bool:
     """Whether `target` is a kernel launch's (a Pallas kernel's or Rime's, `custom_call_kind`): the custom
-    calls whose frontend attributes state their own outputs (`templates.outputs.OUTPUT_DIMS`). A library
+    calls whose frontend attributes state their own outputs (`outputs.OUTPUT_DIMS`). A library
     call XLA makes of a composite's decomposition it inlines (a cuBLAS GEMM) carries the composite's
     attributes too, which state the composite's outputs, none of its own."""
     return custom_call_kind(target) in (*PALLAS, "rime")
@@ -300,6 +301,36 @@ def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
     return hlo.module_from_text(source if isinstance(source, str) else '\n'.join(source))
 
 
+def _walked(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled) -> hlo.Module | None:
+    """The module `source` holds, read (`hlo.walk`): a module read or serialized as it is, any other as
+    `hlo_module` reads it; None for an executable that holds no module."""
+    held = source if isinstance(source, (bytes, hlo.Module)) else hlo_module(source)
+    return None if held is None else hlo.walk(held)
+
+
+DECLINED = "rime.declined"
+"""The frontend attribute of a compiled module that XLA's Rime pass writes of each launch it declined after
+partitioning (`declined_launches`): a JSON list, each launch's composite's `name` and the decline's
+`reason`; none where it declined none, or where the pass did not run."""
+
+
+def declined_launches(source: str | hlo.Module | jax.stages.Compiled) -> tuple[dict[str, str], ...]:
+    """Each launch a compiled module planned that XLA's Rime pass declined after partitioning, its composite
+    inlined in its place and its decomposition run (`DECLINED`, row 20259): by its composite's name and why.
+    The module records these even when XLA's inliner leaves no attribute on an instruction."""
+    from dew._rime.composites import rime_composites_supported
+
+    # A build without the composite pass has no module attribute binding either.
+    if not rime_composites_supported():
+        return ()
+    if isinstance(source, jax.stages.Compiled):
+        modules = hlo.compiled_modules(source)
+    else:
+        modules = (source.native if isinstance(source, hlo.Module) else hlo.module_from_text(source),)
+    return tuple(launch for module in modules if (stated := module.frontend_attributes.get(DECLINED))
+                 for launch in json.loads(stated))
+
+
 def _integer(literal, element: str) -> int | None:
     """The integer a scalar constant of `element` type holds (`xla.LiteralProto`), None for any other."""
     kind = _INTEGER_TYPE.match(element)
@@ -335,8 +366,7 @@ def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled
     many fusions reads again for each of its instructions (row 13739: 286,407 instructions, 10 s a
     count). A module read (`hlo.walk`), or its serialization (`HloModuleProto` bytes, as a record keeps
     it), is read as it is."""
-    held = source if isinstance(source, (bytes, hlo.Module)) else hlo_module(source)
-    module = None if held is None else hlo.walk(held)
+    module = _walked(source)
     computations: dict[str, _Computation] = {}
     names: dict[tuple[str, str, int], Traced] = {}
     entry = None
@@ -747,9 +777,8 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
         return _Work(hardware if declared is None else float(declared), hardware,
                      instruction.frontend.get(BOUNDED) == "1")
     if call.kind == 'rime':
-        # A Rime launch's work is its composite's statement of it (`dew._rime.composites.common.Work`): the
-        # model's (`MODEL_FLOPS`) and the hardware's (`HARDWARE_FLOPS`), at most its data's where it declares
-        # them the most (`BOUNDED`); unsized where it states none or declares its count cannot (`UNSIZED`).
+        # Both composites and fused HLO regions state their model and hardware work on the launch.
+        # A bound applies to both. An unsized launch leaves both unknown.
         declared = instruction.frontend.get(MODEL_FLOPS)
         if declared is None or instruction.frontend.get(UNSIZED) == "1":
             return None
@@ -1113,21 +1142,25 @@ class StepFlops:
     (a counted bound beside a predicate, `_counted_trips`: a walk over the
     segments its data holds, at most its bound's), or a kernel's that declares
     its statement the most its data takes (`BOUNDED`: a grouped GEMM's), so
-    where any is, both are upper bounds (`bound`)."""
+    where any is, both are upper bounds (`bound`). `declined` counts the
+    launches its programs planned that XLA's Rime pass declined after
+    partitioning (`declined_launches`), once per site per program invocation."""
 
     model: float
     hardware: float
     unsized: float = 0.0
     bounded: float = 0.0
+    declined: float = 0.0
 
     def __add__(self, other: "StepFlops") -> "StepFlops":
         return StepFlops(self.model + other.model, self.hardware + other.hardware,
-                         self.unsized + other.unsized, self.bounded + other.bounded)
+                         self.unsized + other.unsized, self.bounded + other.bounded,
+                         self.declined + other.declined)
 
     def __rmul__(self, calls: float) -> "StepFlops":
         """The FLOPs of `calls` such calls (a step split into microbatches, a loop's trips)."""
         return StepFlops(calls * self.model, calls * self.hardware, calls * self.unsized,
-                         calls * self.bounded)
+                         calls * self.bounded, calls * self.declined)
 
     @property
     def bound(self) -> str:
@@ -1140,13 +1173,18 @@ class StepFlops:
         """The interval's HLO utilizations of `steps` steps of `step_time` seconds each, of `peak`
         (`model_flops_utilization`): train/hfu off `hardware` and train/hlo_flops_util off `model`,
         each named by what the counts are (`bound`), beside train/unsized_kernels, the launches a step,
-        where any launch's work went uncounted."""
+        where any launch's work went uncounted, and train/declined_launches, the launches its programs
+        planned that XLA's Rime pass declined (`declined`), where any is."""
         bound = self.bound
         scalars = {_logged_name(name, bound): utilization
                    for name, counted in (("hlo_flops_util", self.model), ("hfu", self.hardware))
                    if (utilization := model_flops_utilization(counted / steps, step_time, peak))
                    is not None}
-        return {**scalars, "train/unsized_kernels": self.unsized / steps} if self.unsized else scalars
+        if self.unsized:
+            scalars["train/unsized_kernels"] = self.unsized / steps
+        if self.declined:
+            scalars["train/declined_launches"] = self.declined / steps
+        return scalars
 
 
 NO_FLOPS = StepFlops(0.0, 0.0)
@@ -1485,11 +1523,20 @@ def hlo_flops(source: str | jax.stages.Compiled) -> StepFlops | None:
     once in `model` and each time it runs in `hardware`, each Pallas kernel at the cost
     it states, the model's share of it where it declares one (`MODEL_FLOPS`),
     beside the custom calls it runs whose work neither counts
-    (`StepFlops.unsized`, `sizes`)."""
-    computations, entry = _read(source, described=False)
+    (`StepFlops.unsized`, `sizes`) and the launches XLA's Rime pass declined (`declined_launches`)."""
+    module = _walked(source)
+    if module is None:
+        return None
+    declines = declined_launches(module)
+    if declines:
+        logging.getLogger(__name__).warning(
+            "XLA inlined composites declined after partitioning: %s", declines)
+    computations, entry = _read(module, described=False)
     if entry is None:
         return None
     found = _inclusive(entry, computations, {})
+    if declines:
+        found = replace(found, declined=float(len(declines)))
     totals = (found.model, found.hardware, found.unsized, found.bounded)
     return found if all(math.isfinite(total) for total in totals) else None
 

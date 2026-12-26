@@ -14,7 +14,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew.nn.categorical import TokenGate, entropy, label_logit, rescaled, target_loss
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
-from dew.nn.kernels.templates import hooks
+from dew.nn.kernels import hooks
 from dew.nn.precision import at_least_fp32, capped_logits
 from dew.nn.programs import narrower
 

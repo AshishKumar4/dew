@@ -12,8 +12,8 @@ from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 
-from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, kernel_of, launch_name
-from dew.nn.kernels.templates.sass import (
+from dew.nn.kernels.kernel_names import LAUNCH_SUFFIX, kernel_of, launch_name
+from dew.nn.kernels.sass import (
     moves_of,
     reconfigured,
     roles_moved,

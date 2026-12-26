@@ -57,6 +57,7 @@ from dew.interop.decoder_parts import (
     WrapperFields,
     _unread,
     decoder_tensors,
+    expert_slot,
     folder_config,
     held_parts,
     modeling_overrides,
@@ -1188,31 +1189,70 @@ def alias_groups(aliases: Collection[tuple[str, str]]) -> tuple[frozenset[str], 
     return tuple(set(groups.values()))
 
 
+@dataclasses.dataclass(frozen=True)
+class DecoderBinding:
+    """A native or verified decoder's weight map and the fields it reads."""
+
+    family: DecoderFamily
+    record: DecoderFields
+
+
 def validate_source_aliases(names: Collection[str], read: Callable[[str], Compared],
-                            config: Mapping[str, object], *, media: bool) -> tuple[tuple[str, str], ...]:
+                            config: Mapping[str, object], *,
+                            binding: DecoderBinding | WrapperFields | None) -> tuple[tuple[str, str], ...]:
     """Return the pairs of source tensor names that hold equal values.
 
     `read` decodes one tensor at a time in FP32, so no whole-checkpoint FP32
     copy is built. The pairs are checked before any narrowing cast, so a
     quantized weight and its unquantized copy can share one leaf instead of
-    rounding to different values. `media` is the loader's own reading of the
-    source as a media wrapper, its decoder under text_config, which a
-    registered family reading a nested config whole (Kimi K3) is not.
+    rounding to different values. Read spellings through the same decoder
+    binding as the load, including a decoder verified from parts.
     """
-    if config.get("model_type") == "diffusion_gemma":
+    if isinstance(binding, DecoderBinding):
+        tied = _tied_names(binding.family, binding.record, names)
+        return _text_aliases(names, read, binding.record, tied)
+    if binding is None:
         from dew.interop.diffusion_gemma import text_config
         text, _, aliases = _denoiser_sources(names, read, text_only=False)
         fields = translate_config(text_config(config))
-    elif media:
-        record = translate_wrapper_config(config)
-        sources, aliases = _wrapper_sources(names, read, record)
-        text, fields = sources["language_model"], record["text"]
     else:
-        fields = translate_config(config)
-        family = families()[_records.text(config.get("model_type"), "model_type")]
-        return _text_aliases(names, read, fields, _tied_names(family, fields, names))
+        sources, aliases = _wrapper_sources(names, read, binding)
+        text, fields = sources["language_model"], binding["text"]
     tied = _text_aliases(text, lambda name: read(text[name]), fields)
     return aliases + tuple((text[a], text[b]) for a, b in tied)
+
+
+type ExpertSlots = Callable[[str], tuple[tuple[str, ...], int] | None]
+
+
+def expert_slots(source: DecoderBinding | WrapperFields | None) -> ExpertSlots | None:
+    """Resolve each stored expert matrix to its stacked kernel and index.
+    Use the same family and local names as the decoder reader. Fused weights
+    and wrapper components outside the language model have no such slot.
+    """
+    if source is None:
+        return None
+    if isinstance(source, DecoderBinding):
+        record, family, route = source.record, source.family, None
+    else:
+        record = source["text"]
+        family = language_family(source) or _family_for_config(record)
+        route = wrapper_route(source)
+
+    def member(name: str) -> tuple[tuple[str, ...], int] | None:
+        if route is not None:
+            component, name = route(name)
+            if component != "language_model":
+                return None
+        # A fused tensor binds only after its parts have been split.
+        if family.packing(name) is not None:
+            return None
+        binding = family.routes.read(name, record)
+        if binding is None or binding.path is None or binding.path[-1] != "kernel":
+            return None
+        return expert_slot(binding.path)
+
+    return member
 
 
 def source_depths(record: DecoderFields, model_type: str | DecoderFamily | None = None

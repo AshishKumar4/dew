@@ -19,6 +19,7 @@ import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, FEATURES, TimingRegression as Regression, batches as batches
+from generation_support import RIME_LAUNCHES
 from jax.sharding import NamedSharding, PartitionSpec as P
 from recording import RecordingTracker
 
@@ -628,3 +629,29 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
     picks = pathlib.Path(autotune_dir(str(cache)))
     assert any(path.is_file() for path in picks.rglob("*"))
     assert not (cache / "xla_gpu_per_fusion_autotune_cache_dir").exists()
+
+
+@RIME_LAUNCHES
+def test_a_step_counts_the_launches_xlas_rime_pass_declined():
+    """A compiled module XLA's Rime pass wrote its declined launches into (`DECLINED`: each one's composite
+    and why) counts them among its step's FLOPs (`StepFlops.declined`), logged as train/declined_launches
+    and read back by name (`declined_launches`), averaged over an interval; a module it wrote none
+    into counts none (row 20259: a composite declined after partitioning ran its decomposition unnoticed)."""
+    from dew.telemetry.instrumentation import DECLINED, declined_launches
+
+    declined = [{"name": "rime.grouped_gmm", "reason": "a tile no partitioned shape fills"},
+                {"name": "rime.swiglu", "reason": "an alias the partitioned operands break"}]
+    body = """
+ENTRY e {
+  p = f32[8,8] parameter(0)
+  ROOT r = f32[8,8] dot(p, p), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+"""
+    stated = json.dumps(json.dumps(declined))
+    written = f"HloModule m, frontend_attributes={{{DECLINED}={stated}}}\n{body}"
+    flops = hlo_flops(written)
+    assert flops is not None and flops.declined == 2 and declined_launches(written) == tuple(declined)
+    assert (2 * flops + flops).utilizations(3, 1.0, peak=1.0)["train/declined_launches"] == 2
+    plain = hlo_flops(f"HloModule m\n{body}")
+    assert plain is not None and plain.declined == 0 and plain.hardware == flops.hardware
+    assert "train/declined_launches" not in plain.utilizations(1, 1.0, peak=1.0)

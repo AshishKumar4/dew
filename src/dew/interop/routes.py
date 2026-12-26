@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from dew import _records
-from dew.interop import decoder_parts, hf_decoders as decoders, mamba2, sources, verify
-from dew.interop.codecs import source_quantization
+from dew.interop import decoder_parts, hf_decoders as decoders, mamba2, sources, unread, verify
+from dew.interop.codecs import SourceQuantization, source_quantization
 
 if TYPE_CHECKING:
     from dew.interop.torchax_fallback import TorchAdmission
@@ -56,6 +56,27 @@ class TorchRoute:
 type SourceRoute = DecoderRoute | WrapperRoute | DiffusionGemmaRoute | VerifiedRoute | TorchRoute
 """How `Pretrained.load` reads a source, decided on its config alone before any weight downloads
 (`source_route`): each case carries what its reader reads."""
+
+
+def decoder_binding(config: Mapping[str, object], route: SourceRoute, tensors: Mapping[str, unread.Stored],
+                    codec: SourceQuantization | None, *, headers: bool = False
+                    ) -> decoders.DecoderBinding | decoder_parts.WrapperFields | None:
+    """Resolve decoder names once, before choosing stored planes or comparing aliases.
+    A verified decoder assembles its family over the names seen after decoding.
+    """
+    match route:
+        case DecoderRoute(record=record):
+            family = decoders.family_entry(_records.text(config["model_type"], "model_type"))
+            return decoders.DecoderBinding(family, record)
+        case WrapperRoute(wrapper=wrapper):
+            return wrapper
+        case VerifiedRoute(verified=verified):
+            names = tensors.keys() if codec is None else codec.tensor_names(tensors)
+            family = verified.entry(config, names)
+            fields = verified.record(config, family) if headers else verified.translate(config, names, family)
+            return decoders.DecoderBinding(family, fields)
+        case _:
+            return None
 
 
 def source_route(config: Mapping[str, object], *,

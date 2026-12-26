@@ -101,6 +101,13 @@ def test_attention_benchmark_filters_vendor_support(with_deterministic_ops):
     xla, direct, rime = tool.measure(tool.cases(config), config)
     assert not xla["served"] and not direct["served"] and rime["forward_ms"] > 0
 
+    sweep = tool.BenchmarkConfig(sequence_lengths=(32,), head_dims=(64, 192), value_dim=128,
+                                 batch_size=1, heads=2, implementations=("xla",), causal=(True,), steps=1)
+    # Use the ordinary GPU routing policy. The suite's wide CPU mode always hands XLA to reference.
+    with generation.assumed("sm90"):
+        wide, supported = tool.measure(tool.cases(sweep), sweep)
+    assert not wide["served"] and supported["served"] and supported["forward_backward_ms"] > 0, supported
+
     config = tool.BenchmarkConfig(forward_only=True)
     with generation.assumed(generation.gpu_target("g4")):
         for width, winner in ((128, "cudnn"), (256, "flash")):
@@ -116,33 +123,38 @@ def test_bidirectional_timing_keeps_future_keys_and_the_target(monkeypatch):
     import jax.numpy as jnp
 
     tool = load("benchmark_attention")
-    config = tool.BenchmarkConfig(sequence_lengths=(8,), head_dims=(8,), batch_size=1, heads=1,
+    config = tool.BenchmarkConfig(sequence_lengths=(8,), head_dims=(8, 16), batch_size=1, heads=1,
                                   implementations=("tokamax_triton",), causal=(False,), sliding_window=3,
                                   triton_device_kind="NVIDIA GeForce RTX 4090", steps=2)
 
     traces = []
 
     def call(q, k, v, *, local_window_size, **options):
+        assert q.shape[-1] == v.shape[-1]
         traces.append(jax.sharding.get_abstract_mesh().abstract_device)
         left, right = local_window_size
         return v[:, right:right + 1] - v[:, :1] + q + k * left
 
     monkeypatch.setattr(tool.tokamax, "dot_product_attention", call)
-    q = jnp.zeros((1, 8, 1, 8))
-    y = tool.attention_fn("tokamax_triton", config, causal=False)(q, q, q.at[:, 2].set(1))
-    assert jnp.all(y == 1)
+    q = jnp.zeros((1, 8, 1, 16))
+    value = q[..., :8].at[:, 2].set(1)
+    y = tool.attention_fn("tokamax_triton", config, causal=False)(q, q, value)
+    assert y.shape == value.shape and jnp.all(y == 1)
     traces.clear()
-    row, = tool.measure(tool.cases(config), config)
-    assert row["forward_backward_ms"] > 0 and traces
-    assert all(device is not None and device.device_kind == config.triton_device_kind for device in traces)
+    with tool.generation.assumed("sm89"):
+        narrow, row = tool.measure(tool.cases(config), config)
+    assert not narrow["served"] and row["forward_backward_ms"] > 0 and traces
+    assert all(device is not None and device.device_kind == config.triton_device_kind
+               and device.compute_capability == "8.9" for device in traces)
 
     def cudnn(q, k, v, **options):
         return jnp.mean(v.reshape(q.shape), axis=1, keepdims=True) + q
 
-    monkeypatch.setattr(jax.nn, "dot_product_attention", cudnn)
-    value = jnp.ones((1, 8, 1, 4))
-    y = tool.attention_fn("jax_cudnn", config, causal=True)(q, q, value)
-    assert y.shape == value.shape and jnp.all(y == 1)
+    with monkeypatch.context() as direct:
+        direct.setattr(jax.nn, "dot_product_attention", cudnn)
+        value = jnp.ones((1, 8, 1, 4))
+        y = tool.attention_fn("jax_cudnn", config, causal=True)(q, q, value)
+        assert y.shape == value.shape and jnp.all(y == 1)
 
 
 def test_ungated_reference_unavailability_does_not_change_the_exit_status(gate, tmp_path):

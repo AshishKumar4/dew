@@ -28,11 +28,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.precision import at_least_fp32, computed_einsum
 
 from . import gemm
 from .templates.gemm.hooks import ColumnLocal
-from .templates.hooks import Hook, Side
 
 
 def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array, *,

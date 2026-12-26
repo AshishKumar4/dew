@@ -805,8 +805,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, pi
     from kernel_compile import lowered_for
 
     from dew.nn import programs
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, generation
     from dew.nn.sparse_selection import top_k_keys
 
     def chosen(s, k):
@@ -934,9 +933,8 @@ def _check_sm103_chunked_qsa_compile():
     from kernel_compile import lowered_for
 
     from dew.nn.attention_masks import key_words
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import assembled, compiling, generation
     from dew.nn.kernels.lowered import kernel_calls, operations
-    from dew.nn.kernels.templates import assembled, compiling
     from dew.nn.paged_entries import PagedEntries
     from dew.nn.qsa import QSA, QSAIndexer, decode_slots, piece_bits
 

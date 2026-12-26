@@ -268,7 +268,7 @@ def row_dot(a: Iv, b: Iv, lane: Lane, fmt: Format = BFLOAT16, parts: tuple[int, 
 def _contracted(a: Iv, b: Iv, lane: Lane, fmt: Format, into: Iv | None, parts: tuple[int, int]) -> Iv:
     """`dot`'s sums over the last axis of `a` and `b` broadcast together (`dot`'s `[M, 1, K]` and `[1, N, K]`,
     `row_dot`'s rows), each `[..., K]` term exact and their sum within the native-dot contract's bound."""
-    from dew.nn.kernels.templates import product
+    from dew.nn.kernels import product
 
     pa, pb = parts
     if lane.wide and pa == 1:

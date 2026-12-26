@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.hooks import Hook
 
 
 def test_a_scaled_grouped_products_whole_output_epilogue_runs_on_its_sums():

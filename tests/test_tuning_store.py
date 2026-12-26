@@ -20,8 +20,7 @@ from process_support import assert_exits_cleanly
 from reference_error import assert_computes_the_oracle
 
 from dew import _cache
-from dew.nn.kernels import generation, launches, pick_store, tuning, tuning_run
-from dew.nn.kernels.templates import launch_names, refusals
+from dew.nn.kernels import generation, launch_names, launches, pick_store, refusals, tuning, tuning_run
 from dew.telemetry import compiles
 
 
@@ -522,7 +521,7 @@ def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_a
     from kernel_compile import triton_kernel
 
     from dew.nn import programs
-    from dew.nn.kernels.templates import kept_lowerings, kernel_names
+    from dew.nn.kernels import kept_lowerings, kernel_names
 
     launch = _HookedKernel()
     bound = launch.bind(TILE, _Hooks(None, ()))
@@ -640,7 +639,7 @@ def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritt
     another time (a container restarted over a shared cache, its environment reinstalled or moved) key
     alike, so a restart reads every verdict it stored; the library rewritten in place keys afresh (row
     12166)."""
-    from dew.nn.kernels.templates import assemblers
+    from dew.nn.kernels import assemblers
 
     first, moved = tmp_path / "first", tmp_path / "moved"
     for directory in (first, moved):

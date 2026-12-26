@@ -118,7 +118,7 @@ dependencies = [
     "s3fs>=2026.6.0",
     "pyarrow>=25.0.1",
     "array-record>=0.8.3; sys_platform != 'win32'",
-    # dew.nn.kernels.templates.report reads each Mosaic GPU kernel's binary from
+    # dew.nn.kernels.report reads each Mosaic GPU kernel's binary from
     # the protobuf its executable serializes; grain and orbax-checkpoint already
     # depend on it.
     "protobuf>=5.26",
@@ -182,7 +182,7 @@ cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post51; platform_machine == 'x86
           "jax-cuda13-plugin[with-cuda]==0.12.2.post31; platform_machine != 'x86_64'",
           "jax-cuda13-pjrt==0.12.2.post31; platform_machine != 'x86_64'",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-          # The SASS rules' disassembler (`templates.sass.disassembler`) on a GPU host installed from the extra
+          # The SASS rules' disassembler (`sass.disassembler`) on a GPU host installed from the extra
           # alone, as on one the locks build (the `ci` extra's): a host's older toolkit on the PATH, CUDA 12.8's
           # on a B300, decodes no sm_103 cubin, and leaves its kernels' rules unread.
           "nvidia-cuda-nvdisasm==13.4.92; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]

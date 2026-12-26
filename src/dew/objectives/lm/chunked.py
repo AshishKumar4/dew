@@ -108,7 +108,7 @@ from dew.nn.sharding import (
 from dew.objectives.lm.selected import drop_pull, selected_block_step, selected_scoring, wide_zeros_like
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.kernels.hooks import Hook
 
 
 def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:

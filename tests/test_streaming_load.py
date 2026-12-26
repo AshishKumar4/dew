@@ -109,6 +109,23 @@ def test_a_host_source_placed_in_another_dtype_is_read_in_it_a_shard_at_a_time()
     assert reads and max(reads) == kept.size // 8, reads
 
 
+@pytest.mark.parametrize("transposed", [False, True])
+def test_a_stacked_leaf_reads_the_part_asked_for_as_its_experts_stack(transposed):
+    """A bank a load stacks from one stored tensor an expert, its experts read at once, holds each in its own
+    place, cast to the bank's dtype and turned as the leaf is, whole and at a shard's index."""
+    from dew.interop.streaming import SourceLeaf
+
+    rng = np.random.default_rng(5)
+    experts = tuple(rng.normal(size=(70, 130)).astype(np.float32) for _ in range(5))
+    bank = SourceLeaf(experts, np.dtype(jnp.bfloat16), transposed=transposed, stacked=True)
+    whole = np.stack([each.T if transposed else each for each in experts]).astype(jnp.bfloat16)
+    assert bank.shape == whole.shape
+    for index in (None, (slice(1, 4),), (slice(0, 5), slice(3, 70), slice(64, 70))):
+        read, expected = bank.read(index), whole[() if index is None else index]
+        assert read.dtype == jnp.bfloat16
+        np.testing.assert_array_equal(read.view(np.uint16), np.ascontiguousarray(expected).view(np.uint16))
+
+
 def test_a_frozen_streamed_leaf_is_read_in_the_dtype_its_checkpoint_keeps():
     """A frozen leaf a load streams from its checkpoint (`frozen_as_stored` of a `SourceLeaf` read in its
     model's float32) is read in the bfloat16 its checkpoint keeps it in: no update reads its master's width,
