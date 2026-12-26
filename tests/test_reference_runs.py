@@ -177,7 +177,8 @@ def test_reference_reads_work_without_importing_dew_or_jax(tmp_path):
         "constraints_text = (Path(sys.argv[1]).parents[1] / 'constraints.txt').read_text(encoding='utf-8')\n"
         "pins = [spec.removeprefix('rime==').strip() for raw in constraints_text.splitlines()\n"
         "        for spec, sep, marker in (raw.split('#', 1)[0].strip().partition(';'),)\n"
-        "        if spec.strip().startswith('rime==') and not (sep and '!=' in marker and 'linux' in marker)]\n"
+        "        if spec.strip().startswith('rime==')\n"
+        "        and not (sep and '!=' in marker and 'linux' in marker)]\n"
         "assert pins == [version], (rime_lines, pins)\n"
     )
     result = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT / "tools" / "reference_runs"),
