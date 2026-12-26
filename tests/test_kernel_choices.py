@@ -366,9 +366,24 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
         with kernels.use(grouped_matmul="xla"), kernels.use(grouped_matmul="rime"):
             return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
 
+    def inner_xla_grad(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return jnp.sum(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
+
+    def inner_xla_only(a, b):
+        with kernels.use(grouped_matmul="xla"):
+            return gemm.gemm(a, b, out_dtype=jnp.bfloat16)
+
+    from dew.nn.kernels import lowered as lowered_mod
+    from dew.telemetry import instrumentation
+
+    xb = jax.ShapeDtypeStruct((4, 256, 256), jnp.bfloat16, sharding=whole)
     with compiling_for("sm103", mesh):
+        inner_lowered = jax.jit(inner_xla_only).lower(x, x)
         inner_compiled = options.program(inner_xla_mixed).compiled(x, w, sizes)
         direct_compiled = jax.jit(inner_xla_mixed).lower(x, w, sizes).compile()
+        grad_compiled = jax.jit(jax.grad(inner_xla_grad, argnums=(0, 1))).lower(x, x).compile()
+        vmap_compiled = jax.jit(jax.vmap(inner_xla_only)).lower(xb, xb).compile()
         override_compiled = jax.jit(inner_overridden).lower(x, x).compile()
     for compiled in (inner_compiled, direct_compiled):
         (mod,) = hlo.compiled_modules(compiled)
@@ -377,6 +392,13 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
         # and `rime.xla_passthrough` is cleanly inlined (no leftover `call` op).
         assert len(calls) == 2, calls
         assert not any(op.opcode == "call" for op in hlo.instructions(mod))
+    # `rime.xla_passthrough` is excluded from `rime_launch` and FLOP accounting walks its body.
+    assert not lowered_mod.reached_operations(inner_lowered, lowered_mod.rime_launch)
+    assert instrumentation._rime_launched(inner_lowered.compiler_ir("stablehlo")) is None
+    # Autodiff (`jax.grad`) and `jax.vmap` (mapped size > 1) preserve the forced XLA choice on CUDA.
+    for compiled in (grad_compiled, vmap_compiled):
+        (mod,) = hlo.compiled_modules(compiled)
+        assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(mod))
     (override_mod,) = hlo.compiled_modules(override_compiled)
     assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(override_mod))
 

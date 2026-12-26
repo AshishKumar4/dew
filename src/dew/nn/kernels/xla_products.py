@@ -511,7 +511,16 @@ def decoded_dot(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | Non
     fp32, dense (XLA's dot at the configured precision, its transpose too) or grouped by `group_sizes`
     (`_decoded_ragged_dot`); no nested `gemm`, whose native transpose of an fp32 cotangent may round it."""
     if group_sizes is None:
-        return jax.lax.dot(rows, matrix, preferred_element_type=jnp.float32)
+        from dew._rime.composites.common import xla_passthrough
+
+        from . import selection
+
+        def dot(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
+            return jax.lax.dot(lhs, rhs, preferred_element_type=jnp.float32)
+
+        if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
+            return xla_passthrough(dot, rows, matrix)
+        return dot(rows, matrix)
     return _decoded_ragged_dot(rows, matrix, group_sizes)
 
 

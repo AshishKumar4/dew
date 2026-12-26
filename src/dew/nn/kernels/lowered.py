@@ -156,7 +156,9 @@ class _Functions:
 
     def _visit(self, op: ir.Operation, steps: list, count: float) -> float:
         name = op.name
-        callee = ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call" else None
+        callee = (ir.FlatSymbolRefAttr(op.attributes["callee"]).value if name == "func.call"
+                  else ir.FlatSymbolRefAttr(op.attributes["decomposition"]).value
+                  if name == "stablehlo.composite" and rime_launch(op) is None else None)
         if (not self.calls_only or callee is not None or name == "stablehlo.custom_call"
                 or rime_launch(op) is not None):
             steps.append((op, count, callee))
@@ -290,12 +292,15 @@ def _read_calls[T](lowered: jax.stages.Lowered, read: Callable[[str, ir.Operatio
 
 
 def rime_launch(operation: ir.Operation) -> str | None:
-    """The name of the Rime launch `operation` is (a `rime.*` `stablehlo.composite`, which `librime_xla`
-    lowers to its kernel's custom call), None for any other operation."""
+    """The name of the Rime launch `operation` is (a `rime.*` `stablehlo.composite` lowered by
+    `librime_xla` to its kernel's custom call, excluding `rime.xla_passthrough` markers whose
+    decomposition XLA inlines), None for any other operation."""
     if operation.name != "stablehlo.composite":
         return None
+    from dew._rime.composites.common import XLA_PASSTHROUGH
+
     name = ir.StringAttr(operation.attributes["name"]).value
-    return name if name.startswith("rime.") else None
+    return name if name.startswith("rime.") and name != XLA_PASSTHROUGH else None
 
 
 def read_operations[T](lowered: jax.stages.Lowered, read: Callable[[ir.Operation], T | None]) -> list[T]:

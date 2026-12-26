@@ -160,6 +160,17 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
                                  weight_first=weight_first)[1]
 
 
+def _xla_norm[T](implementation: str, call: Callable[..., T], *operands: jax.Array | None) -> T:
+    """Keep an explicit XLA norm choice off Stage 5 `rime.row_norm_fwd` recognition on CUDA targets."""
+    from .kernels import generation, selection
+
+    if implementation == 'xla' or selection.forced(generation.Choice.RMS_NORM) == 'xla':
+        from dew._rime.composites.common import xla_passthrough
+
+        return xla_passthrough(call, *operands)
+    return call(*operands)
+
+
 @rows_weighed_first
 def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset: bool,
                           scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
@@ -232,13 +243,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     operands = (x, output, scale) if injection is None else (x, output, injection, scale)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
-    from .kernels import generation, selection
-
-    if selection.forced(generation.Choice.RMS_NORM) == 'xla':
-        from dew._rime.composites.common import xla_passthrough
-
-        return xla_passthrough(call, *operands)
-    return call(*operands)
+    return _xla_norm(implementation, call, *operands)
 
 
 @rows_weighed_first
@@ -274,8 +279,9 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
                                               scale_after_cast, portable, axes=axes,
                                               weight_first=weight_first, epilogue=activation)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
-    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
-                Realization(portable, launch=True))(streams, pre, scale)
+    call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))
+    return _xla_norm(implementation, call, streams, pre, scale)
 
 
 class Injected(NamedTuple):
@@ -323,13 +329,7 @@ def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str,
                                           form=form)
     call = bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))
-    from .kernels import generation, selection
-
-    if selection.forced(generation.Choice.RMS_NORM) == 'xla':
-        from dew._rime.composites.common import xla_passthrough
-
-        return xla_passthrough(call, x, gate, scale)
-    return call(x, gate, scale)
+    return _xla_norm(implementation, call, x, gate, scale)
 
 
 @functools.partial(normalized_in_fp32, static_argnums=(3, 4, 5, 6, 7))
@@ -419,7 +419,7 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
                                     portable=lambda x, scale: _unweighted_rms(x, eps), axes=axes,
                                     inverse_rounded=True)
-    return _unweighted_rms(x, eps)
+    return _xla_norm(implementation, lambda v: _unweighted_rms(v, eps), x)
 
 
 def residual_rmsnorm(x, eps: float):

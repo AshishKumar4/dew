@@ -1554,7 +1554,12 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
             return reference_attention(query, key, value, mask=visible[0] if visible else None,
                                        scale_logits=True)
 
-        out = forward_differentiable(folded, folded_reference, query, key, value, *held, primal_alone=True)
+        from dew._rime.composites.common import xla_passthrough
+
+        out = xla_passthrough(
+            lambda q, k, v, *vis: forward_differentiable(
+                folded, folded_reference, q, k, v, *vis, primal_alone=True),
+            query, key, value, *held)
     elif implementation == 'xla':
         # Its softmax takes the textbook derivative y (g - sum(y g)) (`jax.softmax_custom_jvp`, which jax
         # ships off), exactly zero for a query that reads one key, as torch's and the reference path's.
@@ -1567,12 +1572,9 @@ def _fused_attention(query, key, value, bias, mask, causal, sliding_window, impl
                 return _jax_nn(q, k, v, b, m, kvl, causal=causal,
                                sliding_window=sliding_window, implementation='xla')
 
-        if forced(generation.Choice.ATTENTION) == 'xla':
-            from dew._rime.composites.common import xla_passthrough
+        from dew._rime.composites.common import xla_passthrough
 
-            out = xla_passthrough(_xla_attn, query, key, value, bias, mask, key_value_seq_lengths)
-        else:
-            out = _xla_attn(query, key, value, bias, mask, key_value_seq_lengths)
+        out = xla_passthrough(_xla_attn, query, key, value, bias, mask, key_value_seq_lengths)
     elif implementation == 'rime':
         out = rime_attention(query, key, value, causal, sliding_window, sinks=sinks, softcap=softcap,
                                  segment_ids=segment_ids, lengths=key_value_seq_lengths,

@@ -517,11 +517,52 @@ def rime_composites_supported() -> bool:
     )
 
 
+XLA_PASSTHROUGH = "rime.xla_passthrough"
+"""Unadmitted `stablehlo.composite` name wrapping forced-XLA calls on CUDA targets so Stage 5
+`RimeFusionRewriter` treats them as opaque even under direct `jax.jit().compile()`, while
+`RimeCompositeRewriter` silently declines them (no `output_dims`), `CallInliner` restores the plain
+XLA op, and Dew's own `lowered.rime_launch` / FLOP accounting walks their decomposition body."""
+
+
+@functools.lru_cache(maxsize=1)
+def _xla_passthrough_primitive():
+    """Call primitive lowering to `XLA_PASSTHROUGH` while inheriting full JAX autodiff, batching,
+    remat, sharding, and checkify rules from `eval_jaxpr` (unlike bare `lax.composite`)."""
+    from jax._src import checkify, core
+    from jax._src.interpreters import mlir
+    from jax._src.lax import eval_jaxpr, lax as lax_internal
+
+    prim = core.Primitive("rime_xla_passthrough")
+    eval_jaxpr.register_call_primitive_rules(prim)
+    core.collective_rules[prim] = functools.partial(eval_jaxpr._eval_jaxpr_partition_rule, prim)
+
+    def lowering(ctx, *args, call_jaxpr):
+        return lax_internal._composite_lowering(
+            ctx, *args, name=XLA_PASSTHROUGH, attributes=(), version=COMPOSITE_VERSION,
+            call_jaxpr=call_jaxpr)
+
+    mlir.register_lowering(prim, lowering, cacheable=False)
+
+    def error_check(ctx, error, enabled_errors, *invals, call_jaxpr):
+        err_vals, err_tree = jax.tree_util.tree_flatten(error)
+        in_avals = tuple(map(core.typeof, [*err_vals, *invals]))
+        sub_ctx = checkify.CheckifyContext(ctx.current_code)
+        checkify.jaxpr_to_checkify_jaxpr(sub_ctx, call_jaxpr, enabled_errors, err_tree, *in_avals)
+        if sub_ctx.current_code == ctx.current_code:
+            return error, prim.bind(*invals, call_jaxpr=call_jaxpr)
+        return checkify.checkify_jaxpr(ctx, call_jaxpr, enabled_errors, error, *invals)
+
+    checkify.error_checks[prim] = error_check
+    return prim
+
+
 def xla_passthrough[T](fn: Callable[..., T], *args: jax.Array | None) -> T:
-    """Wrap a forced-XLA call in an unadmitted `rime.xla_passthrough` composite on CUDA targets so
-    XLA:GPU's Stage 5 `RimeFusionRewriter` leaves it untouched even under direct `jax.jit().compile()`,
-    while `RimeCompositeRewriter` cleanly declines it (absent `output_dims`) and `CallInliner` restores the
-    plain XLA operation."""
+    """Wrap a forced-XLA call in `_xla_passthrough_primitive()` on CUDA targets so Stage 5 fusion
+    never rewrites it (including under direct `jax.jit`, `jax.grad`, and `jax.vmap`), while leaving
+    CPU/TPU traces, `planned()` probes, and `_MEANING` traces untouched."""
+    from jax._src import api_util, core
+    from jax._src.lax import lax as lax_internal
+
     from dew._rime.rows_dispatch import target_sm
 
     if (target_sm() is None or _PLANNING.get() is not None or _MEANING.get()
@@ -534,7 +575,14 @@ def xla_passthrough[T](fn: Callable[..., T], *args: jax.Array | None) -> T:
     def body(*flat: jax.Array) -> T:
         return fn(*treedef.unflatten(flat))
 
-    return lax.composite(body, name="rime.xla_passthrough", version=COMPOSITE_VERSION)(*leaves)
+    flat_args, in_tree = jax.tree_util.tree_flatten(tuple(leaves))
+    in_avals = tuple(core.typeof(x) for x in flat_args)
+    debug_info = api_util.debug_info("xla_passthrough", body, tuple(leaves), {})
+    closed_jaxpr, consts, out_tree = lax_internal._trace_composite_to_jaxpr(
+        body, in_tree, in_avals, XLA_PASSTHROUGH, debug_info)
+    flat_consts_and_args = core.auto_insert_reshard(*consts, *flat_args)
+    out_flat = _xla_passthrough_primitive().bind(*flat_consts_and_args, call_jaxpr=closed_jaxpr)
+    return jax.tree_util.tree_unflatten(out_tree, out_flat)
 
 
 def _logistic_f32(x: jax.Array) -> jax.Array:

@@ -736,8 +736,9 @@ def swiglu(gate, up, portable, *, axes=None, implementation=None):
     product promoted and each gradient its operand's), where `implementation` resolves it (`swiglu_kernel`;
     None, the launch itself), else `portable(gate, up)`, its arithmetic in XLA."""
     if implementation is not None and swiglu_kernel(implementation, gate, up, axes=axes) == 'xla':
-        from dew._rime.composites.common import xla_passthrough
-        if forced(Choice.SWIGLU) == 'xla':
+        if implementation == 'xla' or forced(Choice.SWIGLU) == 'xla':
+            from dew._rime.composites.common import xla_passthrough
+
             return xla_passthrough(portable, gate, up)
         return portable(gate, up)
 
@@ -762,8 +763,9 @@ def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
     """`swiglu` of one packed projection's `[..., 2, H]` output, read and written in its packed layout."""
     specs = _packed_specs(axes, gate_up)
     if implementation is not None and _packed_choice(implementation, gate_up, specs) == 'xla':
-        from dew._rime.composites.common import xla_passthrough
-        if forced(Choice.SWIGLU) == 'xla':
+        if implementation == 'xla' or forced(Choice.SWIGLU) == 'xla':
+            from dew._rime.composites.common import xla_passthrough
+
             return xla_passthrough(portable, gate_up)
         return portable(gate_up)
 
