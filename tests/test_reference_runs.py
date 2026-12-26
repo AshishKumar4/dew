@@ -96,6 +96,17 @@ def test_a_packed_lm_pair_resets_both_frameworks_at_the_same_documents(tmp_path)
     with pytest.raises(ValueError):
         run.record("megatron", pack, packed, "gpu", 10, 3., np.ones(5),
                    np.array([1., 1., 1., 1., np.inf]), work, {}, precision, {})
+    # A graph run cannot flatten a document boundary or train on the first padding token.
+    graph = Run("tiny", 17, 2, 3, 1, str(file), "graph", megatron_cuda_graph=True)
+    for tail in (0, 2):
+        segments = np.ones_like(text)
+        segments[0, -1] = tail
+        np.savez(file, text=text, segment_ids=segments)
+        with pytest.raises(ValueError):
+            graph.pack(spec)
+    np.savez(file, text=text, segment_ids=np.ones_like(text))
+    full = graph.pack(spec)
+    assert full.tokens == full.targets.sum() == objective.scored_tokens({"text": text}).sum() == 12
 
 
 @pytest.mark.parametrize("hybrid", [False, True])

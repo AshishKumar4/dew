@@ -22,25 +22,22 @@ def scanned(x, dt, rates, B, C, skip):
                                                    None, portable=selective_scan)[0]
 
 
-def programs(generation: str) -> dict:
-    """Each program's function and argument shapes, by its name, for a GPU of `generation`: a product, the
-    selective walk (`scanned`) and, on Hopper, the attention forward."""
+def programs() -> dict:
+    """The same product, selective walk and grouped-query attention on each CUDA target."""
     square = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     rows, states = (jax.ShapeDtypeStruct((1, 64, width), jnp.bfloat16) for width in (256, 16))
     rates, skip = jax.ShapeDtypeStruct((256, 16), jnp.float32), jax.ShapeDtypeStruct((256,), jnp.float32)
-    found = {"dot": (lambda x, y: x @ y, [square, square]),
-             "scan": (scanned, [rows, rows, rates, states, states, skip])}
-    if generation == "sm90":
-        query = jax.ShapeDtypeStruct((1, 256, 8, 128), jnp.bfloat16)
-        key = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
-        found["attention"] = (attention, [query, key, key])
-    return found
+    query = jax.ShapeDtypeStruct((1, 256, 8, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, 256, 2, 128), jnp.bfloat16)
+    return {"dot": (lambda x, y: x @ y, [square, square]),
+            "scan": (scanned, [rows, rows, rates, states, states, skip]),
+            "attention": (attention, [query, key, key])}
 
 
-def arguments(generation: str) -> dict:
+def arguments() -> dict:
     """Each program's arguments, drawn for its shapes (`programs`)."""
     drawn = {}
-    for index, (name, (_, shapes)) in enumerate(programs(generation).items()):
+    for index, (name, (_, shapes)) in enumerate(programs().items()):
         keys = jax.random.split(jax.random.key(index), len(shapes))
         drawn[name] = [jax.random.normal(key, shape.shape, shape.dtype)
                        for key, shape in zip(keys, shapes, strict=True)]

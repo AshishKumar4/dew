@@ -3,6 +3,8 @@
 Supply a tokenized training batch as two integer NPZ arrays, text and segment_ids,
 each [batch, sequence + 1]. Documents start at 1 in each row and padding is 0.
 Both runs replay that batch. Timing excludes warmup and the trailing CUPTI window.
+With --megatron-cuda-graph, supply one unpadded document per row. Both arms then
+use whole rows. Megatron captures its forward, backward and optimizer during warmup.
 Weights are deterministic draws at the requested geometry. No pretrained weights
 or synthetic tokens are substituted. The comparison describes this pair of windows.
 """
@@ -269,10 +271,18 @@ class Run:
     profile: int
     data: str
     session: str
+    megatron_cuda_graph: bool = False
 
     @property
     def total(self) -> int:
         return self.warmup + self.steps + self.profile
+
+    def pack(self, model: Decoder) -> Pack:
+        """Core's packed GDN reads sequence bounds on the host. CUDA graphs need full rows."""
+        pack = Pack.read(Path(self.data), model)
+        if self.megatron_cuda_graph and not np.all(pack.segments == 1):
+            raise ValueError("CUDA graphs require one full document per row, including its final target")
+        return pack
 
     def record(self, arm, pack, weights, device, peak, seconds, losses, norms, work, packages,
                precision, storage):
@@ -310,12 +320,12 @@ def train_dew(root: Path, run: Run) -> None:
     prepare_process(multi_host=False)
     device, = jax.devices("gpu")
     spec = MODELS[run.model]
-    pack = Pack.read(Path(run.data), spec)
+    pack = run.pack(spec)
     weights = Weights(spec, run.seed)
     model = spec.dew(pack.shape[1])
     objective = LMObjective(model, pack.shape[1], token_accuracy=False,
                             variables={"params": dict(weights)})
-    batch = pack.dew()
+    batch = {"text": pack.text} if run.megatron_cuda_graph else pack.dew()
     work = measure(objective, batch)
     if int(objective.scored_tokens(batch).sum()) != int(pack.targets.sum()):
         raise ValueError("the native loss scores a different set of targets")
@@ -403,13 +413,17 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--profile-steps", type=int, default=3)
     parser.add_argument("--megatron-python", default=os.environ.get("DEW_MEGATRON_PYTHON"))
+    parser.add_argument("--megatron-cuda-graph", action="store_true",
+                        help="use full CUDA graphs for one unpadded document per row on both native layouts")
     args = parser.parse_args()
     if not args.megatron_python:
         parser.error("supply the Megatron interpreter with --megatron-python or DEW_MEGATRON_PYTHON")
     if min(args.warmup, args.steps, args.profile_steps) < 1:
         parser.error("warmup, timing and profile windows each need at least one update")
+    if args.megatron_cuda_graph and args.warmup < 2:
+        parser.error("CUDA graphs need an eager warmup update and a capture update before timing")
     run = Run(args.model, args.seed, args.warmup, args.steps, args.profile_steps,
-              str(args.data.resolve()), uuid.uuid4().hex)
+              str(args.data.resolve()), uuid.uuid4().hex, args.megatron_cuda_graph)
     root = args.out.resolve()
     root.mkdir(parents=True)
     common.write_record(root / "run.json", dataclasses.asdict(run))
