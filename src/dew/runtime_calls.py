@@ -11,13 +11,14 @@ import contextlib
 import functools
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from dew._builds import CUDA_BUILDS, LEAST_CUBLAS_BESIDE_TENSOR_MEMORY, PACKAGE_INDEX
 from dew._devices import _lowering_target, cublas_version, nvidia_gpus
 
 if TYPE_CHECKING:
     import jax
+    import numpy as np
     from jaxlib._jax import Device
 
 
@@ -197,7 +198,7 @@ def probes_compiled(device: Device, calls: Mapping[str, Sequence[str]] | None = 
     Each call's types in `runtime_started`'s order, up to the first whose probe calls it alone."""
     import jax
 
-    stated = dict.fromkeys(RUNTIME_CALLS, ()) if calls is None else calls
+    stated: Mapping[str, Sequence[str]] = dict.fromkeys(RUNTIME_CALLS, ()) if calls is None else calls
     placed = jax.sharding.SingleDeviceSharding(device)
     for call in sorted(set(stated) & set(RUNTIME_CALLS)):
         for element in _probe_types(call, stated[call]):
@@ -215,13 +216,13 @@ def _probe_types(call: str, stated: Sequence[str]) -> list[str]:
     return types if call != "__cudnn$conv" else types[:1]
 
 
-def _operands(call: str, element: str) -> tuple[tuple[tuple[int, ...], Any], ...]:
+def _operands(call: str, element: str) -> tuple[tuple[tuple[int, ...], np.dtype], ...]:
     """The shapes and dtypes of a probe's operands: a convolution's image and kernel, else two squares of
     `element`."""
     import jax.numpy as jnp
 
     if call == "__cudnn$conv":
-        return ((1, 8, 32, 32), jnp.float32), ((8, 8, 3, 3), jnp.float32)
+        return ((1, 8, 32, 32), jnp.dtype("float32")), ((8, 8, 3, 3), jnp.dtype("float32"))
     return (((256, 256), jnp.dtype(_PROBE_DTYPES[element])),) * 2
 
 

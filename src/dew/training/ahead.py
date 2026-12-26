@@ -70,7 +70,6 @@ from jax.extend.backend import backends
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
-from dew.runtime_calls import hand_probes, probes_compiled, program_calls
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
@@ -104,6 +103,7 @@ from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
 from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.sharding import Link
+from dew.runtime_calls import hand_probes, probes_compiled, program_calls
 from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
 from dew.telemetry.hlo import modules_held
 from dew.telemetry.instrumentation import CompiledMemory, StepFlops, compiled_memory, step_flops
