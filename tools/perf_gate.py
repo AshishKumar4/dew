@@ -104,7 +104,7 @@ STEP_CASES = {
 }
 SLOTS = (32, 128)
 """The serving rows' slot counts."""
-ATTENTION = ("rime", "vendor")
+ATTENTION = ("rime", "flash", "cudnn")
 """One attention comparison. Only Dew's own route is gated across revisions."""
 
 # A checkpoint of lm-dense's whole training state, saved and then restored onto its shardings, and the
@@ -257,10 +257,17 @@ def _served(out: Path) -> tuple:
 
 def _attended(out: Path) -> tuple:
     """Each implementation's forward and backward time, then each one's measured peak."""
-    rows = json.loads(out.read_text())
-    rime, = [row for row in rows if row["implementation"] == "rime"]
-    vendor, = [row for row in rows if row["implementation"] in ("vendor", "flash", "cudnn")]
-    return rime["forward_backward_ms"], vendor.get("forward_backward_ms"), peak(rime), peak(vendor)
+    rows = {row["implementation"]: row for row in json.loads(out.read_text())}
+    rime = rows.pop("rime")
+    vendor, = rows.values()
+    why = vendor.get("reason") or vendor.get("backward_reason")
+    absent = {"unavailable": why or vendor["implementation"]}
+    values = []
+    for read in (lambda entry: entry.get("forward_backward_ms"), peak):
+        values.append(read(rime))
+        values.extend(read(vendor) if name == vendor["implementation"] and not why else absent
+                      for name in ATTENTION[1:])
+    return tuple(values)
 
 
 def _qwen35_comparison(out: Path) -> tuple:
@@ -320,7 +327,8 @@ PROBES = [
     Probe(tuple(Row(f"{prefix}attention {implementation} S=2048 D=128 causal fwd+bwd", unit,
                     "benchmark_attention.py", gated=implementation == "rime")
                 for prefix, unit in (("", "ms"), ("peak ", "GiB")) for implementation in ATTENTION),
-          lambda _, out: ["--implementations", *ATTENTION, "--sequence-lengths", "2048", "--head-dims", "128",
+          lambda _, out: ["--implementations", "rime", "vendor", "--sequence-lengths", "2048",
+                          "--head-dims", "128",
                           "--causal", "True", "--json-out", str(out)],
           lambda _, out: _attended(out)),
     Probe((Row("image pipeline flowers 128px, device crop+flip+jitter", "items/s",
@@ -365,8 +373,10 @@ def _tools(tree: Path, tool: str, newer: Path) -> Path:
 
 def _run(tree: Path, python: Path, tool: str, argv: list[str], newer: Path, timeout: float,
          cache: Path | None = None, settings: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    tools = _tools(tree, tool or "benchmark_step.py", newer)
-    env = {**os.environ, **(settings or {}), "PYTHONPATH": f"{tree / 'src'}:{tools}"}
+    # Keep one attention timing protocol across the head, base and A/A, each using its own source.
+    tools = (newer.resolve() if tool == "benchmark_attention.py"
+             else _tools(tree, tool or "benchmark_step.py", newer))
+    env = {**os.environ, **(settings or {}), "PYTHONPATH": f"{tree.resolve() / 'src'}:{tools}"}
     if cache is not None:
         # The arm's own compile cache, empty at the gate's start: its first round compiles cold, its later
         # rounds load what that round compiled, and no arm loads another's programs. Every program is kept,
@@ -447,7 +457,7 @@ def measure(tree: Path, python: Path, args: argparse.Namespace, newer: Path, is_
                 # A peak the tree's tool did not measure (`peak`) is unmeasured, its row's sample None,
                 # beside the rows it did measure.
                 sample.update({row.name: {**value, "exit_code": done.returncode} if external
-                               else None if value is None else float(value)
+                               else value if value is None or isinstance(value, dict) else float(value)
                                for row, value in zip(probe.rows, values, strict=True)})
                 # A step whose window stalled in one part, said beside its rows (`stalled`).
                 if probe.rows[0].name.startswith("step ") and out.is_file() and (stall := stalled(out)):
@@ -814,6 +824,12 @@ def verdict(row: Row, base: list, head: list, alone: list) -> tuple[str, dict]:
     if row.hardware and any(isinstance(x, str) and x.startswith("not measured on this hardware")
                             for x in [*base, *head, *alone]):
         return "not measured on this hardware", {}
+    if row.tool == "benchmark_attention.py" and not row.gated:
+        diagnostics = {arm: [x["unavailable"] for x in taken if isinstance(x, dict) and "unavailable" in x]
+                       for arm, taken in zip(ARMS, (base, head, alone), strict=True)}
+        if any(diagnostics.values()) and all(
+                measured(x) or isinstance(x, dict) and "unavailable" in x for x in (*base, *head, *alone)):
+            return "not compared", {"unavailable": diagnostics}
     if not any(measured(x) for x in base) and not any(measured(x) for x in head):
         return "incomplete", {}
     if not any(measured(x) for x in base):
