@@ -145,8 +145,8 @@ def test_splash_softcap_accepts_static_visibility():
     qkvs, mask = qkv((1, 512, 4, 64)), np.arange(512) < 256
 
     def run(**given):
-        def attend(q, k, v):
-            return scaled_dot_product_attention(q, k, v, implementation="tpu", softcap=1, causal=True, **given)
+        def attend(*qkv):
+            return scaled_dot_product_attention(*qkv, implementation="tpu", softcap=1.0, causal=True, **given)
         return jax.jit(attend)(*qkvs)
 
     expected = run(mask=mask[None])
