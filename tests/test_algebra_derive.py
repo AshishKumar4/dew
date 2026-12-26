@@ -322,57 +322,57 @@ def test_an_accurate_declarations_own_forms_walk_as_its_function(stated):
 
 
 def test_a_declarations_own_quotient_divides_its_finish_by_each_rows_total():
-    """An explicit quotient divides by each row total before broadcast and matches
-    plain declaration's where it divides as IEEE does."""
+    """A declared division reads one total per row, for a matrix numerator or a scalar."""
+    from dew._rime import terms
+
     seen = []
 
     def quotient(a, b):
-        seen.append(b.shape)
+        seen.append((jnp.shape(a), b.shape))
         return a / b
 
     plain = walks.derive(declared(attention), accurate=False, saturation=SATURATION)
     own = walks.derive(declared(attention, quotient=quotient), accurate=False, saturation=SATURATION)
     q, k, v = draw(0)
     expected, found = (np.asarray(walked_whole(forms)(q, k, v)) for forms in (plain, own))
-    assert seen and set(seen) == {(QUERIES, 1)}, seen
-    np.testing.assert_array_equal(found, expected)
-
-
-def test_a_walk_reducing_different_ranks_along_the_same_axis():
-    """The time axis survives the feature reduction on the higher-rank input."""
-    def project(x, y):
-        return jnp.sum(x, axis=0), jnp.sum(y, axis=0)
-
-    axes = {"x": ("time", "features"), "y": ("heads", "features", "time")}
-    declaration = derive.Reduction(project, axes, walked="time")
-    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
-    x = jnp.arange(15, dtype=jnp.float32).reshape(5, 3)
-    y = jnp.arange(30, dtype=jnp.float32).reshape(2, 3, 5)
-    tiles = [{"x": x[i:i + 1], "y": y[..., i:i + 1]} for i in range(len(x))]
-    total, _ = forms.finish(walked(forms, tiles), shapes=shaped(tiles[0]))
-    mapped = jnp.concatenate([forms.mapped(tile)[1] for tile in tiles], axis=-1)
-    for actual, expected in zip((total, mapped), project(x, y), strict=True):
-        np.testing.assert_array_equal(actual, expected)
-
-
-def test_a_quotient_divides_at_the_divisions_own_shape():
-    """A quotient under a numerator of no row axis divides at the division's own shape, bit for bit."""
-    from jax.extend import core as jcore
-
-    from dew._rime import terms
+    np.testing.assert_array_equal(found, expected, strict=True)
+    assert seen and all(shape == (QUERIES, 1) for _, shape in seen)
+    seen.clear()
 
     def reciprocal(total):
         return 1.0 / jnp.broadcast_to(total[:, None], (4, 3))
 
     total = jnp.asarray([1.0, 2.0, 3.0, 4.0], jnp.float32)
     closed = jax.make_jaxpr(reciprocal)(total)
-    numerator = closed.jaxpr.eqns[-1].invars[0]
-    assert isinstance(numerator, jcore.Literal) and np.shape(numerator.val) == (), closed
-    region, seen = terms.region(closed, {}), []
-    found = walks.evaluator(region, [*closed.consts, total], {},
-                            quotient=lambda a, b: seen.append(b.shape) or a / b)(region.outputs[0])
-    assert seen == [(4, 1)], seen
-    np.testing.assert_array_equal(np.asarray(found), np.asarray(reciprocal(total)))
+    region = terms.region(closed)
+    evaluated = walks.evaluator(region, [*closed.consts, total], {}, quotient=quotient)
+    np.testing.assert_array_equal(evaluated(region.outputs[0]), reciprocal(total), strict=True)
+    assert seen == [((), (4, 1))]
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_a_walk_reducing_different_ranks_along_the_same_axis(dtype):
+    """Run the declared carry as a scan. Its width and accumulation dtype must match the first step."""
+    def project(x, y):
+        return jnp.sum(x, axis=0, dtype=jnp.float32), jnp.sum(y, axis=0)
+
+    axes = {"x": ("time", "features"), "y": ("heads", "features", "time")}
+    declaration = derive.Reduction(project, axes, walked="time")
+    forms = walks.derive(declaration, accurate=False, saturation=SATURATION)
+    x = jnp.arange(15, dtype=dtype).reshape(5, 3)
+    y = jnp.arange(30, dtype=jnp.float32).reshape(2, 3, 5)
+    shapes = shaped({"x": x[:1], "y": y[..., :1]})
+
+    def step(state, pair):
+        first, second = pair
+        tile = {"x": first[None, :], "y": second[..., None]}
+        return forms.step(state, tile), forms.mapped(tile)[1]
+
+    state, rows = jax.lax.scan(step, forms.init(shapes), (x, jnp.moveaxis(y, -1, 0)))
+    total, _ = forms.finish(state, shapes=shapes)
+    mapped = jnp.moveaxis(rows[..., 0], 0, -1)
+    for actual, expected in zip((total, mapped), project(x, y), strict=True):
+        np.testing.assert_array_equal(actual, expected, strict=True)
 
 
 def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(tmp_path, monkeypatch):
