@@ -30,7 +30,7 @@ from dew.batch import Variables
 from dew.collective import read_home
 from dew.distributed.pages import evict
 from dew.interop.unread import Stored, valued
-from dew.interop.weights import swapped
+from dew.interop.weights import across, swapped
 from dew.nn import host_memory
 from dew.nn.backbones.layer_names import StoredRow
 
@@ -91,15 +91,26 @@ class SourceLeaf:
                                    member_shape, copy=False) for member in self.members)
         return SourceLeaf(members, self.dtype, stacked=self.stacked)
 
-    def _member(self, member: Stored, index: tuple[slice, ...]) -> np.ndarray:
-        """One member's values at `index` of its view, C-ordered in `dtype`:
+    def _member(self, member: Stored, index: tuple[slice, ...], out: np.ndarray | None = None) -> np.ndarray:
+        """One member's values at `index` of its view, C-ordered in `dtype`, written into `out` where given:
         read and cast in the stored layout, which is contiguous, then
         swapped in tiles (`swapped`) where the leaf is transposed."""
-        if not self.transposed:
+        if self.transposed:
+            index = (*index, *(slice(None) for _ in range(member.ndim - len(index))))
+            stored = (*index[:-2], index[-1], index[-2])
+            return swapped(np.asarray(member[stored]), self.dtype, out)
+        if out is None:
             return np.asarray(member[index], dtype=self.dtype, order="C")
-        index = (*index, *(slice(None) for _ in range(member.ndim - len(index))))
-        stored = (*index[:-2], index[-1], index[-2])
-        return swapped(np.asarray(member[stored]), self.dtype)
+        out[...] = np.asarray(member[index])
+        return out
+
+    def _stacked(self, members: Sequence[Stored], index: tuple[slice, ...]) -> np.ndarray:
+        """`members`' values at `index` of each one's view, on a leading axis: read at once (`across`), each
+        straight into its place."""
+        shape = np.broadcast_to(np.empty(()), self._member_shape)[index].shape
+        out = np.empty((len(members), *shape), self.dtype)
+        across(lambda at: self._member(members[at], index, out[at, ...]), len(members))
+        return out
 
     def read(self, index: tuple[slice, ...] | None = None) -> np.ndarray:
         """The leaf's values at `index` (None: all of it), C-ordered in `dtype`.
@@ -112,7 +123,7 @@ class SourceLeaf:
         if not self.stacked:
             return self._member(self.members[0], index)
         experts, rest = (index[0], index[1:]) if index else (slice(None), ())
-        return np.stack([self._member(member, rest) for member in self.members[experts]])
+        return self._stacked(self.members[experts], rest)
 
     @property
     def stored(self) -> np.dtype:
@@ -177,6 +188,13 @@ class HostArray(Protocol):
     def dtype(self) -> np.dtype: ...
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray: ...
+
+
+@runtime_checkable
+class _Slices(HostArray, Protocol):
+    """A bank that can give one expert before its host read."""
+
+    def __getitem__(self, index: int, /) -> HostArray: ...
 
 
 @dataclass(frozen=True)
@@ -246,9 +264,9 @@ class WeightLayout:
                 # Slice the expert where the leaf lives. One stacked leaf
                 # answers for E source tensors, so copying it to the host
                 # per tensor would move the whole stack E times.
-                if not isinstance(node, (np.ndarray, jax.Array, StoredRow)):
-                    node = np.asarray(node)  # a leaf built as it is read, sliced once built
-                if node.ndim == 0 or not 0 <= self.expert_index < node.shape[0]:
+                if not isinstance(node, (jax.Array, np.ndarray)) and not isinstance(node, _Slices):
+                    node = np.asarray(node)  # A deferred transform may need its whole input.
+                if not node.shape or not 0 <= self.expert_index < node.shape[0]:
                     raise ValueError(
                         f"{self.name} is expert {self.expert_index} of {path}, which "
                         f"holds {node.shape}")

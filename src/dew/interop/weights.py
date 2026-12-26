@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Container, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew import _records
+from dew import _cgroups, _records
 from dew.batch import FROZEN, unboxed
 from dew.interop.unread import Stored, equal, held, valued
 from dew.nn.sharding import abstract_draw
@@ -263,16 +264,31 @@ _TILE = 64
 16 KiB, so a block and its transpose stay in a core's cache."""
 
 
-def swapped(values: np.ndarray, dtype: np.dtype | None = None) -> np.ndarray:
-    """Swap the last two axes into a contiguous destination. Cast in cache-sized tiles so loading
-    a narrower projection needs no second full matrix, even for a strided shard."""
+def swapped(values: np.ndarray, dtype: np.dtype | None = None, out: np.ndarray | None = None) -> np.ndarray:
+    """Swap the last two axes into a contiguous destination, `out` where given. Cast in cache-sized tiles so
+    loading a narrower projection needs no second full matrix, even for a strided shard."""
     *lead, rows, columns = values.shape
-    out = np.empty((*lead, columns, rows), values.dtype if dtype is None else dtype)
+    if out is None:
+        out = np.empty((*lead, columns, rows), values.dtype if dtype is None else dtype)
     for row in range(0, rows, _TILE):
         for column in range(0, columns, _TILE):
             tile = values[..., row:row + _TILE, column:column + _TILE]
             out[..., column:column + _TILE, row:row + _TILE] = tile.swapaxes(-1, -2)
     return out
+
+
+def across(work: Callable[[int], np.ndarray | None], count: int) -> None:
+    """`work` of each index under `count`, on as many threads as this process may use CPUs: NumPy's loops, and
+    the casts ml_dtypes registers with it, run outside the interpreter lock. A failure raises here, the
+    first by index, once the threads have ended."""
+    threads = min(count, _cgroups.usable_cpus())
+    if threads <= 1:
+        for index in range(count):
+            work(index)
+        return
+    with ThreadPoolExecutor(threads, thread_name_prefix="dew-weights") as pool:
+        for _ in pool.map(work, range(count)):
+            pass
 
 
 def copied(stored: Stored, dtype: np.dtype, order: tuple[int, ...] | None) -> Stored:

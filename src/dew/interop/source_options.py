@@ -35,9 +35,10 @@ class SourceOptions:
     JSON: `--source.dex '{"layers": [[0, [1, 3]], [5, [0, 2]]], "anneal_steps": 1000}'`, its
     `trains` the paper's recipe unless "all"; None for none."""
     packed_weights: bool = False
-    """A quantized source's 4-bit weights served as their codes, NVFP4 matrices their layers multiply as
-    they are (`Pretrained.load`'s `packed_weights`): an MXFP4 source's routed experts (row 4516) and a
-    ModelOpt source's W4A16_NVFP4 Linears (row 8550), each a quarter of bf16's memory."""
+    """A quantized source's weights served as their codes, which their layers multiply as they are
+    (`Pretrained.load`'s `packed_weights`): an MXFP4 or NVFP4 source's routed experts and a
+    ModelOpt source's W4A16_NVFP4 Linears in about a quarter of bf16's memory, an MXFP8 source's
+    routed experts in about half."""
     param_dtype: str | None = None
     """The dtype the source's parameters are stored in, its checkpoint's own as 'auto'; None stores a
     source the run trains in its numerics' `dtypes.params` and one it keeps frozen as its checkpoint

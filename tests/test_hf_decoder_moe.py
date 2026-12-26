@@ -145,7 +145,7 @@ def test_an_mxfp4_gpt_oss_served_packed_is_on_par_with_it_decoded(tmp_path):
 def test_an_mxfp4_gpt_oss_loaded_packed_without_its_weights_holds_the_banks_its_load_holds(tmp_path):
     """An MXFP4 GPT OSS's experts packed (`packed_weights`) by a load reading no values (`weights=False`): its
     banks are a load of values', each its form, depth, shapes and dtypes, off its tensors' headers alone
-    (`codecs._mxfp4_as_nvfp4`); at float32 it is refused as a load of values is (row 19905), its products
+    (`codecs._mxfp4_as_packed`); at float32 it is refused as a load of values is, its products
     reading their rows in bfloat16 (`quantized_loads.refuse_unrounded`)."""
     from dew.nn.kernels.formats import NvFp4
     from dew.quantization import QUANTIZATION
