@@ -531,14 +531,13 @@ def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_ca
         thread.join()
         assert not errors, errors
 
-    # 3. Concurrent `kept_lowerings.hooked_program`/`owned_body`, `_cache.trace_states`, and `_code.reached`.
+    # 3. Concurrent `kept_lowerings.hooked_program`, `_cache.trace_states`, and `_code.reached`.
     bodies = [jax.make_jaxpr(lambda x, k=k: x + jnp.float32(k))(
         jax.ShapeDtypeStruct((4,), jnp.float32)).jaxpr for k in range(8)]
 
     def worker(slot: int) -> tuple[str, bool]:
         body = bodies[slot % len(bodies)]
-        owned = kept_lowerings.owned_body(body)
-        found = kept_lowerings.hooked_program(owned)
+        found = kept_lowerings.hooked_program(body)
         _cache.trace_states()
         _code.reached([kept_lowerings.hooked_program])
         return found
@@ -546,3 +545,4 @@ def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_ca
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(worker, range(64)))
     assert all(portable for _, portable in results)
+    assert len(set(results)) == len(bodies)

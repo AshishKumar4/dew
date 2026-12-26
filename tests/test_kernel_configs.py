@@ -9,9 +9,7 @@ import functools
 import itertools
 import json
 import logging
-import os
 import threading
-from pathlib import Path
 
 import fla_gdn_support as support
 import jax
@@ -19,12 +17,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from fla_gdn_support import kda_training_cases
-from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU, generations
+from generation_support import COMPILES_FOR_TPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
 from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
-from dew.nn.kernels.templates import assembled, compiling, report
+from dew.nn.kernels.templates import compiling, report
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -129,6 +127,7 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     from concurrent.futures import ThreadPoolExecutor
 
     import compile_evidence
+    import compile_records
 
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path))
     monkeypatch.setenv("DEW_XLA_CACHE_URL", "http://unreached.invalid")
@@ -143,25 +142,26 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
         pytest.fail("a test waited for its optional store")
 
     monkeypatch.setattr(records, "written", never_write)
+
     def produce(i):
-        key = compile_evidence.PREFIX + f"{i:064x}"
-        refused = compile_evidence.Evidence(None, None, (), str(i), None, None)
-        return compile_evidence.evidence(key, lambda: refused)
+        key = compile_records.PREFIX + f"{i:064x}"
+        return compile_records.kept(key, lambda: compile_records.Compile([(str(i), b"\x08\x01")]))
 
     with ThreadPoolExecutor(8) as pool:
         values = list(pool.map(produce, range(128)))
-    files = tmp_path / "compile-cache-outbox" / records.CACHE_PREFIX / compile_evidence.PREFIX
-    kept = [json.loads((files / f"{i:064x}").read_bytes())["refusal"] for i in range(128)]
-    assert kept == [x.refusal for x in values]
+    files = tmp_path / "compile-cache-outbox" / records.CACHE_PREFIX / compile_records.PREFIX
+    kept = [json.loads((files / f"{i:064x}").read_bytes()) for i in range(128)]
+    assert kept == [value.record() for value in values]
     assert (writer.queued, writer.skipped) == (128, 0)
     # Re-publishing an existing key preserves the first writer's bytes with no stray temps.
-    writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"refusal":"overwrite"}')
-    assert json.loads((files / f"{0:064x}").read_bytes())["refusal"] == "0"
+    writer.put(compile_records.PREFIX + f"{0:064x}", "test", b"{}")
+    assert json.loads((files / f"{0:064x}").read_bytes()) == kept[0]
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
 
 
 def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_path, monkeypatch):
     import compile_evidence
+    import compile_records
 
     # GPU sessions have an artifact directory but no CPU agent capable of publishing into their store.
     monkeypatch.setenv("ARMADA_ARTIFACTS", str(tmp_path / "out"))
@@ -173,7 +173,7 @@ def test_a_nonagent_store_keeps_healthy_writes_even_after_one_write_failed(tmp_p
     writer = compile_evidence.Publications()
     writer.put("illegal:key", "test", b"failure")
     def publish(i):
-        worker_key = compile_evidence.PREFIX + f"{i:064x}"
+        worker_key = compile_records.PREFIX + f"{i:064x}"
         writer.put(worker_key, "test", str(i).encode())
         return records.store("test").get(f"{records.CACHE_PREFIX}/{worker_key}")
 
@@ -301,99 +301,6 @@ def test_each_triton_call_needs_a_launch_of_its_own():
         assert ({"probe", "probe_headroom"} - {said}).isdisjoint(evidence["error"].split())
 
 
-def test_records_a_failed_process_of_their_own_wrote_are_refused():
-    """A test whose Mosaic GPU modules this process compiled before its gate, printing no PTX of them, runs
-    again in a pytest process of its own (`kernel_compile.compiled_apart`), whose records are written before
-    its own checks and teardown: a test that wrote them there and then failed gives none (row 1877)."""
-    import apart_records
-    from kernel_compile import compiled_apart
-
-    test = os.environ["PYTEST_CURRENT_TEST"].rsplit(" ", 1)[0]
-    if apart_records.RECORDS in os.environ:
-        apart_records.written(Path(os.environ[apart_records.RECORDS]), test, 0, [])
-        pytest.fail("this test failed after it wrote its records, as a failed teardown does")
-    with pytest.raises(RuntimeError):
-        compiled_apart(test, 0)
-
-
-def _scratch_estimate(size=1024):
-    """A body's scratch as its lowering states it (`lowered_reads.MosaicLaunch`): `size` shared bytes, no
-    tensor memory."""
-    return size, 0
-
-
-@COMPILES_ON_CPU
-def test_the_resource_gate_refuses_spills_and_invalid_allocations():
-    """Read complete, contradictory and incomplete reports through the compile gate."""
-    from kernel_compile import inherited, mosaic_failures, reports
-
-    within = {"kernel": "k", "unread": [], "shared": 1024, "tmem": 256, "registers": 168, "spilled": 0,
-              "cap": 168}
-    record = {"name": "case", "limit": 2048, "tmem_limit": 512, "kernels": [within]}
-    assert not mosaic_failures([record])
-    for past in ({"shared": 4096}, {"tmem": 513}, {"spilled": 40},
-                 {"unread": ["shared bytes", "tensor memory columns"], "shared": None, "tmem": None}):
-        assert mosaic_failures([{**record, "kernels": [{**within, **past}]}])
-    for incomplete in ({"kernels": []}, {"shared": 4096}, {"uncertified": ["Oversized at Rows(1)"]}):
-        assert mosaic_failures([{**record, **incomplete}])
-
-    complete = _scratch_estimate()
-    compiled = {"a": {"registers": 168, "spilled": 0}, "b": {"registers": 255, "spilled": 40}}
-    binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024)
-    partial = reports({"a": complete, "c": (1024, None)},
-                      [binary, dataclasses.replace(binary, kernel="b", registers=255, frame=40)])
-    a, b, c = [inherited(dataclasses.asdict(held), compiled, "sm90") for held in partial]
-    assert not a["unread"]
-    assert set(b["unread"]) == {"shared bytes", "tensor memory columns"}
-    assert set(c["unread"]) == {"shared bytes", "tensor memory columns", "binary", "registers", "spills"}
-    assert len(mosaic_failures([{**record, "kernels": [{**each, "cap": 255} for each in (a, b, c)]}])) == 2
-    for scratch, shared, evidence in ((1024, 512, None), (0, 512, None), (0, 512, 16), (0, 0, 16)):
-        with pytest.raises(ValueError):
-            reports({"a": _scratch_estimate(scratch)}, [dataclasses.replace(binary, shared=shared)],
-                    allocated={"a": evidence})
-    [missing] = reports({"a": complete}, [])
-    unbound = inherited(dataclasses.asdict(missing), compiled, "sm90")
-    assert "binary" in unbound["unread"] and mosaic_failures([{**record, "kernels": [unbound]}])
-
-
-def test_a_kernel_no_ptx_covers_takes_its_binarys_figures_only_under_every_build_its_gpus_run(monkeypatch):
-    """Only the entire toolchain can stand in for missing PTX. Retain losses on cache hits."""
-    import kernel_compile as kc
-
-    def judged(build, gpu, notes=()):
-        monkeypatch.setattr(kc, "cuda_builds", lambda: [build])
-        binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024, notes=notes)
-        [read] = kc.reports({"a": _scratch_estimate()}, [binary])
-        return kc.inherited(dataclasses.asdict(read), {}, gpu)
-
-    taken = judged("cuda13", "sm100")
-    assert (taken["registers"], taken["spilled"]) == (168, 0) and not taken["unread"], taken
-    for code in (assembled.IGNORED_RAISE, "C7512"):
-        noted = judged("cuda13", "sm100", (assembled.AssemblerNote(code, "loss"),))
-        run = {"name": "decode", "limit": 2048, "tmem_limit": 512, "kernels": [{**noted, "cap": 168}]}
-        assert kc.mosaic_failures([run])
-    for gpu in ("sm90", "sm100"):
-        held = judged("cuda12", gpu)
-        assert held["registers"] is None and {"registers", "spills"} <= set(held["unread"]), held
-
-
-def test_the_resource_gate_refuses_two_kernels_of_one_name_and_launch():
-    """Evidence of one kernel's name and launch from two kernels is one kernel's at most: two modules
-    (`report.kernel_modules`) or two binaries (`reports`) of one raise."""
-    from kernel_compile import reports
-
-    from dew.nn.kernels.lowered import KernelCall, KernelsOfOneName
-
-    calls = [KernelCall("mosaic_gpu", "k", b"", module, None, "0123456789") for module in ("aa", "bb")]
-    assert report.kernel_modules(calls[:1]) == {"k__l0123456789": "aa"}
-    with pytest.raises(KernelsOfOneName):
-        report.kernel_modules(calls)
-    binaries = [assembled.Binary("k", "0123456789", registers, 0, "mosaic_gpu") for registers in (168, 200)]
-    assert len(reports({}, binaries[:1])) == 1
-    with pytest.raises(ValueError):
-        reports({}, binaries)
-
-
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
 def test_splash_compiles_for_a_v5e_with_libtpu():
@@ -494,7 +401,10 @@ def test_a_compile_that_runs_past_its_interval_is_named_each_interval_with_every
     compiled = kernel_calls(lowered, unrun=True)
     weighted = kernel_launches(lowered, unrun=True)
     assert compiled == [call for call, _ in weighted]
-    assert {call.name for call in reached_calls(lowered)} == {"doubled", "decremented"}
+    live = {call.name for call in reached_calls(lowered)}
+    assert live == {"doubled", "decremented"}
+    entries, _, _ = report._assembled_launch(lowered, generation.compile_only_gpus("sm90")[0])
+    assert live <= {binary.traced for _, binary in entries.values()}
     assert {call.name: count for call, count in weighted} == {
         "unrun_kernel": 0, "doubled": 0, "decremented": 3}
     with _watchdog_lines(2) as named:

@@ -521,12 +521,11 @@ class Compiling:
 @functools.cache
 def pallas_backends_imported() -> None:
     """Import, once a process, every Pallas backend a Dew trace may lower to (`jax.experimental.pallas`'s
-    `mosaic_gpu`, `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
+    `tpu` and `triton`), before compile threads (`compiling`'s, `compiling.attempts`' and a
     block certifying aside) trace beside each other: each import adds its effects to JAX's global effect
     sets, which a thread tracing a `cond` iterates, so a backend imported lazily as another thread traces
     raises `RuntimeError: Set changed size during iteration`. Not at import: `import dew.config` reads none
     of them (row 5556)."""
-    importlib.import_module("jax.experimental.pallas.mosaic_gpu")
     importlib.import_module("jax.experimental.pallas.tpu")
     importlib.import_module("jax.experimental.pallas.triton")
 
@@ -1966,8 +1965,7 @@ def kernel_context() -> KernelContext:
     """The state a launch's kernels are traced in, as their names key it (`launch_names.named`), whether a
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
-    under no judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their
-    binaries, never the module a kernel lowers to; under no route choices, pins, stored picks read, or outer
+    under no route choices, pins, stored picks read, or outer
     settings (`generation.chosen`, `tuning.pinned`, `tuning.reading`, the algebra's derivation settings,
     `_cache.ALGEBRA`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`), which choose a program's
     launches and their configs, each a part of its kernels' names, never a launch's body;
@@ -1985,7 +1983,7 @@ def kernel_context() -> KernelContext:
     from dew.nn.kernels.templates import compiling
 
     with (_records.scoped(_PASSING, value=True),
-          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0), _cache.KERNEL_JUDGED(None),
+          _cache.ALGEBRA(_cache.Passes()), _cache.TUNING_READS(0),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _records.scoped(refusals._CERTIFYING, None),
           _records.scoped(refusals._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),

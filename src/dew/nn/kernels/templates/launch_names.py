@@ -31,7 +31,7 @@ _log = logging.getLogger("dew.kernels")
 
 @dataclasses.dataclass
 class _Pending:
-    """The launch tracing now. Its identity is evaluated only if a Mosaic kernel asks for its name;
+    """The launch tracing now. Its identity is evaluated only if a kernel requests its name.
     bound arguments live in this tracing scope, never in the process's launch registry."""
     describe: Callable[["KernelContext"], str]
     op: str
@@ -112,8 +112,7 @@ def called_name(name: str, equation) -> str:
     kernel, digest, index = kernel_of(name)
     if digest is None:
         return name
-    bodies = equation.params.get("jaxprs")
-    body = equation.params["jaxpr"] if bodies is None else bodies[0]
+    body = equation.params["jaxpr"]
     program, portable = kept_lowerings.hooked_program(body)
     final = _digest(f"{digest}|{program!r}")
     took = launch_name(kernel, final, index)
@@ -147,18 +146,7 @@ def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
             return None
         final = called_name(name, eqn)
         params = {**eqn.params, "name": final}
-        if "meshes" not in params:
-            return eqn.replace(params=params)
-        # mpmd_map names the same kernel in its mesh, in the debug info used by the provider
-        # and assembler, and in the named scope the lowered program reports.
-        (mesh,), (body,) = params["meshes"], params["jaxprs"]
-        params["meshes"] = (dataclasses.replace(mesh, kernel_name=final),)
-        params["jaxprs"] = (body.replace(debug_info=body.debug_info.replace_func_name(final)),)
-        source = eqn.source_info
-        scopes = tuple(scope._replace(name=final) if scope.name == name else scope
-                       for scope in source.name_stack.stack)
-        return eqn.replace(params=params, source_info=source.replace(
-            name_stack=dataclasses.replace(source.name_stack, stack=scopes)))
+        return eqn.replace(params=params)
 
     return rewrite_calls(jaxpr, kernel)
 
