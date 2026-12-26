@@ -659,7 +659,7 @@ class PortCase:
         The port's requirements still decide which transitions and readouts it can run."""
         target = generation.gpu_target()
         return target.generation, (target.device_kind, self.tokens, self.heads, self.key_width, self.per_key,
-                                   self.dtype, self.segments is not None, self.wide, self.product)
+                                   self.dtype, self.segments, self.wide, self.product)
 
     @property
     def widest(self) -> int:
@@ -917,13 +917,12 @@ GATED_DELTA: Op[PortCase] = Op(
     (RIME_DELTA, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True, portable=True)),
     declared={
         ('sm86', ('NVIDIA A10', (1, 4096), (key_heads, 32, 128), 128, per_key, jnp.dtype(jnp.bfloat16),
-                  False, False, product)): (FLA_PORT, f"FLA 0.5.2, benchmark_recurrence {shape} on A10")
+                  None, False, product)): (FLA_PORT, f"FLA 0.5.2, benchmark_recurrence {shape} on A10")
         for shape, key_heads, per_key in (('qwen3-next-gdn', 16, False), ('kimi-linear-kda', 32, True))
         for product in ('forward', 'training')
     } | {
         ('sm90', ('NVIDIA H100 80GB HBM3', (2, 1024), (16, 16, 128), 128, False,
-                  jnp.dtype(jnp.bfloat16), True, False, product)): (FLA_PORT, "FLA 0.5.2, packed GDN on H100")
-        for product in ('forward', 'training')
+                  jnp.dtype(jnp.bfloat16), 7, False, 'training')): (FLA_PORT, "FLA 0.5.2, packed GDN on H100")
     })
 """The delta rule's selector: the measured winner on the calls above, otherwise Rime's chunked
 launches where its planner takes the call on the target, else the port on any
