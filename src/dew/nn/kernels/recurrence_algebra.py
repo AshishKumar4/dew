@@ -36,6 +36,7 @@ from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Descending, Exact, Support, Transposed
 from dew.nn.precision import (
+    EXACT_FLOAT32,
     accurate_exp,
     at_least_fp32,
     biased,
@@ -108,7 +109,8 @@ def portable(name: str, left, right):
         return product(left, right)
 
     def ieee(left, right):
-        return jnp.matmul(left, right, precision=jax.lax.Precision.HIGHEST)
+        # The readout's exact boundary: fla's output kernel's IEEE fp32, the bar the portable math is held to.
+        return jnp.matmul(left, right, precision=EXACT_FLOAT32)
 
     return jax.lax.platform_dependent(left, right, **on_cuda(ieee), rocm=ieee, default=product)
 
