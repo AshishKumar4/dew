@@ -738,6 +738,28 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, rema
                         seeds=COUNTED_SEEDS, truth_fn=_looped(name, count, jnp.float64))
 
 
+def test_a_trained_cut_loops_backward_memory_falls_with_its_backprop_steps():
+    """A training call's later passes, calls of one program (`_Passes.once`), cut statically
+    (`backprop_steps`): at six passes the gradient's compiled program keeps no residual of a pass before the
+    cut, so its temporary bytes fall as the passes it trains through do, from every pass to three to the
+    last alone (row 20300: its cut a traced stop kept every pass's backward)."""
+    ids = tokens(jax.random.key(0))
+
+    def temporaries(backprop_steps):
+        loop = Loop(6, layers=(1, 3), step_norm=False, backprop_steps=backprop_steps)
+        model = tiny(num_layers=4, loop=loop)
+        variables = model.init(jax.random.key(1), ids)
+
+        def loss(params):
+            return jnp.sum(model.apply({**variables, "params": params}, ids, train=True))
+
+        compiled = jax.jit(jax.grad(loss)).lower(variables["params"]).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    held = [temporaries(steps) for steps in (None, 3, 1)]
+    assert held[0] > held[1] > held[2], held
+
+
 @pytest.mark.parametrize("name", ["a block, its last two passes trained", FIRST_EXIT, READS_CUT])
 def test_a_cut_counts_memory_grows_by_its_held_passes_rows_alone(name):
     """Where a cut count's passes exit nowhere its step's compiled temporaries grow by the held passes' rows
