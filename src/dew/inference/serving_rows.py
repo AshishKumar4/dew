@@ -497,6 +497,8 @@ class PagedRows:
         hold."""
         self.opened = pages[0].count
         """The pages a group's part holds as the server opens."""
+        self.named = most is None
+        """Whether the caller named the pool's pages, which it holds from the first step and no more."""
         self.most = self.opened if most is None else most
         """The pages a group's part holds at most: the pool it starts with, or the one it grows to."""
         self.states = states
@@ -558,6 +560,16 @@ class PagedRows:
         kept = {deepest, *(range(self.every, deepest, self.every) if self.every else ()),
                 *(() if part is None else (part.parting(row.prompt, row.salt),))}
         return tuple(sorted(page * size for page in kept if page * size > row.prefilled))
+
+    def held_to(self, most: int) -> bool:
+        """Hold each group's part to `most` pages, before any row is seated: whether it opens at fewer."""
+        self.most = most
+        if self.opened <= most:
+            return False
+        self.opened = most
+        for part in self.pages:
+            part.restart(most)
+        return True
 
     def refuse(self, length: int, budget: int) -> None:
         needed = self.needed(written_slots(length, budget))

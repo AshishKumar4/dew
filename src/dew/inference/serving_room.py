@@ -46,6 +46,28 @@ def least_spare(devices: Sequence[Device]) -> int:
     return min(available(held, unclaimed(device, held)) for device, held in zip(devices, memory, strict=True))
 
 
+def pages_held(devices: Sequence[Device], opened: int, most: int, *, page: int, beside: int) -> int:
+    """The pages of `page` bytes that a pool on each of `devices` holds at most, one that opens at `opened`
+    and doubles to the `most` its rows could come to (`PagedRows.wanted`), `beside` bytes of other state
+    landing with it: all of them where a device states no memory or the pool lies on none. A move onto a
+    larger pool holds the one it leaves as well, so each of its sizes fits beside the one before, whose room
+    the steps' temporaries then take. Where what it opens at does not fit, it opens at two thirds of the
+    room, which leaves them half its size, and grows no more; a room of less than that for one page is
+    refused."""
+    if not page or not stated([device_memory(device) for device in devices]):
+        return most
+    spare = least_spare(devices) - beside
+    room = spare // page
+    if opened > room:
+        if room < 2:
+            raise ValueError(f"a server's pool has no room for a page of {page} bytes and the steps over it: "
+                             f"its devices have {spare} bytes beside the weights and the rest of its state")
+        return 2 * room // 3
+    while (grown := min(2 * opened, most, room - opened)) > opened:
+        opened = grown
+    return opened
+
+
 def placed_after(executable: jax.stages.Compiled | None, sent: int) -> Terms:
     """What `executable` places once the room for it is read, `sent` of the bytes it takes among them: those
     each device is sent for the call."""

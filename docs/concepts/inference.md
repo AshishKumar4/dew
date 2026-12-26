@@ -301,7 +301,9 @@ server.prepare([128, 512, 2048])
 
 Compiling shares the host with the steps, so a server draws more slowly until it has what it needs. To measure one, run your requests once and time them the second time.
 
-Without it, a pool that names no `pages` compiles its next size, for the steps it has run and the prompts that wait, on a background thread once its rows hold half of the current one, and the steps go on in the pool they have. If a row needs more pages before that size is ready, the row seated last gives up its pages and prefills again later, with the same draws.
+A pool that names no `pages` opens at 2,048 slots for each of the server's `slots` and doubles as its rows need more, up to every row's whole `capacity`. Neither its first size nor its last is more than the devices have room for beside the weights, read as the server opens. Name `pages` to hold more of the device in the cache, or less.
+
+Without `prepare`, such a pool compiles its next size, for the steps it has run and the prompts that wait, on a background thread once its rows hold half of the current one, and the steps go on in the pool they have. If a row needs more pages before that size is ready, the row seated last gives up its pages and prefills again later, with the same draws.
 
 ### Sessions
 
