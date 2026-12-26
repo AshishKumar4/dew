@@ -19,6 +19,7 @@ from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
 from dew.nn.kernels import selection
 from dew.nn.kernels.generation import assumed, chosen, gpu_mesh
+from dew.nn.precision import WIDE_CPU_ARITHMETIC
 
 BLOCK = 32
 """The keys a dense cache's lengths are drawn about: one, a block, a block and one, past it."""
@@ -256,10 +257,7 @@ def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
 
 @pytest.mark.parametrize("heads, kv_heads", [(32, 8), (48, 4), (36, 2)])
 def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
-    """The queries a serving step's work list gives an item (`decode_tile`), at the heads of a key head the
-    launch's tile packs, are the tile's rows, whether the heads over a key head are a power of two or not: 36
-    over 2 took items of 7 queries where a tile holds 64. On the vector kernels, which an fp32 step takes, an
-    item holds a row's every query, fewer than the heads over a key head included."""
+    """BF16 items fill the planner's query tile, while fp32 items take the entire short row."""
     import rime
 
     from dew._rime.rows_dispatch import target_sm
@@ -275,23 +273,18 @@ def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
-    """Grouped decode splits FLOPs across a 2-device tensor axis (`kv_heads=2,1`) and lowers for GPU."""
+@pytest.mark.parametrize("wide", [False, True])
+def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu(monkeypatch, wide):
     from jax.sharding import PartitionSpec
 
     from dew.training import MeshSpec
 
+    monkeypatch.setenv(WIDE_CPU_ARITHMETIC, str(int(wide)))
     lengths = jnp.asarray([5, 32], jnp.int32)
     mesh = MeshSpec(tensor=2).build(jax.devices()[:2])
 
-    def attend(query, key, value):
-        return scaled_dot_product_attention(query, key, value, implementation="reference",
-                                            key_value_seq_lengths=lengths)
-
-    def flops(compiled):
-        analysis = compiled.cost_analysis()
-        return (analysis[0] if isinstance(analysis, list) else analysis)["flops"]
-
+    attend = functools.partial(scaled_dot_product_attention, implementation="reference",
+                               key_value_seq_lengths=lengths)
     for kv_heads, seeds in ((2, 16), (1, FEWEST_SEEDS)):
         def draw(seed, kv_heads=kv_heads):
             rng = np.random.default_rng([4, seed])
@@ -300,10 +293,10 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
 
         specs = [PartitionSpec(None, None, "tensor") if op.shape[2] % 2 == 0 else PartitionSpec()
                  for op in draw(0)]
-        split = assert_runs_per_shard(attend, draw, specs, mesh,
-                                      f"lone query 8/{kv_heads} split over tensor", seeds=seeds,
-                                      truth_fn=attend)
-        assert flops(split) <= 0.6 * flops(jax.jit(attend).lower(*draw(0)).compile())
+        split = assert_runs_per_shard(attend, draw, specs, mesh, f"lone query 8/{kv_heads} split over tensor",
+                                      seeds=seeds, truth_fn=attend)
+        whole = jax.jit(attend).lower(*draw(0)).compile()
+        assert split.cost_analysis()["flops"] <= 0.6 * whole.cost_analysis()["flops"]
 
     _lower_grouped(jax.ShapeDtypeStruct((2, 1, 8, 64), jnp.bfloat16),
                    jax.ShapeDtypeStruct((2, 256, 1, 64), jnp.bfloat16),

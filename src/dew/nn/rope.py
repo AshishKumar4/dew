@@ -519,7 +519,8 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: 
     def angles(fn: _RotatedRows, hook: "Hook") -> tuple[jax.Array, jax.Array] | None:
         if fn.count <= 0:
             return None
-        return tuple(side.value[:, :, 0, :fn.count].astype(jnp.float32) for side in hook.sides[-2:])
+        tables = (side.value[:, :, 0, :fn.count].astype(jnp.float32) for side in hook.sides[-2:])
+        return tuple(jnp.broadcast_arrays(*tables))
 
     def prepare(operand: jax.Array, hook: "Hook") -> tuple[jax.Array, _RotatedRows | None]:
         # A retyping norm rounds before rotation. The launch rounds to the operand dtype after

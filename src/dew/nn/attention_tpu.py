@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
+from jax.core import Tracer
 
 from .attention_kernels import SPLASH_LANES
-from .attention_masks import repeat_kv_heads, structural_mask
-from .attention_parallel import four_dimensional, on_attention_shards, shard_heads
+from .attention_masks import KeyBits, key_spans, repeat_kv_heads, structural_mask, visibility_rows
+from .attention_parallel import four_dimensional, on_attention_shards
 from .documents import document_ids
 from .precision import at_precision
 from .precision_values import asks_default_precision
@@ -21,20 +22,14 @@ from .visibility import window_sides
 if TYPE_CHECKING:
     from .attention_masks import KeySpans
 
-# How much of an explicit boolean mask splash will carry. The array is read
-# on the host while the executable is built and its unresolved blocks are
-# stored dense inside it, so this bounds host and executable bytes, not
-# device memory that grows with the batch. 4 Mi cells is a 16-head 512x512.
-SPLASH_DENSE_MASK_CELLS = 1 << 22
-
 
 def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
-                  softcap, sinks, segment_ids, interpret: bool, descriptor=None):
+                  softcap, sinks, segment_ids, interpret: bool, descriptor):
     """Attend on pallas: splash where its descriptor covers the call, flash
     everywhere else.
 
     Splash is block-sparse: its mask is a descriptor built with the executable,
-    or passed already built as `descriptor` when the caller resolved it once,
+    passed as `descriptor` by the caller together with its derivative rule,
     so a causal or windowed sequence costs its live blocks, and packed segment
     ids are a kernel argument. It has no bias argument and needs an explicit
     mask readable on the host. Flash takes both as one additive [B, H, Q, K]
@@ -43,8 +38,7 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     - an additive `bias` (T5's relative position table, a separable bias written
       out);
     - a traced `mask` (a cache decode mask, sequence parallelism's striped
-      mask, a call's own visibility: its groups, key validity and places), one
-      past `SPLASH_DENSE_MASK_CELLS`, or one that varies by row;
+      mask, a call's own visibility: its groups, key validity and places) or one that varies by batch row;
     - a query's own sinks, one more key of no value (`pallas_flash_attention`);
     - a length that is not a multiple of `SPLASH_LANES`.
 
@@ -58,12 +52,6 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
     covers one shard's heads, so a mask that differs by head where the mesh
     splits the heads is flash's.
     """
-    q_len, kv_len = query.shape[-3], key.shape[-3]
-    # Splash seeds a head's sinks alone; a query's own are flash's.
-    if (descriptor is None and bias is None and (sinks is None or sinks.ndim == 1)
-            and not (q_len % SPLASH_LANES or kv_len % SPLASH_LANES)):
-        descriptor = splash_mask_descriptor(
-            q_len, kv_len, shard_heads(query), causal, sliding_window, mask)
     if descriptor is None and softcap is not None:
         raise ValueError(
             "attention implementation 'tpu' takes a softcap only on the splash kernel, and this call has a "
@@ -134,99 +122,102 @@ def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_i
 
 
 def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
-                           sliding_window: int | None, mask, *, spans: "KeySpans | None" = None):
+                           sliding_window: int | None, mask, *, documents=False, **visibility):
     """Build splash's mask for one call, or None when splash cannot describe it.
 
     CausalMask and LocalMask are comparisons the kernel evaluates per block, so
     emptied blocks leave the grid and nothing Q*K-sized is stored. Dew's window
     holds the causal flag's side already (`window_sides`), so it replaces the
-    flag. When static single-row `spans` (`KeySpans`, row 956) are supplied,
-    their per-block `_SpanMask` replaces `NumpyMask`. An explicit boolean mask
-    is ANDed in as dense blocks, so only a concrete, small one is taken.
+    flag. When static single-row visibility gives compact spans (`KeySpans`),
+    their per-block `_HostMask` replaces `NumpyMask`. An explicit boolean mask
+    is combined blockwise with the descriptor when its values are known at compile time.
     """
     from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask
 
+    layout = splash_mask_shape(mask, q_len, kv_len, heads, documents=documents, **visibility)
+    if layout is None:
+        return None
     shape = (q_len, kv_len)
-    if spans is not None:
+    valid = visibility.pop("key_valid", None)
+    if any(x is not None for x in visibility.values()):
+        with jax.ensure_compile_time_eval():
+            spans = key_spans(q_len, kv_len, causal, sliding_window, **visibility)
         structural = _span_structural(spans)
-        if structural is None:
-            return None
     elif sliding_window is not None:
         structural = splash_attention_mask.LocalMask(shape, window_sides(causal, sliding_window), 0)
     elif causal:
         structural = splash_attention_mask.CausalMask(shape)
     else:
         structural = splash_attention_mask.FullMask(shape)
+    import numpy as np
+
+    if valid is not None:
+        keys = _host_mask()(shape, np.asarray(valid, bool).reshape(1, -1))
+        structural = splash_attention_mask.LogicalAnd(structural, keys)
     if mask is None:
         return splash_attention_mask.MultiHeadMask([structural] * heads)
-    per_head = splash_dense_mask(mask, q_len, kv_len, heads)
-    if per_head is None:
-        return None
-    dense = [splash_attention_mask.NumpyMask(rows) for rows in per_head]
+    dense = [_host_mask()(shape, rows) for rows in np.asarray(mask, bool).reshape(layout)]
+    if len(dense) == 1:
+        dense *= heads
     if isinstance(structural, splash_attention_mask.FullMask):
         return splash_attention_mask.MultiHeadMask(dense)
     return splash_attention_mask.MultiHeadMask(
         [splash_attention_mask.LogicalAnd(structural, head) for head in dense])
 
+
 @functools.cache
-def _span_mask_cls():
-    """Lazy cached `splash_attention_mask.Mask` subclass evaluated block-by-block from compact `KeySpans`
-    intervals without materializing a dense `[Q, K]` `NumpyMask` (row 956)."""
+def _host_mask():
+    """Read only one block of the caller's static mask, stored as spans or broadcast booleans."""
     import numpy as np
     from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask
 
-    class _SpanMask(splash_attention_mask.Mask):
-        def __init__(self, lo: np.ndarray, hi: np.ndarray, keys: int):
-            self._lo = np.array(lo, dtype=np.int32, copy=True)
-            self._hi = np.array(hi, dtype=np.int32, copy=True)
-            self._lo.setflags(write=False)
-            self._hi.setflags(write=False)
-            self._shape = (int(self._lo.shape[0]), keys)
-            self._key = (self._shape, self._lo.tobytes(), self._hi.tobytes())
+    class _HostMask(splash_attention_mask.Mask):
+        def __init__(self, shape, values, ends=None):
+            self._shape = shape
+            # Immutable buffers double as cache keys. Neither a singleton axis nor a shared head expands.
+            raw = values.tobytes()
+            upper = None if ends is None else ends.tobytes()
+            self._key = (shape, values.shape, raw, upper)
+            self._values = np.frombuffer(raw, values.dtype).reshape(values.shape)
+            self._ends = None if upper is None else np.frombuffer(upper, np.int32).reshape(values.shape)
 
         @property
         def shape(self) -> tuple[int, int]:
             return self._shape
 
         def __getitem__(self, slices) -> np.ndarray:
-            if len(slices) != 2:
-                raise NotImplementedError(f"Unsupported slice: {slices}")
+            if self._ends is None:
+                return np.broadcast_to(self._values, self._shape)[slices]
             q_slice, k_slice = slices
             q_idx = (np.arange(*q_slice.indices(self._shape[0]))
                      if isinstance(q_slice, slice) else np.asarray(q_slice))
             k_idx = (np.arange(*k_slice.indices(self._shape[1]))
                      if isinstance(k_slice, slice) else np.asarray(k_slice))
-            lo, hi = self._lo[q_idx], self._hi[q_idx]
+            lo, hi = self._values[q_idx], self._ends[q_idx]
             q_ndim, k_ndim = q_idx.ndim, k_idx.ndim
             k_axes = tuple(range(q_ndim, q_ndim + k_ndim))
             lo_b = np.expand_dims(lo, axis=k_axes)
             hi_b = np.expand_dims(hi, axis=k_axes)
-            if self._lo.ndim == 2:
+            if self._values.ndim == 2:
                 k = np.expand_dims(k_idx, axis=(*range(q_ndim), -1))
                 return np.any((k >= lo_b) & (k < hi_b), axis=-1)
             k = np.expand_dims(k_idx, axis=tuple(range(q_ndim)))
             return (k >= lo_b) & (k < hi_b)
 
         def __eq__(self, other) -> bool:
-            return isinstance(other, _SpanMask) and self._key == other._key
+            return isinstance(other, _HostMask) and self._key == other._key
 
-        def __hash__(self) -> int:
-            return hash((type(self).__name__, self._key))
+        def __hash__(self):
+            return hash(self._key)
 
-    return _SpanMask
+    return _HostMask
 
 
 def _span_structural(spans: "KeySpans"):
-    """Build one per-head Splash `Mask` directly from static single-row `KeySpans` without materializing a
-    dense `[Q, K]` `NumpyMask` (row 956), or None when `spans` are traced, multi-batch, or carry document
-    ids."""
+    """Form a block mask from the single row of static intervals validated by `splash_mask_shape`."""
     import numpy as np
-    from jax.core import Tracer
     from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask
 
-    if (isinstance(spans.start, Tracer) or isinstance(spans.end, Tracer)
-            or spans.start.shape[0] != 1 or spans.query_ids is not None or spans.key_ids is not None):
-        return None
     start = np.asarray(spans.start, np.int32)
     end = np.asarray(spans.end, np.int32)
     if spans.per_span > 1:
@@ -238,36 +229,22 @@ def _span_structural(spans: "KeySpans"):
         return splash_attention_mask.FullMask(shape)
     if spans.form == "causal" and q_len == kv_len:
         return splash_attention_mask.CausalMask(shape)
-    return _span_mask_cls()(start[0], end[0], kv_len)
+    return _host_mask()(shape, start[0], end[0])
 
 
-def splash_dense_mask(mask, q_len: int, kv_len: int, heads: int):
-    """Return an explicit mask as one host [Q, K] boolean array per query head.
-
-    None when splash cannot carry it: a traced mask (the descriptor is built
-    with the executable; a decode mask over slots is one), a batch axis wider
-    than one (splash has none), a shape not broadcastable to `[H or 1, Q, K]`,
-    or one whose `[H or 1, Q, K]` expansion passes `SPLASH_DENSE_MASK_CELLS`,
-    whose dense blocks would cost more than the additive-bias path.
-    """
-    import numpy as np
-    from jax.core import Tracer
-
-    if isinstance(mask, Tracer):
+def splash_mask_shape(mask, q_len: int, kv_len: int, heads: int, *, documents=False, **visibility):
+    """A static mask's unexpanded layout, or None if Splash cannot describe this call's visibility."""
+    grouped = visibility.get("block_groups") is not None or visibility.get("image_groups") is not None
+    if (q_len % SPLASH_LANES or kv_len % SPLASH_LANES
+            or isinstance(visibility.get("key_runs"), KeyBits) or (documents and grouped)
+            or any(isinstance(x, Tracer | jax.ShapeDtypeStruct) for x in jax.tree.leaves((mask, visibility)))
+            or visibility_rows(**visibility) != 1):
         return None
-    dense = np.asarray(mask, bool)
-    while dense.ndim > 3 and dense.shape[0] == 1:
-        dense = dense[0]
-    if dense.ndim == 2:
-        dense = dense[None]
-    if (dense.ndim != 3 or dense.shape[0] not in (1, heads)
-            or dense.shape[-2] not in (1, q_len) or dense.shape[-1] not in (1, kv_len)):
+    shape = () if mask is None else jnp.shape(mask)
+    *batch, count, rows, cols = (1, 1, 1, *shape)
+    if any(size != 1 for size in batch) or count not in (1, heads) or rows not in (1, q_len):
         return None
-    if dense.shape[0] * q_len * kv_len > SPLASH_DENSE_MASK_CELLS:
-        return None
-    if dense.shape[-2:] != (q_len, kv_len):
-        dense = np.ascontiguousarray(np.broadcast_to(dense, (dense.shape[0], q_len, kv_len)))
-    return [dense[head % dense.shape[0]] for head in range(heads)]
+    return (count, rows, cols) if cols in (1, kv_len) else None
 
 
 def pallas_flash_attention(query, key, value, bias, mask, causal, sliding_window, segment_ids, sinks=None):

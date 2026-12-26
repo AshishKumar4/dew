@@ -401,28 +401,28 @@ def _doubled(tile, positions):
     return tile * 2
 
 
-@pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths", "rows"])
+@pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths", "rows", "sine"])
 def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
     from dew.nn.kernels.templates.hooks import Hook
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotary_freqs, rotation_prologue
 
-    mixed = sites in ("spans", "widths", "rows")
+    mixed = sites in ("spans", "widths", "rows", "sine")
     tokens, heads, width = (64, 4, 64) if mixed else (32, 2, 32)
-    batch = 2 if sites == "rows" else 1
+    batch = 2 if sites in ("rows", "sine") else 1
     positions = jnp.arange(tokens)
-    full = sites not in ("spans", "rows")
+    full = sites in ("query", "key", "widths")
     angles = rotary_freqs(positions, width if full else 32, 10000.0, dtype=jnp.float32)
     norm = RowNorm(1e-6, None, scale_offset=False, scale_after_cast=False) if full else None
-    key_positions = jnp.stack((positions, positions + 1)) if sites == "rows" else positions
-    partial = rotary_freqs(key_positions, 32, 10000.0, dtype=jnp.float32)
+    key_positions = jnp.stack((positions, positions + 1)) if batch == 2 else positions
+    cos, sin = rotary_freqs(key_positions, 32, 10000.0, dtype=jnp.float32)
 
     def routed(implementation):
         def call(query, key, value, weight):
             rotated = rotation_prologue(*angles, width, tokens, norm=norm, weight=weight)
             q, k = {"key": (None, rotated), "another": (Hook(_doubled), None)}.get(sites, (rotated, None))
             if mixed:
-                k = rotation_prologue(*partial, width, tokens,
+                k = rotation_prologue(cos[:1] if sites == "sine" else cos, sin, width, tokens,
                                       span="trailing" if sites == "spans" else "leading")
             return attention.scaled_dot_product_attention(query, key, value, implementation=implementation,
                                                            causal=True, query_prologue=q, key_prologue=k)
