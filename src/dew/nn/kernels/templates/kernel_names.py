@@ -31,17 +31,33 @@ _BINDING_LOCK = threading.Lock()
 
 
 def bind_caller(module, output, digest: str) -> None:
-    """Remember a local launch by the Triton call's SSA result, not by its shared symbol.
+    """Attach a module-local site number to a call's debug location.
 
-    A module's attributes can change while lowering, so use its lifetime, not its hash.
-    MLIR results compare by value identity even as JAX attaches attributes to the operation.
+    JAX inlines cached Pallas lowerings by cloning the operation. Its location survives the
+    clone, but the SSA value does not. The shared program key excludes locations entirely.
+    Keep the caller digest private and release its table with the module.
     """
+    from jax.extend.mlir import ir
+
     key = id(module)
     with _BINDING_LOCK:
         if key not in _BINDINGS:
             _BINDINGS[key] = {}
             weakref.finalize(module, _BINDINGS.pop, key)
-        _BINDINGS[key][output] = digest
+        sites = _BINDINGS[key]
+        index = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), len(sites))
+        location = ir.Location.fused([output.owner.location], metadata=ir.DictAttr.get({"dew.site": index}))
+        output.owner.location = location
+        sites[location.attr] = digest
+
+
+def caller(location, sites: dict) -> str | None:
+    """Follow JAX's call-site and name wrappers back to the original kernel location."""
+    from jax.extend.mlir import ir
+
+    while isinstance(location, ir.NameLoc | ir.CallSiteLoc):
+        location = location.child_loc if isinstance(location, ir.NameLoc) else location.callee
+    return sites.get(location.attr)
 
 
 def callers(lowered) -> dict:

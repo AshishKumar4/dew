@@ -390,7 +390,7 @@ def kernel_call(target: str, operation: ir.Operation, *, callers: dict) -> Kerne
     if kind == "no_matmul":
         return None
     call = _kernel_call(kind, target, operation)
-    caller = callers.get(operation.results[0]) if callers and kind == "triton" else call.caller
+    caller = kernel_names.caller(operation.location, callers) if callers and kind == "triton" else call.caller
     return dataclasses.replace(call, caller=caller,
                                signature=(typed(operation.operands), typed(operation.results)))
 
