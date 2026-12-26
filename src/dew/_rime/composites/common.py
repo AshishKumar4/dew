@@ -528,7 +528,7 @@ XLA op, and Dew's own `lowered.rime_launch` / FLOP accounting walks their decomp
 def _xla_passthrough_primitive():
     """Call primitive lowering to `XLA_PASSTHROUGH` while inheriting full JAX autodiff, batching,
     remat, sharding, and checkify rules from `eval_jaxpr` (unlike bare `lax.composite`)."""
-    from jax._src import checkify, core
+    from jax._src import core
     from jax._src.interpreters import mlir
     from jax._src.lax import eval_jaxpr, lax as lax_internal
 
@@ -542,17 +542,6 @@ def _xla_passthrough_primitive():
             call_jaxpr=call_jaxpr)
 
     mlir.register_lowering(prim, lowering, cacheable=False)
-
-    def error_check(ctx, error, enabled_errors, *invals, call_jaxpr):
-        err_vals, err_tree = jax.tree_util.tree_flatten(error)
-        in_avals = tuple(map(core.typeof, [*err_vals, *invals]))
-        sub_ctx = checkify.CheckifyContext(ctx.current_code)
-        checkify.jaxpr_to_checkify_jaxpr(sub_ctx, call_jaxpr, enabled_errors, err_tree, *in_avals)
-        if sub_ctx.current_code == ctx.current_code:
-            return error, prim.bind(*invals, call_jaxpr=call_jaxpr)
-        return checkify.checkify_jaxpr(ctx, call_jaxpr, enabled_errors, error, *invals)
-
-    checkify.error_checks[prim] = error_check
     return prim
 
 

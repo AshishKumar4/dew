@@ -231,22 +231,32 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     nor a dropped row's gradient carries them. Its sums are `precision.accumulated`'s (XLA's own on a CPU,
     row 5448).
     """
+    from dew._rime.composites.common import xla_passthrough
+
+    from . import selection
+
     tokens, kernel, precision = as_multiplied(tokens, kernel, precision)
     # bincount widens under x64; TPU ragged-dot only lowers int32 counts.
     # Keep the wider domain for CPU calls whose row count actually needs it.
     index_dtype = jnp.int32 if tokens.shape[0] <= np.iinfo(np.int32).max else jnp.int64
     if group_sizes.dtype == jnp.int64:
         group_sizes = group_sizes.astype(index_dtype)
-    grouped = jnp.arange(tokens.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
-        group_sizes, dtype=index_dtype
-    )
-    product = ragged_product(tokens, kernel, group_sizes, precision=precision, transposed=transposed)
-    # A transposed read's product as every platform but a CPU summing wide runs it, its transposes its own
-    # (`_transposed_ragged_dot`); a CPU's wide sum differentiates the product's float64 sum as before.
-    narrow = functools.partial(_transposed_read, precision=precision) if transposed else None
-    out = ragged(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
-                 preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
-    return jnp.where(grouped, out, 0)
+
+    def run(t: jax.Array, k: jax.Array, gs: jax.Array) -> jax.Array:
+        grouped = jnp.arange(t.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
+            gs, dtype=index_dtype
+        )
+        product = ragged_product(t, k, gs, precision=precision, transposed=transposed)
+        # A transposed read's product as every platform but a CPU summing wide runs it, its transposes its own
+        # (`_transposed_ragged_dot`); a CPU's wide sum differentiates the product's float64 sum as before.
+        narrow = functools.partial(_transposed_read, precision=precision) if transposed else None
+        out = ragged(product, jnp.where(grouped, t, 0), k, gs,
+                     preferred_element_type=preferred_element_type, summed_wide=True, narrow=narrow)
+        return jnp.where(grouped, out, 0)
+
+    if selection.forced(generation.Choice.GROUPED_MATMUL) == "xla":
+        return xla_passthrough(run, tokens, kernel, group_sizes)
+    return run(tokens, kernel, group_sizes)
 
 
 def _transposed_read(tokens: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
