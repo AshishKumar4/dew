@@ -356,6 +356,7 @@ def _emitted[T](name: str, decomposition: Callable[..., T], work: WorkRule, args
     if planning is not None:
         # Its target read as the fact a span held with these verdicts keys on (`planning_target`).
         planning_target()
+        jax.monitoring.record_event("/dew/rime/plan", composite=name, target=planning.target_sm)
         plan = composite_plan(planning.target_sm, name, decomposition, clean, args)
         planning.verdicts.append((name, _verdict(plan)))
         return decomposition(*args, **clean)

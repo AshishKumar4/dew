@@ -1901,7 +1901,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     entry = (sharding.trace_context(), boxes, sharding.stage_sites())
     return (traced, mesh_lib.get_concrete_mesh(), entry, tuple(variables),
             tuple(map(stated, nn.get_logical_axis_rules())),
-            tuple(sorted((name, value) for name, value in os.environ.items() if name in _environment.KEYED)),
+            tuple((name, value) for name in sorted(_environment.KEYED)
+                  if (value := os.getenv(name)) is not None),
             deterministic_ops_requested())
 
 

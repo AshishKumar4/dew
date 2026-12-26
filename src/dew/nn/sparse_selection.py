@@ -647,11 +647,13 @@ def _rime_declined(case: SparseCase, sm: str) -> str | None:
     over its `top_k` selected latents and rope heads as one-key pages of one key head (`_rime_forward`); None
     where it admits it."""
     from dew.nn import attention_rime
+    from dew.nn.attention import products_precision
 
     planned = attention_rime.decode_planned(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
         jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
-        accurate=generation.numerics().forms == "accurate", spans=False, in_key=True)
+        accurate=generation.numerics().forms == "accurate", spans=False, in_key=True,
+        precision=products_precision(case.dtypes[0], case.precision))
     return None if planned else f"no decode over {case.top_k} selected latents {case.rank + case.rope} wide"
 
 
@@ -691,7 +693,7 @@ def _rime_specs(shape: tuple[int, ...]) -> tuple[tuple[P, ...], P]:
     return (queries, queries, P(rows), P(rows), P(rows, length_axis)), queries
 
 
-def _rime_forward(absorbed, query_rot, latent, rot, indices, *, scale: float):
+def _rime_forward(absorbed, query_rot, latent, rot, indices, *, scale: float, precision):
     """`rime_context`'s value: a row a query, over its selection's latents as one-key pages of the pool of
     every local row's latents and rope heads side by side (`[1, b * T, 1, r + p]`, its values the latents'
     `r` columns), which Rime's decode reads through the table of its selection's slots
@@ -714,7 +716,8 @@ def _rime_forward(absorbed, query_rot, latent, rot, indices, *, scale: float):
         cache = composites.DecodeCache(laid.reshape(1, batch * keys, 1, -1),
                                        table=table.reshape(batch * length, -1), value_dim=rank)
         spans = key_spans(1, local_indices.shape[-1], batch * length, lengths=lengths)
-        out = attention_rime.decode(query.reshape(batch * length, 1, heads, -1), cache, spans, scale=scale)
+        out = attention_rime.decode(query.reshape(batch * length, 1, heads, -1), cache, spans, scale=scale,
+                                    precision=precision)
         return out.reshape(batch, length, heads, rank)
 
     in_specs, out_spec = _rime_specs(absorbed.shape)
@@ -733,7 +736,7 @@ def rime_context(scale: float, precision, block: int) -> Callable:
     (`bind`'s stated reverse): reverse mode its pullback, forward mode and the orders above the first its
     tangent; a selection takes none."""
     portable = functools.partial(blocked_context, scale=scale, precision=precision, block=block)
-    forward = functools.partial(_rime_forward, scale=scale)
+    forward = functools.partial(_rime_forward, scale=scale, precision=precision)
 
     def backward(saved, operands, cotangent, live):
         # The cotangents of the operands' leaves at `live`, those a reverse pass differentiates.

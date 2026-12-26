@@ -366,6 +366,10 @@ def over_arrays[Result](operation: Callable[..., Result], args: tuple, kwargs: d
     every other leaf held as given, as a map or a marked call takes a call's arrays alone."""
     leaves, structure = jax.tree.flatten((args, kwargs))
     at = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
+    arrays = [leaves[index] for index in at]
+    # A marked call holds this closure between traces. Its array inputs belong to the call alone.
+    for index in at:
+        leaves[index] = None
 
     def call(*arrays):
         held = list(leaves)
@@ -374,7 +378,7 @@ def over_arrays[Result](operation: Callable[..., Result], args: tuple, kwargs: d
         given, keywords = jax.tree.unflatten(structure, held)
         return operation(*given, **keywords)
 
-    return call, [leaves[index] for index in at]
+    return call, arrays
 
 
 def inferred_like[**Given, Out](function: Callable[Given, Out],
