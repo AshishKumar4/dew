@@ -1520,17 +1520,21 @@ def _term_leaves(terms, truth):
     return jax.tree.structure(truth).flatten_up_to(terms)
 
 
-def _prepared(dew, truth, terms=None) -> _Prepared:
-    """Dew's leaves and its truth's where they live, held alike (the same leaves at the same paths, each
-    the shape of its truth), the truth's rows laid once and Dew's summaries read against them
-    (`_summaries`): only their rows' statistics leave the device."""
-    paths = _leaf_paths(truth)
-    if _leaf_paths(dew) != paths:
-        raise AssertionError(f"dew's leaves are {_leaf_paths(dew)}, the truth's {paths}")
-    leaves, truths = jax.tree.leaves(dew), jax.tree.leaves(truth)
+def _checked_leaves(value, paths: list[str], truths: list) -> list:
+    """A live arm must match every path and extent of the truth before measuring its errors."""
+    if (actual := _leaf_paths(value)) != paths:
+        raise AssertionError(f"the arm's leaves are {actual}, the truth's {paths}")
+    leaves = jax.tree.leaves(value)
     for path, leaf, true in zip(paths, leaves, truths, strict=True):
         if np.shape(leaf) != np.shape(true):
-            raise AssertionError(f"{path}: dew's shape is {np.shape(leaf)}, the truth's {np.shape(true)}")
+            raise AssertionError(f"{path}: the arm's shape is {np.shape(leaf)}, the truth's {np.shape(true)}")
+    return leaves
+
+
+def _prepared(dew, truth, terms=None) -> _Prepared:
+    """Lay out the truth once and measure Dew's leaves against it where they live."""
+    paths, truths = _leaf_paths(truth), jax.tree.leaves(truth)
+    leaves = _checked_leaves(dew, paths, truths)
     term_leaves = _term_leaves(terms, truth)
     held = _LaidTruths.of(truths, term_leaves)
     return _Prepared(truth, paths, leaves, truths, held, _summaries(leaves, held), term_leaves)
@@ -1602,18 +1606,9 @@ def _evidence(prepared: _Prepared, reference, their_truth, *, shared: bool, thei
             paths, leaves, references, truths, their_truths, recorded, prepared.mine, theirs, strict=True)):
         term = None if their_term_leaves is None else their_term_leaves[at]
         their = _one_row(their_leaf, their_true, term) if was else their_summary
-        if np.size(leaf) == 0:
-            # An empty leaf (a one-tap convolution's history) is exact by construction: held to the
-            # reference's dtype (its shape is held above; the truth's dtype, float64, is its own), it
-            # adds no error and resolves nothing.
-            kept = str(jnp.dtype(leaf.dtype))
-            assert kept == their.dtype, (path, kept, their.dtype)
-            row.append(Paired(-np.inf, -np.inf, LOG_ZERO, LOG_ZERO, NO_ZERO_ROWS, finite=True,
-                              shares=np.zeros((len(SHARE_KINDS), 2))))
-            continue
         # Rows pair where the two truths are the same values: the same draw, or an orbit's draws.
         paired = (was and not own) or shared or np.array_equal(np.asarray(true), np.asarray(their_true))
-        row.append(_paired(path, summary, their, paired=paired))
+        row.append(_paired(path, summary, their, paired=paired, empty=np.size(leaf) == 0))
     return row
 
 
@@ -1631,7 +1626,8 @@ def _one_row(recorded: RecordedLeaf, truth, terms=None) -> RecordedLeaf:
     return dataclasses.replace(row, example_mse=recorded.example_mse, example_worst=recorded.example_worst)
 
 
-def _paired(name: str, mine: RecordedLeaf, theirs: RecordedLeaf, *, paired: bool = True) -> Paired:
+def _paired(name: str, mine: RecordedLeaf, theirs: RecordedLeaf, *, paired: bool = True,
+            empty: bool = False) -> Paired:
     """One seed's evidence of a leaf for check 1 (`_Draws`), Dew's and the reference's alike from
     `leaf_summary`: their mean squared errors, their worst sized rows, the rows of float64 zero with
     both arms' errors on them (`ZeroRows`, pooled over the run's seeds by `pooled_zero_rows`), and
@@ -1650,7 +1646,12 @@ def _paired(name: str, mine: RecordedLeaf, theirs: RecordedLeaf, *, paired: bool
     the truth at the leaf's scale, not a tiny row's, so its rows keep the zero rows' rule. A row of zero
     in Dew's truth the reference's lacks (a recorded truth recomputed otherwise) is refused. Not
     `paired`, the two held to truths of their own draws (`null_runs`), no row is paired."""
-    if not paired:
+    if empty:
+        # An empty history is exact, with the same storage dtype on both arms.
+        assert mine.dtype == theirs.dtype, (name, mine.dtype, theirs.dtype)
+        return Paired(-np.inf, -np.inf, LOG_ZERO, LOG_ZERO, NO_ZERO_ROWS, finite=True,
+                      shares=np.zeros((len(SHARE_KINDS), 2)))
+    if not paired or len(mine.zero_rows) == 0:
         return Paired(mine.log_mse, theirs.log_mse, mine.log_worst, theirs.log_worst, NO_ZERO_ROWS,
                       mine.finite and theirs.finite, _shares_of(mine, theirs))
     # Each of Dew's rows of float64 zero against the reference's same row, every row at once (up to 283k a
@@ -2359,12 +2360,57 @@ def judge(draw, seeds: int, label: str, *, examples: bool = False,
     Inconclusive.
     Raises GateFailure where a leaf is over, Inconclusive where one is left unresolved, as is a run of
     fewer than FEWEST_SEEDS seeds; returns where every leaf passes."""
+    _judge(_drawn_over(draw, examples, conditioning), seeds, label)
+
+
+def _judge(drawn, seeds: int, label: str) -> None:
     _enough_seeds(seeds, label)
-    over, unresolved, _ = _staged(_drawn_over(draw, examples, conditioning), seeds, label)
+    over, unresolved, _ = _staged(drawn, seeds, label)
     if over:
         raise GateFailure(over + unresolved)
     if unresolved:
         raise Inconclusive(unresolved)
+
+
+def comparisons(draw: Callable[[int], tuple], seeds: int, label: str) -> Callable[[Callable, Callable], None]:
+    """Judge several pairs of live functions on the same draws of inputs and float64 truth.
+
+    Each seed supplies `(inputs, truth)` once. A function sees those inputs once even where it serves
+    as both candidate and reference. Only its row and error summaries are kept. Each comparison pairs
+    them afresh and asks for exactly the seeds its own check 1 verdict needs.
+    """
+    from dew._cache import Same
+
+    @functools.cache
+    def sample(seed: int):
+        inputs, truth = draw(seed)
+        names, widths = _judged_leaves(truth, None)
+        held = _LaidTruths.of(jax.tree.leaves(truth), None)
+
+        @functools.cache
+        def measured(arm: Same) -> list:
+            leaves = _checked_leaves(arm.value(*inputs), names, held.truths)
+            return _summaries(leaves, held)
+
+        return names, widths, held.truths, measured
+
+    def compare(candidate: Callable, reference: Callable) -> None:
+        ours, theirs = Same(candidate), Same(reference)
+
+        def drawn(start: int, stop: int) -> _Draws:
+            names, widths, *_ = sample(0)
+            evidence = []
+            for seed in range(start, stop):
+                paths, _, truths, measured = sample(seed)
+                other = measured(theirs)
+                evidence.append([_paired(path, left, right, empty=np.size(true) == 0)
+                                 for path, left, right, true in
+                                 zip(paths, measured(ours), other, truths, strict=True)])
+            return _drawn_from(names, widths, evidence)
+
+        _judge(drawn, seeds, label)
+
+    return compare
 
 
 Sized = Callable[[int, int, int], None]

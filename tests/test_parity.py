@@ -24,10 +24,33 @@ def test_an_equally_exact_arm_passes_at_its_declared_seeds_and_one_three_times_o
     one three times as far fails it."""
     seeds = parity.seeds_for(rounded(), "equally exact")
     parity.judge(rounded(), seeds, "equally exact")
-    with pytest.raises(parity.GateFailure):
+    with pytest.raises(parity.GateFailure) as direct:
         parity.judge(rounded(3.0), seeds, "three times off")
 
+    # Every form can also serve as the reference. Keep a seed's result when its role changes.
+    def sample(seed):
+        near, reference, truth = rounded()(seed)
+        far, _, _ = rounded(3.0)(seed)
+        return (seed, near, reference, far), truth
 
+    def form(index):
+        seen = set()
+
+        def once(seed, *arms):
+            assert seed not in seen
+            seen.add(seed)
+            return arms[index]
+
+        return once
+
+    close, reference, far = map(form, range(3))
+    compare = parity.comparisons(sample, seeds, "three times off")
+    compare(close, reference)
+    compare(reference, far)
+    with pytest.raises(parity.GateFailure) as reused:
+        compare(far, reference)
+    assert [(f.rule, f.measure) for f in reused.value.findings] == [
+        (f.rule, f.measure) for f in direct.value.findings]
 
 
 def test_a_value_not_finite_on_the_last_draw_a_site_evaluates_fails_it():
