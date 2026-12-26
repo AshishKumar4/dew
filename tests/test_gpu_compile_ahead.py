@@ -21,7 +21,8 @@ from jax.experimental import topologies
 from dew._devices import pool_share
 from dew.nn.kernels.generation import assumed
 from dew.nn.kernels.templates import refusals
-from dew.training.ahead import BuildTarget, compiled_in, dumps
+from dew.telemetry.compiles import compiled_in, dumps
+from dew.training.ahead import BuildTarget
 
 pytestmark = pytest.mark.gpu(reason="a program compiled ahead runs on the GPU it was built for")
 AT_RUN = ("a behavioral check of programs compiled ahead, built and loaded by processes of its own on this "
@@ -201,7 +202,7 @@ run = Trainer(LMObjective(looped(steps=TRAINED.cap), 16), optax.sgd(0.1), key=ja
 with Compiles(None) as compiles:
     state = run.fit({"text": token_draw()}, steps=4, log_every=2)
 assert int(state.step) == 4
-compiled = [(program.name, program.where) for program in compiles.programs if program.kind == "compiled"]
+compiled = [(program.name, program.where) for program in compiles.programs if program.built]
 assert not compiled, compiled
 """
 """A fresh process whose sampled run trains four steps from the step at argv[1] (`SAMPLED_BUILD`'s), each
@@ -219,7 +220,7 @@ from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune, previe
 from token_support import token_rows
 
 from dew.artifacts import TextSamples
-from dew.checkpoints import Checkpoints
+from dew.checkpoints import Checkpoints, Keep
 from dew.data import Memory
 from dew.nn.kernels.generation import chosen
 from dew.telemetry.compiles import Compiles
@@ -253,20 +254,23 @@ def digest(tree) -> str:
     return hashlib.sha256(b"".join(np.asarray(leaf).tobytes() for leaf in jax.tree.leaves(tree))).hexdigest()
 
 
+# The trainer's key (`fine_tune`'s), the script's own program, drawn before the run is heard.
+jax.random.key(0)
 # The fine-tune's attention XLA's (`chosen`), as `fine_tune(xla=True)` named it before row 11938.
 with chosen(attention="xla"), Compiles(None) as compiles:
-    # The resumed run continues the one compiled ahead from its last save.
+    # The resumed run continues the one compiled ahead from its sixth step's save: its store ranks no step,
+    # so the ahead run's final evaluation writes none past it (`Keep.ranked`).
     saved = root / ("ahead" if arm == "resumed" else arm)
     run = fine_tune(MeshSpec().build(jax.devices()[:1]), ahead=ahead, split=2, inspection=Inspection(every=2),
                     dtype="bfloat16", samples=PREVIEW, tracker=Heard(root / f"{arm}-tracked"),
-                    checkpoints=Checkpoints(str(saved)))
+                    checkpoints=Checkpoints(str(saved), keep=Keep(ranked=False)))
     # Four batches an epoch, so each step's rows are where the run's cursor stands.
     data = Memory(token_rows(VOCAB, 4 * BATCH, SEQ_LEN + 1, seed=2)).batch(BATCH)
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
     fit = previewing_fit(validation)
     state = run.fit(data, resume="require" if arm == "resumed" else "auto", **fit)
 compiled = [(program.name, program.where, program.thread) for program in compiles.programs
-            if program.kind == "compiled"]
+            if program.built]
 # Its bf16 step's plan compiled ahead keeps its narrow copies, which the programs compiled with it make.
 assert int(state.step) == fit["steps"] and (run.plan["narrow"] or arm == "plain"), (state.step, run.plan)
 plan = {key: run.plan[key] for key in ("remat", "split", "narrow", "head_tile")}

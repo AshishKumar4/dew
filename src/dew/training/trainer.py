@@ -1252,11 +1252,13 @@ class Trainer(Generic[Loss, Effects]):
 
         Every `checkpoint_every` steps (or "5%", or at the steps an `AtSteps` lists, `FitPlan.cadences`), the
         state and data position are written; `checkpoint_final=True` also writes the final state,
-        independently of that cadence. A duration is checked at each `log_every` step, so they are written at
-        the first log step after that much time, and every `checkpoints.local_every` steps to the local
-        directory. A save, an evaluation, a cooldown or a pause that falls inside an update happens at the
-        step that commits it, and a run with checkpoints whose steps or data end inside one ends at the last
-        step that committed, the state it returns that step's. A preemption notice (a scheduler's
+        independently of that cadence. Whatever `checkpoint_final` says, an evaluation's scores that rank its
+        step among the store's best (`Keep.ranked`) write that step, the final evaluation's among them, so
+        the best model scored is never lost. A duration is checked at each `log_every` step, so they are
+        written at the first log step after that much time, and every `checkpoints.local_every` steps to the
+        local directory. A save, an evaluation, a cooldown or a pause that falls inside an update happens at
+        the step that commits it, and a run with checkpoints whose steps or data end inside one ends at the
+        last step that committed, the state it returns that step's. A preemption notice (a scheduler's
         SIGTERM; `PreemptionNotice`) stops the run at the next step every process agrees on, or where the
         update window that step is inside closes. That step's state and data position are written, the final
         validation is skipped, and fit raises `Preempted`, which ends the program with status 143 unless
