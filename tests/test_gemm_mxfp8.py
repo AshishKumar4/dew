@@ -872,12 +872,22 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     assert any(dtype == "bf16" and shape[-1] == 2 * up.shape[-1] and coded == (up.shape[-1], shape[0])
                for (shape, dtype), (coded, _) in transposed if len(shape) == 2), transposed
 
-    # The pullback is Rime's one row map, reading the packed gate and up input and writing their cotangents
-    # as one packed output of its type (row 20250: in its place, once Rime's row map aliases its last read).
+    # The pullback is Rime's one row map, reading the packed gate and up input once and writing their
+    # cotangents in place of it (row 20250: `aliases="0:1"` lowered to `output_operand_aliasing`).
     (pulled,) = [call.signature for call, _ in kernel_launches(trained) if call.name == "row_map"]
     reads, outputs = pulled
-    (packed,) = {each for each in reads if each[0][-1] == 2 * up.shape[-1]}
+    (packed,) = [each for each in reads if each[0][-1] == 2 * up.shape[-1]]
     assert outputs == (packed,), pulled
+
+    def row_map_aliases(op):
+        if op.name != "stablehlo.composite":
+            return None
+        if ir.StringAttr(op.attributes["name"]).value != "rime.row_map":
+            return None
+        attrs = ir.DictAttr(op.attributes["composite_attributes"])
+        return ir.StringAttr(attrs["aliases"]).value if "aliases" in attrs else None
+
+    assert read_operations(trained, row_map_aliases) == [f"0:{reads.index(packed)}"], reads
     assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
                    and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
                    for operands in _wide_concatenations(trained))
