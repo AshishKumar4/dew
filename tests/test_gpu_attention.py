@@ -24,6 +24,7 @@ FUSED_PARTS = 2
 FLASH_SEEDS = 8
 
 
+@pytest.mark.generations("sm80", beside=True)
 def test_the_fused_attention_routes_run_on_this_gpu(without_deterministic_ops):
     """Fused GPU attention routes (Flash cache documents, windowed bf16 band, FlashAttention-2 on an A100)."""
     run_cells([
@@ -127,6 +128,7 @@ def test_the_fused_kernels_hold_on_this_gpu(without_deterministic_ops, part):
     ]), part, FUSED_PARTS))
 
 
+@kernel_matrix.seeded_on("decode")
 def test_the_decode_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.seeded_cells("decode"))
 

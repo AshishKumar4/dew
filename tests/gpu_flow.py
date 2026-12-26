@@ -185,11 +185,16 @@ def _deferred(label: str, error: BaseException, frames: list[tuple[str, int]],
     return True
 
 
+NAMED: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar("named", default=None)
+"""In a GPU tier's run, the generations the running test's marks name (tools/armada/pins.py's `Tier`)."""
+
+
 def run_cells(cells: Iterable[Cell]) -> list[str]:
     """Run every cell in order (`Cell`): each label printed first; every failure kept and raised together
     after the last, but in a GPU tier part's prepare, where a cell that computes is deferred to its run
     (`_deferred`); the cells this device cannot run, or that skip themselves, reported skipped, their
-    labels returned; an outermost flow's counts reported (`REPORTED`)."""
+    labels returned, but one pinned to a GPU its test's marks do not name, which no GPU of the tier would run,
+    is a failure (`NAMED`); an outermost flow's counts reported (`REPORTED`)."""
     # Read when the flow runs: generation_support reads, in a prepare, model_flows' node target, whose
     # module imports this one, so importing it here made a flow module imported first refuse to import in
     # every GPU tier part's prepare (a circular import: its sites went unprepared).
@@ -212,6 +217,10 @@ def run_cells(cells: Iterable[Cell]) -> list[str]:
             if cell.generation is not None and not (
                     cell.generation == current if current.startswith("sm")
                     else (lowers_as if cell.mosaic else runnable)(cell.generation)):
+                named = NAMED.get()
+                if named is not None and cell.generation.startswith("sm") and cell.generation not in named:
+                    failed.append((cell.label, f"pinned to {cell.generation}, which its test's marks do not "
+                                               "name (`generations`): no GPU of the tier runs it", []))
                 skipped.append(cell.label)
                 continue
             if preparing and cell.at_run is not None:
@@ -389,16 +398,11 @@ def on_two_gpus(check: Callable[[], None]) -> Callable[[], None]:
 
 
 def isolated(tmp_path_factory) -> Callable[..., Callable[[], None]]:
-    """A flow's `in_own(check, name, *, devices=1, **given)`: `check` run as the suite runs a test, in a
-    directory of its own (`tmp_path`) with tests/conftest.py's per-test settings, its own rung records, data
-    cache, Hub answers and Hub cache, and a `monkeypatch` undone after it, each passed where it takes them;
-    skipped where this process holds fewer than `devices` devices."""
-    def in_own(check, name: str, *, devices: int = 1, **given) -> Callable[[], None]:
+    """A flow's `in_own(check, name, **given)`: `check` run as the suite runs a test, in a directory of its
+    own (`tmp_path`) with tests/conftest.py's per-test settings, its own rung records, data cache, Hub answers
+    and Hub cache, and a `monkeypatch` undone after it, each passed where it takes them."""
+    def in_own(check, name: str, **given) -> Callable[[], None]:
         def run():
-            import jax
-
-            if jax.device_count() < devices:
-                pytest.skip(f"needs {devices} devices; this process has {jax.device_count()}")
             directory = tmp_path_factory.mktemp(name)
             with pytest.MonkeyPatch.context() as patch:
                 lane_environment.per_test_settings(patch, lambda part: directory / part)

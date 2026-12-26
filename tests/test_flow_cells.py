@@ -74,6 +74,13 @@ def test_a_gpu_part_runs_its_own_generations_cells_alone(tmp_path, monkeypatch):
              for name in ("sm80", "sm90")]
     assert run_cells(cells) == ["a Triton cell on sm80"]
     assert reached == ["sm90"]
+    # In a tier, one its test's marks do not name is a cell no GPU runs, and red.
+    named = gpu_flow.NAMED.set(frozenset({"sm90"}))
+    try:
+        with pytest.raises(gpu_flow.CellsFailed):
+            run_cells(cells)
+    finally:
+        gpu_flow.NAMED.reset(named)
 
 
 def test_a_classs_covering_holds_every_native_value_and_pair_and_every_named_fault():

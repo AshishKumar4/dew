@@ -25,11 +25,11 @@ import test_instrumentation as instrumentation
 import test_profile as profile
 from gpu_flow import Cell, isolated, run_cells
 
-pytestmark = pytest.mark.gpu(reason="each system's GPU reads: CUPTI, the allocator, Triton")
+pytestmark = [
+    pytest.mark.gpu(reason="each system's GPU reads: CUPTI, the allocator, Triton"),
+    pytest.mark.compiles_at_run(reason="reads this GPU's systems as a run does: no check-1 site")]
 
 
-@pytest.mark.compiles_at_run(reason="reads this GPU's systems (CUPTI, the allocator, Triton) as a run does: "
-                                    "no check-1 site")
 def test_a_runs_systems_read_this_gpu(tmp_path_factory):
     """Every systems cell above on this GPU (`gpu_flow.run_cells`), each run as the suite runs a test
     (`gpu_flow.isolated`), each one's failure kept and all raised together."""
@@ -52,9 +52,17 @@ def test_a_runs_systems_read_this_gpu(tmp_path_factory):
              in_own(systems_cells.two_checkouts_share_one_compiled_kernel, "checkouts")),
         Cell("a case's measured peak holds at least the bytes XLA planned",
              in_own(benchmark.a_cases_measured_peak_holds_at_least_the_bytes_xla_planned, "peak")),
+    ])
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_pools_ranks_read_two_gpus(tmp_path_factory):
+    """The cells above of a pool of processes, a GPU each."""
+    in_own = isolated(tmp_path_factory)
+
+    run_cells([
         Cell("a rank that stalls between collectives ends the pool",
-             in_own(distribution.a_rank_that_stalls_between_collectives_ends_the_pool, "stall", devices=2)),
+             in_own(distribution.a_rank_that_stalls_between_collectives_ends_the_pool, "stall")),
         Cell("a rank that holds nothing copies none of the tree to its host",
-             in_own(distribution.a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host, "held",
-                    devices=2)),
+             in_own(distribution.a_rank_that_holds_nothing_copies_none_of_the_tree_to_its_host, "held")),
     ])

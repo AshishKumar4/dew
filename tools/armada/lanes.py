@@ -63,13 +63,13 @@ def gpu_tier(python: str) -> dict[str, list[str]]:
     return {name: sorted(evidence[name]) for name in every if evidence.get(name)} | unrecorded
 
 
-def marked(python: str) -> tuple[dict[str, int], dict[str, list[str]]]:
+def marked(python: str) -> tuple[dict[str, int], dict[str, dict[str, bool]]]:
     """Each test file of this checkout with tests marked one of `invocation.MARKS`, and how many, as pytest
-    collects it on the CPU: what a batch's GPU run holds, whatever the records say; and each such file's
-    GPU generations, those its marked tests are pinned to (the mark `generations`, pins.py), none where a
-    test of it runs on every one."""
+    collects it on the CPU: what a batch's GPU run holds, whatever the records say; and the GPUs each file's
+    marked tests need (pins.py's `gpus`), with whether a run there reads what its prepare made
+    (`prepares`)."""
     found = ci.collection.selected(python, " or ".join(ci.invocation.MARKS), ci.test_files())
-    return found.counts(), found.generations
+    return found.counts(), found.gpu
 
 
 def test_files() -> list[str]:

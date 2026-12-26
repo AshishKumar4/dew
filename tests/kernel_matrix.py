@@ -321,6 +321,11 @@ def seeded_cells(family: str) -> list:
     return [cell for cell, (_, combination) in cells if tuple(combination.values()) in seeded]
 
 
+def seeded_on(family: str):
+    """The mark of a flow of `family`'s seeded cells: the generations they are pinned to."""
+    return pytest.mark.generations(*sorted({case[0] for _, case in SEEDED.get(family, ())}))
+
+
 FLOWS: tuple[str, ...] = (
     "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu",
     "tests/test_gpu_attention.py::test_the_mixed_sources_matrix_holds_on_this_gpu",

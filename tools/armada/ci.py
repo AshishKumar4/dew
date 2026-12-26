@@ -91,8 +91,9 @@ A row's record also says where its tests read the backend and which are
 marked to run on a GPU (`gpu-tier --evidence` reports it); `gpu-tier` names the
 files marked to run on a GPU, a day's and a batch's alike: the behavioural flows
 (tests/test_gpu_*.py; no unit test runs on a GPU, ledger 2452), and after them,
-on a line of JSON, the GPU generations each file's tests are pinned to (the
-mark `generations`; none, a file every generation runs). A GPU
+on a line of JSON, the GPUs each file's marked tests need (pins.py's `gpus`),
+with whether a run there reads what its prepare made (the mark `prepares`): a
+run under one's name (`TIER_GPU`) runs the tests that need it alone. A GPU
 node runs them with `gpu-lane`, each as a task of a CUDA lane, whose rows are
 recorded and reused on the GPU's class as a CPU task's are on the CPU's. With `--prepare`, a lane's files
 run first on the node's CPU, no GPU drawn, for what their GPU run reads and must not compute while it holds
@@ -362,7 +363,10 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
     return parts
 
 
-GPU_LANE = ("tools/armada/ci.py", "tools/armada/lanes.py", "tools/armada/running.py")
+TIER_GPU = "DEW_TIER_GPU"
+"""The GPU a GPU tier's run is on, as pins.py's `gpus` names it: its files run the tests that need it."""
+
+GPU_LANE = ("tools/armada/ci.py", "tools/armada/lanes.py", "tools/armada/running.py", "tools/armada/pins.py")
 """The modules a GPU lane's file runs under beyond what every file's run shares (`SHARED`), each by its code
 (`code_of`): the environment a file runs in on a GPU (a user's process's, `VARIANTS`; its pool's fraction,
 preallocation and threads, `lanes.gpu_lane`), its share and deadline, its prepare (`lanes.gpu_prepared`) and the
@@ -380,15 +384,16 @@ either runs every emulated row again."""
 def lane_inputs(python: str) -> str:
     """The hash of what a GPU lane's file shares (`gpu_lane`): what every test file's run shares (`shared`),
     and the modules that set its environment and run it (`GPU_LANE`); under a tier's word
-    (`tier_wire.GPU_TIER`, its caller's), that its files run their gpu-marked tests alone, so a submitted
-    job's run of every test it names is never a tier's row of the same file, nor a tier's a job's; and on
-    emulated GPUs (NVGPU_LEAN_GPU, which tools/nvgpu_lean_run.sh sets), the emulator (`EMULATOR`)."""
+    (`tier_wire.GPU_TIER`, its caller's), that its files run their gpu-marked tests alone, those that need its
+    GPU where it names one (`TIER_GPU`), so a submitted job's run of every test it names is never a tier's row
+    of the same file, nor a tier's a job's; and on emulated GPUs (NVGPU_LEAN_GPU, which
+    tools/nvgpu_lean_run.sh sets), which they are and how many, and the emulator (`EMULATOR`)."""
     locks = tuple(map(str, Path("locks").glob("*.txt")))
     own = "".join(code_of(name).hex() for name in GPU_LANE)
     if os.environ.get(tier_wire().GPU_TIER) == "1":
-        own += "\0gpu-marked"
-    if os.environ.get("NVGPU_LEAN_GPU"):
-        own += "".join(hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in EMULATOR)
+        own += f"\0gpu-marked {os.environ.get(TIER_GPU, '')}"
+    if emulated := os.environ.get("NVGPU_LEAN_GPU"):
+        own += emulated + "".join(hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in EMULATOR)
     common = shared(python, locks)
     lane = hashlib.sha256((common + own).encode()).hexdigest()
     run_keys.SHARED_PARTS[lane] = {**run_keys.SHARED_PARTS[common],
@@ -556,7 +561,7 @@ def main() -> int:
     if args.operation == "gpu-tier":
         # A GPU runs its marked files alone, a batch's and a day's alike (ledger 2452); --evidence prints that
         # tier, each file with its records' backend reads beside its marked tests.
-        tier, pinned = marked(args.python)
+        tier, tests = marked(args.python)
         if args.evidence:
             reads = gpu_tier(args.python)
             for name, count in tier.items():
@@ -567,8 +572,8 @@ def main() -> int:
         recorded = recorded_tests()
         for _, names in packed({name: sum(recorded.get(name, [1.0])) for name in tier}, args.shards):
             print(*names)
-        # And each file's pinned generations, one line of JSON: what a tier's composer cuts each kind's by.
-        print(json.dumps(pinned))
+        # And the GPUs each file's marked tests need, one line of JSON: what a tier's composer runs each on.
+        print(json.dumps(tests))
         return 0
     if args.operation == "pytest":  # argparse keeps the `--` that sets pytest's arguments apart from these
         arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments

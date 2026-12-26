@@ -62,7 +62,7 @@ import test_recurrence_template_stability as template_stability
 import test_selective_template as selective_template
 import test_supported_products as supported_products
 from delta_rule_support import fused_step
-from gpu_flow import Cell, covering, run_cells, when
+from gpu_flow import Cell, covering, run_cells
 from jax.sharding import NamedSharding, PartitionSpec
 from model_support import decode_through
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
@@ -493,11 +493,6 @@ def decode_cells() -> list[Cell]:
         Cell("the fused decode step gives the same bits however its launches are timed",
              the_fused_decode_step_gives_the_same_bits_however_its_launches_are_timed, fault=RACES,
              at_run=BITWISE),
-        *(Cell(f"a layer choosing the fused step decodes on a mesh as on one device: {axis}",
-               when(jax.device_count() >= 2, "needs two GPUs", functools.partial(
-                   a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device, axis)),
-               fault="two GPUs")
-          for axis in ("data", "tensor")),
     ]
 
 
@@ -574,8 +569,15 @@ state products, stating none, ran there exact and in a user's A100 process as TF
 recurrence's distance from float64, which no cell saw."""
 
 
+PINNED = {"solve on mma.sync": MMA_SYNC, "SSD port": ("sm80",), "selective scan": ("sm80", "sm90"),
+          "fp32 template": ("sm90",), "two-role walk": ("sm90",), "forked template: turned": TURNED_TAKEN}
+"""The families with cells pinned to a generation, and to which, beside those of any GPU."""
+
+
 @pytest.mark.parametrize("family", [
-    pytest.param(family, marks=pytest.mark.users_process if family in USERS else ()) for family in FAMILIES])
+    pytest.param(family, marks=[*([pytest.mark.users_process] if family in USERS else []), *(
+        [pytest.mark.generations(*PINNED[family], beside=True)] if family in PINNED else [])])
+    for family in FAMILIES])
 def test_the_recurrences_run_on_this_gpu(family):
     """A family's recurrence cells on this GPU (`gpu_flow.run_cells`) a GPU runs (`gpu_flow.covering`: each
     kept for a GPU-only fault by name, the fewest others covering its native axes, every other the CPU's,
@@ -592,6 +594,13 @@ def test_the_recurrences_run_on_this_gpu(family):
         conftest.release()
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis", ["data", "tensor"])
+def test_a_layer_choosing_the_fused_step_decodes_on_two_gpus_as_on_one(axis):
+    a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis)
+
+
+@kernel_matrix.seeded_on("recurrence")
 def test_the_recurrence_matrix_holds_on_this_gpu():
     """The recurrence's check-1 matrix (tests/kernel_matrix.py): the chunked op's training step, its kernel
     named, on par with its form's port's, or the portable math's where no port takes it, at each case a
@@ -623,6 +632,7 @@ def test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal():
     assert (held > 0).all() and (held < np.finfo(np.float32).tiny).all(), held.min()
 
 
+@kernel_matrix.seeded_on("short_conv")
 def test_the_short_conv_matrix_holds_on_this_gpu():
     """The short conv's check-1 matrix: a delta net's conv at its training shapes on the kernels, on par with
     XLA's conv, at each case a GPU-only red seeded (`kernel_matrix.seeded_cells`); its other pairs are the
