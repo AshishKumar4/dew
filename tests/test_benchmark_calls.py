@@ -288,6 +288,8 @@ def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatc
 
     monkeypatch.setattr(profiler, "Cupti", Subscriber)
     monkeypatch.setenv("XLA_FLAGS", UNGRAPHED_FLAG)
+    with run_from("timing", "tools") as window:
+        instrument = window.instrument()
     with pytest.raises(NoKernels), device_time() as timing:
         timing.seconds(lambda: None)
     assert Subscriber.owner is None
@@ -302,14 +304,14 @@ def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatc
             assert Subscriber.owner is not None
             return [("second", 2.0)]
 
-        with device_time() as later:
+        with instrument.device_time() as later:
             assert later.seconds(waiting) == 0.002
     assert Subscriber.owner is None
     # A competitor can take over after the last call, even when no further read sees the conflict.
     for capture in (False, True):
         Subscriber.owner = None
         with ExitStack() as stack:
-            with device_time() as timing:
+            with instrument.device_time() as timing:
                 assert timing.seconds(lambda: [("kernel", 1.0)]) == 0.001
                 other = stack.enter_context(Profiler(tmp_path, reports=False)) if capture else object()
                 Subscriber.owner = other

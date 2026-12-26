@@ -17,9 +17,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 from types import TracebackType
@@ -30,7 +29,8 @@ import jax
 from dew._devices import is_gpu
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON
-from dew.telemetry.benchmark import UNGRAPHED_FLAG, CuptiHeld
+from dew.telemetry import _cupti
+from dew.telemetry.benchmark import UNGRAPHED_FLAG
 
 
 @runtime_checkable
@@ -46,11 +46,6 @@ class ProfileRunning(RuntimeError):
     """A Dew profile capture is already running in this process (`Profiler.start`)."""
 
 
-_active: Profiler | None = None
-_lifecycle = threading.Lock()
-_timers = 0
-_reading = False
-_detach: Callable[[], None] | None = None
 _logger = logging.getLogger(__name__)
 
 
@@ -146,43 +141,8 @@ class CaptureOptions:
 
 def active_profile() -> Profiler | None:
     """The explicitly enabled process-local profiler, or None."""
-    owner = _active
+    owner = _cupti.capture
     return owner if owner is not None and owner._phase == "running" else None
-
-
-@contextmanager
-def cupti_scope(*, reading: bool = False, finalize: Callable[[], None] | None = None) -> Iterator[None]:
-    """Share one process attachment across open timers and their reads.
-
-    Only one measurement can be in flight. Release the lock while it waits for the device so another
-    thread can leave its session. A capture or an external subscriber can take over between reads.
-    """
-    global _timers, _reading, _detach
-    with _lifecycle:
-        if reading:
-            if _active is not None:
-                raise CuptiHeld(f"the profile capture at {_active.directory} holds CUPTI")
-            if _reading:
-                raise CuptiHeld("another device timing is reading CUPTI")
-            _reading = True
-            if finalize is not None:
-                _detach = finalize
-        _timers += 1
-    try:
-        yield
-    except CuptiHeld:
-        if reading:
-            with _lifecycle:
-                _detach = None
-        raise
-    finally:
-        with _lifecycle:
-            if reading:
-                _reading = False
-            _timers -= 1
-            if not _timers and _detach is not None:
-                release, _detach = _detach, None
-                release()
 
 
 def _drain() -> None:
@@ -440,14 +400,13 @@ class Profiler:
         return active_profile() is self
 
     def start(self) -> Self:
-        global _active, _detach
-        with _lifecycle:
-            if _active is not None:
+        with _cupti.lifecycle:
+            if _cupti.capture is not None:
                 raise ProfileRunning("A Dew profile is already running in this process")
-            if _reading:
+            if _cupti.reading:
                 raise ProfileRunning("A device timing is using CUPTI in this process")
-            _detach = None
-            _active = self
+            _cupti.detach = None
+            _cupti.capture = self
             self._phase = "starting"
         session: jax.profiler.ProfileSession | None = None
         try:
@@ -479,7 +438,7 @@ class Profiler:
                 "view_command": "xprof --logdir=" + shlex.quote(str(capture)),
             }
             session = jax.profiler.start_trace(capture, profiler_options=options)
-            with _lifecycle:
+            with _cupti.lifecycle:
                 self._capture, self._converter, self._metadata = capture, converter, metadata
                 self._session = session
                 self._phase = "running"
@@ -505,9 +464,8 @@ class Profiler:
 
     def _released(self) -> None:
         """Hold no capture, so another profiler may start one in this process."""
-        global _active
-        with _lifecycle:
-            _active = None
+        with _cupti.lifecycle:
+            _cupti.capture = None
             self._phase = None
             self._capture = None
             self._converter = None
@@ -516,8 +474,8 @@ class Profiler:
 
     def _stop(self, body: str, *, wait: bool = True) -> None:
         failures: list[BaseException] = []
-        with _lifecycle:
-            if _active is not self or self._phase != "running":
+        with _cupti.lifecycle:
+            if _cupti.capture is not self or self._phase != "running":
                 raise RuntimeError("This profiler does not own a running capture")
             self._phase = "stopping"
             capture, converter, metadata = self._capture, self._converter, self._metadata

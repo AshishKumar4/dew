@@ -41,6 +41,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew import _environment
+from dew.telemetry import _cupti
+from dew.telemetry._cupti import CuptiHeld
 
 if TYPE_CHECKING:
     from dew.telemetry import hlo
@@ -218,12 +220,6 @@ class KernelTime(NamedTuple):
     milliseconds: float
 
 
-class CuptiHeld(RuntimeError):
-    """CUPTI's one subscription is another subscriber's, a profile capture's or Nsight's, so no device
-    time is read (`device_time`): the kernel tuner keeps a launch's derived config until a later compile,
-    and a benchmark reports it."""
-
-
 EVICTION_BYTES = 256 << 20
 """The bytes an eviction reads (`eviction`, `behind`): over twice the L2 of every GPU Dew targets (an
 H100's 50 MB, a B200's 126 MB), so a read of them leaves none of a timed call's operands in it."""
@@ -397,13 +393,8 @@ class DeviceTime:
 
     def _read(self, fn: Callable, *args) -> tuple[KernelTime, ...]:
         """Time one call, leaving CUPTI to an active capture or another subscriber."""
-        from dew.telemetry.profile import cupti_scope
-
-        with cupti_scope(reading=True, finalize=self._finalize):
-            try:
-                _, timings = self._cupti.measure(fn, aggregate=False)(*args)
-            except self._held_error as error:
-                raise CuptiHeld(str(error)) from error
+        with _cupti.measurement(self._held_error, self._finalize):
+            _, timings = self._cupti.measure(fn, aggregate=False)(*args)
         # The profiler's aggregate is a scalar. One unaggregated iteration returns the kernel list.
         read = cast(Sequence[tuple[str, float]] | None, timings)
         if not read:
@@ -704,9 +695,7 @@ def device_time() -> Iterator[DeviceTime | TpuTime]:
     if jax.default_backend() == "tpu":
         yield TpuTime()
         return
-    from dew.telemetry.profile import cupti_scope
-
-    with cupti_scope():
+    with _cupti.session():
         yield DeviceTime()
 
 
