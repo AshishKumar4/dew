@@ -239,3 +239,15 @@ def test_a_targeted_run_past_its_deadline_says_where_it_stood_and_is_stopped(ci,
     assert kept.read_text().endswith("STOOD")
     assert ci.stopped_at_deadline([sys.executable, "-c", "raise SystemExit(5)"], dict(os.environ), 60.0,
                                   "3.12") == 5
+
+    # An uncaptured task writes its watchdog report to the runner's pipe. No pytest report is
+    # guaranteed after the interrupt, and a row's summary cannot hold all of the waiting streams.
+    report = "\n".join(f"stream {n} waits for event {n + 1} on device {n % 4}" for n in range(512))
+    marker = tmp_path / "test.pid"
+    command = [sys.executable, "-c", "import os, sys, time\n"
+               "with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n"
+               "print(sys.argv[2], file=sys.stderr, flush=True)\ntime.sleep(600)", str(marker), report]
+    _, _, expired, _, _, _, evidence = ci.watched_pytest(
+        command, dict(os.environ), 1.0, ci.session.GRACE, marker, "3.12", "streamed", time.monotonic())
+    [path] = evidence["artifacts"]
+    assert expired and report in (tmp_path / "artifacts" / path).read_text()

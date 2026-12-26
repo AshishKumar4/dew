@@ -431,13 +431,13 @@ def watched_pytest(command: list[str], environment: dict[str, str], deadline: fl
         stacks = capture.stacks()
     root, evidence = ci.run_keys.armada_dir("ARMADA_ARTIFACTS", ci.ARTIFACTS), capture.evidence()
     if expired:
-        kept = ci.stalls.kept(root, name, dump, time.time() - (time.monotonic() - began))
+        record = dump
     elif returncode not in (None, 0) and (returncode is not None and returncode < 0
                                           or capture.signalled or capture.recorded):
-        kept = ci.stalls.kept(root, f"signalled-{name}", f"{output}\n== native stacks\n{stacks}",
-                              time.time() - (time.monotonic() - began))
+        name, record = f"signalled-{name}", f"== native stacks\n{stacks}"
     else:
         return returncode, output, expired, dump, opened, wrote, evidence
+    kept = ci.stalls.kept(root, name, record, time.time() - (time.monotonic() - began), streamed=output)
     return returncode, output, expired, dump, opened, wrote, {**evidence,
                                                               "artifacts": [str(kept.relative_to(root))]}
 

@@ -129,16 +129,17 @@ def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
               "    while True:\n        pass\n\n\n"
               "started = threading.Event()\n"
               "spinning = threading.Thread(target=spin, args=(started,), daemon=True)\n"
-              "spinning.start()\nstarted.wait()\nprint('cell: sm80-dense', file=sys.stderr, flush=True)\n"
+              "spinning.start()\nstarted.wait()\nprint(sys.argv[1], file=sys.stderr, flush=True)\n"
               "print(spinning.native_id, 'piped', sep='\\n', flush=True)\nsys.stdin.read()\n")
+    report = "\n".join(f"stream {n} waits for event {n + 1} on device {n % 4}" for n in range(256))
     with tempfile.TemporaryFile() as held:
-        process = subprocess.Popen([sys.executable, "-c", source], stdin=subprocess.PIPE,
+        process = subprocess.Popen([sys.executable, "-c", source, report], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=held, text=True)
     try:
         computing = int(process.stdout.readline())
         pid = tmp_path / "pid"
         pid.write_text(str(process.pid))
-        assert (ci.stalls.printed(pid), process.stdout.readline()) == ("cell: sm80-dense", "piped\n")
+        assert (ci.stalls.printed(pid), process.stdout.readline()) == (report, "piped\n")
         threads = {thread.tid: thread for thread in ci.stalls.activity(pid)}
     finally:
         process.kill()
