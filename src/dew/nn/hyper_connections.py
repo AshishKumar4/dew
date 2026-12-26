@@ -458,19 +458,15 @@ class GatedResidual(nn.Module):
                                  name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch,
                                                       axes=RESIDUAL)
         up_proj = dense(hc * width, name='input_mix_weight_up')
-        # A row launch consumes the two projections in their original layout.
-        # Evaluate an independent injection last so its reverse contributes
-        # to the stream cotangent before the gated read writes it.
-        separate = (not self.is_initializing()
-                    and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "rime")
-        inject_proj = None
+        # Down and injection read the same stream rows regardless of whether a row
+        # launch or the up projection consumes the gate below.
         if self.injects and self.has_variable('params', 'down_inject_proj'):
             group = self._down_group()
             down, injected = group.split(dense(sum(group.widths), name=group.packed)(normed))
         else:
             down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
             inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
-            if separate or inject_proj is None:
+            if inject_proj is None:
                 down, injected = down_proj(normed), None
             elif concatenates((down_proj, inject_proj), normed):
                 down, injected = concatenated_dense(normed, (down_proj, inject_proj))
@@ -480,16 +476,15 @@ class GatedResidual(nn.Module):
         def gates(rows):
             return silu(rows / hc)
 
-        # A row walk reads adjacent streams in place. A narrowed epilogue
-        # keeps the read beside the projection on each device's rows.
+        # Keep the gate producers beside their products. A row walk reads adjacent
+        # streams in place, while an elementwise program stays inside the map.
         gated = functools.partial(_gated_read, hc)
-        if separate:
+        if (not self.is_initializing()
+                and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "rime"):
             up = mapped_with(up_proj, down, gates, lambda value: value)
             if up is None:
                 up = up_proj(gates(down))
             read = gated_read.read(up, normed, hc, gated, axes=RESIDUAL)
-            if inject_proj is not None:
-                injected = inject_proj(normed)
         else:
             # A choice scoped to this layer may have left Python by the
             # time the enclosing program rewrites its forward and reverse.

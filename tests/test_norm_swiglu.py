@@ -482,6 +482,28 @@ def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(w
             ("seam", "x", "branch", "inject", "scale"), SEEDS[f"injected {width}"])
 
 
+@RIME_LAUNCHES
+def test_a_wider_injected_write_rounds_both_factors_before_multiplying():
+    """Feed the same write through a narrow stream and its explicitly stored operands."""
+    operands, seed = injected_operands((2, 3, 4, 128), jnp.float32)
+    streams, branch, inject, scale = operands
+    dtype = jnp.bfloat16
+
+    def update(x, y, i, weight):
+        return stream_rms_normalized(x, norms.Injected(y, i), weight, 1e-5, dtype,
+                                     scale_offset=True, scale_after_cast=False, fp32_statistics=True,
+                                     implementation="rime")
+
+    def explicit(x, y, i, weight):
+        return update(x, y.astype(dtype), i.astype(dtype), weight)
+
+    args = streams.astype(dtype), branch, inject, scale, seed.astype(dtype)
+    with rime_routes("sm103"):
+        mixed, stored = (jax.jit(with_gradients(joined(fn)))(*args) for fn in (update, explicit))
+    for actual, expected in zip(mixed, stored, strict=True):
+        np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
 @pytest.mark.parametrize(("streams", "width"), [(4, 31), (4, 1000), (4, 4), (1, 31)])
 def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, width):
     """A hyper-connection's read of its streams at their weights and the read's norm, fused
@@ -493,23 +515,6 @@ def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, wi
              joined(collapsed_read(1e-5, jnp.float64))),
             functools.partial(collapsed_operands, (2, 3, streams, width), jnp.bfloat16),
             ("read", "streams", "pre", "scale"), SEEDS[f"collapsed {streams} x {width}"])
-
-
-@RIME_LAUNCHES
-@pytest.mark.mesh(devices=4)
-def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_kernel_by_its_placement():
-    """A bf16 SwiGLU's operands split by an Explicit data axis of two beside an Auto tensor axis of two, no
-    logical axes named, on an H100: Rime's launch takes them, placed as their type places them, the Auto
-    axis whole in its map (`row_maps.shard_spec`), where its admission refused them before any shard was
-    mapped (row 17873)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
-                axis_types=(AxisType.Explicit, AxisType.Auto))
-    gate, up = (jax.device_put(jnp.ones((32, 256), jnp.bfloat16), NamedSharding(mesh, PartitionSpec("data")))
-                for _ in range(2))
-    with jax.set_mesh(mesh), generation.assumed("sm90"):
-        assert norm_swiglu.swiglu_kernel("rime", gate, up) == "rime"
 
 
 @RIME_LAUNCHES
@@ -824,31 +829,29 @@ def test_a_mixed_reads_reduced_sources_beside_replicated_queries_read_alike_on_b
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
-def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_rows(packed):
-    """A bf16 SwiGLU's `[tokens, features]` operands split along their tokens by an Explicit data axis of two
-    beside an Auto tensor axis of two, the logical axes naming their features alone (`activation_mlp`, the
-    tensor axis's), traced for an H100: its map splits each device's tokens by their type and its features
-    by their logical axes, 16 rows of 128 features a launch, the packed pair as its gate and up do
-    (`whole_rows`), where the packed pair's map read the logical axes alone and gathered every device's
-    tokens (row 17935)."""
+def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_rows():
+    """The Explicit token split survives either Auto rule, independently of packing.
+    The tensor axis splits columns. FSDP takes the remaining rows in logical batch order."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
-                axis_types=(AxisType.Explicit, AxisType.Auto))
-    gate, up = (jnp.ones((32, 256), jnp.bfloat16) for _ in range(2))
-    axes = (None, "activation_mlp")
-    with jax.set_mesh(mesh), generation.assumed("sm90"):
-        if packed:
-            pair = jax.device_put(jnp.stack([gate, up], axis=-2),
-                                  NamedSharding(mesh, PartitionSpec("data", None, None)))
-            program = jax.make_jaxpr(fused_packed(axes=axes))(pair)
-        else:
+    for axis, batch in (("tensor", None), ("fsdp", "activation_batch")):
+        mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", axis),
+                    axis_types=(AxisType.Explicit, AxisType.Auto))
+        with jax.set_mesh(mesh), generation.assumed("sm90"):
             split = NamedSharding(mesh, PartitionSpec("data"))
-            gate, up = (jax.device_put(each, split) for each in (gate, up))
-            program = jax.make_jaxpr(fused_swiglu(axes=axes))(gate, up)
-    launched = rime_rows(program, "swiglu")
-    assert launched == ({(16, 256)} if packed else {(16, 128)}), launched
+            gate = jax.ShapeDtypeStruct((32, 256), jnp.bfloat16, sharding=split)
+            pair = jax.ShapeDtypeStruct((32, 2, 256), jnp.bfloat16, sharding=split)
+            if axis == "tensor" and composites.rime_composites_supported():
+                assert norm_swiglu.swiglu_kernel("rime", gate, gate) == "rime"
+            axes = (batch, "activation_mlp")
+            for fn, args, cols in ((fused_swiglu, (gate, gate), 128), (fused_packed, (pair,), 256)):
+                program = jax.make_jaxpr(fn(axes=axes))(*args)
+                if axis == "tensor":
+                    assert rime_rows(program, "swiglu") == {(16, cols)}, program
+                else:
+                    rows = [e.params["in_specs"][0].partitions[0] for e in equations(program)
+                            if e.primitive.name == "shard_map"]
+                    assert rows and all(entry == ("data", "fsdp") for entry in rows), rows
 
 
 @pytest.mark.mesh(devices=4)
@@ -887,34 +890,6 @@ def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
     assert rime_rows(program, "swiglu") == {(1, 512)}, program
 
 
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
-def test_a_swiglus_map_keeps_its_rows_in_the_batch_rules_order(packed):
-    """A bf16 SwiGLU's `[tokens, features]` operands split along their tokens by an Explicit data axis of two
-    beside an Auto fsdp axis of two, the logical axes naming the batch rule's `('data', 'fsdp')` on their
-    tokens, traced for an H100: its map splits each device's tokens in the rule's order, the data axis
-    first as their type already places them (`sharding.ordered_axes`), the packed pair as its gate and up
-    do, where it put the fsdp axis first, an exchange of every shard of rows already placed (row 17940)."""
-    from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"),
-                axis_types=(AxisType.Explicit, AxisType.Auto))
-    gate, up = (jnp.ones((32, 256), jnp.bfloat16) for _ in range(2))
-    axes = ("activation_batch", "activation_mlp")
-    with jax.set_mesh(mesh), generation.assumed("sm90"):
-        if packed:
-            pair = jax.device_put(jnp.stack([gate, up], axis=-2),
-                                  NamedSharding(mesh, PartitionSpec("data", None, None)))
-            program = jax.make_jaxpr(fused_packed(axes=axes))(pair)
-        else:
-            split = NamedSharding(mesh, PartitionSpec("data"))
-            gate, up = (jax.device_put(each, split) for each in (gate, up))
-            program = jax.make_jaxpr(fused_swiglu(axes=axes))(gate, up)
-    rows = [each.params["in_specs"][0].partitions[0] for each in equations(program)
-            if each.primitive.name == "shard_map"]
-    assert rows and all(entry == ("data", "fsdp") for entry in rows), rows
-
-
 def _spec(x) -> tuple:
     """`x`'s placement's partitions, one a dimension."""
     spec = tuple(jax.typeof(x).sharding.spec)
@@ -922,33 +897,37 @@ def _spec(x) -> tuple:
 
 
 def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_shard_on_whole_rows():
-    """The read's norm takes each row's mean square over its whole features from every stream (row 17025):
-    a mesh splitting the streams' features or the streams themselves moves the split onto the tokens, each
-    shard normalizing whole rows, and places the read and its norm back as XLA's read is placed, its tokens
-    and features as the streams' were; a split of the tokens runs as placed, as does a split of the
-    features beside an Auto axis, each device its own rows (row 17036)."""
+    """Place a collapsed read back on the original token and feature axes. Exercise the
+    selector with replicated weights beside the kernel with sharded token and stream weights."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.sharding import RESIDUAL
 
     mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
 
-    def run(spec):
-        def typed(shape, dtype, spec):
-            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+    def typed(shape, spec, dtype=jnp.float32):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
 
-        operands = (typed((8, 4, 256), jnp.bfloat16, spec),
-                    typed((8, 4), jnp.float32, PartitionSpec(*spec[:2])),
-                    typed((256,), jnp.float32, PartitionSpec()))
-        with jax.sharding.use_abstract_mesh(mesh):
-            return jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16), *operands)
+    scale = typed((256,), PartitionSpec())
+    norm = norms.RMSNorm(dtype=jnp.bfloat16, implementation="rime")
+    read_norm = functools.partial(norm.apply, method=norms.RMSNorm.collapsed)
 
-    for split, placed in ((PartitionSpec(None, None, "tp"), PartitionSpec(None, "tp")),
-                          (PartitionSpec(None, "tp", None), PartitionSpec(None, None)),
-                          (PartitionSpec("tp", None, None), PartitionSpec("tp", None))):
-        read, normed = run(split)
-        assert read.shape == normed.shape == (8, 256), (split, read, normed)
-        assert read.sharding.spec == normed.sharding.spec == placed, (split, read.sharding, normed.sharding)
+    def check(pair, split):
+        for value in pair:
+            assert value.shape == (8, 256) and value.sharding.spec == PartitionSpec(split[0], split[2])
+
+    with jax.sharding.use_abstract_mesh(mesh):
+        for axis in range(3):
+            split = PartitionSpec(*("tp" if d == axis else None for d in range(3)))
+            streams = typed((8, 4, 256), split, jnp.bfloat16)
+            pre = typed((8, 4), PartitionSpec(*split[:2]))
+            check(jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16), streams, pre, scale), split)
+            for shape in ([(8, 4), (4,)] if split[2] else [(8, 4)]):
+                shared = typed(shape, PartitionSpec())
+                with generation.assumed("sm90"), generation.routes() as taken:
+                    check(jax.eval_shape(read_norm, {"params": {"scale": scale}}, streams, shared), split)
+                chosen = {r.kernel for r in taken if r.choice is generation.Choice.RMS_NORM}
+                assert chosen == {"rime"}, taken
     # An Explicit split of the features beside an Auto batch axis the read's logical axes name: the map
     # places the weights as the rows, no reshard naming the Auto axis.
     mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
@@ -1288,71 +1267,43 @@ def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
 
 
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
-    """The injected and layer-0 grouped `hc_norm` seams at a 4-stream model's widths (`D=2048, 2560, 3072,
-    4096`, both `branch=None` and `Injected`), lowered for an H100 and a B300: Rime's row norm each way, its
-    weight fp32 beside bf16 streams (row 17769)."""
+    """Grouped and injected residuals run one Rime launch each way. The reverse computes
+    the injection gradient itself, leaving only the reduction over streams for the branch."""
     from kernel_compile import lowered_for
+    from test_lowering import _operations
 
     from dew.nn.kernels.lowered import kernel_calls
 
     fused = fused_injected(1e-6, jnp.bfloat16)
 
-    def step(x, branch, inject, scale, cotangent):
-        _, pull = jax.vjp(fused, x, branch, inject, scale)
-        return pull((cotangent, cotangent))
+    def injected(x, branch, inject, scale, cotangent):
+        return jax.vjp(fused, x, branch, inject, scale)[1]((cotangent, cotangent))
 
-    def plain_grouped(x, scale, cotangent):
-        _, pull = jax.vjp(
-            lambda a, s: norms.rms_normalized(a, s, 1e-6, jnp.bfloat16, scale_offset=True,
-                                              scale_after_cast=False, fp32_statistics=True), x, scale)
-        return pull(cotangent)
+    def plain(x, scale, cotangent):
+        def norm(a, s):
+            return rms_normalized(a, s, 1e-6, a.dtype, scale_offset=True, scale_after_cast=False,
+                                   fp32_statistics=True)
+        return jax.vjp(norm, x, scale)[1](cotangent)
 
-    streams = jax.ShapeDtypeStruct((256, 4, 2048), jnp.bfloat16)
-    specs = (streams, jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16),
-             jax.ShapeDtypeStruct((256, 4), jnp.bfloat16), jax.ShapeDtypeStruct((4, 2048), jnp.float32),
-             streams)
-    each_way = [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
-    with generation.assumed("sm90"):
-        lowered = lowered_for(step, specs, "sm90")
-    assert [(call.kind, call.name) for call in kernel_calls(lowered, unrun=True)] == each_way
+    def check(chip, rows, width, step):
+        def spec(*shape, dtype=jnp.bfloat16):
+            return jax.ShapeDtypeStruct(shape, dtype)
 
+        stream = spec(rows, 4, width)
+        branch = (spec(rows, width), spec(rows, 4)) if step is injected else ()
+        lowered = lowered_for(step, (stream, *branch, spec(4, width, dtype=jnp.float32), stream), chip)
+        calls = kernel_calls(lowered, unrun=True)
+        assert [(c.kind, c.name) for c in calls] == [("rime", "row_norm_fwd"), ("rime", "row_norm_bwd")]
+        if branch:
+            sums = [op for op in _operations(lowered)
+                    if op[0] == "stablehlo.reduce" and op[2][0][0] == stream.shape]
+            assert len(sums) == 1, sums
+
+    for rows in (256, 8192):
+        check("sm90", rows, 2048, injected)
     for width in (2048, 2560, 3072, 4096):
-        s_w = jax.ShapeDtypeStruct((256, 4, width), jnp.bfloat16)
-        inj_specs = (s_w, jax.ShapeDtypeStruct((256, width), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((256, 4), jnp.bfloat16),
-                     jax.ShapeDtypeStruct((4, width), jnp.float32), s_w)
-        l0_specs = (s_w, jax.ShapeDtypeStruct((4, width), jnp.float32), s_w)
-        for fn, fn_specs in ((step, inj_specs), (plain_grouped, l0_specs)):
-            with generation.assumed("sm103"):
-                low = lowered_for(fn, fn_specs, "sm103")
-            launched = [(call.kind, call.name) for call in kernel_calls(low, unrun=True)]
-            assert launched == each_way, (width, launched)
-
-
-def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():
-    """The injected seam's reverse at a hyper-connected 4-stream model's width, lowered for an H100: the
-    injection's cotangent is the norm's reverse launch's own output, its rows' cotangents times the branch
-    summed as the launch writes them (`rows.reduce_rows`' `along`), so the program reduces the streams'
-    cotangent once (over the groups, the branch's), where it read it back a second time to sum it over the
-    features for the injection's."""
-    from kernel_compile import lowered_for
-    from test_lowering import _operations
-
-    fused = fused_injected(1e-6, jnp.bfloat16)
-
-    def step(x, branch, inject, scale, cotangent):
-        _, pull = jax.vjp(fused, x, branch, inject, scale)
-        return pull((cotangent, cotangent))
-
-    streams = jax.ShapeDtypeStruct((8192, 4, 2048), jnp.bfloat16)
-    specs = (streams, jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
-             jax.ShapeDtypeStruct((8192, 4), jnp.bfloat16), jax.ShapeDtypeStruct((4, 2048), jnp.float32),
-             streams)
-    with generation.assumed("sm90"):
-        lowered = lowered_for(step, specs, "sm90")
-    summed = [operation for operation in _operations(lowered)
-              if operation[0] == "stablehlo.reduce" and operation[2][0][0] == streams.shape]
-    assert len(summed) == 1, summed
+        for step in (plain, injected):
+            check("sm103", 256, width, step)
 
 
 def fused_sinkhorn(*, axes=None):
