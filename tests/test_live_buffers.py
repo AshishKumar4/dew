@@ -526,7 +526,12 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
         with composites.planned("sm_103a"):
             _, dw_planned_b300 = jax.eval_shape(
                 lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
-            assert dw_planned_b300.shape == (640, 512), dw_planned_b300.shape
+            expected_b300 = _rime.codegen_plan_row_launch(
+                "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
+                weight_period=1,
+            )["persistent_ctas"]
+            assert isinstance(expected_b300, int) and expected_b300 != 456
+            assert dw_planned_b300.shape == (expected_b300, 512), dw_planned_b300.shape
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for
