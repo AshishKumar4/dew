@@ -172,12 +172,12 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
 
 
 def _scored_alone(decoder: CausalTransformer) -> bool:
-    """Whether the untied head's call is its kernel's plain product, which `head_logits` takes over the
-    scored columns alone: not at init, which creates the kernel, nor where the layer holds more than its
-    kernel (an adapter's factors, a packed kernel's codes, a recipe's amax history) or another computes or
-    watches the call (`watched_or_owned`: an adapter's or a checkpoint quantization's interceptor, Qwix, a
-    capture of its output), nor over rounded operands (`linear_product`)."""
-    if decoder.is_initializing():
+    """Score a plain training head's active columns so unused columns never enter its pullback.
+
+    A cached step instead slices the much smaller logits. Initialization, packed weights,
+    adapters and observers also need the full head call.
+    """
+    if decoder.is_initializing() or "cache" in decoder.variables:
         return False
     head = decoder.lm_head
     # The step's compute copy of the kernel (`COPIES`) is the kernel's, read where the call reads it.

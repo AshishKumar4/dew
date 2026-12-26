@@ -1776,7 +1776,7 @@ class CausalSelfAttention(nn.Module):
         queries of a row that one tile of the launch takes, as a prediction depth's over the block a row
         keeps, which reads a row's pages once, as a copy of them does; and any call under a relative bias, a
         decode step's one query or an admission's prompts, where the launch adds the bias
-        (`KVStore.attends_rows`' `biased`), which wrote its bias out over every slot of the cache and turned
+        (`KVStore.attends_rows`' `band_width`), which wrote its bias out over every slot of the cache and turned
         every row's keys and values over to read them."""
         queries, softcap = masking.query.shape[1], self.ctx.attn_logit_softcap
         sinks = self.sinks if not self.projected_sinks else jax.ShapeDtypeStruct(
@@ -1785,16 +1785,12 @@ class CausalSelfAttention(nn.Module):
                               and store.tile(masking.query, softcap, sinks) == queries)
         if self.relative_bias is None and not (queries > 1 and few):
             return False
-        if queries > 1:
-            ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
-        else:
-            # A decode step's one query under its cursor's own mask, no group's later keys among its slots'.
-            ordinary = (masking.mask is not None and masking.mask is masking.cursor and masking.valid is None
-                        and masking.runs is None and masking.query_slots is None and not self._group_fields())
+        ordinary = self._ordinary(masking) and not any(field is not None for field in masking.groups)
+        width = None if self.relative_bias is None else band.band_width(self.relative_bias.extent)
         return (ordinary and masking.kept is None and not self._sows
                 and (metadata is None or metadata.position_bias is None)
                 and not (self._reads_places or self.ctx.kv_cache.documents)
-                and self._one_work_list(store, masking.query, sinks, biased=self.relative_bias is not None))
+                and self._one_work_list(store, masking.query, sinks, band_width=width))
 
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
@@ -1942,8 +1938,9 @@ class CausalSelfAttention(nn.Module):
         if kept is not None:
             return self._kept_read(append.store, query, kept, reads, sinks, gate)
         if listed:
+            band_bias = None if bias is None else bias.band()
             attention = self._spanned(append.store, query, append.positions, None, self.ctx.sliding_window,
-                                      sinks)
+                                      sinks, bias=band_bias)
             if gate is not None:
                 attention = gated(attention, gate, self.ctx.output_gate_activation)
             return checkpoint_name(attention, Residual.CONTEXT)
@@ -2220,11 +2217,12 @@ class CausalSelfAttention(nn.Module):
                              read(prompted, chosen[1], prompt, layout.owners))
 
     def _one_work_list(self, store: KVStore, query, sinks, *, groups: int | None = None,
-                       biased: bool = False) -> bool:
+                       band_width: int | None = None) -> bool:
         """Whether `query` can run as one work list via `store.attend_rows` from the `sinks` it launches with
         (a head's, or each query's own by their shape; None without any), its rows by `groups` where they are
-        a mixed call's (`WorkList`), a relative bias scoring its logits where `biased`."""
-        if not store.attends_rows(query, self.ctx.attn_logit_softcap, sinks, groups=groups, biased=biased):
+        a mixed call's (`WorkList`), a relative bias scoring its logits over `band_width` columns."""
+        if not store.attends_rows(query, self.ctx.attn_logit_softcap, sinks, groups=groups,
+                                  band_width=band_width):
             return False
         keys = jax.ShapeDtypeStruct((1, self.ctx.max_seq_len, self.ctx.num_kv_heads, self.ctx.head_dim),
                                     query.dtype)
@@ -2237,17 +2235,17 @@ class CausalSelfAttention(nn.Module):
         return case.quantized is None and select(ATTENTION, case).kernel == 'rime'
 
     def _spanned(self, store: KVStore, query, slots: jax.Array, sources: GroupedRows | None,
-                 window: int | None, sinks: jax.Array | None) -> jax.Array:
+                 window: int | None, sinks: jax.Array | None, bias=None) -> jax.Array:
         """`query` `[B, T, heads, width]`, each at its slot of `slots` `[B, T]` (-1 a padding one's, which
-        reads no key), over the keys of its row of `sources`, its own where None, up to it, under its `window`
-        and a head's `sinks` where it has them: read where they lie in one launch (`KVStore.attend_rows`), no
-        copy of the rows' keys made."""
+        reads no key), over the keys of its row of `sources`, its own where None, up to it, under its `window`,
+        a head's `sinks` and a relative bias's `BandBias` where given: read where they lie in one launch
+        (`KVStore.attend_rows`), no copy of the rows' keys made."""
         from dew.nn.attention_masks import KeySpans
 
         ends = jnp.maximum(slots + 1, 0)
         firsts = jnp.zeros_like(ends) if window is None else jnp.maximum(ends - window, 0)
         spans = KeySpans(firsts, ends, None, None, keys=store.keys_read)
-        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks)
+        return store.attend_rows(query, spans, sources, self.ctx.attn_logit_softcap, sinks, bias=bias)
 
     def _decode_call(self, reads, starts, sinks) -> dict:
         """A decode call's arguments, its planned route's and its launch's alike: the attention its caller

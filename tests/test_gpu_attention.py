@@ -86,6 +86,13 @@ def _flash_inference_forward_is_on_par_on_an_a100():
                         lambda q, k, v, kept_keys: exact_attention(q, k, v, keep=kept_keys)))
 
 
+@pytest.mark.generations("sm90", "sm100", "sm103")
+def test_gated_attention_keeps_wide_head_gradients_on_par():
+    from test_contracts_attention import assert_gated_attention
+
+    run_cells([Cell("bf16 gated attention, 256 columns", functools.partial(assert_gated_attention, 256))])
+
+
 KERNEL_CELLS = (
     kernels.flash_through_dews_attention_refuses_rows_it_would_misread,
     kernels.a_fused_kernel_takes_forward_mode_through_the_reference,

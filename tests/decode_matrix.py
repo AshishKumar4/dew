@@ -56,7 +56,7 @@ def supported(case: dict[str, str]) -> bool:
                                pool=dtype, page_size=PAGE, quantized=None, groups=1, head_shards=1,
                                softcap=CAP if case["hook"] == "softcap" else None, arithmetic=False,
                                named="auto", rows=ROWS, queries=1, keys=CAPACITY, windowed=False,
-                               sinks=case["hook"] == "sinks", query_sinks=False, biased=False)
+                               sinks=case["hook"] == "sinks", query_sinks=False)
         if called is None or case["kernel"] not in KERNELS[_choice(case)]:
             return False
         try:
