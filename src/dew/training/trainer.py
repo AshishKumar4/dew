@@ -1051,21 +1051,21 @@ class Trainer(Generic[Loss, Effects]):
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
         """Once a rung, as its first step ends, the programs the run first runs past its first steps: its
-        results' and state's here, on the loop (`warmed_programs`), its validation's beside training where
-        it may, reading the autotuner's picks the run's own compiles made and measuring none
-        (`Evaluator.warmed`); where it may not (a pool's, a profiled or tuned run's), or with no shapes,
-        each evaluation compiles where it first runs. A run handed programs compiled ahead takes them."""
+        results' and state's here, on the loop (`warmed_programs`), time outside its steps as a save's is,
+        no step's compile; its validation's beside training where it may, reading the autotuner's picks the
+        run's own compiles made and measuring none (`Evaluator.warmed`); where it may not (a pool's, a
+        profiled or tuned run's), or with no shapes, each evaluation compiles where it first runs."""
         if (rung := self._compiler.current()) == run.warmed:
             return
         from dew.telemetry.profile import active_profile
 
         run.warmed, began = rung, time.perf_counter()
         warmed_programs(self, interval, state)
+        run.other, began = run.other + time.perf_counter() - began, time.perf_counter()
         background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
                       and not self.tune_kernels and not pgle_runs() and self.profile is None)
-        # A warm the loop would wait out, every process's beside a pool's or a profile's, is none: each
-        # evaluation compiles its own programs where it first runs, the loop never blocked for it.
+        # No warm the loop would wait out (a pool's, a profile's): an evaluation compiles where it first runs.
         if background and plan.evaluates_midway and (batches := run.validation_shapes) is not None:
             evaluated = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                                       compute=None, inner=None))
