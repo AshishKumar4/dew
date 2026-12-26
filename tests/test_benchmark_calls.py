@@ -267,7 +267,7 @@ def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatc
     from dew.telemetry.profile import Profiler
 
     class Subscriber:
-        owner = None
+        owner: object | None = None
 
         def __init__(self, *, finalize=True):
             self.finalize = finalize

@@ -34,7 +34,7 @@ import uuid
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -407,10 +407,12 @@ class DeviceTime:
         # when this session successfully timed an earlier call.
         self._attached = True
         try:
-            _, read = self._cupti.measure(fn, aggregate=False)(*args)
+            _, timings = self._cupti.measure(fn, aggregate=False)(*args)
         except self._held_error as error:
             self._attached = False
             raise CuptiHeld(str(error)) from error
+        # The profiler's aggregate is a scalar. One unaggregated iteration returns the kernel list.
+        read = cast(Sequence[tuple[str, float]] | None, timings)
         if not read:
             raise NoKernels(f"{fn} launched no kernel CUPTI timed, so it has no device time")
         return tuple(KernelTime(name, milliseconds) for name, milliseconds in read)
