@@ -485,11 +485,6 @@ def _storage(family: "Family", scope: Scope) -> tuple[int, int]:
     return fixed + peak, barriers * BARRIER_BYTES + scope.addresses
 
 
-def scratch_bytes(family: "Family", scope: Scope) -> int:
-    """The aligned array and reduction scratch Mosaic reports apart from barrier and address storage."""
-    return _storage(family, scope)[0]
-
-
 def shared_bytes(family: "Family", scope: Scope) -> int:
     """Total shared memory required per program, including barriers and tensor memory addresses."""
     return sum(_storage(family, scope))
@@ -638,7 +633,7 @@ class RegisterModel:
     states only its budget), the family's budget for them at its consumers (`Family.registers`), its
     consumer warpgroups, the most programs its family runs a multiprocessor (`Family.programs`), the
     allocator's step (`Family.register_step`), a producer warpgroup's registers a thread (0 without one),
-    the scratch its planner sized (`scratch_bytes`, None where unstated) and the GPU it runs on (`target`),
+    the scratch its planner sized (None where unstated) and the GPU it runs on (`target`),
     whose multiprocessor every residency and cap it states reads, whatever GPU is in effect where it is
     asked (row 12028: a cap asked after `register_model` returned read the GPU in effect then); and whether
     its program moves registers between its roles (`moves`, `moves_registers`), every warpgroup at the

@@ -19,7 +19,6 @@ import numpy as np
 from jax import lax
 from jax._src.lib.mlir.dialects import math as mlir_math, nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
-from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as fa, utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
@@ -27,7 +26,6 @@ from jax.extend.mlir.dialects import arith, memref, scf, vector
 
 from dew.nn import precision
 from dew.nn.kernels.templates import native
-from dew.nn.kernels.templates.mosaic import READ
 
 THREADS = utils.WARPGROUP_SIZE
 """A warpgroup's threads, a block's positions spread over them."""
@@ -97,12 +95,6 @@ def scratch():
 QUADS = THREADS // (THREADS // WARP)
 """The sums a warpgroup's threads total at once (`StagedTotals`): a quad of lanes a sum, a warp's aggregate
 of it a lane's."""
-
-
-def together_scratch(count: int):
-    """The shared memory `summed_together`'s warps exchange `count` sums' aggregates through, a warp's
-    each."""
-    return plgpu.SMEM((count, THREADS // WARP), jnp.float32)
 
 
 def log_scratch():
@@ -421,7 +413,7 @@ class Summed:
 
 def _stage_warps(values: Iterable[jax.Array], exchanged) -> int:
     """Stage each of `values` (fp32 `[T]`s in `blocked(T)`'s layout, taken one at a time) as its warps' sums
-    at its row of `exchanged` (`together_scratch`), with no barrier; returns how many sums were staged."""
+    at its row of `exchanged`, with no barrier; returns how many sums were staged."""
     count = 0
     for slot, value in enumerate(values):
         plgpu.inline_mgpu(arg_types=(blocked(value.shape[0]), plgpu.RefType()), return_type=())(
@@ -434,7 +426,7 @@ def summed_together(values: Iterable[jax.Array], exchanged, *, interpret: bool =
                     ) -> tuple[jax.Array, ...]:
     """The sums of each of `values` (fp32 `[T]`s in `blocked(T)`'s layout, taken one at a time: a generator's
     each staged before the next is made, none held beside the others), scalars, through one exchange: each
-    warp's sum of each staged at its row of `exchanged` (`together_scratch`) as it is made, with no
+    warp's sum of each staged at its row of `exchanged` as it is made, with no
     barrier, then the sums' totals (`StagedTotals`: a quad of lanes a sum, its warps' aggregates `(w0 + w1)
     + (w2 + w3)`, three barriers whatever their count). `summed` takes a barrier pair a sum: a row's every
     sum (an anchored read's two a source) three together. Interpreted, each in `summed`'s order
@@ -448,23 +440,6 @@ def summed_together(values: Iterable[jax.Array], exchanged, *, interpret: bool =
     totals: Callable[..., tuple[jax.Array, ...]] = plgpu.inline_mgpu(
         arg_types=(plgpu.RefType(),), return_type=tuple(scalar for _ in range(count)))(StagedTotals(count))
     return totals(exchanged)
-
-
-def store_summed_together(values: Iterable[jax.Array], exchanged, dest, row, tile, *,
-                          interpret: bool = False) -> None:
-    """`summed_together` writing each total straight to `dest[row, tile, slot]` (`StagedStored`): two
-    barriers whatever their count and O(1) live registers per thread (each quad's first lane writes its sum
-    directly to `dest` instead of broadcasting all `count` totals into every thread's registers)."""
-    if interpret:
-        for slot, value in enumerate(values):
-            dest[row, tile, slot] = _tree_summed(value)
-        return
-    count = _stage_warps(values, exchanged)
-    if not count:
-        return
-    scalar = plgpu.Layout.WG_SPLAT(())
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), plgpu.RefType(), scalar, scalar), return_type=())(
-        StagedStored(count))(exchanged, dest, jnp.asarray(row, jnp.int32), jnp.asarray(tile, jnp.int32))
 
 
 def _quad_totals(exchanged, count: int, dest, indices: Callable[[ir.Value], list[ir.Value]]) -> None:
@@ -539,21 +514,6 @@ class StagedTotals:
         return totals
 
 
-@dataclasses.dataclass(frozen=True)
-class StagedStored:
-    """`store_summed_together`'s totals of its `count` staged sums (`plgpu.inline_mgpu`'s): `_quad_totals`
-    stores each total directly to `dest[row, tile, slot]`, followed by one barrier before `exchanged` is
-    staged again (two barriers total, zero extra live scalar registers)."""
-
-    count: int
-
-    def __call__(self, ctx, exchanged, dest, row, tile) -> None:
-        del ctx
-        row_i, tile_i = row.registers.item(), tile.registers.item()
-        _quad_totals(exchanged, self.count, dest, lambda slot: native.indexed(row_i, tile_i, slot))
-        utils.warpgroup_barrier()
-
-
 def grouped_summed(values: jax.Array, group: int, *, interpret: bool = False) -> jax.Array:
     """Each position's group's sum, fp32 `[T]` in `blocked(T)`'s layout: positions `group` consecutive
     threads hold (`group` a power of two, a warp's at most) summed apart, a thread's own positions in its
@@ -595,216 +555,6 @@ def _grouped_summed(x: fa.FragmentedArray, group: int):
     spread = vector.broadcast(vec.type, total)
     return fa.FragmentedArray(_registers=np.array([spread], dtype=object).reshape(x.registers.shape),
                               _layout=x.layout, _is_signed=None)
-
-
-def tiled_vector(ref, height: int, *, interpret: bool = False) -> jax.Array:
-    """Load 1D `ref` `[width]` tiled `height` times into `blocked(height * width)` FP32 registers."""
-    width = ref.shape[0]
-    total = height * width
-    if interpret:
-        return jnp.tile(ref[:].astype(jnp.float32), height)
-    layout = blocked(total)
-    loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
-        arg_types=(READ,),
-        return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
-    )(TiledVector(height, width))
-    return loaded(ref)
-
-
-@dataclasses.dataclass(frozen=True)
-class TiledVector:
-    """`tiled_vector`'s body (`plgpu.inline_mgpu`'s)."""
-
-    height: int
-    width: int
-
-    def __call__(self, ctx, ref):
-        del ctx
-        total = self.height * self.width
-        vec = total // THREADS
-        group = THREADS // self.height
-        f32 = ir.F32Type.get()
-        lane = arith.remui(native.warpgroup_thread(), native.i32(group))
-        base = arith.muli(lane, native.i32(vec))
-        vals = []
-        for i in range(vec):
-            elem = memref.load(ref, native.indexed(arith.addi(base, native.i32(i))))
-            vals.append(elem if elem.type == f32 else arith.extf(f32, elem))
-        packed = vector.from_elements(ir.VectorType.get((vec,), f32), vals)
-        return fa.FragmentedArray(_registers=np.array([packed], dtype=object),
-                                  _layout=fa.WGStridedFragLayout(shape=(total,), vec_size=vec),
-                                  _is_signed=None)
-
-
-def grouped_load(ref, row_block, height: int, total: int, *, interpret: bool) -> jax.Array:
-    """One contiguous vector a lane, or one saved norm statistic broadcast to its row.
-    Inactive rows contribute zeros, with unit statistics for the reciprocal square root."""
-    if interpret:
-        start = row_block * height
-        rest = ref.shape[0] % height
-        scalar = len(ref.shape) == 1
-
-        def tail():
-            return jnp.pad(ref[-rest:], ((0, height - rest), *((0, 0),) * (len(ref.shape) - 1)),
-                           constant_values=1 if scalar else 0)
-
-        def full():
-            return ref[pl.ds(start, height)]
-
-        block = (tail() if ref.shape[0] < height else full() if not rest
-                 else lax.cond(start == ref.shape[0] - rest, tail, full))
-        values = block.astype(jnp.float32)
-        return jnp.repeat(values, total // height) if scalar else values.reshape(total)
-    layout, scalar = blocked(total), plgpu.Layout.WG_SPLAT(())
-    loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
-        arg_types=(READ, scalar),
-        return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
-    )(GroupedLoad(height, total))
-    return loaded(ref, jnp.asarray(row_block, jnp.int32))
-
-
-@dataclasses.dataclass(frozen=True)
-class GroupedLoad:
-    """`grouped_load`'s body (`plgpu.inline_mgpu`'s)."""
-
-    height: int
-    total: int
-
-    def __call__(self, ctx, ref, row_block):
-        del ctx
-        vec = self.total // THREADS
-        f32 = ir.F32Type.get()
-        packed = ir.VectorType.get((vec,), f32)
-        at, active, _ = _grouped_address(ref, row_block, self.height, vec)
-
-        def read():
-            if len(at) == 1:
-                return vector.broadcast(packed, memref.load(ref, at))
-            element = ir.MemRefType(ref.type).element_type
-            values = vector.load(ir.VectorType.get((vec,), element), ref, at)
-            return values if element == f32 else arith.extf(packed, values)
-
-        if active is None:
-            values = read()
-        else:
-            branch = scf.IfOp(active, [packed], has_else=True)
-            with ir.InsertionPoint(branch.then_block):
-                scf.YieldOp([read()])
-            with ir.InsertionPoint(branch.regions[1].blocks[0]):
-                fill = arith.constant(f32, 1.0 if len(at) == 1 else 0.0)
-                scf.YieldOp([vector.broadcast(packed, fill)])
-            values = branch.result
-        return fa.FragmentedArray(_registers=np.array([values], dtype=object),
-                                  _layout=fa.WGStridedFragLayout(shape=(self.total,), vec_size=vec),
-                                  _is_signed=None)
-
-
-def grouped_store(ref, row_block, values: jax.Array, height: int, *, interpret: bool) -> None:
-    """Write the live rows of a packed tile or their scalar statistics."""
-    values = values.astype(ref.dtype)
-    if interpret:
-        start = row_block * height
-        block = values.reshape(height, -1)
-        tile = block[:, 0] if len(ref.shape) == 1 else block
-        rest = ref.shape[0] % height
-        if ref.shape[0] < height:
-            ref[...] = tile[:rest]
-        elif rest:
-            @pl.when(start == ref.shape[0] - rest)
-            def tail():
-                ref[-rest:] = tile[:rest]
-
-            @pl.when(start < ref.shape[0] - rest)
-            def full():
-                ref[pl.ds(start, height)] = tile
-        else:
-            ref[pl.ds(start, height)] = tile
-        return
-    scalar = plgpu.Layout.WG_SPLAT(())
-    args = plgpu.RefType(read=False), scalar, blocked(values.shape[0])
-    plgpu.inline_mgpu(arg_types=args, return_type=())(
-        GroupedStore(height))(ref, jnp.asarray(row_block, jnp.int32), values)
-
-
-def _grouped_address(ref, row_block, height, vec):
-    """The row shared by a lane group and each lane's vector in that row."""
-    group = native.i32(THREADS // height)
-    tid = native.warpgroup_thread()
-    lane = arith.remui(tid, group)
-    row = arith.addi(arith.muli(row_block.registers.item(), native.i32(height)), arith.divui(tid, group))
-    rows, *features = ir.MemRefType(ref.type).shape
-    active = arith.cmpi(arith.CmpIPredicate.ult, row, native.i32(rows)) if rows % height else None
-    at = native.indexed(row, arith.muli(lane, native.i32(vec))) if features else native.indexed(row)
-    return at, active, lane
-
-
-@dataclasses.dataclass(frozen=True)
-class GroupedStore:
-    """`grouped_store`'s body (`plgpu.inline_mgpu`'s)."""
-
-    height: int
-
-    def __call__(self, ctx, ref, row_block, values) -> None:
-        del ctx
-        [value] = values.registers.flat
-        at, active, lane = _grouped_address(ref, row_block, self.height, ir.VectorType(value.type).shape[0])
-        if len(at) == 1:
-            leader = arith.cmpi(arith.CmpIPredicate.eq, lane, native.i32(0))
-            with utils.when(leader if active is None else arith.andi(leader, active)):
-                memref.store(vector.extract(value, [], [0]), ref, at)
-        elif active is None:
-            vector.store(value, ref, at)
-        else:
-            with utils.when(active):
-                vector.store(value, ref, at)
-
-
-def grouped_reduce_partial(values: jax.Array, smem, dest, index, height: int, width: int, *,
-                           interpret: bool = False) -> None:
-    """Reduce `blocked(height * width)` accumulators over the packed rows into `dest[index, :width]`."""
-    if interpret:
-        dest[index, :] = values.reshape(height, width).sum(axis=0)
-        return
-    scalar = plgpu.Layout.WG_SPLAT(())
-    plgpu.inline_mgpu(
-        arg_types=(blocked(height * width), plgpu.RefType(), plgpu.RefType(read=False), scalar),
-        return_type=(),
-    )(GroupedReducePartial(height, width))(values, smem, dest, jnp.asarray(index, jnp.int32))
-
-
-@dataclasses.dataclass(frozen=True)
-class GroupedReducePartial:
-    """`grouped_reduce_partial`'s body (`plgpu.inline_mgpu`'s)."""
-
-    height: int
-    width: int
-
-    def __call__(self, ctx, values, smem, dest, index) -> None:
-        del ctx
-        total = self.height * self.width
-        vec = total // THREADS
-        tid = native.warpgroup_thread()
-        first = arith.muli(tid, native.i32(vec))
-        [held] = values.registers.flat
-        for i in range(vec):
-            at = native.indexed(arith.addi(first, native.i32(i)))
-            memref.store(vector.extract(held, [], [i]), smem, at)
-        utils.warpgroup_barrier()
-        program = index.registers.item()
-
-        def finish(col):
-            acc = memref.load(smem, native.indexed(col))
-            for row in range(1, self.height):
-                at = arith.addi(col, native.i32(row * self.width))
-                acc = arith.addf(acc, memref.load(smem, native.indexed(at)))
-            memref.store(acc, dest, native.indexed(program, col))
-
-        if self.width < THREADS:
-            with utils.when(arith.cmpi(arith.CmpIPredicate.ult, tid, native.i32(self.width))):
-                finish(tid)
-        else:
-            for start in range(0, self.width, THREADS):
-                finish(arith.addi(tid, native.i32(start)))
 
 
 def inverse_norm(values: jax.Array, eps: float, exchanged, *, group: int | None = None,

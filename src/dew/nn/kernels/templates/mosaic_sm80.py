@@ -1828,7 +1828,7 @@ class Mma(MmaIssuer, CpAsync):
         # (`Issuer.fragment_swizzle`), copied out a 16-byte piece a thread over whole tiles (`persist`'s
         # store, `stores.swizzled_rows_out`); two consumers' rows of it side by side (`persist`), one output a
         # tile: their staging opens together once a tile, each output's beside the others', which a launch's
-        # plan charges one output at a time (`resources.scratch_bytes`' tiles after its walks).
+        # plan charges one output at a time (its tiles after its walks).
         if consumers > 1 and len(plain) > 1:
             raise NotImplementedError(f"two {self.name} consumers stage one output a tile, not {len(plain)}")
         side = () if consumers == 1 else (consumers,)

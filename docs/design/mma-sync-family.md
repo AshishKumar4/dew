@@ -135,7 +135,7 @@ fuser, and Tokamax. Then what the best kernels choose on each family, cited per 
     16-bit operands; `MMALayouts`' `k`), not a whole 64-deep step: CUTLASS's warp-level k-iterations.
   - **The arrangement as a Family fact derived per tile.** `m_warps` is the one of (1, 2, 4) whose accumulator
     atom divides the tile (`MMALayouts.for_shape`'s rule) and whose replicated fragments are fewest.
-    `tile_registers` counts each fragment at its replication.
+    `resources.live_registers` counts each fragment at its replication.
   - At 64 x 256 per warpgroup with `m_warps = 1`, a thread holds 128 accumulator registers, 16 left (all 64
     rows by 16 deep, over 32 lanes) and 16 right (16 deep by its 64 columns), and 40 held: 200 within 255.
     With `m_warps = 4` and whole steps it holds 440.
@@ -191,7 +191,7 @@ allocations Dew owns: output and side staging, meeting barriers, reduction scrat
 
 `mosaic_gpu.derived` reads Family facts; this round adds the warp arrangement (§4) and mma.sync's sub-tiled
 staging. The claimed A100 result is stated per R1 call after the arithmetic is redone with the full live set,
-`tile_registers` including the fragments. It must not be asserted from the accumulator alone. A measured
+`live_registers` including the fragments. It must not be asserted from the accumulator alone. A measured
 miss is corrected as a rule from facts (kernel-templates.md §7).
 
 ## 8. Verification

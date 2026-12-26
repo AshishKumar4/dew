@@ -976,7 +976,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
 
     def schedule(self, consumers: int):
         # One role a core takes no turns (`turn` passes for one consumer): a semaphore it never signals, no
-        # byte of its VMEM (`resources.scratch_bytes`).
+        # byte of its VMEM.
         _one(consumers)
         return pltpu.SemaphoreType.REGULAR(())
 
