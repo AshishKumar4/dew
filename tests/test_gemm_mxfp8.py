@@ -888,23 +888,21 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     every = list(hlo.instructions(module))
     found = {(op.computation, op.name): op for op in every}
 
-    def op_shapes(op) -> tuple[tuple[int, ...], ...]:
-        shape = op.proto.shape
-        if shape.tuple_shapes:
-            return tuple(tuple(sub.dimensions) for sub in shape.tuple_shapes)
-        return (tuple(shape.dimensions),)
+    def shape_key(shape) -> tuple[tuple[int, ...], int]:
+        return (tuple(shape.dimensions), shape.element_type)
 
     row_maps = [
         op for op in every
         if op.opcode == "custom-call" and op.custom_call_target == "__rime$kernel"
-        and packed[0] in op_shapes(op)
-        and any(tuple(found[op.computation, name].proto.shape.dimensions) == packed[0]
+        and not op.proto.shape.tuple_shapes
+        and tuple(op.proto.shape.dimensions) == packed[0]
+        and any(shape_key(found[op.computation, name].proto.shape) == shape_key(op.proto.shape)
                 for name in op.operands)
     ]
     assert len(row_maps) == 1, row_maps
     (row_map,) = row_maps
     aliased = [row_map.operands[alias.operand_index] for alias in row_map.proto.output_operand_aliasing]
-    assert any(tuple(found[row_map.computation, name].proto.shape.dimensions) == packed[0]
+    assert any(shape_key(found[row_map.computation, name].proto.shape) == shape_key(row_map.proto.shape)
                for name in aliased), (row_map, aliased)
     assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
                    and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
