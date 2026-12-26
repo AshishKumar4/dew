@@ -82,16 +82,22 @@ def compiled_with(options: Mapping[str, Option]) -> Iterator[None]:
 DISABLED_PASSES = "xla_disable_hlo_passes"
 """XLA's option naming the passes a program compiles without, a comma-separated list (`merged`)."""
 
-RIME_REWRITER_PASS = "rime-composite-rewriter"
-"""XLA:GPU's in-process Rime HLO pass (`DISABLED_PASSES`), owning explicit `rime.*` composite lowering and
-Stage 5 plain-HLO fusion until Stage 5 splits into its own pass."""
+RIME_FUSION_PASS = "rime-fusion-rewriter"
+"""XLA:GPU's in-process Stage 5 plain-HLO fusion pass (`DISABLED_PASSES`), separate from explicit `rime.*`
+composite lowering (`RIME_COMPOSITE_PASS`)."""
+
+RIME_COMPOSITE_PASS = "rime-composite-rewriter"
+"""XLA:GPU's in-process explicit `rime.*` composite lowering pass (`DISABLED_PASSES`)."""
+
+RIME_REWRITER_PASS = f"{RIME_FUSION_PASS},{RIME_COMPOSITE_PASS}"
+"""Both in-process Rime XLA:GPU passes (`DISABLED_PASSES`), disabled together when compiling a program as
+XLA writes it (a reference's truth, a library call's probe, a dense program's peak)."""
 
 
 def without_pass(options: Mapping[str, Option] | None, pass_name: str) -> dict[str, Option]:
     """`options` with `pass_name` added to `DISABLED_PASSES`, preserving any passes disabled by `XLA_FLAGS`
     (`run_flag`) or `options` itself (`merged`): a program compiled as XLA writes it takes
-    `without_pass(None, RIME_REWRITER_PASS)`, Rime's rewriter off (a reference's truth, a library call's
-    probe, a dense program's peak)."""
+    `without_pass(None, RIME_REWRITER_PASS)`, both Rime passes off."""
     return merged(_run_passes(), options, {DISABLED_PASSES: pass_name})
 
 
@@ -102,17 +108,17 @@ def _run_passes() -> dict[str, Option]:
     return {DISABLED_PASSES: existing} if isinstance(existing, str) and existing else {}
 
 
-def rime_rewriter_disabled(*, has_rime_composite: bool = False) -> bool:
-    """Whether the current compile context disables `RIME_REWRITER_PASS`: where a block open here compiles as
-    XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`, a reference arm's), so a program
-    built before the block opened and compiled within it compiles without the rewriter too, its options its
-    own; else on any explicit `xla` kernel choice, never when the lowered module already holds a `rime.*`
-    composite."""
-    if RIME_REWRITER_PASS in str(compiler_options().get(DISABLED_PASSES, "")).split(","):
-        return True
-    if has_rime_composite:
-        return False
-    return any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value)
+def rime_passes_disabled() -> str | None:
+    """The Rime XLA:GPU pass(es) the current compile context disables, or None: both `RIME_REWRITER_PASS`
+    where a block open here compiles as XLA writes it (`compiled_with(without_pass(..., RIME_REWRITER_PASS))`,
+    a reference arm's), else `RIME_FUSION_PASS` alone on any explicit `xla` kernel choice so explicit
+    `rime.*` composites stay active (`RIME_COMPOSITE_PASS`)."""
+    disabled = set(str(compiler_options().get(DISABLED_PASSES, "")).split(","))
+    if {RIME_FUSION_PASS, RIME_COMPOSITE_PASS} <= disabled:
+        return RIME_REWRITER_PASS
+    if any(kernel == "xla" for _, kernel in _cache.KERNEL_CHOICES.value):
+        return RIME_FUSION_PASS
+    return None
 
 
 def compiler_options() -> dict[str, Option]:
@@ -120,8 +126,8 @@ def compiler_options() -> dict[str, Option]:
     `jax.jit(..., compiler_options=)`: those `compiled_with` holds open, save those the run's XLA_FLAGS
     sets itself (`run_flag`; Dew's own policy sets none of them there), but for the passes a block disables
     (`DISABLED_PASSES`), which join the run's own (`without_pass`: a block compiling as XLA writes it,
-    Rime's rewriter off). Per-module `xla` kernel choices are applied in `compiling.targeted` so modules
-    holding `rime.*` composites keep their launches. JAX takes compiler options on a program's outermost jit
+    Rime's passes off). Explicit `xla` kernel choices disable `RIME_FUSION_PASS` in `compiling.targeted`
+    while keeping `RIME_COMPOSITE_PASS` active. JAX takes compiler options on a program's outermost jit
     alone, so a module's own jitted method runs under its calling program's options. It reads no device: a
     process may form a program's options before joining its peers (`jax.distributed.initialize`)."""
     scoped = [{name: value for name, value in opened.items()

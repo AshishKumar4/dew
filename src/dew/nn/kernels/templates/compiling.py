@@ -782,8 +782,8 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
         return options
     from dew.nn.kernels import options as kernel_options
 
-    if kernel_options.rime_rewriter_disabled(has_rime_composite=has_rime_composite(lowered)):
-        options = kernel_options.without_pass(options, kernel_options.RIME_REWRITER_PASS)
+    if (disabled := kernel_options.rime_passes_disabled()) is not None:
+        options = kernel_options.without_pass(options, disabled)
     if xla_flag(CUDNN_DEVICELESS) is None:
         options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))
@@ -811,8 +811,6 @@ class _Requirements:
     reads_binaries: bool = False
     """Whether any region calls a Mosaic GPU or Pallas-Triton kernel (`reads_binaries`), a branch no run
     takes among them: XLA compiles every region, so certification reads each."""
-    rime_composite: bool = False
-    """Whether any region holds a `stablehlo.composite` targeting Rime (`rime.*`)."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -824,9 +822,6 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True
-            case "stablehlo.composite":
-                name = ir.StringAttr(op.attributes["name"]).value
-                needs.rime_composite |= name.startswith("rime.")
             case "stablehlo.custom_call":
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
                 needs.reads_binaries |= custom_call_kind(target) in ("mosaic_gpu", "triton")
@@ -842,11 +837,6 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     assert module is not None, "a lowered program states its StableHLO module"
     module.operation.walk(visit)
     return needs
-
-
-def has_rime_composite(lowered: jax.stages.Lowered) -> bool:
-    """Whether `lowered` contains any `stablehlo.composite` whose name begins with `'rime.'`."""
-    return _requirements(lowered).rime_composite
 
 
 def triton_wrong(lowered: jax.stages.Lowered, target: targets.GpuTarget) -> bool:

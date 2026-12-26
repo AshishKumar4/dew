@@ -7,6 +7,7 @@ there."""
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -46,6 +47,7 @@ class PulledCase:
     operands: tuple[jax.ShapeDtypeStruct, ...]
     read: tuple[bool, ...]
     outputs: str | None
+    aliases: str | None
 
 
 PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -58,7 +60,7 @@ def _declined(case: PulledCase, sm: str) -> str | None:
     if not isinstance(case.program, str):
         return "the pullback states no element program"
     return composites.launch(composites.row_map, *case.operands, program=case.program,
-                             outputs=case.outputs).declined(sm)
+                             outputs=case.outputs, aliases=case.aliases).declined(sm)
 
 
 PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
@@ -93,10 +95,11 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     if select(PULLED, case).kernel != 'rime':
         return None
     parts = 1 + len(sides)
-    laid = (d_operand, *((lhs, *sides) if packed is None else (packed,) * parts),
+    laid = (d_operand, *((lhs, *sides) if packed is None else (packed,)),
             *(() if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)))
     operands = tuple(each for each, read in zip(laid, case.read, strict=True) if read)
-    launch = functools.partial(composites.row_map, program=case.program, outputs=case.outputs)
+    launch = functools.partial(composites.row_map, program=case.program, outputs=case.outputs,
+                               aliases=case.aliases)
     if spec is None:
         return launch(*operands)
     outputs = (spec,) * (1 if packed is not None else parts)
@@ -105,10 +108,11 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
 
 def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None) -> tuple:
     """The selector case and the launch's placement: the pullback's element program over the cotangent, each
-    operand (each part of `packed` where given) and a grouped call's row mask (`_row_mask`, a byte a row),
-    read as `PulledPrologue` reads them, traced at the call's own operands (`programs.typed`: their shapes,
-    placements and the axes a map's body varies them over), so a value the pullback derives from them (its
-    rows' count, its mesh's extent) is the whole call's in every element's program."""
+    operand (all parts of `packed` as one `hooks.Parts` side where given, aliased in place to output 0) and a
+    grouped call's row mask (`_row_mask`, a byte a row), read as `PulledPrologue` reads them, traced at the
+    call's own operands (`programs.typed`: their shapes, placements and the axes a map's body varies them
+    over), so a value the pullback derives from them (its rows' count, its mesh's extent) is the whole call's
+    in every element's program."""
     whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
     spec = None if whole else _shared_spec(floating)
     parts = len(floating) - 1
@@ -116,22 +120,40 @@ def plan(meaning, dtype, floating, group_sizes, packed: jax.Array | None = None)
                           emit_operand=False)
     typed = [programs.typed(each.aval, weak=True) for each in floating]
     masks = [] if group_sizes is None else [programs.typed(_row_mask_type(group_sizes, floating[0].shape[0]))]
-    sides = [(typed[0], ("rows", "columns")),
-             *(((each, ("rows", "columns")) for each in typed[1:]) if packed is None
-               else ((each, hooks.Parted(part, parts)) for part, each in enumerate(typed[1:]))),
-             *((mask, ("rows",)) for mask in masks)]
-    out_dtypes = [each.dtype for each in floating[1:]] if packed is None else [packed.dtype] * parts
+    traced_fn: Callable
+    if packed is None:
+        traced_fn = hook
+        sides: list[tuple[hooks.SideTile, hooks.Placing]] = [
+            (typed[0], ("rows", "columns")),
+            *((each, ("rows", "columns")) for each in typed[1:]),
+            *((mask, ("rows",)) for mask in masks),
+        ]
+        laid = (*floating, *masks)
+        out_dtypes = [each.dtype for each in floating[1:]]
+        outputs_attr = None
+    else:
+        def _packed_hook(d_op, packed_parts, *rest):
+            return hook(d_op, *packed_parts, *rest)
+        traced_fn = _packed_hook
+        sides = [
+            (typed[0], ("rows", "columns")),
+            (tuple(typed[1:]), hooks.Parts(parts)),
+            *((mask, ("rows",)) for mask in masks),
+        ]
+        laid = (floating[0], packed, *masks)
+        out_dtypes = [packed.dtype] * parts
+        outputs_attr = f"parted:{parts}" if parts > 1 else None
     # Traced where a launch would run it: operands a map places apart trace no common program.
-    built = _program(hook, sides, out_dtypes) if whole or spec is not None else None
+    built = _program(traced_fn, sides, out_dtypes) if whole or spec is not None else None
     program = built.text if isinstance(built, hooks.Program) else built
     read = built.read if isinstance(built, hooks.Program) else (True,) * len(sides)
-    laid = (floating[0], *(floating[1:] if packed is None else (packed,) * parts), *masks)
     kept = [each for each, taken in zip(laid, read, strict=True) if taken]
     # As the launch takes them: each shard's own where a map runs it.
     operands = (tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in kept) if spec is None
                 else shard_shapes(kept, _specs(spec, kept)))
+    aliases = f"0:{int(read[0])}" if packed is not None and read[1] else None
     return PulledCase(whole or spec is not None, frozenset(jnp.dtype(each.dtype) for each in floating),
-                      program, operands, read, None if packed is None else f"parted:{parts}"), spec
+                      program, operands, read, outputs_attr, aliases), spec
 
 
 def _row_mask(group_sizes, rows: int) -> jax.Array:
@@ -147,7 +169,8 @@ def _row_mask_type(group_sizes, rows: int):
     return typed
 
 
-def _program(hook: PulledPrologue, sides: list, out_dtypes: list) -> hooks.Program | hooks.Untranslatable:
+def _program(hook, sides: list[tuple[hooks.SideTile, hooks.Placing]],
+             out_dtypes: list) -> hooks.Program | hooks.Untranslatable:
     """The pullback's element program (`hooks.program`, no lanes, every operand a side); where none of
     Rime's states it, why (its selector's refusal)."""
     try:

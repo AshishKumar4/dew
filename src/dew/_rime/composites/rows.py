@@ -708,15 +708,15 @@ def mixed_sources(*operands: jax.Array, kind: str, sources: int, table_rows: int
     )
 
 
-def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None, accurate: bool,
-                    uses_pdl: bool) -> tuple[jax.Array, ...]:
+def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
+                    aliases: str | None = None, accurate: bool, uses_pdl: bool) -> tuple[jax.Array, ...]:
     """`rime.row_map`: the element `program` (no lanes, every input a side, `hooks.apply`) at each place of
     its rows and columns (`hooks.extent`), each output stored in its dtype and laid as `outputs` states them:
     a row's `[R, C]` each (`row`, every one where None), or `parts` of them side by side (`parted:parts`, `[R,
-    parts * C]`)."""
+    parts * C]`). `aliases` requests in-place output-to-operand aliasing (`'ret:arg,...'`) from the kernel."""
     from dew._rime import hooks
 
-    del accurate, uses_pdl
+    del aliases, accurate, uses_pdl
     rows, cols = hooks.extent(program, sides)
     made = iter(each.astype(dtype) for each, dtype in zip(
         hooks.apply(program, [], sides, rows=jnp.arange(rows, dtype=jnp.int32)[:, None],
@@ -728,11 +728,11 @@ def _row_map_decomp(*sides: jax.Array, program: str, outputs: str | None = None,
     return tuple(jnp.concatenate([next(made) for _ in range(parts)], axis=1) for parts in laid)
 
 
-def row_map(*sides: jax.Array, program: str, outputs: str | None = None, accurate: bool = False,
-            uses_pdl: bool = False) -> tuple[jax.Array, ...]:
+def row_map(*sides: jax.Array, program: str, outputs: str | None = None, aliases: str | None = None,
+            accurate: bool = False, uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.row_map` (`_row_map_decomp`'s outputs) of its element `program` over `sides`."""
     return _emit("rime.row_map", _row_map_decomp, *sides, program=program, outputs=outputs,
-                 accurate=accurate, uses_pdl=uses_pdl)
+                 aliases=aliases, accurate=accurate, uses_pdl=uses_pdl)
 
 
 def _tile_scales_32x4(scales: jax.Array) -> jax.Array:

@@ -992,7 +992,7 @@ def _rime_update(hooks: Hooks) -> bool:
     """Whether Rime's decode steps state `hooks`' update: one a token of the delta rule's own erase (or none)
     beside a decay along the keys alone, its readout after it, of one rank and no own write's weight. A write
     gate without the delta rule (Mamba-2's step) the staged step reads (`StagedStep.has_write_gate`), the
-    plain step none (`rime_step_plan`)."""
+    plain step none (`rime_step_declined`)."""
     return not (_referenced(hooks) or hooks.reads != 'after' or hooks.own_weight or hooks.ranks != 1)
 
 
@@ -1006,34 +1006,39 @@ def _base2(log_decay: jax.Array) -> jax.Array:
     return (log_decay * jnp.float32(1.0 / math.log(2.0))).astype(jnp.float32)
 
 
-def rime_token_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype, *,
-                    tokens: int = 1) -> bool:
-    """Whether Rime's staged step takes a call of `tokens` decode tokens of `hooks` without a conv over a
-    state of `state_shape` and `state_dtype`, its queries, keys and values in `io_dtype` (`_rime_staged`, its
-    last state kept, a verify's): its form where `rime.recurrence_step` plans none (a bf16 state's, several
-    tokens')."""
+def rime_token_declined(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype, sm: str, *,
+                        tokens: int = 1) -> str | None:
+    """Why Rime's staged step on `sm` does not take a call of `tokens` decode tokens of `hooks` without a conv
+    over a state of `state_shape` and `state_dtype`, its queries, keys and values in `io_dtype` (its last
+    state kept, a verify's); None where it does: its form where `rime.recurrence_step` plans none (a bf16
+    state's, several tokens')."""
     rows, heads, key_width, value_width = state_shape
     token = (rows, tokens, heads)
     streams = tuple(jax.ShapeDtypeStruct((*token, width), io_dtype)
                     for width in (key_width, key_width, value_width))
     call = _StagedCall(streams, jax.ShapeDtypeStruct(state_shape, state_dtype))
-    return _rime_staged(hooks, call, None, last=True, outputs=True) is not None
+    form = _rime_staged_form(hooks, call, None, last=True, outputs=True)
+    return "its hooks form no staged step" if form is None else _staged_declined(call, form, sm)
 
 
-def rime_step_plan(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype, sm: str) -> bool:
-    """Single semantic and native-planner admission check for `rime.recurrence_step` on `sm`."""
+def rime_step_declined(hooks: Hooks, state_shape: tuple[int, ...], state_dtype, io_dtype,
+                       sm: str) -> str | None:
+    """Why `rime.recurrence_step` does not step a token of `hooks` over a state of `state_shape` and
+    `state_dtype` on `sm`, its queries, keys and values in `io_dtype`: a form it states none of, or its
+    planner's reason (`rows_dispatch.recurrence_step_declined`); None where it does."""
     from dew._rime import rows_dispatch as _rime_rows
 
     if (hooks.conv is not None or hooks.output is not None or not _rime_update(hooks)
-            or (hooks.gated_write and not hooks.delta) or jnp.dtype(state_dtype) != jnp.float32
-            or len(state_shape) != 4):
-        return False
+            or (hooks.gated_write and not hooks.delta)):
+        return "its hooks are no update the plain step states"
+    if jnp.dtype(state_dtype) != jnp.float32 or len(state_shape) != 4:
+        return f"its state {state_shape} of {jnp.dtype(state_dtype)} is no fp32 [rows, heads, keys, values]"
     step_dtype = jnp.float32 if (hooks.l2norm or hooks.scale is not None) else io_dtype
     tag = _rime_rows.io_dtype_tag(step_dtype)
     if tag is None:
-        return False
+        return f"its tokens' {jnp.dtype(step_dtype)} is no dtype the step reads"
     batch, heads, key_dim, value_dim = state_shape
-    return _rime_rows.recurrence_step_planned(
+    return _rime_rows.recurrence_step_declined(
         sm, batch, heads, key_dim, value_dim, tag,
         decay=_rime_decay(hooks), delta_rule=hooks.delta, has_skip=hooks.skip)
 
@@ -1153,20 +1158,25 @@ def _rime_staged_form(hooks: Hooks, call: _StagedCall, dtype, *, last: bool,
 
 def _rime_staged(hooks: Hooks, call: _StagedCall | None, dtype, *, last: bool,
                  outputs: bool) -> "StagedStep | None":
-    """`rime.recurrence_step_staged`'s form (`_rime_staged_form`) of a `call` where Rime's emitter admits it
-    on the target GPU, else None: their one launch (`steps`), a decode token's with its conv or its gated
-    norm (`step`)."""
+    """`rime.recurrence_step_staged`'s form (`_rime_staged_form`) of a `call` where Rime's planner takes it
+    on the target GPU (`_staged_declined`), else None: their one launch (`steps`), a decode token's with its
+    conv or its gated norm (`step`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
     if call is None or not _rime_rows.rime_ready() or (sm := _rime_rows.target_sm()) is None:
         return None
     form = _rime_staged_form(hooks, call, dtype, last=last, outputs=outputs)
-    if form is None:
-        return None
+    return None if form is None or _staged_declined(call, form, sm) is not None else form
+
+
+def _staged_declined(call: _StagedCall, form: "StagedStep", sm: str) -> str | None:
+    """Why Rime's planner declines `call`'s staged step in its `form` on `sm`
+    (`rows_dispatch.recurrence_step_staged_declined`, its reason); None where it takes it."""
+    from dew._rime import rows_dispatch as _rime_rows
+
     batch, count = call.streams[0].shape[:2]
     heads, key_width, value_width = call.state.shape[1:]
-    planned = _rime_rows.recurrence_step_staged_planned(sm, batch, count, heads, key_width, value_width, form)
-    return form if planned else None
+    return _rime_rows.recurrence_step_staged_declined(sm, batch, count, heads, key_width, value_width, form)
 
 
 def _rime_staged_local(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype, outputs: bool,
@@ -1270,13 +1280,13 @@ def _rime_staged_one(hooks: Hooks, form: "StagedStep", operands: Step, *, dtype,
 
 
 def _rime_step_eligible(hooks: Hooks, operands: Step) -> bool:
-    """Whether `step` maps directly onto `rime.recurrence_step` via the shared admission check."""
+    """Whether `step` maps directly onto `rime.recurrence_step` (`rime_step_declined`)."""
     from dew._rime import rows_dispatch as _rime_rows
 
     return (operands.value is not None and _rime_rows.rime_ready()
             and (sm := _rime_rows.target_sm()) is not None
-            and rime_step_plan(hooks, operands.state.shape, operands.state.dtype,
-                               operands.value.dtype, sm))
+            and rime_step_declined(hooks, operands.state.shape, operands.state.dtype,
+                                   operands.value.dtype, sm) is None)
 
 
 def _donated() -> bool:

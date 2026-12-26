@@ -559,7 +559,7 @@ plan's admission."""
 
 def _decode_refusal(case: AttentionCase) -> str | None:
     """Why Rime's plan declines a device's part of `case`'s step on the GPU it targets: its decode launches'
-    (`attention_rime.decode_planned`, the call's keys a dense cache), a quantized model's its quantized
+    (`attention_rime.decode_declined`, the call's keys a dense cache), a quantized model's its quantized
     launch's (`_plan_refusal`); None where it takes them, or where a host targets none and runs the
     launches' meaning, which takes any."""
     if case.quantized is not None:
@@ -569,12 +569,12 @@ def _decode_refusal(case: AttentionCase) -> str | None:
     from . import attention_rime
 
     rows, heads, kv_heads = case.launched
-    planned = attention_rime.decode_planned(
+    return attention_rime.decode_declined(
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
         query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key,
         precision=case.products)
-    return None if planned else f"no decode of {case.queries} queries over {case.keys} keys"
+
 
 
 RIME_DECODE_SUPPORTS = (*_RIME_OPERANDS, _planned(_decode_refusal, "decode"), _ARITHMETIC)
