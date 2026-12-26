@@ -253,12 +253,16 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
             {"params": {"scale": jnp.ones((2048,), jnp.float32)}}, sand_rows, method=sand_norm.square_read)
         assert sand_req is not None
         with jax.default_matmul_precision("tensorfloat32"), generation.chosen(gemm_epilogue="fused"):
-            # No launch stores a row's partial sums of squares beside its product: Rime's element programs
-            # state no row sums (`fused_gemm.Summing`), so the norm reads its own.
+            # Rime's element programs support `output_summed` (`fused_gemm.SUMMED`), so both projections
+            # emit partial sums of squares beside their product whenever Rime composites are available.
             fused_res = jax.eval_shape(
                 lambda x_in, m_in: projections.squared_product(x_in, m_in, None, sand_req, precision=None),
                 sand_rows, sand_w)
-            assert fused_res is None
+            if supported:
+                assert fused_res is not None
+                assert fused_res.rows.shape == (4096, 2048) and fused_res.total.shape == (4096, 1)
+            else:
+                assert fused_res is None
         if supported:
             with (jax.default_matmul_precision("tensorfloat32"),
                   generation.chosen(gemm_epilogue="fused", rms_norm="rime")):
@@ -266,7 +270,8 @@ def test_rime_supplied_total_fusion_decode_and_blend_contracts(monkeypatch):
                     lambda x_in, m_in: projections.squared_product(
                         x_in, m_in, None, sand_req, precision=None),
                     sand_rows, sand_w)
-                assert rime_res is None
+                assert rime_res is not None
+                assert rime_res.rows.shape == (4096, 2048) and rime_res.total.shape == (4096, 1)
             with generation.chosen(rms_norm="rime"):
                 assert norm_swiglu.consumes_supplied_total("auto", x_spec, w_spec, jnp.bfloat16)
                 assert norm_swiglu.rms_kernel(

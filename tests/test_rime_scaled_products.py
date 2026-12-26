@@ -97,9 +97,8 @@ def test_an_mx_product_of_gathered_rows_and_its_kernel_gradient_run_rimes_block_
 
 
 def test_an_mx_kernel_gradients_epilogue_takes_its_launchs_sums_and_its_route_says_why():
-    """An MX kernel gradient through an epilogue on a B200 (row 20287): Rime's kernel gradient takes no
-    program, so XLA's epilogue takes its launch's fp32 sums (`rime_sums`), its route naming the preferred
-    launch and why it did not run (`program`); the decoded operands' own product, doubled."""
+    """An MX kernel gradient through an epilogue on a B200 runs the epilogue in-kernel on Rime's launch,
+    matching the decoded operands' doubled product bitwise."""
     rows, depth, width = 256, 256, 256
     blocks = jnp.asarray([1, 1], jnp.int32)
     tokens = formats.MxFp8.quantized(jnp.asarray(_exact(11, (rows, depth))), transpose=True)
@@ -114,7 +113,7 @@ def test_an_mx_kernel_gradients_epilogue_takes_its_launchs_sums_and_its_route_sa
     with generation.assumed("sm100"), generation.chosen(mxfp8="xla"):
         on_xla = jax.jit(kernel_gradient)(tokens, cotangent)
     (route,) = (route for route in routes if route.choice is generation.Choice.MXFP8)
-    assert (route.kernel, route.preferred, route.refusal.code) == ("rime_sums", "rime", "program"), route
+    assert (route.kernel, route.preferred, route.refusal) == ("rime", "rime", None), route
     np.testing.assert_array_equal(np.asarray(on_rime), np.asarray(on_xla))
 
 

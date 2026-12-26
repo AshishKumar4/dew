@@ -79,8 +79,10 @@ def a_block_scaled_chain_is_its_projections_apart(recipe: str, gated: bool, *, i
     names = ("value", "d_x", *(f"d_{name}" for name in ("gate", "up")[2 - len(matrices):]), "d_down")
     assert_bitwise_leaves(names, fused, separate)
     taken = [route for route in routes if route.choice == choice]
-    assert {route.kernel for route in taken} == {"rime", "rime_sums"}, taken
-    assert {route.refusal.code for route in taken if route.kernel == "rime_sums"} == {"program"}, taken
+    expected_kernels = {"rime", "rime_sums"} if recipe == "blockwise_fp8" else {"rime"}
+    assert {route.kernel for route in taken} == expected_kernels, taken
+    if "rime_sums" in expected_kernels:
+        assert {route.refusal.code for route in taken if route.kernel == "rime_sums"} == {"program"}, taken
 
 
 @INTERPRETS

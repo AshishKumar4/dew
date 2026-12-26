@@ -939,10 +939,7 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
           generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
         lowered = jax.jit(_dense_chain).lower(*specs)
     taken = [r for r in routes if r.choice == generation.Choice.MXFP8]
-    assert {r.kernel for r in taken} == {"rime", "rime_sums"}, routes
-    # Unforced, the quantizing epilogue's launch names the launch it preferred and why that did not run.
-    summed = [(r.preferred, r.refusal and r.refusal.code) for r in taken if r.kernel == "rime_sums"]
-    assert set(summed) == {("rime", "program")}, routes
+    assert {r.kernel for r in taken} == {"rime"}, routes
     # Every scale a swizzle moves is one of the hidden activation's 512 x 16, none of the rows' or a matrix's
     # 4096 (512 x 8, 256 x 16).
     moved = [int(np.prod(operands[0][0])) for operands in _scale_swizzles(lowered)]
@@ -972,7 +969,7 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
           projection_role("mlp"), generation.routes() as routes):
         jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
-    assert taken == ["rime", "rime_sums", "rime"], taken
+    assert taken == ["rime", "rime", "rime"], taken
 
 
 def test_an_mx_decode_in_a_launchs_body_keys_its_kernel_across_processes():

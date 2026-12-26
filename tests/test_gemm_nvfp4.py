@@ -353,10 +353,8 @@ def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns
     assert products and {dtype for _, dtype in products} == {"bf16"}, products
     gradients = [(out, count) for call, count in calls if call.name.startswith(("dew_tgmm", "grouped_tgmm"))
                  for out in call.signature[1]]
-    # NVFP4's kernel gradient stores the joined bank's gradient in fp32 until Rime's narrow store lands
-    # (row 19967).
-    stored = "f32" if preset is NVFP4 else "bf16"
-    assert gradients == [(((groups, depth, sum(widths)), stored), 1)]
+    # Both recipes' kernel gradients apply their epilogues in-kernel and store bf16 directly.
+    assert gradients == [(((groups, depth, sum(widths)), "bf16"), 1)]
     if preset is FP8:
         # One staged BF16 copy and one E4M3 encoding per operand and its
         # cotangent suffice. Widening the routed rows before reducing their
@@ -387,8 +385,8 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
     lowered = lowered_for(gradient, tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in shapes), "sm100")
     stores = [dtype for call in kernel_calls(lowered, unrun=True)
               for shape, dtype in call.signature[1] if shape == (groups, depth, width)]
-    # Rime's kernel gradient stores the bank's gradient in fp32 until its narrow store lands (row 19967).
-    assert sorted(stores) == ["f32", "f32"], stores
+    # `raw` requests fp32 output; `trained` runs its tensor-scale epilogue in-kernel and stores bf16.
+    assert sorted(stores) == ["bf16", "f32"], stores
 
 
 def test_e8m0_bit_form_is_exact():

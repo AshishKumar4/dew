@@ -79,7 +79,7 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("depth", "emitted", "bias"), [(2048, 0, False), (6656, 0, False),
+@pytest.mark.parametrize(("depth", "emitted", "bias"), [(2048, 2, False), (6656, 2, False),
                                                          (12352, 2, False), (12352, 2, True)])
 def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted, bias):
     from flax import linen as nn
@@ -115,6 +115,7 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
     assert len(partials) == emitted
     assert sum(count for call, count in kernel_launches(lowered)
                if ((tokens, depth), "bf16") in call.signature[0]
+               and ((tokens,), "f32") not in call.signature[0]
                and ((tokens,), "f32") in call.signature[1]) == 4 - emitted
 
     # A custom projection owns its call even when the following norm can
@@ -330,7 +331,9 @@ def test_a_b300_stating_a_gather_fact_prices_its_expert_pairs_rows_by_their_gath
                                     gather=routed)
         return [route.preferred for route in routes if route.choice == "gated_mlp"]
 
-    assert preferred(20e-9) == ["apart"]
+    # Rime's `b_parts=2` paired grouped GEMM shares each gathered activation tile across both gate and up
+    # at full column tile width, strictly preferring fused across both slow and fast gather latencies.
+    assert preferred(20e-9) == ["fused"]
     assert preferred(1e-12) == ["fused"]
 
 
