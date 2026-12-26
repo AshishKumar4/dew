@@ -390,7 +390,7 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
     sides = (*(epilogue.operands(_epilogue_operands(case), hooks.epilogue_axes)
                if epilogue and hooks.epilogue is not None else ()),
              *(prologue.operands(args[3], hooks.prologue_axes) if prologue else ()))
-    several = bool(hooks.out_dtypes) or two_part
+    several = bool(hooks.out_dtypes) or (two_part and hooks.epilogue is None)
 
     def as_stated(made):
         # A call stating its outputs' dtypes takes their tuple, one or more.

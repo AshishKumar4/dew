@@ -1733,7 +1733,6 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
 
     def portable(lhs, matrices):
         def decoded_product(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
-            from dew.nn import precision as nn_precision
             from dew.nn.kernels import launches
 
             gather_arg = rest[:len(tables)]
@@ -1748,7 +1747,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
                                                  preferred_element_type=jnp.float32, transposed=True)
             if native_scales:
                 a_ts, b_ts = ep_scale_args
-                summed = nn_precision.twice_scaled(summed, a_ts[0], b_ts[0])
+                summed = summed * (a_ts[0] * b_ts[0])
             return _finished(summed, side_args, finish, dtypes, out_forms)
 
         # Protect the decoded dot so fusion cannot reroute it to the declined launch.
