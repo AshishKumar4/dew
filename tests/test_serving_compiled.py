@@ -625,7 +625,7 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     monkeypatch.setattr(jax, "process_count", lambda: 2)
     refusal = ("kernel", ("consumer",))
 
-    def sent(program, key):
+    def sent(program, key, *, additional=()):
         votes = []
 
         def gathered(ours):
@@ -633,7 +633,8 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
                 votes.extend(ours)
             return [ours]
 
-        assert report._agreed_refusals([(key, refusal)], program, gathered) == [(key, refusal)]
+        agreed = report._agreed_refusals([(key, refusal)], program, gathered)
+        assert set(agreed) == {(alias, refusal) for alias in (key, *additional)}
         return votes
 
     portable, local = sent(lowered, spilled), sent(first, sending)
@@ -642,8 +643,12 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
                                 (second, receiving, local),
                                 (lowered, spilled, local), (first, sending, portable)):
         assert report._agreed_refusals([], program, beside(votes)) == [(key, refusal)]
-    split_vote = sent(separated, partial)
-    for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True)),
-                          (first, beside(split_vote)), (separated, beside(local))):
+    aliases = {key for key in refusals._launches(separated) if key[1] == other}
+    another, = aliases - {partial}
+    split_vote = sent(separated, partial, additional=(another,))
+    assert report._agreed_refusals([], first, beside(split_vote)) == [(sending, refusal)]
+    assert set(report._agreed_refusals([], separated, beside(local))) == {
+        (key, refusal) for key in aliases}
+    for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True))):
         with pytest.raises(RuntimeError):
             report._agreed_refusals([], program, pool)

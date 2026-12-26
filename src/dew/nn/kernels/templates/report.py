@@ -684,28 +684,28 @@ def _agreed_refusals(
 
     if pool_gather is None or jax.process_count() <= 1:
         return refusals
-    # A context variable on just one rank makes that rank's name local. Match the complete set of
-    # sites taking each launch, so two calls sharing a choice cannot be retuned separately on a peer.
-    sites: dict[tuple[str, Hashable], list] = {}
-    shared = {}
+    # A peer may trace two sites as a single launch while a client context gives them
+    # separate local identities here. Compare the complete set of shared sites first.
+    sites: dict[tuple, list] = {}
+    local: dict[tuple, dict] = {}
     for index, call, launch in _program_calls(program):
-        key = launch.identity, launch.config
-        sites.setdefault(key, []).append((index, launch.op, call.signature))
-        shared[key] = launch.shared
-    by_key = {key: json.dumps([locations, encoded(key[1])], sort_keys=True)
-              for key, locations in sites.items()}
-    launches = {site: key for key, site in by_key.items()}
+        group = launch.shared, launch.config
+        sites.setdefault(group, []).append((index, launch.op, call.name, call.signature))
+        local.setdefault(group, {})[launch.identity, launch.config] = None
+    by_site = {json.dumps([identity, encoded(config), locations], sort_keys=True): local[identity, config]
+               for (identity, config), locations in sites.items()}
+    by_key = {key: site for site, aliases in by_site.items() for key in aliases}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
     unresolved: list[_records.JSON] = []
-    wire: list[_records.JSON] = [[by_key.get(key), shared.get(key), kernel,
-                                 None if roles is None else [*roles]] for key, (kernel, roles) in refusals]
+    wire: list[_records.JSON] = [[by_key.get(key), kernel, None if roles is None else [*roles]]
+                                 for key, (kernel, roles) in refusals]
     for rank_items in pool_gather(wire):
-        for site, identity, kernel, roles in rank_items:
-            local = launches.get(site)
-            if local is None or shared[local] != identity:
-                unresolved.append([site, identity])
-            else:
-                merged.setdefault((local, (kernel, None if roles is None else tuple(roles))), None)
+        for site, kernel, roles in rank_items:
+            if site not in by_site:
+                unresolved.append(site)
+                continue
+            for key in by_site[site]:
+                merged.setdefault((key, (kernel, None if roles is None else tuple(roles))), None)
     if any(pool_gather(bool(unresolved))):
         raise RuntimeError(f"a pooled spill vote names launches some process's program makes at no such "
                            f"config ({unresolved[:3]} here): the pool compiled apart, and none retunes")
