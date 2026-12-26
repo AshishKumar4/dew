@@ -302,7 +302,7 @@ def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context(m
     publish = report._kept_certification
 
     def first_spills(key, op, kernels, stored, device, *, read):
-        if key[1] == first:
+        if key.config == first:
             kernels = {name: (source, dataclasses.replace(binary, spilled=64))
                        for name, (source, binary) in kernels.items()}
         return publish(key, op, kernels, stored, device, read=read)

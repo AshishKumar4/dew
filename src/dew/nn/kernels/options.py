@@ -1959,6 +1959,11 @@ class KernelContext:
     def portable(self) -> PriceContext | None:
         return self.key if isinstance(self.key, PriceContext) else None
 
+    @property
+    def symbol(self) -> "KernelContext":
+        """The selector facts that distinguish emitted code, independent of local client names."""
+        return self if self.portable is not None and self.emitted is None else KernelContext(self.emitted or "")
+
 
 _LOCAL_KERNELS: weakref.WeakValueDictionary[TraceContext, KernelContext] = weakref.WeakValueDictionary()
 
