@@ -173,8 +173,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array | None, spans: Key
     of their positions). `scale` defaults to the head width's inverse root. The queries enter their
     `prologue` (QK-norm, RoPE) and the output its `gate` in the launch; the keys arrive normed, are rotated at
     `key_angles` (`key_rope`'s pairing and span) before it, and their gradient is rotated back in it. Its
-    products at `precision` ("highest" for an fp32 call declaring IEEE fp32's, `attention_kernels`'
-    `fp32_products`), forward and backward. `rounded` where its caller rounds the output to the queries' dtype
+    products at `precision` (`attention.products_precision`), forward and backward. `rounded` where its
+    caller rounds the output to the queries' dtype
     as it returns it, nothing between (`dew.nn.attention.rime_attention`'s cast), so its cotangent reaches the
     launch in that dtype, which a 16-bit call's launches take."""
     mask, held = rime_spans(spans)
@@ -387,7 +387,8 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
 def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
                    value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
                    spans: bool, sources: bool = False, in_key: bool = False,
-                   quantized: KVDtype | None = None, query_sinks: bool = False) -> bool:
+                   quantized: KVDtype | None = None, query_sinks: bool = False,
+                   precision: str) -> bool:
     """Whether Rime's planner takes on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
@@ -397,14 +398,14 @@ def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_h
     return _decode_planned(sm, target_facts(), rows, queries, keys, heads, kv_heads, head_dim,
                            value_dim, dtype, page_size, softcap=softcap, sinks=sinks, accurate=accurate,
                            spans=spans, sources=sources, in_key=in_key, quantized=quantized,
-                           query_sinks=query_sinks)
+                           query_sinks=query_sinks, precision=precision)
 
 
 @functools.lru_cache(maxsize=512)
 def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
                     kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, *,
                     softcap: bool, sinks: bool, accurate: bool, spans: bool, sources: bool, in_key: bool,
-                    quantized: KVDtype | None, query_sinks: bool) -> bool:
+                    quantized: KVDtype | None, query_sinks: bool, precision: str) -> bool:
     """`decode_planned`'s verdict held by the device it is planned for: `sm` and its `facts`
     (`rows_dispatch.target_facts`, its multiprocessors and the shared memory a block opts into), which its
     composites' plans read (`composites.common._plan_of`), so no device's verdict serves another of its tag
@@ -430,7 +431,7 @@ def _decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, ke
                                        value_dim=value_dim if in_key else None)
         seen = KeySpans(start, end, None, None, keys=keys, lengths=None if spans else lengths)
         return _decoded(sm, accurate, query, cache, seen, sinks=sink if sinks else None,
-                        softcap=1.0 if softcap else None, scale=None)
+                        softcap=1.0 if softcap else None, scale=None, precision=precision)
 
     def asked() -> None:
         with meshless():
@@ -460,18 +461,18 @@ def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
     that count and their merge, which folds the sinks; its derivative the direct walk's); a host targeting
     no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its products at
     the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
-    `attention.fp32_products`, at the highest, TF32's at the default), its launches' and their meaning's
+    `attention.products_precision`, at the highest, TF32's at the default), its launches' and their meaning's
     alike."""
-    from dew.nn.attention import fp32_products
+    from dew.nn.attention import products_precision
 
     return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,
                     reach=reach, sinks=sinks, softcap=softcap, scale=scale,
-                    precision="highest" if fp32_products(query, precision) else "default")
+                    precision=products_precision(query.dtype, precision))
 
 
 def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
              *, sinks: jax.Array | None, softcap: float | None, scale: float | None,
-             reach: jax.Array | None = None, precision: str = "default") -> jax.Array:
+             reach: jax.Array | None = None, precision: str) -> jax.Array:
     """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast,
     their products at `precision`."""
     held = spans.per_query()

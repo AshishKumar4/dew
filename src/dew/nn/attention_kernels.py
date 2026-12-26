@@ -22,8 +22,7 @@ from .kernels import generation
 from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
 from .kernels.selection import Kernel, Op, Refusal, Requirement, analysed
 from .kernels.targets import capability
-from .precision import FP32_PRODUCTS, wide_cpu_arithmetic
-from .precision_values import precision_names
+from .precision import wide_cpu_arithmetic
 
 SIXTEEN_BIT = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
@@ -155,9 +154,14 @@ class AttentionCase:
     quantized: str | None = None
     separable_bias: bool = False
     query_sinks: bool = False
-    fp32_products: bool = False
-    """Whether the call's fp32 operands' products are declared in IEEE fp32 (`precision.FP32_PRODUCTS`: its
-    stated precision, else the run's), which a kernel multiplying fp32 operands in TF32 does not compute."""
+    products: str = "default"
+    """The launch's product precision (`attention.products_precision`), resolved from the call and run
+    at the same point as the arithmetic requirement. Its planner takes that precision too."""
+
+    @property
+    def fp32_products(self) -> bool:
+        """Whether the call multiplies fp32 operands at IEEE precision."""
+        return self.products == "highest"
 
 
 _Need = Requirement[AttentionCase]
@@ -566,20 +570,14 @@ def _decode_refusal(case: AttentionCase) -> str | None:
     planned = attention_rime.decode_planned(
         sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
-        query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key)
+        query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key,
+        precision=case.products)
     return None if planned else f"no decode of {case.queries} queries over {case.keys} keys"
 
 
 RIME_DECODE_SUPPORTS = (*_RIME_OPERANDS, _planned(_decode_refusal, "decode"), _ARITHMETIC)
 """What Rime's decode needs of a decode step (`attention_rime.decode`, `DECODE`): its operands'
 (`_RIME_OPERANDS`) and its plan's admission, a head's sinks or each query's own alike."""
-
-def _rime_launches() -> bool:
-    """Whether Rime's decode launches its kernels here: for a CUDA GPU of sm80 or later (`target_sm`). Off one
-    it runs its launch's meaning (`composites.attention_decode_direct`'s decomposition), whose products state
-    no precision and take the run's, so they compute whatever it declares."""
-    return target_sm() is not None
-
 
 FLASH_BACKWARD = (
     _Need('deterministic', lambda case: not deterministic_ops_requested(),
@@ -675,35 +673,13 @@ def _decode_preferred(case: AttentionCase) -> str:
     return RIME.name if generation.backend() == 'gpu' else 'xla'
 
 
-def run_products(case: AttentionCase) -> bool:
-    """Whether the decode kernels honor the run's declared default matmul precision for `case.dtype`."""
-    names = precision_names(_facts.matmul_precision()) - {"DEFAULT"}
-    if not names:
-        return True
-    if jnp.dtype(case.dtype) == jnp.dtype(jnp.float32):
-        return names <= FP32_PRODUCTS
-    return not any(name.endswith(("_BF16", "_F16")) for name in names)
-
-
-def _unhonored(case: AttentionCase) -> str:
-    return (f"the run declares products ({_facts.matmul_precision()}) the decode kernels do not compute for "
-            f"{case.dtype} operands: xla's attention honors them")
-
-
-PRODUCTS = _Need('products', run_products, _unhonored, row=INHERENT)
-
-RIME_DECODE_PRODUCTS = _Need('products', lambda case: run_products(case) or not _rime_launches(), _unhonored,
-                             row=INHERENT)
-"""The decode kernels' products (`PRODUCTS`) where Rime launches them (`_rime_launches`); its launch's
-meaning, off a GPU, computes what the run declares."""
-
 DECODE_QUERIES = 16
 """The most query positions a call holds as a decode step (`decodes`): a step's token and its drafts; more
 read as a prefill's."""
 
 DECODE = Op[AttentionCase](Choice.DECODE, (
-    Kernel[AttentionCase]('rime', (*RIME_DECODE_SUPPORTS, RIME_DECODE_PRODUCTS, _RIME_RUNTIME), rime=True),
-    Kernel[AttentionCase]('cudnn', (*CUDNN_NEEDS, PRODUCTS), reverse_only=True),
+    Kernel[AttentionCase]('rime', (*RIME_DECODE_SUPPORTS, _RIME_RUNTIME), rime=True),
+    CUDNN,
     XLA,
     Kernel[AttentionCase]('reference', (), generic=True, portable=True),
 ), _decode_preferred, unlowered)

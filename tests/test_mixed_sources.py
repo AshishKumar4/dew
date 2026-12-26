@@ -14,7 +14,7 @@ from jax.core import ShapedArray
 from kernel_compile import lowered_for
 from reference_error import assert_rows_near
 
-from dew.nn.kernels import generation, mixed_sources
+from dew.nn.kernels import generation, mixed_sources, selection
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, refusals
 
@@ -436,25 +436,86 @@ def test_a_gpus_read_states_its_route_xlas_arithmetic_with_why_rimes_launch_does
                 None if kernel == "rime" else "dtype"), route
 
 
-@RIME_LAUNCHES
-def test_reads_alike_ask_rimes_planner_of_their_launch_once():
-    """Two reads alike, each building its static facts anew (`mixed_sources._Read`), ask Rime's planner of
-    their launch once: its verdict is keyed by those facts' fields (`composites.verdict_key`), where keyed by
-    the object's identity every read missed the planner's verdicts, traced the launch again and held one more
-    verdict (row 20308)."""
-    from dew._rime.composites import common
+def test_a_whole_read_named_rimes_takes_its_launch_and_one_named_none_xlas_arithmetic():
+    """An anchored read of whole sources (`attention_residuals.anchored_departure`, none a stream's partial
+    offset) on an H100 reads XLA's arithmetic by default, which fuses it into its consumers, and reports no
+    route of the mixed read's; a run naming the mixed read's kernel (`generation.chosen(mixed_sources=...)`)
+    has its selector take it as any read's, Rime's launch where named and refused where no launch takes it (a
+    CPU's) (row 20325: the name was dropped, the read XLA's arithmetic all the same)."""
+    from dew.nn import attention_residuals
 
     values, at, operands = _operands("anchored")
+    tables = attention_residuals.ReadTables(jnp.asarray(operands["queries"]), jnp.asarray(operands["bias"]))
+    found = {}
+    for named in (None, "rime", "xla"):
+        chosen = contextlib.nullcontext() if named is None else generation.chosen(mixed_sources=named)
+        with rime_routes("sm90"), chosen, generation.routes() as routes:
+            jax.make_jaxpr(lambda sources: attention_residuals.anchored_departure(
+                sources, operands["starts"], at, tables, norm_eps=1e-6))(values)
+        found[named] = [route.kernel for route in routes if route.choice == generation.Choice.MIXED_SOURCES]
+    assert found[None] == [] and set(found["rime"]) == {"rime"} and set(found["xla"]) == {"xla"}, found
+    # Named where no launch takes the read (a CPU's), its selector refuses it, never XLA's in its place.
+    with generation.chosen(mixed_sources="rime"), pytest.raises(selection.KernelRefused):
+        jax.make_jaxpr(lambda sources: attention_residuals.anchored_departure(
+            sources, operands["starts"], at, tables, norm_eps=1e-6))(values)
 
-    def traced():
-        with rime_routes("sm90"):
-            jax.make_jaxpr(lambda sources: mixed_sources.mixed_sources(
-                sources, at, kind="anchored", norm_eps=1e-6, scaled=True, **operands))(values)
 
-    traced()
-    held = sum(map(len, common._VERDICTS.values()))
-    traced()
-    assert sum(map(len, common._VERDICTS.values())) == held, held
+@RIME_LAUNCHES
+def test_a_named_mixed_read_shifts_the_given_stream_and_its_gradient():
+    """A separately supplied stream takes the departure once, even for a partial last source whose
+    state is distinct. Its cotangent goes to that stream, independently of the source's."""
+    from dew.nn import attention_residuals
+
+    for partial in (False, True):
+        values, at, operands = _operands("anchored", partial=partial, known=False)
+        tables = attention_residuals.ReadTables(jnp.asarray(operands["queries"]),
+                                                jnp.asarray(operands["bias"]))
+
+        def loss(sources, state, *, at=at, tables=tables, starts=operands["starts"]):
+            out = attention_residuals.anchored_departure(sources, starts, at, tables, norm_eps=1e-6,
+                                                         state=state)
+            return jnp.sin(out).sum(), out
+
+        step = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)
+        state = jnp.asarray(values[0] * 0.25)
+        (_, expected), gradients = step(values, state)
+        for named in ("xla", "rime"):
+            with rime_routes("sm90"), generation.chosen(mixed_sources=named):
+                (_, got), bars = step(values, state)
+            for actual, wanted in zip(jax.tree.leaves((got, bars)), jax.tree.leaves((expected, gradients)),
+                                      strict=True):
+                assert_rows_near(np.reshape(actual, (-1, WIDTH)), np.reshape(wanted, (-1, WIDTH)),
+                                 named, scaled=2e-5)
+
+
+@RIME_LAUNCHES
+def test_reads_alike_ask_rimes_planner_of_their_launch_once():
+    """Two real mixed reads with the same outputs share a planner trace. Asking for the stream too
+    needs another. A fresh context variable gives the four calls their own trace context even on a
+    warm process."""
+    import contextvars
+
+    from dew._records import scoped
+
+    values, at, operands = _operands("anchored")
+    traces = []
+
+    def heard(event, *, composite=None, **_):
+        if event == "/dew/rime/plan" and composite == "rime.mixed_sources":
+            traces.append(composite)
+
+    def trace(stream):
+        traces.clear()
+        jax.make_jaxpr(lambda sources: mixed_sources.mixed_sources(
+            sources, at, kind="anchored", norm_eps=1e-6, scaled=True, stream=stream, **operands))(values)
+        return len(traces)
+
+    with scoped(contextvars.ContextVar("read"), value=True), rime_routes("sm90"):
+        jax.monitoring.register_event_listener(heard)
+        try:
+            assert [trace(stream) for stream in (False, False, True, True)] == [1, 0, 1, 0]
+        finally:
+            jax.monitoring.unregister_event_listener(heard)
 
 
 @pytest.mark.parametrize("path", ["its launch interpreted", "a B300's model read"])

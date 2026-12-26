@@ -204,6 +204,29 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
     assert route.kernel == "rime", route
 
 
+def test_a_decode_step_stating_fp32_products_takes_rimes_decode_under_a_runs_tf32():
+    """A forced decode honors the call's precision even when it overrides the run's in either direction.
+    A specified narrowing algorithm still requires the reference arithmetic."""
+    from dew.nn.attention import resolve_implementation
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.generation import assumed
+
+    lengths = jnp.asarray([2, 40, 64], jnp.int32)
+    query, key = jnp.zeros((3, 1, 4, 16), jnp.float32), jnp.zeros((3, 64, 2, 16), jnp.float32)
+
+    def route(precision):
+        return resolve_implementation("auto", query, key, key_value_seq_lengths=lengths,
+                                      precision=precision, published=False)
+
+    with assumed("sm100"), chosen(decode="rime"):
+        with jax.default_matmul_precision("tensorfloat32"):
+            assert route(jax.lax.Precision.HIGHEST).kernel == route(None).kernel == "rime"
+        with jax.default_matmul_precision("highest"):
+            assert route(jax.lax.Precision.HIGH).kernel == route(None).kernel == "rime"
+            with pytest.raises(selection.KernelRefused):
+                route(jax.lax.DotAlgorithmPreset.BF16_BF16_F32)
+
+
 def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
     """A decode step whose sinks are each query's own (`[B, T, H]`, a projected sink's), on an H100: Rime's
     decode takes it, its launch folding them a query at a time (`composites.attention_decode_direct`'s
