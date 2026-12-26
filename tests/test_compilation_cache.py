@@ -120,14 +120,16 @@ decay = jax.ShapeDtypeStruct((1, 128, 2), jnp.float32, sharding=placed)
 beta = jax.ShapeDtypeStruct((1, 128, 2), jnp.bfloat16, sharding=placed)
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
 contexts = collections.defaultdict(object)
+client = jax.make_user_context()
 
 with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at, spec in enumerate(sys.argv[1].split(",")):
         precision, _, unstated = spec.partition(":")
         served.append(collections.Counter())
-        token = opaque.set(contexts[unstated]) if unstated else None
+        token = opaque.set(contexts[unstated]) if unstated not in ("", "jax") else None
         try:
-            with jax.default_matmul_precision(None if precision == "default" else precision):
+            with (jax.default_matmul_precision(None if precision == "default" else precision),
+                  client(contexts[unstated] if unstated == "jax" else None)):
                 step = jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at)
                 lowered = step.trace(keys, decay, beta).lower()
                 served[-1]["vote"] = compiling._program_identity(lowered)
@@ -176,12 +178,13 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     mixed = lowered("default,highest:a,default,highest:a,highest:b,highest:a", cache="unstated")
     for result, hit in zip(mixed, (False, False, True, True, False, True), strict=True):
         assert bool(result.get("hit")) == hit and bool(result.get("miss")) != hit, mixed
-    first_unstated = lowered("default:opaque,default,default", cache="unstated_first")
+    first_unstated = lowered("default:opaque,default,default:jax,default", cache="unstated_first")
     assert first[0]["vote"] and first[0]["vote"] == first_unstated[0]["vote"]
     assert both[1]["vote"] and both[1]["vote"] == mixed[1]["vote"]
     assert first_unstated[0].get("miss") and not first_unstated[0].get("hit"), first_unstated
     assert first_unstated[1].get("miss") and not first_unstated[1].get("hit"), first_unstated
-    assert first_unstated[2].get("hit") and not first_unstated[2].get("miss"), first_unstated
+    assert first_unstated[3].get("hit") and not first_unstated[3].get("miss"), first_unstated
+    assert mixed[2]["vote"] == first_unstated[2]["vote"]
 
 
 FREE_LOWERED = """

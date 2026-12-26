@@ -59,7 +59,7 @@ def _lower_local(ctx, *operands, compiler_params: _LocalTriton, jaxpr, name, **p
     symbol = compiler_params.symbol
     _, digest, _ = kernel_names.kernel_of(name)
     body = jaxpr.replace(debug_info=jaxpr.debug_info.replace_func_name(symbol))
-    with _records.scoped(kept_lowerings.LOCAL, digest):
+    with _records.scoped(kept_lowerings.CALLER, name):
         # The original compiler parameters route through Pallas's platform dispatcher.
         outputs = pallas._pallas_call_lowering(ctx, *operands, compiler_params=compiler_params.params,
                                                 jaxpr=body, name=symbol, **params)

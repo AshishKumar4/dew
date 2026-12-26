@@ -180,7 +180,7 @@ def named(name: str | None) -> str | None:
 def emitted_name(name: str) -> str:
     """A rank-independent Triton symbol. The local name still identifies a spill and its config."""
     pending = _TRACING.get()
-    if pending is None or pending.context is not None:
+    if pending is None or (pending.context is not None and pending.caller.emitted is None):
         return name
     from dew.nn.kernels.options import KernelContext
 

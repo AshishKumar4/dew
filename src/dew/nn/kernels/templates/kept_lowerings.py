@@ -25,9 +25,9 @@ _log = logging.getLogger(__name__)
 
 
 _EVENTS = "/dew/triton/lowerings/"
-LOCAL: contextvars.ContextVar[str | None] = _cache.untraced(
+CALLER: contextvars.ContextVar[str | None] = _cache.untraced(
     contextvars.ContextVar("local_triton_caller", default=None))
-"""A local launch digest for this lowering only. Its artifact stays in the process cache."""
+"""The full caller name before projection into the common program symbol."""
 
 
 _INSTALLED: list["PallasLowerings"] = []
@@ -354,14 +354,15 @@ class PallasLowerings:
         (`body_identity`)."""
         from dew.nn.kernels.templates import kernel_names, refusals
 
-        if (local := LOCAL.get()) is not None:
-            body = body_identity(request)
-            return None if body is None else _key([local, body])
-        if (named := self.identity(request.name)) is not None:
+        caller = CALLER.get()
+        name = caller or request.name
+        if (named := self.identity(name)) is not None:
             return named
         with refusals._GUARD:
-            launched = kernel_names.launched(request.name)
-        return None if launched else body_identity(request)
+            if kernel_names.launched(name):
+                return None
+        body = body_identity(request)
+        return _key([caller, body]) if caller and body is not None else body
 
     def keyed(self, request) -> "Keyed | None":
         """`request`'s full key read once (`Keyed`): its kernel's identity (`identity_of`) and what the
@@ -372,7 +373,10 @@ class PallasLowerings:
             self._missed.held = None, None
             return keyed
         keyed = _keyed(request, self.identity_of(request))
-        return None if keyed is None else Keyed(_key(keyed), keyed)
+        if keyed is None:
+            return None
+        caller = CALLER.get()
+        return Keyed(_key(keyed), keyed, caller is not None and self.identity(caller) is None)
 
     def lookup(self, request) -> bytes | None:
         return self.looked(request, self.keyed(request))
@@ -384,7 +388,7 @@ class PallasLowerings:
             return None
         key = keyed.key
         artifact = self._asked(key)
-        if artifact is None and LOCAL.get() is None and (artifact := self._read(key)) is not None:
+        if artifact is None and not keyed.local and (artifact := self._read(key)) is not None:
             self._hold(key, artifact)
         if artifact is not None:
             jax.monitoring.record_event(_EVENTS + "hit")
@@ -430,10 +434,10 @@ class PallasLowerings:
     def store(self, request, artifact: bytes) -> None:
         if (keyed := self.keyed(request)) is None:
             return
-        if LOCAL.get() is None:
-            self.kept(keyed.key, artifact)
-        else:
+        if keyed.local:
             self._hold(keyed.key, artifact)
+        else:
+            self.kept(keyed.key, artifact)
         self._said("kept", request, keyed)
         if _LEDGERS:
             _noted("kept", keyed.key)
@@ -477,6 +481,7 @@ class Keyed(NamedTuple):
 
     key: str
     keyed: list
+    local: bool = False
 
     def parts(self) -> dict[str, str]:
         """A digest of each part of the key, so the logs of two processes, or a lowering worker's lowering
