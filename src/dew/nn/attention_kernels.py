@@ -16,7 +16,7 @@ import numpy as np
 
 from dew import _cache, _facts
 from dew._devices import deterministic_ops_requested
-from dew._rime.rows_dispatch import rime_ready, target_sm
+from dew._rime.rows_dispatch import rime_ready, target_facts, target_sm
 
 from .kernels import generation
 from .kernels.generation import INHERENT, Choice, device_generation, gpu_placed
@@ -564,7 +564,7 @@ def _decode_refusal(case: AttentionCase) -> str | None:
 
     rows, heads, kv_heads = case.launched
     planned = attention_rime.decode_planned(
-        sm, rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
+        sm, target_facts(), rows, case.queries, case.keys, heads, kv_heads, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, 0, softcap=case.softcap is not None, sinks=case.sinks,
         query_sinks=case.query_sinks, accurate=case.form == "accurate", spans=case.starts, in_key=case.in_key)
     return None if planned else f"no decode of {case.queries} queries over {case.keys} keys"

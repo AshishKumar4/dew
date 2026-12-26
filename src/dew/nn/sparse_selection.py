@@ -649,8 +649,8 @@ def _rime_declined(case: SparseCase, sm: str) -> str | None:
     from dew.nn import attention_rime
 
     planned = attention_rime.decode_planned(
-        sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
-        jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
+        sm, rows_dispatch.target_facts(), case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope,
+        case.rank, jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
         accurate=generation.numerics().forms == "accurate", spans=False, in_key=True)
     return None if planned else f"no decode over {case.top_k} selected latents {case.rank + case.rope} wide"
 

@@ -385,11 +385,14 @@ def decode_tile(sm: str, queries: int, keys: int, heads: int, kv_heads: int, hea
 
 
 @functools.lru_cache(maxsize=512)
-def decode_planned(sm: str, rows: int, queries: int, keys: int, heads: int, kv_heads: int, head_dim: int,
-                   value_dim: int, dtype: str, page_size: int, *, softcap: bool, sinks: bool, accurate: bool,
-                   spans: bool, sources: bool = False, in_key: bool = False,
+def decode_planned(sm: str, facts: tuple[int, int], rows: int, queries: int, keys: int, heads: int,
+                   kv_heads: int, head_dim: int, value_dim: int, dtype: str, page_size: int, *, softcap: bool,
+                   sinks: bool, accurate: bool, spans: bool, sources: bool = False, in_key: bool = False,
                    quantized: KVDtype | None = None, query_sinks: bool = False) -> bool:
-    """Whether Rime's planner takes on `sm` the launches `decode` makes of a step: `queries` a row over `keys`
+    """Whether Rime's planner takes on `sm`, a device of `facts` (`rows_dispatch.target_facts`: its
+    multiprocessors and the shared memory a block opts into, which its composites' plans read,
+    `composites.common._plan_of`, held here by them, so no device's verdict serves another of its tag, row
+    20162), the launches `decode` makes of a step: `queries` a row over `keys`
     keys, in pages of `page_size` or, at 0, its cache's rows, `sources` choosing them; each up to its row's
     length, or within `spans` of its own, their values the keys' leading columns where `in_key`, or codes and
     their scales in a cache's `quantized` format; its `sinks` a head's, or each query's own (`query_sinks`).
