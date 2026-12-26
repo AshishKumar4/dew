@@ -355,7 +355,7 @@ def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(
     the watcher, returns with that step noted."""
     import types
 
-    from dew.state import TokenCount
+    from dew.state import Count
     from dew.training import interval as interval_module
     from dew.training.interval import LogWriter, Reading, Taken, Tally, windowed
 
@@ -410,9 +410,9 @@ def test_a_fits_last_log_rates_the_window_whose_commit_finished_before_its_read(
         log.seen()
         reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
                           (np.float32(1.0), np.float32(1.0)), None, None, {},
-                          scored=TokenCount.words(sum(scored[step] for step in range(1, logged + 1))),
+                          scored=Count.words(sum(scored[step] for step in range(1, logged + 1))),
                           closed=(np.int32(4), np.int32(1), np.float32(0.0),
-                                  TokenCount.words(sum(scored[step] for step in range(1, 5)))))
+                                  Count.words(sum(scored[step] for step in range(1, 5)))))
         counts = Interval(0.0, None, since_log=logged, samples=8 * logged, computed=logged * 4096)
         tallies = tuple(Tally(k, 8 * k, 4096 * k, None, 0.0, 0.0) for k in range(1, logged + 1))
         # The log at the commit takes its step done at fifteen seconds; the one after, step six at twenty-one.
@@ -495,7 +495,7 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
     six seconds and the next four over two); the one at 9 rates steps 1 to 8 over the eight seconds to
     where the loop saw step 8 done, their tokens and fill (13 of 16 parts) those steps'; the one at 12,
     whose own step commits, rates steps 9 to 12 from there."""
-    from dew.state import TokenCount
+    from dew.state import Count
     from dew.training.interval import Reading, Taken, Tally, windowed
 
     full, quarter = 4096, 1024
@@ -510,9 +510,9 @@ def test_a_log_rates_the_steps_through_the_last_commit_the_loop_saw_done_and_hol
         through = sum(scored[step] for step in range(first, (commit or first - 1) + 1))
         reading = Reading(np.float32(1.0), {}, np.float32(1.0), None, None, None, {},
                           (np.float32(commit is not None), np.float32(commit is not None)), None, None, {},
-                          scored=TokenCount.words(sum(scored[step] for step in steps)),
+                          scored=Count.words(sum(scored[step] for step in steps)),
                           closed=(np.int32(place), np.int32(place > 0), np.float32(0.0),
-                                  TokenCount.words(through)))
+                                  Count.words(through)))
         counts = Interval(0.0, None, since_log=len(steps), samples=8 * len(steps), computed=full * len(steps))
         tallies = tuple(Tally(k, 8 * k, full * k, None, 0.0, 0.0) for k in range(1, len(steps) + 1))
         return Taken(last, interval, counts, reading, float(last), tallies)

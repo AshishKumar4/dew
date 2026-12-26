@@ -20,7 +20,7 @@ from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, TOKENS, TRAINING_FLOPS, 
 from dew.data.dataset import rows_of, take_batch
 from dew.nn.sharding import explicit_placement
 from dew.objectives.base import Objective
-from dew.state import TokenCount
+from dew.state import Count
 
 if TYPE_CHECKING:
     from dew.data.pipeline import DeviceStep
@@ -47,7 +47,7 @@ def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Ba
     real = np.ones(rows, bool) if valid is None else np.asarray(valid).reshape(rows) > 0
     if objective.counts_tokens:
         tokens = np.asarray(objective.scored_tokens(batch), np.uint64).reshape(rows)
-        counted[TOKENS] = TokenCount.words(np.where(real, tokens, 0))
+        counted[TOKENS] = Count.words(np.where(real, tokens, 0))
     if count_model:
         # Partition the assembled scalar over the batch's real rows. A shared conditioning row is counted
         # once, not once per example.
@@ -91,21 +91,19 @@ def step_counts(batch: Batch, part: Batch | None = None,
                   else jnp.take(part[TRAINING_FLOPS], passes - 1, axis=1))
         work[TRAINING_FLOPS] = jnp.sum(worked, dtype=jnp.float32)
     if TOKENS in batch:
-        work[TOKENS] = TokenCount.sum(batch[TOKENS])
+        work[TOKENS] = Count.sum(batch[TOKENS])
     return work
 
 
 def batch_tokens(batch: Batch) -> jax.Array:
     """The real tokens of `batch`'s rows (`TOKENS`), as two uint32 words; none where it carries no count."""
-    return TokenCount.sum(batch[TOKENS]) if TOKENS in batch else jnp.zeros((2,), jnp.uint32)
+    return Count.sum(batch[TOKENS]) if TOKENS in batch else jnp.zeros((2,), jnp.uint32)
 
 
 def batch_consumed(batch: Batch) -> jax.Array:
     """The source examples `batch`'s rows consume (`EXAMPLES_CONSUMED`), summed over the whole batch
-    wherever its rows lie, int32; none where it carries no count."""
-    if EXAMPLES_CONSUMED not in batch:
-        return jnp.zeros((), jnp.int32)
-    return jnp.sum(jnp.asarray(batch[EXAMPLES_CONSUMED], jnp.int32), dtype=jnp.int32)
+    wherever its rows lie, as two words."""
+    return Count.sum(batch[EXAMPLES_CONSUMED]) if EXAMPLES_CONSUMED in batch else jnp.zeros((2,), jnp.uint32)
 
 
 def model_batch(batch: Batch) -> Batch:

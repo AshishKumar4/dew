@@ -72,7 +72,7 @@ from jaxlib import xla_client
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
-from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
+from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
@@ -241,6 +241,11 @@ class Executable:
     trees: tuple
     memory: CompiledMemory | None = None
 
+    @functools.cached_property
+    def digest(self) -> str:
+        """Identity of the finished code, including XLA's selected algorithms."""
+        return _rime.blake3_domain_bytes("dew.ahead.executable.v1", self.executable)
+
     @staticmethod
     def of(compiled: jax.stages.Compiled) -> Executable:
         """`compiled` serialized with its trees and its memory, as a file holds them (`filed`); refused
@@ -399,8 +404,6 @@ class AheadOfTime:
     """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
     threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
     JAX, Rime, or Mosaic (row 18761); None on artifacts saved before pre-trace caching."""
-    own: bool = False
-    """Whether an earlier process of the run that takes it compiled it, on its own devices (`kept_steps`)."""
     copies: tuple[tuple[tuple[str, ...], str], ...] = ()
     """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
     reconstruct `Candidate.copies` without tracing the loss."""
@@ -427,32 +430,24 @@ class AheadOfTime:
                 "AheadOfTime.target",
             )
         )
-        sampled_program = None if not has_sampled or self.sampled is None else self.sampled.program
-        prepare_program = None if not has_prepare or self.prepare is None else self.prepare.program
-        bundle_digest: str | None = None
-        if (
-            sampled_program is not None
-            or prepare_program is not None
-            or self.commit is not None
-            or self.starts
-            or self.copies
-            or self.refusals
-        ):
-            bundle_fields: dict[str, object] = {
-                "sampled": sampled_program,
-                "starts": sorted(self.starts),
+        def identity(program: AheadProgram | None):
+            return None if program is None else (program.program, program.executable.digest)
+
+        # The ranks must agree on the picks in the code they will run. Two compilations of the
+        # same lowering can take different picks, even from the same mutable cache directory.
+        bundle_digest = _stated.config_key(
+            "dew.ahead.bundle.v2",
+            {
+                "step": self.executable.digest,
+                "sampled": identity(self.sampled) if has_sampled else None,
+                "prepare": identity(self.prepare) if has_prepare else None,
+                "commit": identity(self.commit),
+                "starts": sorted((key, exe.digest) for key, exe in self.starts.items()),
                 "copies": self.copies,
                 "refusals": sorted(map(str, self.refusals)),
-            }
-            if prepare_program is not None:
-                bundle_fields["prepare"] = prepare_program
-            if self.commit is not None:
-                bundle_fields["commit"] = self.commit.program
-            bundle_digest = _stated.config_key(
-                "dew.ahead.bundle.v1",
-                bundle_fields,
-                "AheadOfTime.bundle",
-            )
+            },
+            "AheadOfTime.bundle",
+        )
         program_hex = self.program
         if len(program_hex) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in program_hex):
             program_hex = _rime.blake3_domain_bytes("dew.ahead.program_compat.v1", program_hex.encode())
@@ -628,10 +623,7 @@ class AheadOfTime:
         18876, 18939)."""
         if self.pretrace_key is None or live_key is None:
             return False
-        # Normalize legacy version-1 keys that recorded redundant `"tpu_compiler"` (BuildTarget owns it).
-        stored_key = {k: v for k, v in self.pretrace_key.items() if k != "tpu_compiler"}
-        current_key = {k: v for k, v in live_key.items() if k != "tpu_compiler"}
-        if (current_key != stored_key
+        if (live_key != self.pretrace_key
                 or self.built is None or (has_sampled and self.sampled is None)
                 or (has_prepare != (self.prepare is not None))):
             return False
@@ -668,46 +660,27 @@ class AheadOfTime:
         return loaded
 
 
-def autotune_digest(devices: Sequence, *, picks: bool = True) -> str:
-    """Digest of autotune state affecting compiled executables: GPU `compiling.autotuned(devices)` plus any
-    loaded autotune results file or, where `picks`, per-fusion autotune cache directory from `XLA_FLAGS` (row
-    18761)."""
+def autotune_digest(devices: Sequence) -> str:
+    """The run's tuning mode and explicit results file. The per-fusion cache supplies a compile,
+    never a load. The picks it supplied are sealed in each executable (`AheadOfTime.artifact_key`)."""
     found = list(devices)
     tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
     parts: list[object] = [tuned]
-    if not tuned:
-        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
-    flags = os.environ.get("XLA_FLAGS", "")
-    for name, span in _xla_flags.spans(flags):
-        if name == "--xla_gpu_load_autotune_results" and "=" in span:
-            path = Path(span.split("=", 1)[1].strip("'\""))
-            if path.is_file():
-                parts.append((name, hashlib.sha256(path.read_bytes()).hexdigest()))
-            else:
-                parts.append((name, str(path)))
-        elif picks and name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
-            path = Path(span.split("=", 1)[1].strip("'\""))
-            if path.is_dir():
-                entries = sorted(
-                    (entry.relative_to(path).as_posix(), hashlib.sha256(entry.read_bytes()).hexdigest())
-                    for entry in path.rglob("*") if entry.is_file()
-                )
-                parts.append((name, entries))
-            else:
-                parts.append((name, str(path)))
-    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+    if tuned and (path := xla_flag("xla_gpu_load_autotune_results")):
+        with Path(path).open("rb") as picks:
+            digest = hashlib.file_digest(picks, "sha256").hexdigest()
+            parts.append(("--xla_gpu_load_autotune_results", digest))
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence,
                      mesh_shape: Mapping[str, int], links: Mapping[str, Link],
                      gathered: int | None, inspection: bool, sampled_passes: bool,
                      staging_sites: Sequence[str], split: int,
-                     rung: Mapping[str, JSON], examples: int | None = None, own: bool = False
+                     rung: Mapping[str, JSON], examples: int | None = None
                      ) -> dict[str, JSON] | None:
     """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
-    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994). A
-    run's `own` step (`AheadOfTime.own`) states no cache of XLA's picks: its executable holds those it took,
-    and the run's later programs, its validation's among them, add theirs (row 19952)."""
+    (rows 18761, 18875). TPU compiler sealing lives solely on `BuildTarget.tpu_compiler` (row 18994)."""
     if digest is None:
         return None
     found = list(devices)
@@ -728,7 +701,7 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
         "program": digest,
         "xla_flags": " ".join(computation_flags()),
         "topology": topology_record,
-        "autotune": autotune_digest(found, picks=not own),
+        "autotune": autotune_digest(found),
         "links": link_records,
         "gathered": gathered,
         "examples": examples,
@@ -1094,32 +1067,19 @@ class AheadPrograms:
             return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
-_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "own", "probes", "calls"})
+_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies", "commit", "probes", "calls"})
 """Optional `AheadOfTime` fields added after initial release, which prior artifacts migrate with defaults
 (`None`, `()`, `False`), still reaching trace-and-fingerprint admission (row 18795)."""
-
-
-class _AheadUnpickler(pickle.Unpickler):
-    """Unpickler for saved AOT files that migrates pre-cutover `_rime.*` class references onto the
-    standalone `rime` wheel so pre-cutover GPU artifacts reach compatibility checks cleanly."""
-
-    def find_class(self, module: str, name: str):
-        if module == "_rime":
-            import rime
-
-            if (migrated := getattr(rime, name, None)) is not None:
-                return migrated
-            raise ValueError(f"pre-cutover artifact references removed `_rime.{name}`")
-        return super().find_class(module, name)
 
 
 def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, kind: type[Saved], what: str
                                                 ) -> Saved:
     """What a `save` of `kind` wrote to `path`, the file's `whole`, refused where it is not one (`what` it
     holds), or where it was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`),
-    migrating known optional pre-trace cache fields and pre-cutover `_rime` handles on prior artifacts."""
+    migrating optional fields of the supported binding format. Steps referencing the former native
+    target module predate that format and must be compiled again."""
     try:
-        loaded = _AheadUnpickler(io.BytesIO(whole)).load()
+        loaded = pickle.loads(whole)
     except (ModuleNotFoundError, AttributeError, ValueError, TypeError, pickle.UnpicklingError) as err:
         raise ValueError(
             f"{path} holds {what} saved by an incompatible Dew ({err}): compile it ahead again"
@@ -1127,6 +1087,11 @@ def _saved[Saved: (AheadOfTime, AheadPrograms)](whole: bytes, path: str | Path, 
     if not isinstance(loaded, kind):
         raise ValueError(f"{path} holds no {what} compiled ahead of time")
     if isinstance(loaded, AheadOfTime) and kind is AheadOfTime:
+        # Early v1 steps distinguished a restart's picks from another process's and repeated a
+        # compiler identity that BuildTarget already checks.
+        vars(loaded).pop("own", None)
+        if loaded.pretrace_key is not None:
+            loaded.pretrace_key.pop("tpu_compiler", None)
         held = set(vars(loaded))
         known = {field.name for field in dataclasses.fields(AheadOfTime)}
         if "binding_version" not in held:

@@ -101,7 +101,7 @@ from dew.optim import OptimConfig, OptimizerSpec, ScheduleBase, declaring, layer
 from dew.optim_schedules import schedule_states, settable_rates, with_config_rates
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, update_open
+from dew.state import MODEL_STATE, Count, TrainState, drawn_in, occupied, update_open
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
@@ -533,7 +533,7 @@ class Trainer(Generic[Loss, Effects]):
                 params, lambda path: path[0] != NVFP4_PENDING and (path[0] != NVFP4_HISTORY or reference)
                 and ema.follows(path))),
             key=run_key,
-            consumed=None if self._shape.examples is None else jnp.zeros((), jnp.int32),
+            consumed=Count.examples(self._shape.examples),
             deferred=waiting(opt_state))
         return state if not self.diloco else self.diloco.started(state, self.device_mesh)
 

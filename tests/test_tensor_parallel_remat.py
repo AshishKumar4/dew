@@ -65,7 +65,7 @@ def test_a_step_rimes_plugin_compiles_takes_no_xla_option_and_no_place_apart_by_
 
     def stated(*, rime: bool) -> tuple[dict, bool]:
         with generation.assumed("sm100", rime=rime):
-            options = memory.step_compiler_options(objective, 1024, frozen=False, devices=8)
+            options = memory.step_compiler_options(objective, devices=8)
             return dict(options or {}), memory.pipelines(8)
 
     (xla, xla_effort), (rime, rime_effort) = stated(rime=False), stated(rime=True)
@@ -73,41 +73,46 @@ def test_a_step_rimes_plugin_compiles_takes_no_xla_option_and_no_place_apart_by_
     assert rime == dict(memory.compiler_options() or {}) and not rime_effort, rime
 
 
-def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_expert_collectives_alone(
-        monkeypatch):
+def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with_compute(monkeypatch):
     """A full training step's options on a GPU (`step_compiler_options`) turn XLA's dot merger off, its dots
     that share an input run apart, where a step measured faster so or none measured (an RTX 4080's, sm89; a
     B200's, sm100), and leave XLA's default where its steps measured on par either way (an A100's and an
-    H100's, `GpuTarget.dot_merger`, row 15446). A step over several GPUs exchanging experts' rows, its banks'
-    experts split over the expert axis or fsdp (`memory.exchanges_experts`), runs its collectives one at a
-    time, another's two at once, a dense model's on an expert mesh too, and a run stating its own limit keeps
-    it (`OVERLAP_LIMIT`, row 16534: an expert exchange inside a loop's conditional overlapped an outer one on
-    their communicator's one barrier). Its all-gathers combine up to its largest layer's split parameters
+    H100's, `GpuTarget.dot_merger`, row 15446). Frozen products at equal token volumes have different
+    measured winners. A step exchanging expert rows takes the same overlap as a dense step. Its
+    all-gathers combine up to its largest layer's split parameters
     (`gathered_layer_bytes`) but a table the layer reads rows of (an engram's n-gram table, its first axis
     the vocabulary's), never gathered whole: grown a hundredfold, it gathers what it gathered (row 16550: a
     layer's lookup table raised the threshold past every layer's gathers)."""
     from jax.sharding import AbstractMesh
 
-    from dew.batch import unboxed
+    from dew.batch import FROZEN, unboxed
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.backbones.decoder_stack import stack_layers
     from dew.nn.engram import Engram
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.sharding import boxed
     from dew.training import Layout
-    from dew.training.memory import gathered_layer_bytes, step_compiler_options, step_options
+    from dew.training.memory import gathered_layer_bytes, step_options
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
                               max_seq_len=16)
     objective = LMObjective(model, 16)
 
-    def merger(target: str) -> object:
+    def merger(target: str, shape=None, axis="fsdp") -> object:
+        batch, length = (2, 1024) if shape is None else shape
+        task = LMObjective(model.clone(max_seq_len=length), length)
+        micro = {"text": np.zeros((batch, length + 1), np.int32)}
+        weights = {} if shape is None else {
+            FROZEN: {"projection": jax.ShapeDtypeStruct((32, 64), jnp.bfloat16)}}
         with generation.assumed(target):
-            return dict(step_compiler_options(objective, 1024, frozen=False, devices=1) or {}).get(
-                "xla_gpu_dot_merger_threshold_mb")
+            options = step_options(task, micro, weights, AbstractMesh((2,), (axis,)))
+        return dict(options or {}).get("xla_gpu_dot_merger_threshold_mb")
 
     assert {target: merger(target) for target in ("sm80", "sm89", "sm90", "sm100")} == {
         "sm80": None, "sm89": 0, "sm90": None, "sm100": 0}
+    assert merger("sm89", (2, 128)) != merger("sm89", (4, 64)) == merger("sm89", (8, 32))
+    assert merger("sm89", (1, 128), "sequence") == merger("sm89", (2, 64)) != merger("sm89", (2, 128))
+    assert merger("sm89", (8, 32), "diloco") == merger("sm89", (8, 32)) != merger("sm89", (16, 32))
 
     limit = "xla_gpu_experimental_parallel_collective_overlap_limit"
 
@@ -122,7 +127,8 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
         return dict(options or {}).get(limit)
 
     meshes = ({"fsdp": 8}, {"expert": 4, "fsdp": 2})
-    assert [overlap(each, **axes) for each in (objective, mixed) for axes in meshes] == [2, 2, 1, 1]
+    for axes in meshes:
+        assert overlap(mixed, **axes) == overlap(objective, **axes) == 2
     # A store holding its layers' run stacked (`layers_0_1`), as a scanned decoder's does, read under that
     # scan: a layer's experts past the run's dimension, read per layer all the same.
     stacked = LMObjective(CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2,
@@ -132,7 +138,7 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     run = [params.pop(f"layers_{index}") for index in range(2)]
     banked = {**drawn, "params": {**params, "layers_0_1": unboxed(jax.eval_shape(stack_layers, *run))}}
     with generation.chosen(layer_scan="scanned"):
-        assert [overlap(stacked, banked, **axes) for axes in meshes] == [1, 1]
+        assert [overlap(stacked, banked, **axes) for axes in meshes] == [2, 2]
 
     mesh = MeshSpec(fsdp=2).build(list(compile_only_gpus("sm90", 2, 2 ** 36)))
 
@@ -155,8 +161,9 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
 
     _check_gathered_layer_copy_bytes(model, mesh)
 
-    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
+    monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3 --xla_gpu_dot_merger_threshold_mb=5")
     assert overlap(mixed, expert=4, fsdp=2) is None
+    assert merger("sm89", (2, 128)) is None
 
 
 def _check_gathered_layer_copy_bytes(model: CausalTransformer, mesh) -> None:

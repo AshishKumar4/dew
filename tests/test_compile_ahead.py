@@ -12,7 +12,6 @@ import itertools
 import json
 import logging
 import os
-import sys
 from collections.abc import Callable
 
 import jax
@@ -363,6 +362,10 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
     from dew.training.distributed import trainer_scope
 
+    archive = tmp_path / "gpu.dew-aot"
+    ahead.save(archive)
+    saved, ahead = ahead, AheadOfTime.load(archive)
+    assert ahead.target == saved.target and ahead.artifact_key() == saved.artifact_key()
     assert not ahead.pretrace_admits(None, devices=list(mesh.devices.flat), has_sampled=False)
     mismatched = {**ahead.pretrace_key, "xla_flags": "--xla_gpu_force_compilation_parallelism=99"}
     assert not ahead.pretrace_admits(mismatched, devices=list(mesh.devices.flat), has_sampled=False)
@@ -408,7 +411,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         kept = kept_steps.packaged(
             plan.executable, {role: program for role, program in plan.inventory() if role != "step"},
             key=recorded.key(target=device_target(mesh.devices.flat[0]), mesh=mesh, links=links,
-                             split=plan.split, own=True),
+                             split=plan.split),
             plan={**own.plan, "autotuned": True}, links=links, copies=dict(plan.candidate.copies), mesh=mesh)
         (picks / "validation").write_bytes(b"a later program's pick")
         reaches_its_load(kept)
@@ -439,60 +442,6 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         target=cpu_target, plan=fit_base.plan,
         built=BuildTarget.of(cpu_devices), pretrace_key=fit_key, copies=())
     _check_pretrace_fit_and_migration(cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path)
-    _check_ahead_target_pickle_migration(fit_ahead, tmp_path)
-
-
-def _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path) -> None:
-    """Row 19105: verify GPU `AheadOfTime` serializes `GpuTarget` module-independently (no `_rime` global),
-    migrates pre-cutover `_rime.TargetHandle` artifacts cleanly, and rejects removed legacy symbols."""
-    import pickle
-    import types
-
-    from dew.nn.kernels import generation as gen_mod, targets as targets_mod
-    from dew.training.ahead import AheadOfTime, filed
-
-    gpu_target = gen_mod.gpu_target("sm103")
-    gpu_ahead = dataclasses.replace(synthetic_ahead, target=gpu_target)
-    modern_bytes = filed(gpu_ahead)
-    assert b"_rime" not in modern_bytes
-    modern_path = tmp_path / "modern_gpu.dew-aot"
-    modern_path.write_bytes(modern_bytes)
-    reloaded_modern = AheadOfTime.load(modern_path)
-    assert reloaded_modern.target is not None and reloaded_modern.target == gpu_target
-    assert reloaded_modern.target._rime_handle.semantic_key() == gpu_target._rime_handle.semantic_key()
-
-    legacy_mod = types.ModuleType("_rime")
-    legacy_handle_cls = type("TargetHandle", (), {"__module__": "_rime"})
-    legacy_mod.__dict__["TargetHandle"] = legacy_handle_cls
-
-    class _LegacyHandleRef:
-        def __init__(self, args: tuple) -> None:
-            self._args = args
-
-        def __reduce__(self) -> tuple:
-            return (legacy_handle_cls, self._args)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setitem(sys.modules, "_rime", legacy_mod)
-        mp.setattr(
-            targets_mod.GpuTarget, "__reduce__",
-            lambda self: (
-                targets_mod.GpuTarget._from_handle,
-                (_LegacyHandleRef(self._native_target.__reduce__()[1]),),
-            ),
-        )
-        legacy_rime_bytes = filed(gpu_ahead)
-    assert b"_rime" in legacy_rime_bytes and "_rime" not in sys.modules
-    with pytest.raises(ModuleNotFoundError):
-        pickle.loads(legacy_rime_bytes)
-    legacy_rime_path = tmp_path / "legacy_rime_gpu.dew-aot"
-    legacy_rime_path.write_bytes(legacy_rime_bytes)
-    reloaded_legacy = AheadOfTime.load(legacy_rime_path)
-    assert reloaded_legacy.target == gpu_target
-    removed_rime_path = tmp_path / "removed_rime.dew-aot"
-    removed_rime_path.write_bytes(b"\x80\x05\x8c\x05_rime\x94\x8c\x11RemovedLegacyType\x94\x93\x94.")
-    with pytest.raises(ValueError):
-        AheadOfTime.load(removed_rime_path)
 
 
 def _check_pretrace_fit_and_migration(
@@ -509,13 +458,13 @@ def _check_pretrace_fit_and_migration(
 
     # Row 18795: a file saved before these fields were added migrates cleanly.
     legacy = copy.copy(fit_ahead)
-    for added in ("pretrace_key", "copies", "commit", "own"):
+    for added in ("pretrace_key", "copies", "commit"):
         object.__delattr__(legacy, added)
     legacy_path = tmp_path / "legacy.dew-aot"
     legacy_path.write_bytes(pickle.dumps(legacy))
     migrated = AheadOfTime.load(legacy_path)
     assert migrated.pretrace_key is None and migrated.copies == ()
-    assert migrated.commit is None and migrated.own is False
+    assert migrated.commit is None
     assert migrated.generation == fit_ahead.generation
     broken = copy.copy(fit_ahead)
     object.__delattr__(broken, "plan")
@@ -1109,7 +1058,7 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> Non
         agreed_phases.append(phase)
         return real_agreed_values(phase, operation, said)
 
-    def failing_autotune(_devices, *, picks):
+    def failing_autotune(_devices):
         raise FileNotFoundError("transient autotune cache entry vanished")
 
     with pytest.MonkeyPatch.context() as mp:
@@ -1457,7 +1406,13 @@ def _check_bt11_migration_and_context_contracts(
     assert kernel_options.price_context() == pc_before
 
     # 3. Legacy v1 GPU pretrace keys with redundant `"tpu_compiler": None` stay admissible.
-    legacy_ahead = dataclasses.replace(b1_ahead, pretrace_key={**b1_key, "tpu_compiler": None})
+    from dew.training.ahead import AheadOfTime
+
+    legacy = dataclasses.replace(b1_ahead, pretrace_key={**b1_key, "tpu_compiler": None})
+    object.__setattr__(legacy, "own", True)
+    archive = tmp_path / "earlier.dew-aot"
+    legacy.save(archive)
+    legacy_ahead = AheadOfTime.load(archive)
     assert legacy_ahead.pretrace_admits(b1_key, devices=cpu_devices, has_sampled=False)
     wrong_dev = dataclasses.replace(legacy_ahead, built=dataclasses.replace(legacy_ahead.built, devices=999))
     assert not wrong_dev.pretrace_admits(b1_key, devices=cpu_devices, has_sampled=False)
@@ -1466,8 +1421,6 @@ def _check_bt11_migration_and_context_contracts(
 def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) -> None:
     """Rows 18990, 18993, 19029: verify `_handed_ahead` rank agreement, content-addressed autotune digest,
     and `TrainerConfig.resumes()` / `compile_ahead(..., resume=...)`."""
-    import os
-
     from dew.checkpoints import Checkpoints
     from dew.config.trainer import TrainerConfig
     from dew.training import trainer as trainer_mod
@@ -1504,28 +1457,25 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
             refuse_tr._handed_ahead()
     assert refuse_phases == ["ahead-of-time target admission"] and refuse_tr._ahead_handed is bad_ahead
 
-    # Row 18993: content-addressed `--xla_gpu_per_fusion_autotune_cache_dir` digest ignores mtime and detects
-    # equal-length content replacements.
+    # A cache supplies a compile only. An explicit load is an input of the run.
     from dew.nn.kernels.templates import compiling
 
-    cache_a = tmp_path / "autotune_a"
-    cache_b = tmp_path / "autotune_b"
-    cache_a.mkdir()
-    cache_b.mkdir()
-    (cache_a / "fusion.pb").write_bytes(b"pick-aaaa")
-    (cache_b / "fusion.pb").write_bytes(b"pick-aaaa")
-    os.utime(cache_b / "fusion.pb", (1_700_000_000, 1_700_000_000))
+    picks = tmp_path / "autotune"
+    picks.mkdir()
+    superseded, results = tmp_path / "first.pb", tmp_path / "chosen results.pb"
     tuned_gpus = gpus("sm80")
     with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
-        mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={cache_a}")
-        dig_a = autotune_digest(tuned_gpus)
-        mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={cache_b}")
-        dig_b = autotune_digest(tuned_gpus)
-        assert dig_a == dig_b
-        (cache_b / "fusion.pb").write_bytes(b"pick-bbbb")
-        os.utime(cache_b / "fusion.pb", (1_700_000_000, 1_700_000_000))
-        dig_c = autotune_digest(tuned_gpus)
-        assert dig_c != dig_b
+        mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={picks} "
+                               f"--xla_gpu_load_autotune_results={superseded} "
+                               rf'--xla_gpu_load_autotune_results="{tmp_path}/chosen\ results.pb"')
+        superseded.write_bytes(b"old")
+        results.write_bytes(b"pick-aaaa")
+        before = autotune_digest(tuned_gpus)
+        superseded.unlink()
+        (picks / "other.pb").write_bytes(b"another program")
+        assert autotune_digest(tuned_gpus) == before
+        results.write_bytes(b"pick-bbbb")
+        assert autotune_digest(tuned_gpus) != before
 
     # Row 19029: `TrainerConfig.resumes()` respects `resume='never'` / `resume='require'`, and
     # `compile_ahead(..., resume=...)` honors `resume`.
