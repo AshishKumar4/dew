@@ -276,8 +276,7 @@ def test_a_trace_held_around_a_scanned_run_holds_where_its_caller_takes_it():
     from dew.nn import sharding
 
     path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
-    with _facts.recording() as reads:
-        with sharding.scanned_run(("layers_4_6",), 4, 1):
-            assert sharding.within_scanned_run()
-            assert sharding.stored_path(path)[1].key == "layers_4"
+    with _facts.recording() as reads, sharding.scanned_run(("layers_4_6",), 4, 1):
+        assert sharding.within_scanned_run()
+        assert sharding.stored_path(path)[1].key == "layers_4"
     assert _facts.still(reads), dict(reads)
