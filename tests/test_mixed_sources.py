@@ -510,7 +510,7 @@ def test_reads_alike_ask_rimes_planner_of_their_launch_once():
             sources, at, kind="anchored", norm_eps=1e-6, scaled=True, stream=stream, **operands))(values)
         return len(traces)
 
-    with scoped(contextvars.ContextVar("read"), True), rime_routes("sm90"):
+    with scoped(contextvars.ContextVar("read"), value=True), rime_routes("sm90"):
         jax.monitoring.register_event_listener(heard)
         try:
             assert [trace(stream) for stream in (False, False, True, True)] == [1, 0, 1, 0]
