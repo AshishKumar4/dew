@@ -34,7 +34,7 @@ import uuid
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -395,11 +395,9 @@ class DeviceTime:
         """Time one call, leaving CUPTI to an active capture or another subscriber."""
         with _cupti.measurement(self._held_error, self._finalize):
             _, timings = self._cupti.measure(fn, aggregate=False)(*args)
-        # The profiler's aggregate is a scalar. One unaggregated iteration returns the kernel list.
-        read = cast(Sequence[tuple[str, float]] | None, timings)
-        if not read:
-            raise NoKernels(f"{fn} launched no kernel CUPTI timed, so it has no device time")
-        return tuple(KernelTime(name, milliseconds) for name, milliseconds in read)
+        if not isinstance(timings, Sequence) or not timings:
+            raise NoKernels(f"CUPTI returned no per-kernel times for {fn}, so it has no device time")
+        return tuple(KernelTime(name, milliseconds) for name, milliseconds in timings)
 
 
 class CaptureHeld(CuptiHeld):
