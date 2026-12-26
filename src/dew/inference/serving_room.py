@@ -51,18 +51,17 @@ def pages_held(devices: Sequence[Device], opened: int, most: int, *, page: int, 
     and doubles to the `most` its rows could come to (`PagedRows.wanted`), `beside` bytes of other state
     landing with it: all of them where a device states no memory or the pool lies on none. A move onto a
     larger pool holds the one it leaves as well, so each of its sizes fits beside the one before, whose room
-    the steps' temporaries then take. Where what it opens at does not fit, it opens at two thirds of the
-    room, which leaves them half its size, and grows no more; a room of less than that for one page is
-    refused."""
+    the steps' temporaries then take. It opens at no more than two thirds of the room, which leaves them half
+    its size as a move does (row 20318); a room that has not that for one page is refused."""
     if not page or not stated([device_memory(device) for device in devices]):
         return most
     spare = least_spare(devices) - beside
     room = spare // page
-    if opened > room:
-        if room < 2:
+    if opened > (held := 2 * room // 3):
+        if not held:
             raise ValueError(f"a server's pool has no room for a page of {page} bytes and the steps over it: "
                              f"its devices have {spare} bytes beside the weights and the rest of its state")
-        return 2 * room // 3
+        return held
     while (grown := min(2 * opened, most, room - opened)) > opened:
         opened = grown
     return opened
