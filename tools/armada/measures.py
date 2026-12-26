@@ -61,18 +61,19 @@ def largest(keys: Iterable[str], read: Callable[[str], dict | None],
             measures: Callable[[str], Hashable | None]) -> dict:
     """Of the records at `keys` (`read`: one's record, None where there is none), for each thing a record
     `measures` (None: nothing asked for), the most those whose runs measured it held (`measured`), as one
-    record `gpu_needs` reads: the largest peak, the most children that took its fraction, and the largest
-    pools its children named, each of whichever run, so its process is given no less than any run's and holds
-    no less with its children (one record chosen by what it held gave a process the 6 GiB of a run with a
-    child over the 11 GiB of a run without). A thing no such record measures is absent."""
+    record `gpu_needs` reads: the largest peak, the largest arena, the most children that took its
+    fraction, and the largest pools its children named, each of whichever run, so its process is given no
+    less than any run's and holds no less with its children (one record chosen by what it held gave a
+    process the 6 GiB of a run with a child over the 11 GiB of a run without). A thing no such record
+    measures is absent."""
     asked = [(key, of) for key in keys if (of := measures(key)) is not None]
     most: dict = {}
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
         for (_, of), found in zip(asked, pool.map(read, [key for key, _ in asked]), strict=True):
             if measured(found):
-                held = most.setdefault(of, {"depends": [], "peak": 0, "shares": 0, "pools": 0})
-                for each in ("peak", "shares", "pools"):
-                    held[each] = max(held[each], found.get(each, 0))
+                held = most.setdefault(of, {"depends": [], "peak": 0, "arena": 0, "shares": 0, "pools": 0})
+                for each in ("peak", "arena", "shares", "pools"):
+                    held[each] = max(held[each], found.get(each) or 0)
     return most
 
 
