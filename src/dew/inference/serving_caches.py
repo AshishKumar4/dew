@@ -87,8 +87,7 @@ class PagedKV:
     where the devices have no room for so many beside the weights, two thirds of what they have as the server
     opens (`dew.inference.serving_room.pages_held`). A server holds its pool whole for as long as it lives; a
     row whose draws reach a page it has none left of preempts the one seated last. Name them where something
-    else is to use the devices beside the server, such as a trainer's steps, or its host's memory, such as
-    other processes that each serve alone there, which no server sees."""
+    else is to use the devices beside the server, such as a trainer's steps."""
     layout: KVCache | None = None
     """The pool's layout (`dew.nn.kv_cache.KVCache`) as it states it in place of the model's: its format
     (`quantized`, None unquantized), its offload, its page size (None, `PAGE_SIZE`) and its pool; None, the

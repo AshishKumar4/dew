@@ -1796,16 +1796,6 @@ class WorksBySlot(Protocol):
 
 
 @runtime_checkable
-class LaneStates(Protocol):
-    """A decoder whose layers hand a row's own state from one lane of a prompt to the next in a mixed call
-    (`dew.nn.lanes`): `lane_states` names the cache leaves that hold such a state
-    (`MixerBase.lane_states`) over its parameters, arrays or their shapes, whose dtype it computes in where
-    it states none (`computes_in`); none where some layer takes each piece as a row's own."""
-
-    def lane_states(self, params: Mapping) -> frozenset[str]: ...
-
-
-@runtime_checkable
 class BlockDenoiser(Protocol):
     """A diffusion language model that generates a canvas at a time, as
     DiffusionGemma does. `init_cache` allocates `batch_size` rows of a
