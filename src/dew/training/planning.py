@@ -36,7 +36,7 @@ from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options
 from dew.nn.kernels.templates import assembled, compiling, refusals
-from dew.nn.protocols import COPIES_SCOPE, Looped
+from dew.nn.protocols import Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
@@ -58,7 +58,7 @@ from dew.training.candidate import (
 )
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.ladder import Ladder, Rung, Tiled, predicted_short, priced
+from dew.training.ladder import Ladder, Rung, Tiled, predicted_short, priced, released
 from dew.training.live_buffers import STATED_ROWS
 from dew.training.memory import (
     LIMIT_EXIT,
@@ -2003,26 +2003,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         return None
 
     def copies_short(self, rung: str) -> bool:
-        """Would every measured split of this rung still miss after releasing its narrow copies?
-        Dropped, they free the casts its update makes them by (`COPIES_SCOPE`) alone: their resident bank
-        goes, and the step reads each master through a cast of its own in their place (`NARROW_READ`), which
-        XLA hoists out of the layers' loop and holds whole, the bank's bytes again among the temporaries."""
-        seen = False
-        for probe in self.probes:
-            if probe.rung_key != rung:
-                continue
-            live = self.live.get((rung, probe.split))
-            if live is None or probe.headroom is None or probe.fits:
-                return False
-            if sum(size for size, op, _, _ in live.made if COPIES_SCOPE in op) >= -probe.headroom:
-                return False
-            seen = True
-        return seen
+        """Whether every measured split of this rung misses still, its narrow copies released (`released`)."""
+        found = released(self.probes, self.live, rung)
+        return bool(found) and all(freed < short for freed, short in found)
 
     def without_copies(self, start: Rung, named: list[str], ask: Callable[[Rung, str], int | None],
                        parted: Parted) -> tuple[int | None, bool]:
-        """Try the copy-only release once. Its measured benefit decides whether later rungs keep copies."""
-        dropped = dataclasses.replace(start, narrow=False)
+        """Try the copy-only release once. Its measured benefit decides whether later rungs keep copies. One
+        freeing none of the start's measured peaks on any process (`released`) is that miss again: unasked."""
+        dropped, found = dataclasses.replace(start, narrow=False), released(self.probes, self.live, named[0])
+        if dropped not in self.asked and all(self.gather(bool(found) and not any(each for each, _ in found))):
+            _log.warning("the step's narrow copies free nothing at its peak: it keeps them and climbs on")
+            return None, True
         split = None if dropped in self.asked else ask(
             dropped, "the step does not fit the devices with its narrow copies; compiling it again without "
             "them (%s)")
@@ -2374,24 +2366,27 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`Jump.closest`): where each priced every place the ladder holds at the start's options, the one no
         compile asked priced nearest clearing it on the process that reads it least, asked once, a miss of
         it refusing (one compile measures what a refusal on the price alone would assume, a jump's miss
-        before it among the misses priced). None, the jump's record saying why, where a process priced some
-        place none (a remat no statement names, a tile no product prices): the climb asks on by its misses
-        (row 19633). A place at other options no schedule prices (`kept_at`): the closest's own at them is
-        asked after it (`Jump.defaults`)."""
-        margins = self.gather(sorted([at, index, frees - short]
+        before it among the misses priced; none priced to free nothing on every process, the start's miss
+        measuring it). None, the jump's record saying why, where a process priced some place none (a remat no
+        statement names, a tile no product prices): the climb asks on by its misses (row 19633). A place at
+        other options no schedule prices (`kept_at`): the closest's own at them is asked after it
+        (`Jump.defaults`)."""
+        margins = self.gather(sorted([at, index, frees - short, frees]
                                      for (at, index), (frees, _, short) in nearest.items()))
         priced_by_each = set.intersection(*({at for at, *_ in each} for each in margins))
         unpriced = sorted(at for at in set(range(len(places))) - priced_by_each
                           if places[at].options == start.options)
-        pairs = set.intersection(*({(at, index) for at, index, _ in each} for each in margins))
+        freeing = set().union(*({(at, index) for at, index, _, freed in each if freed > 0}
+                                for each in margins))
+        pairs = freeing.intersection(*({(at, index) for at, index, *_ in each} for each in margins))
         if unpriced or not pairs:
             why = ("a place some process's schedule prices none of" if unpriced
-                   else "no place and split every process prices")
+                   else "no place and split every process prices freeing any of its peak")
             self.jump = {"jumped": False, "why": why,
                          "unpriced": [self.stated_place(places[at]) for at in unpriced], **missed}
             _log.warning("the start's schedule prices no place for its next compile: %s", why)
             return None
-        least = {pair: min(margin for each in margins for *at, margin in each if tuple(at) == pair)
+        least = {pair: min(margin for each in margins for *at, margin, _ in each if tuple(at) == pair)
                  for pair in pairs}
         # Of places priced alike, the start's copies kept first, as `jumped` orders the places that fit: their
         # release frees no more than their casts' buffers (`priced`), the bank held again by the reads in
@@ -2446,7 +2441,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         held: dict[str, int] = {}
         for size, _, names, _ in () if live is None else live.made:
             held[",".join(names) or "-"] = held.get(",".join(names) or "-", 0) + size
-        _log.warning("the place priced to free %d of the %d bytes the start missed by missed by %d: XLA "
+        _log.warning("the place priced to free %d of the %d bytes the start missed by fell short by %d: XLA "
                      "scheduled its peak otherwise, which holds by name %s", predicted, short, missed,
                      json.dumps(dict(sorted(held.items(), key=lambda named: -named[1])[:8])))
 

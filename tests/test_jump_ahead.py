@@ -98,6 +98,33 @@ def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_cle
     assert plan["narrow"] and plan["head_tile"] is not None, plan["probes"]
 
 
+def test_a_stated_start_its_copies_release_frees_nothing_of_compiles_no_copy_free_twin(tmp_path, monkeypatch):
+    """A bf16 decoder over fp32 parameters recomputing everything at one microbatch, both stated (a decision
+    run's), a little short with its compute copies: its update's casts are none of its peak, so releasing the
+    copies frees nothing there, its casts holding the bank again (`released`), and no compile asks the
+    copy-free twin, as the nearest place or as the climb's release; the start's miss measured it (a cold 4B
+    decision run on an H100 compiled the twin and the twin at XLA's defaults, each 0.72 GiB short to the
+    start's 0.70, before it kept its optimizer state in the host's memory)."""
+    from dew.training.planning import PlanRefused
+
+    def stated(limit: int) -> Trainer:
+        model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
+                        max_seq_len=SEQ, dtype="bfloat16")
+        trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                          mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1, remat="full")
+        trainer.objective.tile_head()
+        return trainer
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    whole = need_ahead(stated(ROOMY), TEXT)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
+    try:
+        asked = [(probe["fits"], probe["narrow"]) for probe in planned(stated(whole - 2**22), TEXT)["probes"]]
+    except PlanRefused as refused:
+        asked = [(probe.fits, probe.rung["narrow"]) for probe in refused.probes]
+    assert asked[0] == (False, True) and all(narrow for _, narrow in asked), asked
+
+
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
     """A start whose schedule reads its jump's place as fitting first at two microbatches or more, which fits
     there, compiles no coarser split of that place past its fit that the jump's pricing read short (a 4B
