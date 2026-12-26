@@ -1404,23 +1404,33 @@ def test_a_dense_layer_named_on_rimes_gemms_plans_its_product_on_abstract_operan
 @COMPILES_ON_CPU
 @NATIVE_RIME
 def test_a_kernel_gradient_stored_through_an_epilogue_never_runs_rimes_without_it():
-    """A kernel gradient stored through an entrywise epilogue (`gemm.gemm_t`'s `epilogue`, a narrowed read's
-    widened master: its sums rounded to bf16 in the launch, stored fp32), named on Rime's GEMMs (a B300
-    compile-only): Rime's kernel gradient runs no epilogue, so the ordinary product takes it, no
-    `rime.grouped_tgmm` in the step, and its value is the epilogue's of the product."""
+    """A kernel gradient stored through a translatable entrywise epilogue (`gemm.gemm_t`'s `epilogue`, its
+    sums rounded to bf16 in the launch, stored fp32) runs inside `rime.grouped_tgmm` with its hook, while an
+    untranslatable whole-matrix epilogue is refused cleanly and never runs `rime.grouped_tgmm` without it."""
     from dew.nn.kernels import gemm, generation
 
     def gradient(x, cotangent):
         return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
                            epilogue=lambda sums: sums.astype(jnp.bfloat16))
 
+    def untranslatable_gradient(x, cotangent):
+        return gemm.gemm_t(x, cotangent, None, out_dtype=jnp.float32,
+                           epilogue=lambda sums: sums - jnp.mean(sums))
+
     specs = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((384, 768), jnp.bfloat16))
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
           generation.chosen(grouped_matmul="rime"), generation.routes() as routes):
         lowered = jax.jit(gradient).lower(*specs)
-    assert not [call.name for call in kernel_calls(lowered) if call.kind == "rime"]
+    assert "grouped_tgmm" in {call.name.split("__")[0] for call in kernel_calls(lowered) if call.kind == "rime"}
     products = [route for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
-    assert products and all(route.kernel != "rime" for route in products), products
+    assert products and any(route.kernel == "rime" for route in products), products
+
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
+          generation.chosen(grouped_matmul="rime"), generation.routes() as blocked_routes):
+        blocked = jax.jit(untranslatable_gradient).lower(*specs)
+    assert not [call.name for call in kernel_calls(blocked) if call.kind == "rime"]
+    blocked_products = [route for route in blocked_routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert blocked_products and all(route.kernel != "rime" for route in blocked_products), blocked_products
 
     rng = np.random.default_rng(19818)
     x, cotangent = (jnp.asarray(rng.standard_normal(spec.shape) / 8, jnp.bfloat16) for spec in specs)
@@ -1807,4 +1817,51 @@ def test_batched_gemm_uses_rime_native_batched_and_folds_column_bias_sides():
     np.testing.assert_array_equal(got_plain, ref_plain.astype(jnp.bfloat16))
     np.testing.assert_array_equal(got_shared, ref_shared.astype(jnp.bfloat16))
     np.testing.assert_array_equal(got_mapped, ref_mapped.astype(jnp.bfloat16))
+
+
+@NATIVE_RIME
+def test_dense_scaled_projections_use_dense_gemm_native_nvfp4_scales_and_tiled_step_scales():
+    """Dense single-group MXFP8/NVFP4 projections dispatch to `rime.gemm` (passing NVFP4 tensor scales
+    natively without hook broadcasts in fast mode), and blockwise FP8 passes 128-column tiled step scales
+    without 128x repetition."""
+    from dew.nn.kernels import gemm, generation, projections
+
+    rng = np.random.default_rng(20391)
+    x = jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((256, 256)) / 8, jnp.bfloat16)
+    blocks = jnp.asarray([1], jnp.int32)
+
+    with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0])):
+        mx_lowered = jax.jit(lambda a, b: projections.mxfp8_projection(a, b, blocks, out_dtype=jnp.bfloat16)).lower(x, w)
+        nv_lowered = jax.jit(lambda a, b: projections.nvfp4_projection(a, b, blocks, out_dtype=jnp.bfloat16)).lower(x, w)
+    mx_rime = {call.name.split("__")[0] for call in kernel_calls(mx_lowered) if call.kind == "rime"}
+    nv_calls = [call for call in kernel_calls(nv_lowered) if call.kind == "rime" and call.name.split("__")[0] == "gemm"]
+    nv_rime = {call.name.split("__")[0] for call in kernel_calls(nv_lowered) if call.kind == "rime"}
+    assert "gemm" in mx_rime and "grouped_gmm" not in mx_rime, mx_rime
+    assert nv_calls and "grouped_gmm" not in nv_rime, nv_rime
+    nv_in_shapes = [shape for shape, _ in nv_calls[0].signature[0]]
+    assert nv_in_shapes.count((1,)) == 2 and (128,) not in nv_in_shapes, nv_calls[0].signature
+
+    lhs_fp8 = jnp.asarray(rng.standard_normal((128, 256)) / 4, jnp.float8_e4m3fn)
+    w_fp8 = jnp.asarray(rng.standard_normal((1, 256, 256)) / 4, jnp.float8_e4m3fn)
+    sizes = jnp.asarray([128], jnp.int32)
+    row_s = jnp.ones((2, 128), jnp.float32) * 0.5
+    col_s = jnp.ones((1, 2, 2), jnp.float32) * 0.25
+    with (generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0])):
+        bw_lowered = jax.jit(
+            lambda a, b, rs, cs: gemm.blockwise_fp8_product(a, b, sizes, rs, cs, out_dtype=jnp.bfloat16)
+        ).lower(lhs_fp8, w_fp8, row_s, col_s)
+    bw_calls = [call for call in kernel_calls(bw_lowered) if call.kind == "rime" and call.name.split("__")[0] == "grouped_gmm"]
+    assert bw_calls, kernel_calls(bw_lowered)
+    assert any(shape == (1, 2, 2) for shape, _ in bw_calls[0].signature[0]), bw_calls[0].signature
+
+    # Verify decomp/XLA numerical agreement for native NVFP4 tensor scales and tiled step scales.
+    nv_got = projections.nvfp4_projection(x, w, blocks, out_dtype=jnp.bfloat16)
+    with generation.chosen(nvfp4_block="xla"):
+        nv_ref = projections.nvfp4_projection(x, w, blocks, out_dtype=jnp.bfloat16)
+    np.testing.assert_array_equal(nv_got, nv_ref)
+    bw_got = gemm.blockwise_fp8_product(lhs_fp8, w_fp8, sizes, row_s, col_s, out_dtype=jnp.bfloat16)
+    bw_rep = gemm.blockwise_fp8_product(lhs_fp8, w_fp8, sizes, row_s, jnp.repeat(col_s, 128, axis=-1),
+                                        out_dtype=jnp.bfloat16)
+    np.testing.assert_array_equal(bw_got, bw_rep)
 

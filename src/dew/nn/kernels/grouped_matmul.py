@@ -197,6 +197,8 @@ def _rime_unfit(case: GroupedCase) -> str | None:
     if gradient:
         if len(args) > 5 and args[5]:
             return "a kernel gradient of cotangents side by side"
+        if hooks.epilogue is None and len(args) > 6 and args[6]:
+            return "epilogue operands without an epilogue hook"
         return None
     optional = args[5:]
     banked = len(optional) > 1 and optional[1] is not None
@@ -220,8 +222,11 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
     if options['hooks'].epilogue is None and not two_part:
         return None
     if case.kind.made is Made.KERNEL_GRADIENT:
-        # The pinned Rime runs programs in `rime.gemm` and `rime.grouped_gmm` alone (row 20075).
-        raise rime_hooks.Untranslatable("a kernel gradient's epilogue")
+        if len(options['hooks'].out_dtypes) > 1:
+            raise rime_hooks.Untranslatable("a kernel gradient's multi-output epilogue")
+        _, depth, width = case.extents
+        return epilogue_program(options['hooks'], _epilogue_operands(case), options['out_dtype'],
+                                (depth, width))
     if case.paired and not two_part:
         raise rime_hooks.Untranslatable("an epilogue of several products' accumulators")
     rows, _, width = case.extents
@@ -234,9 +239,11 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
 
 
 def _epilogue_operands(case: GroupedCase) -> tuple:
-    """`case`'s epilogue side operands as its product's call states them, after its prologue's (`gmm_call`'s
-    fifth argument)."""
+    """`case`'s epilogue side operands as its product's call states them (`gmm_call`'s fifth argument,
+    `tgmm_call`'s seventh)."""
     args, _ = case.stated
+    if case.kind.made is Made.KERNEL_GRADIENT:
+        return tuple(args[6]) if len(args) > 6 else ()
     return tuple(args[4])
 
 
@@ -408,17 +415,18 @@ def _rime_launch(case: GroupedCase, plan: Callable, sm: str) -> tuple[Callable, 
         # (`gemm_xla.gathered`, as XLA's program gathers them), and the launch takes both as they lie.
         rows, steps = jax.eval_shape(gemm_xla.gathered, (tokens, other), tables)
         # A bf16 or f16 gradient whose FP32 sums Rime's plan splits into parts takes them as FP32, which Rime
-        # adds up alone, and rounds them once after (`tgmm_parts`).
-        narrow = jnp.dtype(out_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+        # adds up alone, and rounds them once after (`tgmm_parts`). An epilogue program runs on whole sums
+        # (`splits=1`), so it stores `out_dtype` directly.
+        narrow = hook is None and jnp.dtype(out_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
         summed = narrow and _rime_composites.tgmm_parts(sm, rows, steps, args[2].shape[0],
                                                        gather_mode='none') > 1
 
-        def gradient(tokens, cotangent, sizes, tables):
-            made = plan(*gemm_xla.gathered((tokens, cotangent), tables), group_offsets(sizes),
-                        output_dtype=jnp.float32 if summed else out_dtype, whole=case.kind.dense)
+        def gradient(tokens, cotangent, sizes, tables, ep_sides):
+            made = plan(*gemm_xla.gathered((tokens, cotangent), tables), group_offsets(sizes), *ep_sides,
+                        output_dtype=jnp.float32 if summed else out_dtype, hook=hook, whole=case.kind.dense)
             return as_stated(made.astype(out_dtype))
 
-        return gradient, (tokens, other, args[2], tables)
+        return gradient, (tokens, other, args[2], tables, sides)
     first, gather, scatter = (*args[6:9], None, None, None)[:3]
     b_layout = 'nk' if options['trans_rhs'] else 'kn'
 

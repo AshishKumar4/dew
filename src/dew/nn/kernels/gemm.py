@@ -1364,9 +1364,10 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
         def launch(lhs, kernel, sizes, row_scales, column_scales, *sides):
             from dew._rime import composites as rime
 
-            # Rime reads a scale a column (`[groups, depth / 128, width]`): a weight block's, each of its
-            # columns.
-            columns = column_scales if per == 1 else jnp.repeat(column_scales, per, axis=-1)
+            # Rime reads 128×128 weight block scales directly (`input_tiled_scales = true`) when the last
+            # axis holds `ceil(N / 128) != N`; only repeat for non-128 block widths or single-column N.
+            columns = (column_scales if per == 1 or (per == 128 and kernel.shape[1] > 1)
+                       else jnp.repeat(column_scales, per, axis=-1))
             made = rime.grouped_gmm(lhs, kernel, group_offsets(sizes), row_scales.astype(jnp.float32),
                                     columns.astype(jnp.float32), *read(sides), scale_mode='step_scales_1x128',
                                     output_dtype=_scaled_stored(program, epilogue, dtypes), hook=program)
@@ -1500,50 +1501,60 @@ def gradient_plan(lhs, rhs, group_blocks, op, out_dtype, epilogue: Hook = NO_HOO
                   banks: int = 1) -> ScaledPlan:
     """Select and bind a gradient from the same code and scale layouts, hook and side operands: Rime's
     block-scaled kernel gradient (`rime.grouped_tgmm`, its operands transposed, their blocks along the rows
-    it contracts) where `op` names Rime, its epilogue on its fp32 sums in XLA (a kernel gradient's launch
-    takes no program); else the decoded operands' `gemm_t`. `banks` matrices side by side, each its own
-    output."""
+    it contracts) where `op` names Rime, its epilogue in the launch where Rime's element programs say it,
+    else on its fp32 sums in XLA; else the decoded operands' `gemm_t`. `banks` matrices side by side, each
+    its own output."""
     sides, axes = hook_sides.gradient_sides(epilogue.sides)
     stored = jnp.dtype(out_dtype)
-    summed_dtype = stored if epilogue.fn is None else jnp.dtype(jnp.float32)
     mode = _scale_mode(lhs.codes)
+    shape = (lhs.codes.shape[0], rhs.codes.shape[0])
+    program, read, untranslated = (
+        (*NO_PROGRAM, None) if epilogue.fn is None
+        else _scaled_program(epilogue.fn, _abstract(*sides), axes, (stored,), None, shape)
+    )
 
-    def finished(summed, values):
-        out = (summed if epilogue.fn is None else hook_sides.gradient_epilogue(
+    def finished(summed, values, in_kernel: bool):
+        out = (summed if epilogue.fn is None or in_kernel else hook_sides.gradient_epilogue(
             epilogue.fn, summed, values, axes).astype(stored))
         return out if banks == 1 else tuple(jnp.split(out, banks, axis=-1))
 
-    def launched(lhs, rhs):
+    def launched(lhs, rhs, prog, read_sides):
+        summed_dtype = stored if prog is not None or epilogue.fn is None else jnp.dtype(jnp.float32)
+
         def launch(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             from dew._rime import composites as rime
 
             summed = rime.grouped_tgmm(lhs_codes, rhs_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                                       *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), scale_mode=mode,
-                                       output_dtype=summed_dtype)
-            return finished(summed, values)
+                                       *_laid_alike(lhs, lhs_scales, rhs, rhs_scales), *read_sides(values),
+                                       scale_mode=mode, output_dtype=summed_dtype, hook=prog)
+            return finished(summed, values, prog is not None)
 
         return launch
 
     def portable(lhs, rhs):
+        summed_dtype = stored if epilogue.fn is None else jnp.dtype(jnp.float32)
+
         def decoded_product(lhs_codes, lhs_scales, rhs_codes, rhs_scales, group_blocks, *values):
             pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
             rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                              for each, codes, scales in pairs)
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values)
+            return finished(gemm_t(rows, columns, sizes, out_dtype=summed_dtype), values, False)
 
         # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
         return marked(Protected(), decoded_product)
 
     abstract = (*_abstract(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks), *_abstract(*sides))
-    # A kernel gradient's launch takes no program (row 20075): its epilogue XLA's on its fp32 sums.
-    untranslated = None if epilogue.fn is None else "a kernel gradient's epilogue"
-    case = ScaledCase(_rime_declined(launched(lhs, rhs), *abstract), untranslated)
+    summed_refusal = None if program is None else _rime_declined(launched(lhs, rhs, *NO_PROGRAM), *abstract)
+    case = ScaledCase(_rime_declined(launched(lhs, rhs, program, read), *abstract), untranslated,
+                      summed_refusal)
     route = selection.decided(op, case)
+    ran = _summed_on(route, program, read)
 
     def run(lhs, rhs, group_blocks, *values):
         operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks, *values)
-        return _scaled_run(generation.published(route), launched(lhs, rhs), portable(lhs, rhs), *operands)
+        return _scaled_run(generation.published(route), launched(lhs, rhs, *ran), portable(lhs, rhs),
+                           *operands)
 
     return ScaledPlan(route, (lhs, rhs, group_blocks, *sides), run)
 
@@ -1586,12 +1597,17 @@ class ScaledPlan(NamedTuple):
 
 def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.Op = MXFP8,
                 epilogue: Hook | None = None, scalars: tuple = (), forms: tuple | None = None,
-                gather=None, decoded=None, weight_factors: Side | None = None) -> ScaledPlan:
-    """Bind concrete or abstract (`Laid`) codes and scales: Rime's block-scaled grouped GEMM where its
-    selector names Rime, its rows gathered by `gather`'s table (codes and scales alike), its epilogue in its
-    launch where Rime's programs say it (`_scaled_program`), else on its fp32 sums in XLA; else the decoded
-    operands' product in XLA. A joined NVFP4 bank supplies its members' individual tensor scales as a
-    column side. The selected route is published only when used."""
+                gather=None, decoded=None, weight_factors: Side | None = None,
+                dense: bool = False) -> ScaledPlan:
+    """Bind concrete or abstract (`Laid`) codes and scales: Rime's block-scaled dense (`rime.gemm`) or
+    grouped (`rime.grouped_gmm`) GEMM where its selector names Rime, its rows gathered by `gather`'s table
+    (codes and scales alike), plain NVFP4 tensor scales passed natively (`has_a_tensor_scale` /
+    `has_b_tensor_scale`) in fast mode, its epilogue in its launch where Rime's programs say it
+    (`_scaled_program`), else on its fp32 sums in XLA; else the decoded operands' product in XLA. A joined
+    NVFP4 bank supplies its members' individual tensor scales as a column side. The selected route is
+    published only when used."""
+    from jax.core import Tracer
+
     tables = () if gather is None else (gather_rows(gather),)
     dtypes = tuple(map(jnp.dtype, dtypes))
     tensor_scaled = block_format(lhs.codes.dtype) == NVFP4_BLOCKS
@@ -1599,7 +1615,16 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     if decoded is None:
         decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
     rows = tables[0].shape if tables else lhs.codes.shape[:1]
-    if tensor_scaled:
+    out_forms = quantized.forms_of(forms, dtypes) or None
+    static_whole = (not isinstance(group_blocks, (Tracer, jax.ShapeDtypeStruct))
+                    and group_blocks.shape == (1,) and int(group_blocks[0]) * SCALE_DEPTH == rows[0])
+    use_dense = not tables and matrices.codes.shape[0] == 1 and (dense or static_whole)
+    native_scales = (tensor_scaled and epilogue is None and not scalars and out_forms is None
+                     and len(dtypes) == 1 and weight_factors is None
+                     and generation.numerics().forms != "accurate")
+    if native_scales:
+        finish, tiles, sides, axes = None, (), (), ()
+    elif tensor_scaled:
         row = Side(jax.ShapeDtypeStruct(rows, jnp.float32), ("rows",))
         factors = (row, weight_factors or row, *(row for _ in scalars))
         scale_axes = tuple(hook_sides.LAUNCH_AXES['epilogue'].index(side.axes[0]) for side in factors)
@@ -1611,30 +1636,43 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
         finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
         sides = tiles
         axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    out_forms = quantized.forms_of(forms, dtypes) or None
     shape = (rows[0], matrices.codes.shape[-2])
     program, read, untranslated = _scaled_program(finish, _abstract(*sides), axes, dtypes, out_forms, shape)
     mode = _scale_mode(lhs.codes)
+    ep_scale_count = 2 if native_scales else 0
 
     def launched(lhs, matrices, program, read):
         def launch(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
             from dew._rime import composites as rime
 
-            gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
-            made = rime.grouped_gmm(
-                lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
-                *_laid_alike(lhs, lhs_scales, matrices, mat_scales), *gather_arg, *read(side_args),
-                scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none',
-                output_dtype=_scaled_stored(program, finish, dtypes), hook=program)
+            gather_arg = rest[:len(tables)]
+            ep_scale_args = rest[len(tables):len(tables) + ep_scale_count]
+            side_args = rest[len(tables) + ep_scale_count:]
+            lhs_sc, mat_sc = _laid_alike(lhs, lhs_scales, matrices, mat_scales)
+            if use_dense:
+                made = rime.gemm(
+                    lhs_codes, mat_codes[0], lhs_sc, mat_sc[0], *ep_scale_args, *read(side_args),
+                    scale_mode=mode, output_dtype=_scaled_stored(program, finish, dtypes),
+                    has_a_tensor_scale=native_scales, has_b_tensor_scale=native_scales, hook=program)
+            else:
+                made = rime.grouped_gmm(
+                    lhs_codes, mat_codes, group_offsets(group_blocks * SCALE_DEPTH),
+                    lhs_sc, mat_sc, *gather_arg, *ep_scale_args, *read(side_args),
+                    scale_mode=mode, gather_mode='gathered_rows' if gather_arg else 'none',
+                    output_dtype=_scaled_stored(program, finish, dtypes),
+                    has_a_tensor_scale=native_scales, has_b_tensor_scale=native_scales, hook=program)
             return _scaled_outputs(made, side_args, finish, program, dtypes, out_forms)
 
         return launch
 
     def portable(lhs, matrices):
         def decoded_product(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
+            from dew.nn import precision as nn_precision
             from dew.nn.kernels import launches
 
-            gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
+            gather_arg = rest[:len(tables)]
+            ep_scale_args = rest[len(tables):len(tables) + ep_scale_count]
+            side_args = rest[len(tables) + ep_scale_count:]
             sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
             lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
             mat_val = launches.tied(dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales),
@@ -1642,13 +1680,17 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
             values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
             summed = xla_products.xla_ragged_dot(values, mat_val, sizes, precision=jax.lax.Precision.DEFAULT,
                                                  preferred_element_type=jnp.float32, transposed=True)
+            if native_scales:
+                a_ts, b_ts = ep_scale_args
+                summed = nn_precision.twice_scaled(summed, a_ts[0], b_ts[0])
             return _finished(summed, side_args, finish, dtypes, out_forms)
 
         # Protect the decoded dot so fusion cannot reroute it to the declined launch.
         return marked(Protected(), decoded_product)
 
+    ep_scale_abs = (jax.ShapeDtypeStruct((1,), jnp.float32),) * ep_scale_count
     abstract = _abstract(lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
-                         *sides)
+                         *ep_scale_abs, *sides)
     summed = None if program is None else _rime_declined(launched(lhs, matrices, *NO_PROGRAM), *abstract)
     case = ScaledCase(_rime_declined(launched(lhs, matrices, program, read), *abstract), untranslated, summed)
     route = selection.decided(op, case)
@@ -1656,19 +1698,25 @@ def scaled_plan(lhs, matrices, group_blocks, *, dtypes: tuple, mx_op: selection.
     ran = _summed_on(route, program, read)
 
     def run(lhs, matrices, group_blocks, *sides):
-        if tensor_scaled:
-            # A single scale is cheapest as a row vector. A joined matrix
-            # already holds the vector of its members' checked scales.
-            def row_scale(scale):
-                return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
+        if native_scales:
+            ep_scales = (bits.nvfp4_given_scale(lhs.scale).reshape(1),
+                         bits.nvfp4_given_scale(matrices.scale).reshape(1))
+        else:
+            ep_scales = ()
+            if tensor_scaled:
+                # A single scale is cheapest as a row vector. A joined matrix
+                # already holds the vector of its members' checked scales.
+                def row_scale(scale):
+                    return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
 
-            if weight_factors is None:
-                weight = row_scale(matrices.scale)
-            else:
-                weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
-                sides = sides[:-1]
-            sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
-        operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
+                if weight_factors is None:
+                    weight = row_scale(matrices.scale)
+                else:
+                    weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
+                    sides = sides[:-1]
+                sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
+        operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables,
+                    *ep_scales, *sides)
         return _scaled_run(generation.published(route), launched(lhs, matrices, *ran),
                            portable(lhs, matrices), *operands)
 

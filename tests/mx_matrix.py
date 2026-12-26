@@ -109,15 +109,11 @@ def _truth(format_: str, groups: int, epilogue: str):
 
 
 def _reference(case: tuple[str, ...]):
-    """A case's reference arm: MXFP8's the decoded operands' whole product through its epilogue at its output
-    dtype; NVFP4's its own XLA route's."""
+    """A case's reference arm: its own XLA route's decoded product through its epilogue at its output dtype."""
     combination = dict(zip(AXES["mxfp8"], case, strict=True))
     format_, groups, out_dtype = combination["format"], int(combination["groups"]), combination["out_dtype"]
     epilogue = combination["epilogue"]
-    if format_ != "mxfp8":
-        return _product(format_, groups, out_dtype, "xla", epilogue)
-    decoded = values_product(mx_values, 128 * _blocks(groups))
-    return lambda rows, matrices: epilogued(decoded(rows, matrices), epilogue, out_dtype)
+    return _product(format_, groups, out_dtype, "xla", epilogue)
 
 
 def values_product(values, sizes, wide=jnp.float32):
