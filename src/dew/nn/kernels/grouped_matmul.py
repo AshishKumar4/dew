@@ -225,8 +225,8 @@ def _rime_epilogue(case: GroupedCase) -> Program | None:
         if options['hooks'].out_dtypes and len(options['hooks'].out_dtypes) > 1:
             raise rime_hooks.Untranslatable("a kernel gradient's multi-output epilogue")
         _, depth, width = case.extents
-        return epilogue_program(options['hooks'], _epilogue_operands(case), options['out_dtype'],
-                                (depth, width))
+        hooks = dataclasses.replace(options['hooks'], group_tiles=True)
+        return epilogue_program(hooks, _epilogue_operands(case), options['out_dtype'], (depth, width))
     if case.paired and not two_part:
         raise rime_hooks.Untranslatable("an epilogue of several products' accumulators")
     rows, _, width = case.extents

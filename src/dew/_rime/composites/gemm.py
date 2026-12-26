@@ -154,13 +154,18 @@ def _prepare_gemm_inputs(
            jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None, jnp.dtype]:
     out_dt = (_dtype_from_tag(output_dtype) if output_dtype is not None
               else (jnp.dtype(jnp.float32) if a.dtype in (jnp.uint8, jnp.float4_e2m1fn) else a.dtype))
-    has_scales = scale_mode != "none"
+    weight_only = scale_mode in ("mxfp8_w", "weight_only_mxfp8", "nvfp4_w", "weight_only_nvfp4")
+    has_a_scales = scale_mode != "none" and not weight_only
+    has_b_scales = scale_mode != "none"
     (a_scales, b_scales, gather_idx, a_tscale, b_tscale, b_col_scales, out_tscale_buf,
      bias, residual, accum), _ = _take_optional(
-        operands, extra_start, has_scales, has_scales, gather_mode in ("rows", "gathered_rows"),
+        operands, extra_start, has_a_scales, has_b_scales, gather_mode in ("rows", "gathered_rows"),
         has_a_tensor_scale, has_b_tensor_scale, has_b_column_scales, has_out_tensor_scale_buf,
         _has_bias_epilogue(epilogue), _has_residual_epilogue(epilogue), accumulate)
-    if has_scales and a_scales is not None and b_scales is not None:
+    if weight_only and b_scales is not None:
+        b_mode = "nvfp4" if scale_mode in ("nvfp4_w", "weight_only_nvfp4") else "mxfp8"
+        b = _dequantize_gemm_operand(b, b_scales, b_mode)
+    elif has_a_scales and a_scales is not None and b_scales is not None:
         a = _dequantize_gemm_operand(a, a_scales, scale_mode)
         b = _dequantize_gemm_operand(b, b_scales, scale_mode)
     a_eff = a[gather_idx] if gather_idx is not None else a
@@ -515,18 +520,21 @@ def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
     has_scales = scale_mode != "none"
-    (a_scales, b_scales, gather_idx, accum), cursor = _take_optional(
-        operands, 3, has_scales, has_scales, gather_mode == "gathered_steps", accumulate)
+    gathers_a = gather_mode in ("gathered_rows", "gathered_both")
+    gathers_b = gather_mode in ("gathered_steps", "gathered_both")
+    (a_scales, b_scales, gather_a, gather_b, accum), cursor = _take_optional(
+        operands, 3, has_scales, has_scales, gathers_a, gathers_b, accumulate)
     if a_scales is not None and b_scales is not None:
         a = _kernel_gradient_operand(a, a_scales, scale_mode)
         b = _kernel_gradient_operand(b, b_scales, scale_mode)
-    b_eff = b[gather_idx] if gather_idx is not None else b
+    a_eff = a[gather_a] if gather_a is not None else a
+    b_eff = b[gather_b] if gather_b is not None else b
     groups = offsets.shape[0] - 1
-    group_ids, routed = _row_groups(offsets, a.shape[0])
-    # Weight gradient: dW[g, n, k] = sum_{m in g} A[m, n] * B_eff[m, k], no row outside every group read.
+    group_ids, routed = _row_groups(offsets, a_eff.shape[0])
+    # Weight gradient: dW[g, n, k] = sum_{m in g} A_eff[m, n] * B_eff[m, k], no row outside every group read.
     def group_grad(g: jax.Array) -> jax.Array:
         mask = ((group_ids == g) & routed).astype(jnp.float32)[:, None]
-        am = a.astype(jnp.float32) * mask
+        am = a_eff.astype(jnp.float32) * mask
         return lax.dot_general(am, b_eff.astype(jnp.float32), (((0,), (0,)), ((), ())))
 
     dw = jax.vmap(group_grad)(jnp.arange(groups, dtype=jnp.int32))

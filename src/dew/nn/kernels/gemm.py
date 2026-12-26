@@ -911,11 +911,32 @@ NVFP4_READ = RimeRead(NVFP4_PACKING, _nvfp4_read)
 block scales the read's one side."""
 
 
+def _decode_sized_grouped(count: int, matrices: int) -> bool:
+    """Whether a grouped packed call multiplies at most `NVFP4_DECODE_ROWS` rows per matrix on average."""
+    return count <= NVFP4_DECODE_ROWS * matrices
+
+
 def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                  dense: bool) -> jax.Array:
-    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): Rime's read of its words where
-    they lie (`rime_read` of `NVFP4_READ`), its rows `gather`'s where given, a stack's layer's from
-    `first`."""
+    """The NVFP4 product's launch at its operands (`nvfp4_product`'s order): decode-sized grouped calls use
+    Rime's weight-only W4A16 NVFP4 grouped GEMM (`scale_mode='nvfp4_w'`), divided by `bits.NVFP4_OWED` so
+    `nvfp4_product`'s deferred factor cancels identically; dense and large-batch calls read the packed words
+    through `NVFP4_READ`."""
+    count = rows.shape[0] if gather is None else gather.shape[0]
+    if not dense and _decode_sized_grouped(count, sizes.shape[0]) and (words.shape[-1] * 8) % 32 == 0:
+        from dew._rime import composites as rime
+
+        rows = rows.astype(jnp.bfloat16)
+        words, scales = (jax.lax.stop_gradient(as_groups(each)) for each in (words, scales))
+        codes = jax.lax.bitcast_convert_type(words, jnp.uint8).reshape(*words.shape[:-1], words.shape[-1] * 4)
+        scales = jax.lax.bitcast_convert_type(scales, jnp.uint8)
+        tables = () if gather is None else (gather.astype(jnp.int32),)
+        made = rime.grouped_gmm(rows, codes, group_offsets(sizes), scales, *tables,
+                                scale_mode="nvfp4_w", output_dtype=jnp.dtype(jnp.float32),
+                                gather_mode='gathered_rows' if tables else 'none',
+                                first=None if first is None else jnp.reshape(first, (1,)))
+        assert isinstance(made, jax.Array), "an unpaired product has one output"
+        return made * jnp.float32(1.0 / bits.NVFP4_OWED)
     return rime_read(rows, words, sizes, scales, read=NVFP4_READ, dense=dense, gather=gather, first=first)
 
 
@@ -941,9 +962,23 @@ block scales the read's one native `float8_e8m0fnu` side."""
 
 def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                 dense: bool) -> jax.Array:
-    """The MXFP8 product's launch at its operands (`_rime_packed`'s order): Rime's read of its codes where
-    they lie (`rime_read` of `MXFP8_READ`), its native `float8_e8m0fnu` scales the read's side, its rows
-    `gather`'s where given, a stack's layer's from `first`."""
+    """The MXFP8 product's launch at its operands (`_rime_packed`'s order): decode-sized grouped calls use
+    Rime's weight-only W8A16 MXFP8 grouped GEMM (`scale_mode='mxfp8_w'`); large-batch prefill and dense calls
+    read the codes through `MXFP8_READ`."""
+    count = rows.shape[0] if gather is None else gather.shape[0]
+    if not dense and _decode_sized_grouped(count, sizes.shape[0]) and codes.shape[-1] % 32 == 0:
+        from dew._rime import composites as rime
+
+        rows = rows.astype(jnp.bfloat16)
+        codes, scales = (jax.lax.stop_gradient(as_groups(each)) for each in (codes, scales))
+        scales = jax.lax.bitcast_convert_type(scales, jnp.uint8)
+        tables = () if gather is None else (gather.astype(jnp.int32),)
+        made = rime.grouped_gmm(rows, codes, group_offsets(sizes), scales, *tables,
+                                scale_mode="mxfp8_w", output_dtype=jnp.dtype(jnp.float32),
+                                gather_mode='gathered_rows' if tables else 'none',
+                                first=None if first is None else jnp.reshape(first, (1,)))
+        assert isinstance(made, jax.Array), "an unpaired product has one output"
+        return made
     return rime_read(rows, codes, sizes, scales, read=MXFP8_READ, dense=dense, gather=gather, first=first)
 
 
@@ -974,7 +1009,7 @@ class PackedCase:
         """Whether each of its matrices multiplies `NVFP4_DECODE_ROWS` rows or fewer on average: its packed
         bytes, read once, its time, where a matrix decoded whole once a call writes and reads it again in
         bfloat16 (a served step of 4096 routed rows over 128 experts is 32 a matrix, row 19912)."""
-        return self.rows <= NVFP4_DECODE_ROWS * self.matrices
+        return _decode_sized_grouped(self.rows, self.matrices)
 
 
 PACKED = selection.Kernel[PackedCase]('packed', (

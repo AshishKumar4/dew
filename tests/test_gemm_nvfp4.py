@@ -1103,3 +1103,30 @@ def test_an_amax_history_is_a_whole_number_of_steps(history):
     with pytest.raises(ValueError):
         LowPrecision(recipe="nvfp4", tensor_scaling="delayed", amax_history=history)
 
+
+def test_grouped_nvfp4_decode_routes_to_weight_only_nvfp4_on_sm103_and_sm90():
+    """Decode-sized grouped `_rime_packed` routes through Rime's weight-only `scale_mode='nvfp4_w'` launch
+    on Blackwell and Hopper, and its decomposition matches float64 truth."""
+    from reference_error import assert_rows_near
+
+    from dew._rime.composites import common
+
+    bank, values = nvfp4_bank(19, 4, 256, 32)
+    rows = _ints(23, 24, 256, dtype=jnp.bfloat16)
+    sizes = jnp.asarray([5, 0, 11, 8], jnp.int32)
+    gather = jnp.asarray([(i * 5 + 1) % 24 for i in range(24)], jnp.int32)
+    for sm in ("sm_103a", "sm_90a"):
+        with common.planned(sm) as verdicts:
+            jax.eval_shape(
+                lambda x, w, s, sz, g: gemm._rime_packed(x, w, s, sz, g, None, dense=False),
+                rows, bank.words, bank.scales, sizes, gather,
+            )
+        assert verdicts and all(name == "rime.grouped_gmm" and reason is None for name, reason in verdicts), (
+            sm, verdicts
+        )
+    got = jax.jit(lambda x, w, s, sz, g: gemm._rime_packed(x, w, s, sz, g, None, dense=False)
+                  * jnp.float32(bits.NVFP4_OWED))(rows, bank.words, bank.scales, sizes, gather)
+    want = grouped_truth(rows[gather], values / np.asarray(bank.scale, np.float64)[:, None, None],
+                         np.asarray(sizes))
+    assert_rows_near(np.asarray(got, np.float64), want, "nvfp4_w decode", scaled=1e-3)
+
