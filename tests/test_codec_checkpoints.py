@@ -515,7 +515,7 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     float32, exactly the values the source decodes to. An attention projection, and an expert under a scale
     that is no power of two, stay dense, as a load of shapes alone tells of the first."""
     from dew.interop.codecs import fp8_blocks
-    from dew.interop.hf_decoders import expert_slots, translate_config
+    from dew.interop.hf_decoders import DecoderBinding, expert_slots, family_entry, translate_config
     from dew.interop.quantized_loads import packed_banks, with_banks
     from dew.interop.streaming import WeightLayout
     from dew.interop.unread import Sliced, Unread
@@ -530,7 +530,7 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
     codec = fp8_blocks((1, 32), ue8m0=True)
     config = json.loads((CODECS.parent / "hf/qwen3-moe-tiny/config.json").read_text())
     record = translate_config(config)
-    slots = expert_slots(record, config["model_type"])
+    slots = expert_slots(DecoderBinding(family_entry(config["model_type"]), record))
     experts = tuple(f"model.layers.0.mlp.experts.{expert}.up_proj.weight" for expert in range(3))
     attention, path = "model.layers.3.self_attn.q_proj.weight", ("mlp", "experts", "up_proj", "kernel")
     exponents = {name: rng.integers(120, 134, (64, 3)).astype(np.uint8) for name in (*experts, attention)}
@@ -573,8 +573,11 @@ def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stor
             np.testing.assert_array_equal(rest[name], tensor)
     # Wrapper spellings still refer to one decoder projection. One dense
     # member leaves the mixed stack whole in both the headers and the load.
-    wrapper = {"model_type": "qwen3_5_moe", "tower": None, "projector": None}
-    wrapped_slots = expert_slots(record, config["model_type"], wrapper=wrapper)
+    from dew.interop.hf_decoders import translate_wrapper_config
+
+    wrapper = json.loads((CODECS.parent / "hf/qwen35-tiny-mm/config.json").read_text())
+    text = translate_wrapper_config(wrapper)
+    wrapped_slots = expert_slots({**text, "text": record, "text_model_type": config["model_type"]})
     def spelling(name):
         return ("model." if experts[0] in name else "") + "language_model." + name
 

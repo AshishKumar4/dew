@@ -1225,14 +1225,19 @@ def validate_source_aliases(names: Collection[str], read: Callable[[str], Compar
 type ExpertSlots = Callable[[str], tuple[tuple[str, ...], int] | None]
 
 
-def expert_slots(record: DecoderFields, model_type: str | DecoderFamily | None = None, *,
-                 wrapper: WrapperFields | None = None) -> ExpertSlots:
+def expert_slots(source: DecoderBinding | WrapperFields | None) -> ExpertSlots | None:
     """Resolve each stored expert matrix to its stacked kernel and index.
     Use the same family and local names as the decoder reader. Fused weights
     and wrapper components outside the language model have no such slot.
     """
-    family = _family_for_config(record) if model_type is None else family_entry(model_type)
-    route = None if wrapper is None else wrapper_route(wrapper)
+    if source is None:
+        return None
+    if isinstance(source, DecoderBinding):
+        record, family, route = source.record, source.family, None
+    else:
+        record = source["text"]
+        family = language_family(source) or _family_for_config(record)
+        route = wrapper_route(source)
 
     def member(name: str) -> tuple[tuple[str, ...], int] | None:
         if route is not None:

@@ -264,7 +264,7 @@ class WeightLayout:
                 # Slice the expert where the leaf lives. One stacked leaf
                 # answers for E source tensors, so copying it to the host
                 # per tensor would move the whole stack E times.
-                if not isinstance(node, (jax.Array, np.ndarray, _Slices)):
+                if not isinstance(node, (jax.Array, np.ndarray)) and not isinstance(node, _Slices):
                     node = np.asarray(node)  # A deferred transform may need its whole input.
                 if not node.shape or not 0 <= self.expert_index < node.shape[0]:
                     raise ValueError(

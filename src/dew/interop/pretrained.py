@@ -74,6 +74,7 @@ from dew.interop.routes import (
     TorchRoute,
     VerifiedRoute,
     WrapperRoute,
+    decoder_binding,
     lazy_route,
     media_wrapper,
     routed_source,
@@ -1326,7 +1327,8 @@ class _Options:
                 raise ValueError("packed_weights serves a quantized source's weights as their codes; "
                                  "this source states no quantization")
             def slots(held):
-                return _expert_slots(_binding(routed.config, routed.route, held, codec, headers=True))
+                binding = decoder_binding(routed.config, routed.route, held, codec, headers=True)
+                return decoders.expert_slots(binding)
 
             quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
 
@@ -2216,35 +2218,6 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
                               description.tokenizer_folder, **description.fields)
 
 
-def _binding(config: Mapping[str, object], route: SourceRoute, tensors: Mapping[str, unread.Stored],
-             codec: SourceQuantization | None, *, headers: bool = False
-             ) -> decoders.DecoderBinding | decoder_parts.WrapperFields | None:
-    """Resolve decoder names once, before choosing stored planes or comparing aliases.
-    A verified decoder assembles its family over the names seen after decoding.
-    """
-    match route:
-        case DecoderRoute(record=record):
-            family = decoders.family_entry(_records.text(config["model_type"], "model_type"))
-            return decoders.DecoderBinding(family, record)
-        case WrapperRoute(wrapper=wrapper):
-            return wrapper
-        case VerifiedRoute(verified=verified):
-            names = tensors.keys() if codec is None else codec.tensor_names(tensors)
-            family = verified.entry(config, names)
-            fields = verified.record(config, family) if headers else verified.translate(config, names, family)
-            return decoders.DecoderBinding(family, fields)
-        case _:
-            return None
-
-
-def _expert_slots(binding: decoders.DecoderBinding | decoder_parts.WrapperFields | None
-                  ) -> decoders.ExpertSlots | None:
-    if binding is None:
-        return None
-    if isinstance(binding, decoders.DecoderBinding):
-        return decoders.expert_slots(binding.record, binding.family)
-    return decoders.expert_slots(binding["text"], decoders.language_family(binding), wrapper=binding)
-
 
 class _Translated(NamedTuple):
     """A native source translated (`_translated`): its model bound, and what `save` needs to write a
@@ -2270,13 +2243,13 @@ def _translated(config: Mapping[str, object],
     given, param_dtype, reading = tensors, options.param_dtype, options
     # The source's quantization, resolved once for every reader of it below.
     codec = source_quantization(config)
-    binding = _binding(config, route, tensors, codec)
+    binding = decoder_binding(config, route, tensors, codec)
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         from dew.interop.quantized_weights import source_aliases
 
         packing, banks, compared = quantized_loads.packed_banks(
-            tensors, codec, slots=_expert_slots(binding), dtype=options.dtype)
+            tensors, codec, slots=decoders.expert_slots(binding), dtype=options.dtype)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
         # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
         aliases = source_aliases(tensors, config, codec, binding=binding, packed=compared)
