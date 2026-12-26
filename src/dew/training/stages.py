@@ -64,11 +64,14 @@ from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_cou
 from dew.nn.sharding import boxed, held_by_stage, spec_partitions, with_partitions
 
 if TYPE_CHECKING:
+    from dew.batch import Variables
     from dew.checkpoints import Checkpoints
     from dew.data.dataset import DataPartition
     from dew.distributed.placement import Layout
     from dew.nn.backbones.decoder_stack import DecoderBank, RowCut, RowStack
+    from dew.nn.protocols import LoopGathering
     from dew.nn.sharding import Schedule
+    from dew.objectives.base import Objective
     from dew.state import TrainState
 
 _log = logging.getLogger(__name__)
@@ -178,18 +181,17 @@ class StageLocal:
             return cls((), mesh)
         # The draw's shapes, its tree plain as a run holds it (`Objective.drawn_shapes`).
         shapes = objective.drawn_shapes()
+        # A gathered pass reads separate layers. Only leave the runs apart for a choice the
+        # planner can actually make on this mesh, including when another decoder shares the step.
+        if (stages == 1 and kernel_named(Choice.LAYER_SCAN) is None
+                and gathering_planned(objective, shapes, mesh) is not None):
+            return cls((), mesh)
         declared = objective.stage_sites(shapes, stages)
         if not declared:
             if stages > 1:
                 _log.info("%s declares no run a pipeline over %d stages stacks (Objective.stage_sites), so "
                           "its state keeps every layer whole on every stage", type(objective).__name__,
                           stages)
-            return cls((), mesh)
-        if stages == 1 and kernel_named(Choice.LAYER_SCAN) is None and gathering_planned(objective, shapes):
-            # Its plan may read the looped block gathered once, which reads the state's stored layers beside
-            # no run stacked of any decoder (`StepCompiler.stated_gathering`): one stage's scan keeps every
-            # run on its layers (the scanned default's review: a PPO critic stacked beside a looped actor kept
-            # the actor's block from its gathered read).
             return cls((), mesh)
         # A run a collection holds in part (a stack frozen by layer index) stays on its stored layers in
         # every collection, which the pipeline restacks as it would any stored layers; so does a looped
@@ -634,14 +636,21 @@ def _layered_entries(sites: tuple[DecoderBank, ...], stacked: tuple[Mapping, ...
                  for site, held in zip(sites, stacked, strict=True))
 
 
-def gathering_planned(objective, variables) -> bool:
-    """Whether `objective`'s looped decoder over `variables` (arrays or shapes) leaves its block's read to the
-    plan (`Loop.gathered` unstated), which may read it gathered once (`FitSearch.gathered_copy`)."""
+def gathering_planned[L, E](objective: Objective[L, E], variables: Variables,
+                             mesh: Mesh) -> tuple[LoopGathering, Variables] | None:
+    """The decoder and store the planner can choose to gather for repeated passes on `mesh`.
+    Storage, a saved rung and the fit search follow the same span as the actual gathered read."""
+    from dew.nn.backbones.loop_gathering import gathered_passes
     from dew.nn.protocols import Looped
 
     looped = objective.looped(variables)
-    decoder = None if looped is None else looped[0]
-    return isinstance(decoder, Looped) and decoder.loop is not None and decoder.loop.planned_read
+    if looped is None:
+        return None
+    decoder, store = looped
+    if (not isinstance(decoder, Looped) or decoder.loop is None or not decoder.loop.planned_read
+            or decoder.loop.steps < 2 or gathered_passes(decoder, store, mesh, planned=True) is None):
+        return None
+    return looped
 
 
 def whole_reading(optimizer: optax.GradientTransformation | None, shapes, local: StageLocal, *,

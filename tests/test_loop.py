@@ -1967,22 +1967,22 @@ def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(ax
     gathered_matrices_move_once(axes, 8, seeds=seeds)
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the_choice():
     """A rung a checkpoint or a saved plan recorded reading the looped block gathered (`loop_gathered`,
     `StepCompiler.climb_to`) is the step's own only where its loop leaves the plan that choice
     (`Loop.gathered` False): a loop stating its own reading, gathered or "sharded", reads its block as it
     states, and its step reads no restored gathering, which would record a gathered program its passes
     never run and ask its sharded twin again on a miss."""
-    from types import SimpleNamespace
-
-    stepping = SimpleNamespace(staging=SimpleNamespace(sites=()))
-    for stated, kept in ((False, True), ("sharded", False), (True, False)):
-        model = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=stated))
-        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0, checkpoints=None, tracker=None)
-        variables = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((1, 16), jnp.int32))
+    # Holding every layer separately isolates the gather decision from the storage choice.
+    whole = TrainerAdvanced(layout=Layout(stage_local=False))
+    for fsdp, steps, stated, kept in ((2, 2, False, True), (2, 2, "sharded", False), (2, 2, True, False),
+                                       (1, 2, False, False), (2, 1, False, False)):
+        model = tiny(num_layers=3, loop=Loop(steps, layers=(1, 3), gathered=stated))
+        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), mesh=MeshSpec(fsdp=fsdp), advanced=whole)
         compiler = trainer._compiler
         compiler.loop_gathered = True
-        assert compiler.stated_gathering(stepping, variables) is kept, stated
+        assert compiler.stated_gathering(trainer._stepping(), trainer.objective.drawn_shapes()) is kept
 
 
 def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
