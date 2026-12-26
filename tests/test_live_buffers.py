@@ -514,16 +514,17 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     )["persistent_ctas"]
     assert expected_groups == 528 and found[(1024, 512)] is True and found[(528, 512)] is not True, found
     # Same-SM targets with distinct SM counts (132 vs 114 SMs on H100) get distinct persistent CTA counts
-    # both in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` keeps catalog facts.
+    # in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` uses catalog facts.
     h100_114 = generation.gpu_target("sm90").replace(multiprocessors=114)
     with generation.assumed(h100_114):
         _, dw_114 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
         assert dw_114.shape == (456, 512), dw_114.shape
-        with composites.planned("sm_90a"):
+        with composites.planned("sm_90a") as same_verdicts:
             _, dw_planned_same = jax.eval_shape(
                 lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
             assert dw_planned_same.shape == (456, 512), dw_planned_same.shape
-        with composites.planned("sm_103a"):
+        assert same_verdicts == [("rime.row_norm_bwd", None)], same_verdicts
+        with composites.planned("sm_103a") as b300_verdicts:
             _, dw_planned_b300 = jax.eval_shape(
                 lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
             expected_b300 = _rime.codegen_plan_row_launch(
@@ -532,6 +533,17 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
             )["persistent_ctas"]
             assert isinstance(expected_b300, int) and expected_b300 != 456
             assert dw_planned_b300.shape == (expected_b300, 512), dw_planned_b300.shape
+        assert b300_verdicts == [("rime.row_norm_bwd", None)], b300_verdicts
+    # Admission (`composite_plan`) and sizing share target-fact selection: a tiny-SMEM H100 declines on
+    # `sm_90a` while an unrelated `sm_103a` probe admits under `sm_103a`'s catalog facts.
+    sink_spec = jax.ShapeDtypeStruct((64, 16), jnp.float32)
+    with generation.assumed(h100_114.replace(shared_limit=1024)):
+        assert composites.declined(
+            "sm_90a", lambda a, b: composites.sinkhorn(a, b, dim=4, iters=20, backward=True),
+            sink_spec, sink_spec) is not None
+        assert composites.declined(
+            "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=4, iters=20, backward=True),
+            sink_spec, sink_spec) is None
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for

@@ -49,15 +49,13 @@ def _norm_bwd_groups(rows: int, cols: int, io_dtype: jnp.dtype, *,
         return period
     from dew._rime.rows_dispatch import io_dtype_tag, target_facts, target_sm
 
-    planned_sm = planning_target()
-    ambient_sm = target_sm()
-    sm = planned_sm if planned_sm is not None else ambient_sm
+    sm = planning_target() or target_sm()
     if sm is None:
         return period
     io_tag = io_dtype_tag(io_dtype)
     if io_tag is None:
         return period
-    sm_count, smem_limit = target_facts() if (planned_sm is None or planned_sm == ambient_sm) else (0, 0)
+    sm_count, smem_limit = target_facts(sm)
     return _planned_norm_bwd_groups(sm, sm_count, smem_limit, int(rows), int(cols), io_tag, period,
                                     bool(gated))
 

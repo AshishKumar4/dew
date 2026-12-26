@@ -164,12 +164,14 @@ def target_sm() -> str | None:
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
-def target_facts() -> tuple[int, int]:
+def target_facts(sm: str | None = None) -> tuple[int, int]:
     """The active target's multiprocessors and the shared memory a block of it may opt into, as XLA describes
     the device Rime's lowering plans for (`generation.gpu_target`'s: a real GPU's own, an assumed one's
-    stated or canonical); zero where unknown, which Rime reads as its catalog part's. Every plan Dew asks of
-    Rime reads them, so its admission, a residual's shape and the launches its lowering emits are planned
-    alike."""
+    stated or canonical); zero where unknown or where `sm` names another architecture than the active target,
+    which Rime reads as `sm`'s catalog part's. Every plan Dew asks of Rime reads them, so its admission, a
+    residual's shape and the launches its lowering emits are planned alike."""
+    if sm is not None and sm != target_sm():
+        return 0, 0
     target = generation.gpu_target()
     return target.multiprocessors or 0, target.shared_limit or 0
 
