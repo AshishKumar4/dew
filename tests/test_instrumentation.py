@@ -617,7 +617,8 @@ def a_run_prepared_on_a_gpu_keeps_its_picks_where_the_policy_puts_them(tmp_path)
         "print(jax.config.jax_compilation_cache_dir)\n"
     )
     env = {key: value for key, value in os.environ.items()
-           if key not in ("XLA_FLAGS", "JAX_COMPILATION_CACHE_DIR", "JAX_ENABLE_COMPILATION_CACHE")}
+           if key not in ("XLA_FLAGS", "JAX_COMPILATION_CACHE_DIR", "JAX_ENABLE_COMPILATION_CACHE",
+                          "DEW_XLA_CACHE_ROOT")}
     env.update(XLA_FLAGS="--xla_gpu_autotune_level=4", XDG_CACHE_HOME=str(tmp_path))
     done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, env=env,
                           timeout=600)
