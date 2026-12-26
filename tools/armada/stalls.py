@@ -3,6 +3,7 @@ kept among the task's artifacts (`kept`), beside the host it stood on. A tool, n
 
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -63,11 +64,11 @@ def activity(pid: Path, seconds: float = ACTIVITY_SECONDS) -> tuple[Thread, ...]
         found = {}
         for path in tasks.glob("*/stat"):
             try:
-                stat = path.read_bytes()
+                line = path.read_bytes()
             except OSError:
                 continue
             # The name as the kernel keeps it, 15 bytes at most, a multibyte name cut mid-character.
-            name, _, rest = stat[stat.index(b"(") + 1:].rpartition(b")")
+            name, _, rest = line[line.index(b"(") + 1:].rpartition(b")")
             fields = rest.split()
             # After the name: the state, then the user and system ticks at the stat's 14th and 15th fields.
             found[int(path.parent.name)] = (name.decode(errors="replace"), fields[0].decode(),
@@ -88,14 +89,40 @@ def activity(pid: Path, seconds: float = ACTIVITY_SECONDS) -> tuple[Thread, ...]
     return tuple(threads)
 
 
+PRINTED_BYTES = 4000
+"""The most of a stalled test's output a record holds (`printed`), its end."""
+
+
+def printed(pid: Path) -> str:
+    """The end of what a task's pytest had printed as it stood, its standard output's and error's: pytest
+    holds a test's in files no name leads to, told with its report, which one killed never makes. None
+    where it writes to no file (a pipe, whose reader has it) or has gone."""
+    if not pid.is_file():
+        return ""
+    found: dict[tuple[int, int], str] = {}
+    for number in (1, 2):
+        path = Path("/proc") / pid.read_text().strip() / "fd" / str(number)
+        try:
+            # A read of a pipe would take its bytes from their reader, or wait for some.
+            if stat.S_ISREG((held := path.stat()).st_mode):
+                with path.open("rb") as out:
+                    out.seek(max(held.st_size - PRINTED_BYTES, 0))
+                    found[held.st_dev, held.st_ino] = out.read(PRINTED_BYTES).decode(errors="replace").strip()
+        except OSError:
+            continue
+    return "\n".join(filter(None, found.values()))
+
+
 def stood(pid: Path, spy: Path, host: Callable[[], str]) -> str:
-    """A task's pytest past its deadline as it stood, all of it read before anything stops it: its threads'
-    activity over `ACTIVITY_SECONDS` (`activity`), every thread's stacks (`dumped`), then the `host` it stood
-    on (host.py's `state`), its processes the stalled pytest among them: read after the interrupt, the host's
-    processes held pytest no more and said nothing of what it did (the qwen35/text record of 11-11)."""
+    """A task's pytest past its deadline as it stood, all of it read before anything stops it: the end of
+    what its test had printed (`printed`), its threads' activity over `ACTIVITY_SECONDS` (`activity`),
+    every thread's stacks (`dumped`), then the `host` it stood on (host.py's `state`), its processes the
+    stalled pytest among them: read after the interrupt, the host's processes held pytest no more and said
+    nothing of what it did (the qwen35/text record of 11-11)."""
     stalled = time.strftime(STAMP, time.gmtime())
     threads = activity(pid)
-    lines = [f"stalled {stalled}", "",
+    said = printed(pid)
+    lines = [f"stalled {stalled}", "", *(["the end of what its test had printed:", said, ""] if said else []),
              f"threads over {ACTIVITY_SECONDS:.1f} s, {sum(thread.cpu for thread in threads):.2f} s of CPU:"]
     lines += [f"  {thread.tid} {thread.name}: {thread.state}, {thread.cpu:.2f} s, waits in {thread.waits}"
               for thread in threads]
