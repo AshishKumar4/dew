@@ -1,7 +1,5 @@
 """Native JAX cache reuse across fresh interpreters."""
 
-import pytest
-
 
 def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_load(tmp_path):
     import json
