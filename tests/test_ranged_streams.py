@@ -9,7 +9,6 @@ fixture's whole-stack decoder is the reference arm, check 1 against it in float6
 """
 
 import dataclasses
-import functools
 import math
 from pathlib import Path
 
