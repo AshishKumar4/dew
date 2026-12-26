@@ -124,12 +124,14 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
     py = ci.PYTHONS[0]
     file, missing = "tests/test_a.py", "tests/test_missing.py"
     name = file + "::test_one"
-    for device, n in (("A", 1), ("B", 3), ("C", 2)):
+    cpu = "GenuineIntel-6-106"
+    held = {f"NVIDIA-A10-{cpu}": 1, f"NVIDIA-H100-{cpu}": 3, f"NVIDIA-A100-{cpu}": 2, cpu: 4}
+    for device, n in held.items():
         row = ci.row(py, file, "1/2")
         objects["/" + ci.record_key(py, row, device)] = json.dumps({"depends": [], "peak": n}).encode()
         objects["/" + ci.record_key(py, ci.row(py, "tests/test_other.py", ""), device)] = b"unrelated"
     expected = 100 * 2**30
-    objects["/" + ci.records.need_key(py, ci.row(py, name, ""), "B")] = json.dumps({
+    objects["/" + ci.records.need_key(py, ci.row(py, name, ""), f"NVIDIA-H100-{cpu}")] = json.dumps({
         "at": time.time(), "need": expected}).encode()
     assert gpu_holds.holds([name, missing]) == {name: expected}
     lists = [urllib.parse.parse_qs(urllib.parse.urlsplit(s).query) for s in seen if "?list=" in s]
@@ -139,6 +141,8 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
         q.get("delimiter") == ["/"] or q["list"][0].endswith((file + "/", missing + "/")) for q in lists
     )
     assert not any("test_other.py" in s for s in seen)
+    # A CPU class, where no run measured a GPU, is not asked: its listings alone outlasted a job's submission.
+    assert not any(q["list"][0].startswith(f"{root}{cpu}/") for q in lists for root in roots)
 
 
 def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(
