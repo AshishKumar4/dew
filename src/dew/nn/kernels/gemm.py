@@ -1261,47 +1261,51 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
 @dataclasses.dataclass(frozen=True)
 class ScaledCase:
     """A scaled product as its selector reads it (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`): why Rime's
-    GEMMs do not take its launch (`declined`, its epilogue's program in it, asked once and only where its
-    selector weighs them: no Rime lowering, no target naming Rime's GPU, or their planner's verdicts at its
-    operands), None where they take it; why Rime's element programs do not say its epilogue (`untranslated`,
-    `_scaled_program`), None where they do or it has none; and why Rime's GEMMs do not take the launch storing
-    its fp32 sums for XLA's epilogue (`summed`, `STEP_SCALED_SUMS`'s), None where that launch is `declined`'s,
-    no program in it."""
+    planner on an SM declines its launch (`declined`, its epilogue's program in it), and the refusal Rime's
+    GEMMs give it where it is traced (`refusal`, asked once and only where its selector weighs them: no Rime
+    lowering, no target naming Rime's GPU, or the planner's decline, `rows_dispatch.plan_refused`), None
+    where they take it; why Rime's element programs do not say its epilogue (`untranslated`,
+    `_scaled_program`), None where they do or it has none; and why the planner declines the launch storing
+    its fp32 sums for XLA's epilogue (`summed`, `STEP_SCALED_SUMS`'s, its refusal `summed_refusal`), None
+    where that launch is `declined`'s, no program in it."""
 
-    declined: Callable[[], str | None]
+    declined: Callable[[str], str | None]
     untranslated: str | None = None
-    summed: Callable[[], str | None] | None = None
+    summed: Callable[[str], str | None] | None = None
 
     @functools.cached_property
-    def refusal(self) -> str | None:
-        return self.declined()
+    def refusal(self) -> selection.Refusal | None:
+        from dew._rime import rows_dispatch
+
+        return rows_dispatch.plan_refused(self.declined, "GEMM")
 
     @functools.cached_property
-    def summed_refusal(self) -> str | None:
-        return self.refusal if self.summed is None else self.summed()
+    def summed_refusal(self) -> selection.Refusal | None:
+        from dew._rime import rows_dispatch
+
+        return self.refusal if self.summed is None else rows_dispatch.plan_refused(self.summed, "GEMM")
 
 
-def _rime_declined(launch: Callable, *operands) -> Callable[[], str | None]:
-    """Why Rime's GEMMs do not take `launch` at `operands` (abstract, `_abstract`), asked when called
-    (`ScaledCase.declined`, `composites.declined_here`); None where they take it."""
+def _rime_declined(launch: Callable, *operands) -> Callable[[str], str | None]:
+    """Why Rime's planner on an SM declines `launch` at `operands` (abstract, `_abstract`), asked when called
+    (`ScaledCase.declined`, `composites.declined`); None where it takes it."""
     from dew._rime import composites as rime
 
-    return functools.partial(rime.declined_here, launch, *operands)
+    return lambda sm: rime.declined(sm, launch, *operands)
 
 
 def _rime_takes(product: str, kind: str = 'capability', *, summed: bool = False
                 ) -> selection.Requirement[ScaledCase]:
-    """A scaled selector's Rime kernel's requirement: Rime's GEMMs take its launch (`ScaledCase.refusal`, or
-    the launch storing the fp32 sums where `summed`, `ScaledCase.summed_refusal`), its refusal naming the
-    `product` and Rime's reason; `kind`, `selection.Requirement`'s (a 'handoff' passes a call naming Rime on
-    to the op's next kernel, a 'capability' refuses it)."""
-    def refusal(case: ScaledCase) -> str | None:
-        return case.summed_refusal if summed else case.refusal
+    """A scaled selector's Rime kernel's one requirement: Rime's GEMMs take its launch, or the launch storing
+    the fp32 sums where `summed`, its refusal Rime's (`ScaledCase.refusal`, `ScaledCase.summed_refusal`: its
+    row the GEMM plan's where the planner declines) naming the `product`; `kind`, `selection.Requirement`'s
+    (a 'handoff' passes a call naming Rime on to the op's next kernel, a 'capability' refuses it)."""
+    def refused(case: ScaledCase) -> selection.Refusal | None:
+        found = case.summed_refusal if summed else case.refusal
+        return None if found is None else dataclasses.replace(
+            found, detail=f"Rime's GEMMs do not take {product} here: {found.detail}")
 
-    return selection.Requirement[ScaledCase](
-        'rime', lambda case: refusal(case) is None,
-        lambda case: f"Rime's GEMMs do not take {product} here: {refusal(case)}", generation.INHERENT,
-        kind=kind)
+    return selection.analysed('rime', refused, generation.INHERENT, kind)
 
 
 _PROGRAM_SAID = selection.Requirement[ScaledCase](

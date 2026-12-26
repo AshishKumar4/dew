@@ -81,8 +81,8 @@ class GroupedCase:
     call its route and its launch read (`case_launch`)."""
 
     @functools.cached_property
-    def rime(self) -> RimeLaunch | str:
-        """Its one Rime launch, or why none of Rime's GEMMs takes it (`_rime_admitted`), asked once."""
+    def rime(self) -> RimeLaunch | selection.Refusal:
+        """Its one Rime launch, or the refusal of Rime's GEMMs (`_rime_admitted`), asked once."""
         return _rime_admitted(self)
 
     @functools.cached_property
@@ -313,25 +313,31 @@ def _rime_programs(case: GroupedCase) -> tuple[str | None, str | None] | str:
         return str(untranslatable)
 
 
-def _rime_admitted(case: GroupedCase) -> RimeLaunch | str:
-    """`case`'s one Rime launch, or why none of Rime's GEMMs takes it: the decode GEMV (`_rime_gemv`,
+def _rime_admitted(case: GroupedCase) -> RimeLaunch | selection.Refusal:
+    """`case`'s one Rime launch, or the refusal of Rime's GEMMs: the decode GEMV (`_rime_gemv`,
     `_rime_gemv_launch`, which reads no target), or the GEMM `_rime_launch` makes of it at the target where
     it carries nothing Rime's launch does not take (`_rime_unfit`) and Rime's own planner takes that launch
-    at its operands (`composites.planned`, as XLA's pass plans it), its verdicts the refusal. Asked once a
-    call (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer
-    (row 19505)."""
+    at its operands (`composites.declined`, as XLA's pass plans it), its verdicts the refusal
+    (`rows_dispatch.plan_refused`: a decline under the row tracking the GEMM's plan). Asked once a call
+    (`GroupedCase.rime`): the Rime selector's needs, its refusal and the launch read the one answer (row
+    19505)."""
     if _rime_gemv(case):
         return RimeLaunch(_rime_composites.splitk_gemv, *_rime_gemv_launch(case))
     if (unfit := _rime_unfit(case)) is not None:
-        return f"Rime's GEMMs do not take {unfit}"
-    if (sm := rows_dispatch.target_sm()) is None:
-        return "no target names Rime's GPU"
+        return selection.Refusal('rime', f"Rime's GEMMs do not take {unfit}", INHERENT)
     plan = (_rime_composites.grouped_tgmm if case.kind.made is Made.KERNEL_GRADIENT
             else _rime_composites.gemm if case.kind.dense else _rime_composites.grouped_gmm)
-    launch, operands = _rime_launch(case, plan, sm)
-    if (reason := _rime_composites.declined(sm, launch, *operands)) is None:
-        return RimeLaunch(plan, launch, operands)
-    return f"Rime's own planner declines the launch the call makes: {reason}"
+    taken: list[RimeLaunch] = []
+
+    def declined(sm: str) -> str | None:
+        launch, operands = _rime_launch(case, plan, sm)
+        reason = _rime_composites.declined(sm, launch, *operands)
+        if reason is None:
+            taken.append(RimeLaunch(plan, launch, operands))
+        return reason
+
+    refused = rows_dispatch.plan_refused(declined, "GEMM")
+    return taken[0] if refused is None else refused
 
 
 def _rime_gemv_launch(case: GroupedCase) -> tuple[Callable, tuple]:
@@ -477,7 +483,8 @@ RIME = selection.Kernel[GroupedCase]('rime', (
     *SUPPORTS,
     _Need('program', lambda case: not isinstance(case.programs, str),
           lambda case: f"a hook Rime's element programs do not say: {case.programs}", row='ledger 19967'),
-    _Need('rime', lambda case: isinstance(case.rime, RimeLaunch), lambda case: str(case.rime), row=INHERENT),
+    selection.analysed('rime', lambda case: None if isinstance(case.rime, RimeLaunch) else case.rime,
+                       INHERENT),
 ), generic=True, rime=True)
 """Rime's GEMMs (`dew._rime.composites`, `GroupedCase.rime`) where the active JAX lowers its composites
 (`rime_composites_supported`, as every Rime selector reads it), its hooks are Rime's element programs

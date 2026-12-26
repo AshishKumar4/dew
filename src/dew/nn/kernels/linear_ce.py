@@ -60,8 +60,9 @@ class LinearCECase:
     """A head's fused loss as its selector reads it: whether its operands are matching bfloat16 or float16
     (`dtype_ok`), whether its precision is their exact products' with fp32 sums (`exact`), its operands as
     each device's launch reads them (`local`, `_head_plan`'s; None where a mesh splits its contraction or its
-    vocabulary), why Rime does not run that launch (`declined` of them, asked once and only where the
-    selector weighs it), None where it does, and the terms the head computes that Rime's loss does not
+    vocabulary), why Rime's planner on an SM declines that launch (`declined(sm, *local)`), the refusal Rime
+    gives it where it is traced (`refusal`, `rows_dispatch.plan_refused`, asked once and only where the
+    selector weighs it), None where it runs it, and the terms the head computes that Rime's loss does not
     (`beyond`: an excluded column, a temperature, a column scale or a soft cap)."""
 
     dtype_ok: bool
@@ -71,9 +72,20 @@ class LinearCECase:
     beyond: tuple[str, ...] = ()
 
     @functools.cached_property
-    def refusal(self) -> str | None:
+    def refusal(self) -> selection.Refusal | None:
+        from dew._rime import rows_dispatch
+
         # A head a mesh splits is refused under `sharding`, never planned.
-        return None if self.local is None else self.declined(*self.local)
+        local = self.local
+        return None if local is None else rows_dispatch.plan_refused(
+            lambda sm: self.declined(sm, *local), "fused linear cross-entropy")
+
+
+def _rime_refused(case: LinearCECase) -> selection.Refusal | None:
+    """Rime's refusal of the head (`LinearCECase.refusal`), naming the loss."""
+    found = case.refusal
+    return None if found is None else dataclasses.replace(
+        found, detail=f"Rime's fused loss does not take this head: {found.detail}")
 
 
 def _preferred(case: LinearCECase) -> str | None:
@@ -100,9 +112,7 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
             "sharding", lambda case: case.local is not None,
             "a mesh splits the head's contraction or its vocabulary: a device's logits are no row's whole to "
             "normalize", "ledger 20044"),
-        selection.Requirement(
-            "rime", lambda case: case.refusal is None,
-            lambda case: f"Rime's fused loss does not take this head: {case.refusal}", generation.INHERENT),
+        selection.analysed("rime", _rime_refused, generation.INHERENT),
     ), rime=True),
     selection.Kernel("xla", (), generic=True, portable=True),
 ), _preferred)
@@ -176,7 +186,7 @@ def _route(x, weight, targets, bias, *, precision, logits: bool, best: bool, pla
     launch = functools.partial(_launch, round_logits=precision is BF16_HEAD, logits=logits, best=best)
     case = LinearCECase(dtype_ok, dtype_ok and exact_products(precision, x.dtype),
                         None if plan is None else plan.local,
-                        lambda *local: rime.declined_here(launch, *_abstract(*local)),
+                        lambda sm, *local: rime.declined(sm, launch, *_abstract(*local)),
                         form.beyond(bias_taken=bias is not None))
     return selection.decided(LINEAR_CE_OP, case)
 
