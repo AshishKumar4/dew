@@ -72,7 +72,7 @@ from jaxlib import xla_client
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
-from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
+from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
@@ -666,17 +666,11 @@ def autotune_digest(devices: Sequence) -> str:
     found = list(devices)
     tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
     parts: list[object] = [tuned]
-    if not tuned:
-        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
-    flags = os.environ.get("XLA_FLAGS", "")
-    for name, span in _xla_flags.spans(flags):
-        if name == "--xla_gpu_load_autotune_results" and "=" in span:
-            path = Path(span.split("=", 1)[1].strip("'\""))
-            if path.is_file():
-                parts.append((name, hashlib.sha256(path.read_bytes()).hexdigest()))
-            else:
-                parts.append((name, str(path)))
-    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+    if tuned and (path := xla_flag("xla_gpu_load_autotune_results")):
+        with Path(path).open("rb") as results:
+            digest = hashlib.file_digest(results, "sha256").hexdigest()
+            parts.append(("--xla_gpu_load_autotune_results", digest))
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence,

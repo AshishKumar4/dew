@@ -226,28 +226,30 @@ def test_a_warm_host_run_traces_nothing():
     assert int(state.updates) == 3
 
 
-def test_a_host_optimizer_settles_each_moment_type_or_reports_a_cycle():
-    """An update shifts a new moment through a history of lower precision moments."""
-    def compile_history(rotate):
-        def init(params):
-            return (jnp.float32(1), *(jnp.bfloat16(0) for _ in range(4)))
+def test_a_host_optimizer_expands_each_moment_before_its_steady_steps():
+    """A rolling gradient history takes one step per slot to broadcast its scalar initial moments."""
+    from dew.training.compiler import _settle
 
-        def update(updates, state, params=None):
-            return updates, (state[-1] if rotate else state[0], *state[:-1])
+    def init(params):
+        return tuple(jnp.bfloat16(0) for _ in range(5))
 
-        trainer = Trainer(Coupled(), optax.GradientTransformation(init, update), key=0,
-                          advanced=TrainerAdvanced(layout=HOST))
-        state, _, _ = trainer.place()
-        data = dict(zip(("small", "large"), gradients(1), strict=True))
-        return trainer.compile(state, data), state, data
+    def update(updates, state, params=None):
+        return updates, (updates["first"], *state[:-1])
 
-    step, state, data = compile_history(False)
+    trainer = Trainer(Coupled(), optax.GradientTransformation(init, update), key=0,
+                      advanced=TrainerAdvanced(layout=HOST))
+    state, _, _ = trainer.place()
+    data = dict(zip(("small", "large"), gradients(1), strict=True))
+    step = trainer.compile(state, data)
     with steady_state(allow=("host_to_device", "device_to_host")):
         for _ in range(5):
             state, *_ = step(state, data)
-    assert all(float(value) == 1 for value in state.opt_state)
+    np.testing.assert_array_equal(np.stack(state.opt_state), np.full((5, 2), data["small"]))
+
+    # A permutation of two distinct signatures has no steady step to lower.
+    pair = tuple(jax.ShapeDtypeStruct((), dtype) for dtype in (jnp.float32, jnp.bfloat16))
     with pytest.raises(ValueError):
-        compile_history(True)
+        _settle(pair, lambda held: jax.eval_shape(lambda values: values[::-1], held))
 
 
 def _frozen_base_run() -> Trainer:

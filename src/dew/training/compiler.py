@@ -568,32 +568,13 @@ class HostRun:
         as given, each later one the state the step before returned, whose types its programs state (a weak
         type among them), until a step returns the shapes it stepped from, its steady steps' programs; a
         state whose types never settle is refused."""
-        shaped, inputs = shapes_of(held), shapes_of(batch)
-        signature = abstract_signature(shaped)
-        seen = {signature}
-        while True:
+        inputs = shapes_of(batch)
+
+        def transfer(shaped):
             with each():
-                returned = self.stepped(shaped, inputs, PLACED_AS_CALLED, sampled)[0]
-            following = abstract_signature(returned)
-            if following == signature:
-                return
-            # The host places a fixed tree of buffers. Their types and layouts can settle a leaf at a
-            # time, but a step that grows the tree or a buffer has no such placement.
-            before, structure = jax.tree_util.tree_flatten_with_path(shaped)
-            after, result = jax.tree_util.tree_flatten_with_path(returned)
-            if result != structure:
-                raise ValueError(f"a host step changed its state structure from {structure} to {result}")
-            for (path, left), (_, right) in zip(before, after, strict=True):
-                if left.shape != right.shape:
-                    raise ValueError(f"a host step changed state{jax.tree_util.keystr(path)} "
-                                     f"from shape {left.shape} to {right.shape}")
-            if following in seen:
-                changed = [jax.tree_util.keystr(path) for (path, left), (_, right)
-                           in zip(before, after, strict=True)
-                           if abstract_signature(left) != abstract_signature(right)]
-                raise ValueError(f"a host step cycles between state types at {', '.join(changed)}")
-            seen.add(following)
-            shaped, signature = returned, following
+                return self.stepped(shaped, inputs, PLACED_AS_CALLED, sampled)[0]
+
+        _settle(shapes_of(held), transfer)
 
     def lowered(self, held: TrainState, batch: Batch, platforms: tuple[str, ...]
                 ) -> list[tuple[str, jax.stages.Lowered]]:
@@ -607,6 +588,38 @@ class HostRun:
             self.settled(held, batch, sampled, functools.partial(_lowered_into, last, platforms))
             programs.extend(last)
         return programs
+
+
+def _settle(shaped, transfer: Callable) -> None:
+    """Follow a host transaction through its distinct signatures.
+
+    An update selects between the previous and next state (`transaction._chosen`). Each
+    leaf can therefore acquire leading axes or expand singleton axes, for instance a scalar
+    initial moment becoming one value per channel. At a host array's representable ranks
+    this broadcast order has finite height.
+    """
+    signature = abstract_signature(shaped)
+    seen = {signature}
+    while True:
+        returned = transfer(shaped)
+        following = abstract_signature(returned)
+        if following == signature:
+            return
+        before, structure = jax.tree_util.tree_flatten_with_path(shaped)
+        after, next_structure = jax.tree_util.tree_flatten_with_path(returned)
+        if next_structure != structure:
+            raise ValueError(f"a host step changed its state structure from {structure} to {next_structure}")
+        pairs = zip(before, after, strict=True)
+        if following in seen:
+            changed = [jax.tree_util.keystr(path) for (path, left), (_, right) in pairs
+                       if abstract_signature(left) != abstract_signature(right)]
+            raise ValueError(f"a host step cycles between state types at {', '.join(changed)}")
+        for (path, left), (_, right) in pairs:
+            if left.shape != right.shape and np.broadcast_shapes(left.shape, right.shape) != right.shape:
+                raise ValueError(f"a host step cannot broadcast state{jax.tree_util.keystr(path)} "
+                                 f"from shape {left.shape} to {right.shape}")
+        seen.add(following)
+        shaped, signature = returned, following
 
 
 @contextlib.contextmanager

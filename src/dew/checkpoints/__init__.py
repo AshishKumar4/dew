@@ -2128,6 +2128,8 @@ class Checkpoints:
         directory. The data position is returned as the bytes the reader of `share` resumes from (see
         `read_position`). Without a share, as for a caller that reads weights and no data, it is None.
         """
+        from dew.state import TrainState
+
         resumes = template is not None and not isinstance(template, Mapping)
         step = self._pinned(step, RESUME if resumes else MODEL)
         from_local = step == self._local_latest()
@@ -2158,10 +2160,12 @@ class Checkpoints:
         # Earlier example budgets fit in a scalar int32. Checkpoints are taken at a commit, so
         # no open window holds another copy of the clock.
         clock = checked_meta.get("consumed")
-        scalar_clock = (resumes and clock is not None and clock.shape == () and clock.dtype == np.int32
-                        and template.consumed is not None and template.consumed.shape == (2,))
-        if scalar_clock:
-            template = template.replace(consumed=jax.ShapeDtypeStruct(
+        scalar_clock = False
+        if (isinstance(template, TrainState) and template.consumed is not None
+                and clock is not None and clock.shape == () and clock.dtype == np.int32
+                and template.consumed.shape == (2,)):
+            scalar_clock = True
+            template = dataclasses.replace(template, consumed=jax.ShapeDtypeStruct(
                 (), np.int32, sharding=template.consumed.sharding))
         typed, template = template, None if template is None else _stored_template(template, checked_meta)
         held: dict[str, dict] | None = None

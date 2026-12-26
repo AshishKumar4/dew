@@ -101,7 +101,8 @@ def test_gpu_steps_price_frozen_dots_by_shape_and_schedule_expert_exchanges_with
     def merger(target: str, shape=None) -> object:
         batch, length = (1, 1024) if shape is None else shape
         micro = {"text": np.zeros((batch * 2, length + 1), np.int32)}
-        weights = {} if shape is None else {FROZEN: {"projection": jax.ShapeDtypeStruct((32, 64), jnp.bfloat16)}}
+        weights = {} if shape is None else {
+            FROZEN: {"projection": jax.ShapeDtypeStruct((32, 64), jnp.bfloat16)}}
         with generation.assumed(target):
             options = step_options(objective, micro, weights, AbstractMesh((2,), ("fsdp",)))
         return dict(options or {}).get("xla_gpu_dot_merger_threshold_mb")

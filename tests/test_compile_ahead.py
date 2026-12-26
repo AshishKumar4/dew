@@ -362,6 +362,10 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
     from dew.training.distributed import trainer_scope
 
+    archive = tmp_path / "gpu.dew-aot"
+    ahead.save(archive)
+    saved, ahead = ahead, AheadOfTime.load(archive)
+    assert ahead.target == saved.target and ahead.artifact_key() == saved.artifact_key()
     assert not ahead.pretrace_admits(None, devices=list(mesh.devices.flat), has_sampled=False)
     mismatched = {**ahead.pretrace_key, "xla_flags": "--xla_gpu_force_compilation_parallelism=99"}
     assert not ahead.pretrace_admits(mismatched, devices=list(mesh.devices.flat), has_sampled=False)
@@ -438,19 +442,6 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         target=cpu_target, plan=fit_base.plan,
         built=BuildTarget.of(cpu_devices), pretrace_key=fit_key, copies=())
     _check_pretrace_fit_and_migration(cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path)
-    _check_ahead_target(fit_ahead, tmp_path)
-
-
-def _check_ahead_target(synthetic_ahead, tmp_path) -> None:
-    """The native target survives a round trip through a step file."""
-    from dew.nn.kernels.generation import gpu_target
-    from dew.training.ahead import AheadOfTime
-
-    target = gpu_target("sm103")
-    path = tmp_path / "gpu.dew-aot"
-    dataclasses.replace(synthetic_ahead, target=target).save(path)
-    loaded = AheadOfTime.load(path)
-    assert loaded.target == target
 
 
 def _check_pretrace_fit_and_migration(
@@ -1471,18 +1462,20 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
 
     picks = tmp_path / "autotune"
     picks.mkdir()
-    results = tmp_path / "results.pb"
+    superseded, results = tmp_path / "first.pb", tmp_path / "chosen results.pb"
     tuned_gpus = gpus("sm80")
     with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={picks} "
-                               f"--xla_gpu_load_autotune_results={results}")
+                               f"--xla_gpu_load_autotune_results={superseded} "
+                               rf'--xla_gpu_load_autotune_results="{tmp_path}/chosen\ results.pb"')
+        superseded.write_bytes(b"old")
         results.write_bytes(b"pick-aaaa")
         before = autotune_digest(tuned_gpus)
+        superseded.unlink()
         (picks / "other.pb").write_bytes(b"another program")
         assert autotune_digest(tuned_gpus) == before
         results.write_bytes(b"pick-bbbb")
         assert autotune_digest(tuned_gpus) != before
-
 
     # Row 19029: `TrainerConfig.resumes()` respects `resume='never'` / `resume='require'`, and
     # `compile_ahead(..., resume=...)` honors `resume`.

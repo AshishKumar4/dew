@@ -249,6 +249,8 @@ def test_an_examples_schedule_crosses_a_word_boundary_at_a_saved_update(tmp_path
     """Each packed batch completes many examples. Scaling every count equally preserves the schedule."""
     from affine_run import Replaying
 
+    from dew.state import Count, without_window
+
     (x,) = records(19, 4 * BATCH)
 
     class Packed(Replaying):
@@ -272,15 +274,13 @@ def test_an_examples_schedule_crosses_a_word_boundary_at_a_saved_update(tmp_path
     unit = 1 << 30
     directory = tmp_path / "wide"
     paused = run(unit, directory, Pause(0.35))
-    from dew.state import Count, without_window
-
     assert int(paused.step) == 2 and Count.host(paused.consumed) == 4 * unit
     resumed, plain = run(unit, directory), run(1)
     assert Count.host(resumed.consumed) == 11 * unit
     np.testing.assert_array_equal(resumed.variables["params"]["w"], plain.variables["params"]["w"])
     with Checkpoints(str(tmp_path / "scalar")) as saved:
         state = without_window(plain)
-        saved.save(int(state.step), state.replace(consumed=jnp.int32(11)))
+        saved.save(int(state.step), dataclasses.replace(state, consumed=jnp.int32(11)))
         saved.wait()
         read, _ = saved.restore(state)
         assert Count.host(read.consumed) == 11
