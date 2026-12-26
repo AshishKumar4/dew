@@ -8,6 +8,8 @@ import contextvars
 import dataclasses
 import logging
 import re
+import threading
+import weakref
 from typing import TYPE_CHECKING
 
 from dew import _cache, _records
@@ -22,17 +24,50 @@ LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
 there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
 INDEX_SUFFIX = re.compile(r"__(\d+)$")
 """An XLA uniquification suffix on a kernel name carrying no launch digest (`__<digits>`)."""
-KERNEL_FUNCTION = re.compile(r"(?P<kernel>.*)_mosaic_gpu_kernel")
-"""A Mosaic GPU kernel's function in its binary: its kernel's name, the host function's `_mosaic_gpu`
-(jax/experimental/mosaic/gpu/core.py) and GPU outlining's `_kernel`."""
+
+
+_BINDINGS: dict[int, dict] = {}
+_BINDING_LOCK = threading.Lock()
+
+
+def bind_caller(module, output, digest: str) -> None:
+    """Attach a module-local site number to a call's debug location.
+
+    JAX inlines cached Pallas lowerings by cloning the operation. Its location survives the
+    clone, but the SSA value does not. The shared program key excludes locations entirely.
+    Keep the caller digest private and release its table with the module.
+    """
+    from jax.extend.mlir import ir
+
+    key = id(module)
+    with _BINDING_LOCK:
+        if key not in _BINDINGS:
+            _BINDINGS[key] = {}
+            weakref.finalize(module, _BINDINGS.pop, key)
+        sites = _BINDINGS[key]
+        index = ir.IntegerAttr.get(ir.IntegerType.get_signless(64), len(sites))
+        location = ir.Location.fused([output.owner.location], metadata=ir.DictAttr.get({"dew.site": index}))
+        output.owner.location = location
+        sites[location.attr] = digest
+
+
+def caller(location, sites: dict) -> str | None:
+    """Follow JAX's call-site and name wrappers back to the original kernel location."""
+    from jax.extend.mlir import ir
+
+    while isinstance(location, ir.NameLoc | ir.CallSiteLoc):
+        location = location.child_loc if isinstance(location, ir.NameLoc) else location.callee
+    return sites.get(location.attr)
+
+
+def callers(lowered) -> dict:
+    """The local bindings of this exact StableHLO module, including a cached lowering."""
+    return _BINDINGS.get(id(lowered._lowering.stablehlo()), {})
 
 
 def kernel_of(name: str) -> tuple[str, str | None, str | None]:
-    """`(kernel, identity, index)` of a kernel's `name` as it traced (`named`), its function in its binary
-    or its PTX entry (`KERNEL_FUNCTION`) or its call's location: its name less its suffix, the suffix's
-    digest (`LAUNCH_SUFFIX`), and any XLA uniquification index (`__<digits>`), None where absent."""
-    function = KERNEL_FUNCTION.fullmatch(name)
-    kernel = function.group("kernel") if function else name
+    """Separate a launch digest and XLA's optional uniquification suffix from its kernel name."""
+    kernel = name
     if (launch := LAUNCH_SUFFIX.search(kernel)):
         return kernel[:launch.start()], launch.group(1), launch.group(2)
     if (index := INDEX_SUFFIX.search(kernel)):
@@ -48,9 +83,6 @@ def launch_name(kernel: str, launch: str | None, index: str | None = None) -> st
     return named if index is None else f"{named}__{index}"
 
 
-
-MOSAIC_TARGET = b"mosaic_gpu_v2"
-"""The custom call target of a Mosaic GPU kernel, which a lowered module and its thunk name (`assembled`)."""
 
 _STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
 """Each kernel name `launch_names.named` gave in this process, by that name: the full digest of all its body

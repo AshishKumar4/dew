@@ -7,7 +7,7 @@ where `group_sizes` is None. `gemm_t(lhs, rhs, group_sizes)` is each group's row
 times its rows of `rhs`, `[groups, depth, width]`: the kernel gradient. Both multiply in `lhs`'s dtype,
 `rhs` rounded to it, sum in fp32 and round once.
 
-The hooks (`templates.hooks.Hook`) are plain JAX functions the kernels trace into their bodies: the
+The hooks (`hooks.Hook`) are plain JAX functions the kernels trace into their bodies: the
 prologue's `fn(lhs_tile, *side_tiles)` transforms each loaded tile of `lhs` before its product, its result
 rounded to `lhs`'s dtype; the epilogue's `fn(acc, *side_tiles)` each fp32 accumulator tile before its one
 rounding, returning one output or a tuple (`out_dtypes`). A side operand is a `hooks.Side`, its `axes`
@@ -56,6 +56,7 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import bits, combined, formats, generation, selection, targets, xla_products
+from dew.nn.kernels.axes import GROUPS
 from dew.nn.kernels.formats import (
     PACKED_FORMATS,
     WORD_PACKED_FORMATS,
@@ -92,8 +93,17 @@ from dew.nn.kernels.grouped_rows import (
     rows_gathered_wide,
     scattered,
 )
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels.product import (
+    MXFP8 as MXFP8_BLOCKS,
+    NVFP4 as NVFP4_BLOCKS,
+    SCALE_DEPTH,
+    bf16_part_count,
+    block_format,
+    declared,
+    formed,
+)
 from dew.nn.kernels.routed import tokens_summed
-from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import epilogue_vjp, quantized, sides as hook_sides
 from dew.nn.kernels.templates.gemm.factored import factored
 from dew.nn.kernels.templates.gemm.hooks import (
@@ -107,16 +117,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     kept_outputs,
     launch_parts,
     stated_forms,
-)
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
-from dew.nn.kernels.templates.product import (
-    MXFP8 as MXFP8_BLOCKS,
-    NVFP4 as NVFP4_BLOCKS,
-    SCALE_DEPTH,
-    bf16_part_count,
-    block_format,
-    declared,
-    formed,
 )
 from dew.nn.precision import at_least_fp32, rounded_operand, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
@@ -164,7 +164,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None,
          stages: tuple[generation.Choice, ...] = ()):
     """Multiply each group's rows by its matrix, returning `[rows, width]` in `out_dtype` or a tuple
-    in `out_dtypes`. Forward and reverse use the same declared precision (`templates.product.declared`).
+    in `out_dtypes`. Forward and reverse use the same declared precision (`product.declared`).
     The fusion planner supplies `stages` even when a widened producer needs no tile callback.
     The prologue differentiates as `prologue_meaning(lhs, *sides)`, tiled by `prologue_tiling`.
     `compute` rounds both operands before multiplication, passing tangents through unrounded.
@@ -472,7 +472,7 @@ def _gemm_refused(group_sizes, *, prologue, gather, scatter, compute, applied, l
 
 def _window_served(lhs, rhs, compute, precision, outputs: tuple, refused: tuple):
     """`gemm`'s matrix: a `Bf16Window` whose product (`window_product`: bf16 rows' exact products, fp32 sums
-    none promoted, its dot the run's) is the call's (`templates.product.declared`'s of its `compute` into
+    none promoted, its dot the run's) is the call's (`product.declared`'s of its `compute` into
     its `outputs`, neither the call nor the run stating an algorithm) and takes the call's other parts (none
     of `refused` given, `_packed_takes`: a transposed matrix, a prologue, a pair, several outputs, a gather,
     a layer), else its decoded matrix (13686)."""
@@ -546,7 +546,7 @@ def _mxfp8_served(lhs, rhs, group_sizes, refused: tuple, *, compute, precision, 
     """An `MxFp8Bank`'s product as its planes lie: `(rhs, layer, out)` where its selector (`MXFP8_BANK`, the
     grouped products' choice) runs Rime's GEMM reading the codes and scales where they lie (`_rime_mxfp8`)
     for a call the read is: a plain product (no hook, no combine) of bfloat16 rows whose declared product is
-    the read's (`templates.product.declared`: bf16 products exact, fp32 sums none promoted, no algorithm
+    the read's (`product.declared`: bf16 products exact, fp32 sums none promoted, no algorithm
     stated, as `_window_served` asks); else `(decoded, None, None)`, the bank's call's layer decoded in
     `compute` for this product alone (`launches.tied`) for the ordinary product, its kernel and precision the
     call's; `(rhs, layer, None)` for any other matrix."""
@@ -863,8 +863,7 @@ def _nvfp4_read(*, grouped: bool) -> str:
     depth, a bank's by its group) over 2^8, the decoded matrix's own values (`NvFp4.decoded`,
     `bits.NVFP4_OWED` owed), exact in bfloat16."""
     from dew._rime import hooks as rime_hooks
-
-    from .templates.axes import depth_blocks
+    from dew.nn.kernels.axes import depth_blocks
 
     def read(code, scale):
         magnitude = code & 7
@@ -946,8 +945,7 @@ def _mxfp8_read(*, grouped: bool) -> str:
     widened exactly) times its 32-deep block's native E8M0 scale (a side over the bank's rows and blocks of
     its depth, a bank's by its group), exact in bfloat16."""
     from dew._rime import hooks as rime_hooks
-
-    from .templates.axes import depth_blocks
+    from dew.nn.kernels.axes import depth_blocks
 
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(MXFP8_BLOCKS.depth))
     tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e8m0fnu)
@@ -1044,7 +1042,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
                   interpret_on_cpu: bool = False) -> jax.Array:
     """`lhs · W` of an NVFP4 matrix `W` (`NvFp4`), its weights frozen (a quantized checkpoint's): `lhs`
     rounded to bfloat16, each value of `W` decoded exactly to bfloat16 (`NvFp4.decoded`, its block's scale
-    applied, 2^8 owed), the products summed in fp32, each step's apart (`templates.product.promoted`, row
+    applied, 2^8 owed), the products summed in fp32, each step's apart (`product.promoted`, row
     4331), and the accumulator times its tensor scale (one a column where it is, `NvFp4.columned`, row 13743)
     and the decode's owed 2^8 (`bits.NVFP4_OWED`) before the one rounding to `out_dtype`: the deferred factor
     is the epilogue's first operation, ahead of any output hook (PLAN piece 10). Its selector (`NVFP4`) runs

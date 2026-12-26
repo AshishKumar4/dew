@@ -30,7 +30,8 @@ from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels import band
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual, coalesced_context
 
@@ -63,6 +64,7 @@ from .attention_masks import (
 from .attention_parallel import (
     check_rows,
     four_dimensional,
+    key_axes,
     launched,
     on_attention_shards,
     pad_rows,
@@ -72,7 +74,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_refused,
 )
-from .attention_tpu import compact_mask, splash_mask_descriptor, tpu_attention
+from .attention_tpu import compact_mask, splash_grid, splash_inputs, tpu_attention, tpu_visibility
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
 from .documents import (
     CrossDocuments,
@@ -88,7 +90,6 @@ from .inputs import cu_seqlens
 from .kernels import generation
 from .kernels.generation import Route, bf16_dot_runs
 from .kernels.selection import Unlowerable, decided, forced, select, selected
-from .kernels.templates import band
 from .kernels.xla_products import committed_context
 from .precision import (
     EXACT_FLOAT32,
@@ -492,7 +493,7 @@ def _hooked_output(output_hook: Hook | None, fill) -> bool:
     """Whether the call's kernel takes its output hook, one rule for its dispatch and Rime's planner probe
     (`_rime_declined`): a declared entrywise one (`hooks.declared_entrywise`, a model's gate), on a call of no
     fill outside a forward-mode block."""
-    from .kernels.templates.hooks import declared_entrywise
+    from dew.nn.kernels.hooks import declared_entrywise
 
     return (output_hook is not None and fill is None and not _cache.FORWARD_MODE_ATTENTION.value
             and declared_entrywise(output_hook.fn))
@@ -561,10 +562,10 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     computes at the launch's highest precision (`products_precision`).
     """
     from dew._rime import composites
+    from dew.nn.kernels.hooks import output_hooked_rows, prologued
 
     from . import attention_rime
     from .activations import Gated
-    from .kernels.templates.hooks import output_hooked_rows, prologued
     from .rope import rime_prologues
 
     if sinks is not None and sinks.shape not in ((query.shape[2],), query.shape[:3]):
@@ -641,7 +642,7 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
                       segment_ids=(segment_ids, ("activation_batch", None)), lengths=(lengths, rows),
                       starts=(starts, rows), block_groups=(block_groups, ("activation_batch", None)),
                       image_groups=(image_groups, ("activation_batch", None)),
-                      key_valid=(key_valid, ("activation_batch", None)),
+                      key_valid=(key_valid, key_axes(key_valid)),
                       key_runs=(key_runs, ("activation_batch", None, None, None)),
                       places=(places, ("activation_batch", None)),
                       query_slots=(query_slots, ("activation_batch", None)), seed=(dropout_seed, (None,)),
@@ -1356,7 +1357,7 @@ def _scaled_dot_product_attention_body(
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
     """A call's output `[B, S, H, Dv]` under its output hook (`hooks.output_hooked`), itself where none."""
-    from .kernels.templates.hooks import output_hooked_rows
+    from dew.nn.kernels.hooks import output_hooked_rows
 
     if hook is None:
         return out
@@ -1640,26 +1641,18 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                      route: Route | None = None, deciding: list[Route] | None = None,
                      prologues: tuple[Hook, Hook] | None = None, output_hook: Hook | None = None,
                      context_named: bool = False):
-    """Dispatch one whole-sequence attention call to the kernel it names,
-    differentiable in forward mode under `forward_mode_attention`.
+    """Resolve one route and share it across the call and its derivatives.
 
-    'auto' resolves here, once, against this call's shapes and backend, and `_attention_kernel` runs the call
-    on the kernel it resolved to. A query row that sees no key comes back zero whichever kernel ran
-    (`visible_rows`), inside a sequence exchange too; under a `mask_fill` it reads what the fill gives it
-    (`_filled`). A given `route` runs as it is, and `deciding` collects it (`dispatched_route`);
-    `prologues` as `_prologues_kept` keeps them. An `output_hook` (`hooks.output_hooked`'s) is the
-    launch's own where it runs a call no derivative is taken of (`forward_differentiable`'s primal arm), its
-    fast form's epilogue applying it where the hook allows (`attention_rime.attend`); else it is applied to
-    the call's output (`_output_applied`), as a differentiated call, every other kernel, a fill's and
-    forward mode's take it.
+    A sequence exchange can supply its resolved route or collect one in `deciding`.
+    `visible_rows` zeros rows with no keys unless `_filled` gives them a masked logit.
+    An eligible output hook runs in the kernel's epilogue. All other paths apply it once
+    after attention, including a call with no tiles.
     """
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
     lengths, starts = key_value_seq_lengths, key_value_seq_starts
-    masked = with_key_starts(
-        mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
              "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
@@ -1691,12 +1684,19 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         route = resolve_implementation(implementation, query, key, published=deciding is None, **facts)
     elif deciding is None:
         generation.published(route)
-    if deciding is not None:
-        deciding.append(route)
-        return varying_like(jnp.zeros((*query.shape[:-1], value.shape[-1]), query.dtype), query, key, value)
-    # A call Rime's planner declines whose scores would not fit whole runs as Rime's route runs it
-    # (`attention_kernels.BLOCKWISE`), XLA walking each declined launch's composite.
+    if deciding is not None or (route.kernel == "tpu" and (not query.shape[-3] or not key.shape[-3])):
+        empty = jnp.zeros_like(query, shape=(*query.shape[:-1], value.shape[-1]))
+        out = varying_like(empty, query, key, value)
+        if deciding is not None:
+            deciding.append(route)
+            return out
+        out = _output_applied(out, output_hook)
+        return checkpoint_name(out, Residual.CONTEXT) if context_named else out
     resolved = 'rime' if route.kernel in RIME_ATTENDED else route.kernel
+    gate = None
+    if mask is not None and (resolved == "tpu" or generation.backend() == "tpu"):
+        mask, key_valid, key_runs, gate = tpu_visibility(
+            mask, key_valid, key_runs, filled=mask_fill is not None)
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
@@ -1711,7 +1711,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     # Pass every array operand into `forward_differentiable` explicitly rather than closing over integer or
     # bool tracers, which nested `custom_jvp` calls cannot lower as constants.
     operands, operands_of = holes(
-        {"mask": mask, "masked": masked, "segment_ids": segment_ids, "lengths": lengths, "starts": starts,
+        {"mask": mask, "segment_ids": segment_ids, "lengths": lengths, "starts": starts,
          "block_groups": block_groups, "image_groups": image_groups, "key_valid": key_valid,
          "key_runs": key_runs, "places": places, "query_slots": query_slots, "dropout_seed": dropout_seed,
          "dropout_places": dropout_places}, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
@@ -1725,7 +1725,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
 
     # A declared entrywise output hook (a model's gate) every arm takes; any other the call's output takes
     # past it all (`_Arms`).
-    hooked = _hooked_output(output_hook, mask_fill)
+    hooked = gate is None and _hooked_output(output_hook, mask_fill)
     sides, hook_of = holes(output_hook if hooked else None, lambda _: True)
     kept, prologues_of = holes(prologues, lambda _: True)
     alive, live_of = holes(live, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
@@ -1744,6 +1744,7 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             weighed = _fill_weighed(ran, mask_fill, query, key, facts)
             out = _filled(ran, weighed, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                           softcap=softcap, precision=precision, dropping=dropout_seed is not None)
+    out = _read_nothing(out, gate)
     out = out if hooked or output_hook is None else _output_applied(out, output_hook)
     return _named_context(out, route, output_hook, dropout_seed, mask_fill,
                           quantized_rule(sinks is not None, bool(dropout_rate))) if context_named else out
@@ -1823,7 +1824,7 @@ def _grouped_hook(hook: Hook | None, rows: tuple[int, ...], kv_heads: int) -> Ho
     `[B, 1, H, Dv]` laid as a grouped decode step lays its output (`decode_geometry.grouped_rows`), where each
     holds the call's every row and head (`rows`, its query's `(B, 1, H)`); None for any other, whose hook the
     call applies past its rows' ungrouping."""
-    from .kernels.templates.hooks import Kind, declared_entrywise
+    from dew.nn.kernels.hooks import Kind, declared_entrywise
 
     if hook is None or not declared_entrywise(hook.fn) or any(
             side.axes != Kind.OUTPUT or jnp.shape(side.value)[:3] != rows for side in hook.sides):
@@ -1858,7 +1859,7 @@ def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | Non
 def _prologued(query: jax.Array, key: jax.Array, prologues: tuple[Hook, Hook]) -> tuple[jax.Array, jax.Array]:
     """`query` and `key` under their prologues (`hooks.prologued`), as a route that takes none applies them
     first."""
-    from .kernels.templates.hooks import prologued
+    from dew.nn.kernels.hooks import prologued
 
     query_hook, key_hook = prologues
     return (prologued(query, query_hook.fn, query_hook.sides), prologued(key, key_hook.fn, key_hook.sides))
@@ -1946,7 +1947,7 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
 
 
 def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, precision,
-                      force_fp32_for_softmax, causal, sliding_window, mask, masked, softcap,
+                      force_fp32_for_softmax, causal, sliding_window, mask, softcap,
                       segment_ids, max_segments, lengths, starts, block_groups=None, image_groups=None,
                       key_valid=None, key_runs=None, places=None, query_slots=None, dropout_rate=0.0,
                       dropout_seed=None, dropout_places=None, wide_logits: bool = False,
@@ -1956,7 +1957,7 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     """Run one whole-sequence attention call on the kernel `attention_kernel` resolved, a decode step's where
     the decode selector chose it (`decoding`, `attention_kernels.DECODE`).
 
-    `masked` includes the key lengths and starts. Splash uses static intervals and packed IDs directly
+    Splash uses static intervals and packed IDs directly
     and Rime accepts dynamic spans too. Flash and cuDNN take packed sequences where their indexing
     matches the call. Other routes combine visibility into the mask. The reference and Rime also
     accept a masked logit fill, handled by `_filled` for other kernels.
@@ -1975,18 +1976,15 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     q_len, kv_len = query.shape[-3], key.shape[-3]
     if implementation == 'tpu' and splash_takes(
             q_len, kv_len, bias=bias is not None, query_sinks=sinks is not None and sinks.ndim > 1):
-        tpu_descriptor = splash_mask_descriptor(
-            q_len, kv_len, shard_heads(query), causal, sliding_window, mask, segment_ids=segment_ids,
+        tpu_descriptor, segment_ids = splash_inputs(
+            query.shape[0], q_len, kv_len, shard_heads(query), causal, sliding_window, mask, segment_ids,
             key_value_seq_lengths=lengths, key_value_seq_starts=starts, **visibility)
-        if isinstance(tpu_descriptor, jax.Array):
-            # Dynamic visibility already includes the documents, including cache alignment.
-            segment_ids = None
     if tpu_descriptor is not None:
-        mask = masked = None
+        mask = None
         causal, sliding_window, lengths, starts = False, None, None, None
     elif implementation != 'rime' and any(x is not None for x in visibility.values()):
-        mask = masked = visibility_mask(q_len, kv_len, causal, sliding_window, mask,
-                                        segment_ids, lengths, starts, **visibility)
+        mask = visibility_mask(q_len, kv_len, causal, sliding_window, mask,
+                               segment_ids, lengths, starts, **visibility)
         causal, sliding_window, segment_ids, lengths, starts = False, None, None, None, None
     if implementation != 'rime':
         block_groups = image_groups = key_valid = key_runs = places = query_slots = None
@@ -2000,11 +1998,10 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     if segment_ids is not None and not packed:
         if aligned:
             inside = cross_document_mask(segment_ids, causal=causal, sliding_window=sliding_window)
-            mask, masked = (inside if m is None else jnp.logical_and(m, inside) for m in (mask, masked))
+            mask = inside if mask is None else jnp.logical_and(mask, inside)
             causal, sliding_window = False, None
         else:
             mask = with_documents(mask, segment_ids)
-            masked = with_documents(masked, segment_ids)
         # cuDNN takes the documents it runs no packed sequences of as their mask, an additive bias
         # (`kernel_for_materialized_mask`): a cache's aligned ones as it took a cache's mask, a call's own
         # unbounded ones where cuDNN is named.
@@ -2023,15 +2020,16 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
                                    dropout_seed=dropout_seed, dropout_places=dropout_places,
                                    excluded=mask_fill is None)
 
-    if implementation == 'reference' or (implementation == 'xla' and (
-            sinks is not None or softcap is not None or dropout_seed is not None)):
-        return reference(query, key, value, bias, sinks, masked, segment_ids)
-
-    if implementation == 'tpu':
-        mask, lengths, starts = masked, None, None
-    elif implementation != 'rime':
-        mask = with_key_starts(mask, starts, key.shape[-3])
+    plain = implementation == "reference" or (implementation == "xla" and (
+        sinks is not None or softcap is not None or dropout_seed is not None))
+    if (plain or implementation == "tpu") and lengths is not None:
+        mask = with_key_lengths(mask, lengths, kv_len)
+        lengths = None
+    if implementation != "rime":
+        mask = with_key_starts(mask, starts, kv_len)
         starts = None
+    if plain:
+        return reference(query, key, value, bias, sinks, mask, segment_ids)
 
     def fused(query, key, value, bias, sinks, mask, segment_ids):
         return _fused_attention(query, key, value, bias, mask, causal, sliding_window,
@@ -2113,6 +2111,9 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
     or the attention launch; unless `planned` is False, a call whose caller plans the launches it runs
     itself (a work list's, `KVStore.attends_rows`), or runs none of Rime's (a masked call's), whose case
     asks Rime's planner nothing (`_planned_by_its_caller`)."""
+    tpu = named == "tpu" or generation.backend() == "tpu"
+    if tpu:
+        mask, key_valid, key_runs, _ = tpu_visibility(mask, key_valid, key_runs, filled=filled, abstract=True)
     cross = isinstance(segment_ids, CrossDocuments)
     q_len, kv_len = query.shape[-3], key.shape[-3]
     laid = (None if bias is None else bias.shape if isinstance(bias, SeparableBias | RouteBias)
@@ -2150,6 +2151,17 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
+    if tpu and case.splash_mask:
+        rows, heads, _ = case.launched
+        grid = splash_grid(heads, causal, sliding_window, mask, segment_ids,
+                           key_value_seq_lengths=key_value_seq_lengths,
+                           key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
+                           image_groups=image_groups, key_valid=key_valid,
+                           key_runs=key_runs, places=places, query_slots=query_slots)
+        if grid is not None:
+            batches, planes = grid
+            case = dataclasses.replace(case, splash_bytes=min(rows, batches) * min(heads, planes)
+                                        * q_len * kv_len * jnp.dtype(bool).itemsize)
     if not planned:
         case = dataclasses.replace(case, declined=_planned_by_its_caller)
     elif named in RIME_NAMES and target_sm() is not None:

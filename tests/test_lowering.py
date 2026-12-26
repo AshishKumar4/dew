@@ -108,23 +108,6 @@ def test_a_switch_over_triton_launches_counts_its_costliest_branch(generation):
     assert counted is not None and (counted.hardware, counted.unsized) == (21, 0), counted
 
 
-def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_name():
-    """A Mosaic GPU call's kernel name and launch (`lowered._kernel_name`) from its location's name stack
-    wherever the location nests it: its own, a call site's callee's, a fused location's part (a rewrite
-    that merged operations); a location that carries no name gives none, and the report names the call by
-    its hash."""
-    from jax.extend.mlir import ir
-
-    from dew.nn.kernels import lowered
-
-    with ir.Context():
-        named = ir.Location.name("jit(step)/attention_forward__l0123456789/mpmd_map")
-        source = ir.Location.file("model.py", 1, 1)
-        for location in (named, ir.Location.callsite(named, [source]), ir.Location.fused([source, named])):
-            assert lowered._kernel_name(location) == ("attention_forward", "0123456789")
-        assert lowered._kernel_name(ir.Location.fused([source])) is None
-
-
 def _expert_layer_step(rows: int):
     """An expert layer's loss and its arguments over `rows` tokens, top-2 of 8 experts: its grouped GEMM
     launches' rows are the routed slots, two a token."""
@@ -187,7 +170,7 @@ def _short_conv_step(rows: int):
         return causal_conv1d(x, taps, activation=True, bias=bias).astype(jnp.float32).sum()
 
     return loss, (jax.ShapeDtypeStruct((2, rows // 2, 256), jnp.bfloat16),
-                  jax.ShapeDtypeStruct((256, 4), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
+                  jax.ShapeDtypeStruct((256, 1, 4), jnp.bfloat16), jax.ShapeDtypeStruct((256,), jnp.bfloat16))
 
 
 def _selective_step(rows: int):
@@ -873,7 +856,7 @@ def test_a_held_convolution_over_an_explicit_sequence_split_is_its_whole_rows_la
 
     rng = np.random.default_rng(0)
     x = rng.normal(size=(4, 32, 8)).astype(np.float32)
-    kernel = rng.normal(size=(8, 4)).astype(np.float32)
+    kernel = rng.normal(size=(8, 1, 4)).astype(np.float32)
     places = np.arange(32)
     padded = mask == "right padded"
     valid = (places[None, :] < np.array([32, 28, 20, 9])[:, None] if padded else
@@ -920,7 +903,7 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
 
     rng = np.random.default_rng(0)
     x = rng.normal(size=(4, 32, 8)).astype(np.float32)
-    kernel = jnp.asarray(rng.normal(size=(8, 4)).astype(np.float32))
+    kernel = jnp.asarray(rng.normal(size=(8, 1, 4)).astype(np.float32))
     places = np.broadcast_to(np.arange(32), (4, 32))
     padded = mask == "right padded"
     segments = (np.where(places < 12, 1, np.where(places < 24, 2, 0)) if padded
@@ -959,7 +942,7 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
                                    jax.device_put(parents, laid[2]))
     # The partitioner sums the products in its own order: within two fp32 reductions' bound, an output of its
     # taps, an input's gradient of its own document's taps and its child's history's.
-    taps = kernel.shape[1]
+    taps = kernel.shape[-1]
     assert_fp32_reduction_bound(taken[0], whole[0], whole[1], terms=taps)
     assert_fp32_reduction_bound(taken[2], whole[2], whole[3], terms=2 * taps)
     assert taken[0].sharding.is_equivalent_to(given.sharding, 3), (taken[0].sharding, given.sharding)

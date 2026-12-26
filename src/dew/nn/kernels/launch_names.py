@@ -15,10 +15,9 @@ from typing import TYPE_CHECKING, overload
 
 from dew import _cache, _records
 from dew._code import op_provenance
-from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.templates import kept_lowerings, kernel_names
-from dew.nn.kernels.templates.kernel_names import kernel_of, launch_name
-from dew.nn.kernels.templates.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
+from dew.nn.kernels import generation, kept_lowerings, kernel_names, verdict_store
+from dew.nn.kernels.kernel_names import kernel_of, launch_name
+from dew.nn.kernels.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
 
 if TYPE_CHECKING:
     import tokamax
@@ -31,7 +30,7 @@ _log = logging.getLogger("dew.kernels")
 
 @dataclasses.dataclass
 class _Pending:
-    """The launch tracing now. Its identity is evaluated only if a Mosaic kernel asks for its name;
+    """The launch tracing now. Its identity is evaluated only if a kernel requests its name.
     bound arguments live in this tracing scope, never in the process's launch registry."""
     describe: Callable[["KernelContext"], str]
     op: str
@@ -46,6 +45,12 @@ class _Pending:
     @functools.cached_property
     def identity(self) -> str:
         return self.describe(self.caller)
+
+    @functools.cached_property
+    def shared_identity(self) -> str:
+        """The selector identity compared both at compilation and at spill settlement."""
+        selector = self.caller.symbol
+        return self.identity if selector is self.caller else self.describe(selector)
 
     @functools.cached_property
     def signature(self) -> str:
@@ -112,8 +117,7 @@ def called_name(name: str, equation) -> str:
     kernel, digest, index = kernel_of(name)
     if digest is None:
         return name
-    bodies = equation.params.get("jaxprs")
-    body = equation.params["jaxpr"] if bodies is None else bodies[0]
+    body = equation.params["jaxpr"]
     program, portable = kept_lowerings.hooked_program(body)
     final = _digest(f"{digest}|{program!r}")
     took = launch_name(kernel, final, index)
@@ -147,18 +151,7 @@ def kernels_renamed(jaxpr: "jax_core.Jaxpr") -> "jax_core.Jaxpr":
             return None
         final = called_name(name, eqn)
         params = {**eqn.params, "name": final}
-        if "meshes" not in params:
-            return eqn.replace(params=params)
-        # mpmd_map names the same kernel in its mesh, in the debug info used by the provider
-        # and assembler, and in the named scope the lowered program reports.
-        (mesh,), (body,) = params["meshes"], params["jaxprs"]
-        params["meshes"] = (dataclasses.replace(mesh, kernel_name=final),)
-        params["jaxprs"] = (body.replace(debug_info=body.debug_info.replace_func_name(final)),)
-        source = eqn.source_info
-        scopes = tuple(scope._replace(name=final) if scope.name == name else scope
-                       for scope in source.name_stack.stack)
-        return eqn.replace(params=params, source_info=source.replace(
-            name_stack=dataclasses.replace(source.name_stack, stack=scopes)))
+        return eqn.replace(params=params)
 
     return rewrite_calls(jaxpr, kernel)
 
@@ -187,6 +180,16 @@ def named(name: str | None) -> str | None:
             stated = hashlib.sha256(f"{kernel}|{pending.signature}".encode()).hexdigest(), pending.provenance
             kernel_names.state(took, stated, pending.context)
     return took
+
+
+def emitted_name(name: str) -> str:
+    """A rank-independent Triton symbol. The local name still identifies a spill and its config."""
+    pending = _TRACING.get()
+    if pending is None or pending.shared_identity == pending.identity:
+        return name
+    identity = pending.shared_identity
+    kernel, _, index = kernel_of(name)
+    return launch_name(kernel, _digest(f"{identity}|{pending.config!r}"), index)
 
 
 def kernel_identity(name: str) -> str | None:
@@ -235,7 +238,8 @@ def launch_digest() -> str | None:
     if pending.digest is None:
         digest = _digest(pending.signature)
         launch = Launch(pending.identity, pending.op, pending.config, pending.padded(),
-                        context=pending.context, provenance=pending.provenance)
+                        context=pending.context, provenance=pending.provenance,
+                        shared=pending.shared_identity)
         with _GUARD:
             _LAUNCHES.setdefault(digest, launch)
         pending.digest = digest

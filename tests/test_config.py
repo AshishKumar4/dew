@@ -242,8 +242,8 @@ def test_a_run_an_earlier_dew_saved_loads_as_this_one_reads_it(tmp_path):
     counted; row 19531: as committed updates where one batch made an update), and saves as it loaded. Its
     kernel pins an earlier Dew saved of kernels since retired from their choices (the router's 'fused',
     Sinkhorn's, SwiGLU's and the norm's 'pallas', the recurrences' 'mosaic_gpu' (the short conv's, the
-    diagonal and selective scans', the delta rule's and the rated scan's), the decode's 'step', the grouped
-    product's 'cutlass', and the retired symmetric product's and RWKV4's choices whole, and the unrolled
+    diagonal and selective scans', RWKV4's, the delta rule's and the rated scan's), the decode's 'step',
+    the grouped product's 'cutlass', the retired symmetric product's choice and the unrolled
     layer loop a run named, which a live run's config refuses, `_records.RETIRED_KERNELS`) load as no pin,
     every other pin as written:
     the loaded run's selectors choose as an unpinned run's (no route forced), so where Rime refuses a call (a

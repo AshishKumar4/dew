@@ -22,7 +22,7 @@ from dew._records import JSON
 from . import tuning
 
 if TYPE_CHECKING:
-    from .templates import assembled
+    from dew.nn.kernels import assembled
 
 _log = logging.getLogger(__name__)
 
@@ -126,7 +126,7 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
                 continue
             if kind == outcome and raw == payload:
                 return measured
-            from .templates import assembled
+            from dew.nn.kernels import assembled
 
             kernels = tuning.decoded(raw)
             if not isinstance(kernels, dict) or not all(
@@ -152,7 +152,7 @@ def store_verdict(target: str, key: str, verdict: _Verdict) -> _Verdict:
     return verdict if held is None else held
 
 
-CERTIFICATION = ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled")
+CERTIFICATION = ("dew.nn.kernels.report", "dew.nn.kernels.assembled")
 """The code a certification runs: a launch's kernels compiled alone and judged (`report`), their binaries
 read (`assembled`)."""
 

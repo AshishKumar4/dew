@@ -139,6 +139,8 @@ class AttentionCase:
     form: str = "fast"
     rows: int = 1
     launch: tuple[int, int, int] | None = None
+    splash_bytes: int = 0
+    """Per-device boolean mask storage, zero where Splash consumes structure and key IDs directly."""
     filled: bool = False
     """Whether the call weighs each key it hides at a logit of its own (`mask_fill`), which no decode kernel
     weighs: such a call is no decode step (`decodes`)."""
@@ -170,6 +172,12 @@ class AttentionCase:
     @property
     def splash_mask(self) -> bool:
         return splash_takes(self.queries, self.keys, bias=self.bias, query_sinks=self.query_sinks)
+
+    @property
+    def splash_fits(self) -> bool:
+        """A device mask is a lower bound on storage for either dense implementation."""
+        return (not self.splash_bytes or (limit := generation.device_memory()) is None
+                or self.splash_bytes <= limit)
 
     @property
     def fp32_products(self) -> bool:
@@ -366,6 +374,9 @@ TPU_SUPPORTS = (
           row=INHERENT, kind='measured'),
     _Need('softcap', lambda case: case.softcap is None or case.splash_mask,
           "flash, which takes the call where splash's descriptor cannot, has no softcap", row=INHERENT),
+    _Need('splash_fits', lambda case: case.splash_fits,
+          lambda case: f"Splash's device mask needs {case.splash_bytes} bytes per device, past "
+                       f"{generation.device_memory()} available", row='20438', kind='measured'),
     _Need('flash_fits', lambda case: not _flash_case(case) or _dense_fits(case),
           lambda case: f"flash adds the call's bias and mask as one [B, H, Q, K] array beside its gradient, "
                        f"no larger than XLA's dense step's {_dense_peak(case)} bytes, past the "
@@ -430,6 +441,8 @@ XLA_SUPPORTS = (
 )
 def _dense_fits(case: AttentionCase) -> bool:
     """Whether XLA dense attention's training step peak fits `generation.device_memory()`."""
+    if not case.splash_fits:
+        return False
     memory = generation.device_memory()
     if memory is None or _dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads,
                                          case.head_dim, jnp.dtype(case.dtype).name, case.causal) <= memory:
@@ -472,6 +485,9 @@ def _dense_peak(case: AttentionCase) -> int | None:
         placed = None
     elif found is None or found.interpreted:
         placed = jax.sharding.make_single_device_sharding(generation.placed_devices()[0])
+    elif generation.backend() == "tpu":
+        topology = generation.tpu_topology(found.generation, 1)
+        placed = jax.sharding.make_single_device_sharding(generation.compile_only_tpus(topology)[0])
     else:
         multiprocessors = generation.gpu_target().multiprocessors
         placed = jax.sharding.make_single_device_sharding(
@@ -484,8 +500,7 @@ def _dense_peak(case: AttentionCase) -> int | None:
 def _dense_peak_of(rows: int, queries: int, heads: int, keys: int, kv_heads: int, width: int, dtype: str,
                    causal: bool, placed, mesh, assumed) -> int | None:
     del mesh, assumed
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, options
     from dew.telemetry.instrumentation import compiled_memory
 
     query = jax.ShapeDtypeStruct((rows, queries, heads, width), dtype, sharding=placed)

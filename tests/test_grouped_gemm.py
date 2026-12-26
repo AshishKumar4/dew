@@ -14,7 +14,7 @@ from jax.sharding import Mesh
 from native_certificates import native_dot_ends
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
 

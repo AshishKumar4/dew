@@ -658,18 +658,10 @@ its 450 bodies again before each compile-cache hit)."""
 
 @dataclasses.dataclass(frozen=True)
 class Passes:
-    """The algebra's derivation settings: the GPU whose facts it prices for (a `GpuTarget` name; None for
-    the process's own), whether each template
-    derivation's greedy extraction is held to the exact optimum (`checked`, the test suite's oracle,
-    `dew.algebra.extract.cheapest`), the rule sets it leaves out (`without`, by name: a receipt's arm,
-    docs/design/algebra.md §1.6 and §6.4), any
-    cost-qualified dev-time rule sets enabled in scope (`dev`, `dew.algebra.rules.enabling_dev`), and the
-    options HiGHS solves the oracle's programs under (`oracle`, `dew.algebra.extract.oracle`): the exact
-    optimum (zero relative and absolute gap), MIP feasibility tolerance `1e-8` (strictly below `FEASIBLE`
-    so continuous level bounds cannot undercut directed-downward lower bounds past the slack), and no
-    presolve, whose tightened rows refused a feasible program (a level held within its slack over pieces a
-    millionth of its unit, a decode merge's priced by issue)."""
-
+    """Algebra settings for a trace. The target supplies device facts. Checked extraction
+    compares Rime's greedy solution with the exact HiGHS oracle. Rime owns the feasibility
+    tolerances and slack. The run can select development rules or leave named rule sets out.
+    """
     target: str | None = None
     checked: bool = False
     without: frozenset[str] = frozenset()
@@ -906,7 +898,7 @@ a trace held with the facts it read leaves out (`dew.nn.kernels.options.trace_co
 
 def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
     """`variable`, a context variable a trace reads only through a traced fact (the certifying device,
-    `dew.nn.kernels.templates.report.certifying_kind`): registered so the key of a trace held with the facts
+    `dew.nn.kernels.report.certifying_kind`): registered so the key of a trace held with the facts
     it read leaves it out (`READ_AS_FACTS`)."""
     READ_AS_FACTS.add(variable)
     return variable
@@ -953,18 +945,13 @@ device's launches traces again for another's. No price or kernel's name states i
 price context's own (`dew.nn.kernels.options._lowering_mode`), the same for a GPU's own unassumed lowering
 and an assumption of that GPU, which a lowering worker lowering its parent's launch makes."""
 
-KERNEL_JUDGED = _context(None)
-"""The CUDA build and the judge certification remakes its launches' kernels by in this thread
-(`dew.nn.kernels.templates.report.judging`), keyed on as `KERNEL_TUNES` is, so a program traced under one
-build's verdicts traces again under another's."""
-
 KERNEL_TRIAL = _context(None, priced=False)
 """`trial` within a trace no program emits as traced (`trial`), else None."""
 
 
 @contextlib.contextmanager
 def trial() -> Iterator[None]:
-    """A block whose traces are trials no program emits as traced (`dew.nn.kernels.templates.report`'s
+    """A block whose traces are trials no program emits as traced (`dew.nn.kernels.report`'s
     `certified`): a weighing of a region's forms (`fused_gemm.analysis`), a route asking whether a launch
     keeps its tile; their launches certify nothing, a program tracing them for itself certifying each. Keyed
     on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program never takes a trial's trace and its launches
@@ -1097,7 +1084,7 @@ class Carried:
 
     def traced(self, *apart) -> "Carried":
         """These states a program's trace reads (`_traced_names`): those JAX keys its traces on and Dew's
-        contexts but the judge's certification (`KERNEL_JUDGED`) and a library's sentinel (`UNPORTABLE`),
+        contexts except for a library's sentinel (`UNPORTABLE`),
         its process's own: what a program's
         key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
         process states alike, no cache's location or logging setting; nor the contexts `apart`."""
@@ -1111,7 +1098,7 @@ def _traced_names(*apart) -> frozenset[str]:
 
     return frozenset({*config.trace_context_names(),
                       *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
-                        if context not in RECORDING and context is not KERNEL_JUDGED
+                        if context not in RECORDING
                         and context not in UNPORTABLE and context not in apart)})
 
 

@@ -306,6 +306,24 @@ def fp8_blocks_on_host(weight, block: Block, *, rounded=np.asarray) -> tuple[np.
     return np.ascontiguousarray(codes), scale_inv
 
 
+def e8m0_on_host(exponents):
+    """The float32 scale `2 ** (b - 127)` of each E8M0 exponent byte `b` (uint8 or float8_e8m0fnu), exact down
+    to byte 0's subnormal `2 ** -127`, and NaN for byte 255."""
+    return exponents.view(ml_dtypes.float8_e8m0fnu).astype(np.float32)
+
+
+def mxfp8_on_host(codes, exponents):
+    """MXFP8 `codes` `[..., n]` float8_e4m3fn under their blocks' E8M0 bytes `[..., n / 32]` in float32, which
+    keeps every representable product exact: E4M3's least code under byte 0 is `2 ** -136`, below bfloat16's
+    subnormals, and NumPy keeps float32 subnormals where XLA's CPU may flush them. A source's load and a
+    packed bank's export both read a bank's values here (`dew.interop.codecs`,
+    `dew.quantization.PackedDecode`), so a value left as loaded is its code's bit for bit, a NaN's among
+    them."""
+    scales = e8m0_on_host(exponents)
+    values = codes.astype(np.float32).reshape(*scales.shape, codes.shape[-1] // scales.shape[-1])
+    return (values * scales[..., None]).reshape(codes.shape)
+
+
 def fp8_block_cast(x, block: Block) -> tuple[jax.Array, jax.Array]:
     """`fp8_blocks_on_host`' cast in a traced program, on a matrix where it computes, to the same bytes: a
     frozen FP8 product's activation rows (`dew.quantization`). No value is refused and no scale rounded to

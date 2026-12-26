@@ -1967,22 +1967,46 @@ def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(ax
     gathered_matrices_move_once(axes, 8, seeds=seeds)
 
 
+@pytest.mark.mesh(devices=2)
 def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the_choice():
     """A rung a checkpoint or a saved plan recorded reading the looped block gathered (`loop_gathered`,
     `StepCompiler.climb_to`) is the step's own only where its loop leaves the plan that choice
     (`Loop.gathered` False): a loop stating its own reading, gathered or "sharded", reads its block as it
     states, and its step reads no restored gathering, which would record a gathered program its passes
     never run and ask its sharded twin again on a miss."""
-    from types import SimpleNamespace
-
-    stepping = SimpleNamespace(staging=SimpleNamespace(sites=()))
-    for stated, kept in ((False, True), ("sharded", False), (True, False)):
-        model = tiny(num_layers=3, loop=Loop(2, layers=(1, 3), gathered=stated))
-        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), key=0, checkpoints=None, tracker=None)
-        variables = jax.eval_shape(model.init, jax.random.key(0), jnp.zeros((1, 16), jnp.int32))
+    # Holding every layer separately isolates the gather decision from the storage choice.
+    for fsdp, steps, stated, kept in ((2, 2, False, True), (2, 2, "sharded", False), (2, 2, True, False),
+                                       (1, 2, False, False), (2, 1, False, False)):
+        whole = TrainerAdvanced(layout=Layout(stage_local=False, min_shard=1))
+        model = tiny(num_layers=3, loop=Loop(steps, layers=(1, 3), gathered=stated))
+        trainer = Trainer(LMObjective(model, 16), optax.sgd(0.1), mesh=MeshSpec(fsdp=fsdp), advanced=whole)
         compiler = trainer._compiler
         compiler.loop_gathered = True
-        assert compiler.stated_gathering(stepping, variables) is kept, stated
+        assert compiler.stated_gathering(trainer._stepping(), trainer.objective.drawn_shapes()) is kept
+
+    # FSDP exists, but no loop read needs a gather. Replaying a sharded run's saved
+    # plan must keep this run's layer banks and its per-layer moment values.
+    model = tiny(num_layers=8, loop=Loop(3, layers=(2, 6)))
+    for local in (False, True):
+        layout = Layout(stage_local=local, min_shard=1_000_000, tolerance=1., host=("opt_state",))
+        trainer = Trainer(LMObjective(model, 16), optax.adamw(1e-3), mesh=MeshSpec(fsdp=2),
+                          advanced=TrainerAdvanced(layout=layout))
+        state = trainer.place()[0]
+        trainer._compiler.loop_gathered = True
+        assert not trainer._compiler.stated_gathering(trainer._stepping(), state.variables)
+        assert ("stages" in state.variables["params"]) is local
+        stored = trainer.stored(state)
+        assert (len(jax.tree.leaves(state.opt_state)) < len(jax.tree.leaves(stored.opt_state))) is local
+    # The destination keeps layers apart and pads its host vocabulary over FSDP. Unstacking
+    # the supplied state must also place its embedding and both Adam moments at that width.
+    layout = Layout(min_shard=1, tolerance=1., host_parameters=("params/embed_tokens/embedding",))
+    receiving = Trainer(LMObjective(model, 16), optax.adamw(1e-3), mesh=MeshSpec(fsdp=2),
+                        advanced=TrainerAdvanced(layout=layout))
+    converted = receiving._staging.received(receiving.objective, state)
+    for tree in (converted.variables["params"], *converted.opt_state[0][1:]):
+        table = tree["embed_tokens"]["embedding"]
+        assert len(table) == VOCAB + 1
+        np.testing.assert_array_equal(table[-1], 0)
 
 
 def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,

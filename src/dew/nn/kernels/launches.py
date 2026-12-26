@@ -2,6 +2,7 @@
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import threading
 from collections.abc import Callable
@@ -11,10 +12,9 @@ from jax._src import config as jax_config, core as jax_core
 from jax.experimental import pallas as pl
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew import _cache
+from dew import _cache, _records
 from dew.nn import programs
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import kernel_names, outputs
+from dew.nn.kernels import generation, kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
 _REGISTERING = threading.Lock()
@@ -24,6 +24,7 @@ _REGISTERING = threading.Lock()
 def _register_triton() -> None:
     """Register the primitive bodies once at the first launch, preserving JAX's own lowerings."""
     from jax._src.pallas.triton import lowering
+    from jax.extend.pallas import register_lowering_rule
 
     from dew._rime.op_work import reduced_precision
     from dew.nn.derivative_kinds import marked_call_p
@@ -34,11 +35,36 @@ def _register_triton() -> None:
         return jax_core.eval_jaxpr(call_jaxpr, (), *args)
 
     with _REGISTERING:
+        register_lowering_rule(_LocalTriton, _lower_local, "gpu")
         for primitive, body in ((marked_call_p, marked), (correctly_rounded_divide_p, triton_divide),
                                 (jax.lax.reduce_precision_p, reduced_precision)):
             if primitive not in lowering.triton_lowering_rules:
                 lowering.register_lowering(primitive)(
                     lowering.lower_fun(body, multiple_results=primitive.multiple_results))
+
+
+@dataclasses.dataclass(frozen=True)
+class _LocalTriton:
+    params: object
+    symbol: str
+
+
+def _lower_local(ctx, *operands, compiler_params: _LocalTriton, jaxpr, name, **params):
+    """Give JAX the common symbol for both the custom call and the embedded Triton function."""
+    from jax._src.pallas import pallas_call as pallas
+
+    from dew.nn.kernels import kept_lowerings
+
+    symbol = compiler_params.symbol
+    _, digest, _ = kernel_names.kernel_of(name)
+    body = jaxpr.replace(debug_info=jaxpr.debug_info.replace_func_name(symbol))
+    with _records.scoped(kept_lowerings.CALLER, name):
+        # The original compiler parameters route through Pallas's platform dispatcher.
+        outputs = pallas._pallas_call_lowering(ctx, *operands, compiler_params=compiler_params.params,
+                                                jaxpr=body, name=symbol, **params)
+    if digest is not None:
+        kernel_names.bind_caller(ctx.module_context.module, outputs[0], digest)
+    return outputs
 
 
 def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
@@ -47,10 +73,15 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
     carries and `tuning._reached` reads its launch back by; its body traced as a launch's (`_traced`), its
     outputs typed as its operands make them (`_typed`); an `out_shape` gives its shapes as its operands'
     axes (`outputs.Output`), its call declaring their dimensions (`outputs.declared`)."""
-    from dew.nn.kernels.templates import launch_names
+    from dew.nn.kernels import launch_names
 
     name = launch_names.named(name)
     _register_triton()
+    if (symbol := launch_names.emitted_name(name)) != name:
+        from jax.experimental.pallas import triton
+
+        if isinstance(params.get("compiler_params"), triton.CompilerParams):
+            params["compiler_params"] = _LocalTriton(params["compiler_params"], symbol)
     out_shape = params.get("out_shape")
     traced = _traced(kernel, params.get("interpret"))
     held = _typed(lambda typed: pl.pallas_call(traced, name=name, **{**params, "out_shape": typed}),

@@ -138,7 +138,7 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
     all-zero group indices so reverse-mode lowers to a parallel `reduce_sum` instead of a serialized
     `scatter-add` (row 18758). Otherwise gathers via `_rows_groups` (`promise_in_bounds`) so each group's
     rows sum back to that group, preserving Explicit sharding and `OUTPUT_DIMS` metadata."""
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    from dew.nn.kernels.outputs import OUTPUT_DIMS
 
     axis = list(axes).index(GROUPS)
     # Its type's own spec, its sums to take kept (`explicit_placement`), where an Explicit axis splits it.

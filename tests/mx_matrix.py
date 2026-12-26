@@ -26,9 +26,8 @@ from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from low_precision_support import spread
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import formats, gemm, generation, mx_quantize
-from dew.nn.kernels.templates import product
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels import formats, gemm, generation, mx_quantize, product
+from dew.nn.kernels.hooks import Hook
 from dew.nn.precision import at_least_fp32, twice_scaled
 
 DEPTH = 256

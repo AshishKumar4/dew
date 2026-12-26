@@ -17,6 +17,7 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import Dtype, PrecisionLike
 
 from dew._rime.op_work import eight
+from dew.nn.kernels.product import SCALE_DEPTH
 
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
@@ -35,7 +36,6 @@ from ..precision import (
 )
 from ..sharding import explicit_spec
 from . import generation, targets
-from .templates.product import SCALE_DEPTH
 
 
 def interpreted(interpret_on_cpu: bool) -> bool:

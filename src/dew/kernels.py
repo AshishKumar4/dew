@@ -79,6 +79,7 @@ class Kernels:
     ssd: Literal['pallas', 'rime', 'tpu', 'xla'] | None = None
     swiglu: Literal['rime', 'xla'] | None = None
     top_k: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
+    wkv4: Literal['rime', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     # End of the kernel choices.
 
     def named(self) -> dict[str, str]:

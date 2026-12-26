@@ -350,10 +350,12 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
     manual region on a compile-only client); and every route takes the kernel its target prefers
     (`Route.kernel == Route.preferred`), none generic for a refusal no one named, but a derivative handed to
-    the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967). Its experts'
-    exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
+    the ordinary products and the grouped hooks Rime's GEMMs do not take yet (row 19967); and every launch
+    it planned runs as one, none XLA's Rime pass declined after partitioning (`declined_launches`, row
+    20259). Its experts' exchange and scatter cliffs are the H100 step's, which lowers its dispatch alike
     (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
     from dew.nn.kernels.generation import compile_only_gpus, routes
+    from dew.telemetry.instrumentation import declined_launches
     from dew.training import MeshSpec
     from dew.training.ahead import compile_ahead
 
@@ -369,7 +371,8 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     trainer = trainer_of(model, MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)), steps=4)
     with routes() as taken:
         ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
-    assert ahead.starts
+    assert ahead.starts and trainer.executable is not None
+    assert not declined_launches(trainer.executable)
     # A reverse pass's derivative products Rime's GEMMs hand to the ordinary ones are the selector's by design
     # (a handoff); its grouped products whose hooks Rime's element programs do not say (a side read over whole
     # columns) are XLA's, refused under that code alone, until those programs say them (row 19967). The rest
@@ -398,8 +401,8 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     call's output, each failed it, and XLA inlined each launch's composite (a 32K-key B300 step's attention
     looped over its key blocks in XLA's fusions)."""
     from dew.nn.attention_masks import key_words
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
-    from dew.nn.kernels.templates import assembled
     from dew.training import MeshSpec
 
     keys = 256
@@ -602,12 +605,13 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows and zero
     register spills."""
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from kernel_compile import compiling_for, kernel_calls, lowered_for
+    from kernel_compile import compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels import assembled, axes as side_axes
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates import assembled, axes as side_axes
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.telemetry.instrumentation import hlo_instructions

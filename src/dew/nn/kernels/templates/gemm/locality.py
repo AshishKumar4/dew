@@ -25,7 +25,7 @@ from jax.extend import core
 from dew.nn import programs
 from dew.nn.derivative_kinds import FieldHook
 from dew.nn.kernels import tuning
-from dew.nn.kernels.templates.axes import blocks_of
+from dew.nn.kernels.axes import blocks_of
 
 _log = logging.getLogger(__name__)
 
@@ -622,7 +622,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
     chosen, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
-    from dew.nn.kernels.templates.axes import entries, is_whole, run_of
+    from dew.nn.kernels.axes import entries, is_whole, run_of
 
     from .hooks import ColumnLocal, column_local, local_unit
     from .quantized import forms_of

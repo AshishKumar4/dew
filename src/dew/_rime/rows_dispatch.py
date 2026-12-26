@@ -164,12 +164,14 @@ def target_sm() -> str | None:
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
-def target_facts() -> tuple[int, int]:
+def target_facts(sm: str | None = None) -> tuple[int, int]:
     """The active target's multiprocessors and the shared memory a block of it may opt into, as XLA describes
     the device Rime's lowering plans for (`generation.gpu_target`'s: a real GPU's own, an assumed one's
-    stated or canonical); zero where unknown, which Rime reads as its catalog part's. Every plan Dew asks of
-    Rime reads them, so its admission, a residual's shape and the launches its lowering emits are planned
-    alike."""
+    stated or canonical); zero where unknown or where `sm` names another architecture than the active target,
+    which Rime reads as `sm`'s catalog part's. Every plan Dew asks of Rime reads them, so its admission, a
+    residual's shape and the launches its lowering emits are planned alike."""
+    if sm is not None and sm != target_sm():
+        return 0, 0
     target = generation.gpu_target()
     return target.multiprocessors or 0, target.shared_limit or 0
 
@@ -181,7 +183,7 @@ def io_dtype_tag(dtype: DTypeLike) -> str | None:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ChannelWalk:
-    """One shard's diagonal or selective scan. Admission, the forward's checkpoint shape and the
+    """One shard's diagonal, WKV4 or selective scan. Admission, the forward's checkpoint shape and the
     backward all read the same plan for the device that will execute the scan."""
 
     sm: str
@@ -195,6 +197,7 @@ class ChannelWalk:
     rows_dtype: str | None = None
     biased: bool = False
     slots: tuple[int, int] | None = None
+    wkv4: bool = False
 
     def declined(self) -> str | None:
         """The planner's first reason for declining either direction."""
@@ -205,7 +208,7 @@ class ChannelWalk:
         plan = _channel_plan(self, backward=False)
         if plan["reason"] is not None:
             raise ValueError(plan["reason"])
-        return plan["layout"]["tokens"]
+        return plan["layout"]["turn" if self.wkv4 else "tokens"]
 
     def reverse_group(self, operand_bytes: int) -> ChannelWalk:
         """Size a reverse launch so its checkpoints and partials fit beside one copy of the token operands.
@@ -240,7 +243,7 @@ def _channel_plan(walk: ChannelWalk, *, backward: bool):
         walk.sm, batch, length, channels, io_dtype=walk.io_dtype, gate_dtype=walk.gate_dtype,
         gate_group=walk.group, states=walk.states, rows_dtype=walk.rows_dtype, biased=walk.biased,
         has_starts=walk.starts, backward=backward, sm_count=walk.multiprocessors,
-        slots_given=given, slots_held=held)
+        slots_given=given, slots_held=held, wkv4=walk.wkv4)
 
 
 @functools.lru_cache(maxsize=512)

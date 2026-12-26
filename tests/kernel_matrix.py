@@ -144,7 +144,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "channel_walk": {
         "generation": ("sm90", "sm80"),
-        "op": ("diagonal_scan",),
+        "op": ("diagonal_scan", "wkv4"),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },

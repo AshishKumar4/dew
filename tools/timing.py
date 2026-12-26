@@ -91,10 +91,16 @@ def built(case: dict, cell: dict, arm: dict) -> tuple:
 
 @functools.cache
 def instrument():
-    """dew.telemetry.benchmark as the window holds it, loaded once from its file under a name of its own (it
-    imports only jax, numpy and the standard library), so an arm's tree's own copy is never read, and Dew
-    itself is not imported by a process that has opened a backend (its numerical policy would warn)."""
-    return loaded("_timing_instrument", os.environ.get("DEW_TIMING_INSTRUMENT", INSTRUMENT))
+    """Load the window's timer and share its process-wide CUPTI owner with the arm's own imports.
+
+    An older arm may have no timing coordinator. Load it from the instrument's tree before arm setup,
+    once under its package name, so setup cannot create a second owner.
+    """
+    path = Path(os.environ.get("DEW_TIMING_INSTRUMENT", INSTRUMENT))
+    owner = "dew.telemetry._cupti"
+    if owner not in sys.modules:
+        loaded(owner, path.with_name("_cupti.py"))
+    return loaded("_timing_instrument", path)
 
 
 def worker(clock: str) -> int:
@@ -103,13 +109,14 @@ def worker(clock: str) -> int:
     request a JSON line on stdin, each answer one on stdout."""
     import jax
 
+    timing = instrument() if clock == "device" else None
     for module in filter(None, os.environ.get("DEW_TIMING_SETUP", "").split(",")):
         importlib.import_module(module)
     held: dict[str, tuple] = {}
     with contextlib.ExitStack() as stack:
         timer = None
-        if clock == "device":
-            timer = stack.enter_context(instrument().device_time())
+        if timing is not None:
+            timer = stack.enter_context(timing.device_time())
         out = sys.stdout
         for line in sys.stdin:
             request = json.loads(line)

@@ -40,10 +40,10 @@ from dew._facts import Facts
 from dew._files import is_uri
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._stated import HeldTraceback, Unestablished
+from dew.nn.kernels import refusals
 from dew.telemetry.compiles import Took
 
 from . import generation, tuning
-from .templates import refusals
 
 if TYPE_CHECKING:
     from .options import OuterProgram
@@ -382,7 +382,7 @@ def _context() -> list:
 
     _, mesh, placement, variables, *rest = trace_context()
     settings = {name: value for name, value in jax.config.values.items() if name not in _APART}
-    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES), _cache.KERNEL_JUDGED.value, mesh,
+    return [settings, _cache.carried().traced(_cache.KERNEL_TUNES), mesh,
             placement, [(variable.name, held) for variable, held in variables], rest]
 
 

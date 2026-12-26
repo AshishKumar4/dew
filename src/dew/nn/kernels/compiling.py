@@ -27,8 +27,7 @@ from jax.extend.mlir.dialects import sdy, stablehlo
 
 from dew import _cache, _records, communicators
 from dew._devices import RIME_PLATFORMS, deviceless, xla_flag
-from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import generation, refusals, targets
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import custom_call_kind
 
@@ -808,9 +807,8 @@ class _Requirements:
     convolution: bool = False
     int8: bool = False
     ieee: bool = False
-    reads_binaries: bool = False
-    """Whether any region calls a Mosaic GPU or Pallas-Triton kernel (`reads_binaries`), a branch no run
-    takes among them: XLA compiles every region, so certification reads each."""
+    triton: set[str] = dataclasses.field(default_factory=set)
+    """Symbols of all Triton calls, including those inside other control flow regions."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -824,7 +822,9 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
                 needs.convolution = True
             case "stablehlo.custom_call":
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
-                needs.reads_binaries |= custom_call_kind(target) in ("mosaic_gpu", "triton")
+                if custom_call_kind(target) == "triton":
+                    config = ir.DictAttr(op.attributes["mhlo.backend_config"])
+                    needs.triton.add(ir.StringAttr(config["name"]).value)
             case "stablehlo.dot_general" if not needs.ieee:
                 types = [ir.RankedTensorType(arg.type).element_type for arg in list(op.operands)[:2]]
                 needs.int8 |= any(isinstance(t, ir.IntegerType) and ir.IntegerType(t).width == 8
@@ -950,7 +950,7 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
         return
     computations = hlo.computations_held(module)
     ahead = [(each, places) for computation in computations for each in computation.instructions
-             if each.opcode == "custom-call" and each.custom_call_target == "mosaic_gpu_v2"
+             if each.opcode == "custom-call"
              and (places := dict(each.frontend_attributes.map).get(SETTLED))]
     instructions = {each.id: each for computation in computations for each in computation.instructions}
     within = {each.id: computation.id for computation in computations for each in computation.instructions}
@@ -1017,8 +1017,8 @@ def compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     kernel spills refused, the program `relower`ed past it); any other is its first compile, certification
     neither loaded nor read. `first` is its first compile where another thread made it (`attempts`);
     `kept_from` given, the lowering the kept executable was compiled from is appended to it."""
-    if reads_binaries(lowered):
-        from dew.nn.kernels.templates import report
+    if triton_names(lowered):
+        from dew.nn.kernels import report
 
         executable = report.kept(lowered, options, relower=relower, first=first, kept_from=kept_from,
                                  pool_gather=pool_gather)
@@ -1089,10 +1089,6 @@ def _program_identity(lowered: jax.stages.Lowered) -> str:
     return "" if devices is None else compiler.program_identity(lowered._lowering.stablehlo(), devices)
 
 
-def reads_binaries(lowered: jax.stages.Lowered) -> bool:
-    """Whether a compile of `lowered` reads its kernels' binaries: where any of its regions runs a Mosaic GPU
-    or a Pallas-Triton launch (`_requirements`' one walk of them all, a branch no run takes among them, read
-    by its custom call's target alone). A program of Pallas-Triton launches alone spills as a Mosaic one does
-    (`binaries` reads a Triton launch's by its custom kernel's tag), so a launch's feedback is the same
-    whatever kernels share its program."""
-    return _requirements(lowered).reads_binaries
+def triton_names(lowered: jax.stages.Lowered) -> frozenset[str]:
+    """The Triton kernel names in this module, including symbols without a Dew launch digest."""
+    return frozenset(_requirements(lowered).triton)

@@ -74,6 +74,7 @@ from dew.interop.routes import (
     TorchRoute,
     VerifiedRoute,
     WrapperRoute,
+    decoder_binding,
     lazy_route,
     media_wrapper,
     routed_source,
@@ -101,7 +102,7 @@ from dew.nn.autoencoders import AutoEncoder
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.diffusion_gemma import DiffusionGemma
-from dew.nn.kernels.formats import NvFp4
+from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
 from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
@@ -584,11 +585,11 @@ class Pretrained(decoders.ReleaseRecord):
         "block_bidirectional"}}` lets that layer kind's tokens read their whole block
         (`AttentionMixer.bidirectional_blocks`, a call's `block_groups`) on any decoder or wrapper this loads
         natively, and "causal" turns a release's back off. A saved model states it in its own config. `dex`
-        attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's 4-bit weights as
-        their codes, frozen NVFP4 matrices (`quantized_loads.packed_banks`, exactly its values) in
-        `QUANTIZATION` that their layers multiply (`gemm.nvfp4_product`) and an export decodes: an MXFP4
-        source's routed experts (row 4516) and a ModelOpt source's W4A16_NVFP4 Linears (row 8550); one that
-        is not stays dense, named in the log.
+        attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's weights as
+        their codes, frozen NVFP4 matrices and MXFP8 banks (`quantized_loads.packed_banks`, exactly its
+        values) in `QUANTIZATION` that their layers multiply (`gemm.nvfp4_product`, `gemm._rime_mxfp8`) and an
+        export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts and a ModelOpt source's
+        W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
         name_or_dir, trust_remote_code = released_source(
@@ -1296,7 +1297,7 @@ class _Options:
         before it reads a weight, rather than load without them."""
         unread_overrides(self.overrides, route)
         if self.packed_weights:
-            raise ValueError(f"packed_weights serves the 4-bit weights of a model Dew translates; {route} "
+            raise ValueError(f"packed_weights serves a source's codes in a model Dew translates; {route} "
                              "loads its weights dense")
         if self.dex is not None:
             raise TypeError(f"{route} takes no differential extension")
@@ -1323,9 +1324,13 @@ class _Options:
         if self.packed_weights:
             codec = source_quantization(routed.config)
             if codec is None:
-                raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; "
+                raise ValueError("packed_weights serves a quantized source's weights as their codes; "
                                  "this source states no quantization")
-            quantized_loads.refuse_unrounded(headers, codec, self.dtype)
+            def slots(held):
+                binding = decoder_binding(routed.config, routed.route, held, codec, headers=True)
+                return decoders.expert_slots(binding)
+
+            quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
 
 
 class RecordedBundle(NamedTuple):
@@ -1716,7 +1721,7 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
     pipeline = (single_file is not None or dduf_file is not None
                 or (gguf_file is None and _is_pipeline(reference.directory(directory))))
     if gguf_file is not None and options.packed_weights:
-        raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; a GGUF "
+        raise ValueError("packed_weights serves a quantized source's weights as their codes; a GGUF "
                          "file's blocks are dequantized as it is read")
     if options.text_only and (pipeline or composite is not None or fallback is not None):
         _no_language_model(reference.name, "composite release" if composite is not None else
@@ -1950,21 +1955,11 @@ def _spelled_source_weights(spelling: Mapping[str, str], model: CausalTransforme
 
 
 def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.Stored], directory: Path,
-                    route: DecoderRoute | VerifiedRoute, options: _Options, checked: decoders.Checked, *,
-                    quantized: bool) -> _Built:
-    """A decoder of a registered family, or of one it was verified as (tier 2), as `route` read it.
-    `quantized` says the source ships weights in a quantization format; `checked` names the
-    spellings the load checked equal before decoding."""
-    match route:
-        case DecoderRoute(record=translated):
-            verified = None
-            # The route's record is its own; this load edits a copy of it.
-            record = NativeFields(CausalTransformer, translated)
-            # translate_config refused every model_type but a registered family's name.
-            family = _records.text(config.get("model_type"), "model_type")
-        case VerifiedRoute(verified=verified):
-            family = verified.entry(config, tensors.keys())
-            record = verified.translate(config, tensors, family)
+                    binding: decoders.DecoderBinding, options: _Options, checked: decoders.Checked, *,
+                    quantized: bool, verified: bool) -> _Built:
+    """Load a registered or verified decoder, checking source aliases at the stored precision."""
+    entry = binding.family
+    record = NativeFields(CausalTransformer, binding.record)
     if options.max_seq_len is not None:
         record["max_seq_len"] = options.max_seq_len
     # A bundle's language model alone (`text_only`) reads its decoder's tensors under the bundle's names, and
@@ -1975,7 +1970,7 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
         specs = tensor_specs(tensors)
         tensors = LazyTensors(
             {name: spec for name, spec in specs.items() if name not in media}, tensors.__getitem__)
-    read, readings = decoders.read_decoder(tensors, record, family, param_dtype=options.param_dtype,
+    read, readings = decoders.read_decoder(tensors, record, entry, param_dtype=options.param_dtype,
                                            lazy=options.streaming, checked=checked)
     variables = decoders.with_constants(read, record, directory)
     decoders.held_depths(record, variables["params"])
@@ -1990,7 +1985,6 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
     # (GPT-2's and GPT-NeoX's prepare), or whose names a checkpoint may spell
     # otherwise (a bare GPT2Model's or ModernBertModel's, `DecoderFamily.spelling`),
     # has no raw-name bindings.
-    entry = decoders.family_entry(family)
     layouts, retained = ((), {})
     if entry.preserve_source_layout or (entry.prepare is decoder_parts.DecoderFamily.prepare
                                         and entry.spelling is decoder_parts.as_stored):
@@ -2003,7 +1997,7 @@ def _decoder_source(config: Mapping[str, object], tensors: Mapping[str, unread.S
         export_adapter = partial(unprepared_export, entry.unprepare, built, layouts, retained,
                                  {layout.name for layout in layouts} | set(retained), {}, None,
                                  bundle_media_sections(config) if media else None)
-    elif verified is None and not entry.preserve_source_layout:
+    elif not verified and not entry.preserve_source_layout:
         # The family's own encoder, the inverse `PretrainedDecoder.from_model` writes
         # through too. A quantized source keeps its packed format by going back
         # over its source names (`weight_layouts`) where it binds them; a family
@@ -2224,6 +2218,7 @@ def _load_composite_source(source: sources.SourceReference, root: Path, descript
                               description.tokenizer_folder, **description.fields)
 
 
+
 class _Translated(NamedTuple):
     """A native source translated (`_translated`): its model bound, and what `save` needs to write a
     quantized source back (`_decoded`)."""
@@ -2237,27 +2232,27 @@ def _translated(config: Mapping[str, object],
                 route: DecoderRoute | WrapperRoute | DiffusionGemmaRoute | VerifiedRoute,
                 tensors: Mapping[str, unread.Stored], directory: Path, options: _Options) -> _Translated:
     """`config`'s native model and variables over `tensors`, as `route` reads them: a quantized source's
-    weights decoded, or its 4-bit weights held packed (`packed_weights`, `quantized_loads.packed_banks`),
+    weights decoded, or those it packs held as their codes (`packed_weights`, `quantized_loads.packed_banks`),
     the decoder, media wrapper or DiffusionGemma translated and checked against its tree, and any stored
     input scales bound. No processor, generation config or bundle is built."""
     loop, config = loops.stated(config), loops.without_section(config)
     tensors, own = (tensors, {}) if loop is None else loops.apart(tensors, config)  # A residual-read loop's.
-    banks: dict[str, NvFp4] = {}
+    banks: dict[str, PackedBank] = {}
     packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
     aliases: tuple[tuple[str, str], ...] | None = None
     given, param_dtype, reading = tensors, options.param_dtype, options
     # The source's quantization, resolved once for every reader of it below.
     codec = source_quantization(config)
+    binding = decoder_binding(config, route, tensors, codec)
     if options.packed_weights:
         assert codec is not None, "a load asks that its source is quantized first (`refuse_unserved`)"
         from dew.interop.quantized_weights import source_aliases
 
-        quantized_loads.refuse_unrounded(lambda: tensors, codec, options.dtype)
-        packing, banks, compared = quantized_loads.packed_banks(tensors, codec)
+        packing, banks, compared = quantized_loads.packed_banks(
+            tensors, codec, slots=decoders.expert_slots(binding), dtype=options.dtype)
         # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
         # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
-        aliases = source_aliases(tensors, config, codec, media=isinstance(route, WrapperRoute),
-                                 packed=compared)
+        aliases = source_aliases(tensors, config, codec, binding=binding, packed=compared)
         tensors = packing
         # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
         # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
@@ -2268,12 +2263,12 @@ def _translated(config: Mapping[str, object],
         packed = (weight_records(codec, given, banks, None), codec.scale_dtype(given)) if banks else None
     tensors, quantized, scale_dtype, checked = decoded_weights(
         tensors, config, codec, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
-        media=isinstance(route, WrapperRoute), aliases=aliases)
+        binding=binding, aliases=aliases)
     if packed is not None:
         quantized, scale_dtype = {**quantized, **packed[0]}, packed[1]
     grid = stored_grid(quantized)
-    match route:
-        case DiffusionGemmaRoute():
+    match binding:
+        case None:
             from dew.interop import diffusion_gemma
 
             model = diffusion_gemma.build(config, dtype=options.dtype, max_seq_len=options.max_seq_len)
@@ -2283,17 +2278,17 @@ def _translated(config: Mapping[str, object],
                 tensors, config, param_dtype=param_dtype, lazy=reading.streaming, checked=checked)
             built = _Built(model, variables, config, {**config, "dtype": options.dtype}, (), {},
                            partial(diffusion_gemma.export_weights, vision=vision))
-        case WrapperRoute(wrapper=wrapper):
+        case decoders.DecoderBinding():
+            built = _decoder_source(config, tensors, directory, binding, reading, checked,
+                                    quantized=codec is not None, verified=isinstance(route, VerifiedRoute))
+        case wrapper:
             built = _wrapper_source(config, wrapper, tensors, directory, reading, checked)
-        case DecoderRoute() | VerifiedRoute():
-            built = _decoder_source(config, tensors, directory, route, reading, checked,
-                                    quantized=codec is not None)
     model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
                                                           grid)
     variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
         variables = jax.tree.map(lambda leaf: leaf.read() if isinstance(leaf, SourceLeaf) else leaf,
-                                 variables, is_leaf=lambda leaf: isinstance(leaf, NvFp4))
+                                 variables, is_leaf=lambda leaf: isinstance(leaf, PACKED_BANKS))
     # A model the source's input scales changed holds none of the checked draw's axes: a bundle draws them.
     axes = built.axes if model is built.model else None
     held = _Translated(built._replace(model=model, variables=variables, axes=axes), quantized, scale_dtype)

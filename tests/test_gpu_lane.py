@@ -145,6 +145,31 @@ def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cach
     assert not any(q["list"][0].startswith(f"{root}{cpu}/") for q in lists for root in roots)
 
 
+def test_a_recut_uses_this_gpus_largest_run_unless_the_whole_file_was_incomplete(
+        ci, monkeypatch, cache_worker):
+    url, stored, _ = cache_worker
+    cached(monkeypatch, url)
+    python, held, file = ci.PYTHONS[0], "NVIDIA-A10-GenuineIntel-6-106", "tests/test_a.py"
+    monkeypatch.setenv("DEW_SPLIT_DURATIONS", "durations.json")
+    gib = 2 ** 30
+    cuts = {f"{file}#{group}": (file, group, "") for group in ("1/2", "2/2")}
+
+    def record(group, **values):
+        key = ci.record_key(python, ci.row(python, file, group), held)
+        stored["/" + key] = json.dumps({"depends": [file], "peak": gib, **values}).encode()
+
+    def reservations():
+        runs = ci.lane_measures(python, cuts, held, os.environ["DEW_XLA_CACHE_TOKEN"])
+        return [ci.gpu_needs(runs[name], 20 * gib)[1] for name in cuts]
+
+    record("", arena=20 * gib)
+    record("1/2", gpu_pools=0, gpu_arena=8 * gib)
+    record("2/2", gpu_pools=0, gpu_arena=10 * gib)
+    assert reservations() == [10 * gib, 10 * gib]
+    record("", depends=None, gpu_pools=0)
+    assert reservations() == [20 * gib, 20 * gib]
+
+
 def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_files(
         ci, tmp_path, monkeypatch, cache_worker):
     url, stored, _ = cache_worker
@@ -152,17 +177,25 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
     interpreter(tmp_path, "3.12")
     fetcher(tmp_path)
     gib = 2 ** 30
-    for name in names:
-        key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0}
-        stored["/" + key] = json.dumps(record).encode()
-    key = ci.record_key("3.12", ci.row("3.12", names[0], ""), ci.run_keys.device_class())
-    stored["/" + key] = json.dumps({**json.loads(stored["/" + key]), "arena": 10 * gib}).encode()
+    key = ci.record_key("3.12", ci.row("3.12", names[1], ""), ci.run_keys.device_class())
+    record = {"key": None, "depends": [names[1]], "peak": gib, "shares": 0, "gpu_pools": 0}
+    stored["/" + key] = json.dumps(record).encode()
+    # The first file's runs are another GPU class's, its lane borrowing the most of them: a red one of the
+    # larger peak, which records no arena, and a green one's arena. Older records, whose pools are their two
+    # GPUs' sum, stand on this class and another, and size nothing.
+    record = {"key": None, "depends": [names[0]], "peak": gib, "shares": 0}
+    older = {"pools": 0, "arena": 20 * gib}
+    for held, measured in (
+            ("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "gpu_pools": 0, "gpu_arena": None}),
+            ("NVIDIA-A100-GenuineIntel-6-106", {"gpu_pools": 0, "gpu_arena": 10 * gib}),
+            ("NVIDIA-B200-GenuineIntel-6-106", older), (ci.run_keys.device_class(), older)):
+        stored["/" + ci.record_key("3.12", ci.row("3.12", names[0], ""), held)] = json.dumps(
+            {**record, **measured}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))
     out = tmp_path / "verdict.json"
     assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
     runs = [lane_runs(tmp_path, Path(name).stem)[0] for name in names]
-    # The first worker's proved 10-GiB arena exceeds both its 1-GiB live peak and the 8-GiB floor.
+    # The first worker's proved 10-GiB arena exceeds both its 2-GiB live peak and the 8-GiB floor.
     assert [float(share) for share, *_ in runs] == [0.125, 0.1]
     assert overlapping(runs) == 1  # the two 25-GiB reservations do not fit the 40-GiB lane together
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({names[0]: [8 * gib, 50 * gib]}))
@@ -175,10 +208,17 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
 def test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_memory(
         ci, tmp_path, monkeypatch, cache_worker):
     """A lane seeing two GPUs (two emulated H100s, a node's pair) is answered a line for each by nvidia-smi,
-    and XLA takes a process's fraction of each: the file's share is of the GPU holding less, 40 GiB here, its
-    10-GiB arena a quarter of it."""
+    and XLA takes a process's fraction of each: a file's share is of the GPU holding less, 40 GiB here, its
+    10-GiB arena a quarter of it beside another file, as a run that held 10 GiB on each says. The same file
+    alone has the lane's whole share, its pool growing."""
+    from types import SimpleNamespace
+
+    import jax
+
+    from tools.armada import followed
+
     url, stored, _ = cache_worker
-    [name] = gpu_lane_at(tmp_path, monkeypatch, url, 1)
+    names = gpu_lane_at(tmp_path, monkeypatch, url, 2)
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
     (tmp_path / "bin/nvidia-smi").write_text(
         "#!/bin/sh\ncase \"$*\" in *memory.total,memory.reserved*) printf '82488, 568\\n41528, 568\\n';; "
@@ -186,14 +226,21 @@ def test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_m
     interpreter(tmp_path, "3.12")
     fetcher(tmp_path)
     gib = 2 ** 30
-    key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-    stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0,
-                                    "arena": 10 * gib}).encode()
-    monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 15 * gib]}))
+    stats = [{"peak_bytes_in_use": used, "peak_pool_bytes": 10 * gib} for used in (gib, gib // 2)]
+    devices = [SimpleNamespace(memory_stats=lambda said=said: said) for said in stats]
+    monkeypatch.setattr(jax, "local_devices", lambda backend: devices)
+    arena, peak = followed.gpu_memory()
+    for name in names:
+        key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
+        stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": peak, "shares": 0,
+                                        "gpu_pools": 0, "gpu_arena": arena}).encode()
+    monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 15 * gib] for name in names}))
     out = tmp_path / "verdict.json"
-    assert ci.gpu_lane("3.12", [name], out, cache="off", processes=2, deadline=600.0) == 0
-    [(share, *_)] = lane_runs(tmp_path, Path(name).stem)
-    assert float(share) == 0.25
+    assert ci.gpu_lane("3.12", names, out, cache="off", processes=2, deadline=600.0) == 0
+    assert ci.gpu_lane("3.12", names[:1], out, cache="off", processes=2, deadline=600.0) == 0
+    beside, alone = lane_runs(tmp_path, Path(names[0]).stem)
+    assert float(beside[0]) == 0.25 and beside[-1] == "true"
+    assert (alone[0], alone[-1]) == ("0.5", "false")
 
 
 def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_share(
@@ -243,7 +290,7 @@ def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_sha
     for name, inputs in itertools.product([*names, "tests/test_spawner.py"], (None, common)):
         at = "/" + ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class(), inputs)
         stored[at] = json.dumps({"key": None, "depends": [name], "row": {}, "reads": [], "peak": 4 * 2 ** 30,
-                                 "shares": int(name == "tests/test_spawner.py"), "pools": 0}).encode()
+                                 "shares": int(name == "tests/test_spawner.py"), "gpu_pools": 0}).encode()
     # Their first green runs gone, as the bucket's expiry takes them, so the lane runs them again by these
     # measures rather than reusing those runs of exactly these inputs (a row keeps each green run's set).
     for at in [at for at in stored if "-sets/" in at or "-green/" in at]:
@@ -259,7 +306,7 @@ def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_sha
     assert overlapping([*measured, ran("test_spawner")[-1]]) >= 2, "a followed spawner packs with the rest"
     gib, budget = 2 ** 30, 40 * 2 ** 30
     assert ci.gpu_needs({"depends": None, "peak": 4 * gib}, budget) == (budget, budget)
-    held = {"depends": [], "peak": 4 * gib, "shares": 2, "pools": gib}
+    held = {"depends": [], "peak": 4 * gib, "shares": 2, "gpu_pools": gib}
     assert ci.gpu_needs(held, budget) == (6 * gib, 19 * gib), "6 GiB, twice more for its children, and 1 GiB"
     assert ci.gpu_lane("3.12", [], out, cache="on", processes=4, deadline=600.0) == 0
     assert json.loads(out.read_text()) == {"rows": []}, "an empty lane runs nothing"

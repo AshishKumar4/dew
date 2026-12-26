@@ -1,4 +1,4 @@
-"""Dew's hooks (`templates.hooks.Hook`) as Rime's element programs: a hook's traced function, entrywise over
+"""Dew's hooks (`hooks.Hook`) as Rime's element programs: a hook's traced function, entrywise over
 its site's tile and its side operands' tiles, built through Rime's one hook Builder (`rime.HookBuilder`) into
 the program a GEMM composite's `hook`, `prologue_a` or `prologue_b` attribute carries (its canonical text).
 
@@ -61,9 +61,9 @@ def tag(dtype) -> str:
 
 def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple[bool, str, str]:
     """How a side lying on `axes` spans the element's place: by its group, each of its rows, each of its
-    columns (`*`), a block of `span` of its depths (`/span`, a `templates.axes.depth_blocks` axis), or one
+    columns (`*`), a block of `span` of its depths (`/span`, a `axes.depth_blocks` axis), or one
     value for all of them (`-`)."""
-    from dew.nn.kernels.templates.axes import blocks_of
+    from dew.nn.kernels.axes import blocks_of
 
     row, col = tile_axes
     spans = [span for axis in axes if (span := blocks_of(axis)) is not None]
@@ -81,9 +81,9 @@ def _side_index(axes: Sequence[str | None], tile_axes: tuple[str, str]) -> tuple
 
 
 def _whole(axes: Sequence[str | None]) -> int | None:
-    """Where a side held whole (`templates.axes.WHOLE_AXIS`, as a call or a launch names it) lies among its
+    """Where a side held whole (`axes.WHOLE_AXIS`, as a call or a launch names it) lies among its
     `axes`, None for any other side."""
-    from dew.nn.kernels.templates.axes import is_whole
+    from dew.nn.kernels.axes import is_whole
 
     return next((at for at, axis in enumerate(axes) if is_whole(axis)), None)
 
@@ -118,7 +118,7 @@ def _entries(tile: SideTile, axes: Placing, tile_axes: tuple[str, str]) -> list[
     """The sides a program reads of one side operand on `axes` (its tile as the hook takes it, `tile`), each
     beside where it reads it (`_side_index`'s): the side itself; a packed side's column parts (`Parts`, one
     `_Declared` side on `+*/count`, or plain `*` where `count == 1`); or a side held whole (its tile the tuple
-    of its entries, `templates.axes.entries`), each entry `at` of `count` as Rime reads the operand laid flat
+    of its entries, `axes.entries`), each entry `at` of `count` as Rime reads the operand laid flat
     (`side_operands`): part `at` of the one launch axis the entries span (`+at/count`), or slot `at` of
     `count` where they span none (`#at/count`)."""
     if isinstance(axes, Parts):

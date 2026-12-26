@@ -30,10 +30,9 @@ from model_support import attending
 
 from dew import _devices
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, verdict_store
+from dew.nn.kernels import assembled, compiling, generation, refusals, report, sass, verdict_store
 from dew.nn.kernels.generation import routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
-from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
 from dew.nn.numerics import Numerics
 from dew.objectives.lm import LMObjective
 from dew.telemetry.compiles import Compiles
@@ -347,50 +346,6 @@ def test_a_program_is_its_jit_within_another_trace_and_keys_its_statics_as_jit_d
     np.testing.assert_array_equal(drawn(jax.random.key(0)), jax.random.normal(jax.random.key(0), (2,)))
 
 
-def _field(number: int, value: bytes | int) -> bytes:
-    """One protobuf field: a varint, or bytes length-delimited."""
-    def varint(n: int) -> bytes:
-        out = b""
-        while True:
-            out += bytes([(n & 0x7F) | (0x80 if n > 0x7F else 0)])
-            n >>= 7
-            if not n:
-                return out
-
-    if isinstance(value, int):
-        return varint(number << 3) + varint(value)
-    return varint(number << 3 | 2) + varint(len(value)) + value
-
-
-def _cubin(registers: int, frame: int) -> bytes:
-    """An ELF holding one `.nv.info` section stating a kernel's registers and stack frame, as a cubin does."""
-    import struct
-
-    names = b"\0.shstrtab\0.nv.info\0"
-    info = b"".join(struct.pack("<BBHII", 0x04, attribute, 8, 0, value)
-                    for attribute, value in ((0x2F, registers), (0x11, frame)))
-    sections_at = 64 + len(names) + len(info)
-    header = (b"\x7fELF\x02\x01\x01" + b"\0" * 9
-              + struct.pack("<HHIQQQIHHHHHH", 2, 190, 1, 0, 0, sections_at, 0, 64, 0, 0, 64, 3, 1))
-    sections = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-                struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, 64, len(names), 0, 0, 1, 0),
-                struct.pack("<IIQQQQIIQQ", 11, 0x70000000, 0, 0, 64 + len(names), len(info), 0, 0, 4, 0)]
-    return header + names + info + b"".join(sections)
-
-
-def _kernel_proto(name: str, registers: int, frame: int) -> bytes:
-    """MosaicGpuKernelProto wire fixture (jaxlib/mosaic/gpu/mosaic_gpu.proto). The reader accepts
-    the same record on builds with a Python descriptor and ones exposing only a native reader."""
-    return (_field(1, 4) + _field(8, _cubin(registers, frame))
-            + _field(9, f"{name}_mosaic_gpu_kernel".encode()) + _field(10, 1024))
-
-
-def _thunk(calls: int, kernels: list[bytes]) -> bytes:
-    """A thunk's proto naming `calls` Mosaic GPU custom calls, each kernel proto in a message of its own."""
-    return b"".join(_field(2, _field(1, b"mosaic_gpu_v2")) for _ in range(calls)) + b"".join(
-        _field(3, _field(5, kernel)) for kernel in kernels)
-
-
 def _templated(**fields):
     """A one-layer decoder in bfloat16, its attention the template's under its tests (`attending`): its
     forward selects and reports kernels, a draw's premise."""
@@ -467,18 +422,6 @@ def test_a_draw_within_a_draw_takes_the_draws_program():
         warm = draw(jnp.arange(3.0))
     assert not again.programs, again.programs
     np.testing.assert_array_equal(np.asarray(warm), np.asarray(cold))
-
-
-def test_a_thunk_whose_kernel_binary_is_missing_refuses_rather_than_reading_as_no_spill(capfd):
-    """A valid envelope carries binary bytes in field five. No native UTF-8 parser should read them."""
-    kernels = [_kernel_proto("dew_gmm__l0123456789", 168, 0), _kernel_proto("dew_tgmm", 255, 344)]
-    both = assembled.carried_entries([("", _thunk(2, kernels))])
-    errors = capfd.readouterr().err
-    assert not errors, errors
-    read = [(k.kernel, k.launch, k.registers, k.frame, k.shared) for k, _ in both]
-    assert read == [("dew_gmm", "0123456789", 168, 0, 1024), ("dew_tgmm", None, 255, 344, 1024)]
-    with pytest.raises(ValueError):
-        assembled.carried_entries([("", _thunk(2, [_kernel_proto("dew_gmm", 168, 0)]))])
 
 
 @COMPILE_ONLY
@@ -584,7 +527,7 @@ def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
     mesh)."""
     from jax.sharding import AxisType
 
-    from dew.nn.kernels.templates.replay import replay_mesh
+    from dew.nn.kernels.replay import replay_mesh
 
     explicit, auto = AxisType.Explicit, AxisType.Auto
     first, second, plain = (jax.make_mesh((1, 1), ("data", "model"), axis_types=kinds)
@@ -643,27 +586,27 @@ def test_a_plain_jit_on_this_gpu_certifies_its_launch_there_and_runs():
 @COMPILE_ONLY
 @lowers("sm90")
 @pytest.mark.parametrize("constant", [False, True], ids=["no-constant", "a-constant"])
-def test_an_executable_carries_each_mosaic_and_triton_kernels_binary_once(constant):
+def test_an_executable_carries_each_triton_kernel_binary_once(constant):
     """An XLA fusion's cubin is unrelated to either Pallas launch, even beside a constant."""
-    from kernel_compile import lowered_for, staged_copy
+    from kernel_compile import lowered_for, triton_kernel
 
     def added(x_ref, y_ref, o_ref):
         o_ref[...] = x_ref[...] + y_ref[...]
 
-    copy = staged_copy((128, 128), jnp.float32)
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
+    doubled = triton_kernel(lambda x: x * 2, shape, "dew_doubled__l0123456789")
     table = np.arange(128 * 128, dtype=np.float32).reshape(128, 128) if constant else 0
 
     def program(x, y):
         launched = pl.pallas_call(added, out_shape=shape, grid=(1,), name="dew_added__l0123456789",
                                   compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=1))(x, y)
-        return jnp.concatenate([copy(launched), jnp.sin(x) + table]).sum(axis=1)
+        return jnp.concatenate([doubled(launched), jnp.sin(x) + table]).sum(axis=1)
 
     compiled = lowered_for(program, (shape, shape), "sm90").compile()
     found = assembled.binaries(compiled)
     assert len(found) == 2 and all(binary.registers > 0 and not binary.spills for binary in found)
     launched = [(binary.kernel, binary.launch) for binary in found if binary.launch]
-    assert launched == [("dew_added", "0123456789")]
+    assert set(launched) == {("dew_added", "0123456789"), ("dew_doubled", "0123456789")}
 
 
 @ALIKE_ON_EVERY_BACKEND
@@ -698,8 +641,7 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
     """The same program staged at two effort levels needs two actual compiler requests."""
     from jax._src import compiler, config
 
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, options
 
     run, x = owned_program(lambda x: x + 3), jnp.ones(11)
     make, requests = compiler.get_compile_options, []
@@ -771,8 +713,7 @@ def test_a_program_within_another_takes_the_enclosing_programs_options():
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_under_an_eager_transformation_compiles_under_its_own_options():
     """A jit keeps its options under transforms and cannot borrow a different jit's executable."""
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, options
 
     def double(x):
         return x * 2.0
@@ -806,10 +747,8 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     import kernel_compile as kc
 
     assert _devices.nvdisasm() is not None
-    unread = assembled.Binary("gemm_mosaic_gpu_kernel", None, 168, 0, "mosaic_gpu", 1024, sass=None)
-    (found,) = kc.reports({}, [unread])
-    assert "machine code" in found.unread
-    assert found.failure(232448, 0) is not None
+    unread = assembled.Binary("product", None, 168, 0, "triton", 1024, sass=None, uses_tmem=False)
+    assert kc.resource_failures([unread], 232448)
 
 
 def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp_path, monkeypatch):

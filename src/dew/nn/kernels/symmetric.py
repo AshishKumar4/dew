@@ -25,7 +25,7 @@ def _on_rime(dtype, precision: PrecisionLike, out_dtype) -> bool:
     """Whether a real symmetric square of `dtype` operands into `out_dtype` is the product Rime's symmetric
     kernel multiplies: 16-bit or fp32 operands (TF32 products, the default precision's), its fp32 sums
     neither promoted above the default precision nor refused (`product.declared`)."""
-    from dew.nn.kernels.templates.product import declared
+    from dew.nn.kernels.product import declared
 
     if jnp.dtype(dtype) not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)):
         return False

@@ -1,8 +1,4 @@
-"""What a compiled program's kernels assembled to, read from the executable's thunks: each Mosaic GPU
-and Pallas-Triton kernel's binary (`binaries`), its registers, stack frame, spills, shared memory and
-ptxas's notes (`Binary`), and the thunks and custom kernels a run launches. A kernel's name carries the
-launch that traced it (`LAUNCH_SUFFIX`, `launch_names.named`), so a binary names its launch and config.
-Certification and the compile gate read them (`report.certified`, tests/kernel_compile.py)."""
+"""Read the Rime and Triton binaries, registers, stack frames and shared memory from XLA thunks."""
 
 import dataclasses
 import math
@@ -15,10 +11,9 @@ import rime as _rime
 from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
-from jax.extend import mosaic_gpu as mosaic_gpu_records
 
-from dew.nn.kernels.templates.kernel_names import LAUNCH_SUFFIX, MOSAIC_TARGET, kernel_of, launch_name
-from dew.nn.kernels.templates.sass import (
+from dew.nn.kernels.kernel_names import LAUNCH_SUFFIX, kernel_of, launch_name
+from dew.nn.kernels.sass import (
     moves_of,
     reconfigured,
     roles_moved,
@@ -28,8 +23,6 @@ from dew.nn.kernels.templates.sass import (
     uses_tmem,
 )
 
-MOSAIC_BINARY = 8
-"""The direct gpu_binary field of jaxlib/mosaic/gpu/mosaic_gpu.proto's MosaicGpuKernelProto."""
 SERIALIZED = frozenset({*(f"C751{digit}" for digit in range(6)), "C7519", "C7520"})
 """The codes of ptxas's notes (`AssemblerNote`) of a kernel's warpgroup MMAs serialized, each product waited
 for before the next issues (C7520 a warpgroup arrive ptxas inserted in a divergent path, as a branch on a
@@ -187,15 +180,13 @@ def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]
 
 def carried_entries(thunks: list[tuple[str, bytes]], *,
                     named: Collection[str] = ()) -> list[tuple[Binary, bytes]]:
-    """Every Mosaic GPU and Pallas-Triton kernel binary in `thunks` (`executable_thunks`) undecoded, paired
+    """Every Rime and Pallas-Triton kernel binary in `thunks` (`executable_thunks`) undecoded, paired
     with its raw cubin ELF, so a caller decodes the same extracted payloads (`decoded_entry`) without
     re-serializing or re-parsing thunks. Unmarked Triton kernels without `LAUNCH_SUFFIX` are kept only when
     their base name appears in `named`."""
     found: list[tuple[Binary, bytes]] = []
     for name, proto in thunks:
         fields = proto_fields(proto)
-        if MOSAIC_TARGET in proto or ELF in proto:
-            found.extend(_mosaic_entries(proto, fields))
         if ((kernel := _custom_kernel(name, fields)) is not None
                 and (kernel[0].startswith("rime_") or LAUNCH_SUFFIX.search(kernel[0])
                      or kernel_of(kernel[0])[0] in named)):
@@ -239,10 +230,13 @@ def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
             if decoded or (spills and binary.spills) else binary for binary, elf in entries]
 
 
-def carried(executable, decoded: bool = False, spills: bool = False) -> list[Binary]:
+def carried(executable, name: str, *, spills: bool = False) -> list[Binary]:
     """`binaries`' reading of an executable jaxlib compiled (a kernel's compiled alone,
     `lowered.compiled_alone`), its thunks read one at a time (`carried_thunks`)."""
-    return decoded_entries(carried_entries(executable.carried_thunks()), decoded=decoded, spills=spills)
+    entries = carried_entries(executable.carried_thunks(), named=(name,))
+    if not any(binary.traced == name for binary, _ in entries):
+        raise ValueError(f"no binary of standalone kernel {name}")
+    return decoded_entries(entries, decoded=False, spills=spills)
 
 
 def launched_kernels(thunks: list[tuple[str, bytes]]) -> list[tuple[str, int]]:
@@ -287,37 +281,8 @@ def proto_fields(message: bytes) -> dict[int, list]:
     return fields
 
 
-def _mosaic_entries(proto: bytes, fields: dict[int, list]) -> list[tuple[Binary, bytes]]:
-    """Read only kernel payloads through the native schema. Enclosing thunk messages can hold
-    arbitrary bytes where that schema expects UTF-8. Count every named call, even a missing binary."""
-    kernels = []
-
-    def visit(message: bytes, parts: dict[int, list]) -> int:
-        binaries = parts.get(MOSAIC_BINARY)
-        if (binaries and isinstance(binaries[-1], bytes) and binaries[-1].startswith(ELF)
-                and (record := mosaic_gpu_records.kernel_record(message)) is not None):
-            elf = record["gpu_binary"]
-            kernel = binary_of(record["kernel_name"], elf, spilled=record["spilled_bytes"])
-            notes = tuple(AssemblerNote(*note) for note in record["assembler_notes"])
-            kernels.append((dataclasses.replace(kernel, shared=record["smem_bytes"], notes=notes), elf))
-            return 0
-        calls = 0
-        for values in parts.values():
-            for value in values:
-                if value == MOSAIC_TARGET:
-                    calls += 1
-                elif isinstance(value, bytes) and (MOSAIC_TARGET in value or ELF in value):
-                    calls += visit(value, proto_fields(value))
-        return calls
-
-    calls = visit(proto, fields)
-    if len(kernels) != calls:
-        raise ValueError(f"a thunk names {calls} Mosaic GPU calls but carries {len(kernels)} kernel binaries")
-    return kernels
-
-
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
-            kind: str = "mosaic_gpu", spilled: int | None = None, listing: str | None = None) -> Binary:
+            kind: str = "triton", spilled: int | None = None, listing: str | None = None) -> Binary:
     """The `Binary` of the kernel `function` from its cubin `elf` and ptxas's `spilled` bytes: its `.nv.info`
     registers, frame and threads (parsed by `_rime.inspect_cubin_bytes`; a Mosaic module compiles one
     kernel function), `decoded` its SASS findings (`sass_findings_of`), and its register reconfiguration

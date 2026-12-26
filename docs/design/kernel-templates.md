@@ -384,7 +384,7 @@ isolated when workers compile different placements and precision policies concur
   - the releases' own code.
   
   So no check compares the algebra with itself. `chosen(reference)` keeps meaning the naive oracle, never the algebra's plain-JAX mainloop.
-- **One hook system** (`templates.hooks`, §4): attention's hooks, a GEMM's and the fuser's stages are each a `Hook(fn, sides)`, one identity tracer's and one lowering check's. A recurrence's `Hooks` are its transition's static forms (§12's transition values), algebra rather than hooks.
+- **One hook system** (`hooks`, §4): attention's hooks, a GEMM's and the fuser's stages are each a `Hook(fn, sides)`, one identity tracer's and one lowering check's. A recurrence's `Hooks` are its transition's static forms (§12's transition values), algebra rather than hooks.
 - **Deleted when each one's scoreboard row is met:**
   - `decode_attention.py`: deleted with the attention templates, Rime's decode the GPU default;
   - the hand Triton attention and the paged arms;

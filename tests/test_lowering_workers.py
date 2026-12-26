@@ -1,8 +1,5 @@
-"""Certification's Mosaic GPU lowerings made by processes of their own (`lowering_workers`): a block
-certifying launches beside its trace ships them to lowering workers, and its certification of each reads every
-kernel they lowered, lowering none of them again under the interpreter lock its trace runs under."""
+"""Worker isolation, Triton lowering reuse and launch placement."""
 
-import collections
 import contextlib
 import subprocess
 import sys
@@ -16,35 +13,7 @@ import pytest
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import launch_names, lowering_workers
-
-
-def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = True,
-          meshed: bool = True, placed: bool = True,
-          stand_in: tuple[int, str] | None = None) -> collections.Counter:
-    """The lowering workers' and the lowerings' events told as a block certifies `gradient` beside its trace
-    on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
-    for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
-    `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
-    its own GPU traces (`generation.gpu_target`); not `meshed`, traced under no mesh, its operands placed on
-    the GPU alone, as a served step traces its layers; not `placed`, its operands' types naming no device, as
-    a served step's on its one GPU; certified for the part `stand_in` names (its multiprocessors and kind)
-    where given, else for the mesh's device. Certified past the verdicts any earlier run kept
-    (`kernel_compile.certifying_aside_afresh`)."""
-    mesh = kc._device("sm90")
-    certifying = (mesh.devices.flat[0] if stand_in is None else generation.compile_only_gpus(
-        "sm90", 1, multiprocessors=stand_in[0], device_kind=stand_in[1])[0])
-    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()) if placed else None
-    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=whole) for shape, dtype in shapes)
-    tracing = (_placed_alone(mesh) if not assumed else kc.compiling_for("sm90", mesh) if meshed
-               else _unmeshed("sm90"))
-    with (tracing,
-          generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
-          else contextlib.nullcontext(),
-          kc.certifying_aside_afresh(certifying) as told):
-        jax.jit(gradient).trace(*operands)
-    return told
+from dew.nn.kernels import generation, launch_names, lowering_workers
 
 
 def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them():
@@ -52,7 +21,7 @@ def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_
     capture replays it): its program takes each operand as the call typed it, a weakly typed one weak, as a
     lowering worker's recipe states it (`lowering_workers._Array`); its kernels' names read its operands'
     weak types, so a replay typing every operand strongly named them apart from its worker's (row 19911)."""
-    from dew.nn.kernels.templates import replay
+    from dew.nn.kernels import replay
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("launch",))
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
@@ -62,28 +31,6 @@ def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_
     placed = lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False)
     lowered = replay.replayed(closed, placed, name="replayed")
     assert [each.weak_type for each in jax.tree.leaves(lowered.in_avals)] == [True, False]
-
-@contextlib.contextmanager
-def _unmeshed(gpu: str):
-    """Within the block, a program traced for a compile-only GPU of `gpu` under no mesh, within its block of
-    shared memory (`kernel_compile.compiling_for`'s, its mesh aside)."""
-    from jax.experimental.mosaic.gpu import core as mgpu_core
-
-    shared = generation.gpu_target(gpu).shared_limit
-    with generation.assumed(gpu), mgpu_core.artificial_shared_memory_limit(shared):
-        yield
-
-
-@contextlib.contextmanager
-def _placed_alone(mesh):
-    """Within the block, a program placed on `mesh`'s compile-only GPU with none assumed, within its block of
-    shared memory (`kernel_compile.compiling_for`'s, its assumption aside)."""
-    from jax.experimental.mosaic.gpu import core as mgpu_core
-
-    shared = generation.gpu_target(mesh.devices.flat[0].device_kind).shared_limit
-    with jax.set_mesh(mesh), mgpu_core.artificial_shared_memory_limit(shared):
-        yield
-
 
 SETTINGS = ("every slot read", "slots reached", "staged verify", "held rows", "fanned streams",
             "part of a model", "watched positions", "live rows", "discovered probes", "loss scale",
@@ -245,19 +192,14 @@ def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_im
 
 @COMPILES_ON_CPU
 def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
-    """A Pallas Triton launch (the gated delta rule's chunk solve, `fla_gdn.kkt_solve`) lowered within a
-    lowering worker's hold (`kept_lowerings.holding`) asks the worker's provider for its lowerings, as a
-    Mosaic GPU launch does, so the worker sends them back: held for Mosaic GPU's alone, they asked its
-    process's own provider, which sent none, and its parent lowered each again (a cold MLA step's row norms,
-    forward and backward, when they were Pallas's)."""
-    from dew.nn.kernels import fla_gdn
-    from dew.nn.kernels.templates import kept_lowerings
+    """A worker intercepts the launch and keys the real Triton lowering for reuse by the parent."""
+    from dew.nn.kernels import fla_gdn, kept_lowerings
 
-    asked: list[str] = []
+    asked = []
 
     class Asked(kept_lowerings.PallasLowerings):
         def lookup(self, request):
-            asked.append(type(request).__module__)
+            asked.append(self.keyed(request))
 
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90")[:1], ("data",))
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
@@ -267,7 +209,7 @@ def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings()
     with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")),
           kept_lowerings.holding(Asked(None, launch_names.kernel_identity))):
         jax.jit(fla_gdn.kkt_solve).trace(keys, decay, beta).lower()
-    assert kept_lowerings._PROVIDERS["triton lowering"] in asked, asked
+    assert asked and all(asked)
 
 
 @COMPILES_ON_CPU
@@ -279,9 +221,8 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
     import contextvars
 
     from dew import _records
-    from dew.nn.kernels import mamba_ssd, options as kernel_options
+    from dew.nn.kernels import compiling, mamba_ssd, options as kernel_options, refusals, report
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import compiling, refusals, report
 
     op = mamba_ssd.ChunkCumsum()
 
@@ -343,6 +284,42 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
             assert executable is not None and op.remaining(bound) == relief
 
 
+@COMPILES_ON_CPU
+def test_an_aside_spill_takes_relief_when_every_trace_has_a_new_opaque_context():
+    import contextvars
+
+    from test_kernel_compile_registers import _shared_refusal
+
+    from dew import _records
+    from dew.nn.kernels import mamba_ssd, options, refusals, report
+
+    mesh = kc._device("sm90")
+    whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.float32, sharding=whole) for shape in ((1, 256, 8), (8,)))
+    op = mamba_ssd.ChunkCumsum()
+    settings = {"chunk": 64, "exact_sums": False, "interpret": False}
+    opaque = contextvars.ContextVar("client")
+    contexts = iter((object(), object()))
+    refusal = _shared_refusal()
+
+    def constrained(lowered, compile_it):
+        if any(config == first for _, config in refusals._launches(lowered)):
+            raise refusal
+        return compile_it(lowered)
+
+    def step(dt, a):
+        with _records.scoped(opaque, next(contexts)):
+            return op(dt, a, None, **settings)
+
+    with kc.compiling_for("sm90", mesh), refusals.scope(), kc.certifying_aside_afresh(mesh.devices.flat[0]):
+        first = op.remaining(op.bind(*args, None, **settings))
+        with report.compiling_alone(constrained):
+            lowered = options.owned_program(step).lower(*args)
+        launched = refusals._launches(lowered)
+        assert launched and all(config != first for _, config in launched)
+        assert any(miss.config == first and miss.stepped for miss in refusals.misses())
+
+
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
     """A process whose OS refuses it a lowering worker (no memory, no process left): a launch offered to its
     workers is told not lowered there at once, so it is lowered here, never left waiting on a worker none will
@@ -368,7 +345,7 @@ def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
     return lowering_workers._recipe(lowering_workers._Taken(
         op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None,
         target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
-        states=states, context=contextvars.Context(), axes=(), inputs=None))
+        states=states, context=contextvars.Context(), axes=()))
 
 
 def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
@@ -413,7 +390,7 @@ def test_dews_kernels_import_where_the_system_states_no_resource_module():
     failed (`ModuleNotFoundError`) before any kernel ran."""
     # `None` in `sys.modules` refuses the import, as a system with no such module does.
     program = ("import sys; sys.modules['resource'] = None; "
-               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
+               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.lowering_workers")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr[-2000:]
 

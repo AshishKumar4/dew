@@ -1,4 +1,4 @@
-"""Dew: a GEMM's hooks' side operands (`templates.hooks.Side`) as its launches take them: each checked against
+"""Dew: a GEMM's hooks' side operands (`hooks.Side`) as its launches take them: each checked against
 the launch axes its hook's operands follow (`split`), read at each row by XLA's program (`rows`), squeezed of
 its dimensions of one for a launch (`launchable`), or taken as an output's tiles (`finished`); a kernel
 gradient's epilogue's over its gradient (`gradient_sides`, `gradient_epilogue`)."""
@@ -9,9 +9,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.nn.kernels.templates import axes as side_axes_of
-from dew.nn.kernels.templates.axes import GROUPS, RUNS, WHOLE_AXIS
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels import axes as side_axes_of
+from dew.nn.kernels.axes import GROUPS, RUNS, WHOLE_AXIS
+from dew.nn.kernels.hooks import Hook, Side
 
 LAUNCH_AXES = {'prologue': ('rows', 'depth'), 'epilogue': ('rows', 'columns')}
 """The launch axes each hook's side operands may follow; `groups` too beside them (`split`), which a launch

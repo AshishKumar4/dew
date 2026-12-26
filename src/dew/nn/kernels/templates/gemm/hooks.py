@@ -75,7 +75,7 @@ class Hooks:
         (`axes.hook_axes`): a kernel gradient's epilogue's at its tile's one group (`group_tiles`), a side by
         group otherwise over the tile's rows: the one rule every reader of a hook's side tiles takes (its
         lowering's, its key's, its cost's, its traced epilogue's, its locality's and its launch's)."""
-        from dew.nn.kernels.templates import axes
+        from dew.nn.kernels import axes
 
         selected = self.group_tiles and name == 'epilogue'
         return tuple(axes.hook_axes(each, selected=selected) for each in getattr(self, name + '_axes'))
@@ -85,7 +85,7 @@ class Hooks:
         `dtypes`, each laid as the hook takes it (`side_axes`; a run's its rows by the narrowed output's
         columns, `axes.run_columns`; one held whole the tuple of its entries, `axes.entries`), as
         `jax.ShapeDtypeStruct`s."""
-        from dew.nn.kernels.templates import axes
+        from dew.nn.kernels import axes
 
         positions = getattr(self, name + '_broadcast')
 

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from dew.nn.kernels import formats, gemm, generation
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.hooks import Hook
 
 
 def _exact(seed: int, shape: tuple[int, ...], *, exponents=(0, 1, 2)) -> np.ndarray:

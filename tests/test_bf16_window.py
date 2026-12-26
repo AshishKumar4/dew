@@ -434,7 +434,7 @@ def test_gemm_over_a_window_its_packed_product_does_not_take_multiplies_its_deco
 
 
 def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_rimes_read():
-    """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`templates.product.declared`).
+    """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`product.declared`).
     row 13686: a call routed to the decoded matrix's product took no read of the window."""
     # Finite dyadics, sixteenths of small integers, their zeros positive: the identity's sums are each one
     # weight exactly (a signed zero's survival is the codec's own test).

@@ -31,11 +31,10 @@ from tokamax._src import config as tokamax_config
 from dew import _cache, _coordination, _records
 from dew._records import JSON
 from dew.nn import programs
-from dew.nn.kernels import generation, targets, tuning_evidence
+from dew.nn.kernels import compiling, generation, refusals, targets, tuning_evidence
+from dew.nn.kernels.axes import whole
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from dew.nn.kernels.pick_store import _described, _launch_json, _read, _store, _timings, _timings_json
-from dew.nn.kernels.templates import compiling, refusals
-from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.tuning import (
     _TIMINGS,
     KernelOp,
@@ -59,8 +58,8 @@ from dew.nn.kernels.tuning import (
 if TYPE_CHECKING:
 
     from dew._rime import facts as cost
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.pick_store import _Fresh, _Store
-    from dew.nn.kernels.templates import assembled
 
 _log = logging.getLogger(__name__)
 
@@ -166,7 +165,7 @@ def _resource_exhausted(payloads: Mapping[str, bytes]) -> bool:
     refusal, its error's `payloads`: `compiling.resources_asked`). Its registers and threads past a block's
     are judged before it launches (`past_block`). Any other failure, device memory's included, is the
     kernel's or the tuner's, and propagates."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     return bool(compiling.resources_asked(payloads))
 
@@ -200,7 +199,7 @@ def _candidates(op: KernelOp, ba: tokamax.BoundArguments) -> list[Hashable]:
 def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> bool:
     """Whether the tuner may time `config` for `ba`'s launch (`_candidates`): the launch takes it as a pin
     (`KernelOp.pinnable`), and the GPU's assembler does not refuse it alone (`report.certified`)."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels import report
 
     completed = op.completed(ba, config)
     return op.pinnable(ba, completed) and not report.certified(op, ba, completed)
@@ -400,12 +399,11 @@ def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
 def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     """Content digest tying stored calibration timings to `op_type`'s native lowering code, the
     analytical quote engine (`dew._rime.triton`), the installed JAX/jaxlib/CUDA/libtpu build and
-    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.named`
+    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.triton`
     on GPU, `_builds.tpu_compiler_identity` on TPU), excluding stale binary timings while leaving stored
     picks readable. Returns `None` when the installation or backend compiler cannot be sealed."""
     from dew import _builds, _code
-    from dew.nn.kernels import verdict_store
-    from dew.nn.kernels.templates import assemblers
+    from dew.nn.kernels import assemblers, verdict_store
 
     roots: list[str] = ["dew._rime.triton", "dew._rime.pricing"]
     for base in op_type.__mro__:
@@ -416,7 +414,7 @@ def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     def stated() -> tuple | None:
         backend = jax.default_backend()
         if backend == "gpu":
-            if (compiler := assemblers.named(("mosaic_gpu", "triton"))) is None:
+            if (compiler := assemblers.triton()) is None:
                 return None
         elif backend == "tpu":
             if (compiler := _builds.tpu_compiler_identity()) is None:
@@ -1302,7 +1300,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         # slots, a step's launch waiting on its measurement, under the options its target takes (`targeted`).
         middle = time.perf_counter()
         executable = compiling.xla_compiled(lowered, None)
-        return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3
+        return executable, (middle - start) * 1e3, (time.perf_counter() - middle) * 1e3, (
+            compiling.triton_names(lowered))
 
     def attempted(config):
         try:
@@ -1329,14 +1328,14 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
             try:
                 if isinstance(built, Exception):
                     raise built
-                executable, lowering, compiled_ms = built
+                executable, lowering, compiled_ms, names = built
                 # Check the block resources of the executable that will run.
                 if jax.default_backend() == "gpu":
                     # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
                     # binary reader.
-                    from dew.nn.kernels.templates import assembled
+                    from dew.nn.kernels import assembled
 
-                    binaries = assembled.binaries(executable)
+                    binaries = assembled.binaries(executable, named=names)
                     if past := past_block(binaries, generation.gpu_target().multiprocessor):
                         timings[config] = ValueError(f"candidate binaries no block launches: {past}")
                         continue
@@ -1577,7 +1576,7 @@ def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
     return Tuned(lowered, reached)
 
 
-TUNED_COMPILERS = ("triton", "mosaic_gpu", "mosaic_tpu")
+TUNED_COMPILERS = ("triton", "mosaic_tpu")
 """The kernel compilers whose launches the tuner times (`tune`): a GPU's Triton and Mosaic GPU, a TPU's
 Mosaic TPU."""
 
