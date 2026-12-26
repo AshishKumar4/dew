@@ -408,7 +408,8 @@ def test_a_quantized_decode_reads_both_cache_scales_before_its_sink():
               for x, v in zip(args, (0, 1, 1, 1, 0.5, 1, 1, 0), strict=True)]
     sinks = values.pop()
     for split in (False, True):
-        out, tangent = jax.jvp(lambda s: decode(*values, s, split=split), (sinks,), (jnp.ones_like(sinks),))
+        step = functools.partial(decode, *values, split=split)
+        out, tangent = jax.jvp(step, (sinks,), (jnp.ones_like(sinks),))
         np.testing.assert_array_equal(out, jnp.full_like(out, 0.25), strict=True)
         np.testing.assert_array_equal(tangent, jnp.full_like(out, -0.125), strict=True)
 
