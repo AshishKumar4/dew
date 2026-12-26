@@ -91,7 +91,7 @@ def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Comp
 
     def program(compiled: jax.stages.Compiled) -> AheadProgram:
         held = Executable.of(compiled)
-        return AheadProgram(hashlib.sha256(held.executable).hexdigest(), held)
+        return AheadProgram(held.digest, held)
 
     whole, devices = program(step), list(mesh.devices.flat)
     beside = {role: program(companion) for role, companion in companions.items()}
@@ -103,7 +103,7 @@ def packaged(step: jax.stages.Compiled, companions: Mapping[str, jax.stages.Comp
         code_bytes=memory.generated_code, live_bytes=memory.live, links=dict(links),
         target=generation.device_target(devices[0]), plan=plan, built=built,
         refusals=refusals.refused_launches(), sampled=beside.get("sampled"),
-        prepare=beside.get("prepare"), commit=beside.get("commit"), pretrace_key=key, own=True,
+        prepare=beside.get("prepare"), commit=beside.get("commit"), pretrace_key=key,
         copies=tuple(sorted((tuple(path), jax.numpy.dtype(dtype).name) for path, dtype in copies.items())))
 
 

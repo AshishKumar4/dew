@@ -340,9 +340,13 @@ class ReplicaState(Protocol):
     deferred: jax.Array | None
 
 
-class TokenCount:
-    """Unsigned 64-bit counts (a run's tokens) as low/high uint32 words, without enabling float64 in JAX:
-    how a state holds the tokens it has consumed (`TrainState.pending_tokens`) and a step counts them."""
+class Count:
+    """A run's token and example counts as low/high uint32 words, without enabling x64 in JAX."""
+
+    @staticmethod
+    def examples(bound: int | None, shape: tuple[int, ...] = ()) -> jax.Array | None:
+        """The initial clock, one per group where a window stacks them, absent on other budgets."""
+        return None if bound is None else jnp.zeros((*shape, 2), jnp.uint32)
 
     @staticmethod
     def words(values) -> np.ndarray:
@@ -367,6 +371,12 @@ class TokenCount:
     def host(words) -> int:
         words = np.asarray(words)
         return int(words[0]) + (int(words[1]) << 32)
+
+    @staticmethod
+    def fraction(words: jax.Array, bound: int) -> jax.Array:
+        """Convert only the schedule's reading to float, keeping both words in the state."""
+        low, high = words.astype(jnp.float32)
+        return (high * float(1 << 32) + low) / float(bound)
 
 
 @struct.dataclass
@@ -397,14 +407,14 @@ class TrainState:
     window_size: jax.Array
     accumulation: Accumulation | None = struct.field(default=None, metadata=REPLICA)
     consumed: jax.Array | None = dataclasses.field(default=None, metadata={"optional": True})
-    """The source examples the run's dispatched batches consumed, int32, in a run bounded in examples
+    """The source examples the run's dispatched batches consumed, two uint32 words, on an examples budget
     (`dew.batch.EXAMPLES_CONSUMED`): each step adds what its microbatch's real rows were the last rows of,
     whether or not the update it joins commits, so the run's schedules and cadences read its progress
     exactly, the same on every process; None in a run counted otherwise, which a checkpoint that holds
     none restores (`OPTIONAL`)."""
     deferred: jax.Array | None = dataclasses.field(default=None, metadata={"optional": True, **REPLICA})
     """The real tokens of the calls whose updates the optimizer holds back
-    (`dew.held_updates.update_applied`), two uint32 words (`TokenCount`),
+    (`dew.held_updates.update_applied`), two uint32 words (`Count`),
     committed with the update that applies them; None for an optimizer that applies every update, which
     a checkpoint that holds none restores."""
     inner: ReplicaState | None = dataclasses.field(default=None, metadata={"optional": True})
@@ -456,7 +466,7 @@ class TrainState:
             windowed, held = (None if words is None else words[0] for words in (windowed, held))
         if windowed is None or held is None:
             return held if windowed is None else windowed
-        return TokenCount.add(windowed, held)
+        return Count.add(windowed, held)
 
     def with_window(self, window: Accumulation | None) -> TrainState:
         """This state with `window` as the window its step reads (`window`)."""

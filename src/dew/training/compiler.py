@@ -443,11 +443,6 @@ class HostStartup(NamedTuple):
                 "pgle": None if self.pgle is None else dict(self.pgle)}
 
 
-STEADY = 3
-"""The steps a host step's startup pass steps over shapes before its state's types are those it steps from
-(`StepCompiler._compile_host`): the state as placed, then as a step returns it."""
-
-
 class HostRun:
     """A step that keeps its variables on the host, as its run calls it (`StepCompiler._compile_host`): each
     step's microbatches through the transaction's phases (`body`) and the glue between them, every
@@ -573,15 +568,32 @@ class HostRun:
         as given, each later one the state the step before returned, whose types its programs state (a weak
         type among them), until a step returns the shapes it stepped from, its steady steps' programs; a
         state whose types never settle is refused."""
-        shaped = shapes_of(held)
-        for _ in range(STEADY):
+        shaped, inputs = shapes_of(held), shapes_of(batch)
+        signature = abstract_signature(shaped)
+        seen = {signature}
+        while True:
             with each():
-                returned = self.stepped(shaped, shapes_of(batch), PLACED_AS_CALLED, sampled)[0]
-            if abstract_signature(returned) == abstract_signature(shaped):
+                returned = self.stepped(shaped, inputs, PLACED_AS_CALLED, sampled)[0]
+            following = abstract_signature(returned)
+            if following == signature:
                 return
-            shaped = returned
-        raise ValueError(f"a host step's state takes other types at each of its first {STEADY} steps: its "
-                         "programs settle on none to compile ahead of its first step")
+            # The host places a fixed tree of buffers. Their types and layouts can settle a leaf at a
+            # time, but a step that grows the tree or a buffer has no such placement.
+            before, structure = jax.tree_util.tree_flatten_with_path(shaped)
+            after, result = jax.tree_util.tree_flatten_with_path(returned)
+            if result != structure:
+                raise ValueError(f"a host step changed its state structure from {structure} to {result}")
+            for (path, left), (_, right) in zip(before, after, strict=True):
+                if left.shape != right.shape:
+                    raise ValueError(f"a host step changed state{jax.tree_util.keystr(path)} "
+                                     f"from shape {left.shape} to {right.shape}")
+            if following in seen:
+                changed = [jax.tree_util.keystr(path) for (path, left), (_, right)
+                           in zip(before, after, strict=True)
+                           if abstract_signature(left) != abstract_signature(right)]
+                raise ValueError(f"a host step cycles between state types at {', '.join(changed)}")
+            seen.add(following)
+            shaped, signature = returned, following
 
     def lowered(self, held: TrainState, batch: Batch, platforms: tuple[str, ...]
                 ) -> list[tuple[str, jax.stages.Lowered]]:
@@ -857,14 +869,14 @@ class _PretraceInfo(NamedTuple):
     staging_sites: tuple[str, ...]
     rung: dict[str, JSON]
 
-    def key(self, *, target: GpuTarget, mesh: Mesh, links: Mapping[str, Link], split: int, own: bool = False
+    def key(self, *, target: GpuTarget, mesh: Mesh, links: Mapping[str, Link], split: int
             ) -> dict[str, JSON] | None:
         """The key a start matches before it traces (`pretrace_key_for`), of the step planned in `split`
         microbatches over `links` for `mesh`'s devices, a run's `own` that it keeps or a build's."""
         return pretrace_key_for(
             self.digest, target=target, devices=list(mesh.devices.flat), mesh_shape=mesh.shape, links=links,
             gathered=self.gathered, inspection=self.inspection, sampled_passes=self.sampled_passes,
-            staging_sites=self.staging_sites, split=split, rung=self.rung, examples=self.examples, own=own)
+            staging_sites=self.staging_sites, split=split, rung=self.rung, examples=self.examples)
 
 
 class StepCompiler[L, E](Ladder[L, E]):
@@ -1561,7 +1573,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         assert taken is not None, "a plan made is held (`_keep_plan`)"
         name = self._kept_name(stepping, state, batch, [planned.split], taken.rung)
         key = self._last_pretrace.key(target=device_target(next(iter(mesh.devices.flat))), mesh=mesh,
-                                      links=links, split=planned.split, own=True)
+                                      links=links, split=planned.split)
         if name is None or key is None:
             return keep
         companions = {role: each for role, each in planned.inventory() if role != "step"}
@@ -2013,7 +2025,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                     live_digest, target=ahead_target, devices=devices, mesh_shape=mesh.shape,
                     links=resolved_links, gathered=gathered, inspection=has_sampled,
                     sampled_passes=stepping.sampled_passes, staging_sites=sites,
-                    split=first, rung=self.current(), examples=stepping.shape.examples, own=ahead.own)
+                    split=first, rung=self.current(), examples=stepping.shape.examples)
                 if not ahead.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled,
                                              has_prepare=has_prepare):
                     return None

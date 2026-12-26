@@ -36,7 +36,7 @@ from dew.data.dataset import rows_of
 from dew.nn.kernels.options import program
 from dew.nn.precision import at_least_fp32
 from dew.optim_schedules import learning_rate
-from dew.state import TokenCount, TrainState
+from dew.state import Count, TrainState
 from dew.telemetry.instrumentation import (
     NO_FLOPS,
     StepFlops,
@@ -188,13 +188,13 @@ def bookkeep(book: Book, loss: jax.Array, finite: jax.Array, committed: Committe
     # The first step that left its state not finite, and which of it (`Committed.unfinite_state`).
     held = None if committed is None else committed.unfinite_state
     broke = jnp.asarray(a=False) if held is None else (held[1] > 0) & (book.broken == 0)
-    work, read = book.training + training, TokenCount.add(book.scored, scored)
+    work, read = book.training + training, Count.add(book.scored, scored)
     # The counts through the latest step that committed an update (`Book.closed`).
     commit = jnp.asarray(a=False) if committed is None else committed.count > 0
     rejected = (jnp.asarray(a=False) if committed is None or committed.admitted is None
                 else (~committed.admitted) & (book.rejected == 0))
     return Book(book.loss + loss.astype(dtype), bad_run, jnp.maximum(book.worst_bad_run, bad_run),
-                work, TokenCount.add(book.tokens, tokens), norms, commits, read, layer.astype(jnp.int32),
+                work, Count.add(book.tokens, tokens), norms, commits, read, layer.astype(jnp.int32),
                 stepped, jnp.where(first, stepped, book.first_bad),
                 jnp.where(first, loss.astype(dtype), book.bad_loss), jnp.where(first, norm, book.bad_norm),
                 jnp.where(broke, stepped, book.broken),
@@ -467,8 +467,8 @@ class Interval:
         counted = [tokens for tokens in (self.logged_tokens, self.book.tokens if self.tokens_counted and
                                          self.book is not None else None) if tokens is not None]
         read, held = jax.device_get((counted, pending))
-        return (self.tokens_before_log + sum(TokenCount.host(tokens) for tokens in read),
-                0 if held is None else TokenCount.host(held))
+        return (self.tokens_before_log + sum(Count.host(tokens) for tokens in read),
+                0 if held is None else Count.host(held))
 
     def take(self, step: int, loss: jax.Array, aux: Mapping[str, jax.Array], accepted: jax.Array,
              copies: tuple[jax.Array | None, jax.Array | None],
@@ -582,7 +582,7 @@ def latest(sampled: tuple[jax.Array, Summaries], kept: tuple[jax.Array, Summarie
 
 @program
 def added_tokens(left: jax.Array, right: jax.Array) -> jax.Array:
-    return TokenCount.add(left, right)
+    return Count.add(left, right)
 
 
 @functools.partial(program, static_argnames="grouped")
@@ -719,7 +719,7 @@ class Taken(NamedTuple):
         if at is None:
             return None
         _, commits, work, scored = read.closed
-        return Closed(self.tallies[place - 1], at, float(commits), float(work), TokenCount.host(scored))
+        return Closed(self.tallies[place - 1], at, float(commits), float(work), Count.host(scored))
 
 
 class Tally(NamedTuple):
@@ -795,7 +795,7 @@ def windowed(begun: float, counts: Interval, read: Reading, closed: Closed | Non
     committed an update the loop saw done (`closed`), and where that step finished; None where it saw none.
     Beside it, the steps it holds after it."""
     work = None if read.training is None else float(read.training)
-    scored = None if read.scored is None else TokenCount.host(read.scored)
+    scored = None if read.scored is None else Count.host(read.scored)
     whole = Span(begun, counts.since_log, counts.samples, counts.computed, counts.flops, counts.waited,
                  counts.compiling, 0.0 if read.committed is None else float(read.committed[1]), work, scored)
     if closed is None:
@@ -831,7 +831,7 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
 
     # A work count a process refused (`_counted_batch`) is NaN here, and train/mfu absent.
     work = None if read.training is None else float(read.training)
-    scored = None if read.scored is None else TokenCount.host(read.scored)
+    scored = None if read.scored is None else Count.host(read.scored)
     commits = None if read.committed is None else float(read.committed[1])
     own = Span(0.0, counts.since_log, counts.samples, counts.computed, counts.flops, counts.waited,
                counts.compiling, commits or 0.0, work, scored)
@@ -852,7 +852,7 @@ def logged_scalars(read: Reading, counts: Interval, elapsed: float, devices: int
         # The tokens the interval's committed updates trained on, a token budget's count: an interval that
         # cuts an accumulation window holds a share of its commits' tokens that its steps did not read
         # alone, so the steps' rates read the tokens they scored (`throughput`).
-        scalars["train/committed_tokens"] = float(TokenCount.host(read.tokens))
+        scalars["train/committed_tokens"] = float(Count.host(read.tokens))
     scalars["train/accepted"] = float(read.accepted)
     if read.committed is not None:
         norms, commits = read.committed

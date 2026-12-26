@@ -2431,7 +2431,7 @@ class _Payload:
     def __call__(self, row: Batch) -> Batch:
         payload = {name: value for name, value in row.items() if not name.startswith("_dew_")}
         if CONSUMED in row:
-            payload[EXAMPLES_CONSUMED] = np.int32(accounts(row)[0])
+            payload[EXAMPLES_CONSUMED] = np.uint64(accounts(row)[0])
         return payload
 
 
@@ -2491,7 +2491,7 @@ class _Batched:
         payload = [_Payload()(row) for row in rows]
         if any(EXAMPLES_CONSUMED in row for row in payload):
             # A row a run bounded in examples reads without a count of its own consumes none.
-            payload = [{EXAMPLES_CONSUMED: np.int32(0), **row} for row in payload]
+            payload = [{EXAMPLES_CONSUMED: np.uint64(0), **row} for row in payload]
         batch = (stacked(payload, self.batch_fn) if self.batch_fn is not None
                  else stacked(payload, functools.partial(record_batch, shared=self.shared)))
         if not any(DRAWN in row for row in rows):
