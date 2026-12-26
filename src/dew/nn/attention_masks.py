@@ -451,7 +451,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     form = ("spans" if other or lengths is not None or (windowed and (not causal or positions is not None))
             else "sliding_window" if windowed else "causal" if causal else "full")
     if valid is not None:
-        query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
+        query_ids, key_ids = valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
     # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
     # bound but given lengths and starts already (`KeyBits.bounded`).
     marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
@@ -593,8 +593,8 @@ def _within_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int,
     return (lo[..., 0], hi[..., 0]) if count == 1 else (lo, hi)
 
 
-def _valid_ids(query_ids: jax.Array | None, key_ids: jax.Array | None, valid: jax.Array, batch: int,
-               queries: int) -> tuple[jax.Array, jax.Array]:
+def valid_ids(query_ids: jax.Array | None, key_ids: jax.Array | None, valid: jax.Array, batch: int,
+              queries: int) -> tuple[jax.Array, jax.Array]:
     """The queries' and keys' ids that hide the keys `valid` `[B, K]` does not mark: a key's own id where it
     is valid, else 0, which no query matches; without documents every query and valid key 1."""
     if query_ids is None or key_ids is None:
@@ -812,12 +812,17 @@ def visible_rows(query_length: int, key_length: int, causal: bool, sliding_windo
             return None if reach is None else jnp.asarray(reach)[:, :, None, None]
         documented = jnp.asarray(segment_ids) != 0
         return (documented if reach is None else jnp.asarray(reach) & documented)[:, :, None, None]
-    if mask is None:
+    if mask is None or jnp.shape(mask)[-1:] == (1,):
         spans = key_spans(query_length, key_length, causal, sliding_window, segment_ids,
                           key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                           image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                           query_slots=query_slots)
-        return reads(spans)[:, :, None, None]
+        live = reads(spans)[:, :, None, None]
+        if mask is None:
+            return live
+        # A query gate keeps or hides the entire key set.
+        gate = jnp.reshape(mask, (1,) * (4 - jnp.ndim(mask)) + jnp.shape(mask))
+        return jnp.logical_and(live, jnp.swapaxes(gate, -3, -2))
     seen = jnp.any(visibility_mask(query_length, key_length, causal, sliding_window, mask, segment_ids,
                                    key_value_seq_lengths, key_value_seq_starts, block_groups=block_groups,
                                    image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
