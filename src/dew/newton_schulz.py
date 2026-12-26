@@ -136,11 +136,8 @@ def joining() -> Iterator[list[JoinedSet]]:
     step whose updates join none asks no release (`released(1)`), and what they hold orders where one asks
     it and how many stacks it joins at a time (`dew.training.planning.Parting`)."""
     joined: list[JoinedSet] = []
-    token = _JOINED.set(joined)
-    try:
+    with scoped(_JOINED, joined):
         yield joined
-    finally:
-        _JOINED.reset(token)
 
 
 def joined_held[T](trace: Callable[[], T]) -> tuple[T, tuple[JoinedSet, ...]]:

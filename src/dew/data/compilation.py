@@ -7,6 +7,7 @@ import functools
 from collections.abc import Callable
 
 from dew import _checkout
+from dew._records import scoped
 
 
 def _by_owner[Owner, *Keys, Result](function: Callable[[Owner, *Keys], Result]
@@ -40,11 +41,8 @@ def compiling[**Arguments, Result](function: Callable[Arguments, Result]) -> Cal
     def compiled(*arguments: Arguments.args, **options: Arguments.kwargs) -> Result:
         if _COMPILING.get() is not None:
             return function(*arguments, **options)
-        token = _COMPILING.set(_Compilation())
-        try:
+        with scoped(_COMPILING, _Compilation()):
             return function(*arguments, **options)
-        finally:
-            _COMPILING.reset(token)
 
     return compiled
 
