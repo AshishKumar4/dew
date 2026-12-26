@@ -27,8 +27,8 @@ from dew._records import JSON
 from dew._stated import tree_shape
 from dew.nn.backbones.layer_names import StoredRow
 from dew.nn.host_memory import BankRow, bank_row, fetched_row
+from dew.nn.kernels import refusals
 from dew.nn.kernels.options import OuterProgram, abstract_signature, held_context, owned_program
-from dew.nn.kernels.templates import refusals
 
 
 @contextlib.contextmanager

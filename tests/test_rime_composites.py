@@ -681,7 +681,7 @@ def test_a_gemm_absorbs_an_rms_seams_inverse_rms_in_its_prologue_forward_and_bac
     weight, through its A program on `rime.gemm`; forward and backward match the reference of the same
     arithmetic, the side repeated over its depths as XLA's program reads it."""
     from dew._rime import hooks
-    from dew.nn.kernels.templates.axes import depth_blocks
+    from dew.nn.kernels.axes import depth_blocks
 
     rows, streams, span, width = 32, 4, 128, 40
     depth = streams * span
@@ -727,8 +727,8 @@ def test_a_projection_reads_an_rms_seams_blocks_through_its_public_prologue_on_r
     interpreted, its value and every operand's gradient are the float64 program's, each block's value read
     over its depths."""
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates.axes import depth_blocks
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.axes import depth_blocks
+    from dew.nn.kernels.hooks import Hook, Side
 
     rows, streams, span, width = 64, 4, 128, 128
     depth = streams * span
@@ -776,7 +776,7 @@ def test_an_epilogue_reading_a_vector_of_its_rows_traces_it_at_its_own_rank_on_r
     rank a launch hands it (`Hooks.side_tiles`), so Rime's GEMM takes the product (a B300 compile-only), and
     interpreted its value is the program's, each row scaled by its own value."""
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.hooks import Hook, Side
 
     rows, depth, width = 128, 256, 64
 
@@ -987,7 +987,7 @@ def test_a_grouped_epilogue_holds_its_zero_sums_value_on_rows_past_traced_groups
     decompositions) every row past the groups holds the epilogue of a zero sum at the last group's place, as
     XLA's program of the call does, where Rime's kernel writes zeros there (row 19865)."""
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.hooks import Hook, Side
 
     rows, depth, width = 96, 128, 64
 
@@ -1025,7 +1025,7 @@ def test_a_named_fused_epilogue_runs_inside_rimes_gemm():
     on Rime's GEMMs named too: Rime's GEMM runs the epilogue in its launch, the stage credited to the plan
     that admits it (a B300 compile-only), never refused for a launch that runs it (row 19866)."""
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.kernels.hooks import Hook
 
     def project(x, w):
         return gemm.gemm(x, w, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
@@ -1044,7 +1044,7 @@ def test_mxfp8_dense_gemm_with_e8m0_scales_emits_native_rime_binary():
     compiles to a zero-spill native Rime cubin on compile-only sm100 when Rime composites are supported."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
     def dense_mx(a_c, b_c, a_s, b_s):
         return composites.gemm(a_c, b_c, a_s, b_s, scale_mode="mxfp8", output_dtype=jnp.bfloat16)
@@ -1128,8 +1128,7 @@ def _check_sm103_post35_native_contracts() -> None:
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.nn import linear
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, generation
     from dew.training import MeshSpec
 
     gpu1 = generation.compile_only_gpus("sm103", 1, 2**36)
@@ -1188,8 +1187,7 @@ def test_pipelined_bf16_compile_ahead_on_sm103_stages_rime_composites(monkeypatc
     from test_frontier_composition import lowered_step
     from token_support import token_rows
 
-    from dew.nn.kernels import generation, norm_swiglu
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, generation, norm_swiglu
     from dew.objectives.lm import LMObjective
     from dew.registry import models
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -1363,8 +1361,7 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
     its input gradient, which reads the matrix the other way (`rime.gemm`'s `b_layout`), and its kernel
     gradient (`rime.grouped_tgmm`'s one group) are each Rime's, as its planner takes them, each composite the
     step emits compiled to Rime's kernel and each GEMM handed the matrix as it lies."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, generation
 
     step, specs = _named_step(384, 512, 768, transposed=transposed)
     with (generation.assumed("sm103"), jax.default_device(generation.compile_only_gpus("sm103")[0]),
@@ -1592,7 +1589,7 @@ def test_a_rime_named_laid_products_entrywise_prologue_pulls_back_in_the_reverse
     pass's role (`GroupedCase.derived`, on the reverse options), so the input gradient reading the matrix
     the other way is handed to the ordinary products, where the probe refused it as a primal's."""
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.kernels.hooks import Hook
 
     def silu(rows):
         return jax.nn.silu(rows.astype(jnp.float32)).astype(rows.dtype)

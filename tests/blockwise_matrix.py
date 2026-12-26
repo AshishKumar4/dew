@@ -27,7 +27,7 @@ from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, projections
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.hooks import Hook
 
 ROWS, DEPTH, WIDTH = 256, 512, 256
 """The product's rows, depth (four 128-deep blocks) and width."""

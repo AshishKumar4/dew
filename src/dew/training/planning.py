@@ -34,9 +34,8 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, device_bytes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
+from dew.nn.kernels import assembled, compiling, refusals
 from dew.nn.kernels.options import compiler_options
-from dew.nn.kernels.templates import assembled, compiling, refusals
-from dew.nn.protocols import Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
@@ -94,6 +93,7 @@ from dew.training.memory import (
 from dew.training.narrow import dict_keys, stored_root
 from dew.training.policy import Remat
 from dew.training.rollout import rows_split
+from dew.training.stages import gathering_planned
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
@@ -1841,19 +1841,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         bound below, for an ask; whole without one, as a jump prices it). None where the search may not read
         it gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops
         no block twice, or its passes may not gather (`loop_gathering.gatherable`)."""
-        from dew.nn.backbones.loop_gathering import gatherable, gathered_axes
+        from dew.nn.backbones.loop_gathering import gathered_axes
 
         prepared = candidate.prepared
-        looped = None if self.loop_gathered or self.staged else self.objective.looped(prepared.variables)
+        looped = (None if self.loop_gathered or self.staged else
+                  gathering_planned(self.objective, prepared.variables, self.mesh))
         if looped is None:
             return None
         decoder, variables = looped
-        # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps holds
-        # its base apart (frozen), which only the adapted step's view binds.
-        if (not isinstance(decoder, Looped) or decoder.loop is None or not decoder.loop.planned_read
-                or decoder.loop.blocks is not None or decoder.loop.steps < 2
-                or not gatherable(variables, decoder.gathered_span(), self.mesh.shape.get(FSDP_AXIS, 1))):
-            return None
         read = None if prepared.compute is None else self.objective.looped(prepared.compute)
         reads = {} if read is None else read[1].get("params", {})
         dropped = gathered_axes(tuple(axis for axis in self.token_axes if self.mesh.shape.get(axis, 1) > 1))

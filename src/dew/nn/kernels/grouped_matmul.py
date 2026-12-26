@@ -5,7 +5,7 @@ differentiates (`dew.nn.moe.expert_projection` through it). The grouped selector
 Rime's GEMMs (`dew._rime.composites`: `rime.gemm`, `rime.grouped_gmm`, `rime.grouped_tgmm`, and the decode
 `rime.splitk_gemv` where a call names it) wherever Rime's own planner takes the launch at its operands, a
 paired call's products apart (`APART`), and every other call on XLA's program (`kernels.xla_products`:
-`jax.lax.ragged_dot`, a dense dot). The product's declaration (`templates.product.declared`) states which
+`jax.lax.ragged_dot`, a dense dot). The product's declaration (`product.declared`) states which
 products they compute exactly."""
 
 from __future__ import annotations
@@ -22,13 +22,13 @@ from dew import _cache
 from dew._rime import composites as _rime_composites, rows_dispatch
 from dew._rime.hooks import Program
 from dew._rime.op_work import eight
+from dew.nn.kernels.product import Product
 
 from . import gemm_xla, generation, selection, targets
 from .generation import INHERENT
 from .grouped_cells import Kind, Made
 from .grouped_rows import gather_rows, group_offsets
 from .templates.gemm.hooks import NO_HOOKS, Hooks
-from .templates.product import Product
 
 
 def stage_choice(choice: generation.Choice) -> str | None:
@@ -256,8 +256,7 @@ def _rime_prologue(case: GroupedCase) -> Program | None:
     product multiplies), or None where it has none; `hooks.Untranslatable` where Rime's programs do not say
     it."""
     from dew._rime import hooks as rime_hooks
-
-    from .templates.axes import blocks_of
+    from dew.nn.kernels.axes import blocks_of
 
     args, options = case.stated
     hooks = options['hooks']
@@ -280,8 +279,7 @@ def _side_tiles(hooks: Hooks, name: str, sides: tuple, shape: tuple[int, int]) -
     once per row and each depth scale spans its block. Broadcast dimensions stay singleton until
     the hook itself broadcasts them. The program records how to index the original side storage."""
     from dew._rime import hooks as rime_hooks
-
-    from .templates.axes import blocks_of
+    from dew.nn.kernels.axes import blocks_of
 
     if not hooks.sides_in_order:
         raise rime_hooks.Untranslatable("a side whose axes lie out of the launch's order")
@@ -615,7 +613,7 @@ def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_oper
              dense: bool = False) -> tuple:
     """The launches, arguments and options of each group's rows of `tokens` times its matrix of `kernel`, both
     of one dtype, with its hooks (`gemm.gemm`). `promoted`, the declared product's
-    (`templates.product.Product`), adds each depth step's partial apart (`exact_sums`), which an unpromoted
+    (`product.Product`), adds each depth step's partial apart (`exact_sums`), which an unpromoted
     fp32 output leaves to its launch (`_summed`); `dense`, one group of every row (a dense product);
     `paired`, a second matrix of `kernel`'s shape multiplied by the same
     rows (Mosaic GPU's launch alone takes it); `first`, an int32 scalar, the matrix of `kernel`, a stack of

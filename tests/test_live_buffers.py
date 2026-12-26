@@ -23,6 +23,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import pytest
+from generation_support import COMPILES_ON_CPU, RIME_LAUNCHES
 from jax import ad_checkpoint
 from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
@@ -30,7 +31,7 @@ from live_buffers_support import empty_assignment, module_bytes, scanned_hidden
 from dew._cache import uncached
 from dew.nn.kernels import generation
 from dew.telemetry import hlo
-from dew.telemetry.instrumentation import hlo_module
+from dew.telemetry.instrumentation import hlo_module, kernel_launch
 from dew.training.live_buffers import live_intervals, peak_live
 from dew.training.memory import LiveSet
 
@@ -71,7 +72,7 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     before; and its computations, roots, entry, schedule and the parameters its outputs alias read as its
     whole serialization states them, each instruction after its operands and each computation after those
     it calls."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
     from dew.telemetry.instrumentation import hlo_instructions
 
     def step(state, rows):
@@ -448,7 +449,7 @@ def _launch_intervals(fn, specs, **chosen) -> list:
     module = hlo.walk(hlo_module(compiled))
     launches = {instruction.name for computation in module.computations
                 for instruction in computation.instructions if instruction.opcode == "custom-call"
-                and instruction.custom_call_target.startswith(("mosaic_gpu", "__rime$kernel"))}
+                and kernel_launch(instruction.custom_call_target)}
     made = [interval for interval in intervals if interval.instruction in launches]
     assert made, sorted(launches)
     return made
@@ -487,9 +488,11 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     """Each buffer a Rime launch makes (`__rime$kernel`, a composite Rime's lowering takes) scales with the
     step's rows as its kernel's contract states its outputs' dimensions (Rime's output dims, which `_emit`
     states on the launch): a SwiGLU's output with them; a weighted RMSNorm backward's input gradient with
-    them, its weight's partial sums, 128 groups of rows at most however many rows it reads, not, as a finer
-    split keeps them. The composite alone states them, no operation of its decomposition. Lowered for a CPU,
-    which inlines the decomposition, no op states the composite's dimensions."""
+    them, its weight's partial sums, bounded by the target's persistent CTA count however many rows it reads,
+    not, as a finer split keeps them. The composite alone states them, no operation of its decomposition.
+    Lowered for a CPU, which inlines the decomposition, no op states the composite's dimensions."""
+    import rime as _rime
+
     from dew._rime import composites
 
     rows_spec = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
@@ -507,7 +510,41 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     specs = (rows_spec, rows_spec, jax.ShapeDtypeStruct((1024,), jnp.float32),
              jax.ShapeDtypeStruct((512,), jnp.bfloat16))
     found = dict(_launched(normed, specs, frozenset({(0, 0), (1, 0), (2, 0)})))
-    assert found[(1024, 512)] is True and found[(128, 512)] is not True, found
+    expected_groups = _rime.codegen_plan_row_launch(
+        "sm_90a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024, weight_period=1,
+    )["persistent_ctas"]
+    assert expected_groups == 528 and found[(1024, 512)] is True and found[(528, 512)] is not True, found
+    # Same-SM targets with distinct SM counts (132 vs 114 SMs on H100) get distinct persistent CTA counts
+    # in ambient lowering and same-SM `planned`, while unrelated `planned("sm_103a")` uses catalog facts.
+    h100_114 = generation.gpu_target("sm90").replace(multiprocessors=114)
+    with generation.assumed(h100_114):
+        _, dw_114 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+        assert dw_114.shape == (456, 512), dw_114.shape
+        with composites.planned("sm_90a") as same_verdicts:
+            _, dw_planned_same = jax.eval_shape(
+                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+            assert dw_planned_same.shape == (456, 512), dw_planned_same.shape
+        assert same_verdicts == [("rime.row_norm_bwd", None)], same_verdicts
+        with composites.planned("sm_103a") as b300_verdicts:
+            _, dw_planned_b300 = jax.eval_shape(
+                lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w), *specs)
+            expected_b300 = _rime.codegen_plan_row_launch(
+                "sm_103a", "bf16", width_hint=512, staged_rows_count=1, gated=False, rows=1024,
+                weight_period=1,
+            )["persistent_ctas"]
+            assert isinstance(expected_b300, int) and expected_b300 != 456
+            assert dw_planned_b300.shape == (expected_b300, 512), dw_planned_b300.shape
+        assert b300_verdicts == [("rime.row_norm_bwd", None)], b300_verdicts
+    # Admission (`composite_plan`) and sizing share target-fact selection: a 32 KiB SMEM H100 declines
+    # dim=8 Sinkhorn backward on `sm_90a` while an unrelated `sm_103a` probe admits under catalog facts.
+    sink_spec = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+    with generation.assumed(h100_114.replace(shared_limit=32768)):
+        assert composites.declined(
+            "sm_90a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
+            sink_spec, sink_spec) is not None
+        assert composites.declined(
+            "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
+            sink_spec, sink_spec) is None
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
     from kernel_compile import lowered_for
@@ -531,6 +568,45 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
     assert not [instruction.name for computation in inlined.computations
                 for instruction in computation.instructions
                 if "output_dims" in instruction.frontend_attributes.map]
+    # Portable CPU / non-native dtypes (including float64 under x64) reduce cleanly to `weight_period` groups.
+    with jax.enable_x64(new_val=True):
+        f64_x = jax.ShapeDtypeStruct((16, 8), jnp.float64)
+        f64_stat = jax.ShapeDtypeStruct((16,), jnp.float32)
+        f64_w = jax.ShapeDtypeStruct((8,), jnp.float64)
+        dx64, dw64 = jax.eval_shape(lambda a, b, s, w: composites.row_norm_bwd(a, b, s, weight=w),
+                                    f64_x, f64_x, f64_stat, f64_w)
+        assert dx64.shape == (16, 8) and dw64.shape == (1, 8), (dx64.shape, dw64.shape)
+
+
+@COMPILES_ON_CPU
+@RIME_LAUNCHES
+def test_a_product_fused_after_partitioning_states_its_work_and_its_output_axes():
+    """An ordinary dot lowered without a composite gets both statements from Rime's HLO pass."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry.instrumentation import custom_call_kind, step_flops
+
+    rows, depth, width = 128, 256, 256
+
+    def project(x, weight, bias):
+        product = jax.lax.dot(x, weight, preferred_element_type=jnp.float32)
+        activation = jax.nn.silu(product + bias.astype(jnp.float32)).astype(jnp.bfloat16)
+        return jnp.sum(activation.astype(jnp.float32), axis=-1)
+
+    specs = [jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+             for shape in ((rows, depth), (depth, width), (width,))]
+    with hlo.modules_held():
+        compiled = lowered_for(project, specs, "sm103").compile()
+        flops = step_flops(compiled)
+        intervals = live_intervals(compiled)
+        launches = {op.name for op in hlo.instructions(hlo_module(compiled))
+                    if op.custom_call_target and custom_call_kind(op.custom_call_target) == "rime"}
+    work = 2 * rows * depth * width
+    assert flops is not None and flops.model == flops.hardware == work
+    assert not flops.unsized and not flops.declined
+    assert intervals is not None
+    products = [held for held in intervals if held.instruction in launches and held.shape == (rows, width)]
+    assert products and all(held.scales(frozenset({(0, 0)})) for held in products)
 
 
 def test_a_launchs_stated_output_it_updates_in_place_is_what_it_states():

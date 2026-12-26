@@ -13,7 +13,7 @@ from reference_error import assert_as_exact, assert_within_roundings
 from dew.algebra import SATURATION, derive, rules, walks
 from dew.algebra.forms import Derived
 from dew.nn import precision
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import refusals
 from dew.telemetry import derivations
 
 QUERIES, KEYS, WIDTH, TILE = 16, 96, 32, 32

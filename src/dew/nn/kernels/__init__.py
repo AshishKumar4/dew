@@ -9,7 +9,7 @@ shape and backend takes.
 Each re-exported name is loaded where it is first read (PEP 562's module
 `__getattr__`), never with the package: importing any submodule under
 `dew.nn.kernels` runs this file, and eager imports of `.ssd` and `.generation`
-here pulled `ssd`, `algebra.scan`, and `templates.report` into 3,856 test
+here pulled `ssd`, `algebra.scan`, and `report` into 3,856 test
 tasks (Train 1123 `keydiff`).
 """
 

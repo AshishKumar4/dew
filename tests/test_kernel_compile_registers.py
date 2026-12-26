@@ -13,7 +13,7 @@ from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
 from dew import _keys
-from dew.nn.kernels.templates import assembled, compiling, kernel_names, report, sass
+from dew.nn.kernels import assembled, compiling, kernel_names, report, sass
 
 
 def _exchange_thunks(directory):
@@ -246,9 +246,9 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
         monkeypatch.setenv("XLA_FLAGS", f"{os.environ.get('XLA_FLAGS', '')} --xla_gpu_autotune_level={level}")
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+    from dew.nn.kernels import compiling
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.options import RIME_REWRITER_PASS, collecting, owned_program, without_pass
-    from dew.nn.kernels.templates import compiling
 
     lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
     rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16)
@@ -276,7 +276,7 @@ def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_pr
     runs on each device whatever mesh its values' types name. Keyed by them, a worker named a fused
     epilogue's kernel apart from its parent's, which lowered it again."""
     from dew.nn import programs
-    from dew.nn.kernels.templates import kept_lowerings
+    from dew.nn.kernels import kept_lowerings
 
     operand = jax.ShapeDtypeStruct((64, 128), jnp.float32)
     kernel = kc.triton_kernel(lambda x: x + 1.0, operand, "placed")
@@ -298,7 +298,7 @@ def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_pr
 
 def _keyed_triton(function):
     from dew.nn import programs
-    from dew.nn.kernels.templates import kept_lowerings
+    from dew.nn.kernels import kept_lowerings
 
     tile = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     graph = jax.make_jaxpr(kc.triton_kernel(function, tile, "stated"))(tile)

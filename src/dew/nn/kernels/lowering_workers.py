@@ -26,8 +26,7 @@ import numpy as np
 from jax._src.core import ManualAxisType
 
 from dew import _cache, _isolated, _pool, _records
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import compiling, kept_lowerings
+from dew.nn.kernels import compiling, generation, kept_lowerings
 from dew.telemetry.records import traceback_text
 
 if TYPE_CHECKING:
@@ -626,7 +625,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     from flax import linen as nn
 
     from dew.nn import derivatives
-    from dew.nn.kernels.templates import launch_names, report
+    from dew.nn.kernels import launch_names, report
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
@@ -673,8 +672,8 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
                    peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)
 
 
-_NOTED = ("dew.kernels", "dew.nn.kernels.options", "dew.nn.kernels.templates.kernel_names",
-          "dew.nn.kernels.templates.kept_lowerings", "dew.nn.kernels.templates.report")
+_NOTED = ("dew.kernels", "dew.nn.kernels.options", "dew.nn.kernels.kernel_names",
+          "dew.nn.kernels.kept_lowerings", "dew.nn.kernels.report")
 """The loggers whose debug records tell why a worker keyed a lowering none (a selector state no price states,
 a kernel named twice, a value of no exact form), which a worker sends its parent where it keyed one none."""
 

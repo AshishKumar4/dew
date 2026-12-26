@@ -1152,8 +1152,8 @@ def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params,
     from kernel_compile import compiling_for
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import assembled
     from dew.nn.moe import inference_exchanges
     from dew.telemetry.instrumentation import hlo_instructions
 

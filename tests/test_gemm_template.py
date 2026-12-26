@@ -16,10 +16,9 @@ from jax.sharding import Mesh
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import programs
-from dew.nn.kernels import fused_gemm, gemm, generation
-from dew.nn.kernels.templates import product
+from dew.nn.kernels import fused_gemm, gemm, generation, product
+from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.kernels.templates.gemm import hooks
-from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
 

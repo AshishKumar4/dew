@@ -1969,7 +1969,7 @@ SCALE = 2
 def autotuned(*candidates: tuple[str, bool]) -> dict[str, bytes]:
     """A GPU GEMM autotuner's NOT_FOUND payloads, each config it tried by its outcome and whether it ran out
     of device memory (XLA's `AutotuneExhausted`, as `PickBestConfig` states it)."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     exhausted = compiling.payload_type(compiling.AUTOTUNE_EXHAUSTED)()
     for outcome, out_of_memory in candidates:
@@ -1981,7 +1981,7 @@ def autotuned(*candidates: tuple[str, bool]) -> dict[str, bytes]:
 def allocation(*, host: bool) -> dict[str, bytes]:
     """XLA's RESOURCE_EXHAUSTED payloads for an allocation that failed for want of the device's memory, or the
     host's (`MemoryAllocationFailure`; the CUDA driver's out of memory states one of the device)."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     failure = compiling.payload_type(compiling.MEMORY_ALLOCATION_FAILURE)(
         device_ordinal=-1, requested_bytes=0, host=host, allocator="CUDA driver")
@@ -1991,7 +1991,7 @@ def allocation(*, host: bool) -> dict[str, bytes]:
 def block_exceeded() -> dict[str, bytes]:
     """XLA's RESOURCE_EXHAUSTED payloads for a kernel asking more shared memory than a block holds
     (`KernelResourceExceeded`)."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     exceeded = compiling.payload_type(compiling.KERNEL_RESOURCE_EXCEEDED)()
     exceeded.needs.add(resource=exceeded.SHARED_MEMORY_BYTES, requested=300_000, available=232_448)
@@ -2029,7 +2029,7 @@ def test_a_compile_refused_for_device_memory_is_a_miss_and_any_other_failure_is_
     allocation, a kernel asking more of a block than its GPU holds. Each is read from the causes XLA states
     beside its message (`JaxRuntimeError.payloads`), never the message, and from the refused program's own
     devices."""
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     devices = [types.SimpleNamespace(platform=platform)]
     assert compiling.out_of_device_memory(code, payloads, devices) is refused

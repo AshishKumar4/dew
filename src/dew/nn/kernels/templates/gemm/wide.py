@@ -20,8 +20,8 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 
+from dew.nn.kernels.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.gemm import quantized
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 
 GROUP = 32
 """The columns of each run of gate or up columns in a wide matrix (the module's docstring)."""

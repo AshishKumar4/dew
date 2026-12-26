@@ -61,6 +61,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import bits, gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.grouped_rows import gather_rows, rows_permuted
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, decided
 from dew.nn.kernels.templates.gemm import locality, quantized
 from dew.nn.kernels.templates.gemm.hooks import (
@@ -70,7 +71,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     consumer_form,
     prologue_form,
 )
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.residuals import offered_p
@@ -940,7 +940,7 @@ class _Rewritten:
     at the whole product), as the producer's stage is (`_split`). That flat program is also the one whose work
     a launch prices (`Region.consumers`, a fused multiply-add across a call one) and whose form its epilogue
     states (`hooks.consumer_form`): never traced again nor opened twice. Pickled as its flat program alone
-    (`programs.pickled`) and its tree, which a lowering worker's launch runs (`templates.lowering_workers`):
+    (`programs.pickled`) and its tree, which a lowering worker's launch runs (`lowering_workers`):
     its calls' custom derivatives are rules of the process that traced them, which no pickle carries, and a
     worker certifies no GEMM launch as reverse mode runs it (`tuning.KernelOp.CARRIES_DERIVATIVE`): there its
     program as written is None."""
@@ -977,7 +977,7 @@ class _Epilogue:
     """A launch's epilogue (`_launched_epilogue`'s): the consumer (`rewritten`) on a tile and its sides'
     (`_tiled`), its derivative the consumer's as written, bound once a process (`_declared`). Pickled as the
     consumer and its operands' trees and types, from which a lowering worker binds it alike
-    (`templates.lowering_workers`), never as the binding's closures, which no pickle carries."""
+    (`lowering_workers`), never as the binding's closures, which no pickle carries."""
 
     rewritten: _Rewritten
     treedef: Any

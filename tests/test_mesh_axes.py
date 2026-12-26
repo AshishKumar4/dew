@@ -230,7 +230,7 @@ def test_a_module_rimes_plugin_compiles_states_the_links_the_run_measured_along_
     from jax.extend.mlir import ir
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-    from dew.nn.kernels.templates.compiling import RIME_LINKS, stated_links
+    from dew.nn.kernels.compiling import RIME_LINKS, stated_links
     from dew.nn.sharding import link_rates, measured_links
 
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("fsdp", TENSOR_AXIS))

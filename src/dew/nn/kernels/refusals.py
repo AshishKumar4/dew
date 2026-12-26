@@ -3,7 +3,7 @@ reads them whether or not a launch is traced: the configs its compiles refused (
 `refusal_snapshot`) and what a trace reads of them (`reading`), the misses it recorded (`misses`,
 `recording`), the launches it traced (`traced`) by their identity (`_identity`), and the blocks that certify
 aside and settle (`certifying_aside`, `lowered_aside`, `settled_trace`). Certification itself
-(`dew.nn.kernels.templates.report`: a launch's kernels compiled alone, their binaries read, a spilling
+(`dew.nn.kernels.report`: a launch's kernels compiled alone, their binaries read, a spilling
 config refused) loads where a launch traces: a block no launch was certified in settles here, none of it
 read, so a program of no kernels neither imports nor executes it."""
 
@@ -26,9 +26,8 @@ import numpy as np
 
 from dew import _cache, _facts, _records
 from dew._devices import deterministic_ops_requested
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import lowerings
-from dew.nn.kernels.templates.kernel_names import kernel_of
+from dew.nn.kernels import generation, lowerings
+from dew.nn.kernels.kernel_names import kernel_of
 from dew.telemetry import derivations
 from dew.telemetry.derivations import RECORDS_HELD
 from dew.telemetry.instrumentation import LAUNCH
@@ -38,11 +37,11 @@ if TYPE_CHECKING:
     from jax.extend import core as jax_core
 
     from dew.nn.kernels import targets
+    from dew.nn.kernels.assembled import Binary, BlockNeed
+    from dew.nn.kernels.launch_names import _Pending
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.options import KernelContext, PriceContext
-    from dew.nn.kernels.templates.assembled import Binary, BlockNeed
-    from dew.nn.kernels.templates.launch_names import _Pending
-    from dew.nn.kernels.templates.report import _AsideLaunch
+    from dew.nn.kernels.report import _AsideLaunch
 
 _log = logging.getLogger("dew.kernels")
 
@@ -60,6 +59,8 @@ class Launch:
     """The portable context under which the call traced its kernels."""
     provenance: frozenset[str] | None = dataclasses.field(default=None, compare=False)
     """The modules of Dew's whose code its records key on (`_provenance`), None for the whole package's."""
+    shared: str | None = None
+    """Identity as emitted across ranks, present for a traced launch."""
 
 
 _TRACING: contextvars.ContextVar[_Pending | None] = _cache.untraced(
@@ -468,7 +469,7 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     assert settlement is not None
     if not aside.pending:
         return frozenset()
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels import report
 
     return report.settled_aside(aside, settlement)
 
@@ -559,7 +560,7 @@ class _Settlement:
         if not ready:
             return
         # Deferred by certification alone (`report.settled_aside`), whose records they are.
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels import report
 
         for _, launch, kernels, reporting in ready:
             with _reported_in(reporting):

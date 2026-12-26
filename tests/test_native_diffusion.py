@@ -52,35 +52,32 @@ def run_checks(*checks: tuple[object, ...]) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-PIPELINES = {"sd": (("sd", "--streamed"), ("sd", "--grids")),
-             "xl": (("xl", "--streamed"), ("xl", "--case", "negative-policy")),
-             "safety": (("safety", "--streamed"),),
-             "sd-image": (("img2img",), ("inpaint",)),
-             "xl-image": (("xl-img2img",), ("xl-inpaint",)),
-             "refiner": (("refiner",),)}
-"""Each family's checks, one process over its pipelines: each pipeline's walk, update, reload and export,
-three of them loaded whole and streamed onto a mesh a leaf at a time (tests/test_pipeline_streaming.py);
-every source scheduler's own grid walked by the SD pipeline; and SDXL's policy for a negative prompt left
-out."""
+PIPELINES = {
+    "sd": ("sd1", (("sd", "--streamed"), ("sd", "--grids"))),
+    "xl": (None, (("xl", "--streamed"), ("xl", "--case", "negative-policy"))),
+    "safety": (None, (("safety", "--streamed"),)),
+    "sd-image": ("sd2", (("img2img",), ("inpaint",))),
+    "xl-image": ("sdxl-inpaint", (("xl-img2img",), ("xl-inpaint",))),
+    "refiner": ("refiner", (("refiner",),)),
+}
+"""The multilevel UNet geometry, where given, and pipeline checks sharing each worker."""
 
 
 @pytest.mark.parametrize("family", list(PIPELINES))
-def test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source(saved_pipelines, family):
-    """Each saved pipeline's walk held to its source's, and its update, reload and export
-    (tools/check_native_diffusion.py's `check_pipeline`), beside its family's own checks (`PIPELINES`)."""
-    run_checks(*((saved_pipelines / name, *flags) for name, *flags in PIPELINES[family]))
+def test_a_saved_pipeline_walks_updates_and_round_trips_as_its_source(saved_pipelines, family, tmp_path):
+    """Each pipeline's walk, update and round trip, and each multilevel UNet's predictions and
+    input gradients, held to Diffusers in the same worker."""
+    geometry, pipelines = PIPELINES[family]
+    checks = [(saved_pipelines / name, *flags) for name, *flags in pipelines]
+    if geometry:
+        extract_fixture(ROOT / "tests/fixtures/native_unet_geometry.tar.xz", tmp_path, geometry)
+        checks.append((tmp_path / geometry, "--model"))
+    run_checks(*checks)
 
 
 EVALUATION_SEEDS = 8
 """The pipeline evaluation's declared draws (check 1), sized by `seeds_for` paired with the evaluation on
 armada."""
-
-
-def test_multilevel_unet_geometry_and_input_gradient(tmp_path):
-    """SD 1's, SD 2's, SDXL inpainting's and the refiner's UNet geometries, each one's prediction and its
-    inputs' gradients on par with Diffusers' own (`check_model`)."""
-    extract_fixture(ROOT / "tests/fixtures/native_unet_geometry.tar.xz", tmp_path)
-    run_checks(*((tmp_path / case, "--model") for case in ("sd1", "sd2", "sdxl-inpaint", "refiner")))
 
 
 @attending("xla")

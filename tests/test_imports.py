@@ -78,19 +78,42 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
             **dict.fromkeys(("dew.inputs.condition", "dew.inputs.diffusion", "dew.inputs.encoders",
                              "dew.inputs.spec"), ("dew.interop",))}
 
+SHARED_KERNEL_MODULES = (
+    "dew.nn.kernels.assembled",
+    "dew.nn.kernels.assemblers",
+    "dew.nn.kernels.axes",
+    "dew.nn.kernels.band",
+    "dew.nn.kernels.compiling",
+    "dew.nn.kernels.hooks",
+    "dew.nn.kernels.kept_lowerings",
+    "dew.nn.kernels.kernel_names",
+    "dew.nn.kernels.launch_names",
+    "dew.nn.kernels.lowering_workers",
+    "dew.nn.kernels.lowerings",
+    "dew.nn.kernels.outputs",
+    "dew.nn.kernels.product",
+    "dew.nn.kernels.refusals",
+    "dew.nn.kernels.replay",
+    "dew.nn.kernels.report",
+    "dew.nn.kernels.sass",
+)
+"""The modules of kernel compilation, certification and the shared operand and hook types, once the
+templates package's (`dew.nn.kernels.templates`): a leaf of facts loads none of them."""
+
 # The targets' facts are a leaf (`dew.nn.kernels.targets`): a derivation priced by them reads no device,
 # choice or report, so its code digest is the facts' and not the kernels' dispatch's (the derivation
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
-                                       "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
+                                       *SHARED_KERNEL_MODULES, "dew.nn.kernels.tuning", "dew.nn.projections",
+                                       "dew.nn.precision")}
 # Native Rust hardware facts and pricing (`dew._rime.facts`) stay JAX-free and independent of kernel
 # dispatch or templates; equation work and product modes (`dew._rime.op_work`) stay independent of the
 # counter, precision seams, division closures, and template emitters.
-FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation",
-                                "dew.nn.kernels.templates", "dew.nn.kernels.tuning"),
+FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
+                                *SHARED_KERNEL_MODULES, "dew.nn.kernels.tuning"),
             "dew._rime.op_work": ("dew.nn.kernels.generation",
                                   "dew.nn.division", "dew.nn.derivatives", "dew.nn.precision",
-                                  "dew.nn.kernels.templates.product"),
+                                  "dew.nn.kernels.product"),
             "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.derivatives"),
             "dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels")}
 # Reading the kind of a marked span does not load its derivative bindings.
@@ -101,14 +124,14 @@ FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs",
 # (`assembled`), and no opt-in tuning run (`tuning_run`), each loaded where a launch is certified, a binary is
 # read or a run is tuned: an edit to any re-runs none of a model's tests.
 FOREIGN |= dict.fromkeys(("dew.nn.kernels.tuning", "dew.nn.kernels.options",
-                          "dew.nn.kernels.templates.refusals", "dew.nn.kernels.templates.compiling",
-                          "dew.nn.kernels.templates.launch_names", "dew.nn.kernels.lowered",
+                          "dew.nn.kernels.refusals", "dew.nn.kernels.compiling",
+                          "dew.nn.kernels.launch_names", "dew.nn.kernels.lowered",
                           "dew.training._lowering"),
-                         ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled",
+                         ("dew.nn.kernels.report", "dew.nn.kernels.assembled",
                           "dew.nn.kernels.tuning_run"))
 # The opt-in tuner loads no binary reader until a GPU candidate's binaries are read: a server settling its
 # picks (`serving.resident_formats`) or a CPU run tunes nothing that reads one.
-FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.templates.assembled",)}
+FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.assembled",)}
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).

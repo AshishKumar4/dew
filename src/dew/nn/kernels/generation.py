@@ -974,7 +974,7 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     import jax
 
     from dew import _cache
-    from dew.nn.kernels.templates import refusals
+    from dew.nn.kernels import refusals
 
     # The output's type as `apply` traces it, its sharding included: a shape and dtype alone
     # (`jax.eval_shape`'s) drop an explicit axis's, and reverse mode would hand the pullback its cotangent
@@ -1343,8 +1343,8 @@ def device_memory() -> int | None:
     process places it on (`placed_devices`; `bytes_limit` as `dew._devices.device_memory` states it, what an
     allocation fails against: an attached device's allocator under the process's memory fraction, a
     compile-only GPU's stated memory at its share, none for one whose memory no one stated); an assumed and
-    absent GPU's datasheet's (`GpuTarget.memory`); a CPU's share of the process's (`host_memory_share`); None
-    where none is known (an assumed TPU, a device that states none)."""
+    absent accelerator's stated memory (`GpuTarget.memory`) and a CPU's share of the process's
+    (`host_memory_share`). None where the target states no capacity."""
     platform = backend()
     if platform == 'cpu':
         return host_memory_share()
@@ -1363,7 +1363,7 @@ def device_memory() -> int | None:
         limits = [stats['bytes_limit'] for device in devices
                   if 'bytes_limit' in (stats := _devices.device_memory(device))]
         return min(limits, default=None)
-    return gpu_target().memory if platform == 'gpu' else None
+    return gpu_target().memory
 
 
 def placed_devices() -> list:

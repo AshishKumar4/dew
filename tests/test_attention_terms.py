@@ -17,8 +17,7 @@ from dew.nn import programs
 from dew.nn.attention import BandBias, scaled_dot_product_attention
 from dew.nn.attention_terms import QKClip, RelativeBias, clipped, relative_band, relative_logits
 from dew.nn.inputs import AttentionMetadata, MixerCall
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import band
+from dew.nn.kernels import band, generation
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import CausalSelfAttention
 

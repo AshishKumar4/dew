@@ -27,7 +27,7 @@ import tokamax
 import tyro
 
 from dew.nn.attention import AttentionImpl, attention_case
-from dew.nn.attention_kernels import ATTENTION
+from dew.nn.attention_kernels import ATTENTION, TRITON_NARROWEST
 from dew.nn.flops import attention_flops
 from dew.nn.kernels import generation
 from dew.nn.kernels.options import program
@@ -119,25 +119,23 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
         for feature, operand in (("sinks", sinks), ("block groups", block_groups), ("key runs", runs)):
             if operand is not None:
                 raise NotImplementedError(f"{implementation} takes no {feature}")
-    if implementation == 'jax_cudnn':
-        if softcap is not None:
-            raise NotImplementedError("jax_cudnn takes no softcap")
-        if local is not None and local[1]:
-            raise NotImplementedError("jax_cudnn takes only a left window")
+        if implementation == "jax_cudnn":
+            if softcap is not None:
+                raise NotImplementedError("jax_cudnn takes no softcap")
+            if local is not None and local[1]:
+                raise NotImplementedError("jax_cudnn takes only a left window")
 
         def upstream(q, k, v):
-            if v.shape[-1] > q.shape[-1]:
-                raise NotImplementedError("jax_cudnn cannot represent values wider than the query")
             padded = widen_value_heads(q, v) if v.shape[-1] < q.shape[-1] else v
-            y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
-                                             implementation="cudnn")
+            if implementation == "jax_cudnn":
+                y = jax.nn.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
+                                                 implementation="cudnn")
+            else:
+                y = tokamax.dot_product_attention(q, k, padded, is_causal=causal, local_window_size=local,
+                                                  logits_soft_cap=softcap, implementation="triton")
             return y[..., :v.shape[-1]]
 
         return upstream
-    if implementation == 'tokamax_triton':
-        return lambda q, k, v: tokamax.dot_product_attention(
-            q, k, v, is_causal=causal, local_window_size=local,
-            logits_soft_cap=softcap, implementation='triton')
     if causal and window is not None and block_groups is None and runs is None:
         return lambda q, k, v: local_attention(
             q, k, v, window=window, implementation=attention_implementation(implementation),
@@ -149,12 +147,21 @@ def attention_fn(implementation: str, config: BenchmarkConfig, causal: bool, sin
         block_groups=block_groups, key_runs=key_runs, places=places)
 
 
-def lowering_target(implementation: str, config: BenchmarkConfig):
-    if implementation not in ('triton', 'tokamax_triton') or config.triton_device_kind is None:
+def lowering_target(implementation: str, config: BenchmarkConfig, head_dim: int, value_dim: int):
+    """Select a trace device for one supported row before allocating its inputs."""
+    if value_dim > head_dim and implementation not in ("reference", "rime"):
+        raise NotImplementedError(f"{implementation} cannot pad a {head_dim}-wide query to "
+                                  f"{value_dim} value columns without changing the scale")
+    if implementation == "tokamax_triton" and head_dim < TRITON_NARROWEST:
+        raise NotImplementedError(f"tokamax_triton requires at least {TRITON_NARROWEST} query columns")
+    if implementation not in ("triton", "tokamax_triton"):
         return contextlib.nullcontext()
-    device = jax.sharding.AbstractDevice(config.triton_device_kind, None, 'cuda')
-    return jax.sharding.use_abstract_mesh(
-        jax.sharding.AbstractMesh((), (), abstract_device=device))
+    if not generation.cuda_at_least(8, 0):
+        raise NotImplementedError(f"{implementation} needs CUDA compute capability 8.0 or later")
+    if config.triton_device_kind is None:
+        return contextlib.nullcontext()
+    target = generation.gpu_target().replace(device_kind=config.triton_device_kind)
+    return jax.sharding.use_abstract_mesh(generation.gpu_mesh(jax.sharding.get_abstract_mesh(), target))
 
 
 def _vendor_order(facts, config):
@@ -202,8 +209,20 @@ def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
         raise ValueError(f"{heads} query heads at S={seq} do not split into "
                          f"kv_groups={config.kv_groups}")
     batch = case['batch_size']
+    causal, implementation = case["causal"], case["implementation"]
+    value_dim = head_dim if config.value_dim is None else config.value_dim
+    row = {**case, "heads": heads, "kv_heads": heads // config.kv_groups,
+           "device": jax.devices()[0].device_kind, "generation": generation.device_generation(),
+           "value_dim": value_dim, "dtype": str(jnp.dtype(jnp.bfloat16)),
+           "peak_flops_per_second": generation.gpu_target().bf16_peak}
+    if config.blocks is None and config.options is None:
+        row["model_flops"] = attention_flops(np.full(batch, seq), heads, head_dim, value_dim,
+                                            causal=causal, window=config.sliding_window)
+    try:
+        target = lowering_target(implementation, config, head_dim, value_dim)
+    except NotImplementedError as error:
+        return {**row, "served": False, "reason": str(error)}, {}
     keys = jax.random.split(jax.random.PRNGKey(0), 5)
-    value_dim = config.value_dim or head_dim
     q = jax.random.normal(keys[0], (batch, seq, heads, head_dim), jnp.bfloat16)
     k = jax.random.normal(keys[1], (batch, seq, heads // config.kv_groups, head_dim), jnp.bfloat16)
     v = jax.random.normal(keys[2], (batch, seq, heads // config.kv_groups, value_dim), jnp.bfloat16)
@@ -214,19 +233,11 @@ def _prepare(case: dict, config: BenchmarkConfig) -> tuple[dict, dict]:
         run = jnp.arange(seq) // config.blocks
         block_groups = jnp.broadcast_to(jnp.where(run % 2 == 1, run, -1).astype(jnp.int32), (batch, seq))
     runs = None if config.options is None else decision_runs(batch, seq, config.options)
-    causal = case['causal']
-    row = {**case, "heads": heads, "kv_heads": heads // config.kv_groups,
-           "device": jax.devices()[0].device_kind, "generation": generation.device_generation(),
-           "value_dim": value_dim, "dtype": str(q.dtype),
-           "peak_flops_per_second": generation.gpu_target().bf16_peak}
     calls = {}
-    if config.blocks is None and config.options is None:
-        row["model_flops"] = attention_flops(np.full(batch, seq), heads, head_dim, value_dim,
-                                            causal=causal, window=config.sliding_window)
     errors = (ImportError, NotImplementedError, KernelRefused, Unlowerable)
-    with lowering_target(case["implementation"], config):
+    with target:
         try:
-            if case["implementation"] == "vendor":
+            if implementation == "vendor":
                 row["implementation"], row["unavailable"] = _vendor(
                     q, k, v, config, causal, sinks, block_groups, runs)
             kernel = attention_fn(row["implementation"], config, causal, sinks, block_groups=block_groups,

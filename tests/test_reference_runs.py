@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import pytest
 from model_support import attending
 from recorded_runs import assert_arms_as_recorded
 from tool_support import REPO_ROOT
@@ -38,6 +39,84 @@ STEPS_FIXTURE = FIXTURES / "reference_runs" / "qwen3-tiny-steps.npz"
 STEPS_SEEDS = 128
 """Its declared seeds, sized by `seeds_for` paired over margin-cleared draws (`steps_draw`)."""
 STEPS, BATCH, WIDTH, VOCAB = 8, 8, 33, 256
+
+
+def test_a_packed_lm_pair_resets_both_frameworks_at_the_same_documents(tmp_path):
+    """Only within-document predictions contribute. Padding still has a physical THD span."""
+    from tools.reference_runs.causal_lm import Decoder, Pack, Run, Weights, compare
+    from tools.reference_runs.work import measure
+
+    text = np.arange(14).reshape(2, 7)
+    file = tmp_path / "data.npz"
+    np.savez(file, text=text, segment_ids=[[1, 1, 1, 2, 2, 2, 2], [1, 1, 2, 2, 2, 0, 0]])
+    spec = Decoder(4, 64, 128, 4, 2, 16, 128, 10000, 1e-6, (2, 4), 16)
+    pack = Pack.read(file, spec)
+    ends, positions = pack.thd()
+    np.testing.assert_array_equal(ends, [0, 3, 6, 8, 11, 12])
+    np.testing.assert_array_equal(positions, [0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0])
+    batch = pack.dew()
+    objective = LMObjective(spec.dew(6), 6)
+    work = measure(objective, batch)
+    assert work.tokens_per_step == pack.tokens == 11
+    np.testing.assert_array_equal(pack.targets.sum(axis=1), [5, 3])
+    assert objective.scored_tokens(batch).sum() == pack.targets.sum()
+    run = Run("tiny", 17, 1, 3, 1, str(file), "pair")
+    weights = Weights(spec, run.seed)
+    logical = dict(weights)
+    packed = Weights(spec, run.seed)
+    core = dict(packed.megatron())
+    assert sum(t.size for t in core.values()) == weights.elements == packed.elements
+    # A grouped GEMM on the fused TE columns must return each query, gate, key and value
+    # in the order read by Megatron-Core's SelfAttention.
+    x = np.arange(spec.width, dtype=np.float32)
+    qkv = (core["decoder.layers.3.self_attention.linear_qkv.weight"] @ x).reshape(2, 6, 16)
+    attention = logical["layers_3"]["self_attn"]
+    query, gate = (x @ attention["q_proj"]["kernel"]).reshape(2, 2, 2, 16).transpose(2, 0, 1, 3)
+    np.testing.assert_array_equal(qkv[:, :2], query)
+    np.testing.assert_array_equal(qkv[:, 2:4], gate)
+    for offset, name in enumerate(("k_proj", "v_proj"), 4):
+        np.testing.assert_array_equal(qkv[:, offset], (x @ attention[name]["kernel"]).reshape(2, 16))
+    gdn = logical["layers_0"]["self_attn"]
+    projected = core["decoder.layers.0.self_attention.in_proj.weight"] @ x
+    wanted = np.concatenate([x @ gdn["in_proj_" + name]["kernel"] for name in ("qkv", "z", "b", "a")])
+    np.testing.assert_array_equal(projected, wanted)
+    profile = {"profiled_steps": 1}
+    precision = {"compute": "bfloat16", "rotary": "float32", "masters": ["float32"], "moments": ["float32"]}
+    logs = np.ones(5), np.ones(5), work, {}, precision, {}
+    dew = run.record("dew", pack, weights, "gpu", 12, 2., *logs) | {"profile": profile}
+    other = run.record("megatron", pack, packed, "gpu", 10, 3., *logs) | {"profile": profile}
+    pair = compare(dew, other, work.training_flops_per_step * 2)
+    assert pair["arms"]["dew"]["mfu"] == .75
+    assert pair["arms"]["megatron"]["real_tokens_per_s"] == 11
+    assert pair["dew_over_megatron"] == 1.5
+    np.savez(file, text=text, segment_ids=[[1, 1, 2, 2, 2, 2, 2], [1, 1, 2, 2, 2, 0, 0]])
+    with pytest.raises(ValueError):
+        compare(dew, run.record("megatron", Pack.read(file, spec), packed, "gpu", 10, 3.,
+                                *logs) | {"profile": profile}, work.training_flops_per_step * 2)
+    with pytest.raises(ValueError):
+        run.record("megatron", pack, packed, "gpu", 10, 3., np.ones(5),
+                   np.array([1., 1., 1., 1., np.inf]), work, {}, precision, {})
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_the_reference_draw_supplies_every_decoder_parameter_and_trains(hybrid):
+    from flax import linen as nn
+
+    from tools.reference_runs.causal_lm import Decoder, Weights
+
+    spec = Decoder(4, 64, 128, 4, 2, 16, 128, 10000, 1e-6, (2, 4) if hybrid else None, 16)
+    model = spec.dew(16)
+    text = jnp.arange(16, dtype=jnp.int32)[None]
+    shape = nn.unbox(jax.eval_shape(model.init, jax.random.key(3), text))
+    draw = {"params": dict(Weights(spec, 4))}
+    assert jax.tree.structure(shape) == jax.tree.structure(draw)
+    for expected, given in zip(jax.tree.leaves(shape), jax.tree.leaves(draw), strict=True):
+        assert (expected.shape, expected.dtype) == (given.shape, given.dtype)
+    grad = jax.jit(jax.grad(lambda tree: jnp.mean(jnp.asarray(model.apply(tree, text), jnp.float32))))(draw)
+    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(grad))
+    assert np.any(np.asarray(grad["params"]["embed_tokens"]["embedding"]))
+
+
 OPTIONS = {"lr_peak": 1e-2, "lr_init": 1e-3, "lr_end": 1e-3, "warmup": 2}
 FIRST_GRADIENT_MARGIN = 2e-6
 """The least ratio of a parameter's smallest first gradient to its largest (in magnitude) a draw admits:

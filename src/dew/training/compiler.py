@@ -30,7 +30,7 @@ from dew.distributed.host import released
 from dew.distributed.placement import Validation, allocation, placed_shapes
 from dew.mesh import FSDP_AXIS, SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.backbones.loop_gathering import stream_axes
-from dew.nn.kernels import restarts
+from dew.nn.kernels import compiling, restarts
 from dew.nn.kernels.generation import assumed, device_target, gpu_mesh, gpu_target
 from dew.nn.kernels.options import (
     OuterProgram,
@@ -42,7 +42,6 @@ from dew.nn.kernels.options import (
     trace_context,
 )
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective
@@ -1022,7 +1021,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         whatever a checkpoint's or a saved plan's rung recorded; the plan chooses only for a loop that
         leaves it the choice (`FitSearch.gathered_copy`)."""
         return (self.loop_gathered and not stepping.staging.sites
-                and gathering_planned(self.objective, variables))
+                and gathering_planned(self.objective, variables, stepping.staging.mesh) is not None)
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Start each new layout at its own saved rung or the run's original settings.
@@ -1851,7 +1850,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh,
-                gathered_for(candidate.copies)),
+                gathered_for(candidate.copies), hosted=bool(settings.layout.host)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
             remat=self.remat, ahead=self.ahead,

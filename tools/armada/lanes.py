@@ -162,9 +162,8 @@ processes select and cut a file alike and each test runs in one."""
 
 
 def booked_cpus() -> int:
-    """The CPUs this task's threads may use: the count its node booked it (the fleet agent sets OMP_NUM_THREADS
-    from the task's booked cores), else every CPU its affinity spans, which a task its node leaves unpinned
-    would read as the whole node's."""
+    """The fleet agent sets OMP_NUM_THREADS to the task's booked cores. An unpinned task would otherwise
+    count every CPU on the node."""
     return int(os.environ.get("OMP_NUM_THREADS") or 0) or max(1, len(os.sched_getaffinity(0)))
 
 
@@ -235,9 +234,8 @@ def gpu_prepared(python: str, tests: list[str], out: Path, *, processes: int, de
     threads, wire = str(max(1, ci.booked_cpus() // processes)), ci.tier_wire()
 
     def prepared(name: str, verdict: Path) -> int:
-        """`name`'s process, within what is left of the prepare less what its own end may take past its deadline
-        (its grace, its group's settling, its reader's last ten seconds); with none left it is not started, its
-        row saying so."""
+        """Run `name` within the remaining prepare time, reserving its grace period, time for the group to
+        finish and the reader's final ten seconds. Report an unstarted row if no time remains."""
         file, group, variant = units[name]
         if (mine := left() - ci.session.GRACE - ci.SETTLE - 10.0) <= 0:
             why = "not prepared: its lane's prepare had no time left for it"
@@ -267,14 +265,17 @@ def lane_measures(python: str, units: dict[str, tuple[str, str, str]], held: str
     # it held five, one asking more than the pool): it reads its file's whole run's.
     cut = bool(os.environ.get("DEW_SPLIT_DURATIONS"))
 
+    def last(file: str, group: str) -> dict | None:
+        """Only per-GPU records can size a lane. Even an incomplete run writes the gpu_pools field."""
+        found = ci.recorded(ci.record_key(python, ci.row(python, file, group), held), token, until=until)
+        return found if found is not None and "gpu_pools" in found else None
+
     def needs(name: str) -> dict | None:
         file, group, variant = units[name]
-        place = ci.row(python, file, ci.varied("" if cut else group, variant))
-        found = ci.recorded(ci.record_key(python, place, held), token, until=until)
+        found = last(file, ci.varied("" if cut else group, variant))
         # A test node (`file::test`) no run measured holds no more than its file's process.
         if found is None and (whole := ci.grading.owning(file)) != file:
-            whole_key = ci.record_key(python, ci.row(python, whole, ci.varied("", variant)), held)
-            found = ci.recorded(whole_key, token, until=until)
+            found = last(whole, ci.varied("", variant))
         return found
 
     with concurrent.futures.ThreadPoolExecutor(32) as pool:

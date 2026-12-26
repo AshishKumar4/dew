@@ -318,7 +318,7 @@ def _scaled_whole(matrix: jax.Array | formats.NvFp4 | formats.MxFp8Bank) -> bool
             and recipe_takes_experts(matrix))
 
 
-def _bank_variants(banks: Iterable[ExpertBank]) -> Variants | None:
+def bank_variants(banks: Iterable[ExpertBank]) -> Variants | None:
     """The adapters a layer's rows run under, of an adapter set over any of its `banks`; None for none."""
     return next((found for bank in banks if (found := bank.variants()) is not None), None)
 
@@ -342,7 +342,7 @@ class BankReads:
     def of(cls, banks: Sequence[ExpertBank], kernels: tuple, count: int) -> Self:
         """The reads of `banks`, `kernels` their kernels as the layer hands them to its dispatch."""
         updates = tuple(bank.low_rank() for bank in banks)
-        variants = _bank_variants(banks)
+        variants = bank_variants(banks)
         kernels, kept = _kept_apart(kernels, tuple(bank.kept() for bank in banks), updates, count,
                                    1 if variants is None else variants.count)
         axes = tuple(bank.slice_axes(0 if own is None else len(own.indices))

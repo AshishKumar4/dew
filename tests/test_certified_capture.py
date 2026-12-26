@@ -13,8 +13,7 @@ def test_a_launchs_trace_reads_the_gpu_it_lowers_for_inside_a_lowering():
     from jax.extend.mlir.dialects import func
     from kernel_compile import compile_only_gpus
 
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels import generation, report
 
     sm90, sm100 = (compile_only_gpus(chip)[0] for chip in ("sm90", "sm100"))
     with jax_mlir.make_ir_context(), ir.Location.unknown(), generation.assumed("sm90"):
@@ -35,6 +34,6 @@ def test_a_program_launching_no_kernel_runs_without_loading_certification():
                    "layer = Dense(16)\n"
                    "params = layer.init(jax.random.key(0), jnp.ones((4, 8)))\n"
                    "program(layer.apply)(params, jnp.ones((4, 8))).block_until_ready()\n"
-                   "print(json.dumps('dew.nn.kernels.templates.report' in sys.modules))\n")
+                   "print(json.dumps('dew.nn.kernels.report' in sys.modules))\n")
     assert loaded is False
 

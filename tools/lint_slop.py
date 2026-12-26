@@ -94,7 +94,7 @@ Scope is per rule, because the rules are not all about the same thing:
 - SLOP032 is about every file: no thread pool compiles programs by their own
   `compile` at a width of its own: a `concurrent.futures.ThreadPoolExecutor`
   handed such work takes one worker or a width `compile_threads()` of
-  `dew.nn.kernels.templates.compiling` caps (its module excepted), the process's
+  `dew.nn.kernels.compiling` caps (its module excepted), the process's
   compile width, which every compile pool shares (a test's
   own pool of compiles oversubscribed a task's CPUs). A compile through
   `xla_compiled` waits for a compile slot, whatever its pool's width.
@@ -2260,7 +2260,7 @@ def derivative_contracts(module: Module) -> Iterator[Finding]:
         yield Finding(module.relative, line, col, "SLOP028", message)
 
 
-COMPILE_WIDTH_OWNER = "nn/kernels/templates/compiling.py"
+COMPILE_WIDTH_OWNER = "nn/kernels/compiling.py"
 """The module of the process's compile width, `compile_threads()` (SLOP032)."""
 POOL_WORK = frozenset({"submit", "map"})
 """An executor's methods that hand it work (SLOP032): their first argument."""
