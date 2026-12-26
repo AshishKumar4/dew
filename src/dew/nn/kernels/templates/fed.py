@@ -94,7 +94,7 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
         return resources.entry_registers(consumers, programs)
 
 
-    def stream(self, streams, views: dict, lo, hi, *, again=None, counted=0) -> None:
+    def stream(self, streams, views: dict, lo, hi, *, counted=0) -> None:
         raise NotImplementedError(f"{self.name}'s consumers feed their own rings (`fed`)")
 
     def passed(self, streams, lo, hi, *, first: jax.Array | int = 0, between=None) -> None:
@@ -110,7 +110,7 @@ class ConsumerFed[Accumulator](RingFamily[Accumulator]):
     def fed(self, streams: dict[str, Ring], views: dict, lo, hi, wg, *,
             refills: bool = True, counted=0) -> "dict[str, Ring] | Feed":
         """`RingFamily.fed`: a `Feed` of steps `lo` to `hi` from `views`, its ring counters from `lo`
-        `counted` turns on (the walk's `first`: a decided walk's second pass, `after_walk.Decided`), its first
+        `counted` turns on (the walk's `first`: a walk after others on them), its first
         steps primed by the loading consumer, drained at its walk's end."""
         feed = Feed(streams, views, lo, hi, wg == self.loader, first=lo - counted, refills=refills,
                     drains=True)

@@ -1,7 +1,7 @@
 """The templates' Mosaic GPU resources, one owner for every template (attention, GEMM, recurrence): what a
 program asks of a multiprocessor and what a family's registers and shared memory hold. A program's shared
 memory, from its allocations by lifetime (`Scope`, `shared_bytes`, `allocated`); a consumer's registers over
-its live set (`live_registers`, `tile_registers`) and the budgets its roles run at (`raised_registers`,
+its live set (`live_registers`) and the budgets its roles run at (`raised_registers`,
 `producer_floor`); the capacity those give a derivation (`held_area`, `held_rows`, `program_shared`); and
 the derivation's shared steps (`deepest`, `band`). Compiled kernels' own reports are the authority over these
 estimates (`report`)."""
@@ -9,7 +9,7 @@ estimates (`report`)."""
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import jax
@@ -205,7 +205,7 @@ class OperandRead(NamedTuple):
     family's default where None), whether it stays live across products (`retained`: its whole loaded
     granule) or is staged for this product from registers (`staged`: dead before the product reloads its
     fragments), and, a right operand's, whether its storage is transposed and whether this product alone
-    reads it (`alone`: no later product reads its fragments, `product_phases`' single readers)."""
+    reads it (`alone`: no later product reads its fragments)."""
 
     dtype: jnp.dtype
     parts: int = 1
@@ -251,84 +251,6 @@ def operand_fragments(family: "Family", rows: int, depth: int, columns: int, lhs
                  + [(right_depth, fed * family.rhs_copies, rhs.dtype)] * rhs.parts)
     # A value staged into shared memory dies before its product loads the fragments back.
     return largest_live_set(staged, fragments) if staged else fragments
-
-
-class Product(NamedTuple):
-    """One product a launch issues (`product_phases`): `[rows, depth] @ [depth, columns]`, the register
-    tiles live `beside` it, whether its left value is already `held` in registers (no fragments of its
-    own), whether its right operand's storage is `transposed`, the right operand's `source`: products
-    naming one source read one staged value, live from its first reader through its last; and whether a
-    step issues this product alone against its right operand (`alone`: one left operand, no parts of it each
-    issued against the same fragments, as an fp32 call's weights' parts, fp16's dropped weights' two and a
-    scaled walk's small weights are), whose loads then feed its instructions a few columns at once
-    (`OperandRead.alone`)."""
-
-    rows: int
-    depth: int
-    columns: int
-    beside: Sequence[tuple] = ()
-    held: bool = False
-    transposed: bool = False
-    source: Hashable | None = None
-    alone: bool = False
-
-
-def product_phases(family: "Family", dtype, *products: Product, lhs_swizzle: int | None = None,
-                   rhs_swizzle: int | None = None) -> list:
-    """`products`' operand live sets beside their register tiles, a phase each. A right operand several
-    products read (one `Product.source`) is retained from its first reader through its last, including
-    intervening products, at the largest of its readers' register forms."""
-    if not family.operands_in_registers:
-        return []
-    sources = [product.source for product in products]
-    retained = {}
-    for source in dict.fromkeys(source for source in sources
-                                if source is not None and sources.count(source) > 1):
-        readers = [i for i, own in enumerate(sources) if own == source]
-        forms = [operand_fragments(family, products[i].rows, products[i].depth, products[i].columns,
-                                   OperandRead(dtype, parts=0),
-                                   OperandRead(dtype, swizzle=rhs_swizzle, retained=True,
-                                               transposed=products[i].transposed))
-                 for i in readers]
-        retained[source] = (readers[0], readers[-1], largest_live_set(*forms))
-    phases = []
-    for i, product in enumerate(products):
-        left = OperandRead(dtype, parts=0 if product.held else 1, swizzle=lhs_swizzle)
-        alone = product.alone and product.source not in retained
-        right = OperandRead(dtype, parts=0 if product.source in retained else 1, swizzle=rhs_swizzle,
-                            transposed=product.transposed, alone=alone)
-        fragments = operand_fragments(family, product.rows, product.depth, product.columns, left, right)
-        live = [tile for first, last, tiles in retained.values() if first <= i <= last for tile in tiles]
-        phases.append([*product.beside, *fragments, *live])
-    return phases
-
-
-def tile_registers(family: "Family", consumers: int, block: tuple[int, int, int], dtype, *,
-                   accumulator_columns: int | None = None, stored=(), rhs_transposed: bool = False,
-                   lhs_retained: bool = False) -> int:
-    """The registers a consumer thread holds at a `(rows, columns, depth)` GEMM tile of `consumers` roles
-    of `family` (`live_registers`): its share of the fp32 accumulator carried, and a step's operand
-    fragments where its products read registers (`Family.operands_in_registers`; the right operand's in
-    each of its replicating warps: `lhs_copies`, `rhs_copies`), the right one's a sub-step deep where
-    it loads it so (`Family.rhs_fragment_depth`), or held whole when its transposed storage requires it.
-    Where the family copies its outputs out through its registers (`Family.stores_through_registers`),
-    its epilogue holds one copy's rows (`copied_rows`) in the widest `stored` dtype beside the accumulator.
-    `accumulator_columns`, where given, the columns of a tensor-memory accumulator its consumer reads out at
-    once (a hook's narrowed read-out, `hooks.read_out`), in place of the issuer's native chunk."""
-    rows, columns, depth = block
-    share = rows // consumers
-    fragments = operand_fragments(family, share, depth, columns, OperandRead(dtype, retained=lhs_retained),
-                                  OperandRead(dtype, transposed=rhs_transposed))
-    # The accumulator's columns its consumer holds at once: all of them, or an epilogue's chunk of one held
-    # in tensor memory (`Issuer.chunk_columns`, or the narrower read-out its caller states).
-    held = family.chunk_columns(columns) if accumulator_columns is None else accumulator_columns
-    accumulator = (share, held, jnp.float32)
-    walk = live_registers(family, [accumulator], fragments)
-    if not (family.stores_through_registers and stored):
-        return walk
-    widest = max(stored, key=itemsize_bits)
-    copied = (min(share, copied_rows(columns, widest)), columns, widest)
-    return max(walk, live_registers(family, [accumulator, copied]))
 
 
 def program_shared(block: int, programs: int) -> int:
@@ -399,7 +321,7 @@ def held_rows(family: "Family", consumers: int, columns: int) -> int:
     """The most rows, in whole roles of `consumers` consumers of `family` (`Family.role_rows` each), whose
     fp32 accumulator of `columns` columns their threads hold beside what they hold besides
     (`Family.scalar_registers`): the rows a derived tile's registers bound (docs/design/kernel-templates.md
-    §7). A family whose products read registers holds a step's fragments too (`tile_registers`), which
+    §7). A family whose products read registers holds a step's fragments too (`operand_fragments`), which
     its derivation checks at each step."""
     share = held_area(family, consumers) // consumers // columns
     return share // family.role_rows * family.role_rows * consumers
@@ -633,7 +555,7 @@ recurrence's derived ring)."""
 @dataclasses.dataclass(frozen=True)
 class Launch:
     """One launch a derivation plans (`plan`): its program's allocations at a ring depth (`scope`), its
-    consumer roles, the registers a consumer thread of it holds (`live_registers`, `tile_registers`; None on
+    consumer roles, the registers a consumer thread of it holds (`live_registers`; None on
     a core that budgets none, `Family.budgets_registers`), and the fewest and most stages it streams at
     (`floor`: two keep one stage loading beside the one consumed; `most`: deeper rings cover no latency a
     GPU's loads have)."""

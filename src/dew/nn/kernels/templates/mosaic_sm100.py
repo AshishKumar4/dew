@@ -159,7 +159,7 @@ class Signals:
     (the cluster's barrier, as `Accumulators`' read barrier over a pair): each CTA's arrival lands on both
     CTAs' barriers, so either CTA's role may wait; where `leader`, on the leader's alone, which only the
     leader's roles may wait on (the partner's never completes): a hand-off to the leader's product warp
-    from both CTAs' roles (a keys-first walk's given lefts, `placed.Tcgen05PairedKeys`)."""
+    from both CTAs' roles."""
     count: int = 1
     tensor_core: bool = True
     arrivals: int = 1
@@ -1002,7 +1002,6 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`
-    fixes_up_in_tensor_memory = True  # its partials a chunk of tensor memory at a time (`moved_partials`)
 
     turns: int = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
@@ -1056,42 +1055,6 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         if spans.ragged or max(spans.a_scales, spans.b_scales) == 1:
             return self  # ragged already, or no ring of several steps a slot
         return _spanned(self, spans._replace(ragged=True))
-
-    def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
-                       interpret: bool, exchange) -> tuple[Callable, Callable] | None:
-        """`Family.moved_partials` of a tile whose fp32 accumulator stays in tensor memory (`Accumulator`), a
-        chunk of its columns at a time (`chunk_columns`), never the whole tile in a thread's registers: a
-        program's partial left by its threads' stores, each chunk read out of tensor memory into its slot's
-        columns, every chunk's before its one arrival (`fixed_up`); the last arriver's merge, each chunk's
-        partials read back in the programs' order (the first program's from its slot, then each later one's)
-        and combined, written back into the accumulator's columns, the accumulator then stored as a tile
-        one program walked is (`store`), its epilogue reading it out as ever. A register value (a merged
-        tile's) moves as a register family's does (None)."""
-        del exchange, interpret
-        if not isinstance(summed, Accumulator):
-            return None
-        width = summed.shape[1]
-        spans = stores.column_spans(width, self.chunk_columns(width))
-
-        def left(refs, at) -> None:
-            for column, span in spans:
-                chunk = self.read(summed, first=column, columns=span)
-                plgpu.wait_load_tmem()
-                plgpu.store(refs.at[at, :, pl.ds(column, span)], chunk, optimized=False)
-
-        def merged() -> None:
-            def read(refs, at, column, span):
-                return plgpu.load(refs.at[at, :, pl.ds(column, span)], layout=STORED, optimized=False)
-
-            for column, span in spans:
-                running = lax.fori_loop(
-                    first + 1, gathered, lambda other, running, column=column, span=span: combine(
-                        running, read(partials, other, column, span)), read(opening, opened, column, span))
-                self.write(summed, running, first=column)
-            plgpu.commit_tmem()
-            store(summed)
-
-        return left, merged
 
     def held_area(self, consumers: int) -> int:
         # Its accumulators live in tensor memory, a tile's a turn of it (`turns`), its epilogue reading them
@@ -1229,8 +1192,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         return handoffs.Schedule(roles, (accumulators, *claimed), floor=producer)
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
-                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
-        del exchanged  # its partials leave tensor memory as its threads' stores
+                        claimed: tuple = ()) -> tuple[tuple, int]:
         self.pingponged(pingpong)
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
         # publish barriers (`prepared`), a claiming launch's claims and its cluster launch control's answers
@@ -1246,7 +1208,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 unrolled: bool = False, accumulators: tuple = (), summed: int = 0,
                 prepared: Callable | None = None, producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
-                once: dict | None = None, whole: bool = False, exchanged: bool = False,
+                once: dict | None = None, whole: bool = False,
                 settled: frozenset = frozenset(), claimed: tuple = (),
                 scaled: Callable | None = None) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
@@ -1270,7 +1232,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         `gemm.step_scales.persisted`). Its tiles hold no once streams: a tile's walk is its product warp's and
         its epilogue's apart, its accumulators in tensor memory, so no one role walks a tile's plan whole
         (`mosaic.Walk.persisted`)."""
-        del exchanged, whole  # its partials leave tensor memory as its threads' stores, which read no window
+        del whole  # its stores, its threads', read no window
         self.pingponged(pingpong)
         self.settling(settled)
         self._persisted_refused(once, accumulators, summed=bool(summed), rewritten=prepared is not None)
@@ -1612,8 +1574,6 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     # chunks hold theirs (`Tcgen05ChunksIssuer.product_control`): a B200's 64-token MoE gate and up at
     # 64 x 64, two programs, priced 128 of 128 registers without them and spilled 8 bytes.
     product_control = 8
-    fixes_up = False
-    fixes_up_in_tensor_memory = False
     takes_exact_sums = False
     native_reads = False
     block_formats = ()

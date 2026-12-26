@@ -91,7 +91,6 @@ seconds = _rime.facts_seconds
 wave = _rime.facts_wave
 waved_spans = _rime.facts_waved_spans
 sharing = _rime.facts_sharing
-busiest_programs = _rime.facts_busiest_programs
 streamed = _rime.facts_streamed
 launch_seconds = _rime.facts_launch_seconds
 fused_pieces = _rime.facts_fused_pieces

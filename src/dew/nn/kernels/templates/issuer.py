@@ -233,8 +233,8 @@ class Issuer[Accumulator](abc.ABC):
     def sliced_columns(self) -> int:
         """The columns a slice of its accumulator comes in whole: its register fragments'
         (`ACCUMULATOR_COLUMNS`) and its layout's atoms' (`atom_columns`): a staged chunk's
-        (`gemm.tiling.Tiles.staging_refusal`) and a merged partial's span (`across.merge_spans`), which a
-        layout casts to no tile otherwise (an 80-column span of mma.sync's 32-column atoms, row 14073)."""
+        (`gemm.tiling.Tiles.staging_refusal`), which a layout casts to no tile otherwise (an 80-column span
+        of mma.sync's 32-column atoms, row 14073)."""
         return math.lcm(ACCUMULATOR_COLUMNS, self.atom_columns)
 
     @property
@@ -352,16 +352,6 @@ class Issuer[Accumulator](abc.ABC):
     program goes on (warpgroup MMA's), where each mma.sync product completes before the next: a launch's
     products issued in turn hold their accumulators at once on the one, one at a time on the other."""
 
-    def shared_reads(self, rows: int) -> tuple[int, int]:
-        """The times a consumer's products of `rows` rows read a step's left block (its rows' share) and its
-        right block from shared memory: an issuer reading its operands into registers loads each fragment
-        once a warp holding it (`lhs_copies`, `rhs_copies`, reused across the products that read it); one
-        reading them by descriptor (warpgroup MMA's, tcgen05's) reads the left block once and the right once
-        an instruction of its `rows` (a 128-row consumer's two m64 warpgroup MMAs read it twice)."""
-        if self.operands_in_registers:
-            return self.lhs_copies, self.rhs_copies
-        return 1, -(-rows // self.rows)
-
     @property
     def lhs_copies(self) -> int:
         """The warps of a role each holding the left operand's fragment for the same rows (mma.sync's warps
@@ -422,7 +412,7 @@ class Issuer[Accumulator](abc.ABC):
     widest_product: int | None = None
     """The most columns one product spans (warpgroup MMA's 256, wgmma's widest N), which a tile's columns
     are at most; None where a tile's columns are many products' (mma.sync's 8 each), held by its
-    registers alone (`resources.tile_registers`)."""
+    registers alone (`resources.live_registers`)."""
 
     def holds_columns(self, columns: int) -> bool:
         """Whether a tile `columns` wide is one this family issues: any width its products and accumulator
@@ -554,7 +544,7 @@ class Issuer[Accumulator](abc.ABC):
 
     serial_sums: bool = False
     """Whether an exactly summed walk outside its persist (no `sums_in_persist`) waits on each step's products
-    before adding their partial into its running sum in fp32 (`mosaic_gpu._walked_products`), its step priced
+    before adding their partial into its running sum in fp32, its step priced
     as its products waited on, then the add (`pricing.step_seconds`'s `summed`). Stated only where a
     measurement shows it: elsewhere an exactly summed step is priced as its tensor-core sums' step."""
 
@@ -578,12 +568,6 @@ class Issuer[Accumulator](abc.ABC):
         out (`resources.vector_registers`), which a register model prices (a hook's, a template's per-row
         statistics; ptxas held an fp32 column vector's epilogue in more registers than a row vector's)."""
         return resources.vector_registers(self.column, columns, dtype)
-
-    def row_registers(self, rows: int, dtype) -> int:
-        """The registers a consumer thread holds for a vector of `rows` entries of `dtype` in the
-        accumulator's row layout (`row`), broadcast over its columns: its share as JAX lays the vector out
-        (`resources.vector_registers`; the fast attention backward's dQ consumer's fp32 row vectors)."""
-        return resources.vector_registers(self.row, rows, dtype)
 
     def narrowest_columns(self, dtype) -> int:
         """The fewest columns a staged operand block of `dtype` takes: a row of the narrowest swizzle
@@ -1123,15 +1107,6 @@ class Issuer[Accumulator](abc.ABC):
         iota nothing reads fails inference (Mosaic's iota is not pure, so it survives the cast it would
         have), so a template forms only the indices it reads."""
         return plgpu.broadcasted_iota(jnp.int32, shape, dimension)
-
-    @staticmethod
-    def folds_indices(columns: int) -> bool:
-        """Whether a tile `columns` wide forms its indices (`iota`, `column_offsets`) as a register's constant
-        beside the part its thread decides: Mosaic GPU's layouts (`TiledLayout.thread_idxs`) divide each
-        register's linear index by the row's length and take its remainder, which splits the constant off only
-        where the length is a power of two. Elsewhere each entry's index is formed apart, an int32 tile each
-        index a step reads, whose instructions and live registers grow with it."""
-        return columns & (columns - 1) == 0
 
     @property
     @abc.abstractmethod

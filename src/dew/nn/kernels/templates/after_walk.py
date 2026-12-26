@@ -1,15 +1,8 @@
 """What a Mosaic GPU program does past its walks: where tiles it scopes after them lie (`scoped`: a scope
-of their own, the program's, or over its drained rings' slots), and a second walk its consumers decide to
-take over the same steps (`Decided`: a decode's scaled walk where a row's sums passed fp32's largest)."""
+of their own, the program's, or over its drained rings' slots)."""
 
-import dataclasses
 import functools
-import operator
-from collections.abc import Callable
-from typing import Any
 
-import jax
-import jax.numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn import derivative_kinds, derivatives
@@ -82,57 +75,13 @@ def over_rings_scoped(family, body, allocations: tuple, streams: dict, after_wal
     return family.program_scoped(program, *allocations, *added, streams=rest)
 
 
-@dataclasses.dataclass(frozen=True)
-class Decided:
-    """A walk its program's consumers decide to take again, over the same steps, after the walk before it
-    (`Transport.stream`'s `again`, `Family.walk_own`'s `counted`): each consumer's verdict a word of its own
-    (`words`, `Transport.decided_scratch`'s) published at a barrier of the consumers' arrivals, which the
-    producer and every consumer wait on, so all of them read the same words and walk again, or none does.
-    A program of one warpgroup, which no producer serves (`ConsumerFed`'s one consumer, cp.async's), decides
-    alone: its verdict its own, no word or barrier (`words` None). A program of one tile alone: its words
-    are written once a launch, and a persistent launch's next tile would write them before a slower reader
-    read this tile's (`Walk.persisted` takes no second walk)."""
-
-    words: Any
-    barrier: Any
-    consumers: int
-    uniform: Callable[[jax.Array], jax.Array]
-    """The family's warp-uniform read of a scalar every lane holds alike (`Transport.uniform`)."""
-
-    def stated(self, wg, verdict: jax.Array) -> jax.Array:
-        """Consumer `wg`'s `verdict` (a scalar, uniform over its warpgroup) published, and whether any
-        consumer's takes the walk again (`taken`)."""
-        if self.words is None:
-            return rare(self.uniform(verdict.astype(jnp.int32)) != 0)
-        self.words[wg] = verdict.astype(jnp.int32)
-        plgpu.barrier_arrive(self.barrier)
-        return self.taken()
-
-    def taken(self) -> jax.Array:
-        """Whether some consumer's published verdict takes the walk again, read once every consumer's is: a
-        rare verdict (`derivative_kinds.Rare`), which a count of the kernel's work reads as not taken."""
-        plgpu.barrier_wait(self.barrier)
-        published = (self.words[index] for index in range(self.consumers))
-        return rare(self.uniform(functools.reduce(operator.or_, published)) != 0)
-
-
-def verdicts(consumers: int) -> dict:
-    """The allocations of a `Decided` walk's verdicts where its program's `consumers` publish them: a word a
-    consumer and the barrier of their arrivals (`Transport.decided_scratch`)."""
-    return {"words": plgpu.SMEM((consumers,), jnp.int32), "barrier": plgpu.Barrier(num_arrivals=consumers)}
-
-
-rare = derivatives.marked(derivative_kinds.Rare(), lambda verdict: verdict)
-"""A verdict a kernel's rare span runs by, marked so (`derivative_kinds.Rare`): a decided walk's second, every
-role's at once."""
-
-
 class Stepwise(derivative_kinds.Rare):
-    """A rare decision one role makes alone at a step (`stepwise`), where `rare`'s verdict is every role's at
-    once: a role's own order of them is its own, a consumer moving its sums at a step its partner keeps
-    them, or after a step it kept them (row 8814)."""
+    """A rare decision one role makes alone at a step (`stepwise`), where a rare verdict
+    (`derivative_kinds.Rare`'s) is every role's at once: a role's own order of them is its own, a consumer
+    moving its sums at a step its partner keeps them, or after a step it kept them (row 8814)."""
 
 
 stepwise = derivatives.marked(Stepwise(), lambda decision: decision)
 """A role's own rare decision at a step, marked so (`Stepwise`): a step's move of its sums
-(`placed.Tcgen05Placed.accumulating`), which a count of the kernel's work reads as not taken, as `rare`."""
+(`placed.Tcgen05Placed`'s rescale), which a count of the kernel's work reads as not taken, as a rare
+verdict's."""

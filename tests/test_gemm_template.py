@@ -1,7 +1,6 @@
 """`dew.nn.kernels.templates.gemm`'s Triton, Mosaic GPU and TPU launches, interpreted on the CPU, held
 to check 1 against `lax.ragged_dot` between the same hooks and casts; their CUDA and TPU lowerings."""
 
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -18,7 +17,7 @@ from reference_error import assert_as_exact, with_gradients
 
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation
-from dew.nn.kernels.templates import product, resources, tail
+from dew.nn.kernels.templates import product, resources
 from dew.nn.kernels.templates.gemm import hooks
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -258,24 +257,6 @@ def test_a_named_kernels_derivative_pulled_after_its_block_holds_check_1():
     with generation.assumed("sm80"):
         assert_as_exact(dew, jax.jit(plain), draw, "named kernel's pullback", seeds=SEEDS,
                         truth_fn=functools.partial(plain, wide=jnp.float64))
-
-
-@pytest.mark.parametrize(("tiles", "steps", "partitions", "programs"), [
-    (14, 8, 66, 66), (14, 4, 66, 66), (5, 7, 3, 4), (6, 1, 4, 4), (4, 6, 4, 4), (3, 5, 6, 8)])
-def test_a_balanced_tails_segments_write_each_workspace_slot_once(tiles, steps, partitions, programs):
-    """`mosaic.Family.fixed_up`'s partials (GPU): a program's slot where its range starts past a tile's
-    first step, a tile's where its first program shares it, else `Tail.segment`'s `cleared` zeros."""
-    geometry = tail.Tail(waves=1, iterations=tiles * steps, partitions=partitions, steps=steps)
-    written = collections.Counter()
-    for segment in range(geometry.segments):
-        for program in range(programs):
-            _, _, count, (first, gathered, slot, (own, alone)) = jax.tree.map(
-                int, geometry.segment((segment, program), programs, programs + tiles))
-            shared = count > 0 and segment >= geometry.waves and gathered - first > 1
-            written["program", program] += own + (shared and program != first)
-            written["tile", slot] += alone + (shared and program == first)
-    assert written == collections.Counter([*(("program", p) for p in range(programs)),
-                                           *(("tile", t) for t in range(tiles))])
 
 
 def _moved_columns(columns: int, block: int):
@@ -533,31 +514,6 @@ def test_a_dense_band_is_a_power_of_two_and_a_grouped_band_reads_each_row_block_
     count spilled a 128 x 256 kernel gradient; a narrower band read a grouped product's rows again."""
     band = resources.band(132, 256, 128, columns, row_tiles=6, grouped=grouped, cluster=2)
     assert 1 <= band <= columns and (band == columns if grouped else band & (band - 1) == 0), band
-
-
-@pytest.mark.parametrize("form", ["static", "traced", "host"])
-@pytest.mark.parametrize("minor_dim", [0, 1])
-@pytest.mark.parametrize(("major", "minor", "width"),
-                         [(3, 45, 16), (8, 48, 16), (1, 5, 4), (5, 7, 1), (4, 3, 8)])
-def test_the_planar_snake_walks_every_tile_once_in_its_bands(major, minor, width, minor_dim, form):
-    """`tail.planar_snake`, the persistent walk's tile order, and `tail.snaked`,
-    the host's walk a plan prices."""
-    shape = (minor, major) if minor_dim == 0 else (major, minor)
-    expected = []
-    for band in range(-(-minor // width)):
-        for line in range(major):
-            along = line if band % 2 == 0 else major - 1 - line
-            for offset in range(min(width, minor - band * width)):
-                across = band * width + offset
-                expected.append((across, along) if minor_dim == 0 else (along, across))
-
-    def walked(indices, first, second):
-        grid = (first, second) if form == "traced" else shape
-        return jax.vmap(lambda index: tail.planar_snake(index, grid, minor_dim, width))(indices)
-
-    walk = (tail.snaked(np.arange(major * minor), shape, minor_dim, width) if form == "host"
-            else jax.jit(walked)(jnp.arange(major * minor, dtype=jnp.int32), *shape))
-    np.testing.assert_array_equal(np.stack(walk, axis=1), np.asarray(expected))
 
 
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [

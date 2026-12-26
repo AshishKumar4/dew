@@ -5,7 +5,7 @@ its function (`Hook.fn`, static) and its side operands (`Side`: an array and eac
 launch name, `templates/axes.py`'s vocabulary). A hook is a pytree: a launch flattens it, its leaves the side
 operands it loads tiles of, its structure the static hook its kernel traces. What a template's site gives a
 hook (the tile, its indices, the side tiles laid as `laid` lays them) is the template's; what a hook computes
-is its traced program (`tuning.program`, at `TRACED_TILE`), which keys every launch that takes it, and whether
+is its traced program (`tuning.program`), which keys every launch that takes it, and whether
 a launch's kernel takes it is whether its lowering has a rule for each of its primitives (`lowers`)."""
 
 import dataclasses
@@ -21,10 +21,6 @@ from dew.nn.derivative_kinds import marked_call_p
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import band
 from dew.nn.programs import equations
-
-TRACED_TILE = 16
-"""The extent a hook's tile and side tiles are traced at for its identity (`tuning.program`): a launch's keys
-and the kernels it names read what a hook computes there, which no tile's extent changes."""
 
 
 @jax.tree_util.register_dataclass
@@ -310,7 +306,6 @@ def output_hooked_rows(out: jax.Array, output_mod: Callable | None, output_param
     if output_mod is None:
         return out
     return jnp.swapaxes(output_hooked(jnp.swapaxes(out, 1, 2), output_mod, output_params), 1, 2)
-
 
 
 _EPILOGUE_HOOKS: weakref.WeakValueDictionary[int, Callable] = weakref.WeakValueDictionary()

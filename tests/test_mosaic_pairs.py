@@ -19,31 +19,6 @@ from dew.nn.kernels.templates import across, handoffs, mosaic, rings, swizzling
 pytestmark = pytest.mark.kernel
 
 
-def test_a_pairs_parts_sum_on_its_leader_through_distributed_shared_memory():
-    """`across.summed_across_pair` lowers for a B200's CTA pair: the partner's fp32 part stored into the
-    leader's shared memory through the cluster, the leader's barrier waited before it adds (row 16566: a
-    2-CTA backward's partial sums reaching one global add)."""
-    shape = (64, 128)
-
-    def body(out_gmem):
-        def scoped(out_smem, **scratch):
-            def store(total):
-                _stored(total, out_smem, out_gmem)
-
-            rank = jax.lax.axis_index("cluster").astype(jnp.float32)
-            part = plgpu.layout_cast(jnp.full(shape, 1.0, jnp.float32), plgpu.Layout.WGMMA) * (rank + 1.0)
-            across.summed_across_pair(part, scratch, store)
-
-        pl.run_scoped(scoped, plgpu.SMEM(shape, jnp.float32), **across.pair_summing(shape))
-
-    summed = _one_pair(body, jax.ShapeDtypeStruct(shape, jnp.float32))
-
-    _lowers_alone(summed, "sm100")
-    # The partner's part crosses the cluster as shared-memory bytes the count prices, its role's alone.
-    _, partner = _counted(summed, "sm100", warpgroups=1, axis=None, cluster={"cluster": 2}).roles
-    assert partner.fixed.shared_bytes == 64 * 128 * 4
-
-
 @INTERPRETS
 def test_an_async_ref_hands_one_roles_values_to_another_turn_by_turn():
     """`handoffs.Buffers` opened (`AsyncRef`) hands a role's values to another round a ring of two buffers,
