@@ -465,3 +465,110 @@ def test_an_fp8_embedding_table_decodes_its_shards_under_its_one_scale_and_write
             # The write-back encodes each tensor as it is read (`LazyTensors`): refused at the read.
             with pytest.raises(ValueError):
                 dict(export.requantize(changed, tuple(shards), {part: stored[part] for part in stored}))
+
+
+def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():
+    """A source of FP8 blocks of 32 inputs under powers of two: each layer's routed experts, served packed,
+    are one `MxFp8Bank` whose planes are the stored codes and the scales' exponent bytes, stored raw, E8M0 or
+    float32, exactly the values the source decodes to. An attention projection, and an expert under a scale
+    that is no power of two, stay dense, as a load of shapes alone tells of the first."""
+    from dew.interop.codecs import fp8_blocks
+    from dew.interop.quantized_loads import packed_banks, with_banks
+    from dew.interop.streaming import WeightLayout
+    from dew.interop.unread import Unread
+    from dew.nn.kernels.formats import MxFp8Bank
+    from dew.quantization import QUANTIZATION
+
+    rng = np.random.default_rng(823)
+    codec = fp8_blocks((1, 32), ue8m0=True)
+    experts = tuple(f"model.layers.3.mlp.experts.{expert}.up_proj.weight" for expert in range(3))
+    attention, path = "model.layers.3.self_attn.q_proj.weight", ("mlp", "experts", "up_proj", "kernel")
+    exponents = {name: rng.integers(120, 134, (64, 3)).astype(np.uint8) for name in (*experts, attention)}
+    codes = {name: rng.integers(-8, 9, (64, 96)).astype(jnp.float8_e4m3fn) for name in exponents}
+    layouts = tuple(WeightLayout(name, (("params", *path),), (64, 96), transpose=(1, 0), expert_index=expert)
+                    for expert, name in enumerate(experts))
+    for stated in (lambda held: held, lambda held: held.view(jnp.float8_e8m0fnu),
+                   lambda held: held.view(jnp.float8_e8m0fnu).astype(np.float32)):
+        stored = {**codes, **{f"{name}_scale_inv": stated(held) for name, held in exponents.items()}}
+        rest, banks, compared = packed_banks(stored, codec)
+        assert set(banks) == set(compared) == set(experts)
+        assert {attention, f"{attention}_scale_inv"} <= set(rest)
+        leaf = {"mlp": {"experts": {"up_proj": {"kernel": np.zeros((3, 96, 64), np.float32)}}}}
+        bound = with_banks({"params": leaf}, layouts, banks)[QUANTIZATION]
+        bank = bound["mlp"]["experts"]["up_proj"]["kernel"]
+        assert isinstance(bank.checked(), MxFp8Bank)
+        np.testing.assert_array_equal(np.asarray(bank.scales).view(np.uint8),
+                                      np.stack([exponents[name] for name in experts]))
+        np.testing.assert_array_equal(np.asarray(bank.decoded(jnp.float32)),
+                                      np.stack([codec.decode(stored, name).T for name in experts]))
+        for name in experts:
+            np.testing.assert_array_equal(compared[name].rows(5, 9), codec.decode(stored, name)[5:9])
+        shapes = {name: Unread(held.shape, held.dtype) for name, held in stored.items()}
+        assert {name: bank.shape for name, bank in packed_banks(shapes, codec)[1].items()} == dict.fromkeys(
+            experts, (96, 64))
+    # The same bank can mix quantized members with an ordinary matrix or a
+    # block scaled by a non-power of two. A partial stack must decode whole.
+    for plain in (False, True):
+        uneven = {**stored, f"{experts[0]}_scale_inv": np.full((64, 3), 3, np.float32)}
+        if plain:
+            del uneven[f"{experts[0]}_scale_inv"]
+            uneven[experts[0]] = codes[experts[0]].astype(np.float32)
+        rest, banks, compared = packed_banks(uneven, codec)
+        assert not banks and not compared
+        for name, tensor in uneven.items():
+            np.testing.assert_array_equal(rest[name], tensor)
+    zero_codes = np.array(codes[experts[0]], copy=True)
+    zero_codes[0, :32] = jnp.float8_e4m3fn(0.0)
+    zero_scales = exponents[experts[0]].view(jnp.float8_e8m0fnu).astype(np.float32).copy()
+    zero_scales[0, 0] = 0.0
+    zero_stored = {**stored, experts[0]: zero_codes, f"{experts[0]}_scale_inv": zero_scales}
+    _, zero_banks, _ = packed_banks(zero_stored, codec)
+    assert set(zero_banks) == set(experts)
+    np.testing.assert_array_equal(np.asarray(zero_banks[experts[0]].decoded(jnp.float32)),
+                                  codec.decode(zero_stored, experts[0]).T)
+
+
+@pytest.mark.parametrize("scale", [np.full((2, 1), 127, np.uint8), np.ones((2, 1), jnp.float8_e8m0fnu),
+                                   np.ones((2, 1), np.float32), np.ones((2, 1), jnp.bfloat16)],
+                         ids=["raw byte", "E8M0", "float32", "bfloat16"])
+def test_a_unit_code_under_a_unit_scale_is_one_loaded_dense_or_packed(scale):
+    """An FP8 block's scale is one value however its source stores it: a unit code under exponent byte 127,
+    raw or typed E8M0, or under the float it states, is one to a load that decodes it and to one that serves
+    it packed. An integer that states no exponent is refused by both."""
+    from dew.interop.codecs import PackedWeight, fp8_blocks
+
+    codec, name = fp8_blocks((1, 32), ue8m0=True), "model.layers.0.mlp.experts.0.up_proj.weight"
+    stored = {name: np.ones((2, 32), jnp.float8_e4m3fn), f"{name}_scale_inv": scale}
+    packed = codec.as_packed(stored, name)
+    assert isinstance(packed, PackedWeight)
+    np.testing.assert_array_equal(codec.decode(stored, name), np.ones((2, 32), np.float32))
+    served = packed.bank().decoded(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(served), np.ones((32, 2), np.float32))
+    signed = {**stored, f"{name}_scale_inv": np.full((2, 1), 127, np.int32)}
+    for read in (codec.decode, codec.as_packed):
+        with pytest.raises(ValueError):
+            read(signed, name)
+
+
+def test_a_packed_mxfp8_bank_exports_every_code_its_source_stores():
+    """Each of E4M3's 256 codes under E8M0's least bytes, whose products lie below bfloat16's subnormals and
+    float32's normals, under a middle one, one near float32's largest and the NaN byte: a bank served packed
+    reaches the export (`quantization.deferred_packed`) as its source's own decode, bit for bit, so every code
+    is written back as it was read."""
+    from dew.interop.codecs import inkling2_experts
+    from dew.quantization import QUANTIZATION, deferred_packed
+
+    exponents = np.asarray([0, 1, 9, 127, 246, 255], np.uint8)
+    codes = np.tile(np.arange(256, dtype=np.uint8).reshape(1, 8, 32), (len(exponents), 1, 1))
+    name = "model.layers.0.mlp.experts.w2_weight"
+    stored = {name: codes.view(jnp.float8_e4m3fn),
+              f"{name}_scale": np.repeat(exponents[:, None, None], 8, axis=1)}
+    bank = inkling2_experts().as_packed(stored, name).bank()
+    held = deferred_packed({QUANTIZATION: {"experts": {"kernel": bank}}})["params"]["experts"]["kernel"]
+    weight = np.asarray(held).swapaxes(-1, -2)
+    np.testing.assert_array_equal(weight.view(np.uint32),
+                                  np.asarray(inkling2_experts().decode(stored, name)).view(np.uint32))
+    written = inkling2_experts(grid=stored, loaded={name: None}).encode(name, weight)
+    assert set(written) == set(stored)
+    for part, tensor in stored.items():
+        np.testing.assert_array_equal(written[part].view(np.uint8), tensor.view(np.uint8), err_msg=part)

@@ -172,7 +172,9 @@ def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_state
     """Inkling 2's expert banks are read by their tensor layout, fused `w13_weight` and `w2_weight` beside
     their scales (`codecs.with_expert_banks`), not by the release's model_type: a release of another type
     storing them under ModelOpt NVFP4 (Inkling-2-Small), or its MXFP8 banks alone under fp8 `[1, 32]` ue8m0
-    blocks (Inkling-2-Small-MXFP8), names and decodes each bank as Inkling 2's own codec does."""
+    blocks (Inkling-2-Small-MXFP8), names and decodes each bank as Inkling 2's own codec does. A load's
+    storage of each (`dequantize`), its experts decoded apart into the dtype the load keeps, holds bit for
+    bit the float32 bank cast to it."""
     from dew.interop import codecs
     from dew.interop.sources import load_shards
 
@@ -192,25 +194,34 @@ def test_its_expert_banks_are_read_by_their_layout_whatever_type_or_format_state
     for held, named, quantization in stated:
         codec = codecs.source_quantization({'model_type': 'inkling2', 'quantization_config': quantization})
         assert codec is not None and codec.names(held) == tuple(named)
+        kept = {dtype: codec.dequantize(held, param_dtype=dtype) for dtype in ('bfloat16', 'auto')}
         for name in named:
-            np.testing.assert_array_equal(codec.decode(held, name), own.decode(held, name))
+            whole = np.asarray(own.decode(held, name))
+            np.testing.assert_array_equal(codec.decode(held, name), whole)
+            for dtype, bits in (('bfloat16', np.uint16), ('auto', np.uint32)):
+                expected = whole.astype(whole.dtype if dtype == 'auto' else jnp.dtype(dtype))
+                assert kept[dtype][name].dtype == expected.dtype
+                np.testing.assert_array_equal(np.asarray(kept[dtype][name]).view(bits), expected.view(bits))
 
 
 @pytest.mark.parametrize('spellings', [('model.llm.',), ('llm.',), ('model.llm.', 'llm.')],
                          ids=['prefixed', 'unprefixed', 'both'])
-def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spellings):
-    """Inkling 2's NVFP4 expert banks loaded packed (`packed_weights=True`, `codecs._inkling2_as_nvfp4`),
-    no float32 decode of their bytes: the fused `w13_weight` bound to its two kernels along strided output
-    columns and `w2_weight` whole, each moved out of `params`; each bank's values, the -0.0 its code 8
-    holds among them, bit for bit the dense load's, at the shapes a load without weights states; the
-    release exported byte for byte; its logits the dense load's against float64 truth; scales of other
-    blocks than its codes refused. Beside a vision tower (a media wrapper, which reads its decoder spelled
-    either way), a release spelling its decoder `llm.*`, or storing both spellings together, loads and
-    exports packed alike under its own names, each bank bound once."""
+def test_its_expert_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_path, spellings):
+    """Inkling 2's expert banks loaded packed (`packed_weights=True`, `codecs.inkling2_experts`), NVFP4 ones
+    as words and its last layers' MXFP8 ones as their stored planes, no float32 decode of their bytes: the
+    fused `w13_weight` bound to its two kernels along strided output columns and `w2_weight` whole, each
+    moved out of `params`; each bank's values, the -0.0 NVFP4's code 8 holds among them, bit for bit the
+    dense load's, at the shapes and dtypes a load without weights states; the release exported byte for
+    byte; its logits the dense load's against float64 truth; scales of other blocks than its codes refused.
+    Beside a vision tower (a media wrapper, which reads its decoder spelled either way), a release spelling
+    its decoder `llm.*`, or storing both spellings together, loads and exports packed alike under its own
+    names, each bank bound once."""
+    import collections
+
     import ml_dtypes
     from flax.traverse_util import flatten_dict
 
-    from dew.interop.codecs import _inkling2_as_nvfp4
+    from dew.interop.codecs import inkling2_experts
     from dew.interop.sources import load_shards
     from dew.nn.kernels import formats
     from dew.quantization import QUANTIZATION, packed_values
@@ -230,21 +241,30 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
 
     def banks(loaded):
         flat = flatten_dict(dict(loaded.variables.get(QUANTIZATION, {})),
-                            is_leaf=lambda _, leaf: isinstance(leaf, formats.NvFp4))
-        return {path: leaf for path, leaf in flat.items() if isinstance(leaf, formats.NvFp4)}
+                            is_leaf=lambda _, leaf: isinstance(leaf, formats.PACKED_BANKS))
+        return {path: leaf for path, leaf in flat.items() if isinstance(leaf, formats.PACKED_BANKS)}
+
+    def planes(bank):
+        return jax.tree.map(lambda plane: (tuple(plane.shape), np.dtype(plane.dtype)), bank)
 
     held, shapes = banks(packed), banks(abstract)
     # Each bank bound once, however many spellings store it: the interleaved `w13_weight` as its two
     # kernels, `w2_weight` as one.
-    nvfp4 = [name.removesuffix('_amax') for name in load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
-             if name.endswith('_weight_amax')]
-    assert len(held) == sum(2 if name.endswith('w13_weight') else 1 for name in nvfp4) > 0
+    release = load_shards(FIXTURES / 'inkling2-tiny-nvfp4')
+    expected = collections.Counter()
+    for name in (scale.removesuffix('_scale') for scale in release if scale.endswith('_weight_scale')):
+        kernels = 2 if name.endswith('w13_weight') else 1
+        expected[formats.NvFp4 if name + '_amax' in release else formats.MxFp8Bank] += kernels
+    assert set(expected) == set(formats.PACKED_BANKS)
+    assert collections.Counter(type(bank) for bank in held.values()) == expected
     assert set(shapes) == set(held)
     assert not set(held) & set(flatten_dict(dict(packed.variables['params'])))
     dense_params = flatten_dict(dict(dense.variables['params']))
     for path, bank in held.items():
-        assert tuple(shapes[path].shape) == tuple(bank.shape)
-        np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
+        assert planes(shapes[path]) == planes(bank)
+        values = (packed_values(bank) if isinstance(bank, formats.NvFp4)
+                  else bank.checked().decoded(jnp.float32))
+        np.testing.assert_array_equal(np.asarray(values, np.float32).view(np.uint32),
                                       np.asarray(dense_params[path], np.float32).view(np.uint32))
     exported = packed.export()
     for name, stored in load_shards(directory).items():
@@ -255,7 +275,7 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
                     'k_amax': np.ones((8,), np.float32),
                     'k_outer_scale_denominator': np.ones((8,), np.float32)}
     with pytest.raises(ValueError):
-        _inkling2_as_nvfp4(wrong_blocks, 'k')
+        inkling2_experts().as_packed(wrong_blocks, 'k')
     wide = float64_twin(dense.model)
     widened_variables = widened(dense.variables)
 
@@ -264,8 +284,25 @@ def test_its_nvfp4_banks_load_packed_bit_for_bit_and_export_byte_for_byte(tmp_pa
 
     assert_as_exact(jax.jit(lambda ids: packed.model.apply(packed.variables, ids, train=False)),
                     jax.jit(lambda ids: dense.model.apply(dense.variables, ids, train=False)), tokens,
-                    'packed NVFP4 Inkling 2', seeds=8,
+                    'packed Inkling 2', seeds=8,
                     truth_fn=jax.jit(lambda ids: wide.apply(widened_variables, ids, train=False)))
+
+
+def test_a_packed_load_exports_mxfp8_codes_below_bfloat16s_range(tmp_path):
+    """A release whose MXFP8 bank holds E4M3's least code under E8M0's least byte, `2 ** -136`, which bfloat16
+    rounds to zero: loaded packed at bfloat16 and exported, every tensor is the release's, byte for byte."""
+    from dew.interop.sources import load_shards
+
+    tensors = dict(load_shards(FIXTURES / 'inkling2-tiny-nvfp4'))
+    bank = next(name.removesuffix('_scale') for name in tensors if name.endswith('.w2_weight_scale')
+                and name.removesuffix('_scale') + '_amax' not in tensors)
+    codes, scales = np.array(tensors[bank]), np.array(tensors[bank + '_scale'])
+    codes.view(np.uint8)[0, 0, :32], scales[0, 0, 0] = 1, 0
+    directory = _nvfp4_release(tmp_path / 'release', {**tensors, bank: codes, bank + '_scale': scales})
+    exported = Pretrained.load(directory, dtype='bfloat16', packed_weights=True).export()
+    for name, tensor in load_shards(directory).items():
+        np.testing.assert_array_equal(np.asarray(exported[name]).view(np.uint8),
+                                      np.asarray(tensor).view(np.uint8), err_msg=name)
 
 
 def _nvfp4_release(directory: Path, tensors):

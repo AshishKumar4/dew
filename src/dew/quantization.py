@@ -87,7 +87,15 @@ from dew.nn.dense import (
     packed_ternary,
 )
 from dew.nn.derivatives import contracted, straight_through, surrogate, with_tangents_formed
-from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, fp4_codes, fp8_block_cast, fp8_blocks_on_host, fp8_codes
+from dew.nn.fake_quant import (
+    E2M1_MAX,
+    E4M3_MAX,
+    fp4_codes,
+    fp8_block_cast,
+    fp8_blocks_on_host,
+    fp8_codes,
+    mxfp8_on_host,
+)
 from dew.nn.kernels.formats import CodedRows
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import owned_program
@@ -101,7 +109,7 @@ if TYPE_CHECKING:
 
     from dew.batch import Variables
     from dew.diffusion.process import Conditioning
-    from dew.nn.kernels.formats import MxFp8Bank, NvFp4
+    from dew.nn.kernels.formats import NvFp4, PackedBank
 
 QuantizedDtype = Literal["int8", "fp8"]
 """The gemm dtypes a run trains with: int8 on any backend, fp8 where the
@@ -784,14 +792,14 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
 
 
 def expert_leaf_axes(
-    matrix: jax.Array | NvFp4 | MxFp8Bank, axes: Sequence[str | None],
+    matrix: jax.Array | PackedBank, axes: Sequence[str | None],
 ) -> list[tuple[str | None, ...]]:
     """The logical axes of each leaf of an expert bank's `matrix` (`dew.nn.dense.packed_matrix`), its own
     `[experts, in, out]` being `axes`: one leaf, the matrix; a packed bank's as its format lays them out
-    (`NvFp4.leaf_axes`, `MxFp8Bank.leaf_axes`)."""
-    from dew.nn.kernels.formats import MxFp8Bank, NvFp4
+    (`formats.PACKED_BANKS`' `leaf_axes`)."""
+    from dew.nn.kernels.formats import PACKED_BANKS
 
-    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, (NvFp4, MxFp8Bank)) else [tuple(axes)]
+    return list(matrix.leaf_axes(axes).values()) if isinstance(matrix, PACKED_BANKS) else [tuple(axes)]
 
 
 def mxfp8_experts(variables: Variables, *, min_experts: int = 2) -> Variables:
@@ -854,9 +862,10 @@ def deferred_packed(variables: Variables) -> Variables:
     every packed format: a packed bank
     (`dew.nn.dense.packed_matrix`) decoded float32, an expert bank's `[..., experts, in, out]` (a scanned
     run's banks stacked on its layer axis before their experts) or a Linear's kernel `[..., in, out]`, each
-    value its code times its block's scale times its matrix's, exactly (`packed_values`, on this host,
-    `programs.on_host`); a lossless bfloat16 window (`bf16_windows`) its kernel bitwise the one it stored,
-    once its format admits it (`Bf16Window.admitted`, as every reader of it asks)."""
+    value its code times its block's scale, an NVFP4 one's times its matrix's, exactly (`packed_values`, on
+    this host, `programs.on_host`; an MXFP8 one's `fake_quant.mxfp8_on_host`); a lossless bfloat16 window
+    (`bf16_windows`) its kernel bitwise the one it stored, once its format admits it (`Bf16Window.admitted`,
+    as every reader of it asks)."""
     from dew.nn.kernels.formats import Bf16Window, MxFp8Bank, NvFp4
 
     def packed(leaf) -> bool:
@@ -883,8 +892,9 @@ class PackedDecode:
     """A packed leaf's parameter, decoded on this host (`programs.on_host`: its CPU, or its first device where
     JAX runs no CPU) as it is read (`np.asarray`, an export's `dew.interop.streaming.HostArray`), its shape
     and dtype known before, and an index of it (a layer's or an expert's row, a member's columns) a decode
-    of it in turn: a packed bank (`NvFp4`) float32 by
-    `packed_values`, a window (`Bf16Window`) bfloat16 once its format admits it, its planes read home first
+    of it in turn: a packed bank float32, which holds its values exactly (`NvFp4` by `packed_values`,
+    `MxFp8Bank` by `fake_quant.mxfp8_on_host`, as its source's load decodes it), a window (`Bf16Window`)
+    bfloat16 once its format admits it, its planes read home first
     (`dew.collective.read_home`: a pool's export reads a leaf spanning its processes together, each
     process its whole; one on a mesh of some of the pool's processes read whole where it lives and refused
     where it does not, `read_home`). A row of its leading (stacked) axes is sliced from each plane before
@@ -894,11 +904,11 @@ class PackedDecode:
     export holds one row's decode at a time, and none once its tree is released."""
 
     def __init__(self, leaf, memo: list, index: tuple = ()):
-        from dew.nn.kernels.formats import NvFp4
+        from dew.nn.kernels.formats import PACKED_BANKS
 
         self.leaf, self.memo, self.index = leaf, memo, index
         whole = tuple(leaf.shape)
-        dtype = np.float32 if isinstance(leaf, NvFp4) else jnp.bfloat16
+        dtype = np.float32 if isinstance(leaf, PACKED_BANKS) else jnp.bfloat16
         self.dtype = np.dtype(dtype)
         # Each index applied in turn, as a read applies them, to a shape held without its values.
         shaped = np.broadcast_to(np.zeros((), self.dtype), whole)
@@ -947,7 +957,7 @@ class PackedDecode:
 
     def _row(self, rows: tuple[int, ...]) -> np.ndarray:
         from dew.collective import read_home
-        from dew.nn.kernels.formats import NvFp4
+        from dew.nn.kernels.formats import MxFp8Bank, NvFp4
 
         if self.memo and self.memo[0][0] is self.leaf and self.memo[0][1] == rows:
             return self.memo[0][2]
@@ -956,9 +966,13 @@ class PackedDecode:
         # The row sliced from each plane where it lives, then read home on this host, a pool's shards
         # read together: only that row's planes leave their devices, and only its decode is made.
         home = jax.tree.map(lambda plane: read_home(leading_row(plane, rows)), self.leaf)
-        with on_host():
-            decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
-                                 else home.admitted().decoded())
+        if isinstance(home, MxFp8Bank):
+            bank = home.admitted()
+            decoded = mxfp8_on_host(np.asarray(bank.codes), np.asarray(bank.scales)).swapaxes(-1, -2)
+        else:
+            with on_host():
+                decoded = np.asarray(packed_values(home) if isinstance(home, NvFp4)
+                                     else home.admitted().decoded())
         self.memo[:] = [(self.leaf, rows, decoded)]
         return decoded
 

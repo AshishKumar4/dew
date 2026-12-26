@@ -22,7 +22,7 @@ class QuantizedWeight:
     writes it back as, `SourceQuantization.requantize`), the scales and zeros it encodes against as the
     source stored them (`grid`), and how the load holds it (`decoded`: the dtype it decoded the weight
     into, its param dtype as resolved, or None for a bank it serves packed, undecoded, which an export
-    decodes exactly in float32, `quantization.packed_values`)."""
+    decodes exactly in float32, `quantization.PackedDecode`)."""
 
     stored: Mapping[str, jax.ShapeDtypeStruct]
     grid: Mapping[str, unread.Stored]

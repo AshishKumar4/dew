@@ -101,7 +101,7 @@ from dew.nn.autoencoders import AutoEncoder
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.diffusion_gemma import DiffusionGemma
-from dew.nn.kernels.formats import NvFp4
+from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
 from dew.nn.multimodal import MultimodalTransformer
 from dew.nn.numerics import Numerics, numerics_of
 from dew.nn.protocols import MediaWrapper
@@ -584,11 +584,11 @@ class Pretrained(decoders.ReleaseRecord):
         "block_bidirectional"}}` lets that layer kind's tokens read their whole block
         (`AttentionMixer.bidirectional_blocks`, a call's `block_groups`) on any decoder or wrapper this loads
         natively, and "causal" turns a release's back off. A saved model states it in its own config. `dex`
-        attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's 4-bit weights as
-        their codes, frozen NVFP4 matrices (`quantized_loads.packed_banks`, exactly its values) in
-        `QUANTIZATION` that their layers multiply (`gemm.nvfp4_product`) and an export decodes: an MXFP4
-        source's routed experts (row 4516) and a ModelOpt source's W4A16_NVFP4 Linears (row 8550); one that
-        is not stays dense, named in the log.
+        attaches DEX (`with_dex`) from key 0. `packed_weights` serves a quantized source's weights as
+        their codes, frozen NVFP4 matrices and MXFP8 banks (`quantized_loads.packed_banks`, exactly its
+        values) in `QUANTIZATION` that their layers multiply (`gemm.nvfp4_product`, `gemm._rime_mxfp8`) and an
+        export decodes: an MXFP4, NVFP4 or MXFP8 source's routed experts and a ModelOpt source's
+        W4A16_NVFP4 Linears; one its format packs none of stays dense, named in the log.
         A saved Dew run loads as `dew export` writes it, at `step` with `ema` (`released_run`).
         """
         name_or_dir, trust_remote_code = released_source(
@@ -1296,7 +1296,7 @@ class _Options:
         before it reads a weight, rather than load without them."""
         unread_overrides(self.overrides, route)
         if self.packed_weights:
-            raise ValueError(f"packed_weights serves the 4-bit weights of a model Dew translates; {route} "
+            raise ValueError(f"packed_weights serves a source's codes in a model Dew translates; {route} "
                              "loads its weights dense")
         if self.dex is not None:
             raise TypeError(f"{route} takes no differential extension")
@@ -1323,7 +1323,7 @@ class _Options:
         if self.packed_weights:
             codec = source_quantization(routed.config)
             if codec is None:
-                raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; "
+                raise ValueError("packed_weights serves a quantized source's weights as their codes; "
                                  "this source states no quantization")
             quantized_loads.refuse_unrounded(headers, codec, self.dtype)
 
@@ -1716,7 +1716,7 @@ def _loaded_kind(reference: sources.SourceReference, directory: Path, composite:
     pipeline = (single_file is not None or dduf_file is not None
                 or (gguf_file is None and _is_pipeline(reference.directory(directory))))
     if gguf_file is not None and options.packed_weights:
-        raise ValueError("packed_weights serves a quantized source's 4-bit weights as their codes; a GGUF "
+        raise ValueError("packed_weights serves a quantized source's weights as their codes; a GGUF "
                          "file's blocks are dequantized as it is read")
     if options.text_only and (pipeline or composite is not None or fallback is not None):
         _no_language_model(reference.name, "composite release" if composite is not None else
@@ -2237,12 +2237,12 @@ def _translated(config: Mapping[str, object],
                 route: DecoderRoute | WrapperRoute | DiffusionGemmaRoute | VerifiedRoute,
                 tensors: Mapping[str, unread.Stored], directory: Path, options: _Options) -> _Translated:
     """`config`'s native model and variables over `tensors`, as `route` reads them: a quantized source's
-    weights decoded, or its 4-bit weights held packed (`packed_weights`, `quantized_loads.packed_banks`),
+    weights decoded, or those it packs held as their codes (`packed_weights`, `quantized_loads.packed_banks`),
     the decoder, media wrapper or DiffusionGemma translated and checked against its tree, and any stored
     input scales bound. No processor, generation config or bundle is built."""
     loop, config = loops.stated(config), loops.without_section(config)
     tensors, own = (tensors, {}) if loop is None else loops.apart(tensors, config)  # A residual-read loop's.
-    banks: dict[str, NvFp4] = {}
+    banks: dict[str, PackedBank] = {}
     packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
     aliases: tuple[tuple[str, str], ...] | None = None
     given, param_dtype, reading = tensors, options.param_dtype, options
@@ -2293,7 +2293,7 @@ def _translated(config: Mapping[str, object],
     variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
         variables = jax.tree.map(lambda leaf: leaf.read() if isinstance(leaf, SourceLeaf) else leaf,
-                                 variables, is_leaf=lambda leaf: isinstance(leaf, NvFp4))
+                                 variables, is_leaf=lambda leaf: isinstance(leaf, PACKED_BANKS))
     # A model the source's input scales changed holds none of the checked draw's axes: a bundle draws them.
     axes = built.axes if model is built.model else None
     held = _Translated(built._replace(model=model, variables=variables, axes=axes), quantized, scale_dtype)

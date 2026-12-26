@@ -1551,8 +1551,9 @@ MXFP8_BANK_FORM = hashlib.sha256(b"dew:mxfp8-bank:v1:e4m3fn:e8m0fnu:k-major:32")
 class MxFp8Bank(_Packed):
     """Prepacked OCP MXFP8 expert weight bank (`[..., depth, width]` stored K-major as `codes`
     `[..., width, depth]` float8_e4m3fn and untiled `scales` `[..., width, depth // 32]` float8_e8m0fnu):
-    1.03125 bytes/param, quantized once before serving (`dew.quantization.mxfp8_experts`) and consumed
-    directly by Rime's GEMM reading its planes where they lie (`gemm._rime_mxfp8`), never decoded a step."""
+    1.03125 bytes/param, quantized once before serving (`dew.quantization.mxfp8_experts`) or read from a
+    checkpoint that stores it so (`dew.interop.quantized_loads.packed_banks`), and consumed directly by
+    Rime's GEMM reading its planes where they lie (`gemm._rime_mxfp8`), never decoded a step."""
 
     codes: jax.Array | np.ndarray
     scales: jax.Array | np.ndarray
@@ -1619,6 +1620,10 @@ class MxFp8Bank(_Packed):
         )
 
 
+type PackedBank = NvFp4 | MxFp8Bank
+PACKED_BANKS = (NvFp4, MxFp8Bank)
+"""The packed matrices an expert bank is served as (`[experts, depth, width]`): a checkpoint's codes under
+their blocks' scales, each stating its planes' axes by its matrix's (`leaf_axes`)."""
 WORD_PACKED_FORMATS = (NvFp4, TernaryWeights, Bf16Window)
 """Word-packed matrix formats handled by `Dense._packed` and `gemm._packed_gemm`."""
 PACKED_FORMATS = (*WORD_PACKED_FORMATS, MxFp8Bank)
