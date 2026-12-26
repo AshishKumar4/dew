@@ -259,7 +259,7 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
     """The optimized projection reads the scale and row statistic along with the unscaled input."""
     from kernel_compile import lowered_for
 
-    from dew.nn.backbones.decoder_block import _read_prenormed
+    from dew.nn.backbones.decoder_block import residual_normed
     from dew.nn.dense import Dense
     from dew.nn.kernels import gemm
     from dew.nn.norms import RMSNorm
@@ -273,7 +273,7 @@ def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
 
     def projected(x, scale, w, sizes):
         norm = RMSNorm(dtype=x.dtype, scale_after_cast=True).bind({"params": {"scale": scale}})
-        normalized = _read_prenormed(norm, x)
+        normalized = residual_normed(norm, x)
         if kind == "experts":
             return gemm.gemm(normalized.reshape(rows, depth), w, sizes, out_dtype=x.dtype,
                              precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
