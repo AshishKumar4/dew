@@ -126,12 +126,22 @@ def compact_mask(mask):
     return mask[tuple(slice(1) if stride == 0 else slice(None) for stride in mask.strides)]
 
 
-def key_columns(mask) -> bool:
-    """A score mask shared by all queries and heads can travel with the key IDs."""
-    if mask is None:
-        return False
-    *_, heads, queries, _ = (1, 1, 1, *np.shape(mask))
-    return heads == queries == 1
+def tpu_columns(mask, key_valid, key_runs, *, abstract=False):
+    """Combine broadcast key masks with validity before selection, including the blockwise route."""
+    if mask is None or key_runs is not None:
+        return mask, key_valid
+    batch, heads, queries, keys = (1, 1, 1, 1, *np.shape(mask))[-4:]
+    if heads != 1 or queries != 1:
+        return mask, key_valid
+    if abstract:
+        also = () if key_valid is None else np.shape(key_valid)
+        return None, jax.ShapeDtypeStruct(np.broadcast_shapes((batch, keys), also), bool)
+    columns = four_dimensional(jnp.asarray(mask, bool))[:, 0, 0]
+    return None, columns if key_valid is None else jnp.logical_and(key_valid, columns)
+
+
+def _query_gate(mask) -> bool:
+    return mask is not None and np.shape(mask)[-1:] == (1,)
 
 
 def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segment_ids, *,
@@ -141,7 +151,7 @@ def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segm
     Key validity and bounds are independent of each query. Only the remaining coordinates can
     require a dense grid. Cross-document alignment depends on ranks *before* narrowing the keys.
     """
-    mask = compact_mask(mask)
+    mask = None if _query_gate(mask) else compact_mask(mask)
     *batch, count, _, _ = (1, 1, 1, *(() if mask is None else np.shape(mask)))
     aligned = isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None)
     dynamic = any(isinstance(x, jax.Array | jax.ShapeDtypeStruct)
@@ -159,14 +169,17 @@ def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segm
 def splash_inputs(batch, q_len, kv_len, heads, causal, sliding_window, mask, segment_ids, *,
                   key_valid, key_value_seq_lengths, key_value_seq_starts, **visibility):
     """Lower a structural mask and paired row IDs, or supply a per-query mask containing both."""
-    bounds = dict(key_valid=key_valid, key_value_seq_lengths=key_value_seq_lengths,
-                  key_value_seq_starts=key_value_seq_starts)
+    # Gates on whole queries are already applied by visible_rows and its transpose.
+    if _query_gate(mask):
+        mask = None
+    bounds = {"key_valid": key_valid, "key_value_seq_lengths": key_value_seq_lengths,
+              "key_value_seq_starts": key_value_seq_starts}
     if splash_grid(heads, causal, sliding_window, mask, segment_ids, **bounds, **visibility) is not None:
         return visibility_mask(q_len, kv_len, causal, sliding_window, mask, segment_ids,
                                **bounds, **visibility), None
     if any(x is not None for x in bounds.values()):
         # The same bounds as the spans reader, evaluated once per key instead of once per pair.
-        columns = visibility_mask(1, kv_len, False, None, **bounds)[:, 0, 0]
+        columns = visibility_mask(1, kv_len, causal=False, sliding_window=None, **bounds)[:, 0, 0]
         ids = (None, None) if segment_ids is None else document_ids(segment_ids)
         queries, keys = valid_ids(*ids, jnp.broadcast_to(columns, (batch, kv_len)), batch, q_len)
         segment_ids = CrossDocuments(jnp.broadcast_to(queries, (batch, q_len)), keys)

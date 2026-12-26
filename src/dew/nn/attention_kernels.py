@@ -174,6 +174,12 @@ class AttentionCase:
         return splash_takes(self.queries, self.keys, bias=self.bias, query_sinks=self.query_sinks)
 
     @property
+    def splash_fits(self) -> bool:
+        """A device mask is a lower bound on storage for either dense implementation."""
+        return (not self.splash_bytes or (limit := generation.device_memory()) is None
+                or self.splash_bytes <= limit)
+
+    @property
     def fp32_products(self) -> bool:
         """Whether the call multiplies fp32 operands at IEEE precision."""
         return self.products == "highest"
@@ -368,8 +374,7 @@ TPU_SUPPORTS = (
           row=INHERENT, kind='measured'),
     _Need('softcap', lambda case: case.softcap is None or case.splash_mask,
           "flash, which takes the call where splash's descriptor cannot, has no softcap", row=INHERENT),
-    _Need('splash_fits', lambda case: not case.splash_bytes or (limit := generation.device_memory()) is None
-          or case.splash_bytes <= limit,
+    _Need('splash_fits', lambda case: case.splash_fits,
           lambda case: f"Splash's device mask needs {case.splash_bytes} bytes per device, past "
                        f"{generation.device_memory()} available", row='20438', kind='measured'),
     _Need('flash_fits', lambda case: not _flash_case(case) or _dense_fits(case),
@@ -436,6 +441,8 @@ XLA_SUPPORTS = (
 )
 def _dense_fits(case: AttentionCase) -> bool:
     """Whether XLA dense attention's training step peak fits `generation.device_memory()`."""
+    if not case.splash_fits:
+        return False
     memory = generation.device_memory()
     if memory is None or _dense_bound_of(case.rows, case.queries, case.heads, case.keys, case.kv_heads,
                                          case.head_dim, jnp.dtype(case.dtype).name, case.causal) <= memory:

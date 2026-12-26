@@ -221,7 +221,12 @@ def test_splash_reads_device_visibility_as_operands():
     length = 4096
     rows = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
     vector = jax.ShapeDtypeStruct((2, length), bool)
-    lowered = jax.jit(jax.grad(lambda x, keys: attend(x, x, keys)[0])).lower(rows, vector)
+    def loss(x, valid):
+        gate = (np.arange(length) % 3 != 1)[None, None, :, None]
+        return scaled_dot_product_attention(x, x, x, key_valid=valid, mask=gate, causal=True,
+                                            softcap=1.0, implementation="tpu").sum()
+
+    lowered = jax.jit(jax.grad(loss)).lower(rows, vector)
     assert not [op for op, _, _, written in _operations(lowered)
                 if any(shape[-2:] == (length, length) for shape, _ in written)]
 

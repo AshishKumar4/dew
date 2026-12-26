@@ -303,13 +303,33 @@ def test_each_triton_call_needs_a_launch_of_its_own():
 
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
-def test_splash_compiles_for_a_v5e_with_libtpu():
+def test_splash_compiles_for_a_v5e_with_libtpu(monkeypatch):
     """Dew's splash path, forward and backward, compiled by libtpu for a compile-only v5e on this CPU
     (tests/kernel_compile.py): within the v5e's scoped VMEM, as the blocks splash takes are sized
     (`dew.nn.kernels.splash.block_sizes`)."""
     from kernel_compile import compile_tpu_kernels
 
-    from dew.nn.attention import scaled_dot_product_attention
+    from dew._devices import STATED_GPUS, StatedGpu
+    from dew.nn.attention import resolve_implementation, scaled_dot_product_attention
+
+    # A vector of valid keys fits. Query-dependent slots would expand either spelling to a
+    # 32 GiB mask on a 16 GiB device, so the softcapped call needs the blockwise walk.
+    device = generation.compile_only_tpus(TPU_TOPOLOGIES["v5e"])[0]
+    monkeypatch.setitem(STATED_GPUS, device, StatedGpu(memory=16 << 30, share=1.0))
+    length = 131072
+    query = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
+    valid = jax.ShapeDtypeStruct(query.shape[:2], bool)
+    mask = jax.ShapeDtypeStruct((2, 1, 1, length), bool)
+    slots = jax.ShapeDtypeStruct(query.shape[:2], jnp.int32)
+
+    def route(**visibility):
+        return resolve_implementation("auto", query, query, softcap=1.0, causal=True,
+                                      published=False, **visibility).kernel
+
+    with jax.set_mesh(jax.sharding.Mesh(np.array([device]), ("data",))):
+        for given in ({"mask": mask}, {"key_valid": valid}):
+            assert route(**given) == "tpu"
+            assert route(query_slots=slots, **given) == "blockwise"
 
     def call(masked=False):
         def step(query, key, value, valid=None):
@@ -323,7 +343,7 @@ def test_splash_compiles_for_a_v5e_with_libtpu():
         return step, (shape, shape, shape, *keys)
 
     found = compile_tpu_kernels([support.KernelCase("splash fp32", call),
-                                 support.KernelCase("splash key validity", lambda: call(True))], "v5e")
+                                 support.KernelCase("splash key validity", lambda: call(masked=True))], "v5e")
     assert not [record for record in found if "error" in record], found
 
 
