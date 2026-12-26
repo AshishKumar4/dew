@@ -1233,6 +1233,9 @@ def expert_slots(record: DecoderFields, model_type: str | DecoderFamily | None =
             component, name = route(name)
             if component != "language_model":
                 return None
+        # A fused tensor binds only after its parts have been split.
+        if family.packing(name) is not None:
+            return None
         binding = family.routes.read(name, record)
         if binding is None or binding.path is None or binding.path[-1] != "kernel":
             return None
