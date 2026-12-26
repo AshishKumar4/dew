@@ -1816,17 +1816,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             transpose_rhs=transpose_rhs, interpret=False, precision=precision, dense=dense, paired=None,
             first=device_share(first), gather=None, scatter=None, summed_as=summed_as)
         case = grouped_matmul.grouped_case(*call, product=product, whole=True, stages=stages, derived=derived)
-        # A hook may read the product's shape. Its program is the whole call's, even when
-        # only a shard of the rows reaches each launch. The probe and launch share that program.
-        logical = dataclasses.replace(case, extents=(lhs.shape[0], *case.extents[1:]))
-        local = dataclasses.replace(case, bound=logical.programs)
-        try:
-            with _cache.trial():
-                route = grouped_matmul._chosen(local, selected=None)
-        except selection.KernelRefused:
-            # If a named kernel declines a shard, select on the whole call and report its reason.
-            return None
-        return local.programs if route.kernel == grouped_matmul.RIME.name else None
+        return grouped_matmul.row_programs(case, lhs.shape[0])
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  beside, *, direct_bf16: bool = False):

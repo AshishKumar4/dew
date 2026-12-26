@@ -556,6 +556,16 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
                        derived=derived or gradient)
 
 
+def row_programs(case: GroupedCase, rows: int) -> HookPrograms | None:
+    """Translate hooks on the logical product, then plan each shard at its own row count.
+    Both the probe and the launch run the same program. A named kernel's refusal carries
+    the reason for the shard, where the launch would actually run."""
+    with _cache.trial():
+        logical = dataclasses.replace(case, extents=(rows, *case.extents[1:]))
+        local = dataclasses.replace(case, bound=logical.programs)
+        return local.programs if _chosen(local, selected=None).kernel == RIME.name else None
+
+
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, stages: tuple[generation.Choice, ...] = (),
              derived: bool = False, bound: HookPrograms | None = None):

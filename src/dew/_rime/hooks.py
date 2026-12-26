@@ -232,9 +232,9 @@ def _side_reads(body, lanes: int, entries: list) -> tuple[bool, ...]:
     for eqn in reversed(body.eqns):
         if len(eqn.outvars) != 1:
             raise Untranslatable(f"an element operation with {len(eqn.outvars)} results")
-        result, = eqn.outvars
-        axes = positions.get(result, ())
-        out = result.aval.shape
+        output, = eqn.outvars
+        axes = positions.get(output, ())
+        out = programs.shape_of(output)
         if eqn.primitive is jax.lax.reshape_p:
             if not programs.ordered_reshape(eqn):
                 order = eqn.params["dimensions"]
@@ -246,7 +246,7 @@ def _side_reads(body, lanes: int, entries: list) -> tuple[bool, ...]:
         for var in eqn.invars:
             if not isinstance(var, jax_core.Var):
                 continue
-            shape = var.aval.shape
+            shape = programs.shape_of(var)
             if shape == out or eqn.primitive is jax.lax.squeeze_p:
                 require(var, axes)
                 continue
@@ -272,7 +272,7 @@ def _side_reads(body, lanes: int, entries: list) -> tuple[bool, ...]:
     for var, (_, (group, row, col)) in zip(body.invars[lanes:], entries, strict=True):
         if var not in positions:
             continue
-        varying = (group or row != "-" and not row.startswith("#"), col != "-")
+        varying = (group or (row != "-" and not row.startswith("#")), col != "-")
         expected = tuple(i for i, used in enumerate(varying) if used)
         if len(positions[var]) == len(expected) and positions[var] != expected:
             raise Untranslatable("a hook moves a side across its tile")
