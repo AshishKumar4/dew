@@ -8,7 +8,6 @@ entry."""
 from __future__ import annotations
 
 import collections
-import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
@@ -262,25 +261,10 @@ def derive(declaration: derivation.Reduction, *, accurate: bool, saturation: eng
     return _binding(declaration, accurate=accurate, saturation=saturation)[0]
 
 
-def _holds(classes: collections.OrderedDict, key: tuple[Hashable, Hashable]) -> bool:
-    """Whether a walk holds the record of the class `key` (`class_of`'s) names in `classes`: every size of it
-    then takes that record's forms; none where no size of it derived yet, or its canonical sizes' trace
-    refused (each size derives its own)."""
-    held = classes.get(key[0])
-    return held is not None and held[0] is not None
-
-
-def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
-             ) -> tuple[Derived, Callable[[Mapping], derivation._Forms],
-                        Callable[[Mapping], tuple[Hashable, Hashable] | None],
-                        Callable[[tuple[Hashable, Hashable]], bool]]:
-    """The executable walk, its forms by shape, the class each shape's forms are bound from (`class_of`) and
-    whether the walk holds that class's record (`holds`). The law proofs read the same forms the walk
-    runs."""
-    names = tuple(declaration.operands)
-    walked_axes = declaration.walked_axes
+def _tile_records(declaration: derivation.Reduction, names: tuple[str, ...], walked_axes: Mapping[str, int],
+                  accurate: bool, saturation: engine.Saturation):
+    """Share a tile's trace, class record and executable forms across calls under the same policy."""
     traces: collections.OrderedDict = collections.OrderedDict()
-    declared = _numerics(declaration)
     held: collections.OrderedDict = collections.OrderedDict()
     classes: collections.OrderedDict[Hashable, Held[dict | None]] = collections.OrderedDict()
 
@@ -301,18 +285,33 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
         return made
 
     def forms(shapes: Mapping) -> derivation._Forms:
-        # The engine's sets saturate beside the derivation's own (`_derived`), so a set registered after a
-        # shape's forms were derived derives them afresh, as a program's windows do (`program._deriving`);
-        # held through `_cache.holding`, the latest `derive.FORMS_HELD`.
+        # Registration can change which rewrites an already traced tile admits.
         keyed = tuple((name, tuple(shapes[name][0]), np.dtype(shapes[name][1])) for name in names)
         context, exact_only = setting.context(), exact()
         return _cache.holding(held, (context, rules.admitted_key(exact_only), keyed),
                               lambda: derived_at(keyed, context, exact_only), derivation.FORMS_HELD)
 
+    def holds(key: tuple[Hashable, Hashable]) -> bool:
+        record = classes.get(key[0])
+        return record is not None and record[0] is not None
+
+    return forms, class_of, holds
+
+
+def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: engine.Saturation
+             ) -> tuple[Derived, Callable[[Mapping], derivation._Forms],
+                        Callable[[Mapping], tuple[Hashable, Hashable] | None],
+                        Callable[[tuple[Hashable, Hashable]], bool]]:
+    """The executable walk, its forms by shape, the class each shape's forms are bound from (`class_of`) and
+    whether the walk holds that class's record (`holds`). The law proofs read the same forms the walk
+    runs."""
+    names = tuple(declaration.operands)
+    walked_axes = declaration.walked_axes
+    declared = _numerics(declaration)
+    forms, class_of, holds = _tile_records(declaration, names, walked_axes, accurate, saturation)
+
     def shaped(values):
         return {name: (value.shape, value.dtype) for name, value in values.items()}
-
-    holds = functools.partial(_holds, classes)
 
     def init(shapes):
         made = forms(shapes)
