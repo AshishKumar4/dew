@@ -506,10 +506,12 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: 
     logits'. A queries' norm the launch's arithmetic does not compute, one weighing rows its cast rounded
     (`RowNorm.scale_after_cast` in a narrower dtype than fp32), runs before it as the model's eager program
     runs it (`RowNorm.whole`), its rotation still the launch's; a site of no hook (`NO_HOOK`) is its operand
-    as given, and a hook of another function runs before the launch (`hooks.prologued`)."""
+    as given. A hook that changes dtype for the rotation or uses another function runs in full
+    before the launch (`hooks.prologued`)."""
     from dew._rime import composites
 
     from .kernels.templates.hooks import prologued
+    from .norms import rms_gain
 
     def weight(fn: _RotatedRows, hook: "Hook") -> jax.Array | None:
         return hook.sides[0].value[0] if fn.norm is not None and fn.weighted else None
@@ -519,22 +521,25 @@ def rime_prologues(query_hook: "Hook", key_hook: "Hook", query: jax.Array, key: 
             return None
         return tuple(side.value[:, :, 0, :fn.count].astype(jnp.float32) for side in hook.sides[-2:])
 
-    def rotated(hook: "Hook") -> _RotatedRows | None:
-        return hook.fn if isinstance(hook.fn, _RotatedRows) else None
+    def prepare(operand: jax.Array, hook: "Hook") -> tuple[jax.Array, _RotatedRows | None]:
+        # A retyping norm rounds before rotation. The launch rounds to the operand dtype after
+        # rotating, so pass it the entire applied hook, including its angle and scale, exactly once.
+        fn = hook.fn
+        if isinstance(fn, _RotatedRows) and (
+                fn.norm is None or fn.norm.result_dtype(operand.dtype) == operand.dtype):
+            return operand, fn
+        return prologued(operand, fn, hook.sides), None
 
-    query_fn, key_fn = rotated(query_hook), rotated(key_hook)
-    if query_fn is None:
-        query = prologued(query, query_hook.fn, query_hook.sides)
-    if key_fn is None:
-        key = prologued(key, key_hook.fn, key_hook.sides)
+    query, query_fn = prepare(query, query_hook)
+    key, key_fn = prepare(key, key_hook)
     prologue = None
     if query_fn is not None:
         stated, norm, row_norm = weight(query_fn, query_hook), None, query_fn.norm
         if row_norm is not None and _rounds_before_weight(row_norm, query_fn.weighted, query.dtype):
             query = row_norm.whole(query, stated)
         elif row_norm is not None:
-            norm = jnp.ones((query.shape[-1],), jnp.float32) if stated is None else stated.astype(jnp.float32)
-            norm = norm + 1.0 if row_norm.scale_offset else norm
+            gain = rms_gain(stated, row_norm.scale_offset)
+            norm = jnp.ones((query.shape[-1],), jnp.float32) if gain is None else gain.astype(jnp.float32)
         if norm is not None or query_fn.count > 0:
             prologue = composites.Prologue(norm, 1e-6 if row_norm is None else row_norm.epsilon,
                                            angles(query_fn, query_hook), "half", query_fn.span)

@@ -82,6 +82,16 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
                           static_argnums=static_argnums)
 
 
+def _offset_gain(scale: jax.Array, dtype=None) -> jax.Array:
+    """RMS adds one in storage precision. Offset layer norm casts to its activation precision first."""
+    return 1.0 + jnp.asarray(scale, dtype)
+
+
+def rms_gain(scale: jax.Array | None, offset: bool) -> jax.Array | None:
+    """Apply the offset to a stored scale in its own dtype. A weightless norm has no offset."""
+    return _offset_gain(scale) if offset and scale is not None else scale
+
+
 def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
               fp32_statistics: bool, activation=None, weight_first: bool = False,
               rounding: Callable = rounded_to, *, inverse=None):
@@ -98,9 +108,7 @@ def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_c
     on the result before its last cast to `dtype`, as `GroupNorm`'s does.
     """
     activated = (lambda y: y) if activation is None else activation
-    # A pure normalization has no learned weight, as Gemma 4 norms its values
-    # (modeling_gemma4.py, Gemma4RMSNorm with_scale=False).
-    weight = None if scale is None else (1.0 + scale) if scale_offset else scale
+    weight = rms_gain(scale, scale_offset)
     if fp32_statistics:
         x = x.astype(at_least_fp32(x.dtype))
         if inverse is None:
@@ -581,7 +589,7 @@ class RMSNorm(nn.Module):
         grouped = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], self.groups, -1)
         return jnp.min(jnp.sqrt(jnp.mean(jnp.square(grouped), axis=-1)), axis=-1)
 
-    def derivative_bounds(self, width: int) -> NormBounds:
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
         """Its derivative bounds over `width` features (`NormBounds`), its weight read from the bound norm:
         |w|, or |1 + w| stored as its offset (`scale_offset`), one without a weight. An activation on the
         norm adds derivatives these do not bound: refused."""
@@ -776,19 +784,19 @@ class LayerNorm(nn.remat(_Shifted, policy=jax.checkpoint_policies.save_only_thes
                              f"this one reduces {self.reduction_axes}")
         return _centered_spread(x)
 
-    def derivative_bounds(self, width: int) -> NormBounds:
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
         """Its derivative bounds over `width` features (`NormBounds`), its weight |w| read from the bound
         norm, one without a weight."""
         return NormBounds(_gain_of(self, offset=False), self.epsilon, width)
 
 
-def _gain_of(norm: nn.Module, *, offset: bool) -> jax.Array:
-    """The largest of `norm`'s weight's gains, |w| or |1 + w| where it stores its offset, one without a
-    weight (`NormBounds.gain`)."""
-    scale = norm.variables.get("params", {}).get("scale")
+def _gain_of(norm: nn.Module, *, offset: bool, dtype=None) -> jax.Array:
+    """Maximum absolute applied gain, including the layer norm's cast before its offset."""
+    scale = nn.unbox(norm.get_variable("params", "scale"))
     if scale is None:
-        return jnp.ones((), jnp.float32)
-    return jnp.max(jnp.abs(jnp.asarray(scale, jnp.float32) + (1 if offset else 0)))
+        return jnp.float32(1.0)
+    gain = _offset_gain(scale, dtype) if offset else scale
+    return jnp.max(jnp.abs(gain.astype(at_least_fp32(gain.dtype))))
 
 
 class OffsetLayerNorm(nn.Module):
@@ -806,7 +814,7 @@ class OffsetLayerNorm(nn.Module):
         normed = LayerNorm(epsilon=self.epsilon, use_scale=False, use_bias=False, dtype=self.dtype,
                            name="normalized")(x)
         scale = self.param("scale", nn.initializers.zeros, (x.shape[-1],), jnp.float32)
-        y = normed * (1 + scale.astype(normed.dtype))
+        y = normed * _offset_gain(scale, normed.dtype)
         if self.use_bias:
             y = y + self.param("bias", nn.initializers.zeros, (x.shape[-1],), jnp.float32).astype(y.dtype)
         return y
@@ -815,10 +823,10 @@ class OffsetLayerNorm(nn.Module):
         """Per row, the root mean square of `x` centered, its statistic (`dew.nn.protocols.BoundedNorm`)."""
         return _centered_spread(x)
 
-    def derivative_bounds(self, width: int) -> NormBounds:
+    def derivative_bounds(self, width: int, *, dtype: Dtype = jnp.float32) -> NormBounds:
         """Its derivative bounds over `width` features (`NormBounds`), its weight |1 + w| read from the
         bound norm."""
-        return NormBounds(_gain_of(self, offset=True), self.epsilon, width)
+        return NormBounds(_gain_of(self, offset=True, dtype=self.dtype or dtype), self.epsilon, width)
 
 
 DecoderNorm = RMSNorm | GatedRMSNorm | LayerNorm | OffsetLayerNorm
