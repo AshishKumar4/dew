@@ -366,7 +366,6 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     prologue, prologue_axes, epilogue, epilogue_axes = (call.prologue, call.prologue_axes, call.epilogue,
                                                         call.epilogue_axes)
     dtypes, several, compute, plain = call.dtypes, call.several, call.compute, call.plain
-    transpose_rhs = plain['transpose_rhs']
     (tokens, own_rhs, group_sizes, prologue_arrays, epilogue_arrays, own_paired, first, gather, scatter,
      applied, own_beside, gathered) = operands
     # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
