@@ -295,7 +295,9 @@ def test_a_call_that_copies_places_to_the_host_pads_itself_by_no_more_than_the_c
             return call_bytes()
 
     pcie = carried("NVIDIA H100 80GB HBM3")
-    assert carried("NVIDIA GH200 480GB") > 4 * pcie > 0 == call_bytes()
+    with jax.default_device(jax.devices("cpu")[0]):
+        linkless = call_bytes()
+    assert carried("NVIDIA GH200 480GB") > 4 * pcie > 0 == linkless
 
     def place(size):
         return {"kept": jax.ShapeDtypeStruct((1, size // 4), jnp.float32),
