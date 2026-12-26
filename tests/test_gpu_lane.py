@@ -152,18 +152,18 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
     interpreter(tmp_path, "3.12")
     fetcher(tmp_path)
     gib = 2 ** 30
-    for name in names:
-        key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
-        record = {"key": None, "depends": [name], "peak": gib, "shares": 0, "gpu_pools": 0}
-        stored["/" + key] = json.dumps(record).encode()
-    # The first file's runs are another GPU class's alone, its lane borrowing the most of them: a red one of
-    # the larger peak, which records no arena, and a green one's arena.
-    key = ci.record_key("3.12", ci.row("3.12", names[0], ""), ci.run_keys.device_class())
-    record = json.loads(stored.pop("/" + key))
-    for held, measured in (("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "gpu_arena": None}),
-                           ("NVIDIA-A100-GenuineIntel-6-106", {"gpu_arena": 10 * gib}),
-                           # An older run's on two GPUs, its pools their sum.
-                           ("NVIDIA-B200-GenuineIntel-6-106", {"gpu_pools": None, "arena": 20 * gib})):
+    key = ci.record_key("3.12", ci.row("3.12", names[1], ""), ci.run_keys.device_class())
+    record = {"key": None, "depends": [names[1]], "peak": gib, "shares": 0, "gpu_pools": 0}
+    stored["/" + key] = json.dumps(record).encode()
+    # The first file's runs are another GPU class's, its lane borrowing the most of them: a red one of the
+    # larger peak, which records no arena, and a green one's arena. Older records, whose pools are their two
+    # GPUs' sum, stand on this class and another, and size nothing.
+    record = {"key": None, "depends": [names[0]], "peak": gib, "shares": 0}
+    older = {"pools": 0, "arena": 20 * gib}
+    for held, measured in (
+            ("NVIDIA-H100-GenuineIntel-6-106", {"peak": 2 * gib, "gpu_pools": 0, "gpu_arena": None}),
+            ("NVIDIA-A100-GenuineIntel-6-106", {"gpu_pools": 0, "gpu_arena": 10 * gib}),
+            ("NVIDIA-B200-GenuineIntel-6-106", older), (ci.run_keys.device_class(), older)):
         stored["/" + ci.record_key("3.12", ci.row("3.12", names[0], ""), held)] = json.dumps(
             {**record, **measured}).encode()
     monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 25 * gib] for name in names}))

@@ -267,14 +267,18 @@ def lane_measures(python: str, units: dict[str, tuple[str, str, str]], held: str
     # it held five, one asking more than the pool): it reads its file's whole run's.
     cut = bool(os.environ.get("DEW_SPLIT_DURATIONS"))
 
+    def last(file: str, group: str) -> dict | None:
+        """The last record of `group` of `file`, none where it is an older one, its `pools` summed over its
+        run's GPUs: no measure of one, nor a run that measured nothing."""
+        found = ci.recorded(ci.record_key(python, ci.row(python, file, group), held), token, until=until)
+        return None if found is not None and "pools" in found else found
+
     def needs(name: str) -> dict | None:
         file, group, variant = units[name]
-        place = ci.row(python, file, ci.varied("" if cut else group, variant))
-        found = ci.recorded(ci.record_key(python, place, held), token, until=until)
+        found = last(file, ci.varied("" if cut else group, variant))
         # A test node (`file::test`) no run measured holds no more than its file's process.
         if found is None and (whole := ci.grading.owning(file)) != file:
-            whole_key = ci.record_key(python, ci.row(python, whole, ci.varied("", variant)), held)
-            found = ci.recorded(whole_key, token, until=until)
+            found = last(whole, ci.varied("", variant))
         return found
 
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
