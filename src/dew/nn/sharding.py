@@ -2351,7 +2351,7 @@ _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_launch(
 _SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.read_as_fact(
     _cache.outside_launch(contextvars.ContextVar("scanned_runs", default=())))
 """The decoder's scanned runs the trace is inside (`scanned_run`), read only as facts (`within_scanned_run`,
-`stored_path`): a span that asks neither keys alike in every run, where each run's name keyed it apart."""
+`stored_names`): a span that asks neither keys alike in every run, where each run's name keyed it apart."""
 
 
 @contextlib.contextmanager
@@ -2381,7 +2381,6 @@ def within_scanned_run() -> bool:
     return bool(_SCANNED_RUNS.get())
 
 
-@_facts.traced_fact
 def stored_path(path) -> tuple:
     """The stored path of the parameter a module reads by its own scope's `path` (`('params', *scope,
     'kernel')`), as a tree's path (`DictKey`s): under the location the module applied apart is stored at
@@ -2393,9 +2392,17 @@ def stored_path(path) -> tuple:
     missing: a stored leaf's own placement reads its own path (`declared_axes`), and no parameter takes
     another's declaration. Read at the module's own scope, the map asked for each weight on its widest
     dimension and the partitioner resharded it, a scanned run's whole bank on each iteration."""
+    return tuple(jax.tree_util.DictKey(name) for name in stored_names(parameter_path(path)))
+
+
+@_facts.traced_fact
+def stored_names(names: Suffix) -> Suffix:
+    """`stored_path` by names: the stored path of the parameter at `names` (`parameter_path`'s, its
+    collection first), read as a fact of the scanned runs and stored locations in context, its question and
+    answer names alone, which a held program's record states for a restart to ask again
+    (`dew.nn.kernels.restarts.facts_told`)."""
     from dew.nn.backbones.layer_names import LAYERS, group_layers
 
-    names = parameter_path(path)
     tail = (*_STORED_AT.get(), *names[1:])
     for run, first, period in _SCANNED_RUNS.get():
         if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
@@ -2406,7 +2413,7 @@ def stored_path(path) -> tuple:
         position = 0 if repeat is None else repeat.start
         tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
         break
-    return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
+    return (names[0], *tail)
 
 
 def with_stacked_axes(tree, count: int):
