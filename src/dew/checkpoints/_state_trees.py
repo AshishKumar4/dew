@@ -21,6 +21,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 from dew import _records
+from dew._devices import deviceless
 from dew._records import JSON, record
 from dew.batch import Variables, under_roots
 from dew.distributed.held_rows import HeldRows
@@ -310,10 +311,10 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
     own (`options.compiling`), once a process for its cache directory and `key` (built only then, so a later
     save builds none), so the program is in the persistent compilation cache when a run resumes from the
     checkpoint (`ahead_done` waits for it, as does a process's exit): a restore's decode, a stage-local
-    state's restack and unstack. Where programs are collected (`options.collecting`: a build compiled ahead,
-    which holds it for the resume its file starts, and a run's warm-up past its first step) it compiles
-    with them, here. A compile ahead that fails is no failed save: it is logged, and the resume compiles the
-    program as it would have."""
+    state's restack and unstack, taken where a file of programs compiled ahead hands it. Where programs are
+    collected over devices none attached (`options.collecting` in a build compiled ahead) it compiles with
+    them, here, so the build's file holds it for the resume it starts. A compile ahead that fails is no
+    failed save: it is logged, and the resume compiles the program as it would have."""
     scoped = (jax.config.jax_compilation_cache_dir, key)
     with _AHEAD_LOCK:
         if scoped in _AHEAD:
@@ -321,8 +322,10 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         # The signature reserved, so another save's thread neither lowers it again nor waits on this lowering.
         _AHEAD[scoped] = None
     began = time.perf_counter()
+    devices = [device for leaf in jax.tree.leaves((args, kwargs))
+               if (placed := getattr(leaf, "sharding", None)) is not None for device in placed.device_set]
     try:
-        if options.collected():
+        if options.collected() and devices and all(map(deviceless, devices)):
             made()(*args, **kwargs)
             return
         begun = options.compiling(made(), *args, **kwargs)
