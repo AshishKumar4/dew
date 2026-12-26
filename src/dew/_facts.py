@@ -166,13 +166,16 @@ def replay(reads: Facts) -> None:
 def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: True) -> Iterator[None]:
     """Within the block, which sets what `facts` (declared facts, `traced_fact`) answer, the facts read reach
     every enclosing recording but the block's own answers of each of `facts` (each whose recorded key `own`
-    takes): those the block gives, not the context around it. Recorded, a value made around the block held
-    an answer its own context never gives: taken again where its caller's context answered as the block did,
-    or made again at every call."""
+    takes): those the block gives, not the context around it, each asked again once the block has restored
+    its caller's (`still`'s question) and dropped where that answers otherwise. Recorded, a value made around
+    the block held an answer its own context never gives: taken again where its caller's context answered as
+    the block did, or made again at every call. An answer the block gave as its caller does (a loop's part
+    within a loop's) stays the caller's, so a value held between the two holds on it."""
     with recording(alone=True) as reads:
         yield
     captured = copied(reads)
-    set_here = {key for fact in facts for key in of(fact, captured) if own(key)}
+    set_here = {key for fact in facts for key, (asked, answer) in of(fact, captured).items()
+                if own(key) and asked() != answer}
     replay(MappingProxyType({key: answered for key, answered in captured.items() if key not in set_here}))
 
 
