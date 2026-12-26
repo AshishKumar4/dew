@@ -676,10 +676,10 @@ class GRPOObjective(TokenScorer):
         proximal, scores = self._packed_scores(params, batch, progress=progress)
         ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
         scorer = self.substituted((self._teacher_model,))
-        taught = scorer.token_scores(thaw(teacher_params), ids, coordinates=packed_coordinates(batch),
-                                     progress=progress)
+        frozen = thaw(teacher_params)
+        taught = scorer.token_scores(frozen, ids, coordinates=packed_coordinates(batch), progress=progress)
         trained = jnp.asarray(batch[RESPONSE_MASK_KEY])[:, 1:] != 0
-        student, teacher = head_table(self.model, thaw(params)), head_table(scorer.model, thaw(teacher_params))
+        student, teacher = head_table(self.model, thaw(params)), head_table(scorer.model, frozen)
         if student is not None and teacher is not None:
             top_ids, taught_log_probs = self._distilled_by_heads(student, teacher, scores.hidden,
                                                                  taught.hidden, trained)
@@ -688,7 +688,7 @@ class GRPOObjective(TokenScorer):
             logits = model_logits(self.model, thaw(params), scores.hidden).astype(jnp.float32) / temperature
             _, top_ids = jax.lax.top_k(logits, min(self.oprd_top_k, logits.shape[-1]))
             top_ids = jnp.where(trained[..., None], top_ids, -1).astype(jnp.int32)
-            taught_logits = model_logits(scorer.model, thaw(teacher_params), taught.hidden).astype(jnp.float32)
+            taught_logits = model_logits(scorer.model, frozen, taught.hidden).astype(jnp.float32)
             chosen = jnp.take_along_axis(taught_logits / temperature, jnp.maximum(top_ids, 0), axis=-1)
             taught_log_probs = jnp.where(trained[..., None], jax.nn.log_softmax(chosen, axis=-1), 0.0)
         rows, _, kept = top_ids.shape

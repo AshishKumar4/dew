@@ -1097,12 +1097,14 @@ class RolloutScheduler:
                 or max(versions, default=sample.submitted) > updates):
             self._replace(group, sample, "stale", tally)
             return
+        expected = entry.depth or 1
         for call in rollout.calls:
-            if call.loop_passes is not None and call.loop_passes != (entry.depth or 1):
-                raise ValueError(f"the session drew at {call.loop_passes} passes, expected {entry.depth or 1}")
+            if call.loop_passes is not None and call.loop_passes != expected:
+                raise ValueError(f"the session drew at {call.loop_passes} passes, expected {expected}")
         # Its routing records read as the policy replays them before its group plans its rows (row 19904).
-        entered = rollout if self._routing is None else per_entry_routing(rollout, self._routing, entry.passes)
-        group.done.append(dataclasses.replace(entered, task=group.task.id, group=group.label,
+        if self._routing is not None:
+            rollout = per_entry_routing(rollout, self._routing, entry.passes)
+        group.done.append(dataclasses.replace(rollout, task=group.task.id, group=group.label,
                                               sample=sample.index, attempt=sample.attempt))
         # The future is done; its callback may still be on the resolving thread.
         finished = sample.finished[0] if sample.finished else time.perf_counter()

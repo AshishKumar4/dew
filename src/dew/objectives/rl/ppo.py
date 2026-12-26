@@ -568,6 +568,10 @@ class PPORollout:
         """Delegate reference-weight requirement (`reward_kl`) to the underlying scheduler (row 17805)."""
         return self.rollout.reads_reference(objective, updates)
 
+    def draws_passes(self, draw: Callable[[int], int] | None) -> None:
+        """Draw each PPO episode at the same loop depth as its policy step."""
+        self.rollout.draws_passes(draw)
+
     @property
     def metrics(self) -> Mapping[str, float]:
         return self.rollout.metrics

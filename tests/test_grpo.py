@@ -334,6 +334,30 @@ def test_a_ppo_rollout_scores_its_actor_and_pays_its_kl_in_reward():
     assert not np.array_equal(np.asarray(paid[RETURNS_KEY]), np.asarray(unpaid[RETURNS_KEY]))
 
 
+def test_ppo_samples_its_actor_at_the_pass_count_the_step_scores():
+    """A PPO cohort at one pass draws and packs the count its looped actor will replay."""
+    from episode_support import VOCAB as vocabulary, TokenFeatures
+    from test_text_rollout_contract import answered
+
+    from dew.objectives.rl import PPORollout, ValueHead
+    from dew.objectives.rl.episodes import EpisodeCollector
+    from dew.training.rollout import passes_drawn
+
+    model = CausalTransformer(vocab_size=vocabulary, **TINY_DECODER, dtype="float32",
+                              loop=Loop(3, step_norm=False))
+    objective = PPOObjective(model, 7, critic=ValueHead(TokenFeatures()))
+    state = trainer_of(objective).initial_state()
+    sampling = Sampling(temperature=1., eos_token_ids=tuple(range(vocabulary)))
+    episodes = EpisodeCollector(objective.policy(state.variables), answered, lambda episode: 1.,
+                                4, 4, 1, sampling=sampling)
+    rollout = PPORollout(objective, episodes, groups=2)
+    passes_drawn(rollout, lambda _: 1)
+    batch = rollout(state, {"task_id": np.array([31], np.int32)}, jax.random.key(5), objective=objective)
+    np.testing.assert_array_equal(batch[LOOP_PASSES], np.ones(2, np.int32))
+    expected = scored_as(objective.actor, state, batch, subtree="policy")
+    assert_rows_near(np.asarray(batch[OLD_LOG_PROBS_KEY]), expected, "one-pass PPO", scaled=1e-5)
+
+
 def test_a_ppo_rollout_splits_its_rows_and_its_loss_states_its_actors_pooled_statistics():
     """A PPO rollout splits its rows as the scheduler packing them does (`PPORollout.splits_rows`), so its
     trainer may read a step in microbatches, and its objective's loss states its actor's pooled statistics as

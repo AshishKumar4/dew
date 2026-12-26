@@ -891,8 +891,8 @@ def fleet():
     try:
         for _ in range(2):
             class Replica(_Fleet):
-                calls = []
-                state = {"version": 1, "passes": 0}
+                calls: ClassVar[list] = []
+                state: ClassVar[dict] = {"version": 1, "passes": 0}
 
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), Replica)
             listeners.append(httpd)
@@ -978,7 +978,8 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
     model = CausalTransformer(vocab_size=VOCAB, **TINY_DECODER, dtype="float32",
                               loop=Loop(3, step_norm=False))
     objective = GRPOObjective(model, 15, behavior_importance=2.)
-    server = VLLMGenerateServer(tuple(engine.url for engine in fleet), Sampling(temperature=1.),
+    sampling = Sampling(temperature=1., top_k=20)
+    server = VLLMGenerateServer(tuple(engine.url for engine in fleet), sampling,
                                 lambda _variables, _version: None, version=0, loop_passes=True)
     source = Served({str(task): varying(task) for task in range(3)})
     acquisition = Asynchronous(source, server, objective, width=16, rows=2, ahead=1)
