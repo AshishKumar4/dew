@@ -19,8 +19,7 @@ from process_support import fresh
 from reference_error import assert_computes_the_oracle
 
 from dew import _keys, _stated
-from dew._rime import facts, op_work
-from dew.algebra import cost as algebra_cost
+from dew._rime import cost as algebra_cost, facts, op_work
 from dew.nn.kernels import generation, targets, tuning
 
 _ZERO_JAX_LOAD = """
@@ -320,7 +319,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     replaced = total.replace(span=3.0)
     assert replaced.span == 3.0 and total.span == 0.0
 
-    # Schedule pricing via dew.algebra.cost (delegating to Rust Fused/Walk) and direct facts calls.
+    # Schedule pricing via dew._rime.cost (delegating to Rust Fused/Walk) and direct facts calls.
     h100_walk = facts.walked(total, h100)
     b200_walk = facts.walked(total, b200)
     assert h100_walk > 0.0 and b200_walk > 0.0

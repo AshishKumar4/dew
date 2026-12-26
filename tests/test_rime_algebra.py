@@ -15,9 +15,9 @@ from jax.core import ShapedArray
 from jax.extend.core import Primitive
 
 from dew import algebra
-from dew._rime import facts as rime_facts, op_work
+from dew._rime import cost, facts as rime_facts, op_work, pricing, terms
 from dew._rime.algebra import Affine, Chunk, Term, Token, TypedJobBuilder, decode_checked_dag, func_id, rel_id
-from dew.algebra import cost, derive, engine, extract, linear_scan, rules, stored, terms
+from dew.algebra import derive, extract, linear_scan, rules, stored
 from dew.nn import activations
 from dew.nn.kernels import setting
 
@@ -60,7 +60,7 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
     target_h100 = setting.target("sm90")
     builder = TypedJobBuilder()
-    _, roots = engine.emit_bundle(builder, region, root_name="main")
+    _, roots = pricing.emit_bundle(builder, region, root_name="main")
     leaves, params = cost.region_payload(region, target_h100)
     literals, expected = cost.region_contract(region, roots=roots)
     nodes, seeds, root_refs = builder.build()
@@ -124,7 +124,7 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         1, 1, 1, 1, "float8_e8m0fnu", [], asks_default=True, dot_arith=None, target=target_h100
     )
     assert pw_e8m0.kept_bytes == 2.0
-    planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
+    planned = pricing.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert (
         planned.extent == (16, 32, 8)
         and planned.axes == (1,)
@@ -179,7 +179,7 @@ def _pack_traced_region(fn, avals, target):
     closed = jax.make_jaxpr(fn)(*avals)
     reg = terms.region(closed)
     tb = TypedJobBuilder()
-    _, roots = engine.emit_bundle(tb, reg, root_name="main")
+    _, roots = pricing.emit_bundle(tb, reg, root_name="main")
     leaves, params = cost.region_payload(reg, target)
     lits, exp = cost.region_contract(reg, roots=roots)
     nodes, seeds, root_bindings = tb.build()
@@ -404,7 +404,7 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     leaves_rng, _ = cost.region_payload(region_rng, target)
     assert leaves_rng[0]["dtype"].startswith("prng_key:")
     assert leaves_rng[0]["itemsize"] == 8
-    priced_rng = engine.priced(closed_rng, target)
+    priced_rng = pricing.priced(closed_rng, target)
     assert np.isfinite(priced_rng.value)
 
     # Symbolic `float0` input leaf & mixed-integer VJP cotangent flow cleanly with 0 bytes and `NOWHERE`.
@@ -414,7 +414,7 @@ def test_typed_prng_key_and_float0_cotangent_boundaries():
     region_f0 = terms.region(closed_f0_in)
     leaves_f0, _ = cost.region_payload(region_f0, target)
     assert leaves_f0[1]["dtype"] == "float0" and leaves_f0[1]["itemsize"] == 0
-    priced_f0 = engine.priced(closed_f0_in, target)
+    priced_f0 = pricing.priced(closed_f0_in, target)
     assert np.isfinite(priced_f0.value)
     assert terms.input_proof(1.0, jax.dtypes.float0) == (None, _rime.ALGEBRA_NOWHERE)
 
@@ -459,7 +459,7 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
 def test_a_float_raised_to_an_integer_prices():
     """`jax.lax.pow` of a float by an integer, whose operands' dtypes differ, prices as it is traced."""
     closed = jax.make_jaxpr(jax.lax.pow)(ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32))
-    assert np.isfinite(engine.priced(closed, setting.target("sm90")).value)
+    assert np.isfinite(pricing.priced(closed, setting.target("sm90")).value)
 
 
 def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):
@@ -646,7 +646,7 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     )
     reg_eq = terms.region(closed_eq, {0: 4.0, 1: 4.0, 2: 4.0})
     tb_eq = TypedJobBuilder()
-    engine.emit_region(tb_eq, reg_eq, include_summed=True)
+    pricing.emit_region(tb_eq, reg_eq, include_summed=True)
     r0, r1, r2 = reg_eq.outputs[0], reg_eq.outputs[1], reg_eq.outputs[2]
     assert r0 is not None and r1 is not None and r2 is not None
     tb_eq.emit_root("lhs", r0)

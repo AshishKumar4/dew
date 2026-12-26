@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from jax import lax
 
-from dew.algebra import terms
+from dew._rime import terms
 
 FLOATS = (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64)
 INTEGERS = (jnp.int8, jnp.uint8, jnp.int16, jnp.uint16, jnp.int32, jnp.uint32, jnp.int64, jnp.uint64)

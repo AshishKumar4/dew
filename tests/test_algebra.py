@@ -49,8 +49,9 @@ EXTRACTED_IN_A_PROCESS = """import dataclasses, json, sys
 import jax, jax.numpy as jnp
 import rime as _rime
 from dew._cache import ALGEBRA
+from dew._rime import cost, pricing, terms
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost, engine, extract, terms
+from dew.algebra import extract
 from dew.nn.kernels import setting
 from dew.telemetry import derivations
 
@@ -59,7 +60,7 @@ closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
 region = terms.region(closed)
 target = setting.target("sm90")
 builder = TypedJobBuilder()
-_, roots = engine.emit_bundle(builder, region, root_name="main")
+_, roots = pricing.emit_bundle(builder, region, root_name="main")
 leaves, params = cost.region_payload(region, target)
 literals, expected = cost.region_contract(region, roots=roots)
 nodes, seeds, root_refs = builder.build()
@@ -137,7 +138,8 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
 
 def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():
     """A reciprocal squared 16 times is read as an atom past the factored view's degree (row 15818)."""
-    from dew.algebra import factored, terms
+    from dew._rime import terms
+    from dew.algebra import factored
 
     def chain(x):
         made = 1.0 / x

@@ -53,8 +53,8 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._cache import ALGEBRA
-from dew._rime import facts
-from dew.algebra import carry, contraction, derive, engine, linear_scan, terms
+from dew._rime import facts, terms
+from dew.algebra import carry, contraction, derive, engine, linear_scan
 from dew.algebra.forms import Derived, Refused, aval, lazily, scalar_case_batch
 from dew.nn import float_bits
 from dew.nn.derivatives import Realization, Statement, bind

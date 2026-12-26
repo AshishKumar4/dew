@@ -1066,8 +1066,8 @@ a derived form replaces a hand-written one only where it states the walk, passes
   derivation reads of the sizes beside it (`derive._shape_of`): the power of two (`log2_of`) of each
   extent a reduction reduces or a product contracts (`derive._summed`, the only extents whose power a rule's
   fact reads), the order of all their values, each reduction's length's power and whether it counts exactly,
-  each product's contracted length's power and whether it is at most 256 (`engine.reduced`,
-  `engine.contracted`, the facts' own), and every other value as it is (an extent of none or one, a literal, a
+  each product's contracted length's power and whether it is at most 256 (`pricing.reduced`,
+  `pricing.contracted`, the facts' own), and every other value as it is (an extent of none or one, a literal, a
   bound, a captured constant a host holds) beside what every derivation reads (`setting.context`, 64-bit
   values and JAX's promotion modes among it); every rule reads an extent only as that (equal to another,
   ordered, a summed one's power), so forms derived at one size of a class compute the declaration at every

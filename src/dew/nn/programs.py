@@ -371,8 +371,8 @@ def dot_arithmetic(precision: jax.lax.PrecisionLike, lhs_dtype, rhs_dtype) -> Do
     JAX lowers it: a preset's by JAX's own conversion of it (`_preset_arithmetic`), a `jax.lax.DotAlgorithm`'s
     by its fields; None where `precision` names no algorithm (none stated, a `jax.lax.Precision` or a pair of
     them, the default preset), the backend's choice by the operands. The one reading of a preset: the
-    algebra's cost prices a product's mode by it (`dew.algebra.cost`) and its rounding bound admits a
-    contraction by it (`dew.algebra.terms`), no list of preset names beside JAX's."""
+    algebra's cost prices a product's mode by it (`dew._rime.cost`) and its rounding bound admits a
+    contraction by it (`dew._rime.terms`), no list of preset names beside JAX's."""
     named = canonical_precision(precision)
     if isinstance(named, jax.lax.DotAlgorithm):
         sides = (named.lhs_precision_type, named.rhs_precision_type)

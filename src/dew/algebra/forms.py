@@ -18,7 +18,7 @@ from jax.core import ShapedArray
 from jax.extend import core as jcore
 
 from dew import _cache
-from dew.algebra import terms
+from dew._rime import terms
 from dew.nn import programs
 from dew.nn.derivative_kinds import Protected, marked_call_p, stated_operation
 from dew.nn.kernels.templates.placements import PLACEMENTS

@@ -329,7 +329,7 @@ def test_a_quotient_divides_at_the_divisions_own_shape():
     """A quotient under a numerator of no row axis divides at the division's own shape, bit for bit."""
     from jax.extend import core as jcore
 
-    from dew.algebra import terms
+    from dew._rime import terms
 
     def reciprocal(total):
         return 1.0 / jnp.broadcast_to(total[:, None], (4, 3))

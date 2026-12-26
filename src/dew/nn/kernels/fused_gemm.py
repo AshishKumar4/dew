@@ -54,8 +54,7 @@ from jax.extend import core as jax_core
 from jax.extend.core import primitives
 
 from dew import _cache
-from dew._rime import facts as cost, op_work
-from dew.algebra import cost as algebra_cost, engine as algebra_engine
+from dew._rime import cost as algebra_cost, facts as cost, op_work, pricing
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -303,7 +302,7 @@ class Formed:
     runs whole for the row or depth values beside it (`sides`, a norm's statistics, its outputs those values,
     `side_bytes` their bytes; None where the stage reads its inputs alone); and the producer's whole program
     (`whole`), XLA's where the operand is formed
-    before the launch. Each program XLA runs is priced by the algebra's one path (`algebra.engine.priced`:
+    before the launch. Each program XLA runs is priced by the algebra's one path (`dew._rime.pricing.priced`:
     a reduction of an exponential an exponential an element, of a sum none), never by a kernel body's
     counter, which prices only what a kernel runs (row 7260)."""
 
@@ -327,8 +326,8 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     depth values where it has a prologue (a norm's statistics); and unfused, XLA's program forming the
     operand whole and writing it, the plain launch writing the product at its result dtype, then XLA's
     fusion of the consumers reading it (`dew._rime.facts.Fused`), each XLA program as the algebra prices it
-    (`algebra.engine.priced`). Beside them, whether fused is the cheaper: fewer seconds, and no more work no
-    rule prices (`cost.Work.unpriced_operations`: a special function a launch compiles in a form no count
+    (`dew._rime.pricing.priced`). Beside them, whether fused is the cheaper: fewer seconds, and no more work
+    no rule prices (`cost.Work.unpriced_operations`: a special function a launch compiles in a form no count
     prices, an accurate sine, is no free work). Work at a rate the target leaves unread is the arms' alike
     but for a form's own (an accurate exp's integer operations on a GPU whose integer rate is unread, a
     B200's), which bars no fusion. None where the target states no tensor rate."""
@@ -362,10 +361,10 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         prologue = counted(formed.stage) + cost.Work(device_bytes=formed.side_bytes)
         # XLA's programs as the algebra prices them, beside the arrays they write: the operand formed whole,
         # or its sides alone.
-        whole = algebra_engine.priced(formed.whole, target)
+        whole = pricing.priced(formed.whole, target)
         forming, unfused_work = _written(whole, base, xla), whole.work
         if formed.sides is not None:
-            side = algebra_engine.priced(formed.sides, target)
+            side = pricing.priced(formed.sides, target)
             sides, fused_work = _written(side, formed.side_bytes, xla), side.work
     # Each arm's launch is the product's kernel (`product_work`'s), its epilogue and prologue within it.
     launch_fused = product + counted(region.consumers) + prologue + cost.Work(
@@ -422,7 +421,7 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
 
 
 def _written(program: algebra_cost.Seconds, written: float, xla: cost.Fused) -> float:
-    """An XLA program's seconds as the algebra prices it (`algebra.engine.priced`) with the `written` bytes
+    """An XLA program's seconds as the algebra prices it (`dew._rime.pricing.priced`) with the `written` bytes
     of the arrays it stores beside its reads, its unreadable terms' seconds (`Seconds.extra`) kept."""
     return xla(program.work + cost.Work(device_bytes=written)) + program.extra
 

@@ -22,8 +22,8 @@ from fractions import Fraction
 import jax
 import numpy as np
 
-from dew.algebra import terms
-from dew.algebra.terms import Term
+from dew._rime import terms
+from dew._rime.terms import Term
 
 MONOMIALS = 64
 """The most monomials a numerator holds: a region whose quotient passes it is read as an atom."""

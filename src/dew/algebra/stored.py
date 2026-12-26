@@ -63,8 +63,9 @@ from jax.extend.core import Jaxpr, Primitive, primitives
 
 from dew import _code, _environment, _files, _keys
 from dew._builds import dew_cache_dir
-from dew.algebra import rules, terms
-from dew.algebra.terms import Term
+from dew._rime import terms
+from dew._rime.terms import Term
+from dew.algebra import rules
 from dew.telemetry import derivations
 
 if TYPE_CHECKING:

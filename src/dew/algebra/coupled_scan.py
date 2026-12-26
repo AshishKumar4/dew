@@ -53,7 +53,8 @@ from jax import lax
 from jax.custom_batching import custom_vmap
 from typing_extensions import TypeIs
 
-from dew.algebra import engine, linear_scan, scaled, terms
+from dew._rime import terms
+from dew.algebra import engine, linear_scan, scaled
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
     _back,

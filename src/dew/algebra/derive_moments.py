@@ -13,9 +13,9 @@ import numpy as np
 import rime as _rime
 
 from dew import _keys
+from dew._rime import terms
 from dew._rime.algebra import NodeArg, TypedJobBuilder, func_id
-from dew.algebra import terms
-from dew.algebra.terms import Term
+from dew._rime.terms import Term
 
 _REDUCE = terms.ref(Term.reduce)
 _BINARY = terms.ref(Term.binary)

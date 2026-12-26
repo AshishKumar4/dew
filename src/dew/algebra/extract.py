@@ -4,7 +4,6 @@ DAG extractor, branch-and-bound exact extractor, in-process HiGHS MILP solver, a
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol, Self
@@ -14,6 +13,7 @@ import rime as _rime
 from dew._cache import ALGEBRA
 from dew._rime import algebra as _rime_algebra
 from dew._rime.algebra import ArenaValue, Chunk
+from dew._rime.cost import Level
 from dew._rime.facts import Work
 from dew.algebra import stored
 from dew.telemetry import derivations
@@ -22,16 +22,6 @@ if TYPE_CHECKING:
     from rime._rime import CostLevelDict, NativeExtractedRegionDict, NativeScanChunkDict, VerdictTelemetryDict
 
 type CostLevelPayload = CostLevelDict
-
-
-@dataclasses.dataclass(frozen=True)
-class Level:
-    """One level of a node's price (`Linear`): its `summed` pieces, each summed over the chosen nodes, its
-    `peak`, the most of which any chosen node holds counts, and what it `added` beside them, summed."""
-
-    summed: tuple[float, ...] = ()
-    peak: float = 0.0
-    added: float = 0.0
 
 
 class Linear(Protocol):

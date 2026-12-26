@@ -16,12 +16,12 @@ import jax.numpy as jnp
 import rime as _rime
 
 from dew._cache import ALGEBRA
-from dew._rime import facts
+from dew._rime import cost, facts, pricing, terms
 from dew._rime.algebra import TypedJobBuilder
-from dew.algebra import cost, engine, extract, forms, rules, terms, walks
-from dew.algebra.extract import Level
+from dew._rime.cost import Level
+from dew._rime.terms import Term
+from dew.algebra import engine, extract, forms, rules, walks
 from dew.algebra.forms import Refused
-from dew.algebra.terms import Term
 from dew.nn.kernels import setting
 from dew.telemetry import derivations
 
@@ -80,7 +80,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
 
     began = time.perf_counter()
     builder = TypedJobBuilder()
-    engine.emit_region(builder, region, include_summed=False)
+    pricing.emit_region(builder, region, include_summed=False)
     _emit_carry_products(builder, region)
     carry_roots = tuple(roots[index] for index in carried)
     emit_roots = tuple(roots[index] for index in emitted_indices)

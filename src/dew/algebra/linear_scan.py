@@ -43,7 +43,7 @@ tokens in turn. Each identity holds of every chunk, its side condition a fact of
 
 Every node's work (`templates.cost.Work`) is priced at the chunk's extents, its span its dependent steps (the
 loop's tokens, a substitution's rows), and a candidate costs the work-span model's time
-(`dew.algebra.cost.fused`: the larger of its work at its units' rates and its critical path's steps at a
+(`dew._rime.cost.fused`: the larger of its work at its units' rates and its critical path's steps at a
 dependent step's latency, `GpuTarget.step_seconds`). The e-graph holds every candidate the identities reach;
 each is drawn from it whole (`EGraph.extract_multiple`), priced with its shared nodes counted once and its
 critical path summed along its chains, and the cheapest is the chunk's form, which `scan` evaluates.
@@ -64,9 +64,9 @@ import rime as _rime
 from jax.extend import core as jcore
 
 from dew._cache import ALGEBRA
-from dew._rime import op_work as _rime_op_work
+from dew._rime import cost, op_work as _rime_op_work, terms
 from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
-from dew.algebra import cost, engine, extract, terms
+from dew.algebra import engine, extract
 from dew.algebra.forms import Program, Refused, aval
 from dew.telemetry import derivations
 

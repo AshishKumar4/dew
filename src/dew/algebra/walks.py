@@ -20,10 +20,11 @@ from jax._src import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime import terms
 from dew._rime.algebra import NodeArg
-from dew.algebra import derive as derivation, engine, rules, terms
+from dew._rime.terms import Term
+from dew.algebra import derive as derivation, engine, rules
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused
-from dew.algebra.terms import Term
 from dew.nn.kernels import setting
 from dew.nn.precision import float32_dot_general
 from dew.nn.programs import bound

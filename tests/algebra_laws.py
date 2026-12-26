@@ -45,8 +45,9 @@ from sympy.core.sympify import sympify
 from sympy.functions.elementary.miscellaneous import Max, Min
 
 from dew import _keys
+from dew._rime import terms
 from dew._rime.algebra import AlgebraNode
-from dew.algebra import SATURATION, forms, terms, walks
+from dew.algebra import SATURATION, forms, walks
 from dew.nn import programs
 
 LAWS = ("identity", "associative", "consistent", "declared")
