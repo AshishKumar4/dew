@@ -124,7 +124,7 @@ def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
     """Use a static block reader for shared host visibility. Device values stay operands."""
     from jax.experimental.pallas.ops.tpu import splash_attention as splash
 
-    visibility = {name: item for name, item in visibility.items() if item is not None}
+    visibility = {name: bounds for name, bounds in visibility.items() if bounds is not None}
     mask = compact_mask(mask)
     shape = () if mask is None else np.shape(mask)
     *batch, count, rows, cols = (1, 1, 1, *shape)
