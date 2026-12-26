@@ -50,13 +50,14 @@ class Unestablished(ValueError):
 def _coded(module: str | None, at: str) -> str:
     """`module`, the module a class or function at `at` is defined in, where its code is a file or a version
     states it: refused where it has none (a notebook's or a shell's `__main__`)."""
-    names = (module or "").split(".")
-    for parts in range(len(names), 0, -1):
-        found = sys.modules.get(".".join(names[:parts]))
+    name = module or ""
+    while name:
+        found = sys.modules.get(name)
         origin = getattr(getattr(found, "__spec__", None), "origin", None)
         if found is not None and (getattr(found, "__file__", None) is not None
                                   or origin in ("built-in", "frozen")):
             return module or ""
+        name = name.rpartition(".")[0]
     raise Unestablished(f"{at}: defined in {module!r}, which has no source file")
 
 
@@ -460,10 +461,14 @@ def _class_def_synthetic(
     return _rime.StatedNode(_NK.CLASS_DEF, payload, children)
 
 
+_TREE_LEAF = _rime.StatedNode(_NK.TREE_LEAF, b"", [])
+_TREE_NONE = _rime.StatedNode(_NK.TREE_NONE, b"", [])
+
+
 def _pytreedef_synthetic(tree, at: str, entry: _Entry) -> _rime.StatedNode:
     node = tree.node_data()
     if node is None:
-        return _rime.StatedNode(_NK.TREE_LEAF if tree.num_leaves else _NK.TREE_NONE, b"", [])
+        return _TREE_LEAF if tree.num_leaves else _TREE_NONE
     kind, held = node
     children: list = [
         (kind, at, entry),
@@ -479,9 +484,12 @@ def _record_fields(kind: type) -> list[str] | None:
     answer for an instance: a subclass of a type stated otherwise, a Flax module (refused where bound), what
     JAX takes for an array by its `aval`, or a class naming another or answering for attributes it does not
     hold."""
+    if not _sources.generated(kind):
+        return None
+
     from dew.nn.kernels.options import OuterProgram
 
-    names = _sources.field_names(kind) if _sources.generated(kind) else None
+    names = _sources.field_names(kind)
     # Flax is loaded where a module of its exists.
     flax_module = sys.modules.get("flax.linen.module")
     stated_otherwise = (np.generic, np.ndarray, np.dtype, Tracer, jax.Array, OuterProgram, PjitFunction,
@@ -490,13 +498,10 @@ def _record_fields(kind: type) -> list[str] | None:
                         _rime_facts.TargetView, *_RIME_VALUE_TYPES,
                         *(() if flax_module is None else (flax_module.Module,)))
     answering = ("__wrapped__", "__qualname__", "__getattr__", "__getattribute__")
-    if names is not None and (issubclass(kind, stated_otherwise) or "aval" in names or hasattr(kind, "aval")
-                              or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)):
+    if (issubclass(kind, stated_otherwise) or "aval" in names or hasattr(kind, "aval")
+            or any(name in vars(held) for held in kind.__mro__[:-1] for name in answering)):
         return None
     return names
-
-
-_TREEDEF = type(jax.tree.structure(()))
 
 
 def _ask(cur, cur_at: str, entry: _Entry
@@ -504,8 +509,12 @@ def _ask(cur, cur_at: str, entry: _Entry
     """What the walk (`rime.StatedWalk`) asks of a value it states no form of by itself: a leaf or a node and
     the values under it, by what the value is, or None for a container of a subclass of Python's own, which
     the walk states as the container it is; `Unestablished` for a value with no form. In this order: a
-    trace's value, an array of JAX's, a program or code, Python's containers, a callable, a library's
-    value."""
+    tree definition, a trace's value, an array of JAX's, a program or code, Python's containers, a
+    callable, a library's value."""
+    # Every child of a tree is another tree definition. Only the payloads of its nodes (types,
+    # mutable metadata and pullbacks) need the general policy. Rime still visits those on every walk.
+    if type(cur) is jax.tree_util.PyTreeDef:
+        return _pytreedef_synthetic(cur, cur_at, entry)
     if isinstance(cur, Tracer):
         raise Unestablished(f"{cur_at}: a value of a trace in progress")
     if isinstance(cur, jax.Array):
@@ -653,7 +662,7 @@ def _record(cur, names: list[str], cur_at: str, entry: _Entry) -> _rime.StatedNo
 def _library_value(cur, cur_at: str, entry: _Entry
                    ) -> _rime.StatedLeaf | _rime.StatedNode:
     """A value of a library's: a mesh or a sharding by its devices' places (`stated`'s `here`), a value
-    `_keys.parameter_key` states, a traceback, a tree's structure, a format, a device, a single device's
+    `_keys.parameter_key` states, a traceback, a format, a device, a single device's
     sharding, an object of JAX's by its slots, an attrs converter, or an instance holding nothing of its own;
     refused otherwise."""
     if _HERE.get() and isinstance(cur, jax.sharding.Mesh | jax.sharding.NamedSharding):
@@ -666,8 +675,6 @@ def _library_value(cur, cur_at: str, entry: _Entry
         return _rime.StatedLeaf(_NK.NATIVE, _plain_check(key, cur_at))
     if isinstance(cur, xla_client.Traceback):
         return _rime.StatedLeaf(_NK.TRACEBACK, "\n".join(traceback_frames(cur)).encode())
-    if isinstance(cur, _TREEDEF):
-        return _pytreedef_synthetic(cur, cur_at, entry)
     if isinstance(cur, Format):
         return _rime.StatedNode(_NK.FORMAT, b"", [(cur.layout, f"{cur_at}.layout", entry),
                                                  (cur.sharding, f"{cur_at}.sharding", entry)])
