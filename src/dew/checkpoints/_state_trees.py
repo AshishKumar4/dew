@@ -310,8 +310,10 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
     own (`options.compiling`), once a process for its cache directory and `key` (built only then, so a later
     save builds none), so the program is in the persistent compilation cache when a run resumes from the
     checkpoint (`ahead_done` waits for it, as does a process's exit): a restore's decode, a stage-local
-    state's restack and unstack. A compile ahead that fails is no failed save: it is logged, and the resume
-    compiles the program as it would have."""
+    state's restack and unstack. Where programs are collected (`options.collecting`: a build compiled ahead,
+    which holds it for the resume its file starts, and a run's warm-up past its first step) it compiles
+    with them, here. A compile ahead that fails is no failed save: it is logged, and the resume compiles the
+    program as it would have."""
     scoped = (jax.config.jax_compilation_cache_dir, key)
     with _AHEAD_LOCK:
         if scoped in _AHEAD:
@@ -320,6 +322,9 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         _AHEAD[scoped] = None
     began = time.perf_counter()
     try:
+        if options.collected():
+            made()(*args, **kwargs)
+            return
         begun = options.compiling(made(), *args, **kwargs)
     except (Unlowerable, jax.errors.JaxRuntimeError) as refused:
         # A lowering refused (a placement no launch lowers for, XLA's refusal) fails no save: the resume

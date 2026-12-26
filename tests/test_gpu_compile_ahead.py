@@ -133,6 +133,7 @@ import tempfile
 from test_compile_ahead import BATCH, PREVIEW, SEQ_LEN, VOCAB, fine_tune, previewing_fit
 from token_support import token_rows
 
+from dew.checkpoints import Checkpoints, Keep
 from dew.data import Memory
 from dew.training import Inspection, LocalTracker, MeshSpec
 from dew.nn.kernels.generation import compile_only_gpus
@@ -146,9 +147,10 @@ with chosen(attention="xla"):
     # Planned at the loading run's share (argv[5]), which its pool takes of the GPU's memory.
     target = MeshSpec().build(compile_only_gpus(generation, 1, memory, multiprocessors=multiprocessors,
                                                 share=float(sys.argv[5])))
-    # A tracker its previews go to, as the run's.
+    # A tracker its previews go to and a store its saves write to, as the run's.
     trainer = fine_tune(target, split=2, inspection=Inspection(every=2), dtype="bfloat16", samples=PREVIEW,
-                        tracker=LocalTracker(tempfile.mkdtemp()))
+                        tracker=LocalTracker(tempfile.mkdtemp()),
+                        checkpoints=Checkpoints(tempfile.mkdtemp(), keep=Keep(ranked=False)))
     batch = token_rows(VOCAB, BATCH, SEQ_LEN + 1)
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
     compile_ahead(trainer, batch, fit=previewing_fit(validation)).save(path)

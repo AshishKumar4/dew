@@ -2460,11 +2460,11 @@ class Trainer(Generic[Loss, Effects]):
                 # post-transform shapes here too.
                 check_inputs(self, batch)
             read_taken(self, run)
-            # A process whose reader changed a field or a shape would compile
-            # a program whose collectives its peers' never meet.
+            # A process whose reader changed a field or a shape would compile a program whose collectives its
+            # peers' never meet. Its batch was admitted on the host as its prefetch read it (`_prefetched`).
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
-            with region("compile"), run.held():
+            with region("compile"), run.held(), _compiler.host_admitted():
                 step = self._compiled_step(state, batch, trials, run.passes_words)
             planned = None if self._compiled is None else self._compiled.planned
             run.hold_step(signature, (step, self.step_flops), self.executable, planned,
