@@ -83,6 +83,7 @@ def test_an_empty_selection_has_no_output_or_gradient(impl, limits):
 @pytest.mark.parametrize("packed", [True, False])
 def test_a_replicated_document_reads_only_keys_visible_on_its_own_shard(packed):
     from jax.sharding import PartitionSpec as P
+    from sharded import placed_on
 
     from dew.nn.attention_masks import KeyBits
 
@@ -100,8 +101,10 @@ def test_a_replicated_document_reads_only_keys_visible_on_its_own_shard(packed):
     lengths = jnp.array([64, 32], jnp.int32)
     words = jnp.broadcast_to(jnp.where(jnp.arange(4)[None, :] * 32 < lengths[:, None], -1, 0)
                              [:, :, None], (2, 4, 128))
-    read = jax.shard_map(attend, mesh=mesh, in_specs=(P("data"), P(), P("data")), out_specs=P("data"))
-    found = jax.jit(read)(x, ids, words if packed else lengths)
+    specs = P("data"), P(), P("data")
+    read = jax.shard_map(attend, mesh=mesh, in_specs=specs, out_specs=P("data"))
+    with jax.set_mesh(mesh):
+        found = jax.jit(read)(*placed_on((x, ids, words if packed else lengths), specs, mesh))
     expected = x.at[1, 32:].set(0)
     np.testing.assert_array_equal(found, expected)
 
