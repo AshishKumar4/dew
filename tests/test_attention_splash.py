@@ -217,12 +217,9 @@ def test_splash_reads_device_visibility_as_operands():
     columns = (at % 64 == jnp.array([2, 5, 8, 9])[:, None])[None, :, None]
     grouped = jnp.ones((2, 128, 4, 64)), q, values.at[:, :, 1].multiply(2), *bounds, columns
 
-    def compare(actual, expected):
-        for found, wanted in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-            np.testing.assert_array_equal(found, wanted)
-
     for operands in ((q, q, values, *bounds, (at % 3 != 1)[None, None, :, None]), grouped):
-        compare(jax.jit(step)(*operands), step(*operands, implementation="reference"))
+        jax.tree.map(np.testing.assert_array_equal, jax.jit(step)(*operands),
+                     step(*operands, implementation="reference"))
 
     # Query slots force a dynamic mask. Exercise the bounded walk where a
     # complete mask would exceed device memory.
@@ -230,7 +227,8 @@ def test_splash_reads_device_visibility_as_operands():
     with generation.assumed(generation.gpu_target("v5e").replace(memory=64 << 10)):
         walk = jax.jit(lambda *args: step(*args, implementation="auto", query_slots=slots))
         actual = walk(*grouped)
-    compare(actual, step(*grouped, implementation="reference", query_slots=slots))
+    jax.tree.map(np.testing.assert_array_equal, actual, step(*grouped, implementation="reference",
+                                                             query_slots=slots))
 
     # A per-row key vector must not grow into a score matrix, in either direction.
     length = 4096

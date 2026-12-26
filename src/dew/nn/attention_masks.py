@@ -453,20 +453,16 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if valid is not None:
         valid = jnp.broadcast_to(jnp.asarray(valid, bool), (batch, *jnp.shape(valid)[1:-1], keys))
         query_ids, key_ids = valid_ids(query_ids, key_ids, valid, batch, queries)
-    # A single column vector clips the bits directly. Head-specific columns stay in the
-    # key ids so even a packed selection needs only one shared set of words.
-    per_head = valid is not None and valid.ndim == 3
     bits = None
     if packed:
-        # The words Rime's walks read of the call's keys (`key_words`): a selection's words past them, none
-        # set, left (`worded`, none where it wrote as many).
+        # One vector clips the words directly. Head-specific columns stay in the key
+        # ids beside a single shared set of words, even where the words hold the documents.
+        per_head = valid is not None and valid.ndim == 3
         words = worded(runs.words, key_words(keys))
         held = runs.bounded and lengths is None and starts is None
         bits = words if held else clipped_bits(words, start, end, None if per_head else valid)
-    if packed and not per_head and (runs.documented or segment_ids is None):
-        # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
-        # ids beside them, a padding query's interval already empty.
-        query_ids = key_ids = None
+        if not per_head and (runs.documented or segment_ids is None):
+            query_ids = key_ids = None
     # The call's lengths as given where they alone bound its keys, each at most `keys` (`KeySpans.lengths`).
     alone = (lengths is not None and not causal and not other and sliding_window is None
              and positions is None and block_groups is None and image_groups is None)

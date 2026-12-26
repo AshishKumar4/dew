@@ -46,9 +46,9 @@ def tpu_attention(query, key, value, bias, mask, causal, sliding_window, *,
             "bias, a query's own sinks, a mask splash cannot describe or a length that is not a multiple of "
             f"{SPLASH_LANES}. Use dew.kernels.use(attention='xla').")
 
-    def local(query, key, value, bias=None, mask=None, sinks=None, segment_ids=None, key_ids=None):
-        if key_ids is not None:
-            segment_ids = CrossDocuments(segment_ids, key_ids)
+    def local(query, key, value, bias=None, mask=None, sinks=None, **ids):
+        segment_ids = (CrossDocuments(ids["segment_ids"], ids["key_ids"])
+                       if "key_ids" in ids else ids.get("segment_ids"))
         if descriptor is None:
             return pallas_flash_attention(query, key, value, bias, mask, causal,
                                           sliding_window, segment_ids, sinks)
