@@ -3,7 +3,6 @@ afresh at the next, what the run keeps the program lowered then; a program of no
 compiles as jit does."""
 
 
-import collections
 import contextlib
 import contextvars
 import dataclasses
@@ -20,9 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
-from lane_environment import DETERMINISTIC_OPS
 from generation_support import lowers
 from jax.experimental import pallas as pl
 from jax.experimental.layout import Format, Layout
@@ -30,12 +27,11 @@ from jax.experimental.pallas import triton as pltriton
 from jax.sharding import NamedSharding, PartitionSpec
 from kernel_compile import _device
 from model_support import attending
-from process_support import fresh, keeping_picks
 
 from dew import _devices
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.generation import compile_only_gpus, routes
+from dew.nn.kernels.generation import routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
 from dew.nn.numerics import Numerics
@@ -69,85 +65,6 @@ compiles (rows 8246, 8247, 8252, 8259, 8260, 8302)."""
 def fresh_compilation_nonce() -> float:
     """A value no earlier run's step was compiled with (`Experts.nonce`)."""
     return float(time.time_ns() % 10**9) / 10**12
-
-
-def recurrent_ahead(kind: str) -> dict:
-    """Qwen3.5-4B's gated delta net layer on the recurrence template compiled ahead in a fresh process
-    (`RECURRENT_AHEAD`) for the compile-only GPU `kind` names: each program it lowered, each Mosaic GPU kernel
-    lowered afresh, the device kind, and whether each certification read its stored verdict."""
-    import hashlib
-
-    from jax._src.pallas.mosaic_gpu import lowering as pallas_lowering
-    from test_certified_capture import lowering_events
-    from token_support import token_rows
-
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.kernels.generation import chosen
-    from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
-    from dew.training import MeshSpec, Trainer
-    from dew.training.ahead import compile_ahead
-
-    modules = []
-    # The unpipelined entry recurses to install the provider's lowering inputs.
-    # Count the actual module builder once per execution, including repeated builds of the same body.
-    afresh = pallas_lowering.lower_jaxpr_to_module
-
-    def lowered_afresh(*args, **kwargs):
-        lowered = afresh(*args, **kwargs)
-        modules.append(hashlib.sha256(str(lowered.module).encode()).hexdigest())
-        return lowered
-
-    pallas_lowering.lower_jaxpr_to_module = lowered_afresh
-    # Qwen3.5-4B's linear attention: 16 key heads and 32 value heads, each 128 wide, over a row of 4,096
-    # tokens (a row of 12,288 certifies the same launches and steps the same config down).
-    model = CausalTransformer(vocab_size=64, emb_features=512, num_layers=1, num_heads=4, head_dim=128,
-                              mlp_features=512, max_seq_len=4096, dtype="bfloat16",
-                              mixer=GatedDeltaNetMixer())
-    devices = compile_only_gpus(kind, 1, 80 * 2**30)
-    trainer = Trainer(LMObjective(model, 4096), optax.adam(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec().build(devices))
-    # Its dense products, norms, SwiGLU and loss on XLA: the launches it certifies are its recurrence's, on
-    # the recurrence template (Mosaic GPU's kernels, which it lowers and certifies; Rime's launches take the
-    # rule where no call names a kernel).
-    with (chosen(grouped_matmul="xla", rms_norm="xla", swiglu="xla", linear_ce="xla",
-                 gated_delta_rule="mosaic_gpu"),
-          lowering_events() as (events, reused, _)):
-        compile_ahead(trainer, token_rows(64, 1, 4097))
-    return {"events": events, "modules": modules, "reused": reused, "kind": devices[0].device_kind,
-            "stored": [certification.stored for certification in report.certifications()]}
-
-
-RECURRENT_AHEAD = """
-import json, sys
-from test_kernel_spills import recurrent_ahead
-print(json.dumps(recurrent_ahead(sys.argv[1])))
-"""
-"""`recurrent_ahead` in a process of its own, for the compile-only GPU argv[1] names."""
-
-
-@COMPILE_ONLY
-@lowers("sm90")
-def test_a_recurrent_step_is_lowered_once_cold_and_once_warm(tmp_path):
-    """Cold, the step is lowered once and each launch's configs certified once; warm, over the same cache
-    (a GH200's process), the stored verdicts are read and nothing certified (rows 6717, 7308, 7322)."""
-    cache = tmp_path / "cache"
-    flags = f"{keeping_picks()} {DETERMINISTIC_OPS}"
-    warm_on = "NVIDIA GH200 480GB"
-    runs = [fresh(RECURRENT_AHEAD, kind, cache_dir=cache, flags=flags) for kind in ("sm90", warm_on)]
-    cold, warm = (run["events"] for run in runs)
-    modules = runs[0]["modules"]
-    assert modules and len(set(modules)) == len(modules), collections.Counter(modules).most_common(3)
-    assert [run.count("jit(step)") for run in (cold, warm)] == [1, 1], (cold, warm)
-    assert "jit(step)" in runs[0]["reused"], runs[0]["reused"]
-    certified = [name for name in cold if name.startswith("jit(certified_")]
-    assert certified and len(set(certified)) == len(certified), certified
-    assert not [name for name in warm if name.startswith("jit(certified_")], warm
-    # Certification's verdicts are the compile target's (`report.verdict_target`): the warm start reads each
-    # the cold one compiled, another kind of sm90 (a compile-only GH200) the H100's (rows 6717, 7322: a
-    # GH200's run read none of a compile-only H100's verdicts and certified each launch again).
-    assert runs[0]["kind"] != runs[1]["kind"] == warm_on, [run["kind"] for run in runs]
-    assert runs[0]["stored"] and not any(runs[0]["stored"]), runs[0]["stored"]
-    assert runs[1]["stored"] and all(runs[1]["stored"]), runs[1]["stored"]
 
 
 @ALIKE_ON_EVERY_BACKEND

@@ -199,11 +199,10 @@ def _dew_chunk_rule(original: Callable) -> Callable:
         # delta net): the projections' where the kernel takes them (`kernel_routed`, a bf16 source on a
         # GPU), float32 for the portable arithmetic (row 13280).
         narrow = given[0].dtype
-        declared = {"write_bound": 1.0 if use_qk_l2norm_in_kernel else None,
-                    "unit_queries": use_qk_l2norm_in_kernel}
+        bound = 1.0 if use_qk_l2norm_in_kernel else None
         rounded_q, rounded_k, rounded_v = (x.astype(narrow) for x in (q, k, v))
-        if narrow != jnp.float32 and q.shape[1] > 1 and kernel_routed(
-                rounded_q, rounded_k, rounded_v, decay, write, **declared):
+        if narrow != jnp.float32 and q.shape[1] > 1 and kernel_routed(rounded_q, rounded_k, rounded_v, decay,
+                                                                      write):
             q, k, v = rounded_q, rounded_k, rounded_v
         state = None if initial_state is None else jax_view(initial_state).astype(jnp.float32)
         # Attested causal over the queries' positions (`sequence_causality.CAUSAL_ATTENTION`): each token's
@@ -211,7 +210,7 @@ def _dew_chunk_rule(original: Callable) -> Callable:
         # entering memory, the final memory every token.
         # A program of its own named for the rule (`DELTA_RULE`), which the step's program holds as a call.
         def delta_rule(q, k, v, decay, write, state):
-            return chunk_gated_delta_rule(q, k, v, decay, write, state, chunk_size, **declared)
+            return chunk_gated_delta_rule(q, k, v, decay, write, state, chunk_size, write_bound=bound)
 
         out, final = attested(delta_rule, CAUSAL_ATTENTION, inputs=5, outputs=1)(q, k, v, decay, write, state)
         return (torch_view(out.astype(jax_view(query).dtype)),

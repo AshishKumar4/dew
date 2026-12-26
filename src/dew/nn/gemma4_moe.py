@@ -20,6 +20,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.activations import GatedActivation
 from dew.nn.dense import Dense
 from dew.nn.flops import projection_flops
+from dew.nn.kernels.router import renormalized_softmax
 from dew.nn.moe import (
     ROUTER_COLLECTION,
     ROUTER_INDICES,
@@ -27,7 +28,6 @@ from dew.nn.moe import (
     ExpertMLP,
     chosen_experts,
     fixed_router,
-    renormalized_softmax,
     weighs_one,
 )
 from dew.nn.norms import RMSNorm

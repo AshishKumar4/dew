@@ -1,5 +1,4 @@
-"""The short conv's Rime route (dew.nn.kernels.short_conv) against `causal_conv1d`'s XLA arithmetic, and the
-channel walks (`templates.recurrence.walks`: the diagonal scan's, RWKV4's).
+"""The short conv's Rime route (dew.nn.kernels.short_conv) against `causal_conv1d`'s XLA arithmetic.
 
 Host tests run the route's composites at small shapes, where they lower to their decompositions (the
 meaning Rime's kernels are held to in Rime's own gates), and hold the pieces they write and each gradient to
@@ -255,40 +254,6 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
         assert piece.dtype == jnp.dtype(out)
         assert_rounds_where_the_reference_does(piece, reference, value, f"piece {number}")
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
-
-
-def test_rwkv4s_channel_walk_spans_are_as_long_as_their_checkpoints_fit():
-    """RWKV4's channel walk over a row of 8,192 tokens and 4,096 channels on an H100 walks the spans its
-    waves finish soonest at among those whose checkpoints its backward keeps a turn fit each resident
-    program's share of a multiprocessor's shared memory (`walks.walk`), past the 128 tokens that once capped
-    them; its training step, its template named and compiled for an H100 (compile-only), holds that memory
-    and spills nothing (`mosaic_failures`)."""
-    from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
-
-    from dew.nn.kernels.rwkv4 import wkv4
-    from dew.nn.kernels.templates import bundles
-    from dew.nn.kernels.templates.recurrence import wkv4 as wkv4_walk
-
-    rows, length, channels = 1, 8192, 4096
-    bf16, f32, S = jnp.bfloat16, jnp.float32, jax.ShapeDtypeStruct
-    with generation.assumed("sm90"):
-        shape = wkv4_walk.walk(rows, length, channels, bundles.of("sm90", f32), interpret=False)
-    assert shape.span > 128, shape
-
-    def call():
-        tokens = S((rows, length, channels), bf16)
-        operands = (S((channels,), f32), S((channels,), f32), tokens, tokens)
-
-        def trained(*given):
-            with generation.chosen(wkv4="mosaic_gpu"):
-                out, pull = jax.vjp(lambda *given: wkv4(*given)[0], *given)
-                return pull(out)
-
-        return trained, operands
-
-    found = compile_mosaic_kernels([KernelCase(f"rwkv4's walk over {length} tokens", call)], "sm90")
-    assert not mosaic_failures(found), mosaic_failures(found)
 
 
 FORKED_GRADIENT_SEEDS = {"permuted": 16, "one token each": 32, "tree": 32}

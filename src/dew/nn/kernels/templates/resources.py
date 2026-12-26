@@ -189,8 +189,7 @@ def live_registers(family: "Family", carried, *phases, addressed=()) -> int:
 
 
 class Stored(Protocol):
-    """A launch's operand as it holds it (a recurrence `mainloop.Operand`'s): the dtype it stores and the
-    16-bit parts an fp32 value takes."""
+    """A launch's operand as it holds it: the dtype it stores and the 16-bit parts an fp32 value takes."""
 
     @property
     def stored(self) -> jnp.dtype: ...

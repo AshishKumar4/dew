@@ -1878,11 +1878,7 @@ def _expanded(equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None]
     """The program an equation runs as it lowers, where it is one of JAX's primitives' own, its constants,
     and the equation's operands it takes, in order (None: each): a call's (`programs.called`); a high-level
     operation's expansion as JAX lowers it (`programs.high_expansion`), its literal operands its own values,
-    the others taken; the construct's own operation's value (the algebra's law, `scaled.primitive`, as a
-    kernel's lowering runs it). None for any other."""
-    # The law's module read here: `dew.algebra` reads this module's counts as it is imported (`cost`).
-    from dew.algebra import scaled
-
+    the others taken. None for any other."""
     if (inner := programs.called(equation)) is not None:
         return inner, (), None
     if (expansion := programs.high_expansion(equation)) is not None:
@@ -1890,10 +1886,7 @@ def _expanded(equation) -> tuple[jax_core.Jaxpr, Sequence, Sequence[int] | None]
         literals = [at for at, operand in enumerate(operands) if isinstance(operand, jax_core.Literal)]
         taken = [at for at in range(len(operands)) if at not in literals] if literals else None
         return expansion, expansion.consts, taken
-    if (made := scaled.MADE.get(equation.primitive)) is None:
-        return None
-    traced = jax.make_jaxpr(functools.partial(made[0], **equation.params))(*(v.aval for v in equation.invars))
-    return traced.jaxpr, traced.consts, None
+    return None
 
 
 def _platform_branch(platforms) -> int:

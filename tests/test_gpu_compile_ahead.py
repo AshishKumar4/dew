@@ -58,7 +58,7 @@ UNTUNED = 3
 BUILD = f"""
 import sys
 
-from dew.nn.kernels.templates import compiling, report
+from dew.nn.kernels.templates import compiling
 from dew.training.ahead import compile_programs
 from ahead_programs import programs
 

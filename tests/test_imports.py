@@ -171,7 +171,7 @@ import json, sys
 import {module}
 from jax.extend.core import Primitive
 from jax._src.pallas.triton import lowering
-# Each primitive a Dew module holds, by itself or in a table of them (`dew.algebra.scaled.MADE`).
+# Include primitives registered through a table as well as module globals.
 owned = {{id(value): f"{{loaded}}.{{value.name}}" for loaded, held in list(sys.modules.items())
           if loaded.startswith("dew") for each in list(vars(held).values())
           for value in (each.values() if isinstance(each, dict) else (each,))

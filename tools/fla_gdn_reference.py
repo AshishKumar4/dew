@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fixture tests hold the recurrence template's gated delta rule to: fla-core's own
+"""The fixture tests hold Dew's gated delta rule to: fla-core's own
 `chunk_gated_delta_rule`, `chunk_kda`, `chunk_rwkv6` and `chunk_simple_gla` (its Triton kernels) on a CUDA
 GPU, forward and every gradient, at each site tests/fla_sites.py names, over the tests' own seeded draws.
 

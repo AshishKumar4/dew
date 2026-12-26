@@ -18,7 +18,6 @@ from jax.core import ShapedArray
 from model_support import attending, decode_through
 from reference_error import (
     assert_as_exact,
-    assert_fp32_reduction_bound,
     declared_seeds,
     indexed_recording,
     recorded_weighing,
@@ -151,145 +150,6 @@ def test_the_layers_gradient_on_a_tpu_is_as_exact_as_its_portable_math():
     assert_as_exact(jax.jit(with_gradients(run)), jax.jit(with_gradients(portable)), draw,
                     "the Mamba-2 mixer's gradient on a TPU", seeds=64,
                     truth_fn=jax.jit(with_gradients(portable)))
-
-
-def _read_totals(function, *args) -> list[bool]:
-    """Whether the program of `function(*args)` reads each output launch's emitted totals (its second output):
-    an equation reads it, followed out of each call that returns it (`programs.bodies` whose results are the
-    call's), so a wrapper returning it unread counts as no read."""
-    from jax.extend import core
-    from kernel_outputs import LAUNCHES
-
-    from dew.nn import programs
-
-    read: list[bool] = []
-
-    def unread(jaxpr) -> set[int]:
-        # The positions of `jaxpr`'s results that carry totals no equation of it reads.
-        carried = set()
-        for equation in jaxpr.eqns:
-            named = str(equation.params.get("name_and_src_info", equation.params.get("name", "")))
-            if equation.primitive in LAUNCHES and "output" in named and len(equation.outvars) == 2:
-                carried.add(equation.outvars[1])
-            for body in programs.bodies(equation):
-                inner = body.jaxpr if isinstance(body, core.ClosedJaxpr) else body
-                if len(inner.outvars) == len(equation.outvars):
-                    carried |= {equation.outvars[index] for index in unread(inner)}
-        reads = {v for e in jaxpr.eqns for v in e.invars if isinstance(v, core.Var)}
-        read.extend(True for v in carried if v in reads)
-        return {index for index, v in enumerate(jaxpr.outvars) if v in carried and v not in reads}
-
-    read.extend(False for _ in unread(jax.make_jaxpr(function)(*args).jaxpr))
-    return read
-
-
-@pytest.mark.parametrize(("order", "forms"), [("gate_first", "fast"), ("norm_first", "fast"),
-                                             ("gate_first", "accurate")])
-def test_a_grouped_norms_statistics_come_from_its_scans_output_launch(order, forms):
-    """A bf16 Mamba-2 mixer whose gated norm spans groups of two heads (Nemotron-H's `norm_groups`), in each
-    order of gate and norm, its scan on the recurrence template, interpreted, over 300 tokens (the last chunk
-    ragged) and heads 256 wide (four value blocks of 64),
-    no derivative taken: its output launch emits each head's sums of squares of its rows (`Normed.emits`: a
-    second output, fp32 `[heads, rows]`), the gate-after norm's each the sum of its row's squared stored
-    values, which the mixer's program reads to finish its norm, the mixer's output on par (check 1) with the
-    same mixer's norm after the portable math's scan, the float64 mixer the truth (row 15329: the layer ran
-    its norm after the scan, the launch emitting nothing). Under the accurate forms its skip is added after
-    the launch, so the norm follows it there, the launch emitting nothing, on par alike (the epilogue asked
-    before the skip failed the template's planning)."""
-    from kernel_outputs import launched_outputs
-
-    from dew.nn.kernels import generation
-    from dew.nn.mixers.mamba2 import Mamba2
-    from dew.nn.numerics import Numerics
-
-    tokens, heads, width = 300, 4, 256
-
-    def layer(dtype):
-        return Mamba2(emb_features=32, num_heads=heads, head_dim=width, state_size=64, n_groups=2,
-                      conv_kernel=4, norm_groups=2, norm_order=order, dtype=dtype)
-
-    initialized = jax.jit(layer(jnp.float32).init)
-
-    def draw(seed):
-        hidden = np.random.default_rng(np.random.SeedSequence([seed, 15329])).standard_normal((1, tokens, 32))
-        hidden = jnp.asarray(hidden, jnp.float32)
-        return initialized(jax.random.key(seed), hidden), hidden
-
-    def on(kernel, compute):
-        def run(variables, hidden):
-            with generation.chosen(ssd=kernel), generation.run_precision(Numerics(forms=forms)):
-                return layer(compute).apply(variables, hidden.astype(compute)).astype(hidden.dtype)
-        return run
-
-    assert_as_exact(jax.jit(on("mosaic_gpu", jnp.bfloat16)), jax.jit(on("xla", jnp.bfloat16)), draw,
-                    f"a grouped norm ({order}) finished from its scan's output launch", seeds=16,
-                    truth_fn=jax.jit(on("xla", jnp.float64)))
-    fused = on("mosaic_gpu", jnp.bfloat16)
-    if forms == "accurate":
-        assert _read_totals(fused, *draw(0)) == []
-        return
-    assert _read_totals(fused, *draw(0)) == [True]
-    ((stored, totals),) = [outputs for name, outputs in launched_outputs(fused, *draw(0))
-                           if "output" in name and len(outputs) == 2]
-    # Its rows as the launch lays them, the stored output's: whole chunks of a Hopper role's 64-row blocks,
-    # padding past the last token, the tokens' positive and the padding's none.
-    rows = stored.shape[0]
-    assert totals.shape == (heads, rows) and rows % 64 == 0, (totals.shape, stored.shape)
-    assert totals.dtype == np.float32 and np.all(totals >= 0), totals
-    assert np.all((totals > 0).sum(axis=1) == tokens), (totals > 0).sum(axis=1)
-    if order == "norm_first":
-        # Each head's rows' fp32 sum of its stored values' squares (each exact in fp32), the gate read after
-        # the norm: within an fp32 reduction's bound of their float64 sum.
-        squares = np.square(stored.astype(np.float64)).reshape(stored.shape[0], heads, -1).sum(axis=-1).T
-        assert_fp32_reduction_bound(totals, squares, squares, terms=width)
-
-
-def test_a_grouped_norm_after_the_skip_reads_the_scans_output_as_the_portable_math_rounds_it():
-    """Mamba-2's chunked scan (`_chunked`) with a two-head grouped norm, gate after and weight rounded, under
-    the accurate forms: its keys and queries zero, so the output is its skip `D x` alone, exact in either
-    route; the template, its skip added after its launch, the norm after it, bit for bit the portable math's
-    (the norm read the fp32 landing, 0.734375 where the layer's rounding gives 0.73046875)."""
-    from dew.nn import norms
-    from dew.nn.kernels import generation
-    from dew.nn.mixers.mamba2 import _chunked
-    from dew.nn.numerics import Numerics
-
-    tokens, heads, width, state = 64, 2, 64, 64
-    x = jnp.ones((1, tokens, heads, width), jnp.bfloat16)
-    keys = jnp.zeros((1, tokens, 1, state), jnp.bfloat16)
-    dt, A, D = jnp.full((1, tokens, heads), 0.5), -jnp.ones(heads), jnp.ones(heads)
-    norm = norms.OutputNorm(0.0, 'silu', read_in='bfloat16', gate_first=False, rounded=True, heads=heads)
-    gate, weight = jnp.ones((1, tokens, heads, width), jnp.bfloat16), jnp.full((heads, width), 1.003)
-
-    def scanned(kernel):
-        with generation.chosen(ssd=kernel), generation.run_precision(Numerics(forms="accurate")):
-            out, _ = _chunked(x, dt, A, keys, keys, D, dtype=jnp.bfloat16, normed=norm, gate=gate,
-                              weight=weight)
-        return np.asarray(out.astype(jnp.float32))
-
-    np.testing.assert_array_equal(scanned("mosaic_gpu"), scanned("xla"))
-
-
-def test_a_grouped_norms_layer_trains_on_the_template_under_the_accurate_forms():
-    """A bf16 Mamba-2 mixer of two-head norm groups, its scan forced onto the recurrence template,
-    interpreted, under the accurate forms: its gradient taken, the template's narrow output read by its norm,
-    finite (a grouped norm widened the scan the norm differentiates, which the template's accurate backward
-    refuses, its forward asking the epilogue before its skip)."""
-    from dew.nn.kernels import generation
-    from dew.nn.mixers.mamba2 import Mamba2
-    from dew.nn.numerics import Numerics
-
-    layer = Mamba2(emb_features=32, num_heads=4, head_dim=64, state_size=64, n_groups=2, conv_kernel=4,
-                   norm_groups=2, dtype=jnp.bfloat16)
-    hidden = jnp.asarray(np.random.default_rng(1631).standard_normal((1, 64, 32)), jnp.bfloat16)
-    variables = layer.init(jax.random.key(0), hidden)
-
-    def loss(variables):
-        with generation.chosen(ssd="mosaic_gpu"), generation.run_precision(Numerics(forms="accurate")):
-            return jnp.sum(layer.apply(variables, hidden).astype(jnp.float32))
-
-    gradient = jax.jit(jax.grad(loss))(variables)
-    assert all(np.all(np.isfinite(leaf)) for leaf in jax.tree.leaves(gradient))
 
 
 def test_a_watched_grouped_norm_runs_as_its_modules_call():
@@ -458,8 +318,6 @@ def test_documents_that_continue_another_read_its_state_and_history_as_their_own
                              rows=FORKED_GRADIENT_ROWS.get(layout, FORKED_ROWS))
 
 
-
-
 @pytest.mark.mesh
 def test_a_layer_trains_with_its_rows_split_over_an_explicit_axis():
     """A Mamba-2 mixer of four 64-wide heads in two groups, its rows split over an Explicit data axis of two
@@ -506,6 +364,7 @@ def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
     step left its output in fp32 where the unfused one rounded it to the compute dtype), read off the token's
     typed program."""
     import delta_decode_matrix
+    from generation_support import interprets
     from jax.extend.core import primitives
 
     from dew.nn import programs
@@ -519,7 +378,9 @@ def test_a_16_bit_layers_decode_token_is_in_its_compute_dtype(kernel):
     def token(variables, cache, token):
         return module.apply({**variables, "cache": cache}, token, MixerCall(decode=True), mutable=["cache"])
 
-    with generation.chosen(delta_decode=kernel, **delta_decode_matrix.REFERENCES):
+    # Off a GPU an H100 assumed: the fused step is Rime's launch, which lowers to its meaning there.
+    with (generation.assumed("sm90" if interprets() else None),
+          generation.chosen(delta_decode=kernel, **delta_decode_matrix.REFERENCES)):
         traced, (_, after) = jax.make_jaxpr(token, return_shape=True)(variables, cache, tokens[:, :1])
     scanned = [aval.dtype for equation in programs.equations(traced.jaxpr)
                if equation.primitive is primitives.name_p and equation.params["name"] == Residual.SCAN

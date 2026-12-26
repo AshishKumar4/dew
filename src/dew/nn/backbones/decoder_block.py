@@ -67,9 +67,10 @@ from ..inputs import (
     Reference,
     routing_blocks,
 )
+from ..kernels.router import WEIGHT_SUM_EPSILON
 from ..kv_cache import CacheSpec, cache_of
 from ..mlp import GatedMLP
-from ..moe import GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP
+from ..moe import GROUPED_MATMULS, SparseMLP
 from ..ngpt import NGPT, stepped
 from ..norms import (
     DecoderNorm,
@@ -308,7 +309,7 @@ class Mixture:
     `bias_in_weights` gates on the balancing bias as LLaDA-MoE does, and
     `routing_block` with `block_experts` is LLaDA2.2's block routing.
     `weight_sum_epsilon` is the term a renormalization of non-softmax weights
-    adds to their sum (`moe.WEIGHT_SUM_EPSILON`, DeepSeek's; LFM2-MoE's 1e-6),
+    adds to their sum (`kernels.router.WEIGHT_SUM_EPSILON`, DeepSeek's; LFM2-MoE's 1e-6),
     and `weight_sum_min` the least it divides by (ERNIE 4.5's `moe_norm_min`,
     `Router.weight_sum_min`). `router_softcap` caps the gate logits (Laguna's,
     `Router.logit_softcap`), and `excluded_group_score` is what an expert outside

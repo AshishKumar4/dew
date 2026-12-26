@@ -787,7 +787,7 @@ class KernelOp(tokamax.Op):
         """What the kernel named `kernel` reads of `config` as it is emitted, its identity's part beside its
         launch's (`launch_names.named`): the whole config unless the op states a part each kernel reads alone,
         so a change to one kernel's part leaves every other kernel's module unchanged. A stated part omitting
-        what its kernel reads serves a stale kernel; the gate's property holds it (test_recurrence_mosaic)."""
+        what its kernel reads serves a stale kernel."""
         del kernel
         return config
 

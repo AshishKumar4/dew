@@ -1019,8 +1019,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del landed
         # A store awaits its own tile's copy in flight before writing it (`stored`), wherever a wait traced:
         # at `pending` 0 every copy in flight out of the program scopes' tiles awaited (a walk's after its
-        # last step, `mainloop.sequence_walk`), past it none, each running on under the work until its tile
-        # is written again.
+        # last step), past it none, each running on under the work until its tile is written again.
         if pending == 0:
             for landings in _LANDINGS.get():
                 landings.settle()

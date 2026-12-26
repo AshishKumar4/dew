@@ -2,14 +2,14 @@
 with the portable step's.
 
 Its cells run generation.CHOICES' `delta_decode` (`linear.DELTA_DECODE`): a layer's tokens decoded in turn
-after a prefill, through the layer, as a server decodes them, on the kernel the cell names: the fused step
-('fused', which takes the layer's conv and gates, and its gated norm where it norms a head) or the step alone
-('step'), its recurrent state held in fp32 or bf16 where the layer holds it so. The layers: a gated delta
-net, Kimi delta attention and Mamba-2, each at a model's widths. Each token's output, and the conv history
-and recurrent state it leaves, are held to the portable step's ('xla', check 1), the layer in float64 the
-truth. The other choices a decode token reaches run at their references in both arms (`REFERENCES`,
-named), so a cell measures its kernel alone. What a kernel serves is the decode selector's, as the layer
-asks it.
+after a prefill, through the layer, as a server decodes them, on the kernel the cell names: Rime's fused
+step ('fused', its staged call taking the layer's conv and gates, and its gated norm where it norms a head)
+or Rime's step alone ('rime'), its recurrent state held in fp32 or bf16 where the layer holds it so. The
+layers: a gated delta net, Kimi delta attention and Mamba-2, each at a model's widths. Each token's output,
+and the conv history and recurrent state it leaves, are held to the portable step's ('xla', check 1), the
+layer in float64 the truth. The other choices a decode token reaches run at their references in both arms
+(`REFERENCES`, named), so a cell measures its kernel alone. What a kernel serves is the decode selector's, as
+the layer asks it.
 """
 
 import dataclasses
@@ -28,7 +28,7 @@ from dew.nn.inputs import MixerCall
 from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.linear import DELTA_DECODE, decode_kernel
+from dew.nn.linear import DELTA_DECODE
 from dew.nn.mixers.mamba2 import Mamba2
 
 CHOICES = frozenset({DELTA_DECODE.choice})
@@ -37,7 +37,7 @@ CHOICES = frozenset({DELTA_DECODE.choice})
 KERNELS = {DELTA_DECODE.choice: frozenset(kernel.name for kernel in DELTA_DECODE.kernels
                                           if not kernel.generic)}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: the fused step and the step."""
+one each is held to: the fused step and the step, both Rime's."""
 
 REFERENCES = {"grouped_matmul": "xla", "rms_norm": "xla", "short_conv": "xla", "delta_gates": "apart"}
 """The other choices a layer's decode token reaches, each at its generic kernel: its projections, its
@@ -137,18 +137,20 @@ def _decoded(module, kernel: str, state: str, found: list | None = None):
 @functools.cache
 def _taken(case: tuple[tuple[str, str], ...]) -> bool:
     """Whether the decode selector gives `case`'s tokens its kernel under its generation, named as the cell
-    names it, as the layer asks it (`linear.decode_kernel`), where the layer holds the case's state."""
+    names it, as the layer asks it: the layer's tokens traced (`jax.eval_shape`, over its draw's shapes) and
+    the route they take read, where the layer holds the case's state."""
     named = dict(case)
     layer = LAYERS[named["layer"]]
     if named["state"] == "bfloat16" and not layer.holds_bf16:
         return False
-    state = jax.ShapeDtypeStruct(layer.shape, jnp.dtype(named["state"]))
-    with generation.assumed(named["generation"]), generation.chosen(delta_decode=named["kernel"]):
+    found: list = []
+    drawn = jax.eval_shape(functools.partial(layer.drawn, 0, jnp.dtype(named["state"])))
+    with generation.assumed(named["generation"]):
         try:
-            kernel = decode_kernel(state, groups=layer.groups, fuses=True, normed=layer.normed)
-            return kernel == named["kernel"]
+            jax.eval_shape(_decoded(layer.make(), named["kernel"], layer.state, found), *drawn)
         except KernelRefused:
             return False
+    return (DELTA_DECODE.choice, named["kernel"]) in _choices(found)
 
 
 def _choices(found) -> set[tuple[str, str]]:
@@ -163,11 +165,11 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'gated delta net', 'fused', 'float32'),
-    ('sm80', 'gated delta net', 'step', 'bfloat16'),
-    ('sm90', 'kimi delta attention', 'step', 'float32'),
+    ('sm80', 'gated delta net', 'rime', 'bfloat16'),
+    ('sm90', 'kimi delta attention', 'rime', 'float32'),
     ('sm80', 'mamba2', 'fused', 'float32'),
     ('sm90', 'gated delta net', 'fused', 'bfloat16'),
-    ('sm90', 'mamba2', 'step', 'float32'),
+    ('sm90', 'mamba2', 'rime', 'float32'),
     ('sm80', 'kimi delta attention', 'fused', 'float32'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selector serves
@@ -192,27 +194,32 @@ def initialized(name: str, **fields) -> Layer:
 
 
 def on_par(case: tuple[str, ...], layer: Layer | None = None) -> None:
-    """A layer's `DECODED` decode tokens of `case` on its kernel (interpreted off a GPU), on par with the
-    portable step's (check 1, the layer in float64 the truth: a bf16 layer on widened arguments fixes its
-    projections and norm in bf16 and casts its state back, so only the stored state's rounding is the
-    contract's); the routes its tokens took, each choice and kernel, its family's (`CHOICES`) at the case's
-    kernel and every other choice's at its reference (`REFERENCES`). `layer` the case's own where None, else
-    another configuration of it (`initialized`)."""
+    """A layer's `DECODED` decode tokens of `case` on its kernel (off a GPU, at the case's GPU assumed), on
+    par with the portable step's (check 1, the layer in float64 the truth: a bf16 layer on widened arguments
+    fixes its projections and norm in bf16 and casts its state back, so only the stored state's rounding is
+    the contract's); the routes its tokens took, each choice and kernel, its family's (`CHOICES`) at the
+    case's kernel and every other choice's at its reference (`REFERENCES`). `layer` the case's own where None,
+    else another configuration of it (`initialized`)."""
+    from generation_support import interprets
+
     named = dict(zip(AXES["delta_decode"], case, strict=True))
     layer = LAYERS[named["layer"]] if layer is None else layer
     held = jnp.dtype(named["state"])
     module = layer.make()
     draw = functools.partial(layer.drawn, held=held)
-    # Its routes read from one draw's tokens: a check-1 site's judge pools its map tasks' records, running
-    # none.
-    found = []
-    _decoded(module, named["kernel"], layer.state, found)(*draw(0))
-    taken = _choices(found)
-    assert all(choice in CHOICES or REFERENCES.get(choice) == kernel for choice, kernel in taken), taken
-    assert (DELTA_DECODE.choice, named["kernel"]) in taken
-    assert_as_exact(_decoded(module, named["kernel"], layer.state), _decoded(module, "xla", layer.state),
-                    draw, "-".join(case), seeds=FEWEST_SEEDS,
-                    truth_fn=_decoded(module.clone(dtype=jnp.float64), "xla", layer.state))
+    # Off a GPU the case's GPU assumed: Rime's launches (the fused step's, the staged one's) lower to their
+    # composites' meaning there, not an interpreter's.
+    with generation.assumed(named["generation"] if interprets() else None):
+        # Its routes read from one draw's tokens: a check-1 site's judge pools its map tasks' records, running
+        # none.
+        found = []
+        _decoded(module, named["kernel"], layer.state, found)(*draw(0))
+        taken = _choices(found)
+        assert all(choice in CHOICES or REFERENCES.get(choice) == kernel for choice, kernel in taken), taken
+        assert (DELTA_DECODE.choice, named["kernel"]) in taken
+        assert_as_exact(_decoded(module, named["kernel"], layer.state), _decoded(module, "xla", layer.state),
+                        draw, "-".join(case), seeds=FEWEST_SEEDS,
+                        truth_fn=_decoded(module.clone(dtype=jnp.float64), "xla", layer.state))
 
 
 SHARDED_ROWS = 4

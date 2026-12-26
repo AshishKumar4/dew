@@ -10,8 +10,7 @@ import numpy as np
 from dew.algebra import scan
 from dew.nn.sharding import varying_like
 
-from .chunked_launch import Forked, entry_write
-from .templates.recurrence.table import TURN_LOAD_SCALE
+from .chunked_launch import TURN_LOAD_SCALE, Forked, entry_write
 
 
 def table_read(given, table, slot):
@@ -234,7 +233,7 @@ def forked_adjoint(forms, operands, given, forked, entering, table, d_outputs, d
     memory's and an entry write's operands' are their documents'. Returns the chunks' cotangents and the
     walk's operands' (`(given, loads, stores, begun, adds?, entry?, turning?)`, the integers held in their
     place, the load rotation's cotangent none: a turned call's turns take theirs in the crossing form,
-    `templates.recurrence.turned`)."""
+    `recurrence_turned`)."""
     loads, stores, begun, adds, entry, turning = forked
 
     def chunked(carried, chunk):

@@ -1,11 +1,10 @@
-"""The channel walks' check-1 matrix (tests/kernel_matrix.py): the recurrence template's walks
-(`templates.recurrence.walks`, RWKV4's) and Rime's diagonal one on par with their ops' portable math.
+"""The channel walks' check-1 matrix: the diagonal scan held to the portable math.
 
-Its cells run generation.CHOICES' `diagonal_scan` and `wkv4`, each op's kernel named (`generation.chosen`):
-HGRN's diagonal scan (`kernels.diagonal.diagonal_scan`) and RWKV4's WKV (`kernels.rwkv4.wkv4`), over 16-bit or
-fp32 operands from an entering state, whole rows or packed ones. Each output and final state and every
-operand's gradient is held to the same call on the portable math ('xla', check 1), the op's recurrence a token
-at a time in float64 the truth. What each serves is its selector's (`diagonal.DIAGONAL_SCAN`, `rwkv4.WKV4`).
+Its cells run generation.CHOICES' `diagonal_scan`, its kernel named (`generation.chosen`): HGRN's diagonal
+scan (`kernels.diagonal.diagonal_scan`), over 16-bit or fp32 operands from an entering state, whole rows or
+packed ones. Each output and final state and every operand's gradient is held to the same call on the
+portable math ('xla', check 1), the op's recurrence a token at a time in float64 the truth. What it serves is
+its selector's (`diagonal.DIAGONAL_SCAN`).
 """
 
 import functools
@@ -16,10 +15,10 @@ import numpy as np
 from kernel_matrix import AXES, matrix_cell
 from reference_error import assert_as_exact
 
-from dew.nn.kernels import diagonal, generation, rwkv4
+from dew.nn.kernels import diagonal, generation
 from dew.nn.kernels.selection import KernelRefused
 
-OPS = {"diagonal_scan": diagonal.DIAGONAL_SCAN, "wkv4": rwkv4.WKV4}
+OPS = {"diagonal_scan": diagonal.DIAGONAL_SCAN}
 """Each op the walks serve, by its choice: its selector."""
 
 CHOICES = frozenset(OPS)
@@ -28,7 +27,7 @@ CHOICES = frozenset(OPS)
 KERNELS = {choice: frozenset(kernel.name for kernel in op.kernels if not kernel.generic)
            for choice, op in OPS.items()}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
-one each is held to: Rime's diagonal walk, the recurrence template's WKV walk."""
+one each is held to: Rime's diagonal walk."""
 
 KERNEL = {choice: kernel for choice, (kernel,) in KERNELS.items()}
 """The kernel each op's cells hold to the portable math, its selector's one walk."""
@@ -42,9 +41,6 @@ SEEDS = 8
 
 ROWS = 2
 """A draw's rows."""
-
-WIDE = 128
-"""An RWKV4 draw's channels: a warpgroup's, a channel a thread (`templates.recurrence.wkv4`)."""
 
 CHANNELS = 256
 """An HGRN draw's channels."""
@@ -78,8 +74,8 @@ def token_by_token(x, g, state, starts):
     return jnp.moveaxis(out, 0, 1), final
 
 
-TRUTHS = {"diagonal_scan": token_by_token, "wkv4": rwkv4.recurrent_wkv4}
-"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN and its RWKV4."""
+TRUTHS = {"diagonal_scan": token_by_token}
+"""Each op's recurrence a token at a time, its cells' truth in float64: fla's naive HGRN."""
 
 
 def _starts(rng: np.random.Generator, length: int, packed: bool) -> np.ndarray:
@@ -105,37 +101,19 @@ def _diagonal_draw(seed: int, length: int, dtype, packed: bool):
     return x.astype(dtype), g.astype(np.float32), state.astype(np.float32), starts, cotangents
 
 
-def _wkv4_draw(seed: int, length: int, dtype, packed: bool):
-    """RWKV4's operands: a channel's decay and bonus, keys spread over a few units (the running maximum's
-    range) and values in `dtype`, a carry entering whose denominator is positive and numerator its values'
-    mean's scale, fp32, the documents (`_starts`) and the cotangents last."""
-    normal = np.random.default_rng([1455, seed, length]).standard_normal
-    time_decay, time_first = normal((WIDE,)), normal((WIDE,))
-    key, value = 2.0 * normal((ROWS, length, WIDE)), normal((ROWS, length, WIDE))
-    beta = np.exp(normal((ROWS, WIDE)))
-    state = np.stack([beta * normal((ROWS, WIDE)), beta, normal((ROWS, WIDE))], axis=1)
-    starts = _starts(np.random.default_rng([1455, seed]), length, packed)
-    cotangents = (normal(key.shape).astype(dtype), normal(state.shape).astype(np.float32))
-    return (time_decay.astype(np.float32), time_first.astype(np.float32), key.astype(dtype),
-            value.astype(dtype), state.astype(np.float32), starts, cotangents)
-
-
 def _step(choice: str, kernel: str):
     """`choice`'s op on `kernel` (`generation.chosen`): its outputs and gradients."""
     def run(*operands):
         with generation.chosen(**{choice: kernel}):
-            if choice == "diagonal_scan":
-                return diagonal.diagonal_scan(*operands[:3], starts=operands[3])
-            return rwkv4.wkv4(*operands)
+            return diagonal.diagonal_scan(*operands[:3], starts=operands[3])
 
     return differentiated(run)
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s rows by seed (`_diagonal_draw`, `_wkv4_draw`)."""
+    """A draw of `case`'s rows by seed (`_diagonal_draw`)."""
     dtype, packed = jnp.dtype(case["dtype"]), case["documents"] == "packed"
-    draw = _diagonal_draw if case["op"] == "diagonal_scan" else _wkv4_draw
-    return lambda seed: draw(seed, LENGTH, dtype, packed)
+    return lambda seed: _diagonal_draw(seed, LENGTH, dtype, packed)
 
 
 @functools.cache
@@ -157,11 +135,10 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'diagonal_scan', 'bfloat16', 'one'),
-    ('sm90', 'wkv4', 'float32', 'packed'),
-    ('sm80', 'diagonal_scan', 'bfloat16', 'packed'),
-    ('sm80', 'wkv4', 'float32', 'one'),
+    ('sm80', 'diagonal_scan', 'float32', 'packed'),
+    ('sm90', 'diagonal_scan', 'bfloat16', 'packed'),
     ('sm90', 'diagonal_scan', 'float32', 'one'),
-    ('sm90', 'wkv4', 'bfloat16', 'one'),
+    ('sm80', 'diagonal_scan', 'bfloat16', 'one'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the selectors serve
 (`kernel_matrix.covering("channel_walk")`, regenerated where the axes or the selectors' support change)."""

@@ -107,7 +107,7 @@ def _fla_levels(dtype) -> bool:
     portable recurrence's range: a values' decay applied to its memory, not to each value before its key
     (a key of 2^100 under three decays of -40 kept, where `e^-120` on its unit value rounded to zero). A
     call within `generation.chosen` naming the recurrence's kernel (`gated_delta_rule`) takes that kernel a
-    level, as an A/B of its kernels asks (tools/benchmark_recurrence.py's `mosaic` and `xla` arms). The fast
+    level, as an A/B of its kernels asks (tools/benchmark_recurrence.py's `dew` and `xla` arms). The fast
     path's gradient is the exact autodiff of its forward (fla's forward arithmetic, differentiated), held by
     check 1 against float64; fla's backward kernels' own rounding orders (its within's `dV` rounding a score
     to bf16 before its decay, chunk.py:1059-1063 at 413ad2c) are not its contract (row

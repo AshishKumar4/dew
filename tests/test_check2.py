@@ -2,7 +2,6 @@
 primitive at a time, natively, each equation held to its own operation's contract, as the lane
 computes (`lane`, measured on it), and a primitive without a contract refused."""
 
-import contextlib
 import itertools
 
 import certified as ct
@@ -14,13 +13,9 @@ import native_certificates as nc
 import numpy as np
 import op_certificates as oc
 import pytest
-import recurrence_witness as rw
-from generation_support import INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
 from jax.extend import core as jcore
 from jax.extend.core import primitives
-
-from dew.nn.kernels import generation
 
 
 def _named(value):
@@ -783,126 +778,6 @@ def test_a_promoted_step_holds_each_partials_ieee_add_and_refuses_a_truncating_a
                 nc.truncating_step_ends(before, terms[..., step], flushes=False)))
             assert not np.any(np.stack(held) & np.stack(apart))
             nc.assert_refused(np.stack(held[1:]), np.stack(apart[1:]), nc.TRUNCATED_SHARE)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("regime", rw.REGIMES)
-def test_the_recurrence_step_witness_holds_the_interpreted_mainloop(regime):
-    """Check 2's step witness of the recurrence template (row 2084, link 3) on Mosaic GPU's interpreter, the
-    mainloop's own code on the CPU's IEEE dots: every record of a bf16 call of three chunks, its inverses,
-    weighted keys, corrected values, outputs and stored and fp32 memories, lies inside its launch step's
-    enclosure on the native records the step reads (`recurrence_witness.enclosed`), each chunk's from the
-    fp32 memory it enters, under each regime of decay (`REGIMES`); the certify build is the production
-    program bit for bit (`recorded`), and each chunk's stored entering memory is the fp32 memory the chunks
-    before it leave, rounded as stored (end_j == start_{j+1})."""
-    run = rw.recorded(*rw.draw(0, regime))
-    held = rw.witness(run, rw.interpreted_lane())
-    for name in rw.RECORDS:
-        assert np.all(held[name]), (name, np.mean(held[name]))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("begins", [1.0, 1.25], ids=["on the grid", "inside a chunk"])
-def test_the_recurrence_step_witness_holds_a_packed_call(begins):
-    """The step witness (row 2084 (e)) on a packed bf16 call of three chunks whose second document begins at
-    the second chunk or a quarter into it: the launches lay each document's chunks (`rw.laid_chunks`), its
-    first chunk entering the zero memory a document starts from, held as stored, and every record lies
-    inside its step's enclosure."""
-    import jax.numpy as jnp
-
-    operands = rw.draw(0, "mild")
-    chunk = rw.recorded(*operands, carried=False).chunk
-    starts = jnp.zeros((1, operands[0].shape[1]), bool).at[0, int(begins * chunk)].set(True)
-    run = rw.recorded(*operands, starts=starts, max_segments=2)
-    held = rw.witness(run, rw.interpreted_lane())
-    for name in rw.RECORDS:
-        assert np.all(held[name]), (name, np.mean(held[name]))
-
-
-@INTERPRETS
-@pytest.mark.parametrize("width", [64, 128], ids=["doubling prefix", "running prefix"])
-def test_the_recurrence_step_witness_holds_a_decay_a_key_dimension_and_refuses_one_a_head(width):
-    """The step witness (row 2084 (e)) under a decay a key dimension (`rw.assert_key_decays_witnessed`):
-    every record of a bf16 call of three chunks inside its step's enclosure, and a kernel reading each
-    token's mean decay for all its keys refused, at 64 keys (its prefix the doubling scan) and 128 (a
-    running sum down each column, `intra._running`)."""
-    rw.assert_key_decays_witnessed(rw.interpreted_lane(), width=width)
-
-
-@INTERPRETS
-@pytest.mark.parametrize(("dtype", "part"), [
-    pytest.param(None, "forward", id="bf16 clamped"),
-    pytest.param(None, "backward", id="bf16 clamped backward"),
-    pytest.param(jnp.float32, "forward", id="fp32 compensated"),
-])
-def test_the_recurrence_step_witness_holds_an_unbounded_steep_column(dtype, part):
-    """The step witness (row 2084 (e)) under a decay a key dimension no bound declares, one key dimension of
-    one token a chunk at -2^26 beside mild ones (`rw.assert_clamped_key_decays_witnessed`): every record of a
-    call of three chunks inside its step's enclosure, a bf16 call's fast backward's too, its decays clamped
-    before its rounded prefix; an fp32 call's forward, its prefix the compensated pair (row 12067). The bf16
-    call's forward and backward a case each (together 133 s, row 12636)."""
-    rw.assert_clamped_key_decays_witnessed(rw.interpreted_lane(), dtype=dtype, part=part)
-
-
-@INTERPRETS
-@pytest.mark.parametrize("route", [None, "sm80"], ids=["its target's", "an A100's"])
-def test_the_recurrence_step_witness_holds_a_write_gate_on_the_keys_side_and_refuses_one_dropped(route):
-    """The step witness (row 2084 (e)) where the write gate takes the keys' side, Mamba2's SSD under the fast
-    forms (`rw.assert_keys_gated_witnessed`): every record a bf16 call of three chunks or more keeps inside
-    its step's enclosure, its boundaries in limbs, a kernel reading every write gate as one refused and one
-    read from swapped limbs refused; on the group's target and an A100's, whose chunk its price and shared
-    memory hold (`template.chunk_of`)."""
-    with generation.assumed(route, interpreted=True) if route else contextlib.nullcontext():
-        rw.assert_keys_gated_witnessed(rw.interpreted_lane())
-
-
-@INTERPRETS
-def test_the_recurrence_step_witness_holds_values_passed_in_parts_and_refuses_them_rounded():
-    """The step witness (row 2084 (c), (d), (e)) where the launches hold the values they pass in parts
-    (`rw.assert_parts_witnessed`): an fp32 call with the delta rule and without it, and a bf16 call without it
-    unrounded (Lightning's), every record each keeps inside its step's enclosure; the fp32 call run in bf16
-    refused."""
-    rw.assert_parts_witnessed(rw.interpreted_lane())
-
-
-@INTERPRETS
-@pytest.mark.parametrize("form", list(rw.BACKWARD_FORMS))
-def test_the_recurrence_step_witness_holds_the_fast_backward(form):
-    """The step witness (row 2084 (e)) of the fast backward in one of its forms
-    (`rw.assert_backward_form_witnessed`): every record each of its launches keeps, for a call of three
-    chunks, inside its step's enclosure; a form the template stops training on the interpreted target fails,
-    never skips (`rw.UNTRAINED`, row 13550). A form a cell, each under the group target (together 179 s, row
-    5543)."""
-    rw.assert_backward_form_witnessed(rw.interpreted_lane(), form)
-
-
-@INTERPRETS
-def test_the_recurrence_step_witness_refuses_a_backward_that_read_other_gradients():
-    """The step witness refuses a fast backward that read another output's and final memory's gradients
-    (`rw.assert_claimed_gradients_refused`): its records, claimed for those given."""
-    rw.assert_claimed_gradients_refused(rw.interpreted_lane())
-
-
-@INTERPRETS
-def test_the_recurrence_step_witness_holds_a_decay_a_key_dimensions_fast_backward():
-    """The step witness (row 2084 (e)) of a decay a key dimension's fast backward
-    (`rw.assert_key_backward_witnessed`): every record each launch keeps inside its step's enclosure."""
-    rw.assert_key_backward_witnessed(rw.interpreted_lane())
-
-
-@INTERPRETS
-def test_the_recurrence_step_witness_refuses_a_dropped_carry_and_a_state_rounded_to_bf16():
-    """The step witness's faults on the interpreted mainloop, each refused where it lands
-    (`rw.assert_carry_faults_refused`): a dropped carry and a state rounded to bf16 where fp32 is held."""
-    rw.assert_carry_faults_refused(rw.interpreted_lane())
-
-
-@INTERPRETS
-def test_the_recurrence_step_witness_refuses_rounded_cumulative_sums_and_an_off_by_one_boundary():
-    """The step witness's faults on the interpreted mainloop, each refused where it lands
-    (`rw.assert_step_faults_refused`): decays from a difference of fp32 cumulative sums (row 2066's defect)
-    and each chunk's boundary a token early."""
-    rw.assert_step_faults_refused(rw.interpreted_lane())
 
 
 def test_a_cpus_float64_sum_is_taken_whole_only_as_dews_own():

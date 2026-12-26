@@ -23,6 +23,7 @@ from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.gated_mlp import named_gated_product
 from dew.nn.kernels.formats import MxFp8, NvFp4
+from dew.nn.kernels.router import renormalized_softmax
 from dew.nn.moe import (
     Projected,
     Routes,
@@ -36,7 +37,6 @@ from dew.nn.moe import (
     narrowed_before_dispatch,
     pass_change,
     pass_weights,
-    renormalized_softmax,
     weighs_one,
 )
 from dew.nn.numerics import projection_role

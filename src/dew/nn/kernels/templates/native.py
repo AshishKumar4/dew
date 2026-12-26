@@ -1,7 +1,6 @@
 """A native Mosaic GPU kernel body's arithmetic: an algebra's own functions run over its MLIR values (`Word`),
 so a kernel that keeps a schedule of its own emits the arithmetic the portable program runs, one statement of
-it (the compensated scan's renormalized sums, `templates.scan`; the recurrence's own pairs' band terms and
-write gates, `templates.recurrence.own_pairs`)."""
+it (the compensated scan's renormalized sums, `templates.scan`)."""
 
 import dataclasses
 

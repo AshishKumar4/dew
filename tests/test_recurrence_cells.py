@@ -1,10 +1,7 @@
-"""The recurrence's routes: a B200's gated delta nets and Kimi delta attention take the template, no receipt
-routing a cell to fla's port; a selective scan's receipt-backed cells route the device generation and the
-geometry they timed alone (`recurrence_selective.PORTABLE_CELLS`); and inside a `shard_map` that checks
-varying axes (`recurrence_chunk._varying`) each route takes the call on its own kernel natively, its launches
-typing their results as its operands vary and its operands varying alike before it
-(`recurrence_chunk._per_product`), the replicated parameters' gradients summed over the map by their
-varying casts' transposes; interpreted, a named kernel refuses it."""
+"""The recurrence's routes: inside a `shard_map` that checks varying axes (`recurrence_chunk._varying`) each
+route takes the call on its own kernel natively, its launches typing their results as its operands vary and
+its operands varying alike before it (`recurrence_chunk._per_product`), the replicated parameters' gradients
+summed over the map by their varying casts' transposes; interpreted, a named kernel refuses it."""
 
 
 import contextlib
@@ -14,18 +11,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_FOR_TPU
 from jax.sharding import PartitionSpec as P
-from kernel_compile import _device, _tpu_device, compiling_for, lower_tpu_case
+from kernel_compile import _device, compiling_for
 from tool_support import load
 
 from dew.nn.kernels import generation, recurrence_chunk, recurrence_selective
 from dew.nn.kernels.diagonal import diagonal_scan
 from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.rwkv4 import wkv4
+from dew.nn.kernels.recurrence_chunk import Chunk
 from dew.nn.kernels.selection import KernelRefused
 from dew.nn.mixers import mamba
-from dew.nn.mixers.mamba2 import chunk_ssd
+from dew.nn.mixers.mamba2 import SSD, chunk_ssd
 
 
 def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> list:
@@ -66,34 +62,19 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
     assert site_first['q'].shape == (ROWS, LENGTH, KEY_HEADS, KEY_WIDTH)
 
 
-def test_a_skips_pullback_joins_its_rows_bands_and_keeps_a_nan(accurate_forms):
-    """Under the accurate forms a skip's gradient sums its rows in two bands
-    (`recurrence_algebra.skipped_bands`, `mainloop_backward._summed_skip`): over padded values, rows whose
-    high words alone pass fp32's range sum to their exact finite total, and a row's NaN is never hidden behind
-    another's infinity."""
-    from dew.nn.kernels.templates.recurrence import mainloop, template
+@pytest.mark.parametrize("key_heads,per_key", [(16, False), (32, True)])
+def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(key_heads, per_key):
+    """Trace the same training call on Ampere and Hopper. Only the A10 shape takes the port by
+    measurement. An explicit choice takes precedence on the same operands."""
+    args = _delta_operands(key_heads, 32, per_key)
 
-    length, width, heads = 128, 18, (1, 128, 1)
-    keys = jnp.zeros((*heads, 16), jnp.bfloat16)
-    tiles = mainloop.Tiles(block_v=16, stages=1, chunk=64)
+    def choices(device):
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, device, _delta_gradients, *args))
 
-    def forward(skip):
-        return template.mosaic_rule(keys, keys, jnp.ones((*heads, width), jnp.bfloat16),
-                                    jnp.zeros(heads, jnp.float32), jnp.ones(heads, jnp.bfloat16), tiles=tiles,
-                                    delta=False, rounded=True, values_gated=False, wide=True, skip=skip)
-
-    _, pull = jax.vjp(forward, jnp.ones((1,), jnp.float32))
-
-    def gradient(rows):
-        final = jnp.zeros((1, 1, 16, width), jnp.float32)
-        return np.asarray(pull((jnp.asarray(rows, jnp.float32), final))[0])
-
-    across = np.zeros((*heads, width), np.float32)
-    across[..., 0], across[..., 1] = 2.0 ** 121, -(2.0 ** 117)
-    assert gradient(across)[0] == np.float32(length * (2.0 ** 121 - 2.0 ** 117))
-    mixed = np.zeros((*heads, width), np.float32)
-    mixed[0, 0, 0, 0], mixed[0, 1, 0, 0] = np.nan, np.inf
-    assert np.isnan(gradient(mixed)).all()
+    assert choices("sm86") == {("fla", True)}
+    assert choices("sm90") == {("rime", False)}
+    with generation.chosen(gated_delta_rule="rime"):
+        assert choices("sm86") == {("rime", False)}
 
 
 def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():
@@ -102,32 +83,41 @@ def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tens
     any config whose kernel asks more of the B200's 512 columns of tensor memory than it holds (960 at 32-wide
     value blocks; row 19543, where row 16783's port refused the gradient whole)."""
 
-    shapes = [jax.ShapeDtypeStruct((1, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)]
-    gates = (jax.ShapeDtypeStruct((1, 4096, 48), jnp.float32),
-             jax.ShapeDtypeStruct((1, 4096, 48), jnp.bfloat16))
-
-    def forward(*operands):
-        with generation.chosen(gated_delta_rule='fla'):
-            return recurrence_chunk.chunk_gated_delta_rule(*operands)[0]
-
-    def trained(*operands):
-        return jax.grad(lambda *o: forward(*o).astype(jnp.float32).sum(), argnums=(0, 1, 2))(*operands)
-
-    for fn in (forward, trained):
-        found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, 'sm100', fn, *shapes, *gates)
-        assert {kernel for kernel, _ in found} == {'fla'}, (fn.__name__, found)
+    args = _delta_operands(16, 48, per_key=False)
+    with generation.chosen(gated_delta_rule="fla"):
+        for run in (_gated_delta, _delta_gradients):
+            found = _measured_routes(Choice.GATED_DELTA_RULE, "sm100", run, *args)
+            assert {kernel for kernel, _ in found} == {"fla"}, (run.__name__, found)
 
 
 S, BF, F32 = jax.ShapeDtypeStruct, jnp.bfloat16, jnp.float32
 ROWS = P("data")
 
 
+def _delta_operands(key_heads, value_heads, per_key):
+    key = S((1, 4096, key_heads, 128), BF)
+    value = S((1, 4096, value_heads, 128), BF)
+    decay = S(value.shape if per_key else value.shape[:-1], F32)
+    return key, key, value, decay, S(value.shape[:-1], BF)
+
+
 def _gated_delta(query, key, value, g, beta):
     return recurrence_chunk.chunk_gated_delta_rule(query, key, value, g, beta)[0]
 
 
+def _delta_gradients(*operands):
+    return jax.grad(lambda *x: _gated_delta(*x).astype(F32).sum(), argnums=(0, 1, 2))(*operands)
+
+
 def _rated(x, dt, rate, b, c, skip):
     return chunk_ssd(x, dt, rate, b, c, skip, chunk_size=64)[0]
+
+
+def _rated_narrow(x, dt, rate, b, c, skip):
+    """The rated scan with its output in its operands' dtype, as the Mamba-2 layer reads it, the form Rime's
+    linear rule writes (`recurrence_chunk.RIME_SCAN`'s 'wide')."""
+    operands = Chunk(c, b, x, beta=dt, rate=rate, skip=skip)
+    return recurrence_chunk.chunk(SSD, operands, chunk_size=64, dtype=x.dtype)[0]
 
 
 def _selective(x, dt, rate, b, c, skip, starts=None):
@@ -139,10 +129,6 @@ def _diagonal(x, g, starts=None):
     return diagonal_scan(x, g, starts=starts)[0]
 
 
-def _wkv4(time_decay, time_first, key, value, starts=None):
-    return wkv4(time_decay, time_first, key, value, None, starts)[0]
-
-
 GATED = ((S((1, 256, 2, 128), BF), S((1, 256, 2, 128), BF), S((1, 256, 4, 128), BF), S((1, 256, 4), F32),
           S((1, 256, 4), BF)), (ROWS,) * 5)
 RATED = ((S((1, 256, 4, 64), BF), S((1, 256, 4), F32), S((4,), F32), S((1, 256, 1, 64), BF),
@@ -151,28 +137,22 @@ CHANNELS = ((S((1, 256, 256), BF), S((1, 256, 256), BF), S((256, 16), F32), S((1
              S((1, 256, 16), BF), S((256,), F32)), (ROWS, ROWS, P(), ROWS, ROWS, P()))
 STARTS = S((1, 256), jnp.bool_)
 ROUTES = {
-    "gated delta net, template": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "mosaic_gpu"),
+    "gated delta net, rime": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "rime"),
     "gated delta net, port": (_gated_delta, GATED, Choice.GATED_DELTA_RULE, "fla"),
-    "rated scan, template": (_rated, RATED, Choice.SSD, "mosaic_gpu"),
+    "rated scan, rime": (_rated_narrow, RATED, Choice.SSD, "rime"),
     "rated scan, port": (_rated, RATED, Choice.SSD, "pallas"),
-    "selective scan": (_selective, CHANNELS, Choice.SELECTIVE_SCAN, "xla"),
+    "selective scan": (_selective, CHANNELS, Choice.SELECTIVE_SCAN, "rime"),
     "diagonal scan": (_diagonal, ((S((1, 256, 256), BF), S((1, 256, 256), F32)), (ROWS, ROWS)),
                       Choice.DIAGONAL_SCAN, "rime"),
-    "rwkv4": (_wkv4, ((S((256,), F32), S((256,), F32), S((1, 256, 256), BF), S((1, 256, 256), BF)),
-                      (P(), P(), ROWS, ROWS)), Choice.WKV4, "mosaic_gpu"),
     "selective scan, rows' documents alone": (_selective, ((*CHANNELS[0], STARTS), (P(),) * 6 + (ROWS,)),
-                                               Choice.SELECTIVE_SCAN, "xla"),
+                                               Choice.SELECTIVE_SCAN, "rime"),
     "diagonal scan, rows' documents alone": (_diagonal, ((S((1, 256, 256), BF), S((1, 256, 256), F32),
                                                          STARTS), (P(), P(), ROWS)),
                                               Choice.DIAGONAL_SCAN, "rime"),
-    "rwkv4, rows' documents alone": (_wkv4, ((S((256,), F32), S((256,), F32), S((1, 256, 256), BF),
-                                              S((1, 256, 256), BF), STARTS), (P(),) * 4 + (ROWS,)),
-                                     Choice.WKV4, "mosaic_gpu"),
 }
 """Each route through a `varying` requirement: its call, its operands and their placement over the map's rows
-(a rate's, a skip's and RWKV4's decays replicated), and the kernel it names: the selective scan's portable
-math, whose template's backward takes refs no Mosaic GPU launch takes varying. A channel walk's documents
-alone may vary over the rows, its signals replicated: the walk varies with them."""
+(a rate's and a skip's replicated), and the kernel it names. A channel walk's documents alone
+may vary over the rows, its signals replicated: the walk varies with them."""
 
 
 def _training(call, shapes, specs, mesh, choice: Choice, kernel: str):
@@ -195,8 +175,8 @@ def _routes(found) -> set:
 def test_a_checked_maps_call_trains_on_its_kernel_natively(route):
     """A call of each route inside a checked `shard_map`, its forward and every operand's gradient, lowered
     for a compile-only H100: on the kernel it names, natively, where every route once took the portable math
-    there; a replicated parameter's gradient (the rated and selective scans' rate and skip, RWKV4's
-    decays) its varying cast's transpose sums, where each kernel's pullback formed each shard's own and JAX
+    there; a replicated parameter's gradient (the rated and selective scans' rate and skip) its varying
+    cast's transpose sums, where each kernel's pullback formed each shard's own and JAX
     refused it as the parameter's type, and a zero state or a buffer a launch writes enters varying as
     the call's operands do, which JAX refused as a pullback's type, the portable selective scan's carry
     too, which JAX refused as its scan's. A channel walk whose documents alone vary over the rows varies its
@@ -209,34 +189,23 @@ def test_a_checked_maps_call_trains_on_its_kernel_natively(route):
     assert _routes(found) == {(choice, kernel)}, found
 
 
-@COMPILES_FOR_TPU
-def test_a_checked_maps_gated_delta_net_trains_on_the_template_on_a_tpu_core():
-    """The gated delta net inside a checked `shard_map`, its forward and every operand's gradient, lowered for
-    a compile-only v5e: on the recurrence template's TPU core bundle, natively."""
-    shapes, specs = GATED
-    step = _training(_gated_delta, shapes, specs, _tpu_device("v5e"), Choice.GATED_DELTA_RULE, "mosaic_gpu")
-    with generation.routes() as found:
-        lower_tpu_case(step, shapes, "v5e")
-    assert _routes(found) == {(Choice.GATED_DELTA_RULE, "mosaic_gpu")}, found
-
-
 @pytest.mark.mesh(devices=2)
-def test_an_interpreted_checked_maps_call_refuses_the_template_named():
-    """The gated delta net with the template named inside a checked `shard_map` over two CPU devices' rows,
-    interpreted: refused for its varying operands (`_varying`), as Pallas's interpreter traces a launch's body
-    apart from the map, where the axes its values vary over are bound to none."""
+def test_an_interpreted_checked_maps_call_refuses_rime_named():
+    """The gated delta net with Rime's launches named inside a checked `shard_map` over two CPU devices' rows,
+    interpreted: refused for its varying operands (`_varying`), as off a GPU a launch's body is traced apart
+    from the map, where the axes its values vary over are bound to none."""
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
     shapes, specs = GATED
     operands = [jnp.zeros((2, *shape.shape[1:]), shape.dtype) for shape in shapes]
     with generation.assumed("sm90", interpreted=True), pytest.raises(KernelRefused) as refused:
-        step = _training(_gated_delta, shapes, specs, mesh, Choice.GATED_DELTA_RULE, "mosaic_gpu")
+        step = _training(_gated_delta, shapes, specs, mesh, Choice.GATED_DELTA_RULE, "rime")
         jax.jit(step)(*operands)
     assert refused.value.first.code == "varying", refused.value
 
 
 def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws(monkeypatch, capsys):
     """tools/benchmark_recurrence.py's commands that name no run (`selected`): JAX mode's `hand` on Mamba-3,
-    which has no kernel of its own beside the template, torch mode's `mamba_ssm` on it, torch mode naming
+    which has no kernel of its own beside its route's, torch mode's `mamba_ssm` on it, torch mode naming
     no arm, and an arm of the other mode over every shape (`jax --arm fla`, `torch --arm xla`), each refused
     naming the valid choices before an operand is drawn (rows 17189, 17201: each ran nothing and exited 0);
     'all' still runs each shape whose arms list the one named, the rest left out."""
@@ -246,10 +215,10 @@ def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it
         raise AssertionError(f"{shape} drawn for a refused command")
 
     monkeypatch.setattr(bench, "operands", drawn)
-    for argv, named in ((["jax", "--shape", "mamba3-siso", "--arm", "hand"], "['template', 'mosaic', 'xla']"),
+    for argv, named in ((["jax", "--shape", "mamba3-siso", "--arm", "hand"], "['dew', 'xla']"),
                         (["torch", "--shape", "mamba3-siso", "--arm", "mamba_ssm"], "its arms there are []"),
                         (["torch", "--shape", "mamba3-siso"], "['fla', 'flashqla', 'mamba_ssm']"),
-                        (["jax", "--arm", "fla"], "'template', 'mosaic', 'hand', 'xla', 'native'"),
+                        (["jax", "--arm", "fla"], "'dew', 'hand', 'xla', 'native'"),
                         (["torch", "--arm", "xla"], "['fla', 'flashqla', 'mamba_ssm']")):
         with pytest.raises(SystemExit) as ended:
             bench.main(argv)

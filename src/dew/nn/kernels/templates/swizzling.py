@@ -309,8 +309,8 @@ def narrowed(source, destination) -> None:
     """`source` (in shared memory) to `destination` (in global memory) of a narrower dtype through registers,
     in `coalesced`'s layout where `source` tiles it, else `copied`'s, each row block rounded to
     `destination`'s dtype in turn: a wider tile stored in its output's dtype holding no narrow copy of the
-    whole tile beside it (the recurrence query/key sums' fp32 landing, `mainloop_backward._query_key_landing`,
-    whose whole tile rounded first took Nemotron-H 4B's query_key on an A100 past the register limit).
+    whole tile beside it (a recurrence's query/key sums' fp32 landing, whose whole tile rounded first took
+    Nemotron-H 4B's query_key on an A100 past the register limit).
     `copied` and `coalesced` refuse a dtype mismatch as the store does."""
     layout = _copy_layout(source.shape, source.dtype)
     layout = _copied_layout(source) if layout is None else layout

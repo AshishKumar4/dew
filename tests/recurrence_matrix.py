@@ -3,9 +3,8 @@ with the upstream's, through each kernel its routes name.
 
 Its cells run generation.CHOICES' `gated_delta_rule` and `ssd`. Each takes the chunked op
 (`recurrence_chunk.chunk`) of a form, forward and backward in one program as a layer's training step takes
-them, with the kernel the cell names (`generation.chosen`):
-- the recurrence template ('mosaic_gpu');
-- the portable math ('xla', the template's plain-JAX mainloop).
+them, with the kernel the cell names (`generation.chosen`): the portable math ('xla', the plain-JAX mainloop),
+or a port of the upstream's kernels ('fla', 'pallas').
 
 Its output, final memory and every operand's gradient are held to its family's independent oracle at the
 cell's dtype (check 1; docs/design/testing.md, kernel-templates.md 9), the recurrence a token at a time in
@@ -132,14 +131,11 @@ UPSTREAM_SEEDS = 8 * MOST_SEEDS
 reference against itself reads four times its count, from offsets past it)."""
 
 
-
 def _op(hooks) -> generation.Choice:
     """The choice a form's call takes its kernel from: the rated scan's (`recurrence_chunk.SCAN`) or the
     delta rule's (`GATED_DELTA`)."""
     op = recurrence_chunk.SCAN if hooks.rated and not hooks.delta else recurrence_chunk.GATED_DELTA
     return op.choice
-
-
 
 
 PARAMETER_HEADS = 16
@@ -149,23 +145,13 @@ ratios unresolved within 512 seeds, and a v6e's bf16 rated scan's rate's its ref
 GPU's 16-bit cell's rounding resolves at two."""
 
 
-MODEL_WIDTHS = {"Qwen3.5-27B": {"key_heads": 16, "value_heads": 48, "key_width": 128, "value_width": 128,
-                                "length": 256, "rows": 1}}
-"""A model's gated delta net widths a cell may draw at (`_drawn`'s `widths`): Qwen3.5-27B's 16 key heads
-and 48 value heads of 128 (tools/benchmark_recurrence.py's shape, its fixture's config.json) over 256
-tokens, four of its template's chunks, one row. Its float64 truth a token at a time keeps a memory a token
-walked whole: two rows over 1,024 tokens asked 40.37 GiB of an A100's 40 (row 13580); walked in segments
-(`_truth`, `token_by_token`'s `segment`), a memory a segment."""
-
-
 def _drawn(case: dict[str, str], seed: int):
     """`case`'s operands from `seed` (`draw`, its queries, keys and values and write gate in the case's
-    dtype; an fp32 cell's and a TPU cell's over `PARAMETER_HEADS` value heads; a case naming `widths` at a
-    model's, `MODEL_WIDTHS`) and fp32 cotangents of its output and final memory."""
+    dtype; an fp32 cell's and a TPU cell's over `PARAMETER_HEADS` value heads) and fp32 cotangents of its
+    output and final memory."""
     hooks = FORMS[case["form"]]
     heads = PARAMETER_HEADS if case["dtype"] == "float32" or case["kernel"] == "tpu" else VALUE_HEADS
-    widths = MODEL_WIDTHS[case["widths"]] if "widths" in case else {"value_heads": heads}
-    (operands,) = draw(hooks, packed=case["documents"] == "packed", seed=seed, **widths)
+    (operands,) = draw(hooks, packed=case["documents"] == "packed", seed=seed, value_heads=heads)
     narrow = jnp.dtype(case["dtype"])
     operands = dataclasses.replace(operands, starts=None, **{
         name: getattr(operands, name).astype(narrow) for name in ("query", "key", "value", "beta")
@@ -263,58 +249,43 @@ def supported(case: dict[str, str]) -> bool:
 
 
 CASES = (
-    ('sm90', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'),
     ('sm90', 'rated scan', 'pallas', 'bfloat16', 'packed'),
     ('sm80', 'gated delta net', 'fla', 'bfloat16', 'packed'),
     ('sm80', 'rated scan', 'pallas', 'bfloat16', 'one'),
-    ('sm80', 'rated scan', 'mosaic_gpu', 'bfloat16', 'one'),
-    ('sm90', 'kimi delta attention', 'xla', 'float32', 'one'),
-    ('sm80', 'write gate', 'xla', 'float32', 'packed'),
-    ('sm80', 'kimi delta attention', 'mosaic_gpu', 'bfloat16', 'packed'),
-    ('sm90', 'write gate', 'xla', 'bfloat16', 'one'),
-    ('sm90', 'kimi delta attention', 'fla', 'bfloat16', 'one'),
     ('sm90', 'gated delta net', 'xla', 'float32', 'one'),
+    ('sm80', 'kimi delta attention', 'xla', 'float32', 'packed'),
+    ('sm90', 'kimi delta attention', 'fla', 'bfloat16', 'one'),
+    ('sm90', 'write gate', 'xla', 'bfloat16', 'one'),
+    ('sm80', 'write gate', 'xla', 'float32', 'packed'),
     ('sm90', 'rated scan', 'xla', 'float32', 'one'),
-    ('sm90', 'write gate', 'mosaic_gpu', 'bfloat16', 'one'),
-    ('sm90', 'rated scan', 'mosaic_gpu', 'float32', 'one'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("recurrence")`, regenerated where the axes or the route's support change), under
 the suite's lane environment: at its 'highest' an fp32 training call is served by the portable math alone,
-the reference, but the rated scan's, which the template's fp32 fast backward serves on an H100 (row 7673),
-its one cell added beside the covering's others."""
+the reference."""
 
 SEEDS = {
-    ('sm90', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'): 256,
     ('sm90', 'rated scan', 'pallas', 'bfloat16', 'packed'): 8,
     ('sm80', 'gated delta net', 'fla', 'bfloat16', 'packed'): 64,
     ('sm80', 'rated scan', 'pallas', 'bfloat16', 'one'): 8,
-    ('sm80', 'rated scan', 'mosaic_gpu', 'bfloat16', 'one'): 64,
-    ('sm90', 'kimi delta attention', 'xla', 'float32', 'one'): 128,
-    ('sm80', 'write gate', 'xla', 'float32', 'packed'): 64,
-    ('sm80', 'kimi delta attention', 'mosaic_gpu', 'bfloat16', 'packed'): 8,
-    ('sm90', 'write gate', 'xla', 'bfloat16', 'one'): 64,
-    ('sm90', 'kimi delta attention', 'fla', 'bfloat16', 'one'): 8,
     ('sm90', 'gated delta net', 'xla', 'float32', 'one'): 256,
+    ('sm80', 'kimi delta attention', 'xla', 'float32', 'packed'): 128,
+    ('sm90', 'kimi delta attention', 'fla', 'bfloat16', 'one'): 8,
+    ('sm90', 'write gate', 'xla', 'bfloat16', 'one'): 64,
+    ('sm80', 'write gate', 'xla', 'float32', 'packed'): 64,
     ('sm90', 'rated scan', 'xla', 'float32', 'one'): 512,
-    ('sm90', 'write gate', 'mosaic_gpu', 'bfloat16', 'one'): 64,
-    ('sm90', 'rated scan', 'mosaic_gpu', 'float32', 'one'): 512,
 }
 """Each cell's declared seeds, sized by `seeds_for` on its own GPU, paired against its oracle (`_reference`,
 the upstream run live or the token recurrence; an H100 and an A100, and the fp32 cells over
 `PARAMETER_HEADS` on an A100 and a GH200); a cell the covering
-took for its red row at fdb49a44d0a its form, kernel and dtype's sized cell's until its own GPU sizes it, and
-the write gate's on the template (its bf16 training on it since 55cd6a126de) and the rated scan's fp32 one
-(row 7673) its form and dtype's on the portable math's until an H100 sizes it."""
+took for its red row at fdb49a44d0a its form, kernel and dtype's sized cell's until its own GPU sizes it."""
 
 TPU_CASES = (
-    ('v5e', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'),
-    ('v5e', 'rated scan', 'tpu', 'float32', 'packed'),
-    ('v6e', 'kimi delta attention', 'mosaic_gpu', 'bfloat16', 'packed'),
-    ('v6e', 'rated scan', 'mosaic_gpu', 'float32', 'one'),
     ('v6e', 'rated scan', 'tpu', 'bfloat16', 'one'),
-    ('v6e', 'gated delta net', 'mosaic_gpu', 'float32', 'packed'),
-    ('v5e', 'kimi delta attention', 'mosaic_gpu', 'bfloat16', 'one'),
+    ('v5e', 'rated scan', 'tpu', 'float32', 'packed'),
+    ('v6e', 'rated scan', 'tpu', 'bfloat16', 'packed'),
+    ('v6e', 'rated scan', 'tpu', 'float32', 'one'),
+    ('v5e', 'rated scan', 'tpu', 'bfloat16', 'one'),
 )
 """The TPU cells' cases (`kernel_matrix.covering("recurrence_tpu")`)."""
 
@@ -351,16 +322,13 @@ def _upstream(named: dict[str, str], block: int, *, first: int = 0):
                         keyed=lambda operands, cotangents: operands)
 
 
-def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, widths: str | None = None
-            ) -> None:
+def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS) -> None:
     """The chunked op's training step of `case` on its GPU, its kernel named, on par with its reference's
     (`_reference`; check 1, the recurrence a token at a time in float64 the truth) over `seeds` draws: the
-    output, the final memory and every operand's gradient, drawn at a model's `widths` where named
-    (`MODEL_WIDTHS`). Its routes are its family's (`CHOICES`). A cell reports its distance from Dew's own
-    chunk math and the forms its call took."""
-    named = dict(zip(AXES[family], case, strict=True)) | ({} if widths is None else {"widths": widths})
-    # One label for its recording, its compiled truths and its verdict: a model's widths' cell its own beside
-    # the drawn widths' cell of the same axes (`truths_ahead` refuses two sites of one label).
+    output, the final memory and every operand's gradient. Its routes are its family's (`CHOICES`). A cell
+    reports its distance from Dew's own chunk math and the forms its call took."""
+    named = dict(zip(AXES[family], case, strict=True))
+    # One label for its recording, its compiled truths and its verdict.
     site = "-".join(named.values())
     truth = with_gradients(_truth(named))
 
@@ -391,18 +359,11 @@ def _on_par(family: str, case: tuple[str, ...], seeds: int = FEWEST_SEEDS, *, wi
     assert_as_exact(step, held_to, drawn, site, seeds=seeds, truth_fn=truth)
 
 
-SEGMENT = 32
-"""The tokens a model's widths' truth walks between the memories its gradient keeps (`_truth`): a truth
-at Qwen3.5-27B's widths walked whole asked 3.28 GiB of its A100 lane's share beside its arms (rows 15367,
-15368: RESOURCE_EXHAUSTED)."""
-
-
 def _truth(case: dict[str, str]):
     """`case`'s truth: its recurrence a token at a time (`token_by_token`) on its documents, its output and
-    final memory at least fp32 (`_wide`); at a model's widths (`MODEL_WIDTHS`) walked in segments of
-    `SEGMENT` tokens (`token_by_token`'s `segment`), on the GPU's FP64 units (testing.md, GPU landing)."""
+    final memory at least fp32 (`_wide`), on the GPU's FP64 units (testing.md, GPU landing)."""
     hooks, starts = FORMS[case["form"]], _starts(case)
-    walk = functools.partial(token_by_token, hooks, segment=SEGMENT if "widths" in case else None)
+    walk = functools.partial(token_by_token, hooks)
 
     def truth(operands):
         return _wide(walk(dataclasses.replace(operands, starts=starts)))
@@ -455,25 +416,10 @@ def a_recurrences_training_step_is_on_par(case: tuple[str, ...]) -> None:
     _on_par("recurrence", case, SEEDS[case])
 
 
-TPU_SEEDS = {('v5e', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'): 256}
-"""The TPU cells' declared draws where `FEWEST_SEEDS` leaves a verdict open: the gated delta net's bf16
-template cell, its write gate's and decay's gradients spread across draws as its H100 sibling's (`SEEDS`),
-inconclusive at 40 on a v5e."""
-
-
 @matrix_cell("recurrence_tpu", TPU_CASES)
 def a_recurrences_training_step_on_a_tpu_is_on_par(case: tuple[str, ...]) -> None:
-    """`_on_par` of a TPU's case at its declared seeds (`TPU_SEEDS`; the TPU tier's flow,
-    tests/test_ssd_kernel.py)."""
-    _on_par("recurrence_tpu", case, TPU_SEEDS.get(case, FEWEST_SEEDS))
-
-def a_gated_delta_nets_training_step_at_a_models_widths_is_on_par(generation_name: str) -> None:
-    """`_on_par` of the gated delta net's 16-bit training step on the template, on `generation_name`'s GPU,
-    at Qwen3.5-27B's widths (`MODEL_WIDTHS`): on mma.sync (an A100's, an RTX PRO 6000's) its solve's merges
-    issue their supports' instructions alone (`recurrence_algebra.doubled`), which an interpreter issues
-    whole (row 13234)."""
-    _on_par("recurrence", (generation_name, "gated delta net", "mosaic_gpu", "bfloat16", "one"),
-            widths="Qwen3.5-27B")
+    """`_on_par` of a TPU's case (the TPU tier's flow, tests/test_ssd_kernel.py)."""
+    _on_par("recurrence_tpu", case)
 
 
 SHARDED_SEEDS = 8

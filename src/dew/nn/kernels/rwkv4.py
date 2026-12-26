@@ -7,10 +7,9 @@ channel's past held as a numerator and a denominator scaled by a running maximum
              beta' = e^{w + eps - eps'} beta + e^{k_t - eps'}
 
 with `w = -exp(time_decay)` a channel's decay and `u` (time_first) the current token's bonus. Width one a
-channel holds no product, so its selector (`WKV4`) runs it on the recurrence template's channel walk
-(`templates.recurrence.wkv4`) where it takes the call, else on the portable math: a span's carry composes
-with the next's associatively (`joined`), one `associative_scan` of every token's `(e^{k} v, e^{k}, max k, 1)`
-over the sequence, segmented at packed documents' first tokens."""
+channel holds no product: it runs on the portable math, a span's carry composing with the next's
+associatively (`joined`), one `associative_scan` of every token's `(e^{k} v, e^{k}, max k, 1)` over the
+sequence, segmented at packed documents' first tokens."""
 
 from __future__ import annotations
 
@@ -19,13 +18,9 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
 
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map, varying_like
-
-from .generation import Choice
-from .recurrence_chunk import ChannelCase, _per_product
+from dew.nn.sharding import varying_like
 
 EMPTY = -jnp.inf
 """An empty past's running maximum: a span that holds no token, so it never stands for a token's (a finite
@@ -55,7 +50,7 @@ def joined(decay, *, numerators: Callable = _weighed, denominators: Callable = _
     """The composition of a span with the span after it (`associative_scan`'s operator): the earlier one's
     past decayed by `decay` once a token of the later one, both rescaled to their larger maximum, where the
     later one begins no document; `numerators` and `denominators` weigh each value (`_weighed`'s, or another
-    form's, the template's scaled values, `templates.recurrence.wkv4`)."""
+    form's)."""
 
     def join(before: SpanCarry, after: SpanCarry) -> SpanCarry:
         aged = before.top + after.tokens * decay
@@ -95,50 +90,17 @@ def _operands(time_decay, time_first, key, value, state):
     return decay, bonus, jnp.asarray(key, state.dtype), jnp.asarray(value, state.dtype), state, dtype
 
 
-WKV4 = ChannelCase.selector(Choice.WKV4, 'keys and values', 'ledger 1455')
-
-
-def wkv4_kernel(key, value, *operands) -> str:
-    """Both input dtypes determine the launch's output and the arithmetic it must support."""
-    return ChannelCase.kernel(WKV4, jnp.result_type(key, value), key, value, *operands)
-
-
 def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     """RWKV4's WKV over a sequence. `time_decay` and `time_first` `[C]` (the decay `w = -exp(time_decay)`,
     the bonus `u`), `key` and `value` `[B, S, C]`; `state` `[B, 3, C]` the carry entering (fla's alpha,
     beta and eps; an empty past where None); `starts` `[B, S]` each packed document's first token, which
     enters an empty past. Returns `(out [B, S, C] in the inputs' dtype, state [B, 3, C] in at least fp32)`,
-    as fla's `fused_recurrent_rwkv4` (its state's last token), on the kernel its selector gives each product
-    (`WKV4`, `recurrence_chunk._per_product`): the recurrence template's walk, interpreted off a GPU where a
-    call names it, per shard of rows on a mesh (`manual_map`); or the portable scan (`scanned`). A call of
-    no tokens walks none: its final carry is the one entering."""
+    as fla's `fused_recurrent_rwkv4` (its state's last token), on the portable scan (`scanned`). A call of no
+    tokens walks none: its final carry is the one entering."""
     if key.shape[1] == 0:
         *_, state, dtype = _parameters(time_decay, time_first, key, value, state)
         return jnp.zeros(key.shape, dtype), state
-
-    def template(decay, bonus, key, value, state, *given):
-        from .templates.recurrence import mainloop, wkv4 as launches
-
-        family, interpreted = mainloop.issued(jnp.float32)
-        return launches.wkv4(decay, bonus, key, value, state, given[0] if given else None, family=family,
-                             interpret=interpreted)
-
-    def run(kernel, time_decay, time_first, key, value, state, starts):
-        if kernel != 'mosaic_gpu':
-            return scanned(time_decay, time_first, key, value, state, starts)
-        decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
-        rows, _ = grouped_heads((*key.shape[:2], 1, key.shape[-1]), 1)
-        three, one = P(rows, None, None), P(None)
-        # Each channel widens at the load. A mixed pair keeps its storage dtypes until then.
-        operands = (decay, bonus, key, value, carry, *(() if starts is None else (starts,)))
-        specs = (one, one, three, three, three, P(rows, None))[:len(operands)]
-        return manual_map(template, specs, (three, three))(*operands)
-
-    # The decay and bonus (operands 0 and 1) are the call's parameters.
-    given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
-    chooser = WKV4.bound(lambda product: wkv4_kernel(key, value, *given))
-    # The starts among the operands, so the axes they vary over the others vary over too.
-    return _per_product(chooser, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
+    return scanned(time_decay, time_first, key, value, state, starts)
 
 
 def scanned(time_decay, time_first, key, value, state=None, starts=None):

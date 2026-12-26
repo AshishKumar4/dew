@@ -1,14 +1,14 @@
-"""A turned call on the recurrence template (`recurrence.Hooks.turns`, Mamba-3's rotating basis).
+"""A turned call of the chunked op (`recurrence.Hooks.turns`, Mamba-3's rotating basis) on unturned launches.
 
-The template's kernels take no turn. A turned call's queries and keys are turned into each document's own
-frame (`frames`: its turns through each token, from the document's first), so the template's pairs and
-memories read their relative turn, `q_s . R(Phi_u - Phi_s) k_u`, as the turned recurrence does, and its final
-memory is turned back by its document's last angle (`call`). The turns' gradient is formed in the crossing
-form (`turn_gradient`): a token's turn moves each pair it lies between, `u < t <= s`, and no other, so its
-cotangent sums those pairs' terms alone. Formed as a suffix sum of each token's frame cotangent (the turned
-keys' and queries' gradients against their quarter turns, mamba_ssm's `angle_dt` backward), its terms are
-each a turned key's or query's size and cancel to the template's rounding of those gradients (row
-7419)."""
+The chunked op's launches (Rime's, the TPU's scan, the portable math's) take no turn. A turned call's queries
+and keys are turned into each document's own frame (`frames`: its turns through each token, from the
+document's first), so the launch's pairs and memories read their relative turn, `q_s . R(Phi_u - Phi_s) k_u`,
+as the turned recurrence does, and its final memory is turned back by its document's last angle (`call`).
+The turns' gradient is formed in the crossing form (`turn_gradient`): a token's turn moves each pair it lies
+between, `u < t <= s`, and no other, so its cotangent sums those pairs' terms alone. Formed as a suffix sum of
+each token's frame cotangent (the turned keys' and queries' gradients against their quarter turns,
+mamba_ssm's `angle_dt` backward), its terms are each a turned key's or query's size and cancel to the
+launch's rounding of those gradients (row 7419)."""
 import functools
 from collections.abc import Callable
 
@@ -20,7 +20,7 @@ from dew.algebra import scan
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.documents import within_documents
 from dew.nn.kernels import generation
-from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, scatter_rows
+from dew.nn.kernels.chunked_launch import AlignedDocuments, Forked, entry_write, first_tokens
 from dew.nn.kernels.recurrence_algebra import prefix_difference, suffix_sums, sums_before
 from dew.nn.precision import at_least_fp32, compensated_add
 from dew.nn.scatter import gather_positions
@@ -120,15 +120,15 @@ def call(launch: Callable, query, key, value, g, beta, state, skip, turn, starts
          group: int, documents=None, held: int = 0, entry=None,
          context=None) -> tuple[jax.Array, jax.Array]:
     """`launch(context, query, key, value, g, beta, state, skip, entry, turning)`'s `(output, final memory)`
-    (the template's, `context` the arrays it reads beside them, an operand of the rule, closed over by none of
-    its maps; its memories `[B, H, K, V]`) of a call whose state turns its first `A` key pairs each token by
-    `turn` `[B, T, H, A]` (`recurrence.Hooks.turns`), `starts` `[B, T]` each document's first token or None, a
-    readout `apart` from its token's `group` of writes where `group` is past one (`mainloop.Call.apart`): each
-    document read in its own last token's frame, its queries and keys turned by their own turns less its
-    last's (`frames`, `_in_last_frame`), in at least fp32 and rounded once to their dtype, and the memory it
-    enters turned in by minus its own turns, so a document's arithmetic reads no other's turns and the final
-    memory each leaves is in its own last frame, the recurrence's. A forked call (`documents`, its `(firsts,
-    loads, stores)` or `(firsts, loads, stores, adds)` `[B, D]` and `held` stored slots,
+    (an unturned launch's, `context` the arrays it reads beside them, an operand of the rule, closed over by
+    none of its maps; its memories `[B, H, K, V]`) of a call whose state turns its first `A` key pairs each
+    token by `turn` `[B, T, H, A]` (`recurrence.Hooks.turns`), `starts` `[B, T]` each document's first token
+    or None, a readout apart from its token's `group` of writes where `group` is past one (`recurrence.Hooks`'
+    'apart'): each document read in its own last token's frame, its queries and keys turned by their own turns
+    less its last's (`frames`, `_in_last_frame`), in at least fp32 and rounded once to their dtype, and the
+    memory it enters turned in by minus its own turns, so a document's arithmetic reads no other's turns and
+    the final memory each leaves is in its own last frame, the recurrence's. A forked call (`documents`, its
+    `(firsts, loads, stores)` or `(firsts, loads, stores, adds)` `[B, D]` and `held` stored slots,
     `chunked_launch.Forked`'s; `state` its table's given memories `[B, S', H, K, V]`; `entry` its documents'
     entry writes `(key [B, D, R, H, K], value [B, D, R, H, V], weight [B, D, H])` or None) has its walk turn
     each memory a document takes up as it loads it (`launch`'s `turning`, `chunked_launch.Forked.turning`)
@@ -143,8 +143,7 @@ def call(launch: Callable, query, key, value, g, beta, state, skip, turn, starts
 
 def bound(query, key, value, state, entry, turn, starts, documents) -> tuple:
     """The operands `call` gives its launch, `(query, key, state, entry, turning)`: its queries, keys, memory
-    entering and entry keys in its documents' frames and a forked call's load rotation (`_framed`), so a
-    selector binds the launch that runs (`recurrence_chunk._turned_launch`)."""
+    entering and entry keys in its documents' frames and a forked call's load rotation (`_framed`)."""
     framed, turning, _ = _framed(query, key, state, entry, turn,
                                  _documents_starts(starts, documents, value.shape[1]), documents)
     return (*framed, turning)
@@ -154,12 +153,7 @@ def _documents_starts(starts, documents, length: int):
     """A call's documents' first tokens: a forked call's documents begin at their first slots (`documents`'
     `firsts`), whatever `starts` it gave (a call giving its firsts alone read as one
     document); another's `starts`."""
-    if documents is None:
-        return starts
-    # Each document's first token `[B, T]` of its first slots `[B, D]` (one past a row's last, none).
-    firsts = jnp.asarray(documents[0], jnp.int32)
-    return scatter_rows(rows_like(jnp.zeros((firsts.shape[0], length), bool), firsts), firsts,
-                        jnp.ones_like(firsts, bool))
+    return starts if documents is None else first_tokens(documents[0], length)
 
 
 def _turned_primal(launch, scale, group, held, query, key, value, g, beta, state, skip, entry, turn, starts,
@@ -324,7 +318,7 @@ def _turned(launch, scale: float, group: int, held: int) -> Callable:
     def portable(*operands):
         return _turned_primal(launch, scale, group, held, *operands)
 
-    return bind(Statement("test_a_turned_template_call_holds_every_order", meaning=portable),
+    return bind(Statement("test_a_turned_call_holds_every_order", meaning=portable),
                 Realization(portable, launch=True, forward=forward, pulled=pulled, primal=portable,
                             traced=True))
 
@@ -471,7 +465,7 @@ def _frames_turn_gradient(framed, cotangents, entering, d_entering, starts, *, p
 
 def turn_gradient(query, key, value, d_out, g, beta, state, d_final, turn, starts, *, scale: float,
                   group: int, pairs: int, documents=None, held: int = 0, entry=None) -> jax.Array:
-    """The cotangent of each token's turn `[B, T, H, A]` of a turned call on the template (`call`), in the
+    """The cotangent of each token's turn `[B, T, H, A]` of a turned call (`call`), in the
     crossing form: `sum_{u < t <= s} dA_su (J q_s) . k_u` over its pairs, `dA_su` a pair's score's cotangent
     (`scale beta_u` times its decays and `do_s . v_u`, of later groups of `group` where a readout is apart
     from its group's writes), `query` and `key` the unrotated queries and keys `[B, T, H, K]`, `value` and
@@ -683,7 +677,7 @@ def _packed(query, key, value, d_out, g, beta, turn, state, d_final, starts, *, 
 def _laid_documents(query, key, value, d_out, g, beta, turn, given, d_final, documents, entry, *,
                     scale: float, turned: int, held: int, group: int, chunk: int):
     """`turn_gradient`'s chunks of a forked call: each document laid from a chunk's edge (padded to whole
-    chunks, as the template and the portable math lay it), the memories entering each chunk (in its opening
+    chunks, as the launches lay it), the memories entering each chunk (in its opening
     frame) walked through the call's table (a document's first chunk enters its `loads` slot's memory, its
     `adds` slot's where given, and its entry write, its last leaves its final in its `stores` slot; slot zero
     none, the next `S'` the given memories `given`, then the stored ones), and their cotangents (in each

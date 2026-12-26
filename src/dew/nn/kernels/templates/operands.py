@@ -85,8 +85,7 @@ class Parts:
     @property
     def T(self) -> "Parts":
         """Its transpose, each part's view: a part already read transposed gives back its stored block, so
-        no view stacks two transposes, which Pallas TPU's interpreter cannot index
-        (`mainloop_backward._coarse_read_issue`)."""
+        no view stacks two transposes, which Pallas TPU's interpreter cannot index."""
         return Parts((_transposed(ref) for ref in self.refs), self.dtype)
 
     def rows(self, start, count: int) -> "Parts":
@@ -336,7 +335,7 @@ class Issuer:
     def supports(self) -> bool:
         """Whether its products issue a support's terms alone (`supported`): its family's instructions each
         take a tile of their own (`Family.term_tile`, mma.sync's), natively (an interpreter's product is
-        whole). A caller forms a support only where it does (`mainloop._solved`)."""
+        whole). A caller forms a support only where it does."""
         return self.call.family.term_tile is not None and not self.call.interpret
 
     def supported(self, name: str, lhs, rhs, support: product.Support) -> jax.Array:

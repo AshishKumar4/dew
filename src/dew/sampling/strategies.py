@@ -29,6 +29,7 @@ from jax import lax
 from jax.experimental import checkify
 from jax.typing import ArrayLike
 
+from dew._cache import donated_state
 from dew._distributions import counted, row_draw, wellformed
 from dew.batch import Variables
 from dew.layout import prefix_sum
@@ -499,11 +500,7 @@ def _sample_rows(state: DecoderState, start: StepState, ops: DecodeOps,
                         None if grammar is None else (grammar, automaton))
         stopped = active & drew.finished.done
         # The loop's next state replaces the one it hands the step: each recurrent state steps in place
-        # (`donated_state`), where written apart the carry copied it back each step (row 14174). Imported
-        # where a loop steps: the recurrence template's module loads Mosaic GPU's dialects, 2.2 s of every
-        # import of the sampling stack.
-        from dew.nn.kernels.templates.recurrence.step import donated_state
-
+        # (`donated_state`), where written apart the carry copied it back each step (row 14174).
         # A row feeds the token it drew where it draws again: the budget's last is fed by none
         # (`written_slots`).
         with donated_state():
@@ -749,7 +746,6 @@ def _beam_search(state: DecoderState, start: StepState, ops: DecodeOps,
         # the buffers the loop carries, which their gather made states of their own, where stepped in place
         # on the gathered rows the loop copied each back. A run's bank holds its layers before its rows
         # (`kv_cache.row_axis`), whichever way the stack came to scan.
-        from dew.nn.kernels.templates.recurrence.step import donated_state
         from dew.nn.kv_cache import row_axis
 
         banked = any(row_axis(path) for path, _ in jax.tree_util.tree_leaves_with_path(carry.state.cache))
