@@ -81,6 +81,7 @@ from dew.interop.routes import (
     unread_overrides,
 )
 from dew.interop.safetensors_io import MAX_SHARD_SIZE, LazyTensors, joined_tensors, tensor_specs
+from dew.interop.source_options import PackedLayout
 from dew.interop.saved_sources import (
     RunModel,
     RunPipeline,
@@ -516,7 +517,8 @@ class Pretrained(decoders.ReleaseRecord):
              trust_remote_code: bool | None = None, text_only: bool = False,
              prediction_depths: int | None = None, dex: DifferentialExtension | None = None,
              precision: Numerics | str | None = None,
-             step: int | str | None = None, ema: bool | None = None, packed_weights: bool = False) -> Self:
+             step: int | str | None = None, ema: bool | None = None,
+             packed_weights: bool | PackedLayout = False) -> Self:
         """Load a source as a native Flax model with explicit parameter trees, as the kind of source it is.
 
         `name_or_dir` is a local HF directory or a Hub model ID. Decoder, tower and projector weights keep
@@ -1281,7 +1283,7 @@ class _Options:
     overrides: Mapping[str, object] | None = None
     text_only: bool = False
     prediction_depths: int | None = None
-    packed_weights: bool = False
+    packed_weights: bool | PackedLayout = False
     dex: DifferentialExtension | None = None
     kind: type[Pretrained] = Pretrained
     """The kind of source the load was called on (`PretrainedDecoder.load`)."""
@@ -1330,7 +1332,8 @@ class _Options:
                 binding = decoder_binding(routed.config, routed.route, held, codec, headers=True)
                 return decoders.expert_slots(binding)
 
-            quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
+            if not isinstance(self.packed_weights, PackedLayout):
+                quantized_loads.refuse_unrounded(headers, codec, self.dtype, slots=slots)
 
 
 class RecordedBundle(NamedTuple):
@@ -2238,7 +2241,7 @@ def _translated(config: Mapping[str, object],
     loop, config = loops.stated(config), loops.without_section(config)
     tensors, own = (tensors, {}) if loop is None else loops.apart(tensors, config)  # A residual-read loop's.
     banks: dict[str, PackedBank] = {}
-    packed: tuple[dict[str, QuantizedWeight], str | None] | None = None
+    resume = options.packed_weights if isinstance(options.packed_weights, PackedLayout) else None
     aliases: tuple[tuple[str, str], ...] | None = None
     given, param_dtype, reading = tensors, options.param_dtype, options
     # The source's quantization, resolved once for every reader of it below.
@@ -2249,24 +2252,17 @@ def _translated(config: Mapping[str, object],
         from dew.interop.quantized_weights import source_aliases
 
         packing, banks, compared = quantized_loads.packed_banks(
-            tensors, codec, slots=decoders.expert_slots(binding), dtype=options.dtype)
-        # Every spelling of a weight checked equal on the source's values, a packed one's and a dense
-        # alias's alike, before the banks' unread leaves take their places (`source_aliases`).
+            tensors, codec, slots=decoders.expert_slots(binding),
+            dtype=options.dtype if resume is None else None)
         aliases = source_aliases(tensors, config, codec, binding=binding, packed=compared)
-        tensors = packing
-        # Its leaves translated as views read when placed, as a streaming load's: the banks' unread leaves
-        # are replaced before any is read (`quantized_loads.with_banks`), the rest read below where the
-        # load places none.
+        # On resume translate every decoded shape first. Only the bindings
+        # reveal which banks the selected step actually served packed.
+        if resume is None:
+            tensors = packing
         reading = replace(options, streaming=options.streaming or bool(banks))
-        # The banks are the source's quantized weights, written back as stored, on their codec's grid,
-        # served packed, undecoded.
-        packed = (weight_records(codec, given, banks, None), codec.scale_dtype(given)) if banks else None
     tensors, quantized, scale_dtype, checked = decoded_weights(
         tensors, config, codec, declared_dtype(config, tensors) if param_dtype == AUTO else param_dtype,
         binding=binding, aliases=aliases)
-    if packed is not None:
-        quantized, scale_dtype = {**quantized, **packed[0]}, packed[1]
-    grid = stored_grid(quantized)
     match binding:
         case None:
             from dew.interop import diffusion_gemma
@@ -2283,8 +2279,14 @@ def _translated(config: Mapping[str, object],
                                     quantized=codec is not None, verified=isinstance(route, VerifiedRoute))
         case wrapper:
             built = _wrapper_source(config, wrapper, tensors, directory, reading, checked)
-    model, variables = quantized_loads.input_quantization(built.model, built.variables, built.layouts, codec,
-                                                          grid)
+    if banks and codec is not None:
+        if resume is not None:
+            banks = quantized_loads.resumed_banks(built.model, resume.variables, built.layouts,
+                                                   built.stacks, banks, options.dtype)
+        quantized.update(weight_records(codec, given, banks, None))
+        scale_dtype = codec.scale_dtype(given)
+    model, variables = quantized_loads.input_quantization(
+        built.model, built.variables, built.layouts, codec, stored_grid(quantized))
     variables = quantized_loads.with_banks(variables, built.layouts, banks, stacks=built.stacks)
     if banks and not options.streaming:
         variables = jax.tree.map(lambda leaf: leaf.read() if isinstance(leaf, SourceLeaf) else leaf,

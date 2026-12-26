@@ -77,6 +77,15 @@ class SourcePlacement(TypedDict, total=False):
     layout: Layout
 
 
+@dataclasses.dataclass(frozen=True)
+class PackedLayout:
+    """The model's stored variable shapes. Their collections decide which
+    matrices a resume keeps packed without rereading the source values.
+    """
+
+    variables: Mapping[str, object]
+
+
 class SourceBuild(TypedDict, total=False):
     """`Pretrained.load`'s keywords for what a run builds of its source (`SourceOptions.keywords`)."""
 
@@ -84,7 +93,7 @@ class SourceBuild(TypedDict, total=False):
     prediction_depths: int | None
     modeling_overrides: Mapping[str, object] | None
     dex: DifferentialExtension | None
-    packed_weights: bool
+    packed_weights: bool | PackedLayout
     step: int | str | None
     ema: bool | None
 

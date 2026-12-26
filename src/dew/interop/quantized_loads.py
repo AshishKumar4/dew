@@ -125,11 +125,14 @@ def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
     no headers (PyTorch pickles alone) read."""
     if np.dtype(dtype) == np.dtype(jnp.bfloat16) or (held := tensors()) is None:
         return
-    _packing(held, quantization, slots(held), dtype)
+    # Only a definite bank can refuse a full read before its values
+    # arrive. One unresolved scale decides its entire routed projection.
+    _packing(held, quantization, slots(held), dtype, headers=True)
 
 
 def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
-             slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike) -> dict[str, PackedWeight | str]:
+             slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None, *,
+             headers: bool = False) -> dict[str, PackedWeight | str]:
     """A routed projection packs all its members together. Include ordinary
     matrices and aliases beside the quantized names, since either can make
     a partial stack ineligible. A layer's other projections are independent.
@@ -143,20 +146,60 @@ def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
             stacks.setdefault(slot[0], []).append(name)
         elif isinstance(packed := weights.get(name), PackedWeight) and packed.requires_stack:
             weights[name] = "its layer multiplies a decoded matrix outside a routed expert bank"
+    if headers:
+        for name, candidate in weights.items():
+            if isinstance(candidate, PackedWeight) and candidate.unread_scales:
+                weights[name] = "packing depends on the stored scales"
     for members in stacks.values():
         if any(name not in weights or isinstance(weights[name], str) for name in members):
             for name in members:
                 if isinstance(weights.get(name), PackedWeight):
                     weights[name] = "another expert in its stack is dense"
-    if np.dtype(dtype) != np.dtype(jnp.bfloat16) and any(isinstance(x, PackedWeight)
-                                                         for x in weights.values()):
-        raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
-                         f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
+    if dtype is not None and any(isinstance(x, PackedWeight) for x in weights.values()):
+        _check_products(dtype)
     return weights
 
 
+def _check_products(dtype: DTypeLike) -> None:
+    if np.dtype(dtype) != np.dtype(jnp.bfloat16):
+        raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
+                         f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
+
+
+def resumed_banks(model: nn.Module, stored: Variables, layouts: tuple[WeightLayout, ...],
+                  stacks: Mapping[str, decoder_parts.Stacked] | None, banks: Mapping[str, PackedBank],
+                  dtype: DTypeLike) -> dict[str, PackedBank]:
+    """Resolve a header-only read by the selected step's collections.
+    Use the same translation paths for individual experts, fused stacks
+    and wrappers, and read any scanned runs in their per-layer form.
+    """
+    from dew.nn.backbones.layer_names import stored_layers
+    from dew.quantization import QUANTIZATION
+
+    tree = stored_layers(model, stored, banks=True, lazily=True)
+    held = tree.get(QUANTIZATION, {})
+    bound = {layout.name: layout for layout in layouts}
+
+    def packed(name: str) -> bool:
+        stack = None if stacks is None else stacks.get(name)
+        parts = (name,) if stack is None else stack.parts
+        for part in parts:
+            for path in bound[part].paths:
+                node = held
+                for key in path[1:]:
+                    if key not in node:
+                        return False
+                    node = node[key]
+        return True
+
+    selected = {name: bank for name, bank in banks.items() if packed(name)}
+    if selected:
+        _check_products(dtype)
+    return selected
+
+
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization, *,
-                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike = jnp.bfloat16
+                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike | None = jnp.bfloat16
                  ) -> tuple[dict[str, unread.Stored], dict[str, PackedBank], dict[str, unread.Compared]]:
     """`tensors` with each weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken out of the
     source's decoding, and those weights by their source names as packed banks built on the host, exactly the

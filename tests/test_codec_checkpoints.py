@@ -508,6 +508,30 @@ def test_mixtral_mxfp8_members_bind_their_native_expert_slots(tmp_path):
     with pytest.raises(ValueError):
         Pretrained.load(tmp_path, dtype="float32", packed_weights=True, weights=False)
 
+    # One floating scale cannot be decided by its header. The entire
+    # projection decodes, including peers holding representable powers.
+    from dew.config import RunConfig, SourceOptions, TrainerConfig
+
+    tensors[gates[0] + "_scale_inv"][0, 0] = 3
+    save_file(tensors, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    trainer = TrainerConfig(name="adapted", checkpoint_dir=str(tmp_path))
+    run = RunConfig(trainer=trainer, source=SourceOptions(packed_weights=True))
+    live = Pretrained.load(tmp_path, dtype="bfloat16", **run.source_keywords(frozen=True))
+    with trainer.checkpoints("adapted") as checkpoints:
+        checkpoints.save(1, {"variables": live.variables})
+    with trainer._reading("adapted"):
+        resumed = Pretrained.load(tmp_path, dtype="bfloat16", **run.source_keywords(frozen=True))
+    assert all(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(resumed.variables))
+    assert jax.tree.structure(resumed.variables) == jax.tree.structure(live.variables)
+    assert resumed.quantized_dtypes == live.quantized_dtypes
+    with trainer.checkpoints("adapted") as checkpoints:
+        restored, _ = checkpoints.restore({"variables": resumed.variables}, step=1)
+    jax.tree.map(np.testing.assert_array_equal, restored["variables"], live.variables)
+    wide = Pretrained.load(tmp_path, dtype="float32", packed_weights=True)
+    np.testing.assert_array_equal(
+        wide.variables["params"]["layers_0"]["mlp"]["experts"]["gate_proj"]["kernel"][0, :32, 0],
+        tensors[gates[0]][0, :32].astype(np.float32) * 3)
+
 
 def test_a_layers_routed_mxfp8_experts_load_packed_as_the_planes_the_source_stores():
     """A source of FP8 blocks of 32 inputs under powers of two: each layer's routed experts, served packed,

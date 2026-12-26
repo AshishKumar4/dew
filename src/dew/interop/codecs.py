@@ -390,6 +390,8 @@ class PackedWeight:
     rows: DecodedRows
     requires_stack: bool = False
     """An individual projection served in this format only as a member of a routed expert bank."""
+    unread_scales: bool = False
+    """Floating scales whose values decide whether this matrix is representable."""
 
 
 def _paired_bank(pairs: Stored, scales: Stored, scale: Stored, *, signed_zeros: bool) -> PackedBank:
@@ -423,7 +425,8 @@ def _mxfp8_bank(codes: Stored, exponents: Stored) -> PackedBank:
                           jax.ShapeDtypeStruct(scales.shape, scales.dtype))
 
 
-def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows) -> PackedWeight:
+def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows, *,
+                  unread_scales: bool = False) -> PackedWeight:
     """An MXFP8 weight stored `[..., out, in]` float8_e4m3fn under `[..., out, in / 32]` E8M0 bytes, decoded
     by `rows`, as `formats.MxFp8Bank` holds it: K-major, its planes the stored tensors (`_mxfp8_bank`)."""
     if (codes.dtype != ml_dtypes.float8_e4m3fn or codes.shape[-1] % GROUP
@@ -431,7 +434,7 @@ def _mxfp8_weight(name: str, codes: Stored, exponents: Stored, rows: DecodedRows
         raise ValueError(f"{name} is MXFP8, F8_E4M3 values under one exponent per {GROUP}, got {codes.dtype} "
                          f"{codes.shape} under {exponents.shape}")
     return PackedWeight(tuple(codes.shape), partial(_mxfp8_bank, codes, exponents), rows,
-                        requires_stack=codes.ndim == 2)
+                        requires_stack=codes.ndim == 2, unread_scales=unread_scales)
 
 
 @dataclass(frozen=True)
@@ -1016,7 +1019,8 @@ def _fp8_as_packed(tensors: Mapping[str, Stored], name: str, *, mxfp8: bool) -> 
     if exponents is None:
         return "it holds a scale that is no E8M0 power of two"
     return _mxfp8_weight(name, codes, exponents, lambda start, stop: dequantize_fp8_blocks(
-        codes[start:stop], scales[start:stop], (1, GROUP)))
+        codes[start:stop], scales[start:stop], (1, GROUP)),
+        unread_scales=not unread.valued(scales) and scales.dtype not in _E8M0_DTYPES)
 
 
 _TABLE_SHARD = re.compile(r"\.shard_(\d+)\.weight$")
