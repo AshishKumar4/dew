@@ -258,6 +258,69 @@ def test_device_time_reads_a_calls_kernels_and_hands_cupti_to_a_profiler_however
     assert found == dict.fromkeys(outcomes, True), found
 
 
+def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    from jax.experimental.mosaic.gpu import profiler
+
+    from dew.telemetry.benchmark import UNGRAPHED_FLAG, CuptiHeld, NoKernels, device_time
+    from dew.telemetry.profile import Profiler
+
+    class Subscriber:
+        owner: object | None = None
+
+        def __init__(self, *, finalize=True):
+            self.finalize = finalize
+
+        def measure(self, fn, *, aggregate):
+            def read():
+                if Subscriber.owner is not None and not isinstance(Subscriber.owner, Subscriber):
+                    raise profiler.CuptiHeldError()
+                if not self.finalize:
+                    Subscriber.owner = self
+                return None, fn()
+            return read
+
+        @staticmethod
+        def finalize_process():
+            Subscriber.owner = None
+
+    monkeypatch.setattr(profiler, "Cupti", Subscriber)
+    monkeypatch.setenv("XLA_FLAGS", UNGRAPHED_FLAG)
+    with run_from("timing", "tools") as window:
+        instrument = window.instrument()
+    with pytest.raises(NoKernels), device_time() as timing:
+        timing.seconds(lambda: None)
+    assert Subscriber.owner is None
+    # The first thread exits between the second thread's launch and its result. Neither caller
+    # overlaps the other's measurement, but the second still needs its subscription.
+    with ThreadPoolExecutor(1) as worker, ExitStack() as first:
+        earlier = worker.submit(first.enter_context, device_time()).result()
+        worker.submit(earlier.seconds, lambda: [("first", 1.0)]).result()
+
+        def waiting():
+            worker.submit(first.close).result()
+            assert Subscriber.owner is not None
+            return [("second", 2.0)]
+
+        with instrument.device_time() as later:
+            assert later.seconds(waiting) == 0.002
+    assert Subscriber.owner is None
+    # A competitor can take over after the last call, even when no further read sees the conflict.
+    for capture in (False, True):
+        Subscriber.owner = None
+        with ExitStack() as stack:
+            with instrument.device_time() as timing:
+                assert timing.seconds(lambda: [("kernel", 1.0)]) == 0.001
+                other = stack.enter_context(Profiler(tmp_path, reports=False)) if capture else object()
+                Subscriber.owner = other
+                if not capture:
+                    with pytest.raises(CuptiHeld):
+                        timing.seconds(lambda: None)
+            assert Subscriber.owner is other
+
+
 @pytest.mark.compiles_at_run(reason=AT_RUN)
 def test_a_timing_runs_a_call_without_the_command_buffers_its_process_runs(monkeypatch):
     """In a process whose XLA runs command buffers, which CUPTI does not read whole (a conditional node's
