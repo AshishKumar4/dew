@@ -9,7 +9,6 @@ tests/reference_error.py's rule.
 
 
 import contextlib
-import functools
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +36,7 @@ SHARDED_SEEDS = 8
 
 def training_draw(length: int, parts, dtype, seed: int):
     """A training shape's draw of two rows by seed: the projection, the taps and the pieces' cotangents, on
-    the host, so the gate widens them there for the truth (`row_truth`) and the arms take them to the device
+    the host, so the gate widens them for the row-wise truth and places each operand on the device
     each call. Two rows: a row's tokens are the distances' terms, and the float64 truth of more rows outgrew
     a GPU's memory. Drawn by JAX's generator, which `jax.eval_shape` traces without drawing: a GPU
     tier's prepare learns each staged draw's shapes so (`arm_store._first_draws`), where NumPy's drew
@@ -107,24 +106,6 @@ def truth(x, weights, shift, valid, parts, grads, activation=True, segments=None
         wide = jax.tree.map(lambda a: None if a is None else jnp.asarray(a, jnp.float64), (x, weights, shift))
         return run(xla_conv1d, *wide, valid, parts, jnp.float64,
                    tuple(jnp.asarray(grad, jnp.float64) for grad in grads), activation, segments)
-
-
-def row_truth(x, weights, parts, grads, segments):
-    """`truth`'s pieces and gradients of `x` and the taps, on the host's CPU, a row at a time: each row's
-    pieces and input gradient its own, the taps' gradient the rows' summed in float64. On a GPU, a 9B's
-    float64 rows beside its arms filled a tier process's share (row 6755's theme)."""
-    cpu = jax.devices("cpu")[0]
-    with jax.default_device(cpu):
-        weights = jax.device_put(weights, cpu)
-        rows = [jax.device_get(truth(jax.device_put(x[i:i + 1], cpu), weights, None, None, parts,
-                                     jax.device_put(tuple(grad[i:i + 1] for grad in grads), cpu),
-                                     segments=None if segments is None else jax.device_put(
-                                         segments[i:i + 1], cpu)))
-                for i in range(x.shape[0])]
-    pieces = tuple(np.concatenate([row[0][k] for row in rows]) for k in range(len(rows[0][0])))
-    dx = np.concatenate([row[1][0] for row in rows])
-    dtaps = functools.reduce(np.add, (np.asarray(row[1][1], np.float64) for row in rows))
-    return pieces, (dx, dtaps, *rows[0][1][2:])
 
 
 CONV_SHAPES = [
