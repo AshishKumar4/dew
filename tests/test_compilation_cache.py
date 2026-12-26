@@ -118,12 +118,13 @@ keys = jax.ShapeDtypeStruct((1, 128, 2, 64), jnp.bfloat16, sharding=placed)
 decay = jax.ShapeDtypeStruct((1, 128, 2), jnp.float32, sharding=placed)
 beta = jax.ShapeDtypeStruct((1, 128, 2), jnp.bfloat16, sharding=placed)
 opaque = contextvars.ContextVar("opaque_unportable_state", default=None)
+contexts = collections.defaultdict(object)
 
 with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
     for at, spec in enumerate(sys.argv[1].split(",")):
         precision, _, unstated = spec.partition(":")
         served.append(collections.Counter())
-        token = opaque.set(object()) if unstated else None
+        token = opaque.set(contexts[unstated]) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
                 jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at).trace(keys, decay, beta).lower()
@@ -168,13 +169,11 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert both[1].get("miss") and not both[1].get("hit"), both
     assert both[2].get("hit") and not both[2].get("miss"), both
     assert both[3].get("hit") and not both[3].get("miss"), both
-    # An unstated (opaque context) trace neither inherits an existing portable entry by name nor poisons the
-    # portable name for later traces: each unstated lowering keys by its own portable body instead (19511).
-    mixed = lowered("default,highest:opaque,default,highest:opaque", cache="unstated")
-    assert mixed[0].get("miss") and not mixed[0].get("hit"), mixed
-    assert mixed[1].get("miss") and not mixed[1].get("hit"), mixed
-    assert mixed[2].get("hit") and not mixed[2].get("miss"), mixed
-    assert mixed[3].get("hit") and not mixed[3].get("miss"), mixed
+    # Equal local contexts share a name under the same precision. A different caller's opaque
+    # value gets a distinct symbol even when it traced the same arithmetic.
+    mixed = lowered("default,highest:a,default,highest:a,highest:b,highest:a", cache="unstated")
+    for result, hit in zip(mixed, (False, False, True, True, False, True), strict=True):
+        assert bool(result.get("hit")) == hit and bool(result.get("miss")) != hit, mixed
     first_unstated = lowered("default:opaque,default,default", cache="unstated_first")
     assert first_unstated[0].get("miss") and not first_unstated[0].get("hit"), first_unstated
     assert first_unstated[1].get("miss") and not first_unstated[1].get("hit"), first_unstated
