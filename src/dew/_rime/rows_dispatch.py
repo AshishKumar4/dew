@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import NamedTuple, NotRequired, Protocol
 
 import jax
@@ -18,7 +18,7 @@ from dew._rime import composites
 from dew._rime.composites.common import _IO_DTYPE_TAGS
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import INHERENT
-from dew.nn.kernels.selection import Kernel, Requirement
+from dew.nn.kernels.selection import Kernel, Refusal, Requirement, analysed
 
 
 class RowNormAttrs(TypedDict):
@@ -46,14 +46,6 @@ class BackwardNormAttrs(RowNormAttrs):
     epilogue_hook: str | None
 
 
-class OperandDtypes(TypedDict, total=False):
-    """The operands' dtype tags that are not the rows', as Rime's planner takes them."""
-    out_dtype: str
-    weight_dtype: str
-    gate_dtype: str
-    branch_dtype: str
-
-
 class CollapsedNormAttrs(TypedDict):
     """The `mhc_collapsed_norm` attributes of one direction: an activation's program after the norm forward,
     its slope's reverse (`epilogue_hook`)."""
@@ -68,9 +60,9 @@ class CollapsedNormAttrs(TypedDict):
 
 @dataclasses.dataclass(frozen=True)
 class RowNormDesc:
-    """Native Rime row-norm / collapsed-norm descriptor shared by planning and composite emission."""
+    """A norm's attributes as Rime's row norm and collapsed norm composites take them (their dtypes read off
+    their operands)."""
 
-    io_dtype: str
     residual: str = "none"
     gate_form: str = "none"
     gate_activation: str = "silu"
@@ -82,14 +74,6 @@ class RowNormDesc:
     weight_period: int = 1
     inject_group_size: int = 1
     collapsed_streams: int | None = None
-    out_dtype: str | None = None
-    """The output's (and its cotangent's) dtype tag where it is not the rows' (`io_dtype`)."""
-    weight_dtype: str | None = None
-    """The weight's dtype tag where it is not the rows' (an fp32 scale beside bf16 rows)."""
-    gate_dtype: str | None = None
-    """The gate's dtype tag where it is not the rows'."""
-    branch_dtype: str | None = None
-    """The residual branch's dtype tag where it is not the rows'."""
     has_total: bool = False
     """Whether the forward reads each row's sum of squares as an operand (a projection's epilogue's), its
     first pass skipped."""
@@ -122,20 +106,6 @@ class RowNormDesc:
             "inject_group_size": self.inject_group_size,
         }
 
-    def operand_dtypes(self) -> OperandDtypes:
-        """The operands' dtype tags that are not the rows', as Rime's planner takes them (a composite reads
-        them off its operands)."""
-        tags: OperandDtypes = {}
-        if self.out_dtype is not None:
-            tags["out_dtype"] = self.out_dtype
-        if self.weight_dtype is not None:
-            tags["weight_dtype"] = self.weight_dtype
-        if self.gate_dtype is not None:
-            tags["gate_dtype"] = self.gate_dtype
-        if self.branch_dtype is not None:
-            tags["branch_dtype"] = self.branch_dtype
-        return tags
-
     def collapsed_attrs(self, *, backward: bool) -> CollapsedNormAttrs:
         """Exact `mhc_collapsed_norm` attributes shared by native planner admission and emission."""
         assert self.collapsed_streams is not None
@@ -150,34 +120,9 @@ class RowNormDesc:
         }
 
 
-class _RimeNormCase(Protocol):
+class _Launched(Protocol):
     @property
-    def rime_desc(self) -> RowNormDesc | None: ...
-
-
-class _RimeSwigluCase(Protocol):
-    @property
-    def dtypes(self) -> Sequence[DTypeLike]: ...
-    @property
-    def packed(self) -> bool: ...
-
-
-class _RimeSinkhornCase(Protocol):
-    @property
-    def dtypes(self) -> Sequence[DTypeLike]: ...
-    @property
-    def square(self) -> bool: ...
-    @property
-    def size(self) -> int: ...
-    @property
-    def iters(self) -> int: ...
-
-
-class _RimeBlendCase(Protocol):
-    @property
-    def dtypes(self) -> Sequence[DTypeLike]: ...
-    @property
-    def size(self) -> int: ...
+    def launch(self) -> composites.Launch | None: ...
 
 
 class _NormSpec(Protocol):
@@ -241,93 +186,6 @@ def accepts[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> bo
     except ValueError:
         return False
     return True
-
-
-def accepts_both[R](fn: Callable[..., R], sm: str, io_dtype: str, **kwargs: bool | int | str) -> bool:
-    """Whether a native row emitter admits both `backward=False` and `backward=True`."""
-    return (
-        accepts(fn, sm, io_dtype=io_dtype, backward=False, **kwargs)
-        and accepts(fn, sm, io_dtype=io_dtype, backward=True, **kwargs)
-    )
-
-
-@functools.lru_cache(maxsize=512)
-def row_norm_planned(sm: str, desc: RowNormDesc) -> bool:
-    """Whether Rime's native `row_norm` planner admits both forward and backward for `desc`."""
-    return (
-        accepts(
-            _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=False,
-            has_weight=desc.has_weight, **desc.forward_attrs(), **desc.operand_dtypes(),
-        )
-        and accepts(
-            _rime.codegen_emit_row_norm_ptx, sm, io_dtype=desc.io_dtype, backward=True,
-            has_weight=desc.has_weight, has_stream_cotangent=desc.residual != "none",
-            **desc.backward_attrs(), **desc.operand_dtypes(),
-        )
-    )
-
-
-@functools.lru_cache(maxsize=512)
-def collapsed_norm_planned(sm: str, desc: RowNormDesc) -> bool:
-    """Whether Rime's native `mhc_collapsed_norm` planner admits both forward and backward for `desc`: its
-    output's and weight's dtypes and an activation after it among what it reads (row 20144)."""
-    return all(
-        accepts(_rime.codegen_emit_mhc_collapsed_norm_ptx, sm, io_dtype=desc.io_dtype, backward=backward,
-                has_read_cotangent=backward, out_dtype=desc.out_dtype, weight_dtype=desc.weight_dtype,
-                **desc.collapsed_attrs(backward=backward))
-        for backward in (False, True))
-
-
-@functools.lru_cache(maxsize=256)
-def swiglu_planned(sm: str, io_dtype: str, up_dtype: str, packed: bool) -> bool:
-    """Whether Rime's native `swiglu` planner admits forward and backward for a gate of `io_dtype` and an up
-    of `up_dtype` (the gate's where packed), apart or `packed`."""
-    return accepts_both(_rime.codegen_emit_swiglu_ptx, sm, io_dtype, up_dtype=up_dtype, packed=packed)
-
-
-@functools.lru_cache(maxsize=512)
-def sinkhorn_planned(sm: str, io_dtype: str, dim: int, iters: int) -> bool:
-    """Whether Rime's native `sinkhorn` planner admits forward and backward for `(dim, iters)`."""
-    return accepts_both(_rime.codegen_emit_sinkhorn_ptx, sm, io_dtype, dim=dim, iters=iters)
-
-
-@functools.lru_cache(maxsize=512)
-def memory_blend_planned(sm: str, io_dtype: str, streams: int, branch_dtype: str) -> bool:
-    """Whether Rime's native `mhc_stream_mix` planner admits `memory_blend` forward and backward over lanes
-    of `io_dtype` beside a total of `branch_dtype`."""
-    return accepts_both(_rime.codegen_emit_mhc_stream_mix_ptx, sm, io_dtype, kind="memory_blend",
-                        streams=streams, branch_dtype=branch_dtype)
-
-
-@functools.lru_cache(maxsize=256)
-def gated_read_planned(sm: str, io_dtype: str, up_dtype: str, out_dtype: str, ways: int) -> bool:
-    """Whether Rime's native `gated_read` planner admits a contiguous read of `ways` streams both ways."""
-    return accepts_both(_rime.codegen_emit_gated_read_ptx, sm, io_dtype, ways=ways, up_dtype=up_dtype,
-                        out_dtype=out_dtype)
-
-
-@functools.lru_cache(maxsize=256)
-def router_planned(sm: str, top_k: int) -> bool:
-    """Whether Rime's native `router` planner admits `top_k` on `sm`."""
-    return accepts(_rime.codegen_emit_router_ptx, sm, top_k=top_k)
-
-
-@functools.lru_cache(maxsize=256)
-def top_k_mask_planned(sm: str, top_k: int) -> bool:
-    """Whether Rime's native `top_k_mask` planner admits `top_k` of float32 scores beside a keep mask, the
-    mask its output, on `sm` (`composites.top_k_mask`, `mask_output`)."""
-    return accepts(_rime.codegen_emit_top_k_mask_ptx, sm, top_k, io_dtype="f32", has_keep=True,
-                   mask_output=True)
-
-
-@functools.lru_cache(maxsize=512)
-def gather_row_planned(sm: str, io_dtype: str, kind: str, routes: int,
-                       has_weights: bool, has_initial: bool, out_dtype: str) -> bool:
-    """Whether Rime's native `gather_row` planner admits `(kind, routes, has_weights, has_initial)` over
-    rows of `io_dtype` into `out_dtype`."""
-    return accepts(
-        _rime.codegen_emit_gather_row_ptx, sm, io_dtype=io_dtype, kind=kind,
-        routes=routes, has_weights=has_weights, has_initial=has_initial, out_dtype=out_dtype)
 
 
 @functools.lru_cache(maxsize=512)
@@ -519,35 +377,22 @@ def epilogue_programs(fn: Callable[[jax.Array], jax.Array]) -> Epilogue:
     return Epilogue(programs, None)
 
 
-def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, dtype: DTypeLike,
-                   branch: _ArrayLike | None = None, gate: _ArrayLike | None = None,
-                   epilogue: Callable[[jax.Array], jax.Array] | None = None,
+def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, branch: _ArrayLike | None = None,
+                   gate: _ArrayLike | None = None, epilogue: Callable[[jax.Array], jax.Array] | None = None,
                    inject: _ArrayLike | None = None, *, activation: str | None = None,
                    gate_first: bool = False, rounded: bool = False, weight_offset: bool = False,
                    after_cast: bool = False, inverse_rounded: bool = False, weight_first: bool = False,
                    has_total: bool = False) -> RowNormDesc | None:
-    """Build the shared `RowNormDesc` for planning and emission: the rows', output's, weight's, gate's and
-    branch's dtypes each as Rime reads it, the activation after the norm as its programs; None where one of
-    them is none Rime's row norm reads (a dtype it takes no rows of, an activation of no element program)."""
-    tag = io_dtype_tag(x.dtype)
-    present = (op.dtype for op in (scale, gate, branch) if op is not None)
-    tags = [io_dtype_tag(each) for each in (dtype, *present)]
+    """A norm's `RowNormDesc`, the activation after it as its programs; None where that activation is no
+    element program of its entry (`epilogue_programs`), which Rime's row norm cannot run."""
     programs = None if epilogue is None else epilogue_programs(epilogue).programs
-    if tag is None or None in tags or (epilogue is not None and programs is None):
+    if epilogue is not None and programs is None:
         return None
-
-    def apart(operand: _ArrayLike | DTypeLike | None) -> str | None:
-        if operand is None:
-            return None
-        found = io_dtype_tag(getattr(operand, "dtype", operand))
-        return None if found == tag else found
-
     collapsed = (x.shape[-2] if x.ndim >= 2 else 0) if (branch is None and inject is not None) else None
     residual = "none" if branch is None else ("injected" if inject is not None else "add")
     period = scale.shape[0] if (scale is not None and scale.ndim == 2) else 1
     igroup = (x.shape[-2] if x.ndim >= 2 else 1) if (branch is not None and inject is not None) else 1
     return RowNormDesc(
-        io_dtype=tag,
         residual=residual,
         gate_form=_gate_form(gate is not None, gate_first, rounded),
         gate_activation="silu" if activation is None else activation,
@@ -559,57 +404,43 @@ def norm_rime_desc(x: _ArrayLike, scale: _ArrayLike | None, dtype: DTypeLike,
         weight_period=period,
         inject_group_size=igroup,
         collapsed_streams=collapsed,
-        out_dtype=apart(dtype),
-        weight_dtype=apart(scale),
-        gate_dtype=apart(gate),
-        branch_dtype=apart(branch),
         has_total=has_total,
         epilogue=programs,
     )
 
 
-def plan_norm_case(case: _RimeNormCase, sm: str) -> bool:
-    """Query Rime's native planner for a `NormCase` using its shared `RowNormDesc`."""
-    if case.rime_desc is None:
-        return False
-    desc = case.rime_desc
-    if desc.collapsed_streams is not None:
-        return collapsed_norm_planned(sm, desc)
-    return row_norm_planned(sm, desc)
+def launch_declined(case: _Launched, sm: str) -> str | None:
+    """Why Rime's planner declines on `sm` the launches `case` states its dispatch makes (its `launch`,
+    `composites.Launch.declined`); one that states none makes no launch of Rime's."""
+    launched = case.launch
+    return "the call makes no launch of Rime's" if launched is None else launched.declined(sm)
 
 
-def plan_swiglu_case(case: _RimeSwigluCase, sm: str) -> bool:
-    """Query Rime's native planner for a `SwigluCase`: its gate's dtype and its up's (a packed case's one)."""
-    gate, up = io_dtype_tag(case.dtypes[0]), io_dtype_tag(case.dtypes[-1])
-    return gate is not None and up is not None and swiglu_planned(sm, gate, up, case.packed)
+def rime_planned[C](case: C, declined: Callable[[C, str], str | None]) -> bool:
+    """Whether the active target and JAX runtime run `case` through Rime's launches: a CUDA target, a JAX
+    lowering Rime's composites, and its planner taking them (`declined`)."""
+    return rime_ready() and (sm := target_sm()) is not None and declined(case, sm) is None
 
 
-def plan_sinkhorn_case(case: _RimeSinkhornCase, sm: str) -> bool:
-    """Query Rime's native planner for a `SinkhornCase`."""
-    if not case.square or case.iters < 1:
-        return False
-    tag = io_dtype_tag(case.dtypes[0])
-    return tag is not None and sinkhorn_planned(sm, tag, case.size, case.iters)
-
-
-def plan_blend_case(case: _RimeBlendCase, sm: str) -> bool:
-    """Query Rime's native planner for a `BlendCase`."""
-    if case.size < 1:
-        return False
-    lanes, total = io_dtype_tag(case.dtypes[0]), io_dtype_tag(case.dtypes[3])
-    return lanes is not None and total is not None and memory_blend_planned(sm, lanes, case.size, total)
-
-
-def rime_planned[C](case: C, plan: Callable[[C, str], bool]) -> bool:
-    """Whether the active target and JAX runtime admit `case` through Rime's native planner."""
-    return rime_ready() and (sm := target_sm()) is not None and plan(case, sm)
-
-
-def rime_kernel[C](supports: tuple[Requirement[C], ...], plan: Callable[[C, str], bool],
-                   detail: str | Callable[[C], str], *, skip: tuple[str, ...] = ("capability",),
+def rime_kernel[C](supports: tuple[Requirement[C], ...], declined: Callable[[C, str], str | None],
+                   family: str, *, skip: tuple[str, ...] = ("capability",),
                    kind: str = "capability") -> Kernel[C]:
-    """Build a selector `Kernel('rime', ...)` backed by the active CUDA target and native planner."""
+    """A selector's `Kernel('rime', ...)`: the call's own requirements (`supports`, those coded in `skip`
+    aside), a CUDA target and a JAX lowering Rime's composites, and Rime's planner taking the call's launches
+    on that target (`declined`, why it declines them, None where it takes them: `launch_declined` of the
+    launches a case states). A decline is a limit Rime's planner lifts, its refusal Rime's own reason under
+    the row tracking the `family`'s plan, so a GPU's claim on the family's route stays while it holds
+    (`tests/model_flows.claimed`, row 20260)."""
     shared = tuple(req for req in supports if req.code not in skip)
+    row = f"roadmap: Rime's {family} plan"
+
+    def planned(case: C) -> Refusal | None:
+        if (sm := target_sm()) is None:
+            return Refusal("rime_plan", "no CUDA sm80+ lowering target to plan the launches for", INHERENT)
+        reason = declined(case, sm)
+        return None if reason is None else Refusal(
+            "rime_plan", f"Rime's planner declines the {family}'s launches on {sm}: {reason}")
+
     return Kernel[C](
         "rime",
         (
@@ -626,13 +457,7 @@ def rime_kernel[C](supports: tuple[Requirement[C], ...], plan: Callable[[C, str]
                 "the active JAX build does not support Rime composites across vmap/checkify",
                 row=INHERENT,
             ),
-            Requirement(
-                "rime_plan",
-                lambda case: (sm := target_sm()) is not None and plan(case, sm),
-                detail,
-                row=INHERENT,
-                kind=kind,
-            ),
+            analysed("rime_plan", planned, row, kind),
         ),
         rime=True,
     )
@@ -655,7 +480,7 @@ def _norm_desc(x: jax.Array, weight: jax.Array | None, norm: _NormSpec, *, branc
                has_total: bool = False) -> RowNormDesc:
     """The launch's `RowNormDesc` of a norm whose selector took Rime's (`norm_rime_desc` of its operands)."""
     desc = norm_rime_desc(
-        x, weight, norm.dtype, branch=branch, gate=gate, epilogue=norm.epilogue, inject=inject,
+        x, weight, branch=branch, gate=gate, epilogue=norm.epilogue, inject=inject,
         activation=norm.activation, gate_first=norm.gate_first, rounded=norm.rounded,
         weight_offset=norm.offset, after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
         weight_first=norm.weight_first, has_total=has_total)

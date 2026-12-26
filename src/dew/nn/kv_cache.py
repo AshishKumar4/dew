@@ -1656,7 +1656,7 @@ class PagedCase:
     (`head_shards`); the layer's `softcap`; whether its arithmetic is the reference path's alone
     (`arithmetic`); the `AttentionImpl` it `named`; a shard's `rows`, each one's `queries` and the `keys`
     each reads (its table's slots of pages, or a compact cache's capacity), which a kernel that plans the step
-    plans it over (`_rime_planned`); whether it reads each row from its window's first key (`windowed`);
+    plans it over (`_rime_declined`); whether it reads each row from its window's first key (`windowed`);
     whether the layer has attention sinks (`sinks`), each query its own (`query_sinks`, `[B, T, H]`); whether
     a relative bias scores its logits (`biased`); and whether a quantized model's rule owns the step's
     products and quantizes them (`owned`, read where the case is built, `_rule_owned`), which every paged
@@ -1735,17 +1735,19 @@ def _rime_reads(query, pool, quantized: KVDtype | None) -> bool:
             and fmt.block_size in (None, 32))
 
 
-def _rime_planned(case: PagedCase, sm: str, *, listed: bool = False) -> bool:
-    """Whether Rime's plan admits a shard's part of `case`'s step on `sm` (`attention_rime.decode_planned`),
-    or of a work list (`listed`), each of whose queries reads its own span of its row's keys."""
+def _rime_declined(case: PagedCase, sm: str, *, listed: bool = False) -> str | None:
+    """Why Rime's plan declines a shard's part of `case`'s step on `sm` (`attention_rime.decode_planned`), or
+    a work list's (`listed`, each of whose queries reads its own span of its row's keys); None if admitted."""
     from dew.nn import attention_rime
 
-    return attention_rime.decode_planned(
+    planned = attention_rime.decode_planned(
         sm, case.rows, case.queries, case.keys, case.heads // case.head_shards,
         case.kv_heads // case.head_shards, case.head_dim, case.value_dim,
         jnp.dtype(case.dtype).name, case.page_size or 0, softcap=case.softcap is not None, sinks=case.sinks,
         accurate=generation.numerics().forms == "accurate", spans=listed or case.windowed,
         sources=listed and case.page_size is None, quantized=case.quantized, query_sinks=case.query_sinks)
+    return None if planned else (f"no decode of {case.rows} rows over {case.keys} keys" if listed
+                                 else f"no decode over pages of {case.page_size} keys")
 
 
 RIME_READS: tuple[Requirement[PagedCase], ...] = (
@@ -1762,22 +1764,20 @@ RIME_READS: tuple[Requirement[PagedCase], ...] = (
 )
 """What Rime's decode needs of a cache and a step (`attention_rime.decode`): keys it reads, a mesh's
 query-head split within the pool's key heads, and arithmetic other than the reference path's; its plan's
-admission beside them (`_rime_planned`)."""
+admission beside them (`_rime_declined`)."""
 
 RIME_ROWS = rows_dispatch.rime_kernel(
     (*RIME_READS,
      Requirement('biased', lambda case: not case.biased, "Rime's decode adds no relative bias to its logits",
                  row="roadmap: Rime's decode over a relative bias's band")),
-    functools.partial(_rime_planned, listed=True),
-    lambda case: f"Rime's plan admits no decode of {case.rows} rows over {case.keys} keys on this GPU")
+    functools.partial(_rime_declined, listed=True), "decode")
 """Rime's decode over a cache's rows as a serving step's work list (`KVStore.attend_rows`)."""
 
 RIME_PAGED = rows_dispatch.rime_kernel(
     (Requirement('pages', lambda case: case.page_size is not None or case.quantized is not None,
                  "the cache keeps no pages and no codes: the layer's attention reads it", row=INHERENT),
      *RIME_READS),
-    _rime_planned,
-    lambda case: f"Rime's plan admits no decode over pages of {case.page_size} keys on this GPU")
+    _rime_declined, "paged decode")
 """Rime's decode over the pages (`rime_paged`, a dense quantized cache's codes alike, `_rime_forward`): a
 GPU's paged step, its fast or accurate form the run's, its derivatives at every order the gathered
 attention's."""

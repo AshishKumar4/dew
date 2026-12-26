@@ -31,13 +31,15 @@ from .selection import Kernel, Op, Requirement
 class RouterCase:
     """A router as the router selector reads it (`ROUTER`): whether each shard sees complete rows (`whole`),
     whether it chooses as a softmax's top-k over its own scores and weighs them as they are or renormalized
-    over the chosen (`plain`), its `experts`, its `top_k` and its logits' `dtype`."""
+    over the chosen (`plain`), its `experts`, its `top_k`, its logits' `dtype`, and its launch as Rime's
+    planner is asked of it (`launch`, `routed`'s)."""
 
     whole: bool
     plain: bool
     experts: int
     top_k: int
     dtype: np.dtype
+    launch: _rime_composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 SUPPORTS: tuple[Requirement[RouterCase], ...] = (
@@ -49,18 +51,15 @@ SUPPORTS: tuple[Requirement[RouterCase], ...] = (
                 "choices, sigmoid scores)", row=INHERENT),
     Requirement('dtype', lambda case: case.dtype == np.dtype(np.float32),
                 lambda case: f"{case.dtype} logits; the kernel reads the router's float32", row=INHERENT),
+    Requirement('choices', lambda case: 0 < case.top_k <= case.experts,
+                lambda case: f"top-{case.top_k} of {case.experts} experts chooses none or more than there "
+                             "are", row=INHERENT),
 )
-"""What the kernel needs of a router: whole rows, the softmax router's arithmetic and float32 logits; Rime's
-planner the experts and choices (`_rime_router_plan`)."""
+"""What the kernel needs of a router: whole rows, the softmax router's arithmetic, float32 logits and at most
+its experts chosen; Rime's planner the rest (`RouterCase.launch`)."""
 
 
-def _rime_router_plan(case: RouterCase, sm: str) -> bool:
-    return case.experts > 0 and 0 < case.top_k <= case.experts and _rime_rows.router_planned(sm, case.top_k)
-
-
-RIME_ROUTER = _rime_rows.rime_kernel(
-    SUPPORTS, _rime_router_plan,
-    lambda case: f"rime.router native planner declined {case.experts} experts with top-{case.top_k}")
+RIME_ROUTER = _rime_rows.rime_kernel(SUPPORTS, _rime_rows.launch_declined, "router")
 
 ROUTER: Op[RouterCase] = Op(
     Choice.ROUTER, (RIME_ROUTER, Kernel('xla', (), generic=True, portable=True)),

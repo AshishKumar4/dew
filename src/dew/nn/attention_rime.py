@@ -67,7 +67,7 @@ class Statics(NamedTuple):
     prologue's own statics (`composites.Prologue`'s, its operands none) and whether it norms them, its
     keys' rotation's pairing and span where they arrive to be rotated (`attend`'s `key_angles`), whether
     its launches take their accurate forms (the run's numerics', which Rime's plan admitted them by:
-    `attention_kernels._rime_planned`) and their products' precision ("highest": an fp32 call declaring IEEE
+    `attention_kernels._plan_refusal`) and their products' precision ("highest": an fp32 call declaring IEEE
     fp32 products, `composites.attention_surface`'s), forward, delta and backward alike."""
 
     mask: str

@@ -12,6 +12,7 @@ read, and `sparse_latent_attention` attends it without that mask.
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -65,9 +66,9 @@ class LaunchCase:
 
     narrow: bool = True
     entries: bool = True
-    declined: str | None = None
-    """Why Rime does not run the launch at its operands where it is traced (`composites.declined_here`); None
-    where it runs it."""
+    launch: composites.Launch | None = None
+    """The launches Rime's planner is asked of (`composites.launch`, `rows_dispatch.launch_declined`); None
+    for a selection's that states none (the indexer's)."""
 
 
 _TRITON_LAUNCH: tuple[Requirement[LaunchCase], ...] = (
@@ -95,8 +96,7 @@ _RIME_PACKING: tuple[Requirement[LaunchCase], ...] = (
 (`rows_dispatch.rime_kernel`): some entries."""
 
 SELECTED_BITS: Op[LaunchCase] = Op(Choice.SELECTED_BITS, (
-    rows_dispatch.rime_kernel(_RIME_PACKING, lambda case, sm: case.declined is None,
-                              lambda case: f"Rime's plan declines the packing: {case.declined}"),
+    rows_dispatch.rime_kernel(_RIME_PACKING, rows_dispatch.launch_declined, "packing"),
     Kernel('xla', (), generic=True, portable=True)))
 """The selected keys' packing's selector (`selected_bits`, `selected_slot_bits`): Rime's launch
 (`rime.packed_bits`, `rime.packed_slot_bits`) on a GPU; else, and in a model's draw of its variables
@@ -233,23 +233,23 @@ def selection_mask(indices, total: int):
 @dataclasses.dataclass(frozen=True)
 class TopKCase:
     """A top-k mask as its selector reads it (`TOP_K`): whether its rows' order keys are 64-bit (`wide`, a
-    float64 score's), and how many entries a row keeps (`top_k`)."""
+    float64 score's), how many entries a row keeps (`top_k`), and its launch as Rime's planner is asked of it
+    (`launch`, `_top_k_rime`'s over the rows)."""
 
     wide: bool
     top_k: int
+    launch: composites.Launch | None = dataclasses.field(default=None, compare=False, repr=False)
 
 
 TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
     Requirement('keys', lambda case: not case.wide,
                 "a float64 score's 64-bit order keys; Rime's top-k compares 32-bit ones", row=INHERENT),
 )
-"""What Rime's top-k mask needs beside its plan (`rows_dispatch.top_k_mask_planned`): 32-bit order keys."""
+"""What Rime's top-k mask needs beside its plan (`TopKCase.launch`): 32-bit order keys."""
 
 TOP_K: Op[TopKCase] = Op(
     Choice.TOP_K,
-    (rows_dispatch.rime_kernel(TOP_K_SUPPORTS,
-                               lambda case, sm: rows_dispatch.top_k_mask_planned(sm, case.top_k),
-                               lambda case: f"rime.top_k_mask's planner declined top-{case.top_k}"),
+    (rows_dispatch.rime_kernel(TOP_K_SUPPORTS, rows_dispatch.launch_declined, "top-k mask"),
      Kernel('xla', (), generic=True, portable=True)),
     lambda case: 'rime' if rows_dispatch.target_sm() is not None else 'xla')
 """The top-k mask's selector (`top_k_keys`): on a GPU Rime's launch (`rime.top_k_mask`, `_top_k_rime`), no
@@ -279,7 +279,10 @@ def top_k_chosen(scores, keep, top_k: int) -> jax.Array:
         return jnp.zeros_like(scores, dtype=jnp.uint8)
     scores = jax.lax.stop_gradient(scores)
     wide = at_least_fp32(scores.dtype).itemsize > 4
-    found = _top_k_xla if select(TOP_K, TopKCase(wide, count)).kernel == 'xla' else _top_k_rime
+    flat = (math.prod(scores.shape[:-1]), entries)
+    launch = composites.launch(_top_k_rime, jax.ShapeDtypeStruct(flat, scores.dtype),
+                               jax.ShapeDtypeStruct(flat, keep.dtype), top_k=count)
+    found = _top_k_xla if select(TOP_K, TopKCase(wide, count, launch)).kernel == 'xla' else _top_k_rime
     held = functools.partial(_top_k_held, found=found, top_k=count)
     if not automatic_axes():
         return row_shards(held, scores, keep)
@@ -389,8 +392,8 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 def _packed(chosen, entry, own=None, documents=None):
     """A shard's words of its selection (`selected_bits`' operands as `_packed_xla` takes them): Rime's launch
     where its selector takes it at these operands (`SELECTED_BITS`), else XLA's."""
-    case = LaunchCase(entries=bool(chosen.shape[-1]), declined=composites.declined_here(
-        composites.packed_bits, chosen, entry, own, documents))
+    case = LaunchCase(entries=bool(chosen.shape[-1]),
+                      launch=composites.launch(composites.packed_bits, chosen, entry, own, documents))
     pack = composites.packed_bits if select(SELECTED_BITS, case).kernel == 'rime' else _packed_xla
     return pack(chosen, entry, own, documents)
 
@@ -450,8 +453,8 @@ def selected_slot_bits(slots, count, documents: tuple[jax.Array, jax.Array]) -> 
     q_ids, k_ids = documents
 
     def local(s_l, c_l, q_l, k_l):
-        case = LaunchCase(entries=bool(s_l.shape[-1]), declined=composites.declined_here(
-            composites.packed_slot_bits, s_l, c_l, (q_l, k_l)))
+        case = LaunchCase(entries=bool(s_l.shape[-1]),
+                          launch=composites.launch(composites.packed_slot_bits, s_l, c_l, (q_l, k_l)))
         rime = select(SELECTED_BITS, case).kernel == 'rime'
         return (composites.packed_slot_bits if rime else _packed_slots_xla)(s_l, c_l, (q_l, k_l))
 
@@ -639,15 +642,17 @@ class SparseCase:
     precision: jax.lax.PrecisionLike = None
 
 
-def _rime_planned(case: SparseCase, sm: str) -> bool:
-    """Whether Rime's plan admits `case`'s selection on `sm` (`attention_rime.decode_planned`): a row a query
-    over its `top_k` selected latents and rope heads as one-key pages of one key head (`_rime_forward`)."""
+def _rime_declined(case: SparseCase, sm: str) -> str | None:
+    """Why Rime's plan declines `case`'s selection on `sm` (`attention_rime.decode_planned`): a row a query
+    over its `top_k` selected latents and rope heads as one-key pages of one key head (`_rime_forward`); None
+    where it admits it."""
     from dew.nn import attention_rime
 
-    return attention_rime.decode_planned(
+    planned = attention_rime.decode_planned(
         sm, case.rows, 1, case.top_k, case.heads, 1, case.rank + case.rope, case.rank,
         jnp.dtype(case.dtypes[0]).name, 1, softcap=False, sinks=False,
         accurate=generation.numerics().forms == "accurate", spans=False, in_key=True)
+    return None if planned else f"no decode over {case.top_k} selected latents {case.rank + case.rope} wide"
 
 
 RIME_SPARSE_SUPPORTS: tuple[Requirement[SparseCase], ...] = (
@@ -668,10 +673,7 @@ def _sparse_preferred(case: SparseCase) -> str:
 
 
 SPARSE: Op[SparseCase] = Op(Choice.SPARSE_ATTENTION, (
-    rows_dispatch.rime_kernel(
-        RIME_SPARSE_SUPPORTS, _rime_planned,
-        lambda case: f"Rime's plan admits no decode over {case.top_k} selected latents "
-                     f"{case.rank + case.rope} wide on this GPU"),
+    rows_dispatch.rime_kernel(RIME_SPARSE_SUPPORTS, _rime_declined, "sparse decode"),
     Kernel('xla', (), generic=True, portable=True),
 ), _sparse_preferred)
 """The sparse latent attention's selector: on a GPU Rime's decode reads each query's selected latents

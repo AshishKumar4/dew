@@ -1081,7 +1081,7 @@ def _row_kernels() -> dict:
                                           native=tuple(("mhc_collapsed_norm", way) for way in (False, True)))
            for named in ("rime", "xla")},
         "sinkhorn": _RowCase(fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,),
-                             lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10)),
+                             lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10, 1e-6)),
         "blend": _RowCase(fused_blend(), (normal((4, 2, 4, 256)),
                                           jax.nn.softmax(normal((2, 4, 4, 4), jnp.float32)),
                                           jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)),
@@ -1392,8 +1392,22 @@ def test_a_sinkhorns_selector_takes_rimes_launch_for_every_matrix_it_plans(size,
     5 * 32 * 32 + 64 floats a thread, 648 KiB a warp of its 227 KiB) XLA's loop."""
     logits = jax.ShapeDtypeStruct((4096, size, size), jnp.float32)
     with generation.assumed("sm90"):
-        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters)
+        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, iters, 1e-6)
     assert chosen == (kernel if composites.rime_composites_supported() else "xla"), chosen
+
+
+def test_a_matrix_rimes_plan_declines_keeps_its_claim_with_rimes_own_reason():
+    """A Sinkhorn of thirty-two streams on an H100, whose backward Rime's plan declines (`rime.sinkhorn`),
+    routes to XLA's loop with Rime's own reason under the row tracking the family's plan, never `INHERENT`,
+    so a GPU flow's claim on the route stays while the plan declines (`model_flows.claimed`, row 20260)."""
+    logits = jax.ShapeDtypeStruct((4096, 32, 32), jnp.float32)
+    with generation.assumed("sm90"), generation.routes() as taken:
+        chosen = norm_swiglu.sinkhorn_kernel("auto", logits, 20, 1e-6)
+    refusals = [route.refusal for route in taken if route.choice is generation.Choice.SINKHORN]
+    assert chosen == "xla" and len(refusals) == 1, (chosen, taken)
+    refusal = refusals[0]
+    assert refusal is not None and refusal.code == "rime_plan", refusal
+    assert refusal.row == "roadmap: Rime's Sinkhorn plan" and "rime.sinkhorn: " in refusal.detail, refusal
 
 
 def fused_blend(*, axes=None):

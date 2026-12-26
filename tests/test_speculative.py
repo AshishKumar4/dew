@@ -286,8 +286,8 @@ def test_a_width_one_verify_with_rimes_decode_named_steps_on_the_step_its_select
     """A staged verify one token wide (`Speculative.schedule` choosing a block of one at two rows) of a gated
     delta net whose fp32 state's values are 512 wide, Rime's decode named on an H100: its token steps on
     Rime's plain step (`rime.recurrence_step`), the form its decode selector admitted
-    (`linear._rime_decode_plan`), once a layer, and on no template step (`recurrence.steps`' kernel carried
-    into its launch)."""
+    (`linear._rime_decode_declined`), once a layer, and on no template step (`recurrence.steps`' kernel
+    carried into its launch)."""
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.mixers.gated_delta_net import GatedDeltaNetMixer
 

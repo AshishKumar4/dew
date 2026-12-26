@@ -247,9 +247,7 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
                                          fp32_statistics, activation, weight_first)
 
     if chosen == 'rime':
-        # The launch reads a weight a stream a token, as its rows lie; weights shared by every token broadcast
-        # over them, as `collapse_by` reads them.
-        each = jnp.broadcast_to(pre, streams.shape[:-1])
+        each = norm_swiglu.collapsed_weights(streams, pre)
         return norm_swiglu.collapsed_rms_norm(streams, each, scale, epsilon, dtype, scale_offset,
                                               scale_after_cast, portable, axes=axes,
                                               weight_first=weight_first, epilogue=activation)
