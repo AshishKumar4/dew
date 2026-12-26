@@ -1786,7 +1786,9 @@ class _Passes:
         total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
         scanned = range(1, total - last_apart)
-        segments = ((scanned,) if cut is None or cut not in scanned else
+        # A cut stops gradients alone: an initialization, which takes none, runs its passes whole, a scan's
+        # one trace where its form scans them.
+        segments = ((scanned,) if cut is None or cut not in scanned or self.model.is_initializing() else
                     (range(scanned.start, cut), range(cut, cut + 1), range(cut + 1, scanned.stop)))
         if len(scanned) > 1 and self.form(scanned) == "once":
             # Every pass a call of one program, the cut a stop each call states (`once`): split at the cut,
