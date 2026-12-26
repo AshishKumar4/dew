@@ -534,15 +534,15 @@ def test_a_rime_launchs_buffers_scale_with_the_rows_as_its_kernels_contract_stat
             assert isinstance(expected_b300, int) and expected_b300 != 456
             assert dw_planned_b300.shape == (expected_b300, 512), dw_planned_b300.shape
         assert b300_verdicts == [("rime.row_norm_bwd", None)], b300_verdicts
-    # Admission (`composite_plan`) and sizing share target-fact selection: a tiny-SMEM H100 declines on
-    # `sm_90a` while an unrelated `sm_103a` probe admits under `sm_103a`'s catalog facts.
-    sink_spec = jax.ShapeDtypeStruct((64, 16), jnp.float32)
-    with generation.assumed(h100_114.replace(shared_limit=1024)):
+    # Admission (`composite_plan`) and sizing share target-fact selection: a 32 KiB SMEM H100 declines
+    # dim=8 Sinkhorn backward on `sm_90a` while an unrelated `sm_103a` probe admits under catalog facts.
+    sink_spec = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+    with generation.assumed(h100_114.replace(shared_limit=32768)):
         assert composites.declined(
-            "sm_90a", lambda a, b: composites.sinkhorn(a, b, dim=4, iters=20, backward=True),
+            "sm_90a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
             sink_spec, sink_spec) is not None
         assert composites.declined(
-            "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=4, iters=20, backward=True),
+            "sm_103a", lambda a, b: composites.sinkhorn(a, b, dim=8, iters=20, backward=True),
             sink_spec, sink_spec) is None
     # The composite states them, and no operation of the decomposition beside it.
     from jax.extend.mlir import ir
