@@ -141,6 +141,26 @@ def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_functio
                     "row-scaled contraction rewritten", seeds=8)
 
 
+def test_a_cached_recurrence_tile_obeys_the_runs_precision_in_both_orders():
+    """A recurrence keeps one tile declaration while its caller changes numerical policy."""
+    from dew.nn.kernels import generation, recurrence_algebra
+    from dew.nn.numerics import Numerics
+
+    tile = jnp.ones((32, 32), jnp.float32)
+    scales = jnp.ones((32,), jnp.float32)
+    fast = Numerics(forms="fast")
+    accurate = Numerics(forms="accurate")
+    with rules.enabling_dev("reuse"):
+        for apart, order in ((1, (fast, accurate)), (2, (accurate, fast))):
+            for policy in order:
+                with generation.run_precision(policy), refusals.scope():
+                    result = recurrence_algebra.scores_tile(tile, tile, scales, apart=apart)
+                    reports = derivations.rewrites()
+                assert reports and all(("reuse" in r.admitted) == (policy == fast) for r in reports)
+                rows = np.arange(32) // apart
+                np.testing.assert_array_equal(result, rows[:, None] > rows[None, :])
+
+
 def test_a_lagging_maximums_walk_computes_the_declared_function():
     """A walk whose carried maximum moves only past a lag (`derive.Reduction.lag`, FlashAttention-4's rescale
     threshold) computes the written function (check 1), its largest logit moving between tiles."""
