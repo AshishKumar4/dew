@@ -1820,8 +1820,9 @@ class _Held:
         for its cache layout (`Layered.with_kv_cache`: a harness's offloaded cache), which reads the same
         device copy. A load's host-held weights (`restored`) are held over any other model with the device
         copies placed of them where `model` decodes from the same storage and stacks the same runs
-        (`decoder_stages.runs`: a model of other logits' scaling, or of another count of passes), else placed
-        again for it at the storage it decodes from, on the load's mesh and layout. Any other tree is held
+        (`decoder_stages.runs`: a model of other logits' scaling, or of another count of passes), as the load
+        lays them (`_Restored.laid`: layers alike on the host may lie apart, row 20398), else placed again for
+        it at the storage it decodes from, on the load's mesh and layout. Any other tree is held
         anew; one that lies stacked in runs `model` does not read, in its own, one copy as a load's is."""
         if isinstance(model, Layered) and isinstance(self.model, Layered) and (
                 model.with_kv_cache(self.model.kv_cache) == self.model):
@@ -1829,14 +1830,14 @@ class _Held:
         from dew.nn.backbones.decoder_stages import runs
         from dew.nn.backbones.layer_names import stored_layers
 
-        layered = stored_layers(self.model, self.variables, lazily=True)
-        alike = runs(model, layered) == runs(self.model, layered)
         if self.restored is not None:
-            served = Storage.decoded(model, self.restored.saved.param_dtype)
-            same = served == self.restored.served and alike
+            served, laid = Storage.decoded(model, self.restored.saved.param_dtype), self.restored.laid(
+                self.variables)
+            same = served == self.restored.served and runs(model, laid) == runs(self.model, laid)
             return _Held(model, self.variables, split=self.split, placed=self._placed if same else None,
                          restored=dataclasses.replace(self.restored, served=served))
-        if alike or self.split or layered is self.variables:
+        layered = stored_layers(self.model, self.variables, lazily=True)
+        if self.split or layered is self.variables or runs(model, layered) == runs(self.model, layered):
             return _Held(model, self.variables, split=self.split)
         # Stacked in other runs: cut back onto its layers by the model that stacked it, and laid out for this
         # one as a load is. A layer outside those runs is still the array the tree held.
@@ -1900,6 +1901,10 @@ class _Restored:
         """The device copy of the `host` weights a task over `model` holds, at the storage it serves
         (`served`), placed and owned as the load placed and owned its own, in `layout`."""
         return self.owned(model, self.placement.place(thaw(host), dtypes=read_dtypes(self.served)), layout)
+
+    def laid(self, host: Variables) -> Variables:
+        """The shapes of the `host` weights as the load's device copy lies, a layer at a time."""
+        return self.placement.laid(thaw(host), dtypes=read_dtypes(self.served))
 
 
 _UNHELD: Any = object()

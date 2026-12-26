@@ -419,7 +419,7 @@ def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside
     x = jax.ShapeDtypeStruct((4,), jnp.float32)
     contexts = (
         contextlib.nullcontext(),
-        sharding.scanned_run(("layers",), 0, 1),
+        sharding.scanned_run(("layers",), 0),
         kv_cache.reaching(64),
         kv_cache.reaching(128),
         kv_cache.staged(stages=True),

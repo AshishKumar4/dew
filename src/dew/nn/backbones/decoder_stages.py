@@ -37,7 +37,7 @@ from .decoder_stack import (
     stored_by_stage,
     weights_on_host,
 )
-from .layer_names import group_layers, holds_banks, stacks_run, stage_count
+from .layer_names import banked_layers, group_layers, holds_banks, stacks_run, stage_count
 
 if TYPE_CHECKING:
     from dew.batch import Variables
@@ -216,9 +216,10 @@ def _explicit_stackable(decoder: CausalTransformer, view: StackView) -> bool:
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.explicit_axes:
         return True
-    periods = view.periods or (1,) * len(view.groups)
+    periods = view.periods or (None,) * len(view.groups)
     skip = {*view.banked, *view.staged, 'cache'}
-    for (first, count), period in zip(view.groups, periods, strict=True):
+    for (first, count), width in zip(view.groups, periods, strict=True):
+        period = width or 1
         if count <= period:
             continue
         for collection, tree in decoder.variables.items():
@@ -274,17 +275,17 @@ def _one_stage(decoder: CausalTransformer, staged: tuple[str, ...], banked: tupl
                reading: bool = False, period: int | None = None) -> tuple[StackView, StageSplit] | None:
     """Select a resident, banked or periodic run, or leave the span unrolled. A residual-read pass's span of
     alike sub-blocks (`SpanReads`) is one run of their `period`, a sub-block an iteration: its pass made its
-    bank for one only where it stacks (`span_stackable`, `looping._spans`)."""
+    bank for one only where it stacks (`span_stackable`, `looping._runs`)."""
     whole = StageSplit(0, decoder.num_layers, 0)
     if period is not None:
         return StackView(((first, end - first),), periods=(period,)), whole
     if reading:
-        view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True)
+        view = StackView.planned(decoder.scan_keys, ((first, end),), periodic=True, limit=decoder.bank_layers)
         return (view, whole) if view.repeats and _explicit_stackable(decoder, view) else None
     if staged:
-        view = resident_view(decoder)
+        view = resident_view(decoder, decode=decode)
         if span is not None:
-            part = resident_view(decoder, span)
+            part = resident_view(decoder, span, decode=decode)
             if not set(part.groups) <= set(view.groups):
                 raise LayoutRefused(f"a loop over layers {span} splits the runs {list(view.groups)} "
                                     f"held by {list(staged)}")
@@ -516,17 +517,25 @@ def pipelined(decoder: CausalTransformer, x, stages: int, *, decode: bool, banke
 
 
 def resident_view(decoder: CausalTransformer, span: tuple[int, int] | None = None, *,
-                  banked: bool = False) -> StackView:
+                  banked: bool = False, decode: bool = False) -> StackView:
     """Read a whole scan plan or the runs belonging to this span. Only resident layers can
-    share a periodic body. A layer provider ends its run to publish to the next layer."""
+    share a periodic body. A layer provider ends its run to publish to the next layer. Over a store that
+    holds its runs stacked by stage, each layer no bank holds is by itself, as the store was laid out: layers
+    that read alike may lie apart (`layer_names.placements`), which neither a trace nor the store's shapes
+    tell (row 20398). A training step's forward alone, over the state its trainer declares
+    (`sharding.stage_sites`), scans the layers it froze whole, a row an iteration where they lie; a `decode`
+    within one does not."""
     periodic = (scanned(decoder) and not banked and not decoder.provides
                 and 'streaming' not in decoder.variables and not weights_on_host(decoder.variables))
     parts = decoder.loop_spans()
     if span is not None:
         parts = tuple((max(start, span[0]), min(stop, span[1])) for start, stop in parts
                       if start < span[1] and stop > span[0])
-    return StackView.planned(decoder.scan_keys, parts, periodic=periodic,
-                             limit=None if periodic else decoder.bank_layers)
+    keys, held = decoder.scan_keys, decoder.variables.get('params', {})
+    if stacks_run(held) and stage_count(held) == 1 and (decode or not stage_sites()):
+        banked_by_run = banked_layers(decoder.variables)
+        keys = tuple(key if index in banked_by_run else (key, index) for index, key in enumerate(keys))
+    return StackView.planned(keys, parts, periodic=periodic, limit=decoder.bank_layers)
 
 
 def _held_view(decoder: CausalTransformer, stages: int) -> StackView:

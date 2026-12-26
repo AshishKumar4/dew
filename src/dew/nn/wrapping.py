@@ -189,7 +189,7 @@ class DecoderWrapper(DecoderHooks):
         """The decoder's, asked where the wrapper runs it, as its banks are (`bank_sites`)."""
         held = part(store, self.wraps)
         return nested_sites(self.wraps, read_over(
-            self, store, lambda bound: getattr(bound, self.wraps).stage_sites(held, stages)))
+            self, store, lambda bound: getattr(bound, self.wraps).stage_sites(held, stages), placed=True))
 
     @property
     def keeps_triton_gemm(self) -> bool:

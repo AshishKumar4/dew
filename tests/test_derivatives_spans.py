@@ -314,7 +314,7 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(tra
             return spans[0](carry) + spans[1](carry) + spans[2](carry), None
 
         def loss(value):
-            with sharding.scanned_run((name,), first, 1):
+            with sharding.scanned_run((name,), first):
                 return jax.lax.scan(layer, value, None, length=2)[0].sum()
 
         def step(value):
@@ -342,7 +342,7 @@ def test_a_trace_held_around_a_scanned_run_holds_where_its_caller_takes_it():
     from dew.nn import sharding
 
     path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
-    with _facts.recording() as reads, sharding.scanned_run(("layers_4_6",), 4, 1):
+    with _facts.recording() as reads, sharding.scanned_run(("layers_4_6",), 4):
         assert sharding.within_scanned_run()
         assert sharding.stored_path(path)[1].key == "layers_4"
         _facts.matmul_precision()
@@ -380,7 +380,7 @@ facts = json.loads(Path(sys.argv[1]).read_text())
 def holds():
     return restarts.moved_fact((0,))(facts) is None
 outside = holds()
-with sharding.scanned_run(("backbone", "layers_4_6"), 4, 1):
+with sharding.scanned_run(("backbone", "layers_4_6"), 4):
     inside = holds()
 print(json.dumps([outside, inside]))
 """, str(record), platforms="cpu")

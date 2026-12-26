@@ -27,7 +27,7 @@ from .decoder_block import BlockWiring, MTPBlock
 from .decoder_cache import named_caches
 from .decoder_stack import DecoderBank, StackView
 from .embeddings import prepared_embeddings
-from .layer_names import DEPTHS, Depth, LoopDepth, group_name
+from .layer_names import DEPTHS, Depth, LoopDepth, group_name, placements
 from .layer_plan import ResolvedKind
 
 if TYPE_CHECKING:
@@ -108,12 +108,14 @@ def depth_sites(decoder: CausalTransformer, store: Variables, stages: int) -> tu
 
 
 def _alike(store: Variables, count: int) -> bool:
-    """Whether `store` holds `count` depths, and each of its collections all of them alike, to a leaf's shape
-    and dtype, or none."""
+    """Whether `store` holds `count` depths, and each of its collections all of them alike, to a leaf's shape,
+    dtype and placement (`placements`), or none."""
     found = False
     for tree in store.values():
-        held = [jax.tree.map(lambda leaf: (np.shape(leaf), leaf.dtype), tree[name]) for depth in range(count)
-                if isinstance(tree, Mapping) and (name := f'{DEPTHS}{depth}') in tree]
+        names = [name for depth in range(count)
+                 if isinstance(tree, Mapping) and (name := f'{DEPTHS}{depth}') in tree]
+        held = [jax.tree.map(lambda leaf: (np.shape(leaf), leaf.dtype, *placements(leaf)), tree[name])
+                for name in names]
         if held and (len(held) != count or any(other != held[0] for other in held)):
             return False
         found = found or bool(held)
