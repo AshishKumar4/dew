@@ -77,11 +77,10 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
         assert choices("sm86") == {("rime", False)}
 
 
-def test_packed_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
-    """The document bound sizes the port's grid. Only the measured training grid takes the port."""
+def test_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
+    """The document bound sizes the port's grid. Only measured training grids take the port."""
     tokens = S((2, 1024, 16, 128), BF)
-    operands = (tokens, tokens, tokens, S(tokens.shape[:-1], F32), S(tokens.shape[:-1], BF),
-                S(tokens.shape[:2], jnp.bool_))
+    operands = (tokens, tokens, tokens, S(tokens.shape[:-1], F32), S(tokens.shape[:-1], BF))
 
     def routes(bound, train=True):
         def loss(q, k, v, g, beta, starts):
@@ -91,13 +90,14 @@ def test_packed_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
 
         target = generation.gpu_target("NVIDIA H100 80GB HBM3")
         run = jax.grad(loss) if train else loss
-        return set(_measured_routes(Choice.GATED_DELTA_RULE, target, run, *operands))
+        starts = None if bound is None else S(tokens.shape[:2], jnp.bool_)
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, target, run, *operands, starts))
 
     # A trace selects the primal before asking for its training realization.
-    assert routes(7, train=False) == routes(None) == {("rime", False)}
-    assert routes(7) == {("rime", False), ("fla", True)}
+    assert routes(7, train=False) == routes(None, train=False) == routes(1024) == {("rime", False)}
+    assert routes(None) == routes(7) == {("rime", False), ("fla", True)}
     with generation.chosen(gated_delta_rule="rime"):
-        assert routes(7) == {("rime", False)}
+        assert routes(None) == routes(7) == {("rime", False)}
 
 
 def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():

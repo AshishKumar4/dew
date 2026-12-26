@@ -20,7 +20,7 @@ from jax.sharding import PartitionSpec as P
 from dew._rime import composites as _rime_composites, rows_dispatch as _rime_rows
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map, shard_shapes, varying, varying_like
+from dew.nn.sharding import grouped_heads, manual_map, placed_like, shard_shapes, varying, varying_like
 
 from . import recurrence
 from .generation import INHERENT, Choice
@@ -97,6 +97,15 @@ def channel_spec(x, gates) -> P:
     return P(rows, None, channels)
 
 
+def channel_walk(walk, operands, specs, outputs, state):
+    """Walk independent channels locally. A supplied carry is also the
+    caller's result layout, including when it is a replicated scan carry.
+    A fresh state has no such placement and stays with its channels.
+    """
+    out, final = manual_map(walk, specs[:len(operands)], outputs)(*operands)
+    return out, final if state is None else placed_like(final, state)
+
+
 def channel_case(x, g, *operands, starts=None, wkv4=False) -> ChannelCase:
     """The call as each shard runs it, including inside an enclosing manual map."""
     local, = shard_shapes((x,), (channel_spec(x, g),))
@@ -147,7 +156,7 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
                 else varying_like(jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32), x, g))
         operands = (x, g, held, *([] if starts is None else [starts]))
         specs = (tokens, tokens, memory, P(tokens[0], None))
-        return manual_map(walked, specs[:len(operands)], (tokens, memory))(*operands)
+        return channel_walk(walked, operands, specs, (tokens, memory), state)
 
     given = [operand for operand in (state, starts) if operand is not None]
     # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).

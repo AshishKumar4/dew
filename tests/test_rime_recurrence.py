@@ -590,27 +590,109 @@ def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
     assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
 
 
-@pytest.mark.mesh(devices=2)
-def test_selective_row_gradients_round_after_the_channel_sum():
+@NATIVE_RIME
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("kind", ["wkv4", "diagonal_scan", "selective_scan"])
+def test_channel_walks_carry_the_cache_through_a_two_token_verify(kind):
+    """A scan can consume its own returned state with either cache placement.
+    Mamba stages the per-token states for the eventual prefix commit.
+    """
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn import kv_cache
+    from dew.nn.inputs import MixerCall
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.nn.mixers.mamba import Mamba
+
+    mesh = Mesh(generation.compile_only_gpus("sm90", 2), ("tensor",), axis_types=(AxisType.Explicit,))
+    tokens = jax.ShapeDtypeStruct((2, 2, 256), jnp.bfloat16)
+    if kind == "selective_scan":
+        layer = Mamba(emb_features=256, intermediate_size=256, state_size=16, time_step_rank=8,
+                      dtype=jnp.bfloat16)
+        variables = jax.eval_shape(layer.init, jax.random.key(0), tokens)
+        shape = (2, 256, 16)
+        partition = P(None, "tensor", None)
+
+        def run(x, state, params):
+            cache = {"ssm_state": state, "conv_state": jnp.zeros((2, 3, 256), jnp.float32)}
+            with kv_cache.staged():
+                _, writes = layer.apply(dict(params, cache=cache), x, MixerCall(decode=True),
+                                        mutable=["cache", kv_cache.STAGED])
+            return writes["cache"]["ssm_state"], writes[kv_cache.STAGED]["ssm_state"]
+    else:
+        variables = None
+        shape = (2, 3, 256) if kind == "wkv4" else (2, 256)
+        partition = P(*(None,) * (len(shape) - 1), "tensor")
+
+        def run(x, state, params):
+            def step(carry, token):
+                row = token[:, None]
+                if kind == "wkv4":
+                    rate = jnp.zeros(256, jnp.float32)
+                    _, final = wkv4(rate, rate, row, row, carry)
+                else:
+                    _, final = diagonal_scan(row, row.astype(jnp.float32), carry)
+                return final, final
+            return jax.lax.scan(step, state, x.swapaxes(0, 1))
+
+    with (jax.set_mesh(mesh), generation.assumed("sm90"), generation.chosen(**{kind: "rime"}),
+          nn.logical_axis_rules((("activation_heads", "tensor"),))):
+        for spec in (P(), partition):
+            placement = NamedSharding(mesh, spec)
+            state = jax.ShapeDtypeStruct(shape, jnp.float32, sharding=placement)
+            traced = jax.jit(run).trace(tokens, state, variables)
+            final, staged = traced.out_info
+            assert final.sharding.spec == P(*spec, *(None,) * (len(shape) - len(spec)))
+            assert staged.shape == (2, *shape)
+            assert staged.sharding.spec == P(None, *final.sharding.spec)
+            calls = [call for call in kernel_calls(traced.lower()) if call.name == kind]
+            assert calls and all(call.operands[0][-1] == 128 for call in calls)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize('layout', ['explicit', 'manual', 'sequence'])
+def test_selective_row_gradients_round_after_the_channel_sum(layout):
     """The two halves sum to different bf16 values if either is rounded before the reduction."""
     from flax import linen as nn
-    from jax.sharding import AxisType
+    from jax.sharding import AxisType, PartitionSpec as P
 
     from dew.nn.kernels import generation, recurrence_selective
-    from dew.nn.mixers.mamba import selective_scan as portable
+    from dew.nn.linear import Heads, over_sequence
+    from dew.nn.mixers import mamba
 
-    mesh = jax.make_mesh((2,), ('tensor',), (AxisType.Explicit,), devices=jax.devices()[:2])
-    x = np.zeros((1, 1, 256), jnp.bfloat16)
-    x[0, 0, [0, 1, 128]] = [1, 3 / 1024, 3 / 1024]
-    row = jnp.ones((1, 1, 16), jnp.bfloat16)
+    axes = ('sequence', 'tensor') if layout == 'sequence' else ('tensor',)
+    mesh = jax.make_mesh((2,) * len(axes), axes, (AxisType.Explicit,) * len(axes),
+                         devices=jax.devices()[:2 ** len(axes)])
+    x = np.zeros((1, len(axes), 256), jnp.bfloat16)
+    x[0, -1, [0, 1, 128]] = [1, 3 / 1024, 3 / 1024]
+    row = jnp.ones((1, len(axes), 16), jnp.bfloat16)
 
-    def total(b, c):
-        y, _ = recurrence_selective.selective_scan(jnp.asarray(x), jnp.ones_like(x), jnp.zeros((256, 16)),
-                                                    b, c, jnp.zeros(256), None, None, portable=portable)
-        return y.astype(jnp.float32).sum()
+    def total(values, b, c):
+        width = values.shape[-1]
+        rates, skip = jnp.zeros((width, 16)), jnp.zeros(width)
+        if layout == 'sequence':
+            y = over_sequence(functools.partial(mamba._sequence_scan, chunk_size=1), 2,
+                              (values, jnp.ones_like(values), b, c, None), (rates, skip),
+                              heads=Heads(width, width, {0: 2, 1: 2, 5: 0, 6: 0}))
+        else:
+            y, _ = recurrence_selective.selective_scan(values, jnp.ones_like(values), rates, b, c,
+                                                        skip, None, None, portable=mamba.selective_scan)
+        loss = y.astype(jnp.float32).sum()
+        return jax.lax.psum(loss, 'tensor') if layout == 'manual' else loss
 
-    with (jax.set_mesh(mesh), generation.assumed('sm90'),
-          nn.logical_axis_rules((('activation_heads', 'tensor'),)), generation.chosen(selective_scan='rime')):
-        gradients = jax.jit(jax.grad(total, argnums=(0, 1)))(row, row)
+    rules = (('activation_heads', 'tensor'), ('activation_length', 'sequence'))
+    with (jax.set_mesh(mesh), generation.assumed('sm90'), nn.logical_axis_rules(rules),
+          generation.chosen(selective_scan='rime')):
+        values = jnp.asarray(x)
+        if layout == 'manual':
+            channels = P(None, None, 'tensor')
+            values = jax.sharding.reshard(values, channels)
+            total = jax.shard_map(total, mesh=mesh, in_specs=(channels, P(), P()),
+                                  out_specs=P(), check_vma=True)
+        gradients = jax.jit(jax.grad(total, argnums=(1, 2)))(values, row, row)
+    expected = np.sum(x, axis=-1, dtype=np.float32).astype(jnp.bfloat16)
     for gradient in gradients:
-        np.testing.assert_array_equal(gradient, jnp.full_like(row, np.sum(x, dtype=np.float32)))
+        np.testing.assert_array_equal(gradient, np.broadcast_to(expected[..., None], row.shape))

@@ -88,8 +88,10 @@ from .sharding import (
     grouped_heads,
     manual_map,
     on_shards,
+    placed_back,
     placed_on_mesh,
     reductions_dropped,
+    resharded_as,
     rows_like,
     sequence_heads,
     sequence_shards,
@@ -515,7 +517,8 @@ def scan_cache(rows: int, taps: int, width: int, state: str, state_shape: tuple[
 def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int, ...], *, decode: bool,
               coordinates: Coordinates, spec: Mapping[str, Opened] | None = None, state: str = 'ssm_state',
               state_dtype=None, conv_dtype=None, parts=None, dtype=None, token=None, named: bool = True,
-              sides=None, between=None, admitted: AdmittedRows | None = None, dtypes=None):
+              sides=None, between=None, admitted: AdmittedRows | None = None, dtypes=None,
+              state_spec: P | None = None):
     """The conv and scan of a mixer that holds per-row state: a decode step or
     prefill advancing `module`'s flax cache, `conv_state` `[B, K-1, D]` held
     in `conv_dtype` and `state` `[B, *state_shape]` held in `state_dtype`
@@ -537,8 +540,9 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     that token's own `sides`, `step(mixed, history, held)` from the history
     and state as they are stored, returning `(output, history', final
     state)`: a decode call's one token's, and a staged call's whole, the
-    history and state after each of its tokens on a leading axis; the cache
-    stays this function's either way.
+    history and state after each of its tokens on a leading axis. Where a
+    walk specifies its own carry placement (`state_spec`), stage all the
+    tokens there and return them in the cache's placement.
 
     A server's mixed call (`admitted`, its `[1, rows + A * W]` tokens over the cache's rows, `spec` stating
     them) runs the conv and the scan apart over the decoding rows and the admitted pieces, each from the
@@ -589,7 +593,8 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                 state: (held, final.astype(held.value.dtype))})
             return recurrence_output(out) if named else out
         out, history, final = _staged_run(mixed, taps, bias, scan, mapped, coordinates.valid, sides,
-                                          conv_state.value, held.value, parts=parts, dtype=dtype)
+                                          conv_state.value, held.value, parts=parts, dtype=dtype,
+                                          state_spec=state_spec)
         kept(conv_state, history, 'conv_state')
         kept(held, final, state)
         return recurrence_output(out) if named else out
@@ -618,7 +623,8 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
     return recurrence_output(out) if named else out
 
 
-def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype):
+def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype,
+                state_spec: P | None = None):
     """A staged call's `held_scan` (`kv_cache.staged`) where no token kernel takes its tokens whole: each
     token's conv and scan as a decode token's, from the cache's `history` and `state`, in one pass over the
     call's few tokens: its output `[B, S, ...]`, and the conv history and the state after each token, a
@@ -641,7 +647,14 @@ def _staged_run(mixed, taps, bias, scan, mapped, valid, sides, history, state, *
 
     tokens = (jnp.moveaxis(mixed, 1, 0), None if valid is None else jnp.moveaxis(valid, 1, 0),
               jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), sides))
-    out, histories, finals = jax.lax.scan(one, (history, state), tokens)[1]
+    # Place the carry once on entry. A replicated cache then needs one
+    # gather of the staged values, outside the token loop.
+    placement = explicit_placement(jax.typeof(state))
+    carry = state if state_spec is None or placement is None else placed_back(state_spec, state)
+    out, histories, finals = jax.lax.scan(one, (history, carry), tokens)[1]
+    if state_spec is not None and placement is not None:
+        stacked = with_partitions(placement.spec, (None, *placement.spec.partitions))
+        finals = resharded_as(stacked, finals)
     return jnp.moveaxis(out, 0, 1), histories, finals
 
 
@@ -936,6 +949,13 @@ def over_sequence(local, shards: int, tokens: tuple, whole: tuple, *, heads: Hea
         raise LayoutRefused(f"the sequence of {length} tokens splits {shards} ways over the mesh's sequence "
                             f"axis, and it does not divide")
     rows, sequence, split = sequence_heads(batch, length, heads.number, heads.groups)
+    if split is not None:
+        # A floating token with no head axis (Mamba's B and C) is
+        # replicated over the head split. Its partial gradients must
+        # also reach the map's transpose before they are narrowed.
+        tokens = tuple(widened_whole(token) if index not in heads.at and token is not None
+                       and jnp.issubdtype(token.dtype, jnp.floating) else token
+                       for index, token in enumerate(tokens))
     operands = (*tokens, *map(widened_whole, whole))
     return on_shards(local, P(rows, sequence), operands, whole=range(len(tokens), len(operands)),
                      heads=heads.at, split=split, out_specs=P(rows, sequence, split))

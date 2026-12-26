@@ -26,11 +26,11 @@ from dew._rime import composites as _rime_composites, rows_dispatch as _rime_row
 from dew.layout import document_firsts
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32, exact_products
-from dew.nn.sharding import manual_map, shard_shapes, varying, varying_like
+from dew.nn.sharding import shard_shapes, varying, varying_like
 
 from . import generation, recurrence_algebra as algebra
 from .chunked_launch import Forked
-from .diagonal import channel_spec
+from .diagonal import channel_spec, channel_walk
 from .generation import INHERENT, Choice
 from .recurrence_chunk import _per_product, _varying
 from .selection import Kernel, Op, Requirement, select
@@ -108,37 +108,38 @@ SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (RIME_SELECTIVE, PORTAB
 """The selective scan's selector: Rime's walk where it takes the call, else the portable math."""
 
 
-def _rows_dtype(B, C, channels) -> np.dtype:
-    """B and C are shared across channels. Keep their shard contributions wide
-    until the transpose of the replication has summed them.
+def state_spec(tokens: P) -> P:
+    """A channel's states stay together, in the order [row, channel, state]."""
+    return P(tokens[0], tokens[2], None)
+
+
+def _rows_dtype(B, C, channels, axes: frozenset[str]) -> np.dtype:
+    """A shared row needs a wide sum before the transpose narrows its gradient.
+    An enclosing checked map has already taken its channel axes out of the
+    logical rules. There, a row is shared on each axis the walk varies over
+    and the row does not.
     """
     dtype = jnp.dtype(jnp.result_type(B, C))
-    return dtype if channels is None else at_least_fp32(dtype)
+    shared = channels is not None or (axes and axes != varying(B) & varying(C))
+    return at_least_fp32(dtype) if shared else dtype
 
 
 def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int] | None) -> SelectiveCase:
     # A forked call's walk reads its table's loads, never its documents' starts.
     tokens = channel_spec(x, dt)
     local, = shard_shapes((x,), (tokens,))
-    return SelectiveCase(bool(varying(x, dt, B, C, *operands)), local.shape, jnp.dtype(x.dtype),
-                         jnp.dtype(dt.dtype), _rows_dtype(B, C, tokens[2]), A.shape[-1], biased,
-                         starts is not None and slots is None, slots, generation.numerics().forms == 'fast')
-
-
-def selective_kernel(x, dt, A, B, C, *operands, biased: bool = False, starts=None,
-                     slots: tuple[int, int] | None = None) -> str:
-    """The kernel `SELECTIVE` gives a scan over `x` `[B, S, D]` with rates `A` `[D, N]` and states' rows `B`,
-    `C` `[B, S, N]` (`operands` the rest it reads), a forked call's table its `slots` (its given and held
-    states), reported as its route."""
-    case = _case(x, dt, A, B, C, *operands, biased=biased, starts=starts, slots=slots)
-    return select(SELECTIVE, case).kernel
+    axes = varying(x, dt, A, B, C, starts, *operands)
+    return SelectiveCase(bool(axes), local.shape, jnp.dtype(x.dtype),
+                         jnp.dtype(dt.dtype), _rows_dtype(B, C, tokens[2], axes),
+                         A.shape[-1], biased, starts is not None and slots is None, slots,
+                         generation.numerics().forms == 'fast')
 
 
 def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, loads=None, stores=None,
                    held: int = 0, dt_bias=None):
     """Mamba's selective scan (`dew.nn.mixers.mamba.selective_scan`'s operands, `state` `[B, D, N]` or None)
     on the kernel its selector gives each product (`SELECTIVE`, `_per_product`): Rime's walk (`_rime_scan`),
-    per shard of rows on a mesh (`manual_map`: B and C serve every channel, so the channels stay whole); or
+    over each shard's rows and channels (`channel_walk`: B and C serve every channel); or
     `portable(x, dt, A, B, C, D, state, starts)`, the portable math. A forked call (`loads`, `stores`, `held`,
     as `Chunk.loads` takes them, `state` `[B, S', D, N]` its table's given states) walks each document in
     place, taking its state up at its first token (Rime's forked walk through its tokens' slots,
@@ -174,8 +175,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
             return portable(x, step, A, B, C, D, state, starts, **laid)
         tokens = channel_spec(x, dt)
         rows, _, channels = tokens
-        shared, memory = P(rows, None, None), P(rows, channels, None)
-        rowed = _rows_dtype(B, C, channels)
+        shared, memory = P(rows, None, None), state_spec(tokens)
         if carried is None:
             # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
             zero = jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]), jnp.float32)
@@ -185,16 +185,20 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
             # A forked call's given states the walk's table, its documents' slots their rows'.
             laid, placed = carried.walked, carried.specs(rows, None)
             entering, entered = state.astype(jnp.float32), P(rows, None, channels, None)
-        operands = (x, dt, A.astype(jnp.float32), B.astype(rowed), C.astype(rowed), D.astype(jnp.float32),
+        operands = (x, dt, A.astype(jnp.float32), B, C, D.astype(jnp.float32),
                     entering, *(() if bias is None else (bias.astype(jnp.float32),)), *laid)
         specs = (tokens, tokens, P(channels, None), shared, shared, P(channels), entered,
                  *(() if bias is None else (P(channels),)), *placed[:len(laid)])
-        return manual_map(walked, specs, (tokens, memory))(*operands)
+        return channel_walk(walked, operands, specs, (tokens, memory), state if carried is None else None)
 
     table = () if forked is None else forked.walked
+    # Cast before _per_product varies the operands alike. Its transpose
+    # then reduces every share in the walk's row dtype before narrowing.
+    case = _case(x, dt, A, B, C, D, state, dt_bias, *table, biased=biased, starts=starts, slots=slots)
+    B, C = jnp.asarray(B, case.rows_dtype), jnp.asarray(C, case.rows_dtype)
 
     def kernel_of(product: str) -> str:
-        return selective_kernel(x, dt, A, B, C, *table, biased=biased, starts=starts, slots=slots)
+        return select(SELECTIVE, case).kernel
 
     # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters, the starts an operand.
     return _per_product(SELECTIVE.bound(kernel_of), run, x, dt, A, B, C, D, *((dt_bias,) if biased else ()),

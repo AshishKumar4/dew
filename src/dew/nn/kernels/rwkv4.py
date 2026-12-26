@@ -24,9 +24,9 @@ from jax.sharding import PartitionSpec as P
 from dew._rime import composites
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import manual_map, varying_like
+from dew.nn.sharding import varying_like
 
-from .diagonal import channel_case, channel_op, channel_spec, checkpoint_stride
+from .diagonal import channel_case, channel_op, channel_spec, channel_walk, checkpoint_stride
 from .generation import Choice
 from .recurrence_chunk import _per_product
 from .selection import select
@@ -150,7 +150,7 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         channel = P(tokens[2])
         operands = (key, value, decay, bonus, carry, *(() if starts is None else (starts,)))
         specs = (tokens, tokens, channel, channel, tokens, P(tokens[0], None))
-        return manual_map(_walk, specs[:len(operands)], (tokens, tokens))(*operands)
+        return channel_walk(_walk, operands, specs, (tokens, tokens), state)
 
     given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
     case = channel_case(key, value, *given, starts=starts, wkv4=True)
