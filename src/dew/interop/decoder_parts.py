@@ -2038,14 +2038,19 @@ class Stacked:
         tensor = self._storage(Unread((len(parts), *first.shape), first.dtype))
         return jax.ShapeDtypeStruct(tensor.shape, first.dtype)
 
-    def stacked(self, read: Callable[[str], np.ndarray], stored: jax.ShapeDtypeStruct) -> Stored:
-        """Fill views in place so an expert bank needs only one extra part in memory."""
+    def stacked(self, read: Callable[[str], np.ndarray], shape: tuple[int, ...]) -> Stored:
+        """The tensor of `shape`, filled view by view so an expert bank needs only one extra part in memory,
+        in the dtype its parts are read in: their own where an encoder reads them (`as_held`), which a table
+        sends in another."""
         if not all(step.views for step in self.view):
             return self._storage(np.stack([read(part) for part in self.parts]))
-        tensor = np.empty(stored.shape, stored.dtype)
+        parts = map(read, self.parts)
+        part = next(parts)
+        tensor = np.empty(shape, part.dtype)
         placed = np.asarray(self._placed(tensor))
-        for index, part in zip(np.ndindex(*self._grid), self.parts, strict=True):
-            placed[index] = read(part)
+        for index in np.ndindex(*self._grid):
+            placed[index] = part
+            part = next(parts, part)
         return tensor
 
 
@@ -2116,7 +2121,7 @@ class Restacked:
         def read(name: str) -> Stored:
             if name not in sources:
                 return tensors[name]
-            return sources[name].stacked(lambda part: np.asarray(tensors[part]), stored[name])
+            return sources[name].stacked(lambda part: np.asarray(tensors[part]), stored[name].shape)
         return LazyTensors(stored, read)
 
 

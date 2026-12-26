@@ -8,8 +8,8 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 ## Unreleased
 
 - A server whose `PagedKV` names no `pages` opens and grows its pool to no more than its devices have room for
-  beside the weights. It asked for 2,048 slots a row whatever they held: 77 GB at 256 rows of an 8B decoder,
-  which an 80 GB GPU refused as the server opened.
+  beside the weights and the states a hybrid decoder's prefixes keep. It asked for 2,048 slots a row whatever
+  they held: 77 GB at 256 rows of an 8B decoder, which an 80 GB GPU refused as the server opened.
 - A weight push (`NCCLPush`, `SafetensorsReload`) casts each tensor as it sends it, once an adapter is merged.
   It cast the whole model first, a second copy of it on the trainer's devices for the length of the push, and
   rounded an adapted model's base and factors before merging them. A weight its source stores quantized (FP8) is

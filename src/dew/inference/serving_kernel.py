@@ -1690,6 +1690,21 @@ def prefix_rows(decoder: DecoderState) -> Variables:
     return jax.tree_util.tree_map_with_path(kept, fields)
 
 
+def state_store(decoder: DecoderState, entries: int) -> Variables:
+    """The shapes of the store that keeps `entries` prefixes' states beside `decoder`, arrays or placed
+    shapes: what each row leaves out of its pages (`prefix_rows`), lying as the rows do, each leaf's slot
+    axis the entries. A server opens it (`Server._keep_states`), and sizes its pool by the room beside it
+    (`Programs.fitted`)."""
+    def stored(path: tuple[jax.tree_util.KeyEntry, ...],
+               leaf: jax.Array | jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
+        # Each entry where a slot's row is: a run's bank holds its layers first (`row_axis`).
+        axis = row_axis(path)
+        return jax.ShapeDtypeStruct((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]), leaf.dtype,
+                                    sharding=leaf.sharding)
+
+    return jax.tree_util.tree_map_with_path(stored, prefix_rows(decoder))
+
+
 def _rows_set(held: Variables, places: jax.Array, rows: Variables, taken: jax.Array) -> Variables:
     """`held` with its `places` set to the rows `taken` of `rows`, a tree alike, each `[groups, count]` of
     each group's part (`_placed`, `_taken`), a place past the part dropped: a run's bank holds its layers

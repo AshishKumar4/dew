@@ -136,8 +136,8 @@ from dew.inference.serving_kernel import (
     mixed_refusal,
     opened_in,
     page_shapes,
-    prefix_rows,
     split_donated,
+    state_store,
 )
 from dew.inference.serving_keys import row_seed
 from dew.inference.serving_moves import (
@@ -181,7 +181,7 @@ from dew.nn.kernels import restarts
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.options import shapes_of
 from dew.nn.kernels.selection import forced
-from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, pooled_in, row_axis
+from dew.nn.kv_cache import GROUPS, ROUNDING_KEYS, ROW_CURSORS, SCALES, TABLE, leaf_name, pooled_in
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import Members, pack_projections, packed_layout
@@ -727,16 +727,9 @@ class Server:
         self._withdrawal = threading.Lock()
         rows = self.rows
         if isinstance(rows, PagedRows) and rows.stateful:
-            entries = rows.states * self.groups
-
-            def store(path, leaf):
-                # Each entry where a slot's row is: a run's bank holds its layers first (`row_axis`).
-                axis = row_axis(path)
-                return jnp.zeros((*leaf.shape[:axis], entries, *leaf.shape[axis + 1:]), leaf.dtype,
-                                 device=leaf.sharding)
-
-            self._states = jax.tree_util.tree_map_with_path(
-                store, prefix_rows(joined(self._resident, self._carried).decoder))
+            self._states = jax.tree.map(
+                lambda leaf: jnp.zeros(leaf.shape, leaf.dtype, device=leaf.sharding),
+                state_store(joined(self._resident, self._carried).decoder, rows.states * self.groups))
         self._state_shapes = None if self._states is None else shapes_of(self._states)
         """The store's shapes, which its programs are made and compiled for: a step donates the store itself,
         which a compile beside it could read as it goes."""

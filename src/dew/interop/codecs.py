@@ -75,6 +75,7 @@ from dew.interop import unread
 from dew.interop.safetensors_io import LazyTensors, tensor_specs
 from dew.interop.unread import Stored, Unread
 from dew.interop.weights import checkpoint_array, checkpoint_dtype
+from dew.nn.backbones.layer_names import as_held
 from dew.nn.fake_quant import E2M1, E2M1_MAX, E2M1_MIDPOINTS, E4M3_MAX, Block, block_sides, fp8_blocks_on_host
 
 # --------------------------------------------------------------------------
@@ -410,14 +411,14 @@ class SourceQuantization:
         return out
 
     def requantize(self, tensors: Mapping[str, np.ndarray], names: Iterable[str],
-                   stored: Mapping[str, jax.ShapeDtypeStruct],
-                   weights: Mapping[str, np.ndarray] | None = None) -> LazyTensors[np.ndarray]:
+                   stored: Mapping[str, jax.ShapeDtypeStruct]) -> LazyTensors[np.ndarray]:
         """Write each of `names` back in the format, for the names a source
         shipped quantized (`names`), as the tensors `stored` states it stored
         them (their headers' shapes and dtypes, `Pretrained.quantized_specs`),
-        encoded from its values in `weights` where `tensors` holds them cast.
-        Every other tensor passes through as itself. A part already among the
-        tensors is refused, since the encoding would overwrite it.
+        encoded from the values an export's leaves hold where it sends them in
+        another dtype (`as_held`). Every other tensor passes through as itself.
+        A part already among the tensors is refused, since the encoding would
+        overwrite it.
 
         The table is lazy (`LazyTensors`): a weight is encoded when the first of
         its stored tensors is read and its group held until each of them has been
@@ -446,7 +447,9 @@ class SourceQuantization:
         lock = threading.Lock()
 
         def encoded(name: str) -> dict[str, np.ndarray]:
-            written = self.encode(name, np.asarray((tensors if weights is None else weights)[name]))
+            with as_held():
+                weight = np.asarray(tensors[name])
+            written = self.encode(name, weight)
             if set(written) != set(parts[name]) or any(
                     (np.shape(written[part]), np.dtype(written[part].dtype))
                     != (tuple(specs[part].shape), np.dtype(specs[part].dtype)) for part in parts[name]):

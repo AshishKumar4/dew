@@ -26,6 +26,7 @@ from serving_support import (
     assert_drawn_alone,
     clocked,
     flow_task,
+    hybrid_model,
     hybrid_task,
     narrowing,
     paged_rows,
@@ -45,12 +46,13 @@ from dew.inference.serving_room import (
     expected_times,
     least_times,
     next_size,
+    pages_held,
     shorter,
     stand_in,
 )
 from dew.inference.serving_sizes import Padding
 from dew.nn.kernels import options
-from dew.nn.kv_cache import CURSOR, leaf_name, pooled_in
+from dew.nn.kv_cache import CURSOR, KVCache, leaf_name, pooled_in
 from dew.sampling import Sampling, Speculative
 from dew.telemetry.compiles import Compiles, making
 from dew.training import MeshSpec
@@ -460,38 +462,67 @@ def test_a_pool_grows_through_every_size_its_rows_reach(rounds, sizes, prepared,
     assert server.prefix_hits
 
 
-@pytest.mark.parametrize("room, most, opened, length", [
-    (20, 12, 8, 380), (31, 16, 8, 500), (11, 7, 7, 180), (7, 4, 4, 120)],
-    ids=["a part of a double", "a double", "opened with room for its steps", "opened"])
-def test_a_pool_takes_no_more_pages_than_its_device_has_room_for(room, most, opened, length, crossover):
+@pytest.mark.parametrize("room, most, opened, length, states", [
+    (20, 11, 8, 300, 0), (31, 16, 8, 500, 0), (11, 7, 7, 180, 0), (7, 4, 4, 120, 0), (20, 11, 8, 300, 24)],
+    ids=["a part of a double", "a double", "opened with room for its steps", "opened",
+         "beside its prefixes' states"])
+def test_a_pool_takes_no_more_pages_than_its_device_has_room_for(
+        room, most, opened, length, states, crossover):
     """On a device with `room` for fewer than the 32 pages two rows could come to, beside the rest of the
     state, a server whose caller names no pages opens its pool at no more than two thirds of it, the rest its
     steps' (row 20318), and grows it to `most`, no move holding more of the pool it leaves and the one it
     makes than fit (row 20303: 77 GB of pages on an 80 GB GPU, refused): the row seated last gives way to the
     first, each request draws what it draws alone, and one longer than the pool is refused. A pool of named
-    pages is the one named, and a device with no room for a page is refused as the server opens."""
+    pages is the one named, and a device with no room for a page, or for the state beside the pool, is
+    refused as the server opens. A stack of recurrent and attention layers keeps `states` of its prompts'
+    prefixes beside its rows' own, which the pool leaves room for, and a prompt that goes on from one reads
+    it (row 20331); where the pool lies in the host's memory they lie on the device still, and one with no
+    room for them is refused."""
     from dew.distributed.placement import placed_bytes
 
-    lone = task(GREEDY, capacity=1024)
-    opening = functools.partial(Server.from_task, lone, slots=2, capacity=1024)
+    lone = dataclasses.replace(hybrid_task(lambda: hybrid_model().clone(max_seq_len=1024)),
+                               sampling=GREEDY) if states else task(GREEDY, capacity=1024)
+    opening = functools.partial(Server.from_task, lone, slots=2, capacity=1024, **(
+        {"cache": PagedKV(prefix_cache=True, prefix_states=states)} if states else {}))
+
+    def held(server):
+        return placed_bytes((server.programs.over.state, server.programs.states))
+
     roomy = opening()
     (pool,), cache = paged_rows(roomy).pages, roomy.cache
     pooled = pooled_in(cache)
     page = sum(leaf.nbytes for path, leaf in jax.tree_util.tree_leaves_with_path(cache) if pooled(path)
                ) // pool.pool
-    limit = placed_bytes(roomy.programs.over.state) + page * (room - pool.count)
+    limit = held(roomy) + page * (room - pool.count)
     with stand_in_gpus(jax.devices()[:1], limit, share=1.0):
         server, named = opening(), opening(cache=PagedKV(pages=32))
     (pool,), requests = paged_rows(server).pages, [("1" * length, 40), ("2" * length, 40)]
     assert (pool.count, paged_rows(server).most) == (opened, most)
+    left = page * pool.pool if most > opened else 0
     server.prepare([length])
     assert_drawn_alone(served(server, requests), lone, requests)
     assert pool.count == most and server.preempted
+    # The move onto its last pool held the one it left as well.
+    assert held(server) + left <= limit
+    if states:
+        onward = [(requests[1][0] + "34", 8)]
+        assert_drawn_alone(served(server, onward), lone, onward)
+        assert server.prefix_hits
     with pytest.raises(ValueError):
         server.submit("3" * 64 * most, 40, key=0)
     assert paged_rows(named).pages[0].count == 32
-    with stand_in_gpus(jax.devices()[:1], limit - page * room, share=1.0), pytest.raises(ValueError):
-        opening()
+    with stand_in_gpus(jax.devices()[:1], limit - page * room, share=1.0):
+        with pytest.raises(ValueError):
+            opening()
+        with pytest.raises(ValueError):
+            pages_held(jax.devices()[:1], opened, most, page=page, beside=limit)
+    if states:
+        offloaded = PagedKV(layout=KVCache(page_size=64, offloaded=True), prefix_cache=True,
+                            prefix_states=states)
+        assert opening(cache=offloaded)
+        with (stand_in_gpus(jax.devices()[:1], limit - page * (room + 2), share=1.0),
+              pytest.raises(ValueError)):
+            opening(cache=offloaded)
 
 
 @pytest.mark.usefixtures("unshared")

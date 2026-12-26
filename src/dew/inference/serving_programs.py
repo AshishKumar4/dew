@@ -66,6 +66,7 @@ from dew.inference.serving_kernel import (
     state_programs,
     state_shapes,
     state_shardings,
+    state_store,
     table_program,
 )
 from dew.inference.serving_keys import compile_row_keys, key_data, row_keys
@@ -334,15 +335,17 @@ class Programs:
         rows.check(shapes.decoder)
         if not isinstance(rows, PagedRows) or rows.named or not isinstance(model, Layered):
             return model, shapes
-        lies = state_shardings(self.mesh, shapes, offloaded=model.kv_cache.offloaded)
-        pooled = pooled_in(shapes.decoder.cache)
-        leaves = [(leaf, lie) for (path, leaf), lie in zip(
-            jax.tree_util.tree_leaves_with_path(shapes.decoder.cache),
-            jax.tree.leaves(lies.decoder.cache), strict=True) if pooled(path)]
-        pool = placed_bytes([leaf for leaf, _ in leaves], [lie for _, lie in leaves], memory="device")
+        placed = jax.tree.map(
+            lambda leaf, lie: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=lie), shapes,
+            state_shardings(self.mesh, shapes, offloaded=model.kv_cache.offloaded))
+        pooled = pooled_in(placed.decoder.cache)
+        pool = placed_bytes([leaf for path, leaf in jax.tree_util.tree_leaves_with_path(placed.decoder.cache)
+                             if pooled(path)], memory="device")
         # A device holds its own group's part of the pool, the null page among its pages.
         page = pool // laid(rows.opened)
-        beside = placed_bytes(shapes, lies, memory="device") - pool + page * laid(0)
+        # The states its rows' prefixes leave are kept beside the rows' own (row 20331).
+        kept = state_store(placed.decoder, rows.states * self.groups) if rows.stateful else None
+        beside = placed_bytes((placed, kept), memory="device") - pool + page * laid(0)
         _, said = self.agreed("a server's pool", lambda: pages_held(
             list(self.landing.addressable_devices), rows.opened, rows.most, page=page, beside=beside), int)
         if (most := min(said)) == rows.most:
