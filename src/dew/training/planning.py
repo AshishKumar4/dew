@@ -15,7 +15,6 @@ import functools
 import gc
 import json
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -29,14 +28,13 @@ from dew import communicators, newton_schulz
 from dew._coordination import from_every_process
 from dew._devices import device_memory, is_gpu
 from dew._records import JSON
-from dew.batch import FROZEN, Batch, at_path
+from dew.batch import Batch, at_path
 from dew.data.dataset import rows_of
 from dew.distributed.placement import Layout, device_bytes, parameter_axes
-from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
+from dew.mesh import FSDP_AXIS, LayoutRefused
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels import assembled, compiling, refusals
 from dew.nn.kernels.options import compiler_options
-from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import TrainState, WindowCount, apart
@@ -90,7 +88,6 @@ from dew.training.memory import (
     step_fits_admitted,
     unlimited,
 )
-from dew.training.narrow import dict_keys, stored_root
 from dew.training.policy import Remat
 from dew.training.rollout import rows_split
 from dew.training.stages import gathering_planned
@@ -1841,48 +1838,25 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         bound below, for an ask; whole without one, as a jump prices it). None where the search may not read
         it gathered: the run states its gathering, the state holds stacked runs (`staged`), the decoder loops
         no block twice, or its passes may not gather (`loop_gathering.gatherable`)."""
-        from dew.nn.backbones.loop_gathering import gathered_axes
-
         prepared = candidate.prepared
-        looped = (None if self.loop_gathered or self.staged else
-                  gathering_planned(self.objective, prepared.variables, self.mesh))
+        looped = None if self.loop_gathered else gathering_planned(
+            self.objective, prepared.variables, self.mesh, token_axes=self.token_axes)
         if looped is None:
             return None
-        decoder, variables = looped
         read = None if prepared.compute is None else self.objective.looped(prepared.compute)
         reads = {} if read is None else read[1].get("params", {})
-        dropped = gathered_axes(tuple(axis for axis in self.token_axes if self.mesh.shape.get(axis, 1) > 1))
         copied = summed = 0
         gathered: set[tuple[int, ...]] = set()
-        # The trained parameters and the frozen ones an adapter's store holds apart (its base), which its view
-        # thaws into the parameters the passes read and gather alike (`dew.batch.thaw`): each gathered copy
-        # counted once, a gradient's partial sum only for what trains (row 15766).
-        leaves = [(path, leaf, trained) for collection, trained in (("params", True), (FROZEN, False))
-                  for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get(collection, {}))]
-        # Read where the decoder's parameters are stored (`stored_at`): a decision objective's backbone under
-        # its `backbone`, as its passes and `_candidates.handed_of` read them, its lookup tables by their own
-        # declarations (Train 1759's review: read at its relative paths, a split table was priced a copy), the
-        # root of whichever collection holds it (a head-only run's backbone frozen whole).
-        root = stored_root(prepared.variables, variables) or ()
-        with stored_at(*root):
-            for path, leaf, trained in leaves:
-                keys = dict_keys(path)
-                if not decoder.gathered_reads(keys, leaf.ndim):
-                    continue
-                spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
-                kept = kept_axes(spec, lambda axis: axis not in dropped)
-                held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
-                gathered.add(extent(held))
-                copy = at_path(reads, keys)
-                extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
-                source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
-                copied += extra * source.dtype.itemsize
-                if trained and decoder.summed_reads(keys, leaf.ndim):
-                    summed += extra * leaf.dtype.itemsize
-        if not copied + summed:
-            return None
+        for leaf in looped.leaves:
+            gathered.add(extent(leaf.shape))
+            copy = at_path(reads, leaf.path)
+            size = (copy.dtype.itemsize if isinstance(copy, jax.Array | jax.ShapeDtypeStruct)
+                    else leaf.itemsize)
+            copied += leaf.extra * size
+            if leaf.summed:
+                summed += leaf.extra * leaf.itemsize
         return copied + summed if profile is None else gathered_rise(
-            profile, decoder.gathered_span(), copied, summed, frozenset(gathered))
+            profile, looped.span, copied, summed, frozenset(gathered))
 
     def sharded(self, start: Rung) -> Rung:
         """`start`, a rung its plan read gathered (a checkpoint's, a saved plan's) that misses here, with its

@@ -73,8 +73,10 @@ def test_a_commit_reading_its_states_finite_flags_brings_each_parameters_moments
 
 
 def _commit(params, state, shardings):
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective
     from dew.training.live_buffers import assignment_of
-    from dew.training.memory import LATENCY_HIDING
+    from dew.training.memory import step_compiler_options
 
     optimizer = optax.adamw(1e-3)
 
@@ -85,8 +87,9 @@ def _commit(params, state, shardings):
     def chunked(resting, gradients, params):
         return staged(commit, resting, shardings, (gradients, params), gradients)
 
-    compiled = jax.jit(chunked).lower(state, params, params).compile(
-        compiler_options={LATENCY_HIDING: True})
+    options = step_compiler_options(LMObjective(CausalTransformer(vocab_size=32), 8), 1,
+                                    hosted={"opt_state": shardings})
+    compiled = jax.jit(chunked).lower(state, params, params).compile(compiler_options=options)
     assignment = assignment_of(compiled)
     assert assignment is not None
     # The reservation includes tuple descriptors, alignment and Adam's scalar clocks.
@@ -117,19 +120,21 @@ def test_a_commit_can_fetch_one_layers_moments_while_storing_anothers():
         compiled = _commit(params, state, jax.tree.map(lambda x: x.sharding, state))
     module = hlo.walk(hlo.compiled_modules(compiled)[0])
     operations = {op.name: op for op in hlo.instructions(module)}
-    concurrent = False
+    # A single overlapping pair still serializes one of Adam's two moments in each direction.
+    per_layer = sum(x.ndim > 0 for x in jax.tree.leaves(moments)) // len(params)
+    paired = 0
     for order in hlo.scheduled(module).values():
         active = {}
         for name in order:
             op = operations[name]
             if op.opcode == "copy-start":
                 source, target = op.proto.shape.tuple_shapes[1], op.proto.shape.tuple_shapes[0]
-                transfer = source.layout.memory_space, target.layout.memory_space
-                concurrent |= transfer[0] != transfer[1] and transfer[::-1] in active.values()
-                active[name] = transfer
+                active[name] = (source.layout.memory_space != 0) - (target.layout.memory_space != 0)
+                directions = list(active.values())
+                paired = max(paired, min(directions.count(1), directions.count(-1)))
             elif op.opcode == "copy-done":
                 del active[op.operands[0]]
-    assert concurrent
+    assert paired == per_layer
 
 
 def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():

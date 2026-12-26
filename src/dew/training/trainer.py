@@ -34,17 +34,7 @@ from dew import _cache, _coordination, _faults, _position
 from dew._cleanup import attempted, exited
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
-from dew.batch import (
-    TOKENS,
-    TRAINING_FLOPS,
-    Batch,
-    Variables,
-    at_path,
-    owned_dicts,
-    placed_at,
-    select,
-    unboxed,
-)
+from dew.batch import TOKENS, TRAINING_FLOPS, Batch, Variables, at_path, owned_dicts, placed_at, unboxed
 from dew.checkpoints import Checkpoints, Resume
 from dew.checkpoints._step_records import selecting
 from dew.data.dataset import (
@@ -197,7 +187,7 @@ from dew.training.restoring import (
 from dew.training.rollout import PassDrawing, Rollout, _reported, _rollout_metrics, passes_drawn
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
-from dew.training.stages import StageLocal
+from dew.training.stages import StageLocal, ema_fields
 from dew.training.startup import Startup, resumed_step, run_data
 from dew.training.tracker import Tracker
 from dew.training.transaction import loss_scale, numerics_read, traced_loss
@@ -510,8 +500,6 @@ class Trainer(Generic[Loss, Effects]):
         # rule a stage-local run's leaves as its layers (`StageLocal.held`).
         with self._staging.held():
             opt_state = self.optimizer.init(params["params"])
-        ema = self.objective.ema
-        reference = ema is not None and self.objective.ema_is_reference
         if NVFP4_HISTORY in params and holds_back(opt_state):
             # What the calls an optimizer applies no update in record waits for the one that does (row 12994).
             params = {**params, NVFP4_PENDING: pending_amax(params[NVFP4_HISTORY])}
@@ -529,9 +517,7 @@ class Trainer(Generic[Loss, Effects]):
             # averaged forward reads the committed one (`with_ema`); but a frozen reference
             # (`Objective.ema_is_reference`: DPO's, GRPO's) holds its start's histories with its start's
             # weights (row 12993). What waits to roll (`NVFP4_PENDING`) is the live run's, never averaged.
-            ema=None if ema is None else jax.tree.map(transferred_copy, select(
-                params, lambda path: path[0] != NVFP4_PENDING and (path[0] != NVFP4_HISTORY or reference)
-                and ema.follows(path))),
+            ema=jax.tree.map(transferred_copy, ema_fields(self.objective, params)),
             key=run_key,
             consumed=Count.examples(self._shape.examples),
             deferred=waiting(opt_state))
