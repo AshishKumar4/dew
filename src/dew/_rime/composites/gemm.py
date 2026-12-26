@@ -9,6 +9,8 @@ import jax.numpy as jnp
 import rime as _rime
 from jax import lax
 
+from dew._devices import deterministic_ops_requested
+
 from .common import (
     AttrInput,
     CompositeOut,
@@ -262,8 +264,8 @@ def _gemm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mo
                  b_layout: str = "nk", output_dtype: str | None = None,
                  out_tensor_scale: float | None = None, hook: str | None = None,
                  prologue_a: str | None = None, prologue_b: str | None = None,
-                 prologue_b_packing: str | None = None) -> CompositeOut:
-    del persistent, uses_clc, uses_pdl
+                 prologue_b_packing: str | None = None, requested_splits: int = 0) -> CompositeOut:
+    del persistent, uses_clc, uses_pdl, requested_splits
     e_sides, a_sides, b_sides, _, _ = _programs_operands(operands, hook, prologue_a, prologue_b, first=False)
     a_eff, b, bias, residual, accum, out_dt = _prepare_gemm_inputs(
         operands[0], operands[1], operands, 2, epilogue=epilogue, scale_mode=scale_mode,
@@ -304,6 +306,13 @@ def _normalize_gemm_scale_operands(
     return a, b, extra
 
 
+def _parts_asked() -> int | None:
+    """The parts a product asks Rime to sum its depth in: one under deterministic ops
+    (`deterministic_ops_requested`), where blocks each adding their own part to the output as they end would
+    leave its sum no one order; else as many as Rime's planner takes (None)."""
+    return 1 if deterministic_ops_requested() else None
+
+
 def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
          scale_mode: str = "none", gather_mode: str = "none", accumulate: bool = False,
          tiled_scales: bool = False, persistent: bool = True, uses_clc: bool = False,
@@ -315,7 +324,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
     element programs (`dew._rime.hooks.program`'s canonical texts) `hook` at each element of its output, its
     further outputs its results past the first, and `prologue_a`/`prologue_b` at each element of A or B, which
     lie as their own types, or B packed in words as `prologue_b_packing` states (`packing`); each program's
-    sides its operands after the product's own, in that order."""
+    sides its operands after the product's own, in that order. Its depth's parts are `_parts_asked`'s."""
     if b_layout not in ("nk", "kn"):
         raise ValueError(f"Unsupported b_layout: {b_layout!r} (expected 'nk' or 'kn')")
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
@@ -330,6 +339,7 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
         out_tensor_scale=(float(out_tensor_scale)
                           if (out_tag == "nvfp4" and out_tensor_scale is not None) else None),
         hook=hook, prologue_a=prologue_a, prologue_b=prologue_b, prologue_b_packing=prologue_b_packing,
+        requested_splits=_parts_asked(),
     )
 
 
@@ -439,8 +449,8 @@ def grouped_gmm(a: jax.Array, w: jax.Array, group_offsets: jax.Array, *extra: ja
 
 def _grouped_tgmm_decomp(*operands: jax.Array, scale_mode: str = "none", gather_mode: str, accumulate: bool,
                          uses_pdl: bool, accurate: bool, output_dtype: str | None = None,
-                         hook: str | None = None) -> jax.Array:
-    del uses_pdl, accurate
+                         hook: str | None = None, requested_splits: int = 0) -> jax.Array:
+    del uses_pdl, accurate, requested_splits
     a, b, offsets = operands[0], operands[1], operands[2]
     out_dt = _dtype_from_tag(output_dtype) if output_dtype is not None else a.dtype
     has_scales = scale_mode != "none"
@@ -504,8 +514,11 @@ def _kernel_gradient_operand(x: jax.Array, scales: jax.Array, scale_mode: str) -
 
 def tgmm_parts(target_sm: str, a, b, groups: int, *, gather_mode: str) -> int:
     """The parts Rime's plan of `grouped_tgmm`'s FP32 sums of `a` (`[M, N]`) and `b` (`[M, K]`) over `groups`
-    groups splits their rows into at `target_sm` (`codegen_plan_gemm_launch`): Rime adds a gradient's parts up
-    in FP32 alone, so a bf16 or f16 output of several takes its sums as FP32 and rounds them once after."""
+    groups splits their rows into at `target_sm` (`codegen_plan_gemm_launch`), or those `grouped_tgmm`
+    asks for (`_parts_asked`): Rime adds a gradient's parts up in FP32 alone, so a bf16 or f16 output of
+    several takes its sums as FP32 and rounds them once after."""
+    if (asked := _parts_asked()) is not None:
+        return asked
     plan = _rime.codegen_plan_gemm_launch(target_sm, a.shape[0], a.shape[1], b.shape[1], kind="tgmm",
                                           dtype=_dtype_tag(a.dtype), output_dtype="f32",
                                           gather_mode=gather_mode, groups=groups, allow_split_k=True)
@@ -526,14 +539,14 @@ def grouped_tgmm(a: jax.Array, b: jax.Array, group_offsets: jax.Array, *extra: j
     NVFP4's sixteen; rank-4 where in their tiles); stored through the epilogue program `hook` where given
     (its one output, each group's sums whole at each element of `[G, N, K]`, its sides the operands after
     every other). Its launch states its work a bound, its groups' sizes data, but `whole`: its groups hold
-    every row (a dense kernel gradient's one group)."""
+    every row (a dense kernel gradient's one group). Its rows' parts are `_parts_asked`'s."""
     a, b, extra = _normalize_gemm_scale_operands(a, b, extra, scale_mode)
     return _emit_working("rime.grouped_tgmm", _grouped_tgmm_decomp,
                          _whole_tgmm_work if whole else _grouped_tgmm_work, a, b, group_offsets, *extra,
                          scale_mode=None if scale_mode == "none" else scale_mode, gather_mode=gather_mode,
                          accumulate=accumulate, uses_pdl=uses_pdl, accurate=accurate,
                          output_dtype=_dtype_tag(output_dtype) if output_dtype is not None else None,
-                         hook=hook)
+                         hook=hook, requested_splits=_parts_asked())
 
 
 def _splitk_gemv_decomp(*operands: jax.Array, epilogue: str, routed: bool, accumulate: bool,

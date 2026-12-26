@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import re
 import types
 
 import jax
@@ -2044,3 +2045,27 @@ def test_a_launch_built_anew_each_call_takes_the_verdict_a_call_alike_asked():
                     for launch in (launch_of(4), launch_of(4), launch_of(8))]
     assert verdicts == [None] * 3 and log.traced == [4, 8], (verdicts, log.traced)
 
+
+
+@NATIVE_RIME
+def test_deterministic_ops_ask_rimes_products_to_sum_their_depth_in_one_part(monkeypatch):
+    """Under `--xla_gpu_deterministic_ops` a product sums its depth in one part (`_parts_asked`): blocks each
+    adding their own part to the output as they end leave a sum no one order, so `rime.gemm` and
+    `rime.grouped_tgmm` ask Rime for one and `tgmm_parts` says so; without the flag neither asks, and Rime's
+    planner splits as it costs least."""
+    rows, depth, width = 64, 256, 128
+    a, b = jnp.ones((rows, depth), jnp.bfloat16), jnp.ones((width, depth), jnp.bfloat16)
+    offsets = jnp.asarray([0, rows], jnp.int32)
+
+    def asked(flags: str) -> dict[str, int | None]:
+        monkeypatch.setenv("XLA_FLAGS", flags)
+        lowered = jax.jit(lambda x, w, starts: (
+            composites.gemm(x, w, output_dtype=jnp.float32),
+            composites.grouped_tgmm(x, x, starts, output_dtype=jnp.float32))).lower(a, b, offsets)
+        parts = {call.name: re.search(r"requested_splits = (\d+)", call.config)
+                 for call in kernel_calls(lowered) if call.kind == "rime"}
+        return {name: int(found[1]) if found else None for name, found in parts.items()}
+
+    assert asked("--xla_gpu_deterministic_ops=true") == {"gemm": 1, "grouped_tgmm": 1}
+    assert composites.tgmm_parts("sm_90a", a, a, 1, gather_mode="none") == 1
+    assert asked("") == {"gemm": None, "grouped_tgmm": None}
