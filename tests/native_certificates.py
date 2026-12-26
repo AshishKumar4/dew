@@ -16,7 +16,7 @@ from op_certificates import BFLOAT16, FORMATS, Format, exact_sum, magnitude_sum,
 TRUNCATING = {name: dataclasses.replace(fmt, name=f"{name}, truncating adds", precision=fmt.precision - 1)
               for name, fmt in FORMATS.items()}
 """Each format's sums as a GPU's tensor cores carry an MMA step's: each add truncated, not rounded, an error
-up to a whole unit in the last place, twice round to nearest's (src/dew/nn/kernels/templates/product.py),
+up to a whole unit in the last place, twice round to nearest's (src/dew/nn/kernels/product.py),
 the unit roundoff of a format one bit narrower."""
 
 
@@ -164,7 +164,7 @@ def promoted_step_holds(before, after, products, flushes: bool) -> np.ndarray:
     rounded to nearest, of the accumulator before the step (`before`) and the step's own partial: an fp32
     value the step's exact `products` admit as a tensor core sums them from zero (`native_dot_holds`, into
     fp32). So a product declared above the default precision into an fp32 output adds each depth step's
-    partial apart (src/dew/nn/kernels/templates/product.py's `promoted`; row 2084, link 2). Rounding to
+    partial apart (src/dew/nn/kernels/product.py's `promoted`; row 2084, link 2). Rounding to
     nearest is monotone in the partial, so `after` lies between the sums' roundings at its two ends."""
     least, most = promoted_step_ends(before, before, products, flushes)
     after = np.asarray(after, np.float64)

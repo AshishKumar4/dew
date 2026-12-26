@@ -45,6 +45,7 @@ from dew.nn.dense import (
     intercepting,
     observed,
 )
+from dew.nn.kernels.hooks import NO_HOOK
 from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
 
@@ -62,7 +63,6 @@ from .kernels.projections import (
     squared_product,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
-from .kernels.templates.hooks import NO_HOOK
 from .sharding import launched_whole, on_shards
 
 

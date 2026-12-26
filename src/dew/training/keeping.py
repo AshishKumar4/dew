@@ -21,7 +21,7 @@ from jax.core import ShapedArray
 from dew.nn import programs
 from dew.nn.backbones.decoder_block import RematPolicy, Rematted
 from dew.nn.backbones.decoder_recompute import rung_of
-from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+from dew.nn.kernels.outputs import OUTPUT_DIMS
 from dew.nn.protocols import RecomputeStatement, Recomputing, StatesRecompute
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual, offered_p
 

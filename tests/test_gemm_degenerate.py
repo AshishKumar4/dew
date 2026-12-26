@@ -19,7 +19,7 @@ from reference_error import assert_fp32_reduction_bound
 
 from dew.nn import precision
 from dew.nn.kernels import gemm, generation, xla_products
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.hooks import Hook, Side
 
 EDGES = {
     "no rows": (0, 64, 64),

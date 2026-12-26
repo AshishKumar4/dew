@@ -506,7 +506,7 @@ def test_a_step_refused_its_settled_reads_has_the_next_of_its_kind_compile_once(
 
 def carried(compiled) -> set[tuple[str, str | None]]:
     """The kernels an executable carries, each with the launch it was made for."""
-    from dew.nn.kernels.templates.assembled import binaries
+    from dew.nn.kernels.assembled import binaries
 
     return {(each.kernel, each.launch) for each in binaries(compiled)}
 
@@ -576,8 +576,7 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     from kernel_compile import lowered_for
     from test_tuning import _shapes, picked, step, traced
 
-    from dew.nn.kernels import mamba_ssd
-    from dew.nn.kernels.templates import refusals, report
+    from dew.nn.kernels import mamba_ssd, refusals, report
 
     # A chunk state's launch at another config of its space than its own, beside its own.
     state = next(launch for launch in traced(64) if isinstance(launch.op, mamba_ssd.ChunkState))

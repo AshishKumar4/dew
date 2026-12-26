@@ -77,7 +77,7 @@ from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
 from dew._stated import HeldTraceback, Unestablished, traceback_frames
 from dew.batch import Batch, Variables
-from dew.nn.kernels import options
+from dew.nn.kernels import compiling, options, refusals
 from dew.nn.kernels.generation import (
     assumed,
     built_target,
@@ -101,7 +101,6 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.selection import Unlowerable
 from dew.nn.kernels.targets import GpuTarget, capability, tpu
-from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.sharding import Link
 from dew.runtime_calls import handing, probes_compiled, program_calls
 from dew.telemetry.compiles import DUMP_FLAGS, Ledger, measured
@@ -137,7 +136,7 @@ UNTUNED = ("this step was compiled ahead into a file for %s GPUs without their t
 is saved and where a run is handed it (`dew.training.trainer.Trainer`)."""
 
 AT_RUN = ("this step was compiled ahead into a file for %s GPUs without them, leaving a convolution's "
-          "algorithm to run time (dew.nn.kernels.templates.compiling.DEVICELESS_CONVOLUTION_PICKS): a run "
+          "algorithm to run time (dew.nn.kernels.compiling.DEVICELESS_CONVOLUTION_PICKS): a run "
           "handed it compiles its step on its GPUs as a run without a file does")
 """What a step file leaving a choice to run time (`AheadOfTime.at_run`) is said as, where a run takes it."""
 
@@ -202,7 +201,7 @@ def topology_memory(serialized: bytes) -> int | None:
     (1), a `GpuDeviceInfoProto`, its `device_memory_size` (14, xla/stream_executor/device_description.proto),
     read through Dew's one reader of XLA's protos (`proto_fields`); jaxlib's topology hands no accessor of
     it. None where the topology states none."""
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
     message = serialized
     for field in (9, 2, 8, 1):

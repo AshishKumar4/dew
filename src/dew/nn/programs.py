@@ -649,7 +649,7 @@ def traced_as(traced: jax.stages.Traced, closed: jcore.Jaxpr) -> jax.stages.Trac
 
 def pickled(program: jcore.Jaxpr) -> bytes:
     """`program`, a closed jaxpr, as a pickle carries it to another process (a lowering worker's,
-    `dew.nn.kernels.templates.lowering_workers`), which `unpickled` reads back: each variable one object
+    `dew.nn.kernels.lowering_workers`), which `unpickled` reads back: each variable one object
     however often the program reads it, each equation's primitive by the module attribute binding it, its
     parameters, literals and constants as a pickle carries them, its nested programs alike, its equations'
     names and contexts kept and their tracebacks left behind (no pickle carries one). A program of effects or
@@ -1827,7 +1827,7 @@ def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[No
     `manual` axes of `mesh` bound, its abstract mesh with them manual, and its variance checked as the map
     checks it (`check_vma`). The one convention by which a program a map holds is traced again in it: a
     launch's identity a lowering reads before
-    wrapping the launch in its map (`templates.report.lowered_launch`)."""
+    wrapping the launch in its map (`report.lowered_launch`)."""
     from jax._src import shard_map
 
     newly = frozenset(manual)

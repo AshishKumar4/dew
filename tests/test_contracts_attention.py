@@ -202,7 +202,7 @@ def test_quantized_mask_fill_weighs_hidden_values_and_their_gradients():
 
 
 def _gated_attention(implementation, cos, sin, **options):
-    from dew.nn.kernels.templates.hooks import Hook, Kind, Side
+    from dew.nn.kernels.hooks import Hook, Kind, Side
     from dew.nn.mixers.attention import _gate_of
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotation_prologue
@@ -374,7 +374,7 @@ def _scaled_output(out, scale):
 
 def test_a_call_on_rimes_launch_takes_an_entrywise_output_hook_that_is_no_gate_past_its_launch():
     """Apply an ungated scaling hook once after the Rime launch and compare all four gradients with XLA."""
-    from dew.nn.kernels.templates.hooks import Hook, Kind, Side, epilogue_hook
+    from dew.nn.kernels.hooks import Hook, Kind, Side, epilogue_hook
 
     hook = epilogue_hook(_scaled_output)
 
@@ -431,7 +431,7 @@ def _doubled(tile, positions):
 
 @pytest.mark.parametrize("sites", ["query", "key", "another", "spans", "widths", "rows", "sine"])
 def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_its_launch(sites):
-    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.kernels.hooks import Hook
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rotary_freqs, rotation_prologue
 
@@ -475,7 +475,7 @@ def test_a_call_on_rimes_route_takes_the_prologues_it_has_and_any_other_before_i
 def test_a_bf16_query_norm_weighing_its_cast_rows_reaches_rimes_launch_as_its_model_norms_them(case):
     """At zero angles each scale gives exactly the model's bf16 rows. If a norm changes dtype,
     both sides must round before rotation and apply the rotation and scaling only once."""
-    from dew.nn.kernels.templates.hooks import NO_HOOK
+    from dew.nn.kernels.hooks import NO_HOOK
     from dew.nn.norms import RowNorm
     from dew.nn.rope import rime_prologues, rotary_freqs, rotation_prologue
 

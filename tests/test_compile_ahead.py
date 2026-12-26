@@ -357,8 +357,8 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     """Row 18761: verify compile-only `portable=True` to live `StepCompiler._try_pretrace_ahead`
     (`handed(ahead)`, `portable=False`) pre-trace key identity, XLA-flag mismatch refusal, and live
     zero-trace AOT cache hit."""
+    from dew.nn.kernels import compiling
     from dew.nn.kernels.generation import assumed, device_target, gpu_target
-    from dew.nn.kernels.templates import compiling
     from dew.training import compiler as compiler_mod, kept_steps
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for, step_batch
     from dew.training.distributed import trainer_scope
@@ -1459,7 +1459,7 @@ def _check_aot_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_path) 
     assert refuse_phases == ["ahead-of-time target admission"] and refuse_tr._ahead_handed is bad_ahead
 
     # A cache supplies a compile only. An explicit load is an input of the run.
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     picks = tmp_path / "autotune"
     picks.mkdir()
@@ -1519,7 +1519,7 @@ def test_a_kept_program_its_devices_have_no_memory_for_is_refused_as_one_compile
 
     from jax.experimental import serialize_executable
 
-    from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+    from dew.nn.kernels.compiling import OutOfDeviceMemory
     from dew.training.ahead import Executable
 
     kept = Executable.of(jax.jit(jnp.sin).lower(1.0).compile())

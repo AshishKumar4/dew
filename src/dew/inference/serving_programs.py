@@ -459,7 +459,7 @@ class Programs:
         of those that admit; whether each kind then states its weights settled (`Settling`). A pool's
         processes compile in turn; so does a server where one of several is refused for the devices'
         memory."""
-        from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+        from dew.nn.kernels.compiling import OutOfDeviceMemory
 
         try:
             with compiled_together():
@@ -490,7 +490,7 @@ class Programs:
         have no room for that step then (`PoolPrograms.refused`), as for one compiled that does not fit, so a
         step takes fewer rows. No room stated where it compiles (`Shortage.room`). Any other failure raises,
         as a decoding step's (`size` None) does, or one of a step whose `StepSizes.whole` program compiled."""
-        from dew.nn.kernels.templates.compiling import OutOfDeviceMemory
+        from dew.nn.kernels.compiling import OutOfDeviceMemory
 
         if size is None:
             compiling()

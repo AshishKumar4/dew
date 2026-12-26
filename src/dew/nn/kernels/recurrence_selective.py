@@ -26,10 +26,11 @@ from dew._rime import composites as _rime_composites, rows_dispatch as _rime_row
 from dew.layout import document_firsts
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.precision import at_least_fp32, exact_products
-from dew.nn.sharding import grouped_heads, manual_map, varying, varying_like
+from dew.nn.sharding import manual_map, shard_shapes, varying, varying_like
 
 from . import generation, recurrence_algebra as algebra
 from .chunked_launch import Forked
+from .diagonal import channel_spec
 from .generation import INHERENT, Choice
 from .recurrence_chunk import _per_product, _varying
 from .selection import Kernel, Op, Requirement, select
@@ -107,15 +108,20 @@ SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (RIME_SELECTIVE, PORTAB
 """The selective scan's selector: Rime's walk where it takes the call, else the portable math."""
 
 
-def _rows_dtype(B, C) -> np.dtype:
-    """The one dtype the walk reads B and C in: their promotion, which widens neither's values."""
-    return jnp.dtype(jnp.result_type(B, C))
+def _rows_dtype(B, C, channels) -> np.dtype:
+    """B and C are shared across channels. Keep their shard contributions wide
+    until the transpose of the replication has summed them.
+    """
+    dtype = jnp.dtype(jnp.result_type(B, C))
+    return dtype if channels is None else at_least_fp32(dtype)
 
 
 def _case(x, dt, A, B, C, *operands, biased: bool, starts, slots: tuple[int, int] | None) -> SelectiveCase:
     # A forked call's walk reads its table's loads, never its documents' starts.
-    return SelectiveCase(bool(varying(x, dt, B, C, *operands)), x.shape, jnp.dtype(x.dtype),
-                         jnp.dtype(dt.dtype), _rows_dtype(B, C), A.shape[-1], biased,
+    tokens = channel_spec(x, dt)
+    local, = shard_shapes((x,), (tokens,))
+    return SelectiveCase(bool(varying(x, dt, B, C, *operands)), local.shape, jnp.dtype(x.dtype),
+                         jnp.dtype(dt.dtype), _rows_dtype(B, C, tokens[2]), A.shape[-1], biased,
                          starts is not None and slots is None, slots, generation.numerics().forms == 'fast')
 
 
@@ -166,23 +172,24 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
             laid = {} if carried is None else {'forked': carried}
             step = dt if bias is None else algebra.selective_step(dt, bias)
             return portable(x, step, A, B, C, D, state, starts, **laid)
-        rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
-        three = P(rows, None, None)
-        rowed = _rows_dtype(B, C)
+        tokens = channel_spec(x, dt)
+        rows, _, channels = tokens
+        shared, memory = P(rows, None, None), P(rows, channels, None)
+        rowed = _rows_dtype(B, C, channels)
         if carried is None:
             # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
             zero = jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]), jnp.float32)
             entering = state.astype(jnp.float32) if state is not None else varying_like(zero, x, dt)
-            laid, placed, entered = (() if starts is None else (starts,)), (P(rows, None),), three
+            laid, placed, entered = (() if starts is None else (starts,)), (P(rows, None),), memory
         else:
             # A forked call's given states the walk's table, its documents' slots their rows'.
             laid, placed = carried.walked, carried.specs(rows, None)
-            entering, entered = state.astype(jnp.float32), P(rows, None, None, None)
+            entering, entered = state.astype(jnp.float32), P(rows, None, channels, None)
         operands = (x, dt, A.astype(jnp.float32), B.astype(rowed), C.astype(rowed), D.astype(jnp.float32),
                     entering, *(() if bias is None else (bias.astype(jnp.float32),)), *laid)
-        specs = (three, three, P(None, None), three, three, P(None), entered,
-                 *(() if bias is None else (P(None),)), *placed[:len(laid)])
-        return manual_map(walked, specs, (three, three))(*operands)
+        specs = (tokens, tokens, P(channels, None), shared, shared, P(channels), entered,
+                 *(() if bias is None else (P(channels),)), *placed[:len(laid)])
+        return manual_map(walked, specs, (tokens, memory))(*operands)
 
     table = () if forked is None else forked.walked
 

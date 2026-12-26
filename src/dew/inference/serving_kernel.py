@@ -44,6 +44,7 @@ from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
+from dew.nn.kernels import compiling
 from dew.nn.kernels.options import (
     UNGRAPHED_OPTIONS,
     Option,
@@ -54,7 +55,6 @@ from dew.nn.kernels.options import (
     compiler_options,
     compiling_together,
 )
-from dew.nn.kernels.templates import compiling
 from dew.nn.kv_cache import (
     LAYERS_ALIKE,
     POOLED,

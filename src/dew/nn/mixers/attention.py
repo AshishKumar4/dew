@@ -69,11 +69,10 @@ from dew.nn.inputs import (
 )
 from dew.nn.inspection import QK
 from dew.nn.joined import members_apart, side_by_side, squared_dense
-from dew.nn.kernels import generation
+from dew.nn.kernels import band, generation
 from dew.nn.kernels.generation import Route
+from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.kernels.selection import select
-from dew.nn.kernels.templates import band
-from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
@@ -151,7 +150,7 @@ def gated(attention: jax.Array, gate: jax.Array, activation: str) -> jax.Array:
 def _gate_of(activation: str) -> Gated:
     """The output gate's hook function for `activation`, one a name, declared entrywise
     (`hooks.epilogue_hook`)."""
-    from dew.nn.kernels.templates.hooks import epilogue_hook
+    from dew.nn.kernels.hooks import epilogue_hook
 
     return epilogue_hook(Gated(activation))
 
@@ -2264,7 +2263,7 @@ class CausalSelfAttention(nn.Module):
         """The output hook gating an attention call by `gate` (`gated`), None without one."""
         if gate is None:
             return None
-        from dew.nn.kernels.templates.hooks import Kind
+        from dew.nn.kernels.hooks import Kind
 
         return Hook(_gate_of(self.ctx.output_gate_activation), (Side(gate, Kind.OUTPUT),))
 

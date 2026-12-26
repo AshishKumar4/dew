@@ -3,7 +3,7 @@
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.axes import whole
 
 BAND_GROUP = 768
 """The queries one band origin serves (`band_origins`): a multiple of every program's query rows a launch

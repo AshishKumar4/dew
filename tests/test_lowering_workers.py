@@ -13,8 +13,7 @@ import pytest
 from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import launch_names, lowering_workers
+from dew.nn.kernels import generation, launch_names, lowering_workers
 
 
 def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_them():
@@ -22,7 +21,7 @@ def test_a_replayed_launch_is_typed_as_its_call_its_weakly_typed_operands_among_
     capture replays it): its program takes each operand as the call typed it, a weakly typed one weak, as a
     lowering worker's recipe states it (`lowering_workers._Array`); its kernels' names read its operands'
     weak types, so a replay typing every operand strongly named them apart from its worker's (row 19911)."""
-    from dew.nn.kernels.templates import replay
+    from dew.nn.kernels import replay
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("launch",))
     whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
@@ -194,8 +193,7 @@ def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_im
 @COMPILES_ON_CPU
 def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
     """A worker intercepts the launch and keys the real Triton lowering for reuse by the parent."""
-    from dew.nn.kernels import fla_gdn
-    from dew.nn.kernels.templates import kept_lowerings
+    from dew.nn.kernels import fla_gdn, kept_lowerings
 
     asked = []
 
@@ -223,9 +221,8 @@ def test_a_certification_keeps_the_callers_precision_through_settlement(standalo
     import contextvars
 
     from dew import _records
-    from dew.nn.kernels import mamba_ssd, options as kernel_options
+    from dew.nn.kernels import compiling, mamba_ssd, options as kernel_options, refusals, report
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import compiling, refusals, report
 
     op = mamba_ssd.ChunkCumsum()
 
@@ -357,7 +354,7 @@ def test_dews_kernels_import_where_the_system_states_no_resource_module():
     failed (`ModuleNotFoundError`) before any kernel ran."""
     # `None` in `sys.modules` refuses the import, as a system with no such module does.
     program = ("import sys; sys.modules['resource'] = None; "
-               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
+               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.lowering_workers")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr[-2000:]
 

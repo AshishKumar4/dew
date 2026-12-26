@@ -26,7 +26,7 @@ from dew._rime.facts import Work
 from dew.nn.division import correctly_rounded_divide
 from dew.nn.fake_quant import E2M1_MAX, E4M3_MAX, e2m1_quotient, fp8_codes, largest_peak
 from dew.nn.float_bits import narrowed_float32, quiet_nan, raised_exactly, raw_fields, widened_exactly
-from dew.nn.kernels.templates.product import NVFP4
+from dew.nn.kernels.product import NVFP4
 
 WORD = 32
 """A register's bits: every value a form computes is one 32-bit register."""

@@ -51,9 +51,9 @@ from dew.nn.backbones.decoder_recompute import rung_of
 from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
 from dew.nn.expert_routes import exchange_axes, expert_axes
+from dew.nn.kernels import compiling
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
-from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
 from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of

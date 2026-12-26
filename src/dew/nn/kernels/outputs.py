@@ -16,7 +16,7 @@ from collections.abc import Sequence
 
 import jax
 
-from dew.nn.kernels.templates.axes import whole
+from dew.nn.kernels.axes import whole
 
 OUTPUT_DIMS = "output_dims"
 """The frontend attribute a kernel's custom call states its outputs' dimensions by (`stated`): JSON, a list an

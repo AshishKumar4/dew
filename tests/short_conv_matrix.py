@@ -5,7 +5,7 @@ Its cells run generation.CHOICES' `short_conv`: `linear.causal_conv1d` as a gate
 bf16 projections into the bf16 pieces fla's rule takes and fp32 into fp32, whole rows or packed ones, its
 kernel named (`generation.chosen`, 'rime'). Its pieces and the gradients of the projection and the taps are
 held to the same call on XLA's conv ('xla', check 1), the float64 conv a row at a time the truth
-(test_short_conv's `row_truth`). What it serves is its selector's (`short_conv.CONV`, as the call asks it).
+(`_row_truth`). What it serves is its selector's (`short_conv.CONV`, as the call asks it).
 """
 
 import functools
@@ -14,8 +14,8 @@ import jax
 import jax.numpy as jnp
 from fla_gdn_support import CONV_SHAPES
 from kernel_matrix import AXES, matrix_cell
-from reference_error import as_given, assert_as_exact
-from test_short_conv import documents, row_truth, run, training_draw
+from reference_error import assert_as_exact
+from test_short_conv import documents, run, training_draw, truth
 
 from dew.nn.kernels import generation, short_conv
 from dew.nn.kernels.selection import KernelRefused
@@ -30,7 +30,6 @@ KERNELS = {short_conv.CONV.choice: frozenset(kernel.name for kernel in short_con
 one each is held to: Rime's conv."""
 
 KERNEL = "rime"
-assert KERNEL in KERNELS[short_conv.CONV.choice]
 """The conv's kernel each cell holds to XLA's (`short_conv.conv`)."""
 
 TRAINING_SEEDS = {(model, dtype, packed): 8 for model in CONV_SHAPES for dtype in ("bfloat16", "float32")
@@ -106,6 +105,19 @@ CASES = (
 (`kernel_matrix.covering("short_conv")`, regenerated where the axes or the selector's support change)."""
 
 
+def _row_truth(parts, x, weights, grads, segments=None):
+    """Run one row's forward and pullback at a time in the gate's compiled fp64 program.
+    Only tap gradients cross rows. No row's intermediate activations survive its iteration.
+    """
+    def one(row):
+        tokens, bars, starts = jax.tree.map(lambda leaf: leaf[None], row)
+        pieces, (dx, taps, _) = truth(tokens, weights, None, None, parts, bars, segments=starts)
+        return tuple(piece[0] for piece in pieces), dx[0], taps
+
+    pieces, dx, taps = jax.lax.map(one, (x, grads, segments))
+    return pieces, (dx, jnp.sum(taps, axis=0))
+
+
 @matrix_cell("short_conv", CASES)
 def a_short_convs_training_step_is_on_par(case: tuple[str, ...]) -> None:
     """`case`'s conv on its GPU on the kernels, on par with XLA's conv (check 1, the float64 conv a row at
@@ -114,16 +126,10 @@ def a_short_convs_training_step_is_on_par(case: tuple[str, ...]) -> None:
     named = dict(zip(AXES["short_conv"], case, strict=True))
     _, parts = CONV_SHAPES[named["model"]]
 
-    @as_given
-    def exact(x, weights, grads, segments=None):
-        # A row at a time on the host (`row_truth`), which the gate runs as it is (`as_given`).
-        pieces, gradients = row_truth(x, weights, parts, grads, segments)
-        return pieces, gradients[:2]
-
     with generation.routes() as found:
         assert_as_exact(_step(named, KERNEL), _step(named, "xla"), _drawn(named), "-".join(case),
                         seeds=TRAINING_SEEDS[named["model"], named["dtype"], named["documents"] == "packed"],
-                        truth_fn=exact)
+                        truth_fn=functools.partial(_row_truth, parts))
     assert {route.choice for route in found} <= CHOICES
 
 
@@ -135,7 +141,7 @@ def per_shard(choice: str, kernel: str) -> dict:
     conv a row at a time (`test_short_conv.truth`), interpreted on the CPU's devices."""
     from jax.sharding import PartitionSpec
     from sharded import Shard
-    from test_short_conv import DELTA, SHARDED_SEEDS, cotangents, operands, truth
+    from test_short_conv import DELTA, SHARDED_SEEDS, cotangents, operands
 
     del choice
 

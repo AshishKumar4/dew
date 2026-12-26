@@ -18,7 +18,7 @@ import jax
 import jaxlib
 
 from dew._builds import rime_xla_digest
-from dew.nn.kernels.templates import assembled, compiling
+from dew.nn.kernels import assembled, compiling
 
 SCHEMA = 4
 """The form of a kept record's body: a change to it takes the next, so no reader reads another's."""

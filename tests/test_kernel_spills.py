@@ -30,10 +30,9 @@ from model_support import attending
 
 from dew import _devices
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, verdict_store
+from dew.nn.kernels import assembled, compiling, generation, refusals, report, sass, verdict_store
 from dew.nn.kernels.generation import routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
-from dew.nn.kernels.templates import assembled, compiling, refusals, report, sass
 from dew.nn.numerics import Numerics
 from dew.objectives.lm import LMObjective
 from dew.telemetry.compiles import Compiles
@@ -528,7 +527,7 @@ def test_a_launch_placed_on_an_explicit_mesh_replays_on_its_explicit_axes():
     mesh)."""
     from jax.sharding import AxisType
 
-    from dew.nn.kernels.templates.replay import replay_mesh
+    from dew.nn.kernels.replay import replay_mesh
 
     explicit, auto = AxisType.Explicit, AxisType.Auto
     first, second, plain = (jax.make_mesh((1, 1), ("data", "model"), axis_types=kinds)
@@ -642,8 +641,7 @@ def test_concurrent_compiles_use_each_calls_own_jax_effort(monkeypatch):
     """The same program staged at two effort levels needs two actual compiler requests."""
     from jax._src import compiler, config
 
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, options
 
     run, x = owned_program(lambda x: x + 3), jnp.ones(11)
     make, requests = compiler.get_compile_options, []
@@ -715,8 +713,7 @@ def test_a_program_within_another_takes_the_enclosing_programs_options():
 @ALIKE_ON_EVERY_BACKEND
 def test_a_program_under_an_eager_transformation_compiles_under_its_own_options():
     """A jit keeps its options under transforms and cannot borrow a different jit's executable."""
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, options
 
     def double(x):
         return x * 2.0

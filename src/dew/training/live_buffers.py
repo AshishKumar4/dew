@@ -42,7 +42,7 @@ import jax.numpy as jnp
 from jax._src import ad_checkpoint
 
 from dew._pool import RIME_PLATFORMS
-from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+from dew.nn.kernels.outputs import OUTPUT_DIMS
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import array_bytes, call_scratch, element_type, kernel_launch, xla_gemm
 
@@ -1742,7 +1742,7 @@ def _custom(instruction, operands, shape):
     """A custom call's provenance: a CUB sort's as a sort's (`_SORTS`); a cuBLAS call's from its dot's
     dimension numbers, its workspace's from none; a kernel launch's as its `output_dims` frontend attribute
     states it (one list an output, one entry a dimension, each a list of [operand, axis] pairs, empty for a
-    size descending from none, null for one unknown; `dew.nn.kernels.templates.outputs`, a Rime launch's its
+    size descending from none, null for one unknown; `dew.nn.kernels.outputs`, a Rime launch's its
     kernel contract's, including a launch fused after partitioning), one it updates in place among them;
     an output any other call updates in place and
     states none of, its operand's, as a launch's `operand_dims` attribute states that operand where it does
@@ -1803,7 +1803,7 @@ STATED_ROWS = (-1, 0)
 """The dimension a stated value's axis names as the rows of the call it serves (`OUTPUT_DIMS`' "rows"):
 of no argument the walk reads, a row of the step's whatever argument its rows came from, which every set of
 the step's row dimensions holds (`dew.training.planning.batch_rows`). A grouped call's side taken to its
-rows through a slot table its program generates (`templates.axes.at_rows`) states its rows so."""
+rows through a slot table its program generates (`axes.at_rows`) states its rows so."""
 
 
 def _stated_dims(entries: list, operands) -> tuple[frozenset[tuple[int, int]] | None, ...]:

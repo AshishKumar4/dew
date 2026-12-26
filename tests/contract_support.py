@@ -550,7 +550,7 @@ def _compiled_ahead(runs: list[_Run]) -> None:
     (`running`)."""
     from store_wire import COMPILED
 
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling
 
     if COMPILED.get() is not None:
         # A GPU tier part's store compiles each in its prepare and its run reads them (`_Run.at`).

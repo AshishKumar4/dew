@@ -10,7 +10,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, lowers
 
 from dew.nn.kernels import formats, gemm, generation
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.hooks import Hook
 
 
 @pytest.mark.parametrize("format_", ["mxfp8", "nvfp4"])

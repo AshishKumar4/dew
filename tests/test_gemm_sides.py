@@ -13,7 +13,7 @@ from reference_error import assert_as_exact
 from test_gemm_template import ROUTED, ROWS, SEEDS, SIZES, WIDTH, _draw, biased_row
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.hooks import Hook, Side
 
 
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))

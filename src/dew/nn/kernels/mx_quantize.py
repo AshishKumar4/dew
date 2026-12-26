@@ -21,8 +21,8 @@ from dew._rime import composites, rows_dispatch
 from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import formats, generation
 from dew.nn.kernels.generation import INHERENT, Choice
+from dew.nn.kernels.product import MXFP8
 from dew.nn.kernels.selection import Kernel, Op, Requirement, analysed, select
-from dew.nn.kernels.templates.product import MXFP8
 from dew.nn.sharding import launched_whole
 
 DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
@@ -288,9 +288,9 @@ def grouped_coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """A float32 array's E4M3 codes and E8M0 scale bytes (uint8) a block of 32, each four blocks along its
     last axis sharing one power-of-two scale (the blockwise recipe's 128-value groups,
     `quantized.blockwise_tile`): `rime.block_quantize`'s meaning at four blocks a scale."""
+    from dew.nn.kernels.product import SCALE_DEPTH
     from dew.nn.kernels.projections import _mx_scale_bytes
     from dew.nn.kernels.templates.gemm.quantized import blockwise_tile
-    from dew.nn.kernels.templates.product import SCALE_DEPTH
 
     codes, scales = blockwise_tile(x.reshape(-1, SCALE_DEPTH), e4m3)
     rows = math.prod(x.shape[:-1])

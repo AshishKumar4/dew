@@ -152,8 +152,8 @@ def test_a_program_holding_an_ieee_fp32_dot_compiles_its_gemm_on_cublas(operand,
     A100 (`compiling.xla_compiled`), its instructions read as XLA's schema states them."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+    from dew.nn.kernels.compiling import xla_compiled
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.templates.compiling import xla_compiled
     from dew.telemetry.instrumentation import custom_call_kind, hlo_instructions
 
     monkeypatch.setenv("XLA_FLAGS", "")

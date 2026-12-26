@@ -44,7 +44,7 @@ from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, p
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.expert_low_rank import LowRank
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.hooks import Hook, Side
 from dew.nn.programs import narrower
 from dew.nn.residuals import OFFLOADED, RECOMPUTED, RETAINED, Residual, chain_names, recomputing
 from dew.nn.sharding import launched_whole

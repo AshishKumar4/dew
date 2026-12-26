@@ -401,8 +401,8 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     call's output, each failed it, and XLA inlined each launch's composite (a 32K-key B300 step's attention
     looped over its key blocks in XLA's fusions)."""
     from dew.nn.attention_masks import key_words
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
-    from dew.nn.kernels.templates import assembled
     from dew.training import MeshSpec
 
     keys = 256
@@ -609,9 +609,9 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels import assembled, axes as side_axes
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import assembled, axes as side_axes
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.telemetry.instrumentation import hlo_instructions

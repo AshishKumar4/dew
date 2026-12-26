@@ -792,7 +792,7 @@ def _compiled(flow: ModelFlow, named: Mapping[str, tuple[Callable, list]], arm: 
     routes by its kind (`ModelFlow.kinds`), and its name where its compile refuses to prepare it, with the
     refusal's reason (`compiling.CompiledOnDevice`: a convolution, whose algorithm only its GPU picks), which
     its run compiles on its GPU (`loaded`): its routes traced all the same, and None for its programs."""
-    from dew.nn.kernels.templates.compiling import CompiledOnDevice
+    from dew.nn.kernels.compiling import CompiledOnDevice
     from dew.training.ahead import compile_programs
 
     found, on_device = {}, {}

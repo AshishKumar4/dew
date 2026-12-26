@@ -30,7 +30,8 @@ from dew._rime import composites
 from dew._rime.rows_dispatch import target_sm
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.kernels import band
+from dew.nn.kernels.hooks import NO_HOOK, Hook, Side
 from dew.nn.programs import holes, own_preset
 from dew.nn.residuals import Residual, coalesced_context
 
@@ -89,7 +90,6 @@ from .inputs import cu_seqlens
 from .kernels import generation
 from .kernels.generation import Route, bf16_dot_runs
 from .kernels.selection import Unlowerable, decided, forced, select, selected
-from .kernels.templates import band
 from .kernels.xla_products import committed_context
 from .precision import (
     EXACT_FLOAT32,
@@ -493,7 +493,7 @@ def _hooked_output(output_hook: Hook | None, fill) -> bool:
     """Whether the call's kernel takes its output hook, one rule for its dispatch and Rime's planner probe
     (`_rime_declined`): a declared entrywise one (`hooks.declared_entrywise`, a model's gate), on a call of no
     fill outside a forward-mode block."""
-    from .kernels.templates.hooks import declared_entrywise
+    from dew.nn.kernels.hooks import declared_entrywise
 
     return (output_hook is not None and fill is None and not _cache.FORWARD_MODE_ATTENTION.value
             and declared_entrywise(output_hook.fn))
@@ -562,10 +562,10 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
     computes at the launch's highest precision (`products_precision`).
     """
     from dew._rime import composites
+    from dew.nn.kernels.hooks import output_hooked_rows, prologued
 
     from . import attention_rime
     from .activations import Gated
-    from .kernels.templates.hooks import output_hooked_rows, prologued
     from .rope import rime_prologues
 
     if sinks is not None and sinks.shape not in ((query.shape[2],), query.shape[:3]):
@@ -1357,7 +1357,7 @@ def _scaled_dot_product_attention_body(
 
 def _output_applied(out: jax.Array, hook: Hook | None) -> jax.Array:
     """A call's output `[B, S, H, Dv]` under its output hook (`hooks.output_hooked`), itself where none."""
-    from .kernels.templates.hooks import output_hooked_rows
+    from dew.nn.kernels.hooks import output_hooked_rows
 
     if hook is None:
         return out
@@ -1824,7 +1824,7 @@ def _grouped_hook(hook: Hook | None, rows: tuple[int, ...], kv_heads: int) -> Ho
     `[B, 1, H, Dv]` laid as a grouped decode step lays its output (`decode_geometry.grouped_rows`), where each
     holds the call's every row and head (`rows`, its query's `(B, 1, H)`); None for any other, whose hook the
     call applies past its rows' ungrouping."""
-    from .kernels.templates.hooks import Kind, declared_entrywise
+    from dew.nn.kernels.hooks import Kind, declared_entrywise
 
     if hook is None or not declared_entrywise(hook.fn) or any(
             side.axes != Kind.OUTPUT or jnp.shape(side.value)[:3] != rows for side in hook.sides):
@@ -1859,7 +1859,7 @@ def _prologues_kept(query, key, prologues: tuple[Hook | None, Hook | None] | Non
 def _prologued(query: jax.Array, key: jax.Array, prologues: tuple[Hook, Hook]) -> tuple[jax.Array, jax.Array]:
     """`query` and `key` under their prologues (`hooks.prologued`), as a route that takes none applies them
     first."""
-    from .kernels.templates.hooks import prologued
+    from dew.nn.kernels.hooks import prologued
 
     query_hook, key_hook = prologues
     return (prologued(query, query_hook.fn, query_hook.sides), prologued(key, key_hook.fn, key_hook.sides))

@@ -167,8 +167,7 @@ def test_the_chunked_delta_rules_launches_compile_to_rimes_kernels(decay, delta,
     walks) compiles to Rime's native kernel, none spilling."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import rime_delta
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, rime_delta
 
     length, key_heads, heads, width = 150, 1, 2, 64
     keys = jax.ShapeDtypeStruct((1, length, key_heads, width), jnp.bfloat16)
@@ -216,7 +215,7 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide)
     template launch beside them."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
     from dew.nn.mixers.mamba2 import _chunked
 
     tokens = jax.ShapeDtypeStruct((1, 256, 4, 64), jnp.bfloat16)
@@ -241,6 +240,41 @@ def test_a_rated_scan_trains_on_rimes_linear_rule_where_its_route_takes_it(wide)
     assert len(native) == len(expected) and all(each.spills == 0 for each in native), native
 
 
+def _compiled_selective(lowered, *, forked: bool):
+    """Match the compiled launch multiset against both planned walks, including the gradient reduction."""
+    import rime
+
+    from dew.nn.kernels import assembled
+    from dew.nn.kernels.lowered import reached_operations, rime_launch
+
+    calls = kernel_calls(lowered)
+    assert not [call for call in calls if call.kind == "mosaic_gpu"]
+    launched = reached_operations(lowered, lambda op: op if rime_launch(op) else None)
+    operations = {rime_launch(op): op for op in launched}
+    entering = operations["rime.selective_scan"].results[2]
+    assert operations["rime.selective_scan_bwd"].operands[7 if forked else 6] == entering
+    forward, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan"]
+    reverse, = [call for call in calls if call.kind == "rime" and call.name == "selective_scan_bwd"]
+    tokens, rates = forward.operands[0], forward.operands[2]
+    kept = forward.signature[1][2]
+    if forked:
+        # A document names its given and held slots on the same token table in both passes.
+        assert forward.operands[-1] == reverse.operands[-3] == (*tokens[:2], 2)
+        assert reverse.signature[0][6] == forward.signature[0][6]
+        assert kept == reverse.signature[0][7] == ((tokens[0], 1, rates[1], rates[0]), "f32")
+    else:
+        assert kept == reverse.signature[0][6]
+    expected = []
+    for backward in (False, True):
+        plan = rime.codegen_emit_selective_scan_ptx(
+            "sm_90a", *tokens, rates[1], biased=True, has_starts=not forked, backward=backward,
+            slots_given=forward.operands[6][1] if forked else 0, slots_held=kept[0][1] if forked else 0)
+        expected.extend(stage["kernel"]["symbol"] for stage in plan["launches"])
+    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
+    assert sorted(binary.kernel for binary in native) == sorted(expected)
+    assert all(each.spills == 0 for each in native), native
+
+
 @NATIVE_RIME
 @COMPILES_ON_CPU
 def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
@@ -252,7 +286,6 @@ def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence_selective
-    from dew.nn.kernels.templates import assembled
     from dew.nn.mixers.mamba import selective_scan as portable
 
     tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
@@ -269,12 +302,7 @@ def test_a_mamba_layers_selective_scan_trains_on_rimes_walk():
         return pulled(outputs)
 
     lowered = lowered_for(trained, (tokens, tokens, rates, rows, rows, channel, channel), "sm90")
-    calls = kernel_calls(lowered)
-    names = sorted(call.name for call in calls if call.kind == "rime")
-    assert names == ["selective_scan", "selective_scan_bwd"], names
-    assert not [call for call in calls if call.kind == "mosaic_gpu"]
-    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert native and all(each.spills == 0 for each in native), native
+    _compiled_selective(lowered, forked=False)
 
 
 @NATIVE_RIME
@@ -291,8 +319,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
     launch (rows 19786, 19792)."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import recurrence
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled, recurrence
 
     def staged(calls) -> list:
         return [call.signature for call in calls
@@ -370,7 +397,7 @@ def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_
     queries and keys beside bf16 values."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
     from dew.nn.linear import STEP, decode_step
 
     rows, heads, width = 2, 2, 128
@@ -463,7 +490,6 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
     from kernel_compile import lowered_for
 
     from dew.nn.kernels import recurrence_selective
-    from dew.nn.kernels.templates import assembled
     from dew.nn.mixers.mamba import selective_scan as portable
 
     tokens = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
@@ -483,12 +509,7 @@ def test_a_forked_mamba_scan_trains_on_rimes_forked_walk():
         return pulled(outputs)
 
     operands = (tokens, tokens, rates, rows, rows, channel, channel, given, boundaries, slots, slots)
-    lowered = lowered_for(trained, operands, "sm90")
-    calls = kernel_calls(lowered)
-    names = sorted(call.name for call in calls if call.kind == "rime")
-    assert names == ["selective_scan", "selective_scan_bwd"], names
-    native = [each for each in assembled.binaries(lowered.compile()) if each.kind == "rime"]
-    assert native and all(each.spills == 0 for each in native), native
+    _compiled_selective(lowered_for(trained, operands, "sm90"), forked=True)
 
 
 @NATIVE_RIME
@@ -498,8 +519,8 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     including the last partial turn, and train directly from those checkpoints."""
     from kernel_compile import lowered_for
 
+    from dew.nn.kernels import assembled
     from dew.nn.kernels.rwkv4 import wkv4
-    from dew.nn.kernels.templates import assembled
 
     channels, length = 128, 301
     channel = jax.ShapeDtypeStruct((channels,), jnp.float32)
@@ -522,3 +543,74 @@ def test_a_normalized_walk_replays_turns_of_mixed_storage_keys_and_values():
     assert reverse.signature[0][4] == forward.signature[1][2]
     binaries = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == 'rime']
     assert len(binaries) == 2 and all(binary.spills == 0 for binary in binaries), binaries
+
+
+@NATIVE_RIME
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('kind', ['wkv4', 'diagonal_scan'])
+def test_channel_walks_train_without_gathering_the_tensor_axis(kind):
+    """Two H100s each own half the channels, including each decay group and its adjoint."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+
+    mesh = Mesh(generation.compile_only_gpus('sm90', 2), ('tensor',), axis_types=(AxisType.Explicit,))
+
+    def split(*shape, dtype=jnp.float32):
+        spec = P(*(None,) * (len(shape) - 1), 'tensor')
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+    rows, length, width = 8, 2048, 2048
+    tokens = split(rows, length, width, dtype=jnp.bfloat16)
+    if kind == 'wkv4':
+        scan = wkv4
+        operands = (split(width), split(width), tokens, tokens, split(rows, 3, width))
+    else:
+        scan = diagonal_scan
+        operands = (tokens, split(rows, length, width // 128), split(rows, width))
+
+    def trained(*inputs):
+        outputs, pull = jax.vjp(scan, *inputs)
+        return outputs, pull(outputs)
+
+    with (jax.set_mesh(mesh), generation.assumed('sm90'),
+          nn.logical_axis_rules((('activation_heads', 'tensor'),))):
+        lowered = jax.jit(trained).trace(*operands).lower()
+        compiled = lowered.compile()
+    calls = [call for call in kernel_calls(lowered) if call.kind == 'rime']
+    for name in (kind, f'{kind}_bwd'):
+        call, = [each for each in calls if each.name == name]
+        assert call.operands[0] == (rows, length, width // 2)
+        assert call.operands[1][-1] == operands[-2].shape[-1] // 2
+    assert not [op for op in hlo_instructions(compiled).values() if collective(op.op) == 'all-gather']
+
+
+@pytest.mark.mesh(devices=2)
+def test_selective_row_gradients_round_after_the_channel_sum():
+    """The two halves sum to different bf16 values if either is rounded before the reduction."""
+    from flax import linen as nn
+    from jax.sharding import AxisType
+
+    from dew.nn.kernels import generation, recurrence_selective
+    from dew.nn.mixers.mamba import selective_scan as portable
+
+    mesh = jax.make_mesh((2,), ('tensor',), (AxisType.Explicit,), devices=jax.devices()[:2])
+    x = np.zeros((1, 1, 256), jnp.bfloat16)
+    x[0, 0, [0, 1, 128]] = [1, 3 / 1024, 3 / 1024]
+    row = jnp.ones((1, 1, 16), jnp.bfloat16)
+
+    def total(b, c):
+        y, _ = recurrence_selective.selective_scan(jnp.asarray(x), jnp.ones_like(x), jnp.zeros((256, 16)),
+                                                    b, c, jnp.zeros(256), None, None, portable=portable)
+        return y.astype(jnp.float32).sum()
+
+    with (jax.set_mesh(mesh), generation.assumed('sm90'),
+          nn.logical_axis_rules((('activation_heads', 'tensor'),)), generation.chosen(selective_scan='rime')):
+        gradients = jax.jit(jax.grad(total, argnums=(0, 1)))(row, row)
+    for gradient in gradients:
+        np.testing.assert_array_equal(gradient, jnp.full_like(row, np.sum(x, dtype=np.float32)))
