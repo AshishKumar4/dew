@@ -743,7 +743,7 @@ def test_a_staged_verify_and_its_commit_each_step_their_tokens_in_one_launch_a_l
         with generation.assumed("sm103"), generation.chosen(**({"delta_decode": named} if named else {})):
             lowered = jax.jit(step).trace(params, state, *given).lower(lowering_platforms=("cuda",))
         return collections.Counter((call.name, call.ir, call.signature) for call in reached_calls(lowered)
-                                   if call.kind == "rime")
+                                   if call.kind in ("mosaic_gpu", "rime"))
 
     tokens, kept = jnp.zeros((rows, block), jnp.int32), jnp.ones(rows, jnp.int32)
     token, staged = launched(decoded, tokens[:, 0]), launched(verified, tokens)
