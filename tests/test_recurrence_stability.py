@@ -53,8 +53,9 @@ from test_recurrence_chunk import (
 )
 from upstream_support import upstream_arm
 
-from dew.nn.kernels import recurrence
+from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
+from dew.nn.numerics import Numerics
 from dew.parity_stages import staged_units
 
 SITES = {'scalar delta': recurrence.Hooks(decay='scalar', scale=KEY_WIDTH ** -0.5, write_bound=1.0),
@@ -358,6 +359,30 @@ def test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime):
     draws = functools.partial(cotangents, PORTABLE_SITES[name], regime)
     assert_as_exact(scan, reference, draws, f"the portable math's gradient, {name} under {regime}",
                     seeds=GRADIENT_SEEDS[name, regime])
+
+
+def the_portable_gradient_is_as_exact_as_flas_port(name, regime):
+    """The portable math's gradient as a user's process computes it on a GPU, its state products at the run's
+    precision (`recurrence_algebra.state_precision`: TF32 under the fast forms), held from the recurrence's
+    float64 to fla's chunked port's (`chunk_on('fla')`: the delta rule's reference class, its products fla's,
+    fp32 ones in TF32, its state read at bf16's 8 bits), never to the recurrence's exact fp32 sums, which the
+    default pays for nowhere (testing.md); over the site's declared seeds. A GPU's alone: off one the port's
+    kernels hand the call to the portable math."""
+    hooks, kind = PORTABLE_SITES[name], layout(regime)
+    scan, port = (with_gradients(restarting(functools.partial(
+        chunk_on, kernel, hooks, chunk_size=CHUNK, **bounded(kind)), kind)) for kernel in ('xla', 'fla'))
+    _, truth = _scan_arms(name, kind)
+    draws = functools.partial(cotangents, hooks, regime)
+    assert_as_exact(scan, port, draws, f"the portable math's gradient against fla's port, {name} under "
+                    f"{regime}", seeds=GRADIENT_SEEDS[name, regime], truth_fn=truth)
+
+
+def the_accurate_portable_gradient_is_as_exact_as_the_recurrences(name, regime):
+    """`test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences` under the accurate forms, whose state
+    products are IEEE float32 (`recurrence_algebra.state_precision`) in any process: held to the recurrence's
+    exact sums."""
+    with generation.run_precision(Numerics(forms="accurate")):
+        test_the_chunked_ops_gradient_is_as_exact_as_the_recurrences(name, regime)
 
 
 def ssd_port(hooks, *args, **kwargs):
