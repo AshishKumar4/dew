@@ -6,12 +6,14 @@ import dataclasses
 import json
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from test_compile_ahead import gpus, need_ahead
 
 from dew._records import record
+from dew.data.pipeline import DeviceStep
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
@@ -110,14 +112,15 @@ def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_cle
     assert plan["narrow"] and plan["head_tile"] is not None, plan["probes"]
 
 
-def test_a_stated_start_whose_copies_free_nothing_at_its_peak_compiles_no_copy_free_twin(
-        tmp_path, monkeypatch):
+def test_a_stated_start_whose_copies_free_nothing_at_its_peak_asks_their_release_last(tmp_path, monkeypatch):
     """A bf16 decoder over fp32 parameters stating its remat ('full') and split (one microbatch), its head
     untiled (`Untiled`), a decision run's, short with its compute copies: its update's casts are none of its
-    peak, so releasing the copies frees nothing there, its casts holding the bank again (`released`), and no
-    compile asks the copy-free twin, as the nearest place or as the climb's release; the start's miss
-    measured it (a cold 4B decision run on an H100 compiled the twin and the twin at XLA's defaults, each
-    0.72 GiB short to the start's 0.70, before it kept its optimizer state in the host's memory)."""
+    peak, so its schedule prices their release at nothing, its casts holding the bank again (`released`), a
+    model no compile of the release measured. Neither its nearest place nor its climb asks the copy-free twin
+    first: the search asks its options (XLA's defaults) with the copies, then the release, last, before it
+    refuses (a cold 4B decision run on an H100 compiled the twin and the twin at XLA's defaults first, each
+    0.72 GiB short to the start's 0.70; row 20352: a release the schedule prices at nothing is deferred,
+    never ruled out)."""
     from dew.training.planning import PlanRefused
 
     def stated(limit: int) -> Trainer:
@@ -129,12 +132,74 @@ def test_a_stated_start_whose_copies_free_nothing_at_its_peak_compiles_no_copy_f
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     whole = need_ahead(stated(ROOMY), HEAVY_TEXT)
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
-    try:
-        probes = planned(stated(whole * 3 // 4), HEAVY_TEXT)["probes"]
-        asked = [(probe["fits"], probe["narrow"]) for probe in probes]
-    except PlanRefused as refused:
-        asked = [(probe.fits, probe.rung["narrow"]) for probe in refused.probes]
-    assert asked[0] == (False, True) and all(narrow for _, narrow in asked), asked
+    with pytest.raises(PlanRefused) as refused:
+        planned(stated(whole * 3 // 4), HEAVY_TEXT)
+    asked = [(probe.fits, probe.rung["narrow"], probe.rung["xla_defaults"]) for probe in refused.value.probes]
+    assert asked[0] == (False, True, False) and asked[-1][1] is False, asked
+    assert (False, True, True) in asked[1:-1] and all(narrow for _, narrow, _ in asked[:-1]), asked
+
+
+WIDE = 8192
+"""The vocabulary a device-side preparation scores each token over (`Scored`): its temporary, a microbatch's
+tokens by `WIDE` columns in float32, dwarfs a tiny decoder's state and its step's temporaries."""
+
+
+class Scored(DeviceStep):
+    """A batch's preparation on its devices holding a wide temporary: each token's one-hot row over `WIDE`
+    columns read back through a product, as a device-side scorer's is."""
+
+    def __call__(self, batch):
+        text = batch["text"]
+        hot = jax.nn.one_hot(text, WIDE, dtype=jnp.float32)
+        return {**batch, "text": (hot @ jnp.arange(WIDE, dtype=jnp.float32)).astype(text.dtype)}
+
+
+def test_a_preparation_short_by_less_than_its_copies_bank_trains_without_them(tmp_path, monkeypatch):
+    """A bf16 decoder over fp32 parameters at two microbatches recomputing everything, its batch prepared on
+    its devices apart (`Scored`), on a device between its preparation's measured needs with its compute
+    copies and without them: its step fits either way and its preparation misses by less than the bank the
+    copies hold beside it (`role_memory`), which their release frees whole (`FitSearch.banked`): the search
+    asks the release and trains without them (row 20352: the step's live set, holding no update casts,
+    priced the release at nothing for the preparation's miss, and the search never asked it)."""
+    from dew.nn.kernels.generation import chosen
+    from dew.training.planning import FitSearch
+
+    rooms: list[tuple[str, int | None]] = []
+    fitting = FitSearch.fitting
+
+    def heard(self, executable, candidate, options=None, *, role="step"):
+        found = fitting(self, executable, candidate, options, role=role)
+        rooms.append((role, found[1]))
+        return found
+
+    monkeypatch.setattr(FitSearch, "fitting", heard)
+
+    def prepared(limit: int) -> Trainer:
+        model = CausalTransformer(vocab_size=256, emb_features=64, num_layers=2, num_heads=2,
+                                  mlp_features=128, max_seq_len=SEQ, dtype="bfloat16")
+        trainer = Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                          mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=2, remat="full")
+        trainer.phase_passes.read(((Scored(),),))
+        return trainer
+
+    def needs(copies: str) -> dict[str, int]:
+        # Each program's need on a roomy device, as its admission read it: the limit less its room.
+        rooms.clear()
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / f"needs-{copies}"))
+        trainer = prepared(ROOMY)
+        with chosen(narrow_copies=copies):
+            planned(trainer, HEAVY_TEXT)
+        limit = trainer.plan["pool"]["limit"]
+        return {role: limit - room for role, room in rooms if room is not None}
+
+    kept, released = needs("on"), needs("off")
+    assert released["prepare"] < kept["prepare"], (kept, released)
+    room = (kept["prepare"] + released["prepare"]) // 2
+    assert max(kept["step"], released["step"]) < room, (kept, released)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plan"))
+    plan = planned(prepared(room), HEAVY_TEXT)
+    probes = [(probe["fits"], probe["narrow"]) for probe in plan["probes"]]
+    assert probes[0] == (False, True) and probes[-1] == (True, False) and not plan["narrow"], probes
 
 
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):

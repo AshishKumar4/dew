@@ -689,7 +689,9 @@ def test_a_launch_outside_any_mesh_is_certified_on_its_own_processs_device(tmp_p
     import sys
     from pathlib import Path
 
-    from process_support import ProcessGroup, coordinator_port, pool_reports, start_process
+    from process_support import ProcessGroup, pool_reports, start_process
+
+    from dew._cli.launch import coordinator_port
 
     worker = Path(__file__).with_name("certifying_device_worker.py")
     coordinator = f"127.0.0.1:{coordinator_port()}"

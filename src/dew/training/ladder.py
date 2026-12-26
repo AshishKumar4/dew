@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from flax import linen as nn
 
@@ -209,21 +209,59 @@ def _replayed(profile: LiveProfile, recomputed: Callable[[Held], bool], ratio: i
     return max(held.values(), default=0)
 
 
-def released(probes: Sequence, live: Mapping[tuple[str, int], LiveSet], rung: str
-             ) -> list[tuple[int, int]] | None:
-    """What releasing `rung`'s narrow copies frees of each of its measured misses' peaks (`probes`, their live
-    sets `live`), beside what that miss was short by: the casts its update makes them by (`COPIES_SCOPE`)
-    alone, their resident bank going and the step reading each master through a cast of its own in their
-    place (`NARROW_READ`), which XLA hoists out of the layers' loop and holds whole, the bank's bytes again
-    among the temporaries. None where a split of it fit or read no memory."""
+class Ask(Protocol):
+    """A search's ask of a place (`FitSearch.climbed`'s): `rung` compiled from `candidates[first]`, walked
+    past a fit down to `candidates[coarsest]` and on to finer splits past a miss (`walked`), `said` logged
+    with its name; `once`, at `candidates[first]` alone (a closest place's, `Jump.closest`). The split it
+    fits at, else None."""
+
+    def __call__(self, rung: Rung, said: str, first: int = 0, coarsest: int = 0, *,
+                 once: bool = False) -> int | None: ...
+
+
+class Parted(Protocol):
+    """A search's ask of a rung's parted Newton-Schulz variant where its last miss leaves it so
+    (`FitSearch.climbed`'s `parted`), from `candidates[first]` (`once`: there alone)."""
+
+    def __call__(self, rung: Rung, first: int = 0, *, once: bool = False) -> int | None: ...
+
+
+def released(probes: Sequence, live: Mapping[tuple[str, int], LiveSet], rung: str,
+             banked: Mapping[tuple[str, int], int]) -> list[tuple[int, int]] | None:
+    """What releasing `rung`'s narrow copies frees of each of its measured misses (`probes`), beside what that
+    miss was short by: a miss of its batch's preparation, its step fitting, the bank its state holds resident
+    beside the preparation (`banked`); a step's, its peak's casts its update makes them by (`COPIES_SCOPE`,
+    its live set `live`) alone, the step reading each master through a cast of its own in their place
+    (`NARROW_READ`), which XLA hoists out of the layers' loop and holds whole, the bank's bytes again among
+    the temporaries. None where a split of it fit or read no memory."""
     found = []
     for probe in probes:
         if probe.rung_key == rung:
             held = live.get((rung, probe.split))
-            if held is None or probe.headroom is None or probe.fits:
+            if probe.headroom is None or probe.fits or (held is None and (rung, probe.split) not in banked):
                 return None
-            found.append((sum(size for size, op, _, _ in held.made if COPIES_SCOPE in op), -probe.headroom))
+            freed = (banked[(rung, probe.split)] if held is None
+                     else sum(size for size, op, _, _ in held.made if COPIES_SCOPE in op))
+            found.append((freed, -probe.headroom))
     return found
+
+
+def placed(start: Rung, rungs: Sequence[Rung], copies: bool = True, *, released: bool = True
+           ) -> list[Rung]:
+    """The places past `start` in the order a search reads them, the jump's (`FitSearch.jumped`) and the
+    frontier's (`FitSearch.below`) alike: the start's copy-only release where it reads narrow copies, then
+    each of `rungs` and, where it reads them, its form without them, so a frontier reads a copy-free plan as
+    its own. Where the step reads no copies (`copies`, `FitSearch.copies`), a rung and its copy-free form
+    lower one program: each is read once, as it stands, and no release of copies none holds (row 14129). None
+    the start's copy-free form at any options where its release is not read (`released`, asked last instead:
+    `FitSearch.unproven`)."""
+    if not copies:
+        return list(rungs)
+    found = [*([dataclasses.replace(start, narrow=False)] if start.narrow else []),
+             *(place for rung in rungs for place in
+               ((rung, dataclasses.replace(rung, narrow=False)) if rung.narrow else (rung,)))]
+    return found if released else [place for place in found if place.narrow or dataclasses.replace(
+        place, narrow=True, xla_defaults=start.xla_defaults, pipelined=start.pipelined) != start]
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:
