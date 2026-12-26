@@ -494,6 +494,18 @@ def test_a_cohort_of_stack_layer_and_per_entry_routing_records_packs_as_its_poli
     seen = {record.tobytes() for record in records}
     assert seen == {np.asarray(each, records.dtype).tobytes() for each in (stack[0, physical], fresh[0])}
 
+    # A two-pass draw from an engine whose six-pass allocation has
+    # fourteen slots. Inactive slots must not supply expert decisions.
+    wide = np.full((forwarded, 14, 2), -1, np.int32)
+    wide[:, :4] = stack
+    wide[:, 4:6] = 3
+    scheduler = RolloutScheduler(Synchronous(Routed(wide, wide)), groups=2, scorer=objective)
+    scheduler.draws_passes(lambda _: 2)
+    packed = scheduler(state, {"task_id": np.asarray([31], np.int32)}, jax.random.key(9), objective=objective)
+    records = np.asarray(packed[ROUTED_EXPERTS_KEY])[np.asarray(packed[ROUTED_KEY]) != 0]
+    expected = np.concatenate((wide[0, :6], stack[0, 1:3]))
+    np.testing.assert_array_equal(records, np.broadcast_to(expected, records.shape))
+
 
 COUNT_HIGH = 11
 """The counting language's top id over test_scenario_learning's rule (`counted`): eight ids, each token
@@ -740,6 +752,12 @@ def test_a_grpo_term_refuses_a_batch_without_its_columns_and_ends_with_its_decay
 
     expired = {**missing, **{key: distilled[key][..., :0] for key in columns}}
     assert reads_reference(scheduled, 3) and not reads_reference(scheduled, 4)
+    with pytest.raises(ValueError):
+        grpo_loss(scheduled, params, None, expired, updates=3)
+    trainer = trainer_of(scheduled)
+    state = trainer.initial_state()
+    with pytest.raises(ValueError):
+        trainer.compile(state, expired)
     assert float(grpo_loss(scheduled, params, None, expired, updates=4)) == float(alone)
 
 

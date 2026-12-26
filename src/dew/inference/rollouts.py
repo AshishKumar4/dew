@@ -838,6 +838,14 @@ def _refused(version: int, engines: Sequence[str], failures: Mapping[str, BaseEx
                            + "; ".join(f"{root}: {failure}" for root, failure in failures.items()))
 
 
+def _stamp_versions(engines: Sequence[str], version: int, timeout: float) -> None:
+    """Establish the version of every replica before admitting its first draw."""
+    def stamp(root: str) -> None:
+        _post(root, "/update_weight_version", {"new_version": str(version)}, timeout, reports=True)
+
+    _refused(version, engines, _on_every(engines, stamp))
+
+
 def _vllm_publication(engines: Sequence[str], version: int, timeout: float,
                       deliver: Callable[[], Mapping[str, BaseException]], *, stamped: bool = False) -> None:
     """Publish `version` to vLLM replicas (v0.35.0, `VLLM_SERVER_DEV_MODE=1`) around a transport's `deliver`.
@@ -861,16 +869,15 @@ def _vllm_publication(engines: Sequence[str], version: int, timeout: float,
     def reset(root: str) -> None:
         _post(root, "/reset_prefix_cache", None, timeout, reports=True)
 
-    def stamp(root: str) -> None:
-        _post(root, "/update_weight_version", {"new_version": str(version)}, timeout, reports=True)
-
     def resume(root: str) -> None:
         _post(root, "/resume", None, timeout)
 
     _refused(version, engines, _on_every(engines, pause))
     _refused(version, engines, deliver())
-    for step in (reset, resume) if stamped else (reset, stamp, resume):
-        _refused(version, engines, _on_every(engines, step))
+    _refused(version, engines, _on_every(engines, reset))
+    if not stamped:
+        _stamp_versions(engines, version, timeout)
+    _refused(version, engines, _on_every(engines, resume))
 
 
 def _vllm_sleep(engines: Sequence[str], level: int, timeout: float) -> None:
@@ -967,6 +974,7 @@ class _Request:
                  passes: int | None = None) -> None:
         self.taken = functools.partial(taken, self)
         self.session, self.passes = session, passes
+        self.version: int | None = None
         self._holding = threading.Lock()
         self._connection: socket.socket | None = None
         self.aborted = False
@@ -1158,8 +1166,10 @@ class _RequestServer:
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dew-rollout-request")
         self._changed = threading.Condition()
         """Told as any of what follows changes, which it guards."""
-        self._outstanding: dict[Future[Draw], int | None] = {}
-        """The version each unfinished draw was sent under, None for one still queued."""
+        self._outstanding: dict[Future[Draw], _Request] = {}
+        """Requests in submission order through their last network operation."""
+        self._enqueue = threading.Lock()
+        """Register and enqueue in one order so a waiter never occupies an earlier draw's worker."""
         self._sent: set[_Request] = set()
         """The requests sent whose engine has not said it has them."""
         self._pushing = False
@@ -1171,6 +1181,7 @@ class _RequestServer:
         self._running: int | None = None
         """The count last set on every replica. None means no confirmed count."""
         self._switching = False
+        self._launch: Callable[[], None] | None = None
         self._cohort: int | None = None
         """The scheduler's agreed depth, fixed for every turn of every admitted session."""
         self._session = _Session()
@@ -1201,15 +1212,13 @@ class _RequestServer:
         raise NotImplementedError
 
     def _run_at(self, loop_passes: int | None) -> int | None:
-        """The count of passes a draw of `loop_passes` is sent for, called holding `_changed`: the engines
-        switched to it where they run another, once no draw is outstanding and no push runs; the count they
-        run where it states none."""
+        """Admit the requested count without waiting for an earlier cohort to drain."""
         if self._cohort is not None:
             if loop_passes is not None and loop_passes != self._cohort:
                 raise ValueError(f"the current rollout runs {self._cohort} passes, got {loop_passes}")
             return self._cohort
         if loop_passes is None:
-            if self._running is not None or self._switching:
+            if self._running is not None or any(r.passes is not None for r in self._outstanding.values()):
                 raise ValueError("after switching engine depth, give the full count for an unabridged draw")
             return None
         if not self._passes:
@@ -1219,18 +1228,66 @@ class _RequestServer:
                              "loop_passes)")
         if type(loop_passes) is not int or loop_passes < 1:
             raise ValueError(f"loop_passes is a positive count of passes, got {loop_passes!r}")
-        # Another thread's switch to it while this one waits joins its cohort.
-        self._changed.wait_for(lambda: self._running == loop_passes
-                               or (not self._outstanding and not self._pushing))
-        if self._running != loop_passes:
-            # An interrupted switch may have changed only some replicas.
-            self._running = None
-            self._switching = True
-            self._switch_passes(loop_passes)
-            self._running = loop_passes
-            self._switching = False
-            self._changed.notify_all()
         return loop_passes
+
+    def _ready(self, future: Future[Draw], request: _Request) -> bool:
+        """The first contiguous cohort can draw together. Later ones wait for
+        all earlier requests, including any still disconnecting on cancellation.
+        """
+        if future.cancelled():
+            return True
+        if self._switching or self._pushing:
+            return False
+        for older in self._outstanding.values():
+            if older is request:
+                return True
+            if older.passes != request.passes:
+                return False
+        return False
+
+    def _dispatch(self, future: Future[Draw], request: _Request) -> int:
+        """Reserve the served version and any fleet change in submission order.
+        Only the request worker waits or talks to engines. A publisher waits
+        for this request to arrive before changing its version.
+        """
+        with self._changed:
+            self._changed.wait_for(lambda: self._ready(future, request))
+            if future.cancelled():
+                raise CancelledError
+            if self._unserved is not None:
+                raise InfrastructureError("no version is served whole, the last push of weights having "
+                                          f"failed: {self._unserved}")
+            version = request.version = self._version
+            self._sent.add(request)
+            launch, passes = self._launch, request.passes
+            if launch is None and self._running == passes:
+                return version
+            self._switching = True
+        with self._switched(passes):
+            if launch is not None:
+                launch()
+                self._launch = None
+            if passes is not None and passes != self._running:
+                self._switch_passes(passes)
+        return version
+
+    @contextlib.contextmanager
+    def _switched(self, passes: int | None) -> Iterator[None]:
+        """Complete a reserved switch. No following draw sees a partial fleet."""
+        try:
+            yield
+        except BaseException as error:
+            with self._changed:
+                self._unserved = f"{type(error).__name__}: {error}"
+                self._running = self._cohort = None
+            raise
+        else:
+            with self._changed:
+                self._running = passes
+        finally:
+            with self._changed:
+                self._switching = False
+                self._changed.notify_all()
 
     def drain(self, timeout: float | None = None) -> None:
         """Wait until no draw is outstanding, each ended, failed or cancelled with its request; TimeoutError
@@ -1252,24 +1309,23 @@ class _RequestServer:
         future: Future[Draw] = Future()
 
         def drawn() -> Draw:
-            with self._changed:
-                self._changed.wait_for(lambda: not self._pushing or future not in self._outstanding)
-                if future not in self._outstanding:
-                    raise CancelledError
-                if self._unserved is not None:
-                    raise InfrastructureError("no version is served whole, the last push of weights having "
-                                              f"failed: {self._unserved}")
-                version = self._outstanding[future] = self._version
-                self._sent.add(request)
             try:
+                version = self._dispatch(future, request)
+                if future.cancelled():
+                    raise CancelledError
                 with request:
                     return self._draw(ids, budget, seed, version, request)
             finally:
                 self._taken(request)
 
+        def retired() -> None:
+            with self._changed:
+                del self._outstanding[future]
+                self._changed.notify_all()
+
         def ended(sent: Future[Draw]) -> None:
+            retired()
             if sent.cancelled():
-                # Never sent: its caller cancelled it while it was queued, or the server closed.
                 future.cancel()
                 future.set_running_or_notify_cancel()
                 return
@@ -1277,24 +1333,22 @@ class _RequestServer:
             settled(future, sent.result() if failure is None else failure)
 
         def finished(done: Future[Draw]) -> None:
-            with self._changed:
-                del self._outstanding[done]
-                self._changed.notify_all()
             if done.cancelled() and not sending.cancel():
                 request.abort()
+                with self._changed:
+                    self._changed.notify_all()
 
-        with self._changed:
-            # Its count of passes and its place among the outstanding at once: no switch comes between them.
-            request.passes = self._run_at(loop_passes)
-            self._outstanding[future] = None
-        # Outside the lock: the pool holds its own as it cancels the queued, each of which takes this one.
-        try:
-            sending = self._pool.submit(drawn)
-        except RuntimeError:
+        with self._enqueue:
             with self._changed:
-                del self._outstanding[future]
-                self._changed.notify_all()
-            raise
+                request.passes = self._run_at(loop_passes)
+                self._outstanding[future] = request
+            # The pool holds its own lock as it cancels the queued, each of
+            # which takes the condition to retire.
+            try:
+                sending = self._pool.submit(drawn)
+            except RuntimeError:
+                retired()
+                raise
         sending.add_done_callback(ended)
         future.add_done_callback(finished)
         return future
@@ -1310,7 +1364,8 @@ class _RequestServer:
 
     def drawing_version(self, draw: Future[Draw]) -> int | None:
         with self._changed:
-            return self._outstanding.get(draw)
+            request = self._outstanding.get(draw)
+            return None if request is None else request.version
 
     def load(self, variables: Variables, version: int) -> None:
         def sent() -> int:
@@ -1332,6 +1387,7 @@ class _RequestServer:
             except BaseException as failure:
                 self._pushed(self._version, f"{type(failure).__name__}: {failure}")
                 raise
+            self._launch = None
             self._pushed(version, None)
 
     def _publish(self, variables: Variables, version: int) -> None:
@@ -1633,8 +1689,20 @@ class VLLMGenerateServer(_RequestServer):
         self._require_version = require_version
         control = tuple(control_engines) or (weights.engines if isinstance(weights, _Replicas) else roots)
         self._control = tuple(root.rstrip("/") for root in control)
+        if version >= 0:
+            self._launch = functools.partial(_stamp_versions, self._control, version, timeout)
         self._colocated_sleep, self._sleep_level = colocated_sleep, sleep_level
         self._sleeping = False
+
+    def launched(self) -> None:
+        """Stamp the launch weights once across all data shares. A load
+        already stamped its own version, so this only runs when a scheduler
+        starts from the very checkpoint its replicas already serve.
+        """
+        with self._publishing:
+            if (launch := self._launch) is not None:
+                agreed("stamp rollout launch", lambda: launch() if jax.process_index() == 0 else None)
+                self._launch = None
 
     def _root(self, session: str | None) -> str:
         """The replica a draw of `session` is sent to: its name's 4-byte BLAKE2b digest, little-endian, modulo
@@ -1662,15 +1730,14 @@ class VLLMGenerateServer(_RequestServer):
         if self._cohort == passes:
             return
         agreed("finish previous rollout sessions", sessions)
-        with self._publishing, self._changed:
-            agreed("drain previous rollout draws", lambda: self.drain(timeout=self._timeout))
-            self._running = self._cohort = None
-            self._switching = True
-            agreed("set rollout cohort depth", lambda: self._switch_passes(passes)
-                   if jax.process_index() == 0 else None)
-            self._running = self._cohort = passes
-            self._switching = False
-            self._changed.notify_all()
+        with self._publishing:
+            with self._changed:
+                agreed("drain previous rollout draws", lambda: self.drain(timeout=self._timeout))
+                self._cohort = passes
+                self._switching = True
+            with self._switched(passes):
+                agreed("set rollout cohort depth", lambda: self._switch_passes(passes)
+                       if jax.process_index() == 0 else None)
 
     def _publish(self, variables: Variables, version: int) -> None:
         # A draw may proceed only after both the push and the KV cache wakeup.

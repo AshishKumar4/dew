@@ -215,7 +215,11 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
             if inputs is not None:
                 agreed("rollout admission", lambda: inputs.bounded(made))
         else:
-            agreed("rollout admission", lambda: objective.admit(made))
+            def admit() -> None:
+                objective.admit_at(made, state.updates)
+                objective.admit(made)
+
+            agreed("rollout admission", admit)
         prepared = marked(made)
         # The count the rollout's batch consumes is what it read, as `ConsumedCount`s count it.
         batch = shard_batch(mesh, prepared if CONSUMED_COUNT not in made else {

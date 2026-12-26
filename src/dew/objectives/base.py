@@ -1032,7 +1032,9 @@ class Objective(ABC, Generic[Loss, Effects]):
     any the data would give, or declares none."""
 
     ema: EMASpec | None = None
+    _phase_source: weakref.ReferenceType[Self] | None = None
     untraced: ClassVar[Mapping[str, str]] = {
+        "_phase_source": "only the rollout checks who made a fixed-depth phase's policy",
         "parameter_axes": "a function of the modules its programs run (`program_key`), which the key holds",
         "_drawn_axes": "its draw's boxes, a memo `init` writes: a function of the modules the key holds",
         "_drawn_dispatches": "its draw's expert banks' dispatches, a memo beside `_drawn_axes`, as it is",
@@ -2059,6 +2061,10 @@ class Objective(ABC, Generic[Loss, Effects]):
         """Refuse a host batch failing token bounds or objective-specific invariants."""
         if self.inputs is not None:
             self.inputs.bounded(batch)
+
+    def admit_at(self, batch: Batch, updates: jax.Array) -> None:
+        """Check the batch against its committed update count before an executable reads it."""
+        del batch, updates
 
     def admit_shapes(self, batch: Batch) -> None:
         """Refuse post-`DeviceStep` abstract shapes (`check_inputs`, row 18751)."""

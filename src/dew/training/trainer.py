@@ -1116,8 +1116,8 @@ class Trainer(Generic[Loss, Effects]):
         returns bound to them (`DrawBindings`)."""
         self._update_known()
         self._handed_ahead()
-        _compiler.admit_batch(self.objective, batch, has_device_steps=bool(self.phase_passes.steps(batch)),
-                              under=_cache.carried())
+        _compiler.admit_batch(self.objective, batch, state.updates,
+                              has_device_steps=bool(self.phase_passes.steps(batch)), under=_cache.carried())
         with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
             compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
         assert compiled.step is not None

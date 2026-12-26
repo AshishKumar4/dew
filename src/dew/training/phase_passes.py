@@ -490,7 +490,9 @@ class PhasePasses[L, E]:
         if passes is None or passes == (self.counts[-1] if self.sampled is None else self.sampled.cap):
             return self.base
         if passes not in self.built:
-            self.built.setdefault(passes, self.base.substituted(_counted(self.base, passes, self.horizons)))
+            variant = self.base.substituted(_counted(self.base, passes, self.horizons))
+            variant._phase_source = weakref.ref(self.base)
+            self.built.setdefault(passes, variant)
         return self.built[passes]
 
 

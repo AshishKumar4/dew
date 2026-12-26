@@ -560,6 +560,7 @@ class GRPOObjective(TokenScorer):
         The policy's log-probabilities are recomputed from the rollout's own
         ids, so every term uses the tokens that were actually sampled.
         """
+        self.admit_at(batch, step.updates)
         terms = self._terms(variables, batch, qk_stats=step.qk_stats, watched=step.watched is not None,
                             progress=self.progress(step), amax=step.amax)
         mask = terms.mask
@@ -653,6 +654,20 @@ class GRPOObjective(TokenScorer):
         over them): where its weight is above zero (`oprd_weight`, before `oprd_decay_steps`)."""
         return (self.oprd_lambda > 0 and self.oprd_top_k > 0
                 and (self.oprd_decay_steps is None or updates < self.oprd_decay_steps))
+
+    def admit_at(self, batch: Batch, updates: jax.Array) -> None:
+        """Only the decayed teacher can omit its entire support. The trainer
+        checks the clock when it admits a call, including one reusing a step
+        compiled at another update. A direct loss checks it here as well.
+        """
+        from jax._src import core as jax_core
+
+        if not self.oprd_lambda or IDS_KEY not in batch or self._distilled(batch):
+            return
+        if not isinstance(updates, jax.ShapeDtypeStruct | jax_core.Tracer):
+            committed = int(updates)
+            if self.distills_at(committed):
+                raise ValueError(f"the teacher still scores {self.oprd_top_k} ids at update {committed}")
 
     def _distilled(self, batch) -> bool:
         """A scheduler packs an empty support pair once the teacher has decayed.

@@ -530,6 +530,8 @@ class Asynchronous:
         self._submissions = 0
         updates, served = snapshot.updates, self.weights.version
         if not self._unsynced and served >= 0 and 0 <= updates - served < self.sync_every:
+            if isinstance(self.weights, VLLMGenerateServer):
+                self.weights.launched()
             return
         self.weights.load(snapshot.variables, updates)
         if self.weights.version != updates:
@@ -863,7 +865,18 @@ class RolloutScheduler:
         scripted collector from none. Its rows would otherwise train under a policy that did not draw them
         (`own_objective`)."""
         if isinstance(self.acquisition, Asynchronous):
-            own_objective(type(self).__name__, self.acquisition.objective, objective)
+            served = self.acquisition.objective
+            weights = self.acquisition.weights
+            if isinstance(weights, VLLMGenerateServer) and weights.switches_passes:
+                # Static phases have their own objective. Bind the server to
+                # the original actor and run the step's actual depth below.
+                source = objective._phase_source
+                root = objective if source is None else source()
+                if root is not None:
+                    actor, _ = _rollout_actor(root)
+                    if actor is served:
+                        return
+            own_objective(type(self).__name__, served, objective)
         elif isinstance(self.acquisition.collector, EpisodeCollector):
             own_objective(type(self).__name__, self.scorer, objective)
 
@@ -1092,9 +1105,10 @@ class RolloutScheduler:
             self._replace(group, sample, "unscored", tally)
             return
         versions = [call.version for call in rollout.calls]
-        # Drawn too long ago, or by weights newer than the step's own (engines a resume left ahead of it).
-        if (updates - min(versions, default=sample.submitted) > self.acquisition.lag
-                or max(versions, default=sample.submitted) > updates):
+        latest = max(versions, default=sample.submitted)
+        if latest > updates:
+            raise ValueError(f"the rollout reports weight version {latest} after update {updates}")
+        if updates - min(versions, default=sample.submitted) > self.acquisition.lag:
             self._replace(group, sample, "stale", tally)
             return
         expected = entry.depth or 1

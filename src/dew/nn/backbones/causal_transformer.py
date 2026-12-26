@@ -1935,9 +1935,9 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def routing_entries(self, steps: int | None = None) -> tuple[int, ...]:
-        """The layer of each routing record entry, at the pass count an engine served."""
+        """The layer of each routing slot for a served depth or a larger engine capacity."""
         loop = self.loop
-        if steps is not None and (type(steps) is not int or not 1 <= steps <= (loop.steps if loop else 1)):
+        if steps is not None and (type(steps) is not int or steps < 1 or (loop is None and steps != 1)):
             raise ValueError(f"the routing record names {steps} passes outside the decoder's schedule")
         return routed_physical(loop, self.num_layers, steps)
 

@@ -837,20 +837,39 @@ def per_entry_routing(session: Session, decoder: RoutingEntries, passes: int | N
     if physical is None:
         return session
     served = physical if passes is None else decoder.routing_entries(passes)
-    # A compact record holds only active visits. Match them by layer and
-    # occurrence so each loop block and early-exit coda keeps its own indices.
-    # The inactive visits occupy the layer's first slot, which always exists.
-    places = None
-    if served is not None and len(served) < len(physical):
-        visits: dict[int, list[int]] = {}
-        for index, layer in reversed(list(enumerate(served))):
-            visits.setdefault(layer, []).append(index)
-        places = [visits[layer].pop() if visits[layer] else layer for layer in physical]
+    if served is None or len(served) > len(physical):
+        raise ValueError(f"the policy cannot replay a draw of {passes} passes")
+    layers = max(physical) + 1
 
     def read(record: np.ndarray) -> np.ndarray:
-        if places is not None and served is not None and record.shape[-2] == len(served):
-            return record[..., places, :]
-        return per_entry(np.asarray(record), physical)
+        # The engine may have allocated more passes than this call ran.
+        # Each repeated block, including an exit coda, has its own slots
+        # for all those passes. Select by (layer, occurrence), not prefix.
+        width = record.shape[-2]
+        if width == layers:
+            return per_entry(np.asarray(record), physical)
+        slots = served
+        if width != len(served):
+            two = decoder.routing_entries(2)
+            added = 0 if two is None else len(two) - layers
+            if not added or width < len(served) or (width - layers) % added:
+                raise ValueError(f"the routing record's {width} slots do not hold the served visits")
+            slots = decoder.routing_entries(1 + (width - layers) // added)
+            if slots is None or len(slots) != width:
+                raise ValueError(f"the routing record's {width} slots disagree with the loop schedule")
+        if slots == served == physical:
+            return record
+        visits: dict[int, list[int]] = {}
+        for index, layer in enumerate(slots):
+            visits.setdefault(layer, []).append(index)
+        by_layer: dict[int, list[int]] = {}
+        for layer in served:
+            selected = by_layer.setdefault(layer, [])
+            selected.append(visits[layer][len(selected)])
+        for selected in by_layer.values():
+            selected.reverse()
+        places = [by_layer[layer].pop() if by_layer[layer] else layer for layer in physical]
+        return record[..., places, :]
 
     def entered(call: Call) -> Call:
         record = call.routed_experts

@@ -196,11 +196,7 @@ def emulated():
     return (lambda ordinal: EmulatedLibrary(fabric)), (lambda ordinal: EmulatedWorker(fabric))
 
 
-class NCCLReplica(BaseHTTPRequestHandler):
-    """A one-worker vLLM replica's weight-transfer endpoints over `server.worker`, logging each
-    request's `ORDER` tick as it arrives and as it is answered, its path, query and body. A replica
-    whose `server.refuses` names a path answers it 500 without acting on it."""
-
+class _JSONEngine(BaseHTTPRequestHandler):
     def answer(self, status, body):
         encoded = json.dumps(body).encode()
         self.send_response(status)
@@ -208,6 +204,12 @@ class NCCLReplica(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+
+class NCCLReplica(_JSONEngine):
+    """A one-worker vLLM replica's weight-transfer endpoints over `server.worker`, logging each
+    request's `ORDER` tick as it arrives and as it is answered, its path, query and body. A replica
+    whose `server.refuses` names a path answers it 500 without acting on it."""
 
     def handle_one(self, body):
         path, _, query = self.path.partition("?")
@@ -613,23 +615,22 @@ def token_route():
 
     held = SimpleNamespace(arrived=queue.Queue(), answers=queue.Queue(), left=queue.Queue(), serves=1)
 
-    class Engine(BaseHTTPRequestHandler):
+    class Engine(_JSONEngine):
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/update_weight_version":
+                held.serves = int(request["new_version"])
+                self.answer(200, {"success": True})
+                return
             first = 10 + held.serves
             held.arrived.put(self.path)
             if held.answers.get(timeout=60) == "hold":
                 # What its client sends next: nothing, once it has hung up.
                 held.left.put(self.rfile.read(1))
                 return
-            body = json.dumps({"choices": [{
+            self.answer(200, {"choices": [{
                 "token_ids": [first, 2], "logprobs": {"content": [{"logprob": -0.5}, {"logprob": -0.25}]},
-                "finish_reason": "stop", "stop_reason": 2, "sampling_mask": [[6, first], [2, 3]]}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                "finish_reason": "stop", "stop_reason": 2, "sampling_mask": [[6, first], [2, 3]]}]})
 
         def log_message(self, *args):
             pass
@@ -840,7 +841,7 @@ def test_a_pool_whose_processes_load_two_versions_at_once_pushes_neither(tmp_pat
     assert pool == [{"server": crossed, "publication": crossed}] * 2
 
 
-class _Fleet(BaseHTTPRequestHandler):
+class _Fleet(_JSONEngine):
     """vLLM's token route and its fleet control routes, each request recorded as its path, body and
     session (`calls`) and each draw answered as the engine's `state` says: the passes it runs, the version
     it serves, a draw drawn by two versions, at another count of passes, or with a lost log-probability,
@@ -854,7 +855,10 @@ class _Fleet(BaseHTTPRequestHandler):
         body = json.loads(raw) if raw else None
         self.calls.append((self.path, body, self.headers.get("X-Session-Id")))
         state = self.state
-        if self.path == "/set_loop_passes":
+        if self.path == "/update_weight_version":
+            state["version"] = int(body["new_version"])
+            answer = {"success": True}
+        elif self.path == "/set_loop_passes":
             state["passes"] = body["num_passes"]
             answer = {"success": True}
         elif self.path == "/close_session":
@@ -873,12 +877,7 @@ class _Fleet(BaseHTTPRequestHandler):
                                     {"start": 1, "end": 2, "version": str(versions[1])}]}]}
         else:
             answer = {"status": "ok"}
-        encoded = json.dumps(answer).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
+        self.answer(200, answer)
 
     def log_message(self, *args):
         pass
@@ -892,7 +891,7 @@ def fleet():
         for _ in range(2):
             class Replica(_Fleet):
                 calls: ClassVar[list] = []
-                state: ClassVar[dict] = {"version": 1, "passes": 0}
+                state: ClassVar[dict] = {"version": "default", "passes": 0}
 
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), Replica)
             listeners.append(httpd)
@@ -988,17 +987,26 @@ def test_a_scheduler_keeps_lookahead_within_the_engines_active_cohort(fleet):
     loader = Loader(train=replayed(lambda _: ({"task_id": np.array([i])} for i in range(3))),
                     val=None, records=None, batch=1)
     try:
-        first, second, _ = scheduler.tasks(loader).train(DataPartition())
+        first, second, third = scheduler.tasks(loader).train(DataPartition())
         scheduler.draws_passes(lambda step: 2 if step == 0 else 3)
         sampled = scheduler(state, first, jax.random.key(0), objective=objective)
         np.testing.assert_array_equal(sampled[LOOP_PASSES], np.full(2, 2))
         assert source.submitted == [("0", 2)]
-        assert all(engine.state["passes"] == 2 for engine in fleet)
+        assert all((engine.state["passes"], engine.state["version"]) == (2, 0) for engine in fleet)
         scheduler.draws_passes(None)
         full = scheduler(state, second, jax.random.key(1), objective=objective)
         assert LOOP_PASSES not in full
         assert {task for task, _ in source.submitted} == {"0", "1", "2"}
         assert all(engine.state["passes"] == 3 for engine in fleet)
+
+        def phase(actor):
+            return trainer_of(actor, phase_passes=(2, 3)).phase_passes.objective_for(2)
+
+        with pytest.raises(ValueError):
+            scheduler(state, third, jax.random.key(2), objective=phase(GRPOObjective(model, 15)))
+        fixed = scheduler(state, third, jax.random.key(2), objective=phase(objective))
+        assert LOOP_PASSES not in fixed
+        assert all(engine.state["passes"] == 2 for engine in fleet)
     finally:
         scheduler.close()
         server.close()
@@ -1018,9 +1026,17 @@ def test_a_cancelled_queued_draw_holds_up_no_cohort_switch_nor_sleep(fleet):
     engine.state["gate"] = threading.Event()
     try:
         running = server.submit((1, 3), 4, key=1, loop_passes=4)
-        queued = server.submit((1, 3), 4, key=2, loop_passes=4)
-        assert queued.cancel()
-        engine.state["gate"].set()
+        # A later depth returns a cancellable future even with its
+        # predecessor unable to finish until this caller releases the gate.
+        future = []
+        submitting, raised = begun(
+            lambda: future.append(server.submit((1, 3), 4, key=2, loop_passes=2)))
+        try:
+            submitting.join(timeout=5)
+            assert not submitting.is_alive() and not raised
+            assert future[0].cancel()
+        finally:
+            engine.state["gate"].set()
         assert running.result(timeout=30).loop_passes == 4
         server.after_rollout()
         assert server.version < 0
