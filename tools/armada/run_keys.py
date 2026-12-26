@@ -964,8 +964,8 @@ def recorded_run(python: str, row_: Mapping, run: "Run", key: str | None, held: 
                           else {}),
                        "shared": SHARED_PARTS.get(common),
                        **({"read": run.read} if ran["depends"] is None and run.read is not None else {}),
-                       "peak": ran["peak"], "shares": ran["shares"], "pools": ran["pools"],
-                       "arena": ran.get("arena") if green else None,
+                       "peak": ran["peak"], "shares": ran["shares"], "gpu_pools": ran["pools"],
+                       "gpu_arena": ran.get("arena") if green else None,
                        "epoch": current}).encode()
     ran_on = key if key is not None else None if parts is None or green else hashed(common, parts)
     kept_green = write_result(python, row_["name"], held, common, ran_on, token, body, until)
