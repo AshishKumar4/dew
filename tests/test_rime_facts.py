@@ -12,9 +12,11 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import rime
 from process_support import fresh
+from reference_error import assert_computes_the_oracle
 
 from dew import _keys, _stated
 from dew._rime import facts, op_work
@@ -794,3 +796,125 @@ def test_a_targets_clocked_facts_replace_and_replay_by_name() -> None:
         target_handle("sm100", b200.device_kind, measured={b200.device_kind: {"summed_walks": None}})
     with pytest.raises(AttributeError):
         target_handle("sm100", b200.device_kind, clocked={b200.device_kind: object()})
+
+
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90", "sm120"])
+def test_a_template_walks_span_is_priced_at_its_gpus_kernel_step(generation_name):
+    """A tile walk's span is priced at its GPU's in-kernel step, so no walk is free (row 4080)."""
+    target = generation.gpu_target(generation_name)
+    step = facts.walked(facts.Work(flops=1.0, span=1), target)
+    assert facts.walked(facts.Work(flops=1.0, span=10_000), target) == 10_000 * step > 0
+
+
+def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
+    """A walk waits for dependent products, barriers and cold copies at the measured latencies
+    (rows 4123, 12371)."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    assert target.clocks.product and target.clocks.barrier and target.copy_latency, "a GH200's latencies"
+    (fixed, per_column), barrier = target.clocks.product, target.clocks.barrier
+    chain = facts.Chain(span=1, products=4, columns=4 * 128, barriers=2)
+    chained = facts.walked(facts.Work(flops=1.0, chains=(chain,)), target)
+    spanned = facts.walked(facts.Work(flops=1.0, span=1), target)
+    # Its span's one reduction at the die's step, none where the GH200's own is unmeasured (row 14183).
+    expected = (target.kernel_step_seconds or 0.0) + 4 * fixed + 512 * per_column + 2 * barrier
+    assert_computes_the_oracle(np.float64(chained), np.float64(expected), "the chain's seconds", roundings=8)
+    assert chained > 4 * spanned
+    copied, per_byte = target.copy_latency
+    cold = facts.Chain(span=1, products=4, columns=4 * 128, barriers=2, whole_copies=1,
+                             whole_copy_bytes=32768)
+    waited = facts.walked(facts.Work(flops=1.0, chains=(cold,)), target)
+    assert_computes_the_oracle(np.float64(waited), np.float64(expected + copied + 32768 * per_byte),
+                               "the cold copy's seconds", roundings=8)
+
+
+def test_an_h100s_walk_waits_its_synchronous_products_and_fences_at_their_own_latencies():
+    """An H100 walk's dependent synchronous warp products, each reading the last's accumulator, and the
+    shared-memory fences of an accumulator restaged as the next product's operand, priced at the latencies
+    measured for them (`Clocked.mma`, `Clocked.fence`), each a fact of its own beside a warpgroup product's: a
+    recurrence's solve walking its merges, which were priced at nothing."""
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    (mma_fixed, mma_per_column), (fence, per_byte) = target.mma_latency, target.fence_latency
+    chain = facts.Chain(mma_products=23, mma_columns=23 * 64, fences=23, fence_bytes=23 * 8192)
+    waited = facts.chained(facts.Work(flops=1.0, chains=(chain,)), target)
+    expected = 23 * mma_fixed + 23 * 64 * mma_per_column + 23 * fence + 23 * 8192 * per_byte
+    assert_computes_the_oracle(np.float64(waited), np.float64(expected), "the chain's seconds", roundings=8)
+    assert waited > 0
+
+
+@pytest.mark.parametrize("products", [2, 0], ids=["events-bound", "ring-bound"])
+def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies(products):
+    """A copy waited whole before a ring's walk leaves the ring's stages to its copies, in either order (row
+    14308); a ring of one stage is refused, and fewer than no whole copies wait none."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    copied, per_byte = target.copy_latency
+    (fixed, per_column), barrier = target.clocks.product, target.clocks.barrier
+    once = facts.Chain(whole_copies=1, whole_copy_bytes=8192)
+    step = facts.Chain(products=products, columns=128 * products, barriers=1, copies=1, copy_bytes=8192,
+                             stages=3)
+    whole = copied + 8192 * per_byte
+    events = 256 * (products * fixed + 128 * products * per_column + barrier)
+    bounds = (whole + events, (256 * whole + whole + events) / 3)
+    assert (bounds[0] > bounds[1]) == (products > 0)
+    for path in (once.then(step.times(256)), step.times(256).then(once)):
+        assert (path.stages, path.whole_copies, path.copies) == (3, 1, 256)
+        assert_computes_the_oracle(np.float64(facts.chained(facts.Work(chains=(path,)), target)),
+                                   np.float64(max(bounds)), "the path's seconds", roundings=8)
+    with pytest.raises(ValueError):
+        facts.Chain(copies=1, copy_bytes=8192)
+    corrected = facts.Chain(barriers=1, whole_copies=-1, whole_copy_bytes=-8192)
+    assert facts.chained(facts.Work(chains=(corrected,)), target) == barrier
+
+
+def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
+    """A step of C seconds takes max(C, (L + C) / S) for a copy of L through S stages (row 4123)."""
+    target = generation.gpu_target("NVIDIA GH200 480GB")
+    copy = dataclasses.replace(target.part, copy=(1000e-9, 0.0))
+    target = target.replace(measured={target.device_kind: copy})
+    step = facts.Chain(products=4, columns=4 * 128)
+    work = facts.walked(facts.Work(chains=(step,)), target)
+    hidden = facts.Chain(products=4, columns=4 * 128, copies=1, stages=4)
+    waited = hidden.replace(stages=2)
+    assert facts.walked(facts.Work(chains=(hidden,)), target) == work
+    waiting = facts.walked(facts.Work(chains=(waited,)), target)
+    assert_computes_the_oracle(np.float64(waiting), np.float64((1000e-9 + work) / 2),
+                               "the waited ring's step", roundings=4)
+
+
+@pytest.mark.parametrize("generation_name", ["sm80", "sm90"])
+def test_integer_operations_take_the_integer_units_rate(generation_name):
+    """Integer operations run on the ALU at 64 a clock on sm80 and sm90, beside the fp32 lanes (row 5386)."""
+    target = generation.gpu_target(generation_name)
+    integers = facts.Work(integer_operations=64.0 * 10_000)
+    alone = facts.walked(integers, target)
+    assert_computes_the_oracle(np.float64(alone), np.float64(10_000 / target.loaded_clock_hz),
+                               "integer work's seconds", roundings=4)
+    assert facts.walked(integers + facts.Work(operations=128.0), target) == alone
+
+
+def test_device_memory_is_priced_at_the_parts_measured_stream():
+    """Device-memory bytes are priced at the part's measured stream, else its clocks' (row 3612)."""
+    hopper = targets.TARGETS["sm90"]
+
+    def memory_rate(device_kind, clocked):
+        target = hopper.replace(device_kind=device_kind, memory_bandwidth=clocked)
+        return facts.rates(target, device=True).device
+
+    (measured,) = {memory_rate("NVIDIA GH200 480GB", clocked) for clocked in (4.0e12, 4.9e12)}
+    assert measured is not None and measured < 4.0e12
+    # A part no device reports (its kind the test's own), which no row's streams can name: its clocks'.
+    assert memory_rate("a Hopper part no one measured", 2.0e12) == 2.0e12
+
+
+@pytest.mark.parametrize("target_name", ["v5e", "v6e"])
+def test_an_fp32_product_on_a_tpu_is_its_matrix_units_bf16_passes(target_name):
+    """An fp32 product on a TPU is one, three or six bf16 passes by precision, all priced (row 7201)."""
+    tpu = targets.TARGETS[target_name]
+
+    def work(dtype, precision):
+        made = op_work.product_work(1024, 1024, 1024, dtype=dtype, precision=precision, on=tpu)
+        assert not any(facts.units(made, facts.rates(tpu, device=True))[1])
+        return made.flops
+
+    bf16 = work(jnp.bfloat16, None)
+    assert [work(jnp.float32, precision) for precision in ("default", "high", "highest")] == [
+        bf16, 3 * bf16, 6 * bf16]

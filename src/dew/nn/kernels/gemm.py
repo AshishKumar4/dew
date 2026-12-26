@@ -254,29 +254,20 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window | 
     call = _Call(before, prologue_axes, after, epilogue_axes, dtypes, several, compute, plain,
                  kept_outputs(named, residuals), retained is not None)
 
-    def backward(saved, operands, cotangent, live, **hook):
+    def backward(saved, operands, cotangent, live):
         given = (None,) * residuals + tuple(cotangent) if residuals else cotangent  # none a residual's
-        return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), given, live, saved, **hook)
+        return _pulled(call, (*operands[:2], held(operands[2]), *operands[3:]), given, live, saved)
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`, its operands hooked).
+    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`).
     pulled = _grouped_bound(backward)
-    leaves = _hooked_leaves(prologue_arrays, epilogue_arrays, paired, beside)
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, zero_cotangents=True,
-        hooked_operands=leaves, hooked_scalars=leaves[1:], unread=(9,) if retained is None else (),
-        nested=not any(named), primal=primal))
+        selected_value, launch=True, forward=forward, pulled=pulled, zero_cotangents=True,
+        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
-
-
-def _hooked_leaves(prologue_arrays: tuple, epilogue_arrays: tuple, paired, beside: tuple) -> tuple[int, ...]:
-    """The leaves of `gemm`'s operands its pullback's hook takes (`_pulled`): its rows (0), its matrix (1) and
-    a pair's or matrices beside's, each at its leaf's place past the group sizes and the hooks' sides."""
-    further = 3 + len(prologue_arrays) + len(epilogue_arrays)
-    return (0, 1, *range(further, further + (paired is not None) + len(beside)))
 
 
 _EPILOGUE_CAPABLE: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
