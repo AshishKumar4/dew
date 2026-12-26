@@ -40,7 +40,6 @@ from .attention_kernels import (
     DECODE,
     RIME_ATTENDED,
     RIME_NAMES,
-    TPU_BACKEND,
     VALUE_BLOCK,
     AttentionCase,
     cudnn_packs,
@@ -48,6 +47,7 @@ from .attention_kernels import (
     flash_target,
     primal_alone,
     reverse_only,
+    splash_takes,
     unlowered,
 )
 from .attention_masks import (
@@ -72,7 +72,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_refused,
 )
-from .attention_tpu import splash_mask_descriptor, splash_mask_shape, tpu_attention
+from .attention_tpu import compact_mask, splash_mask_descriptor, tpu_attention
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
 from .documents import (
     CrossDocuments,
@@ -1655,7 +1655,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
-    # Preserve closed host bounds while selecting and building a static Splash descriptor.
+    # Collapse zero-stride views before a transfer or any operation involving the full mask.
+    mask = compact_mask(mask)
     lengths, starts = key_value_seq_lengths, key_value_seq_starts
     masked = with_key_starts(
         mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
@@ -1972,11 +1973,14 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     aligned = isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None)
     tpu_descriptor = None
     q_len, kv_len = query.shape[-3], key.shape[-3]
-    if implementation == 'tpu' and not aligned and bias is None and (sinks is None or sinks.ndim == 1):
+    if implementation == 'tpu' and splash_takes(
+            q_len, kv_len, bias=bias is not None, query_sinks=sinks is not None and sinks.ndim > 1):
         tpu_descriptor = splash_mask_descriptor(
-            q_len, kv_len, shard_heads(query), causal, sliding_window, mask,
-            documents=segment_ids is not None, key_value_seq_lengths=lengths,
-            key_value_seq_starts=starts, **visibility)
+            q_len, kv_len, shard_heads(query), causal, sliding_window, mask, segment_ids=segment_ids,
+            key_value_seq_lengths=lengths, key_value_seq_starts=starts, **visibility)
+        if isinstance(tpu_descriptor, jax.Array):
+            # Dynamic visibility already includes the documents, including cache alignment.
+            segment_ids = None
     if tpu_descriptor is not None:
         mask = masked = None
         causal, sliding_window, lengths, starts = False, None, None, None
@@ -2142,7 +2146,7 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         # jax.nn's xla attention rounds float64 softmax to fp32 and names BF16_BF16_F32 on pre-sm80 GPUs.
         narrows=(query.dtype == jnp.float64 or (
             query.dtype == jnp.bfloat16 and generation.backend() == 'gpu' and not bf16_dot_runs())),
-        splash_mask=False, shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
+        shards=sequence_shards(), dropout=dropout, form=generation.numerics().forms,
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
@@ -2158,16 +2162,6 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
             segment_ids=segment_ids, lengths=key_value_seq_lengths, starts=key_value_seq_starts,
             block_groups=block_groups, image_groups=image_groups, key_valid=key_valid, key_runs=key_runs,
             places=places, query_slots=query_slots, dropout_places=dropout_places, precision=precision))
-    on_tpu = named == 'tpu' or (named == 'auto' and (
-        TPU_BACKEND.holds(case) or generation.kernel_named(generation.Choice.ATTENTION) == "tpu"))
-    if on_tpu and not (case.bias or case.query_sinks or case.aligned):
-        # Read shapes here, then build the selected descriptor at its call.
-        layout = splash_mask_shape(
-            mask, q_len, kv_len, shard_heads(query), documents=segment_ids is not None,
-            key_value_seq_lengths=key_value_seq_lengths, key_value_seq_starts=key_value_seq_starts,
-            block_groups=block_groups, image_groups=image_groups, key_valid=key_valid,
-            key_runs=key_runs, places=places, query_slots=query_slots)
-        case = dataclasses.replace(case, splash_mask=layout is not None)
     return case
 
 

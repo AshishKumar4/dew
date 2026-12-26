@@ -1440,35 +1440,23 @@ class SplashAttentionKernel:
 
 
 def make_splash_mha(
-    mask: np.ndarray | mask_lib.MultiHeadMask,
+    mask: np.ndarray | jax.Array | mask_lib.MultiHeadMask,
     *,
     block_sizes: BlockSizes,
     attn_logits_soft_cap: float | None = None,
     mask_value: float = DEFAULT_MASK_VALUE,
     interpret: bool = False,
 ) -> SplashAttentionKernel:
-    """A Splash kernel over the static `mask` `[H, Q, K]`, one device's, at `block_sizes`."""
-    if len(mask.shape) != 3:
-        raise ValueError(f"Unexpected mask shape: {mask.shape}")
+    """A Splash kernel over a static descriptor or a device mask [H or 1, Q, K]."""
     if isinstance(mask, np.ndarray):
         mask = mask_lib.MultiHeadMask([mask_lib.NumpyMask(head_mask) for head_mask in mask])
-    fwd_mask_info, mask_function_fwd = mask_info_lib.process_mask(
-        mask, (block_sizes.block_q, block_sizes.block_kv), head_shards=1, q_seq_shards=1
-    )
-    dq_mask_info, mask_function_dq = mask_info_lib.process_mask(
-        mask, (block_sizes.block_q_dq, block_sizes.block_kv_dq), head_shards=1, q_seq_shards=1
-    )
-    dkv_mask_info, mask_function_dkv = mask_info_lib.process_mask_dkv(
-        mask,
-        (block_sizes.block_q_dkv, block_sizes.block_kv_dkv),
-        head_shards=1,
-        q_seq_shards=1,
-        shrink_grid=True,
-    )
-    assert (mask_function_fwd is None) == (mask_function_dq is None) == (mask_function_dkv is None)
-    infos = (
-        tree_util.tree_map(jnp.array, blocked) for blocked in (fwd_mask_info, dq_mask_info, dkv_mask_info)
-    )
+    dynamic = isinstance(mask, jax.Array)
+    process = mask_info_lib.process_dynamic_mask if dynamic else mask_info_lib.process_mask
+    process_dkv = mask_info_lib.process_dynamic_mask_dkv if dynamic else mask_info_lib.process_mask_dkv
+    fwd, mask_function_fwd = process(mask, (block_sizes.block_q, block_sizes.block_kv))
+    dq, _ = process(mask, (block_sizes.block_q_dq, block_sizes.block_kv_dq))
+    dkv, _ = process_dkv(mask, (block_sizes.block_q_dkv, block_sizes.block_kv_dkv))
+    infos = (tree_util.tree_map(jnp.asarray, info) for info in (fwd, dq, dkv))
     return SplashAttentionKernel(
         *infos, blocks=block_sizes, call=_Call(mask_value, attn_logits_soft_cap, mask_function_fwd, interpret)
     )

@@ -100,6 +100,11 @@ SPLASH_MIN_LENGTH = 512
 """Measured crossover for automatic selection on v6e. An explicit Splash call needs only lane alignment."""
 
 
+def splash_takes(queries: int, keys: int, *, bias: bool, query_sinks: bool) -> bool:
+    """Splash takes masks and per-head sinks on lane-aligned tiles."""
+    return not (bias or query_sinks or queries % SPLASH_LANES or keys % SPLASH_LANES)
+
+
 @dataclasses.dataclass(frozen=True)
 class AttentionCase:
     """Selector facts for an attention call (`select_attention`, `ATTENTION`, `DECODE`)."""
@@ -130,7 +135,6 @@ class AttentionCase:
     arithmetic: bool
     narrows: bool
     dropout: bool
-    splash_mask: bool
     shards: int
     form: str = "fast"
     rows: int = 1
@@ -162,6 +166,10 @@ class AttentionCase:
     products: str = "default"
     """The launch's product precision (`attention.products_precision`), resolved from the call and run
     at the same point as the arithmetic requirement. Its planner takes that precision too."""
+
+    @property
+    def splash_mask(self) -> bool:
+        return splash_takes(self.queries, self.keys, bias=self.bias, query_sinks=self.query_sinks)
 
     @property
     def fp32_products(self) -> bool:
@@ -356,13 +364,6 @@ TPU_SUPPORTS = (
     _Need('bias', lambda case: not case.bias or case.separable_bias,
           "splash takes no bias; flash adds a dense one beside the scores, which XLA's attention adds alike",
           row=INHERENT, kind='measured'),
-    _Need('key_lengths', lambda case: (
-        case.splash_mask or _flash_case(case) or not (case.lengths or case.starts)),
-        "dynamic lengths and starts cannot enter a static Splash mask", row=INHERENT, kind='measured'),
-    # Named, the tpu path takes the documents' mask on its pallas flash kernel (`_attention_kernel`).
-    _Need('aligned', lambda case: not case.aligned or _flash_case(case),
-          "splash aligns causality to the first key, not a cache call's last",
-          row='roadmap: splash over cache documents', kind='measured'),
     _Need('softcap', lambda case: case.softcap is None or case.splash_mask,
           "flash, which takes the call where splash's descriptor cannot, has no softcap", row=INHERENT),
     _Need('flash_fits', lambda case: not _flash_case(case) or _dense_fits(case),

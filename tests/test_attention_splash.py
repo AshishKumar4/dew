@@ -135,13 +135,17 @@ def test_splash_broadcasts_the_callers_mask_over_long_sequences():
     from dew.nn.attention_tpu import splash_mask_descriptor
 
     mask = np.arange(4096) % 3 != 1
+    expanded = np.broadcast_to(mask, (1, 4, 4096, 4096))
     descriptor = splash_mask_descriptor(4096, 4096, 4, causal=True, sliding_window=None, mask=mask)
+    assert descriptor == splash_mask_descriptor(4096, 4096, 4, True, None, expanded)
     block = np.arange(2040, 2056)
     expected = (block[:, None] >= block) & mask[block]
     np.testing.assert_array_equal(descriptor[2, 2040:2056, 2040:2056], expected)
 
 
 def test_splash_softcap_accepts_static_visibility():
+    from dew.nn.attention_masks import KeyBits
+
     qkvs, mask = qkv((1, 512, 4, 64)), np.arange(512) < 256
 
     def run(**given):
@@ -150,9 +154,43 @@ def test_splash_softcap_accepts_static_visibility():
         return jax.jit(attend)(*qkvs)
 
     expected = run(mask=mask[None])
-    for given in ({"key_runs": np.array([[0, 256]], np.int32)}, {"mask": mask}, {"key_valid": mask},
+    words = np.broadcast_to(np.where(mask[::32], -1, 0).astype(np.int32)[None, :, None], (1, 16, 512))
+    for given in ({"key_runs": KeyBits(words)}, {"key_runs": np.array([[0, 256]], np.int32)},
+                  {"mask": mask}, {"key_valid": mask},
                   {"key_value_seq_lengths": np.array([256]), "key_value_seq_starts": np.array([0])}):
         np.testing.assert_array_equal(run(**given), expected, strict=True)
+
+
+def test_splash_counts_packed_windows_in_each_document():
+    q = jnp.zeros((1, 128, 2, 64))
+    slots = np.arange(128, dtype=np.int32)[None]
+    values = jnp.broadcast_to(slots[..., None, None], q.shape).astype(q.dtype)
+
+    def attend(implementation):
+        return jax.jit(lambda: scaled_dot_product_attention(
+            q, q, values, implementation=implementation, segment_ids=slots // 64 + 1, places=slots % 64,
+            causal=True, sliding_window=2, softcap=1.0))()
+
+    np.testing.assert_array_equal(attend("tpu"), attend("reference"))
+
+
+def test_splash_reads_device_visibility_as_operands():
+    from dew.nn.attention_masks import KeyBits
+
+    tensors = qkv((2, 128, 2, 64), jnp.float32)
+    valid = jax.device_put(np.arange(128) % 3 != 1)
+    words = jnp.arange(2 * 4 * 128, dtype=jnp.int32).reshape(2, 4, 128)
+
+    def attend(implementation, selected):
+        def run(q, k, v, bits):
+            return scaled_dot_product_attention(q, k, v, implementation=implementation, key_valid=valid,
+                                                key_runs=bits, causal=True, softcap=1.0)
+        return jax.jit(run)(*tensors, selected)
+
+    for selected in (None, KeyBits(words)):
+        with jax.transfer_guard_device_to_host("disallow"):
+            actual = attend("tpu", selected)
+        np.testing.assert_allclose(actual, attend("reference", selected), atol=1e-5)
 
 
 @on_tpu
