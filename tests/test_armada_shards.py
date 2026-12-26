@@ -1787,6 +1787,20 @@ time.sleep(600)
     assert _ends(collector), "the watcher's collector outlived it"
 
 
+def test_a_launched_rank_that_crashes_is_read_though_it_let_another_trace_it():
+    """A rank of `dew launch` lets the reader it starts trace it and no other (`dew._faults.answers_stacks`),
+    and the collector still reads its stacks as it crashes."""
+    import subprocess
+
+    from dew.clusters import PROCESS_ID
+
+    capture = load("natives", "tools/armada").Capture(Path(sys.executable).with_name("py-spy"))
+    subprocess.run([sys.executable, "-c", "import os; from dew import _faults; _faults.owned(); os.abort()"],
+                   env={**os.environ, **capture.variables, PROCESS_ID: "0"}, check=False)
+    stacks = capture.stacks()
+    assert capture.evidence() == {"capture": "armed", "natives": "read"}, stacks
+
+
 def _write_sleeper(script: Path, pid_file: Path, *, burn: float = 0.0) -> None:
     """Write a child script that optionally burns CPU, publishes its PID atomically, then sleeps 600 s."""
     burn_code = (

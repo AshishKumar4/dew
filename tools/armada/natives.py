@@ -104,6 +104,9 @@ static void caught(int signum) {
     marked(seen, "/seen.");
     int mark = open(seen, O_CREAT | O_WRONLY, 0644);
     if (mark >= 0) close(mark);
+    /* Where Yama limits tracing, the last tracer a process named is its only one, and a rank of `dew launch`
+       names its own reader once it runs (dew/_faults.py), as pytest names its task (executed.py). */
+    prctl(PR_SET_PTRACER, PR_ANY, 0, 0, 0);
     int fd = open(pipe_path, O_WRONLY | O_NONBLOCK);
     if (fd >= 0) {
         char line[64], done[4200];
