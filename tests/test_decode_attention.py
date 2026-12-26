@@ -60,7 +60,6 @@ def decode_step(lengths):
 
 
 def a_decode_call_naming_cudnn_differentiates_under_deterministic_ops():
-    """GPU cell (`test_gpu_attention_kernels.py`): cuDNN decode VJP holds Check 1 under deterministic ops."""
     lengths = np.asarray([512, 300], np.int32)
 
     def gradients(implementation):
@@ -118,7 +117,6 @@ def a_decode_steps_sinks_take_their_gradient_and_tangent_through_the_dispatch(so
 
 def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(
         without_deterministic_ops, window):
-    """GPU cell (`test_gpu_attention.py`): FlashAttention over cache `CrossDocuments` matches xla mask."""
     from dew.nn.attention_masks import causal_attention_mask
     from dew.nn.documents import CrossDocuments
 
@@ -151,7 +149,6 @@ def flash_reads_a_cache_calls_documents_as_exactly_as_jax_nn_reads_its_mask(
 
 
 def _lower_grouped(query, key, mesh):
-    """Lower the ordinary decode and resolve the grouped layout on each GPU target."""
     lengths = jnp.asarray([1, 20], jnp.int32)
     attend = jax.jit(decode_step(lengths)[0])
     for gen in ("sm80", "sm90"):
@@ -170,9 +167,7 @@ def test_a_grouped_query_in_its_own_layout_reaches_rime():
 
 
 def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kernel_would_run():
-    """A decode step the decode kernel takes no launch of falls back whole: one of reference-only softmax or
-    precision options, and one on fp32 heads, whose launch reads neither key starts nor values within the
-    keys (each raised as it was traced, on a GPU whose fp32 decodes are Rime's)."""
+    """Starts and value views preserve the requested softmax and product precision."""
     lengths, starts = jnp.asarray([2, 40, 64], jnp.int32), jnp.asarray([1, 8, 0], jnp.int32)
     keys = jnp.arange(64)
     draw = normal_drawn(6, (3, 1, 4, 16), (3, 64, 2, 16), (3, 64, 2, 16))
@@ -230,9 +225,7 @@ def test_key_starts_keep_the_arithmetic_auto_is_asked_for_where_the_decode_kerne
 
 
 def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
-    """A decode step whose sinks are each query's own (`[B, T, H]`, a projected sink's), on an H100: Rime's
-    decode takes it, its launch folding them a query at a time (`composites.attention_decode_direct`'s
-    `sinks`), and it computes as the reference path does (check 1)."""
+    """Check the H100 decode launch and its per-query sinks against the reference."""
     from dew.nn.kernels.lowered import kernel_calls
 
     lengths = jnp.asarray([3, 40, 64], jnp.int32)
@@ -257,7 +250,6 @@ def test_a_decode_step_holding_each_querys_own_sinks_takes_rimes_decode():
 
 @pytest.mark.parametrize("heads, kv_heads", [(32, 8), (48, 4), (36, 2)])
 def test_a_work_lists_item_fills_a_tile_of_rimes_decode(heads, kv_heads):
-    """BF16 items fill the planner's query tile, while fp32 items take the entire short row."""
     import rime
 
     from dew._rime.rows_dispatch import target_sm

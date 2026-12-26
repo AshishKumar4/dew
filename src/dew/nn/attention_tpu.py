@@ -104,11 +104,16 @@ def splash_attention(query, key, value, descriptor, *, softcap, sinks, segment_i
     """
     from dew.nn.kernels import splash
 
-    kernel = splash.make_splash_mha(
-        descriptor, block_sizes=splash.block_sizes(query.shape[-3], key.shape[-3], width=query.shape[-1],
-                                                   itemsize=query.dtype.itemsize,
-                                                   softcap=softcap is not None),
-        attn_logits_soft_cap=softcap, interpret=interpret)
+    rows, keys = query.shape[-3], key.shape[-3]
+    blocks = splash.block_sizes(rows, keys, width=query.shape[-1], itemsize=query.dtype.itemsize,
+                               softcap=softcap is not None)
+    # A completely empty mask has no tile to schedule in either direction. Stop at the first live block.
+    if not any(head[i:i + blocks.block_q, j:j + blocks.block_kv].any()
+               for head in dict.fromkeys(descriptor.masks)
+               for i in range(0, rows, blocks.block_q) for j in range(0, keys, blocks.block_kv)):
+        return jnp.zeros_like(query)
+    kernel = splash.make_splash_mha(descriptor, block_sizes=blocks, attn_logits_soft_cap=softcap,
+                                     interpret=interpret)
     scale = jnp.asarray(1.0 / math.sqrt(query.shape[-1]), query.dtype)
     segments = None if segment_ids is None else splash.SegmentIds(*document_ids(segment_ids))
 

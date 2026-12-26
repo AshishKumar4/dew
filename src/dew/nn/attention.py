@@ -1615,7 +1615,7 @@ def _regrouped(query, key, route: Route | None, implementation: str,
     and its route is another kernel's (cuDNN's, XLA's) than Rime's decode, which packs a grouped query's
     heads itself. A route asked of the call here is decided once, published where the call takes it."""
     hidden = ("mask", "bias", "sinks", "segment_ids", "key_valid", "key_runs", "block_groups", "image_groups",
-              "places")
+              "places", "query_slots")
     if (facts["key_value_seq_lengths"] is None or query.shape[-3] != 1 or facts["causal"]
             or facts["sliding_window"] is not None or query.shape[-2] <= key.shape[-2]
             or query.shape[-2] % key.shape[-2] or facts["dropout"]
@@ -1655,8 +1655,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
-    lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
-    starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
+    # Preserve closed host bounds while selecting and building a static Splash descriptor.
+    lengths, starts = key_value_seq_lengths, key_value_seq_starts
     masked = with_key_starts(
         mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
@@ -1699,6 +1699,9 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
+    if resolved != 'tpu':
+        lengths = None if lengths is None else jnp.asarray(lengths, jnp.int32)
+        starts = None if starts is None else jnp.asarray(starts, jnp.int32)
     call = functools.partial(
         _attention_kernel, dtype=dtype, precision=precision, force_fp32_for_softmax=force_fp32_for_softmax,
         causal=causal, sliding_window=sliding_window, softcap=softcap, max_segments=max_segments,
