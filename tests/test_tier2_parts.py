@@ -354,6 +354,34 @@ def test_a_model_of_known_parts_loads_natively_from_its_own_code(sources, tmp_pa
     assert_restores(loaded.model, loaded.variables,
                     Pretrained.load(destination, dtype="float32", trust_remote_code=True))
 
+    if name == "renamed-moe":
+        # Quantizing an attention weight must not route the fused experts
+        # as individual matrices before their family splits them.
+        from safetensors.numpy import save_file
+
+        from dew.interop.codecs import quantize_fp8_blocks
+        from dew.interop.safetensors_io import read_weights
+
+        tensors = read_weights(destination)
+        projection = "model.layers.0.self_attn.q_proj.weight"
+        codes, scales = quantize_fp8_blocks(tensors[projection], (1, 32), ue8m0=True)
+        tensors.update({projection: codes, projection + "_scale_inv": scales})
+        save_file(tensors, str(tmp_path / "quantized.safetensors"), metadata={"format": "pt"})
+        (tmp_path / "quantized.safetensors").replace(destination / "model.safetensors")
+        config["quantization_config"] = {"quant_method": "fp8", "fmt": "e4m3",
+                                         "weight_block_size": [1, 32], "scale_fmt": "ue8m0"}
+        (destination / "config.json").write_text(json.dumps(config))
+        packed = Pretrained.load(destination, dtype="bfloat16", trust_remote_code=True, packed_weights=True)
+        narrowed = Pretrained.load(destination, dtype="bfloat16", param_dtype="bfloat16",
+                                   trust_remote_code=True)
+        exported, rounded = packed.export(), narrowed.export()
+        fused = [key for key in tensors if ".moe_experts." in key]
+        assert fused
+        for key in fused:
+            np.testing.assert_array_equal(np.asarray(exported[key]), tensors[key], err_msg=key)
+            np.testing.assert_array_equal(np.asarray(rounded[key]), tensors[key].astype("bfloat16"),
+                                          err_msg=key)
+
 
 _LOADED = """
 import sys

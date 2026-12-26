@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import re
 from collections.abc import Callable, Mapping, Sequence
 
 import jax
@@ -17,7 +16,7 @@ from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.typing import DTypeLike
 
-from dew.interop import decoder_parts, unread
+from dew.interop import decoder_parts, hf_decoders, unread
 from dew.interop.codecs import PackedWeight, SourceQuantization
 from dew.interop.streaming import WeightLayout
 from dew.nn.kernels.formats import PACKED_BANKS, PackedBank
@@ -113,11 +112,9 @@ def bank_axes(table: Mapping[tuple[str, ...], tuple[str | None, ...]], variables
     return held
 
 
-type RoutedName = Callable[[str], tuple[str, str]]
-
-
 def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
-                     quantization: SourceQuantization, dtype: DTypeLike, *, route: RoutedName | None = None) -> None:
+                     quantization: SourceQuantization, dtype: DTypeLike, *,
+                     slots: Callable[[Mapping[str, unread.Stored]], hf_decoders.ExpertSlots | None]) -> None:
     """Refuse a load serving any of its `tensors()`' weights packed (`packed_banks`: those its format
     reads as packed banks, `SourceQuantization.as_packed`) that computes in another `dtype` than bfloat16:
     every packed product reads its rows in bfloat16 (`dew.nn.dense.Dense._packed`, its experts' products
@@ -128,43 +125,39 @@ def refuse_unrounded(tensors: Callable[[], Mapping[str, unread.Stored] | None],
     no headers (PyTorch pickles alone) read."""
     if np.dtype(dtype) == np.dtype(jnp.bfloat16) or (held := tensors()) is None:
         return
-    if any(not isinstance(weight, str) for weight in _packing(held, quantization, route).values()):
-        raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
-                         f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
-
-
-_EXPERT_STACK = re.compile(r"(.+)\.experts\.\d+\.(.+)")
+    _packing(held, quantization, slots(held), dtype)
 
 
 def _packing(source: Mapping[str, unread.Stored], codec: SourceQuantization,
-             route: RoutedName | None) -> dict[str, PackedWeight | str]:
-    """Choose all members of a stack together before reading any packed planes.
-
-    A dense expert either has no scale in the source or has scales that cannot be represented
-    by the packed format. Both leave the whole projection dense. Other projections of the same
-    experts are independent.
+             slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike) -> dict[str, PackedWeight | str]:
+    """A routed projection packs all its members together. Include ordinary
+    matrices and aliases beside the quantized names, since either can make
+    a partial stack ineligible. A layer's other projections are independent.
     """
-    weights = {name: codec.as_packed(source, name) for name in codec.names(source)}
-    stacks: dict[tuple[str, str, str], list[str]] = {}
-    for name in source:
-        if ".experts." not in name:
-            continue
-        # A wrapper may spell two experts of the same stack differently.
-        # Use the same component and local name as its alias check.
-        component, local = ("", name) if route is None else route(name)
-        if match := _EXPERT_STACK.fullmatch(local):
-            stacks.setdefault((component, match[1], match[2]), []).append(name)
+    names = codec.names(source)
+    weights = {name: codec.as_packed(source, name) for name in names}
+    stacks: dict[tuple[str, ...], list[str]] = {}
+    for name in codec.tensor_names(source, names=names):
+        slot = None if slots is None else slots(name)
+        if slot is not None:
+            stacks.setdefault(slot[0], []).append(name)
+        elif isinstance(packed := weights.get(name), PackedWeight) and packed.requires_stack:
+            weights[name] = "its layer multiplies a decoded matrix outside a routed expert bank"
     for members in stacks.values():
         if any(name not in weights or isinstance(weights[name], str) for name in members):
             for name in members:
                 if isinstance(weights.get(name), PackedWeight):
                     weights[name] = "another expert in its stack is dense"
+    if np.dtype(dtype) != np.dtype(jnp.bfloat16) and any(isinstance(x, PackedWeight)
+                                                         for x in weights.values()):
+        raise ValueError(f"a packed load's products read their rows in bfloat16, and this load computes in "
+                         f"{np.dtype(dtype)}: load it at dtype='bfloat16', or without packed_weights")
     return weights
 
 
 def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuantization, *,
-                  route: RoutedName | None = None
-                  ) -> tuple[dict[str, unread.Stored], dict[str, PackedBank], dict[str, unread.Compared]]:
+                 slots: hf_decoders.ExpertSlots | None, dtype: DTypeLike = jnp.bfloat16
+                 ) -> tuple[dict[str, unread.Stored], dict[str, PackedBank], dict[str, unread.Compared]]:
     """`tensors` with each weight a load serves packed (`Pretrained.load`'s `packed_weights`) taken out of the
     source's decoding, and those weights by their source names as packed banks built on the host, exactly the
     values the source's codes state, each as its format reads it (`SourceQuantization.as_packed`): a 4-bit
@@ -180,7 +173,7 @@ def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuant
     (`quantized_weights.source_aliases`): its stored tensors and decoded rows (`unread.Sliced`, never decoded
     whole), or of a load reading no values its unread leaf."""
     source, tensors, banks, compared = tensors, dict(tensors), {}, {}
-    for name, packed in _packing(source, quantization, route).items():
+    for name, packed in _packing(source, quantization, slots, dtype).items():
         if isinstance(packed, str):
             _log.warning("packed_weights: %s stays dense: %s", name, packed)
             continue
