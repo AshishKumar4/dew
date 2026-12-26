@@ -541,12 +541,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
 
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | None, bool]:
-    """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
-    standalone trace share the same IR key even when their enclosing programs differ."""
+    """Key and require the same live inventory across all branches. XLA can erase zero-trip loops."""
     from dew.nn.kernels import verdict_store
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.lowered import reached_calls
 
-    calls = kernel_calls(lowered, unrun=True)
+    calls = reached_calls(lowered)
     key = _lowered_verdict_key(calls)
     if key is not None and (verdict := verdict_store.stored_verdict(verdict_target(device), key)) is not None:
         return verdict, key, True
@@ -638,14 +637,8 @@ def _launch_binaries(lowered: jax.stages.Lowered, triton: set[str]) -> dict[str,
     for binary in decoded_entries(emitted, decoded=False, spills=True):
         if binary.kind == "triton" and binary.traced in triton:
             _add_entry(entries, binary)
-    if absent := triton - {binary.traced for _, binary in entries.values()}:
-        from dew.nn.kernels.lowered import reached_calls
-
-        # XLA can erase a zero-trip loop. Require every reachable branch, including the
-        # cheaper alternative the work estimator does not count.
-        required = {call.name for call in reached_calls(lowered) if call.kind == "triton"}
-        if missing := absent & required:
-            raise Uninspected(f"no executable binary for {sorted(missing)}")
+    if missing := triton - {binary.traced for _, binary in entries.values()}:
+        raise Uninspected(f"no executable binary for {sorted(missing)}")
     return entries
 
 
