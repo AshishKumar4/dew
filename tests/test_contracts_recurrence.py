@@ -286,7 +286,7 @@ def test_a_split_convs_bias_holds_its_orders(taken):
 
     valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
     mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8))
-    taps, bias = normal_draw(2170, (8, 4), (8,))
+    taps, bias = normal_draw(2170, (8, 1, 4), (8,))
     mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
 
     def split(mixed, bias):
@@ -389,7 +389,7 @@ def test_the_short_conv_holds_every_order():
     at inputs and taps whose products near float32's ends. Two rows, which a mesh's data axis splits as the
     layer launches the kernels per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
+        x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 1, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)
         direction = tuple(along * (scale if at != 1 else 1.0) for at, along in enumerate(drawn))
@@ -410,10 +410,10 @@ def _short_conv_kernel(x, taps, bias):
 
 def _short_conv_plain(x, taps, bias):
     """The causal depthwise conv as its definition sums it, with its bias and silu (`_short_conv_kernel`'s
-    plain arm and truth)."""
-    width = taps.shape[1]
+    plain arm and truth), its taps `[D, 1, K]` as their module stores them."""
+    width = taps.shape[-1]
     padded = jnp.pad(x, ((0, 0), (width - 1, 0), (0, 0)))
-    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, tap] for tap in range(width)) + bias
+    summed = sum(padded[:, tap:tap + x.shape[1]] * taps[:, 0, tap] for tap in range(width)) + bias
     return jax.nn.silu(summed)
 
 
@@ -441,8 +441,7 @@ sized 256 on the mesh."""
 
 @pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_wkv4_scan_holds_its_orders(taken):
-    """RWKV4's WKV from a given carry on its portable scan (`rwkv4.wkv4`, its spans joined associatively),
-    against its recurrence a token at a time (`rwkv4.recurrent_wkv4`)."""
+    """RWKV4's normalized walk from a given carry, held to its associative scan and its token oracle."""
     def draw(seed, scale):
         decay, bonus, key, value, numerator, beta, top = normal_draw(
             1455 + 4096 * seed, (128,), (128,), (2, 9, 128), (2, 9, 128), (2, 128), (2, 128), (2, 128))
@@ -452,9 +451,10 @@ def test_the_wkv4_scan_holds_its_orders(taken):
         direction = (*drawn[:3], drawn[3] * scale, drawn[4])
         return primals, direction, normal_draw(1457 + 4096 * seed, (2, 12, 128))[0]
 
-    scanned, plain = (_joined_carry(fn) for fn in (rwkv4.wkv4, rwkv4.recurrent_wkv4))
-    assert_drawn_contract(scanned, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=plain,
-                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
+    kernel, truth = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice, "rime")
+    assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=truth,
+                          plain_fn=_joined_carry(rwkv4.scanned),
+                          taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 
 
@@ -471,7 +471,7 @@ def _joined_carry(scan_fn):
 
 @functools.cache
 def _channel_arms(scan_fn, choice, named: str):
-    """A channel walk on its `named` kernel (Rime's diagonal walk, planned for an sm90 and lowered to its
+    """A channel walk on its `named` kernel (Rime's walks, planned for an sm90 and lowered to each
     composites' meaning off a GPU) and its token oracle (`walk_matrix.TRUTHS`), each output beside its final
     carry (`_joined_carry`)."""
     from walk_matrix import TRUTHS

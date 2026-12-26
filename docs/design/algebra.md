@@ -364,7 +364,7 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
 - **Generated modules:** each ships its gate sites and its stability suite (testing.md's fast and accurate
   forms); `generate --check` holds the checked-in output to the generator's.
 - **Report:** each derived region's rule sets that fired go in the one kernel report
-  (`dew.nn.kernels.templates.report`: `records.rewrites`; §6.8).
+  (`dew.nn.kernels.report`: `records.rewrites`; §6.8).
 
 ## 4. What it replaces, and what it leaves
 
@@ -727,7 +727,7 @@ actual capacity still governs which compiler and training plans fit; it is not c
   `(2 - 2^-10) 2^127` beneath float32's `(2 - 2^-23) 2^127` for all their exponents' width. Consumers
   include Triton ports (`error.triton_dot_precision`), Mosaic TPU fp32 products
   (`error.mosaic_tpu_fp32_precision`), and the GEMM template's fp32 split count
-  (`templates.product.bf16_part_count`). An XLA recurrence state dot still states `Precision.HIGHEST`:
+  (`product.bf16_part_count`). An XLA recurrence state dot still states `Precision.HIGHEST`:
   XLA routes by shape and its CPU elemental emitter took no named algorithm at a `[1, 1]` dot
   (F64 and BF16x6 alike).
 - Extraction is Rime's greedy DAG extractor, each shared node priced once; its exact counterpart is the oracle (exact as a mixed integer program is: solved to a

@@ -7,7 +7,7 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
-from model_support import float64_twin
+from model_support import float64_twin, under_kernels
 from reference_error import assert_as_exact, dew_path, widened
 
 from dew.layout import Forks, coordinates
@@ -39,11 +39,12 @@ its draws' log ratios spread 0.71 (check 1 asks for larger inputs there, not mor
 
 
 def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: str, *, gradient_seeds: int,
-                             rows: int = FORKED_ROWS) -> None:
+                             rows: int = FORKED_ROWS, **kernels: str) -> None:
     """`module` over `rows` rows `LAYOUTS[layout]` lays out gives each document's tokens, and the gradients
     of a drawn cotangent on them with respect to the row and the parameters, what its own row of its chain of
     ancestors and itself gives (check 1, its outputs at `FORKED_SEEDS` and its gradients at the user's own
-    `gradient_seeds` for the layout); padding comes back zero."""
+    `gradient_seeds` for the layout); padding comes back zero. Only the forked arm runs the named
+    kernels. The independent rows and their float64 twin choose their own arithmetic."""
     placed, enters, padding = LAYOUTS[layout]
     documents = np.concatenate([*(np.full(length, number, np.int32) for number, length in placed),
                                 np.zeros(padding, np.int32)])
@@ -62,6 +63,7 @@ def assert_forks_as_own_rows(module, variables, width: int, layout: str, label: 
         hidden = rng.normal(size=(rows, len(documents), width))
         return (jnp.asarray(hidden, jnp.float32), jnp.asarray(rng.normal(size=hidden.shape), jnp.float32))
 
+    @under_kernels(**kernels)
     def forked(params, hidden):
         return module.apply({**variables, "params": params}, hidden, call)
 

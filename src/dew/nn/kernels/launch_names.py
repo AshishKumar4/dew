@@ -15,10 +15,9 @@ from typing import TYPE_CHECKING, overload
 
 from dew import _cache, _records
 from dew._code import op_provenance
-from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.templates import kept_lowerings, kernel_names
-from dew.nn.kernels.templates.kernel_names import kernel_of, launch_name
-from dew.nn.kernels.templates.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
+from dew.nn.kernels import generation, kept_lowerings, kernel_names, verdict_store
+from dew.nn.kernels.kernel_names import kernel_of, launch_name
+from dew.nn.kernels.refusals import _GUARD, _LAUNCHES, _TRACING, Launch, _digest, _identity
 
 if TYPE_CHECKING:
     import tokamax

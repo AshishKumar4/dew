@@ -46,7 +46,7 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
 @INTERPRETS
 @pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16])
 def test_a_paired_widening_finishes_both_accumulators_before_the_consumer(dtype):
-    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.kernels.hooks import Hook, Side
 
     def project(x, w, v, bias):
         hook = Hook(lambda a, b, c: a - 2 * b + c, (Side(bias, ("columns",)),))

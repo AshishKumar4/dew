@@ -16,7 +16,7 @@ import numpy as np
 import scipy.linalg
 
 from dew.nn.fake_quant import E4M3_MAX
-from dew.nn.kernels.templates.product import MXFP8
+from dew.nn.kernels.product import MXFP8
 from dew.nn.precision import correctly_rounded_divide, exact_float32, float32_einsum
 
 KVDtype = Literal["int8", "float8_e4m3fn", "mxfp8"]

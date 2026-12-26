@@ -84,8 +84,7 @@ def test_a_kept_step_is_found_by_a_start_with_other_refusals_and_memory_and_no_o
     from jax.sharding import Mesh
 
     from dew import _facts
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import refusals
+    from dew.nn.kernels import generation, refusals
     from dew.training import kept_steps
 
     mesh, name = Mesh(np.array(jax.devices()[:1]), ("data",)), f"kept-{hash(tmp_path)}"

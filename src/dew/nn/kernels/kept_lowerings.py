@@ -352,7 +352,7 @@ class PallasLowerings:
         (`identity`, by its name), none where that launch named kernels of other inputs alike; a kernel no
         launch named (a free-standing `pallas_call`, a row map traced outside any launch), its own body's
         (`body_identity`)."""
-        from dew.nn.kernels.templates import kernel_names, refusals
+        from dew.nn.kernels import kernel_names, refusals
 
         caller = CALLER.get()
         name = caller or request.name

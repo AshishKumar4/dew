@@ -24,10 +24,11 @@ from jax.experimental import pallas as pl
 from dew.layout import document_firsts
 from dew.mesh import logical_spec, mesh_axes
 from dew.nn.aligned import aligned_sum
+from dew.nn.documents import searched_rows
 from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.tables import Column, column, packed, unpacked
 from dew.nn.precision import compensated_add, computed_einsum
-from dew.nn.sharding import placed_like, rows_like
+from dew.nn.sharding import rows_like
 
 
 @dataclasses.dataclass(frozen=True)
@@ -279,6 +280,14 @@ def scatter_rows(base: jax.Array, at: jax.Array, values: jax.Array) -> jax.Array
     return body(base, at, entries)
 
 
+def _chunk_documents(ends: jax.Array, index: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The first end past each chunk identifies its document, skipping any empty ones.
+    Padding has no such end, so give it the last index for gathers and mark it unused."""
+    document = searched_rows(ends, index, "right")
+    count = ends.shape[1]
+    return jnp.minimum(document, count - 1), document < count
+
+
 def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> Sequences:
     """The spans of `cu_seqlens` (`[N + 1]` int32 over the `batch * length` tokens, each row's
     boundaries among them), or of the rows themselves where None. A traced `cu_seqlens` takes the most
@@ -305,9 +314,12 @@ def sequences(batch: int, length: int, cu_seqlens=None, *, chunk: int = 64) -> S
     entered = xp.where(takes, passing + memory, zeros)
     left = xp.where(gives, passing + memory, zeros)
     index = xp.arange(count, dtype=np.int32)
-    owner = xp.clip(xp.searchsorted(offsets, index, side="right") - 1, 0, lengths.shape[0] - 1)
+    if documents:
+        owners, live = _chunk_documents(jnp.asarray(offsets)[None, 1:], jnp.asarray(index))
+        owner, real = owners[0], live[0]
+    else:
+        owner, real = np.repeat(np.arange(batch, dtype=np.int32), sizes), True
     within = index - offsets[owner]
-    real = index < offsets[-1]
     start = first[owner] + within * chunk
     taken = xp.where(real, xp.minimum(chunk, first[owner] + lengths[owner] - start), 0)
     entering = xp.where(within > 0, base[owner] + within, entered[owner])
@@ -608,17 +620,6 @@ def first_tokens(firsts, length: int) -> jax.Array:
                         jnp.ones_like(firsts, bool))
 
 
-def place_tokens(x, slots, length):
-    """Place each row's tokens at its distinct slots. Unused slots hold zero."""
-    base = placed_like(jnp.zeros((x.shape[0], length, *x.shape[2:]), x.dtype), x)
-    return jax.vmap(lambda row, at, values: row.at[at].set(values))(base, slots, x)
-
-
-def take_tokens(x, slots):
-    """Read each row at its original tokens, dropping slots added between documents."""
-    return jax.vmap(lambda row, at: row[at])(x, slots)
-
-
 @dataclasses.dataclass(frozen=True)
 class AlignedDocuments:
     """A forked call's documents laid from chunks' edges (`Forked`; the turned recurrence's adjoint's walk,
@@ -628,16 +629,16 @@ class AlignedDocuments:
     chunk's edge and leaves its final at its last chunk's. At most `chunk - 1` slots a document, against a
     row of the call's length were each document laid out apart."""
 
-    slots: jax.Array
-    """Each token's slot on the aligned grid `[B, S]`."""
+    start: jax.Array
+    """Each chunk's first token on the original row, zero for unused chunks."""
+    taken: jax.Array
+    """How many consecutive tokens the chunk reads, zero for unused chunks."""
     loads: jax.Array
     """The table slot each aligned chunk takes up `[B, chunks]` (`recurrence_chunk.Chunk.loads`: one-based,
     zero a zero memory), -1 for none: the chunk continues the memory before it."""
     stores: jax.Array
     """The stored slot each aligned chunk leaves its memory in `[B, chunks]`
     (`recurrence_chunk.Chunk.stores`), zero for none."""
-    length: int
-    """The aligned grid's slots, the chunks' a row."""
     document: jax.Array
     """Each aligned chunk's document index `[B, chunks]`, clipped to the last past a row's live chunks."""
     alive: jax.Array
@@ -647,50 +648,34 @@ class AlignedDocuments:
     final: jax.Array
     """Whether each aligned chunk is the row's last live document's last chunk `[B, chunks]`."""
     within: jax.Array
-    """Each aligned slot's offset within its document `[B, length]` (zero on padding slots)."""
+    """Each chunk's first token's offset within its document, zero on padding chunks."""
 
     @classmethod
     def of(cls, forked: Forked, length: int, chunk: int) -> "AlignedDocuments":
         """`forked`'s documents (`Forked.firsts`, `S` past a row's last) of a call of `length` tokens on
         `chunk`."""
         firsts = jnp.asarray(forked.firsts, jnp.int32)
-        rows, documents = firsts.shape
         ends = jnp.concatenate([firsts[:, 1:], jnp.full_like(firsts[:, :1], length)], axis=1)
         sizes = jnp.clip(jnp.minimum(ends, length) - jnp.minimum(firsts, length), 0)
-        held = sizes > 0
         # Each document's aligned first slot: the chunks every document before it fills, whole.
         chunks = -(-sizes // chunk)
         chunk_ends = jnp.cumsum(chunks, axis=1)
         chunk_starts = chunk_ends - chunks
-        opened = chunk_starts * chunk
-        total = -(-length // chunk) + documents
-        positions = jnp.arange(length, dtype=jnp.int32)
-        # Each slot's document: the last whose first slot is at or before it, its row's firsts sorted.
-        found = jax.vmap(lambda row: jnp.searchsorted(row, positions, side="right"))(firsts)
-        tok_doc = jnp.clip(found - 1, 0, documents - 1)
-        tok_within = positions[None, :] - jnp.take_along_axis(firsts, tok_doc, axis=1)
-        aligned = (jnp.take_along_axis(opened, tok_doc, axis=1) + tok_within).astype(jnp.int32)
-        first = jnp.where(held, chunk_starts, total)
-        last_at = jnp.where(held, chunk_ends - 1, total)
-        loads = scatter_rows(rows_like(jnp.full((rows, total), -1, jnp.int32), firsts), first, forked.loads)
-        stores = scatter_rows(rows_like(jnp.zeros((rows, total), jnp.int32), firsts), last_at, forked.stores)
+        total = -(-length // chunk) + firsts.shape[1]
         chunk_idx = jnp.arange(total, dtype=jnp.int32)
-        chunk_doc = jax.vmap(lambda row: jnp.searchsorted(row, chunk_idx, side="right"))(chunk_ends)
-        alive = chunk_doc < documents
-        chunk_doc = jnp.minimum(chunk_doc, documents - 1)
-        last = scatter_rows(rows_like(jnp.zeros((rows, total), jnp.bool_), firsts), last_at,
-                            jnp.ones_like(last_at, jnp.bool_))
-        final = last & (chunk_doc == tok_doc[:, -1:])
-        within = scatter_rows(rows_like(jnp.zeros((rows, total * chunk), jnp.int32), firsts), aligned,
-                              tok_within)
-        return cls(aligned, loads, stores, total * chunk, chunk_doc, alive, last, final, within)
+        chunk_doc, alive = _chunk_documents(chunk_ends, chunk_idx)
 
-    def laid(self, *operands):
-        """The operands `[B, S, ...]` on the aligned grid `[B, length, ...]`, zero between documents."""
-        return tuple(place_tokens(x, self.slots, self.length) for x in operands)
+        def belonging(values):
+            return jnp.take_along_axis(values, chunk_doc, axis=1)
 
-    def unlaid(self, out):
-        return take_tokens(out, self.slots)
+        within = jnp.where(alive, (chunk_idx - belonging(chunk_starts)) * chunk, 0)
+        start = jnp.where(alive, belonging(firsts) + within, 0)
+        taken = jnp.where(alive, jnp.minimum(belonging(sizes) - within, chunk), 0)
+        last = alive & (chunk_idx + 1 == belonging(chunk_ends))
+        final = chunk_idx + 1 == chunk_ends[:, -1:]
+        loads = jnp.where(alive & (within == 0), belonging(forked.loads), -1)
+        stores = jnp.where(last, belonging(forked.stores), 0)
+        return cls(start, taken, loads, stores, chunk_doc, alive, last, final, within)
 
 
 Cumulation = Literal["fp32", "float64", "compensated", "reverse"]

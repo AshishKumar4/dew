@@ -120,6 +120,14 @@ def preactivation(window, taps, bias):
     return total if bias is None else total + bias
 
 
+def tap_rows(taps: jax.Array) -> jax.Array:
+    """A conv's taps as its module stores them, `[C, 1, K]` (`linear.DepthwiseConv1d`, the checkpoint's
+    layout), as each channel's row of `K`, `[C, K]`: the view the conv's arithmetic and launches read, taken
+    inside the conv's own rule (`conv`), so a scanned layer's backward holds the stored taps, never a copy of
+    them (row 19956)."""
+    return taps[:, 0]
+
+
 def spread_taps(taps: jax.Array, leading: tuple[int, ...]) -> list[jax.Array]:
     """A conv's taps `[C, K]`, each tap's weights `[C]` spread over the rows and tokens of `leading` `[B, S]`
     through Dew's one broadcast (`precision.broadcast_summed`), oldest first, as `preactivation` reads them,
@@ -167,10 +175,12 @@ def _backward(x, taps, bias, valid, documents, cotangents, parts, activation: bo
 
 
 def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float, dtype):
-    """`linear.causal_conv1d` on Rime's kernels: `valid` and `documents` `[B, T]` int32 or None."""
+    """`linear.causal_conv1d` on Rime's kernels: its taps `[C, 1, K]` as their module stores them, read as
+    rows inside the rule (`tap_rows`) so its backward holds the stored taps; `valid` and `documents` `[B, T]`
+    int32 or None."""
 
     def value(x, taps, bias, valid, documents):
-        return _forward(x, taps, bias, valid, documents, parts, activation, eps, dtype)
+        return _forward(x, tap_rows(taps), bias, valid, documents, parts, activation, eps, dtype)
 
     def forward(*operands):
         return value(*operands), ()
@@ -180,8 +190,9 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
         # never are), every one formed in one launch.
         del saved
         x, taps, bias, valid, documents = operands
-        formed = jax.tree.leaves(
-            _backward(x, taps, bias, valid, documents, cotangents, parts, activation, eps, dtype))
+        dx, d_rows, d_bias = _backward(x, tap_rows(taps), bias, valid, documents, cotangents, parts,
+                                       activation, eps, dtype)
+        formed = jax.tree.leaves((dx, d_rows.reshape(taps.shape), d_bias))
         return tuple(formed[index] for index in live)
 
     def portable(x, taps, bias, valid, documents):
@@ -238,14 +249,14 @@ def xla_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, seg
                parts: Sequence[tuple[int, int | None]] | None = None, dtype=None,
                eps: float = L2NORM_EPS) -> jax.Array | tuple[jax.Array, ...]:
     """`causal_conv1d`'s arithmetic in XLA: a CPU's and a TPU's, and the oracle of the GPU's kernels, a
-    normalised piece's heads at `eps`."""
+    normalised piece's heads at `eps`, its taps `kernel` `[D, 1, K]` as their module stores them."""
     def run(x_in, valid_in, segments_in):
         out_dtype = x_in.dtype if dtype is None else jnp.dtype(dtype)
-        _, taps_width = kernel.shape
+        taps_width = kernel.shape[-1]
         length = x_in.shape[1]
         wide = jnp.promote_types(at_least_fp32(x_in.dtype), out_dtype)
         padded = jnp.pad(x_in, ((0, 0), (taps_width - 1, 0), (0, 0))).astype(wide)
-        taps = kernel.astype(wide)
+        taps = tap_rows(kernel).astype(wide)
 
         def read(tap):
             """The tokens `taps_width - 1 - tap` before each, those of its own document."""

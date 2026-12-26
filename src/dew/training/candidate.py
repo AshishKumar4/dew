@@ -15,8 +15,8 @@ import jax.extend.core as jcore
 from dew._records import JSON
 from dew.batch import Batch
 from dew.distributed.placement import Placement, placed_bytes
+from dew.nn.kernels import compiling, refusals
 from dew.nn.kernels.options import program_key
-from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.protocols import GATHERED_COPY
 from dew.state import Accumulation, TrainState, kept_window
 from dew.telemetry.compiles import Costs, called_name, owning

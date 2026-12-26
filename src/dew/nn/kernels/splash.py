@@ -60,9 +60,8 @@ from jax.experimental.pallas.ops.tpu.splash_attention import (
 
 from dew.nn.attention_kernels import SPLASH_BLOCK, SPLASH_LANES
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed
-from dew.nn.kernels import generation, launches, tuning
+from dew.nn.kernels import generation, launches, product, tuning
 from dew.nn.kernels.options import program
-from dew.nn.kernels.templates import product
 from dew.nn.precision import compensated_sum, configured_precision, fp32_sum, products_dtype
 
 # Dew: a hidden key's logit -inf, not upstream's finite -0.7 * float32's largest, which outweighed a row's

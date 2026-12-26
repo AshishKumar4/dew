@@ -313,8 +313,7 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
-    from dew.nn.kernels import gemm, options
-    from dew.nn.kernels.templates import compiling
+    from dew.nn.kernels import compiling, gemm, options
     from dew.telemetry import hlo
 
     mesh = Mesh(np.array(generation.compile_only_gpus("sm103", 1)), ("data",))

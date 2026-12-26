@@ -337,7 +337,8 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
     "nvfp4_quantize": frozenset({"pallas"}), "routed_sum": frozenset({"pallas"}),
     "router": frozenset({"fused"}), "selective_scan": frozenset({"mosaic_gpu"}),
     "short_conv": frozenset({"mosaic_gpu"}), "sinkhorn": frozenset({"pallas"}),
-    "ssd": frozenset({"mosaic_gpu"}), "swiglu": frozenset({"pallas"}), "syrk": None, "wkv4": None,
+    "ssd": frozenset({"mosaic_gpu"}), "swiglu": frozenset({"pallas"}), "syrk": None,
+    "wkv4": frozenset({"mosaic_gpu"}),
     "attention": frozenset({"template", "inference"}), "attention_mainloop": None,
     "decode": frozenset({"template"}), "merge": None, "paged_decode": frozenset({"template", "triton"}),
     "prologue_pullback": frozenset({"pallas"}), "rms_norm": frozenset({"pallas"}),
@@ -346,10 +347,10 @@ RETIRED_KERNELS: Mapping[str, frozenset[str] | None] = {
 """The kernels Dew retired since records were saved pinning them, by choice: a choice retired whole (None):
 `generated`, which ran the algebra's checked twins of a template's written math where a call's exact case was
 declared (rows 3272, 6109: on measurement the twins run in no program), `syrk`, the Mosaic symmetric product's
-(row 19961), and `wkv4`, RWKV4's, whose one kernel is its portable scan since the recurrence template went;
+(row 19961),
 and a choice's kernels it no longer offers: the Mosaic router and the Pallas Sinkhorn and SwiGLU, whose calls
 Rime's launches take since the rows switch where they plan them, the Pallas gated read, memory blend and
-routed sum, Rime's since the second rows switch, the Mosaic short conv, diagonal walk and selective scan,
+routed sum, Rime's since the second rows switch, the Mosaic short conv, diagonal, WKV4 and selective scans,
 Rime's since the recurrence switch, the recurrence template's chunked rule, rated scan and decode step, whose
 calls Rime's launches and the portable math take since the template went, the grouped and scaled products'
 CUTLASS, Mosaic and routed-vector launches and the LM loss's Mosaic fused loss, whose calls Rime's GEMMs and

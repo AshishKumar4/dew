@@ -12,7 +12,7 @@ def main() -> None:
     rank, coordinator, output = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
     jax.distributed.initialize(coordinator_address=coordinator, num_processes=2, process_id=rank,
                                initialization_timeout=60)
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels import report
 
     device = report._certifying_device()
     output.write_text(json.dumps({"process": jax.process_index(), "devices": jax.device_count(),

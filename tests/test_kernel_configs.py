@@ -21,8 +21,7 @@ from generation_support import COMPILES_FOR_TPU, generations
 from kernel_compile import TPU_TOPOLOGIES, compile_kernels, failures, lowered_for
 
 from dew import _facts
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, targets
-from dew.nn.kernels.templates import compiling, report
+from dew.nn.kernels import chunked_launch, compiling, fla_gdn, fla_kda, generation, report, targets
 
 
 @pytest.mark.parametrize("module", [fla_gdn, fla_kda])
@@ -309,19 +308,41 @@ def test_splash_compiles_for_a_v5e_with_libtpu():
     (`dew.nn.kernels.splash.block_sizes`)."""
     from kernel_compile import compile_tpu_kernels
 
-    from dew.nn.attention import scaled_dot_product_attention
+    from dew.nn.attention import resolve_implementation, scaled_dot_product_attention
 
-    def call():
-        def step(query, key, value):
+    # A vector of valid keys fits. Query-dependent slots would expand either spelling to a
+    # 32 GiB mask on a 16 GiB device, so the softcapped call needs the blockwise walk.
+    length = 131072
+    query = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
+    valid = jax.ShapeDtypeStruct(query.shape[:2], bool)
+    mask = jax.ShapeDtypeStruct((2, 1, 1, length), bool)
+    slots = jax.ShapeDtypeStruct(query.shape[:2], jnp.int32)
+
+    def route(**visibility):
+        return resolve_implementation("auto", query, query, softcap=1.0, causal=True,
+                                      published=False, **visibility).kernel
+
+    gate = jax.ShapeDtypeStruct((2, 1, length, 1), bool)
+    runs = jax.ShapeDtypeStruct((2, length, 1, 2), jnp.int32)
+    with generation.assumed(generation.gpu_target("v5e").replace(memory=16 << 30)):
+        for given in ({"mask": mask}, {"key_valid": valid}, {"key_valid": valid, "mask": gate}):
+            assert route(**given) == "tpu"
+            assert route(query_slots=slots, **given) == "blockwise"
+            assert route(key_runs=runs, **given) == "blockwise"
+
+    def call(masked=False):
+        def step(query, key, value, valid=None):
             def loss(q, k, v):
-                return jnp.sum(scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True)
-                               .astype(jnp.float32))
+                return jnp.sum(scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True,
+                                                            key_valid=valid).astype(jnp.float32))
             return jax.grad(loss, argnums=(0, 1, 2))(query, key, value)
 
-        shape = jax.ShapeDtypeStruct((1, 2048, 4, 128), jnp.float32)
-        return step, (shape, shape, shape)
+        shape = jax.ShapeDtypeStruct((2 if masked else 1, 2048, 4, 128), jnp.float32)
+        keys = (jax.ShapeDtypeStruct(shape.shape[:2], bool),) if masked else ()
+        return step, (shape, shape, shape, *keys)
 
-    found = compile_tpu_kernels([support.KernelCase("splash fp32", call)], "v5e")
+    found = compile_tpu_kernels([support.KernelCase("splash fp32", call),
+                                 support.KernelCase("splash key validity", lambda: call(masked=True))], "v5e")
     assert not [record for record in found if "error" in record], found
 
 

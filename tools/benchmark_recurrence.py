@@ -257,11 +257,11 @@ def _grouped_conv(x, taps):
 
     from dew.nn.activations import silu
 
-    channels, width = taps.shape
+    channels, _, width = taps.shape
     convolved = jax.lax.conv_general_dilated(
-        x.astype(np.float32), taps.astype(np.float32).T[:, None, :], window_strides=(1,),
-        padding=((width - 1, 0),), dimension_numbers=('NWC', 'WIO', 'NWC'), feature_group_count=channels,
-        precision=jax.lax.Precision.HIGHEST, preferred_element_type=np.float32)
+        x.astype(np.float32), taps.astype(np.float32), window_strides=(1,),
+        padding=((width - 1, 0),), dimension_numbers=('NWC', 'OIW', 'NWC'), feature_group_count=channels,
+        preferred_element_type=np.float32)
     return silu(convolved).astype(x.dtype)
 
 
@@ -279,7 +279,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
     bf16 = jnp.bfloat16
     refusals = {}
     if shape.kind == 'conv':
-        x, taps = given['x'].astype(bf16), given['taps'].astype(bf16)
+        x, taps = given['x'].astype(bf16), given['taps'][:, None].astype(bf16)
         arms = {'hand': lambda x, taps: linear.causal_conv1d(x, taps),
                 'xla': lambda x, taps: short_conv.xla_conv1d(x, taps, activation=True),
                 'native': _grouped_conv}

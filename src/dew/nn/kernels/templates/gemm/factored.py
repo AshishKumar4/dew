@@ -13,8 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
 
-from dew.nn.kernels import generation
-from dew.nn.kernels.templates import axes as side_axes
+from dew.nn.kernels import axes as side_axes, generation
 from dew.nn.sharding import concrete_mesh, explicit_spec, placed_zeros, summed_to, unbroadcast, varying_like
 
 

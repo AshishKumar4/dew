@@ -1,7 +1,7 @@
 """The kernel calls a lowered program makes, read from its StableHLO: each custom call, each kernel launch it
 expands into (Pallas-Triton's and Mosaic GPU's, with the config each states), and how many times each runs
 per program call, every enclosing loop counted. The kernels layer's reader of its launches, read by the kernel
-reports (`templates.report`), the compile gates and the training lowering (`dew.training._lowering`)."""
+reports (`report`), the compile gates and the training lowering (`dew.training._lowering`)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import jax
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew.nn.kernels.templates import compiling, kernel_names
+from dew.nn.kernels import compiling, kernel_names
 from dew.telemetry.instrumentation import (
     BOUNDED,
     HARDWARE_FLOPS,
@@ -31,7 +31,7 @@ from dew.telemetry.instrumentation import (
 )
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
 Typed = tuple[tuple[int, ...], str]
 """An array as a kernel call reads or returns it: its shape and its element type."""
@@ -554,7 +554,7 @@ def compiled_alone(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
                     func.ReturnOp(clone.results)
         modules[name] = alone
 
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels import assembled
 
     def compile_one(name: str) -> Alone:
         built = compiler.get_compile_options(num_replicas=1, num_partitions=1, device_assignment=(device,),

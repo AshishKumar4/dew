@@ -24,7 +24,7 @@ from dew.nn.mixers import mamba
 from dew.nn.mixers.mamba2 import SSD, chunk_ssd
 
 
-def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> list:
+def _measured_routes(choice, generation_name: str | generation.GpuTarget, run, *shapes, mesh=None) -> list:
     """The routes `choice`'s selector reports for `run` over operands of `shapes` traced
     (`jax.eval_shape`) on an assumed `generation_name`, under the abstract `mesh` where given: whether a
     receipt-backed cell (`Op.declared`) overrode its kernels' order, its route's refusal 'measured'."""
@@ -75,6 +75,29 @@ def test_a_measured_delta_walk_tracks_its_device_and_yields_to_a_named_kernel(ke
     assert choices("sm90") == {("rime", False)}
     with generation.chosen(gated_delta_rule="rime"):
         assert choices("sm86") == {("rime", False)}
+
+
+def test_packed_gdn_on_an_h100_takes_the_measured_port_unless_pinned():
+    """The document bound sizes the port's grid. Only the measured training grid takes the port."""
+    tokens = S((2, 1024, 16, 128), BF)
+    operands = (tokens, tokens, tokens, S(tokens.shape[:-1], F32), S(tokens.shape[:-1], BF),
+                S(tokens.shape[:2], jnp.bool_))
+
+    def routes(bound, train=True):
+        def loss(q, k, v, g, beta, starts):
+            y, _ = recurrence_chunk.chunk_gated_delta_rule(q, k, v, g, beta, starts=starts,
+                                                           max_segments=bound)
+            return y.astype(F32).sum()
+
+        target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+        run = jax.grad(loss) if train else loss
+        return set(_measured_routes(Choice.GATED_DELTA_RULE, target, run, *operands))
+
+    # A trace selects the primal before asking for its training realization.
+    assert routes(7, train=False) == routes(None) == {("rime", False)}
+    assert routes(7) == {("rime", False), ("fla", True)}
+    with generation.chosen(gated_delta_rule="rime"):
+        assert routes(7) == {("rime", False)}
 
 
 def test_a_b200s_port_trains_a_gated_delta_net_whose_reverse_steps_past_its_tensor_memory():

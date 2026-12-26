@@ -18,7 +18,7 @@ count_compilation_cache()
 from dew._cache import enable_compilation_cache, default_compilation_cache_dir
 enable_compilation_cache(default_compilation_cache_dir())
 assert jax.config.jax_compilation_cache_max_size == -1
-from dew.nn.kernels.templates import compiling, refusals, report
+from dew.nn.kernels import compiling, refusals, report
 # Compiled at once through the real compile pool, so misses overlap across its threads.
 lowered = [jax.jit(lambda x, k=k: x * k + 7).lower(jax.ShapeDtypeStruct((), 'float32')) for k in range(1, 17)]
 with Costs() as cost:
@@ -106,7 +106,7 @@ from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
 from dew.nn.kernels import fla_gdn, generation
 from dew.nn.kernels.generation import compile_only_gpus
-from dew.nn.kernels.templates import compiling
+from dew.nn.kernels import compiling
 from dew.training.runtime import ready_process
 
 served = []
@@ -495,8 +495,7 @@ def test_parallel_lowering_and_certification_workers_isolate_and_guard_shared_ca
     import jax.numpy as jnp
 
     from dew import _cache, _code, _facts
-    from dew.nn.kernels import options
-    from dew.nn.kernels.templates import compiling, kept_lowerings, refusals
+    from dew.nn.kernels import compiling, kept_lowerings, options, refusals
 
     @_facts.traced_fact
     def _probe_fact(slot: int) -> int:

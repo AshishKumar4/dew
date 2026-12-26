@@ -2,6 +2,7 @@
 older pallas flash kernel behind it for the masks splash cannot carry (`tpu_attention`).
 """
 
+import dataclasses
 import functools
 import math
 
@@ -10,7 +11,14 @@ import jax.numpy as jnp
 import numpy as np
 
 from .attention_kernels import SPLASH_LANES
-from .attention_masks import KeyBits, repeat_kv_heads, structural_mask, visibility_mask, visibility_rows
+from .attention_masks import (
+    KeyBits,
+    repeat_kv_heads,
+    structural_mask,
+    valid_ids,
+    visibility_mask,
+    visibility_rows,
+)
 from .attention_parallel import four_dimensional, on_attention_shards
 from .documents import CrossDocuments, document_ids
 from .precision import at_precision
@@ -119,21 +127,82 @@ def compact_mask(mask):
     return mask[tuple(slice(1) if stride == 0 else slice(None) for stride in mask.strides)]
 
 
+def tpu_visibility(mask, key_valid, key_runs, *, filled, abstract=False):
+    """Factor a broadcast mask into span operands or an output gate before choosing the kernel."""
+    if mask is None:
+        return None, key_valid, key_runs, None
+    batch, heads, queries, keys = (1, 1, 1, 1, *np.shape(mask))[-4:]
+    if keys == 1 and not filled:
+        gate = None if abstract else jnp.swapaxes(four_dimensional(jnp.asarray(mask, bool)), 1, 2)
+        return None, key_valid, key_runs, gate
+    if heads != 1 or queries != 1:
+        return mask, key_valid, key_runs, None
+    if isinstance(key_runs, KeyBits) and key_runs.bounded:
+        # These columns were not part of the original clipping.
+        key_runs = dataclasses.replace(key_runs, bounded=False)
+    if abstract:
+        also = () if key_valid is None else np.shape(key_valid)
+        valid = jax.ShapeDtypeStruct(np.broadcast_shapes((batch, keys), also), bool)
+    else:
+        columns = four_dimensional(jnp.asarray(mask, bool))[:, 0, 0]
+        valid = columns if key_valid is None else jnp.logical_and(key_valid, columns)
+    return None, valid, key_runs, None
+
+
+def _query_gate(mask) -> bool:
+    return mask is not None and np.shape(mask)[-1:] == (1,)
+
+
+def splash_grid(heads: int, causal: bool, sliding_window: int | None, mask, segment_ids, *,
+                key_valid=None, key_value_seq_lengths=None, key_value_seq_starts=None, **visibility):
+    """Batch and head extents of a materialized device mask, or None for a structural descriptor.
+
+    Key validity and bounds are independent of each query. Only the remaining coordinates can
+    require a dense grid. Cross-document alignment depends on ranks *before* narrowing the keys.
+    """
+    mask = None if _query_gate(mask) else compact_mask(mask)
+    *batch, count, _, _ = (1, 1, 1, *(() if mask is None else np.shape(mask)))
+    aligned = isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None)
+    dynamic = any(isinstance(x, jax.Array | jax.ShapeDtypeStruct)
+                  for x in jax.tree.leaves((mask, visibility)))
+    if (not aligned and not dynamic and all(n == 1 for n in batch) and count in (1, heads)
+            and visibility_rows(**visibility) == 1
+            and visibility.get("block_groups") is None and visibility.get("image_groups") is None):
+        return None
+    rows = visibility_rows(segment_ids=segment_ids, key_valid=key_valid,
+                           key_value_seq_lengths=key_value_seq_lengths,
+                           key_value_seq_starts=key_value_seq_starts, **visibility)
+    return max(rows, math.prod(batch)), count
+
+
+def splash_inputs(batch, q_len, kv_len, heads, causal, sliding_window, mask, segment_ids, *,
+                  key_valid, key_value_seq_lengths, key_value_seq_starts, **visibility):
+    """Lower a structural mask and paired row IDs, or supply a per-query mask containing both."""
+    # Gates on whole queries are already applied by visible_rows and its transpose.
+    if _query_gate(mask):
+        mask = None
+    bounds = {"key_valid": key_valid, "key_value_seq_lengths": key_value_seq_lengths,
+              "key_value_seq_starts": key_value_seq_starts}
+    if splash_grid(heads, causal, sliding_window, mask, segment_ids, **bounds, **visibility) is not None:
+        return visibility_mask(q_len, kv_len, causal, sliding_window, mask, segment_ids,
+                               **bounds, **visibility), None
+    if any(x is not None for x in bounds.values()):
+        # The same bounds as the spans reader, evaluated once per key instead of once per pair.
+        columns = visibility_mask(1, kv_len, causal=False, sliding_window=None, **bounds)[:, 0, 0]
+        ids = (None, None) if segment_ids is None else document_ids(segment_ids)
+        queries, keys = valid_ids(*ids, jnp.broadcast_to(columns, (batch, kv_len)), batch, q_len)
+        segment_ids = CrossDocuments(jnp.broadcast_to(queries, (batch, q_len)), keys)
+    descriptor = splash_mask_descriptor(q_len, kv_len, heads, causal, sliding_window, mask, **visibility)
+    return descriptor, segment_ids
+
+
 def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
-                           sliding_window: int | None, mask, *, segment_ids=None, **visibility):
-    """Use a static block reader for shared host visibility. Device values stay operands."""
+                           sliding_window: int | None, mask, **visibility):
+    """A shared host descriptor whose tile geometry is independent of the row IDs."""
     from jax.experimental.pallas.ops.tpu import splash_attention as splash
 
     visibility = {name: bounds for name, bounds in visibility.items() if bounds is not None}
     mask = compact_mask(mask)
-    shape = () if mask is None else np.shape(mask)
-    *batch, count, rows, cols = (1, 1, 1, *shape)
-    # Each shard uses its own mask when the batch or the heads split different masks.
-    if ((isinstance(segment_ids, CrossDocuments) and (causal or sliding_window is not None))
-            or any(isinstance(x, jax.Array) for x in jax.tree.leaves((mask, visibility)))
-            or any(n != 1 for n in batch) or count not in (1, heads) or visibility_rows(**visibility) != 1
-            or visibility.get("block_groups") is not None or visibility.get("image_groups") is not None):
-        return visibility_mask(q_len, kv_len, causal, sliding_window, mask, segment_ids, **visibility)
     shape = (q_len, kv_len)
     if visibility:
         shared = _host_mask()(shape, causal, sliding_window, **visibility)
@@ -145,6 +214,7 @@ def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
         shared = splash.FullMask(shape)
     if mask is None:
         return splash.MultiHeadMask([shared] * heads)
+    *_, count, rows, cols = (1, 1, 1, *np.shape(mask))
     explicit = np.asarray(mask).reshape(count, rows, cols)
     layers = [shared & _host_mask()(shape, mask=layer) for layer in explicit]
     return splash.MultiHeadMask(layers * (heads // count))
@@ -156,8 +226,7 @@ def _host_mask():
     from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask
 
     class _HostMask(splash_attention_mask.Mask):
-        def __init__(self, shape, causal=False, window=None, *, mask=None, key_valid=None, key_runs=None,
-                     key_value_seq_lengths=None, key_value_seq_starts=None, places=None,
+        def __init__(self, shape, causal=False, window=None, *, mask=None, key_runs=None, places=None,
                      query_slots=None):
             self._shape, self.causal, self.window = shape, causal, window
             params = []
@@ -173,9 +242,6 @@ def _host_mask():
                 return np.broadcast_to(np.frombuffer(raw, unique.dtype).reshape(unique.shape), operand.shape)
 
             self.mask = snapshot(mask, bool)
-            self.valid = snapshot(key_valid, bool)
-            self.start = snapshot(key_value_seq_starts, np.int32)
-            self.end = snapshot(key_value_seq_lengths, np.int32)
             self.slots = snapshot(query_slots, np.int32)
             q, k = places if isinstance(places, tuple) else (places, places)
             self.queries, self.keys = snapshot(q), snapshot(k)
@@ -205,12 +271,6 @@ def _host_mask():
                     if self.causal:
                         keep &= key <= query
                 keep &= windowed(query, key, self.window, causal=self.causal)
-            if self.start is not None:
-                keep &= k >= self.start
-            if self.end is not None:
-                keep &= k < self.end
-            if self.valid is not None:
-                keep &= np.broadcast_to(self.valid, (1, cols))[0, k]
             if self.words is not None:
                 keep &= (self.words[0, k // 32, q] >> (k % 32) & 1) != 0
             if self.runs is not None:

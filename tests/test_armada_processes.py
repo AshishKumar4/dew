@@ -33,6 +33,32 @@ def test_a_tasks_reuse_is_found_before_any_of_its_files_changes_the_checkout(ci,
     assert "cached" not in rows["3.12:tests/test_b.py"]
 
 
+DEEP = """import resource
+def leaf(a=0, b=0, c=0, d=0, e=0, f=0, g=0, h=0, i=0, j=0, k=0, l=0, m=0, n=0, o=0, p=0):
+    pass
+def faults(depth):
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+    for _ in range(2000):
+        leaf()
+    made = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - before
+    return max(made, faults(depth - 1)) if depth else made
+def test_deep():
+    assert faults(200) < 1000
+"""
+"""A test that calls a function 2,000 times at each of 200 depths counting the pages first touched."""
+
+
+def test_a_tasks_calls_map_no_memory_however_deep_they_are_made(ci, tmp_path, monkeypatch):
+    """At no depth does a call map memory each time it is made, as CPython 3.12's do where a chunk of its
+    frames ends: a task's frames stand in one (lifetime.py's `run`)."""
+    monkeypatch.setattr(ci.run_keys, "record", lambda *args, **_kw: set())
+    written(tmp_path, {"test_deep.py": DEEP})
+    commit(tmp_path, "the commit")
+    interpreter(tmp_path, "3.12")
+    ci.task("3.12", ["tests/test_deep.py"], "", tmp_path / "verdict.json", 600.0)
+    assert [row["exitCode"] for row in json.loads((tmp_path / "verdict.json").read_text())["rows"]] == [0]
+
+
 def test_a_plain_task_runs_its_tests_past_its_recycle_bound_in_fresh_processes(ci, tmp_path, monkeypatch):
     """A task (`task`) runs its pytest under `PLAIN_RECYCLE_AT`, so a process holding
     more than it after a test ends and the tests left run in a fresh one, its row one and green (row 13063:

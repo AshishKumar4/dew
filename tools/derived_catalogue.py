@@ -34,8 +34,7 @@ from pathlib import Path
 from derived_weight import LIMIT_MIB, weight, within
 
 from dew import _files
-from dew.nn.kernels import targets
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import refusals, targets
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent

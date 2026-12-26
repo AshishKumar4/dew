@@ -287,6 +287,7 @@ class TracedWindow:
         self.end: float | None = None
         self.capture = None
         self.excluded = 0.0
+        self.whole_peak_allocated: int | None = None
 
     def times(self, step: int) -> bool:
         return self.warmup <= step < self.profile_from
@@ -304,6 +305,9 @@ class TracedWindow:
             self.start = now
         if step == self.profile_from and self.profiled:
             self.end = now
+            self.whole_peak_allocated = max(
+                (stats["peak_bytes_in_use"] for device in jax.local_devices()
+                 if (stats := device.memory_stats()) and "peak_bytes_in_use" in stats), default=None)
             self.capture = Profiler(self.trace_dir, reports=False).start()
 
     def close(self, pending) -> float:

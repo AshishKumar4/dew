@@ -79,6 +79,24 @@ def test_an_empty_selection_has_no_output_or_gradient(impl, limits):
         assert not np.any(np.asarray(array))
 
 
+@pytest.mark.parametrize(("queries", "keys"), [(128, 0), (0, 128)])
+def test_empty_splash_axes_have_no_output_or_gradient(queries, keys):
+    q = jnp.ones((1, queries, 4, 64))
+    k = jnp.ones((1, keys, 2, 64))
+    v = k[..., :32]
+
+    def bounded(q, k, v, lengths):
+        def attend(*args):
+            return scaled_dot_product_attention(*args, implementation="tpu", causal=True,
+                                                key_value_seq_lengths=lengths)
+        return with_gradients(attend)(q, k, v, jnp.ones((*q.shape[:-1], v.shape[-1])))
+
+    out, *grads = jax.jit(bounded)(q, k, v, jnp.asarray([keys], jnp.int32))
+    assert out.shape == (1, queries, 4, 32) and not np.any(out)
+    for grad, operand in zip(grads, (q, k, v), strict=True):
+        assert grad.shape == operand.shape and not np.any(grad)
+
+
 @pytest.mark.parametrize("case", ["mask", "padding"])
 def test_a_row_that_sees_no_key_reads_nothing(case):
     for implementation in ("reference", "xla", "tpu"):

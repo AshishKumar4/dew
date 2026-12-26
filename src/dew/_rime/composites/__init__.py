@@ -41,7 +41,6 @@ from .chunked import (
 )
 from .common import (
     COMPOSITE_VERSION,
-    DEFAULT_NORM_BWD_GROUPS,
     DEFAULT_SCAN_THREADS,
     SCAN_TILE_ELEMS,
     CompositeDeclined,
@@ -88,11 +87,18 @@ from .rows import (
     swiglu,
     top_k_mask,
 )
-from .walks import diagonal_scan, diagonal_scan_bwd, selective_scan, selective_scan_bwd
+from .walks import (
+    diagonal_scan,
+    diagonal_scan_bwd,
+    selective_scan,
+    selective_scan_bwd,
+    wkv4,
+    wkv4_bwd,
+    wkv4_meaning,
+)
 
 __all__ = [
     "COMPOSITE_VERSION",
-    "DEFAULT_NORM_BWD_GROUPS",
     "DEFAULT_SCAN_THREADS",
     "GATES",
     "SCAN_TILE_ELEMS",
@@ -164,4 +170,7 @@ __all__ = [
     "tgmm_parts",
     "top_k_mask",
     "verdict",
+    "wkv4",
+    "wkv4_bwd",
+    "wkv4_meaning",
 ]

@@ -56,7 +56,7 @@ from dew.nn.kernels.chunked_launch import (
     triton_call,
     write_rows,
 )
-from dew.nn.kernels.templates.product import Product, interpreted
+from dew.nn.kernels.product import Product, interpreted
 from dew.nn.residuals import Residual
 
 RCP_LN2 = 1 / math.log(2)

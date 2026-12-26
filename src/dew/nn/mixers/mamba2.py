@@ -68,10 +68,11 @@ from dew.nn.kernels import recurrence, recurrence_algebra
 from dew.nn.kernels.generation import cuda_at_least
 from dew.nn.kernels.recurrence import Hooks
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, compute_dtype, decode_tokens
+from dew.nn.kv_cache import Opened, compute_dtype, decode_tokens, is_staged
 from dew.nn.linear import (
     DepthwiseConv1d,
     Heads,
+    SteppedToken,
     decode_kernel,
     decode_step,
     fused_token,
@@ -431,6 +432,30 @@ class Mamba2(nn.Module):
                                weight=None, valid=valid, dtype=dtype, starts=starts, conv_bias=bias)
         return built
 
+    def _stepped_token(self, taps, bias, heads, dtype):
+        """Decode tokens on Rime's decode step between the layer's own conv and gated norm (`SteppedToken`,
+        the decode selector's 'rime'), `held_scan`'s `token` over a token's own step (its `sides`): its x, B
+        and C (the step's values, keys and queries, unscaled, B and C read by their groups) convolved with
+        their bias where the module has one, in `dtype` as the scan reads them, the step through softplus with
+        its bias and limit (a padded token's zero, writing nothing), its decay's rate `A` and skip `D` a
+        head's (`heads`, `__call__`'s). A staged call's tokens (a verify's, a fold's) step in one launch, as
+        the fused token's, not the chunked scan (row 19980)."""
+        dt_bias, rate, skip = heads
+        width, groups = self.num_heads * self.head_dim, self.n_groups * self.state_size
+
+        def built(dt, valid, starts):
+            step = jnp.clip(softplus(biased(dt, dt_bias)), *self.time_step_limit)
+            if valid is not None:
+                step = jnp.where(valid[:, :, None], step, 0.0)
+            return SteppedToken(SSD, taps, {'beta': step}, valid, starts,
+                                parts=((width, None), (groups, None), (groups, None)),
+                                heads=(self.num_heads, self.n_groups, self.n_groups),
+                                widths=(self.head_dim, self.state_size, self.state_size),
+                                dtype=jnp.dtype(dtype), several=is_staged(), kernel='rime',
+                                per_head={'rate': rate, 'skip': skip},
+                                conv_bias=bias, pieces=('value', 'key', 'query'), scaled=False, grouped=True)
+        return built
+
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL):
         decode = call.decode
@@ -476,14 +501,16 @@ class Mamba2(nn.Module):
         state = (self.num_heads, self.state_size, self.head_dim)
         token = None
         # An initialization runs the general path, where the layer makes its parameters. Rime's staged step
-        # takes the conv and the step in its launch (the fused token, its form as its launch would take it).
+        # takes the conv and the step in its launch (the fused token, its form as its launch would take it);
+        # else Rime's decode steps a staged call's tokens whole between the layer's own conv and norm.
         fed = decode_tokens(decode, length, forks=tokens.forks, admitted=admitted)
         if fed and not self.is_initializing():
             form = self._fused_token(taps, bias, compute)(dt, None, None).form(compute, wide)
             held = jax.ShapeDtypeStruct((batch if admitted is None else admitted.rows, *state), wide)
-            if decode_kernel(held, groups=self.n_groups, fused=form, normed=False, tokens=fed,
-                             hooks=SSD) == 'fused':
-                token = self._fused_token(taps, bias, compute)
+            kernel = decode_kernel(held, groups=self.n_groups, fused=form, normed=False, tokens=fed,
+                                   hooks=SSD)
+            token = (self._fused_token(taps, bias, compute) if kernel == 'fused'
+                     else self._stepped_token(taps, bias, heads, compute) if kernel == 'rime' else None)
 
         # The gated norm in the scan where it takes the whole sequence (`_in_scan`: a prefill or a training
         # step of more than a token, which the chunked scan's output launch takes, no forks, no decode or

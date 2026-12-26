@@ -454,6 +454,8 @@ WHOLE = {"lamb": lambda: optax.lamb(1e-3), "adafactor": lambda: optax.adafactor(
          "sgd-split-groups-built": lambda: split_sgd().build(8),
          # The same config handed unbuilt, which the trainer builds (train 1519's P-F5: trusted).
          "sgd-split-groups-config": split_sgd,
+         # The two masks also split Adam's moment trees by layer.
+         "adam-split-groups-config": lambda: dataclasses.replace(split_sgd(), optimizer=AdamW()),
          # A user's own spec returning optax.lamb, which states no layer-wise rule (train 1504's F2: trusted,
          # one trust ratio across a stack's layers), and one subclassing AdamW to return it (its review:
          # trusted by the rule AdamW states).
