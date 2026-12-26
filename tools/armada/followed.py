@@ -966,9 +966,11 @@ def follow() -> None:
 
 
 def gpu_memory(backend: str = "gpu") -> tuple[int, int] | str:
-    """The pool this process held on `backend`'s devices and the most memory it used, read as its last atexit
-    before jax's backend closes; or why it cannot say: the backend never opened, as jax said, or no device
-    states the most it used (a backend whose allocator keeps no peak), never a peak of 0 it did not read."""
+    """The pool this process held on one of `backend`'s devices and the memory it used there, each the
+    most any held, as a lane's share is a fraction of each GPU (`measures.gpu_needs`), read as its last
+    atexit before jax's backend closes; or why it cannot say: the backend never opened, as jax said, or no
+    device states the most it used (a backend whose allocator keeps no peak), never a peak of 0 it did not
+    read."""
     import jax
 
     try:
@@ -979,7 +981,7 @@ def gpu_memory(backend: str = "gpu") -> tuple[int, int] | str:
     peaks = [stat["peak_bytes_in_use"] for stat in stats if "peak_bytes_in_use" in stat]
     if not peaks:
         return f"no {backend} device states the most memory it used (peak_bytes_in_use)"
-    return sum(stat.get("peak_pool_bytes", stat.get("bytes_limit", 0)) for stat in stats), max(peaks)
+    return max(stat.get("peak_pool_bytes", stat.get("bytes_limit", 0)) for stat in stats), max(peaks)
 
 
 def logged(path: Path) -> dict:
