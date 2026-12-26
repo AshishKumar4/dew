@@ -124,6 +124,7 @@ def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
     """Use a static block reader for shared host visibility. Device values stay operands."""
     from jax.experimental.pallas.ops.tpu import splash_attention as splash
 
+    visibility = {name: item for name, item in visibility.items() if item is not None}
     mask = compact_mask(mask)
     shape = () if mask is None else np.shape(mask)
     *batch, count, rows, cols = (1, 1, 1, *shape)
@@ -134,16 +135,18 @@ def splash_mask_descriptor(q_len: int, kv_len: int, heads: int, causal: bool,
             or visibility.get("block_groups") is not None or visibility.get("image_groups") is not None):
         return visibility_mask(q_len, kv_len, causal, sliding_window, mask, segment_ids, **visibility)
     shape = (q_len, kv_len)
-    if mask is None and all(x is None for x in visibility.values()):
-        if sliding_window is not None:
-            shared = splash.LocalMask(shape, window_sides(causal, sliding_window), 0)
-        elif causal:
-            shared = splash.CausalMask(shape)
-        else:
-            shared = splash.FullMask(shape)
+    if visibility:
+        shared = _host_mask()(shape, causal, sliding_window, **visibility)
+    elif sliding_window is not None:
+        shared = splash.LocalMask(shape, window_sides(causal, sliding_window), 0)
+    elif causal:
+        shared = splash.CausalMask(shape)
+    else:
+        shared = splash.FullMask(shape)
+    if mask is None:
         return splash.MultiHeadMask([shared] * heads)
-    explicit = [None] if mask is None else np.asarray(mask, bool).reshape(count, rows, cols)
-    layers = [_host_mask()(shape, causal, sliding_window, layer, **visibility) for layer in explicit]
+    explicit = np.asarray(mask).reshape(count, rows, cols)
+    layers = [shared & _host_mask()(shape, mask=layer) for layer in explicit]
     return splash.MultiHeadMask(layers * (heads // count))
 
 
@@ -153,32 +156,32 @@ def _host_mask():
     from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask
 
     class _HostMask(splash_attention_mask.Mask):
-        def __init__(self, shape, causal, window, mask, *, key_valid=None, key_runs=None,
+        def __init__(self, shape, causal=False, window=None, *, mask=None, key_valid=None, key_runs=None,
                      key_value_seq_lengths=None, key_value_seq_starts=None, places=None,
-                     query_slots=None, **unused):
+                     query_slots=None):
             self._shape, self.causal, self.window = shape, causal, window
             params = []
 
-            def snapshot(value):
+            def snapshot(value, dtype=None):
                 if value is None:
                     params.append(None)
                     return None
                 operand = np.asarray(value)
-                unique = compact_mask(operand)
+                unique = np.asarray(compact_mask(operand), dtype)
                 raw = unique.tobytes()
-                params.append((operand.shape, operand.dtype, unique.shape, raw))
-                return np.broadcast_to(np.frombuffer(raw, operand.dtype).reshape(unique.shape), operand.shape)
+                params.append((operand.shape, unique.dtype, unique.shape, raw))
+                return np.broadcast_to(np.frombuffer(raw, unique.dtype).reshape(unique.shape), operand.shape)
 
-            self.mask = snapshot(mask)
-            self.valid = snapshot(key_valid)
-            self.start = snapshot(key_value_seq_starts)
-            self.end = snapshot(key_value_seq_lengths)
-            self.slots = snapshot(query_slots)
+            self.mask = snapshot(mask, bool)
+            self.valid = snapshot(key_valid, bool)
+            self.start = snapshot(key_value_seq_starts, np.int32)
+            self.end = snapshot(key_value_seq_lengths, np.int32)
+            self.slots = snapshot(query_slots, np.int32)
             q, k = places if isinstance(places, tuple) else (places, places)
             self.queries, self.keys = snapshot(q), snapshot(k)
             bits = isinstance(key_runs, KeyBits)
             self.words = snapshot(key_runs.words if bits else None)
-            self.runs = snapshot(None if bits else key_runs)
+            self.runs = snapshot(None if bits else key_runs, np.int32)
             self._key = (shape, causal, window, tuple(params))
 
         @property
@@ -188,6 +191,8 @@ def _host_mask():
         def __getitem__(self, slices) -> np.ndarray:
             rows, cols = self.shape
             i, j = slices
+            if self.mask is not None:
+                return np.broadcast_to(self.mask, self.shape)[slices]
             q = np.arange(*i.indices(rows))[:, None]
             k = np.arange(*j.indices(cols))[None, :]
             slot = q if self.slots is None else np.broadcast_to(self.slots, (1, rows))[0, q]
@@ -206,8 +211,6 @@ def _host_mask():
                 keep &= k < self.end
             if self.valid is not None:
                 keep &= np.broadcast_to(self.valid, (1, cols))[0, k]
-            if self.mask is not None:
-                keep &= np.broadcast_to(self.mask, self.shape)[slices]
             if self.words is not None:
                 keep &= (self.words[0, k // 32, q] >> (k % 32) & 1) != 0
             if self.runs is not None:

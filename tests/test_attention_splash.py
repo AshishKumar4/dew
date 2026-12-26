@@ -157,7 +157,7 @@ def test_splash_softcap_accepts_static_visibility():
     expected = run(mask=mask[None])
     words = np.broadcast_to(np.where(mask[::32], -1, 0).astype(np.int32)[None, :, None], (1, 16, 512))
     for given in ({"key_runs": KeyBits(words)}, {"key_runs": np.array([[0, 256]], np.int32)},
-                  {"mask": mask}, {"key_valid": mask},
+                  {"mask": mask}, {"key_valid": mask.astype(np.int32)[None]},
                   {"key_value_seq_lengths": np.array([256]), "key_value_seq_starts": np.array([0])}):
         np.testing.assert_array_equal(run(**given), expected, strict=True)
 
@@ -181,18 +181,21 @@ def test_splash_reads_device_visibility_as_operands():
     q = jnp.zeros((2, 128, 2, 64))
     valid = jax.device_put(np.arange(128) < 2)
     values = jnp.broadcast_to(jnp.arange(128, dtype=q.dtype)[None, :, None, None], q.shape)
-    words = jnp.arange(2 * 4 * 128, dtype=jnp.int32).reshape(2, 4, 128)
+    words = jnp.broadcast_to(jnp.array([-3, -2], jnp.int32)[:, None, None], (2, 4, 128))
 
     def attend(query, value, keys=valid, bits=None, *, implementation="tpu"):
-        return scaled_dot_product_attention(query, query, value, implementation=implementation,
-                                            key_valid=keys, key_runs=bits, causal=True, softcap=1.0)
+        out = scaled_dot_product_attention(query, query, value, implementation=implementation,
+                                           key_valid=keys, key_runs=bits, causal=True, softcap=1.0)
+        return out.sum(), out
 
+    derivative = jax.value_and_grad(attend, argnums=1, has_aux=True)
     with jax.transfer_guard_device_to_host("disallow"):
         # The closed array must survive tracing. Pass it as an operand at lowering too.
         jax.make_jaxpr(attend)(q, values)
-        actual = jax.jit(attend)(q, values, valid, KeyBits(words))
-    expected = attend(q, values, valid, KeyBits(words), implementation="reference")
+        (_, actual), grad = jax.jit(derivative)(q, values, valid, KeyBits(words))
+    (_, expected), pull = derivative(q, values, valid, KeyBits(words), implementation="reference")
     np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(grad, pull)
 
 
 @on_tpu
