@@ -15,7 +15,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 19915, 19927, 20047]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17827, 17914, 17947, 18985, 19380, 19640, 19641, 19775, 19914, 19956, 19967, 19980, 20007, 20329, 20386, 20389, 20390, 20391, 20392, 20396, 20400]
 - P0 findings. [16706, 20045, 20046, 20063]
-- The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19728, 19729, 20326, 20328, 20348, 20349, 20387, 20393, 20394]
+- The full November-December audit's findings, each fixed at its cause. [19717, 19718, 19721, 19723, 19724, 19726, 19728, 19729, 20326, 20328, 20348, 20387, 20393, 20394]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
@@ -49,11 +49,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20332, 20395]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16107, 16222, 16230, 16551, 20395]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16805]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20350, 20385]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Serving and RL measured where users run them. [5568, 20246]
@@ -96,4 +95,5 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15572, 15574, 15575, 15576, 15579, 15580, 15633, 20321]
 - P1 findings. [19771, 20167, 20184]
 - dew-ops: the land queue, the GPU fleet and its tier. [19469]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [20385]
 - Dew's CI, test cache and compile-ahead tests. [11756, 14356]
