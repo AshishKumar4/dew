@@ -791,8 +791,8 @@ def test_distillations_columns_score_beside_the_proximal_policy_under_the_record
     selected = jnp.take_along_axis(logits(objective, frozen), expected, axis=-1)
     live = trained[:, 1:]
     np.testing.assert_array_equal(ids[:, 1:][live], np.asarray(expected)[live])
-    np.testing.assert_allclose(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
-                               rtol=2e-5, atol=2e-5)
+    assert_rows_near(log_probs[:, 1:][live], np.asarray(jax.nn.log_softmax(selected))[live],
+                     "teacher log-probabilities on the shorter student's support", scaled=2e-5)
     rounded = Session("t0", "g0", 0, 0, first.calls, Status.COMPLETED, 1.0 + 1e-8)
     assert not varies([first, rounded]) and varies([first, second])
     with pytest.raises(ValueError):
