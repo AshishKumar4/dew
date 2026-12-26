@@ -226,6 +226,32 @@ def test_a_warm_host_run_traces_nothing():
     assert int(state.updates) == 3
 
 
+def test_a_host_optimizer_expands_each_moment_before_its_steady_steps():
+    """A rolling gradient history takes one step per slot to broadcast its scalar initial moments."""
+    from dew.training.compiler import _settle
+
+    def init(params):
+        return tuple(jnp.bfloat16(0) for _ in range(5))
+
+    def update(updates, state, params=None):
+        return updates, (updates["first"], *state[:-1])
+
+    trainer = Trainer(Coupled(), optax.GradientTransformation(init, update), key=0,
+                      advanced=TrainerAdvanced(layout=HOST))
+    state, _, _ = trainer.place()
+    data = dict(zip(("small", "large"), gradients(1), strict=True))
+    step = trainer.compile(state, data)
+    with steady_state(allow=("host_to_device", "device_to_host")):
+        for _ in range(5):
+            state, *_ = step(state, data)
+    np.testing.assert_array_equal(np.stack(state.opt_state), np.full((5, 2), data["small"]))
+
+    # A permutation of two distinct signatures has no steady step to lower.
+    pair = tuple(jax.ShapeDtypeStruct((), dtype) for dtype in (jnp.float32, jnp.bfloat16))
+    with pytest.raises(ValueError):
+        _settle(pair, lambda held: jax.eval_shape(lambda values: values[::-1], held))
+
+
 def _frozen_base_run() -> Trainer:
     """A CPU-owned run (`Layout(host=("variables",))`) of a four-layer decoder whose every layer's gate kernel
     is frozen, so its frozen collection holds a run of them its placement banks (`execution.resident`)."""

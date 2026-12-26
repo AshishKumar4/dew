@@ -46,16 +46,16 @@ from dew._records import JSON, integer, integers, json_value, listed, record, sc
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
 from dew.distributed.placement import parameter_axes
-from dew.mesh import LogicalAxes, batch_axes, mesh_axes
+from dew.mesh import DILOCO_AXIS, LogicalAxes, logical_spec, mesh_axes
 from dew.nn.backbones.decoder_recompute import rung_of
-from dew.nn.backbones.layer_names import LAYERS, StoredRow, group_layers, stored_layers
+from dew.nn.backbones.layer_names import group_layers, stored_layers
 from dew.nn.expert_parameters import over_experts
 from dew.nn.expert_routes import exchange_axes, expert_axes
 from dew.nn.kernels.generation import backend, device_generation, gpu_target, xla_lowers
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
-from dew.nn.sharding import declared_axes, declared_dispatch, looked_up, spec_partitions
+from dew.nn.sharding import RESIDUAL, declared_axes, declared_dispatch, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import compiled_memory
@@ -67,12 +67,6 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-
-OVERLAP_LIMIT = 'xla_gpu_experimental_parallel_collective_overlap_limit'
-"""How many collectives XLA's scheduler runs at once (`COLLECTIVES`: two). An expert-parallel step runs them
-one at a time (`step_compiler_options`): at two, a ragged all-to-all inside a while loop's conditional
-overlapped an outer one still in flight, with no edge between them, on the one barrier counter their
-communicator holds, which neither orders."""
 
 EFFORT = 'optimization_level'
 """The effort XLA compiles a step over several GPUs at where its plan's place reads it so
@@ -93,7 +87,7 @@ without it next, before XLA's defaults (`FitSearch.own_defaults`). A run that st
 COLLECTIVES = {
     EFFORT: 'O1',
     'xla_gpu_enable_latency_hiding_scheduler': True,
-    OVERLAP_LIMIT: 2,
+    'xla_gpu_experimental_parallel_collective_overlap_limit': 2,
     'xla_gpu_all_reduce_combine_threshold_bytes': 1 << 30,
     'xla_gpu_all_gather_combine_threshold_bytes': 1 << 30,
     'xla_gpu_reduce_scatter_combine_threshold_bytes': 1 << 27,
@@ -172,8 +166,7 @@ def gathered_layer_bytes(objective, variables: Variables, *,
     with objective.boxes():
         marks = jax.tree_util.tree_map_with_path(
             lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, marked(path, leaf)), variables)
-    sized, marks = jax.eval_shape(lambda sized, marks: (layer_view(objective, sized),
-                                                        layer_view(objective, marks)), sized, marks)
+    sized, marks = (stored_layers(objective, tree, banks=True, lazily=True) for tree in (sized, marks))
     meshes = {leaf.sharding.mesh for leaf in jax.tree.leaves(variables)
               if isinstance(getattr(leaf, "sharding", None), NamedSharding)}
     exchanged = frozenset().union(*(exchanged_banks(objective, sized, mesh) for mesh in meshes))
@@ -184,7 +177,7 @@ def gathered_layer_bytes(objective, variables: Variables, *,
         found = [index for index, name in enumerate(names) if group_layers(name) is not None]
         if found and (mark.dtype == jnp.int8 or (mark.dtype == jnp.int32 and _keys(path) not in exchanged)):
             layer = tuple(names[:found[-1] + 1])
-            layers[layer] = layers.get(layer, 0) + leaf.size * leaf.dtype.itemsize
+            layers[layer] = layers.get(layer, 0) + math.prod(leaf.shape) * leaf.dtype.itemsize
     return max(layers.values(), default=None)
 
 
@@ -228,21 +221,13 @@ def _expert_dimension(axes: LogicalAxes) -> int | None:
     return stacked if len(axes) - stacked >= 2 and over_experts(axes[stacked:]) else None
 
 
-def layer_view(objective, tree):
-    """`tree` as the objective's networks read each layer (`stored_layers`, its stacked runs and banks
-    unfolded onto their layers), a bank's rows sized where they lie (`StoredRow`): traced abstractly
-    (`jax.eval_shape`)."""
-    return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype) if isinstance(leaf, StoredRow)
-                        else leaf, stored_layers(objective, tree, banks=True))
-
-
 def _keys(path) -> tuple[str, ...]:
     """A tree path's dictionary keys, its collection's first."""
     return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
 
 
 def exchanged_banks(objective, layers: Variables, mesh: Mesh | AbstractMesh) -> frozenset[tuple[str, ...]]:
-    """The paths (`_keys`) of `layers`' banks, a tree as its networks read each layer (`layer_view`), whose
+    """The paths (`_keys`) of `layers`' banks, a tree as its networks read each layer (`stored_layers`), whose
     experts' rows a step exchanges on `mesh`: a parameter its modules declare an entry of each expert leads
     (`expert_parameters.over_experts`; a router's per-expert bias, which the router reads whole, none),
     whose experts the rules split over axes of more than one device (`expert_routes.expert_axes`), which its
@@ -305,62 +290,50 @@ def _stated(name: str) -> str | None:
     return xla_flag(name)
 
 
-def step_compiler_options(objective, tokens: float, frozen: bool, devices: int, *,
-                          gathered: int | None = None, experts: bool = False
-                          ) -> jax.stages.CompilerOptions | None:
-    """Return the XLA options for this objective's training step on this device.
+# RTX 4080, bf16, frozen projections with rank-16 adapters (docs/performance.md).
+# Local (rows, tokens per row), then the median step in ms with the dots merged and apart.
+_FROZEN_DOTS = (
+    ((1, 32), 15.92, 16.48), ((2, 32), 16.50, 17.09), ((1, 48), 16.34, 16.82),
+    ((1, 64), 16.61, 17.15), ((2, 64), 18.59, 18.89), ((4, 32), 18.64, 18.99),
+    ((1, 128), 20.79, 19.18), ((8, 32), 24.02, 22.97), ((1, 256), 24.56, 23.41),
+    ((1, 512), 36.30, 34.99), ((1, 1024), 60.61, 59.19),
+)
 
-    Each option applies unless the run set that flag itself. `tokens` is the
-    number of tokens one device steps (`device_tokens`), `frozen` says
-    whether the step trains next to frozen weights, and `devices` is how
-    many the step spans: over several GPUs it takes `COLLECTIVES`, its
-    all-gathers combined up to the `gathered` bytes of its largest layer in
-    whole MiB where it gathers its layers (`layer_gathers`, the plan's), its
-    collectives one at a time where it exchanges experts' rows (`experts`,
-    `exchanges_experts`, `OVERLAP_LIMIT`).
 
-    On a GPU generation whose steps measured faster without XLA's dot merger, or that none measured
-    (`GpuTarget.dot_merger`: sm80 and sm90 keep it, an A100's and a GH200's steps on par either way), dots
-    that share an input (q, k and v; gate and up) run separately.
-    XLA's dot merger would run them as one GEMM over their weights, concatenated
-    again every step, which costs 4.0 ms of Qwen3-0.6B's step at 1 x 1024. A step
-    next to frozen weights (a LoRA adapter's) with 128 tokens or fewer per device
-    keeps the merger, as decoding does, because 32-token GEMMs ran 5-15% faster
-    merged. On an RTX 4080, bf16, ms per step (docs/performance.md has every row):
+def _merged_frozen(shape: tuple[int, int]) -> bool:
+    """Use the nearest measured geometry in row and sequence doublings. Equal token volumes can
+    have opposite outcomes because the batch and sequence dimensions price different products."""
+    rows, tokens = shape
 
-        step                       tokens    merged   apart
-        Qwen3-0.6B, LoRA r16       1 x 32     15.92   16.48
-        Qwen3-0.6B, LoRA r16       4 x 32     18.64   18.99
-        Qwen3-0.6B, LoRA r16       2 x 64     18.59   18.89
-        Qwen3-0.6B, LoRA r16      1 x 128     20.79   19.18
-        Qwen3-0.6B, LoRA r16       8 x 32     24.02   22.97
-        Qwen3-0.6B, LoRA r16     1 x 1024     60.61   59.19
-        Qwen3-0.6B widths, full    1 x 32     46.83   44.93
-        Qwen3-0.6B widths, full  1 x 1024     97.7    94.1
-        3-layer decoder, full      1 x 32      5.01    4.89
+    def distance(sample):
+        (batch, length), _, _ = sample
+        return math.log2(rows / batch) ** 2 + math.log2(tokens / length) ** 2
 
-    At 128 tokens the shapes disagree: 1 x 128 runs faster apart, while 2 x 64
-    and 4 x 32 run faster merged. The boundary includes 128, so no step runs
-    slower than XLA's default, and 1 x 128 gives up the 1.6 ms it would gain apart.
+    _, merged_ms, apart_ms = min(_FROZEN_DOTS, key=distance)
+    return merged_ms < apart_ms
 
-    Only an objective whose rows hold tokens gives them (`Objective.row_tokens`), so any other
-    objective's frozen step runs apart. Triton GEMM fusions are turned off where
-    the GPU measured a win without them (`GpuTarget.triton_gemm_fusions`) and no module the step
-    runs keeps them (`TritonGemm`), and wherever a module the step runs computes in int8
-    (`compiler_options`).
+
+def step_compiler_options(objective, devices: int, *, gathered: int | None = None,
+                          frozen_shape: tuple[int, int] | None = None) -> jax.stages.CompilerOptions | None:
+    """XLA's options for this step, keeping every flag the run stated.
+
+    The latency-hiding scheduler overlaps collectives with compute, including expert exchanges.
+    Each ragged all-to-all thunk has its own barrier and nested work is ordered on its async stream.
+    The combine threshold holds the largest layer's gathered bytes in whole MiB.
+
+    A target that measured no benefit from separate dots keeps the merger. Elsewhere separate dots
+    avoid concatenating weights each step except where the frozen products gain from merging.
     """
     generation = device_generation()
     options: dict[str, Option] = {}
     if collects(devices):
         options.update({name: value for name, value in COLLECTIVES.items() if _stated(name) is None})
-        if experts and xla_flag(OVERLAP_LIMIT) is None:
-            options[OVERLAP_LIMIT] = 1
         if gathered and xla_flag(GATHER_THRESHOLD) is None:
             options[GATHER_THRESHOLD] = -(-gathered // 2 ** 20) * 2 ** 20
-    small = tokens <= 128
     xla = xla_gpu()
     if (xla and xla_flag('xla_gpu_dot_merger_threshold_mb') is None
-            and not gpu_target(generation).dot_merger and not (frozen and small)):
+            and not gpu_target(generation).dot_merger
+            and (frozen_shape is None or not _merged_frozen(frozen_shape))):
         options['xla_gpu_dot_merger_threshold_mb'] = 0
     if (xla and _uses_host_offload(objective)
             and xla_flag('xla_gpu_enable_pipelined_host_offloading') is None):
@@ -434,54 +407,19 @@ def split_share(params: Variables) -> float:
 def step_options[LossT, EffectsT](objective: Objective[LossT, EffectsT], micro: Batch, variables: Variables,
                                   mesh: Mesh | AbstractMesh, gathered: int | None = None
                                   ) -> jax.stages.CompilerOptions | None:
-    """The options a step over microbatches of `micro` on `mesh` compiles with
-    (`step_compiler_options`): by the tokens one device steps of a microbatch split over the
-    mesh's batch axes, whether `variables` hold frozen weights it trains beside, and the plan's
-    `gathered` bytes (`layer_gathers`)."""
-    shards = math.prod(mesh.shape[axis] for axis in batch_axes(mesh))
-    return step_compiler_options(objective, device_tokens(objective, micro, shards), FROZEN in variables,
-                                 mesh.size, gathered=gathered,
-                                 experts=exchanges_experts(objective, variables, mesh))
-
-
-def exchanges_experts[LossT, EffectsT](objective: Objective[LossT, EffectsT], variables: Variables,
-                                       mesh: Mesh | AbstractMesh) -> bool:
-    """Whether a step of `objective` over `variables` exchanges experts' rows on `mesh`: a bank of its (its
-    experts' dimension past its stack's, `_expert_dimension`, a stored run's layer read as its first layer,
-    `_first_layer`) whose experts the rules split over axes of more than one device, which its mixture's
-    dispatch exchanges them over (`expert_routes.exchange_axes`, as `exchanged_banks` reads a layer's). Read
-    off the stored leaves' names, declared axes and shapes, tracing nothing: a step compiled ahead reads its
-    options where a process traces no program (`telemetry.compiles.ExecutableOnly`)."""
-    with objective.boxes():
-        for path, leaf in jax.tree_util.tree_flatten_with_path(variables)[0]:
-            layer, stacked = _first_layer(path)
-            axes = declared_axes(layer, leaf.ndim - stacked)
-            at = None if axes is None else _expert_dimension(axes)
-            experts = None if at is None else leaf.shape[stacked + at]
-            if experts is not None and exchange_axes(declared_dispatch(layer), experts,
-                                                     expert_axes(experts, mesh), mesh):
-                return True
-    return False
-
-
-def _first_layer(path: tuple) -> tuple[tuple, int]:
-    """A stored leaf's path as its first layer's, and the leading dimensions that stack its layers: a run held
-    as one array under the run's name (`layers_3_7`, `group_layers`, a scanned or banked store's) stacks them
-    over one; any other leaf none (a stage-local run's, whose stacked dimensions `declared_axes` names none
-    of)."""
-    for index, entry in enumerate(path):
-        layers = isinstance(entry, jax.tree_util.DictKey) and group_layers(str(entry.key))
-        if layers and len(layers) > 1:
-            return (*path[:index], jax.tree_util.DictKey(f"{LAYERS}{layers.start}"), *path[index + 1:]), 1
-    return path, 0
-
-
-def device_tokens[LossT, EffectsT](objective: Objective[LossT, EffectsT], batch: Batch, shards: int) -> float:
-    """The tokens one device steps of `batch`, split over `shards` row shards, or infinity where its
-    rows hold no token geometry (`Objective.row_tokens`), an image's. Rows are counted only then, so
-    another objective's batch, one that holds no rows among them, is never asked."""
-    per_row = objective.row_tokens(batch)
-    return math.inf if per_row is None else rows_of(batch) // shards * per_row
+    """Compile with the frozen products' local row geometry where the objective states one."""
+    local = None
+    if FROZEN in variables:
+        shape = objective.loop_input_shape(micro)
+        if shape is None and (tokens := objective.row_tokens(micro)) is not None:
+            shape = rows_of(micro), tokens
+        if shape is not None and all(shape):
+            # DiLoCo maps the step over groups first. The model's logical axes only see one group.
+            shape = shape[0] // mesh.shape.get(DILOCO_AXIS, 1), shape[1]
+            spec = logical_spec(RESIDUAL[:2], shape, mesh=mesh)
+            rows, length = NamedSharding(mesh, spec).shard_shape(shape)
+            local = rows, length
+    return step_compiler_options(objective, mesh.size, gathered=gathered, frozen_shape=local)
 
 
 def climb_to[LossT, EffectsT](objective: Objective[LossT, EffectsT], rung: Mapping[str, object]) -> None:

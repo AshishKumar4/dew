@@ -340,7 +340,14 @@ def mapped_by_row(batch_size: int | None = None) -> optax.GradientTransformation
         def mapped(gradient):
             if gradient.ndim < 3:
                 return jnp.tanh(gradient)
-            return jax.lax.map(jnp.tanh, gradient, batch_size=batch_size)
+
+            def bounded(row):
+                # A reverse loop's carry alternates. Its odd final iteration returns the mapped row.
+                start = (row, jnp.tanh(row))
+                return jax.lax.scan(lambda pair, _: (pair[::-1], None), start, None,
+                                    length=513, reverse=True)[0][0]
+
+            return jax.lax.map(bounded, gradient, batch_size=batch_size)
         return jax.tree.map(mapped, updates), state
     return optax.GradientTransformation(lambda params: optax.EmptyState(), update)
 

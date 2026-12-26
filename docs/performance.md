@@ -1888,24 +1888,32 @@ prompts, 128 greedy output tokens and twice as many requests as slots, 64 at
 least, closed loop, over Dew's paged cache in pages of 64 tokens. vLLM is
 0.35.0 with its own settings, 2,048 prompt tokens a step among them.
 FlashInfer's kernels were not installed, so its attention ran without them.
-Both ran on one GPU in one session. Medians of four repeats for Dew
-(`640f1e77`) and three for vLLM:
+Both ran on one GPU in one session. SGLang is 0.5.20 with its own settings, and
+ran in a later session on another machine with the same GPU. Medians of four
+repeats for Dew (`640f1e77`) and three for vLLM and for SGLang:
 
 | slots | | tokens a second | first token p50 / p99 (ms) | token gap p50 (ms) |
 |---:|---|---:|---:|---:|
 | 8 | Dew | 992 | 71 / 103 | 7.6 |
 |  | vLLM | 1118 | 48 / 51 | 6.8 |
+|  | SGLang | 1132 | 51 / 51 | 6.7 |
 | 32 | Dew | 3244 | 151 / 314 | 8.6 |
 |  | vLLM | 3665 | 120 / 195 | 7.8 |
+|  | SGLang | 3645 | 190 / 194 | 7.3 |
 | 64 | Dew | 5311 | 255 / 533 | 10.0 |
 |  | vLLM | 5839 | 144 / 401 | 9.6 |
+|  | SGLang | 5788 | 288 / 379 | 8.9 |
 | 128 | Dew | 6650 | 273 / 1190 | 16.6 |
 |  | vLLM | 8324 | 197 / 813 | 13.7 |
+|  | SGLang | 8161 | 428 / 766 | 12.4 |
 | 256 | Dew | 7820 | 545 / 2199 | 28.2 |
 |  | vLLM | 10037 | 267 / 1737 | 22.7 |
+|  | SGLang | 9986 | 771 / 1522 | 19.7 |
 
 Dew serves 0.89 to 0.91 of vLLM's tokens a second up to 64 slots,
-and 0.80 and 0.78 at 128 and 256. Reading prompts is the larger part of what is
+and 0.80 and 0.78 at 128 and 256. SGLang's are within 2% of vLLM's at every
+size. Half of Dew's requests have their first token sooner than SGLang's from
+32 slots on, and its slowest later. Reading prompts is the larger part of what is
 left: at 256 slots the first 65,536 prompt tokens take Dew 2.2 s and vLLM 1.7,
 and a run reads as many twice, about half of Dew's 8.4 s. Of the 31
 microseconds a prompt token costs there, about 23 are the four matrix products
@@ -2896,17 +2904,17 @@ On an H100 SXM (jax 0.11.2, bf16, two alternating runs an arm, 2026-10-15), with
 
 On the RTX 4080, two-layer steps at 2048, 4080 and 16384 tokens go from 56.7 to 53.5, 103.8 to 94.0 and 420.5 to 406.3 ms, and tiled heads run 3-6% faster. At Qwen3-0.6B's widths with two layers, bf16, vocabulary 151936 and a 0.9 allocator fraction on an RTX 4080 (JAX 0.11.2), this removes a cliff at 4096 tokens, where a training step took 286.0 ms with the fusions and takes 93.4 ms without. At other shapes the unfused step can use more temporary memory, so before tiling the head or recomputing blocks, the trainer tries a step that does not fit with XLA's default options. At 8192 tokens only that whole-logits step fits (178.7 ms, against 211.2 ms after tiling). When tiling is needed, sm89 uses the measured 4096-by-8192 tile. These are two-layer measurements, not full-model times.
 
-On every GPU generation but sm80 and sm90, whose steps measured on par with and without it (training steps on an A100 and a GH200 within 0.7% of step time; `GpuTarget.dot_merger`), the trainer also compiles its step without XLA's dot merger (`--xla_gpu_dot_merger_threshold_mb=0` in the step's own compiler options, `step_compiler_options`). The exceptions are a run that sets that flag, and a step that trains next to frozen weights on 128 tokens or fewer a device (below). The merger runs dots that share an input (q, k and v; gate and up) as one GEMM over their weights, concatenated afresh every step, which cost 4.0 ms of Qwen3-0.6B's step at 1 x 1024. On the RTX 4080 (benchmark_step, two rounds, one session), Qwen3-0.6B's widths at 1 x 1024 run in 97.7-98.0 ms with the merger against 94.1-94.2 without it, the 3-layer decoder in 50.8-50.9 against 49.1-49.2, SimpleDiT-B in 73.1-73.2 against 72.8, and the 176M hybrid DiT in 66.7-67.6 against 66.4-66.7, with the peaks unchanged.
+On every GPU generation but sm80 and sm90, whose steps measured on par with and without it (training steps on an A100 and a GH200 within 0.7% of step time; `GpuTarget.dot_merger`), the trainer also compiles its step without XLA's dot merger (`--xla_gpu_dot_merger_threshold_mb=0` in the step's own compiler options, `step_compiler_options`). An explicit setting takes precedence. Steps with frozen weights use the measured batch and sequence geometry below. The merger runs dots that share an input (q, k and v; gate and up) as one GEMM over their weights, concatenated afresh every step, which cost 4.0 ms of Qwen3-0.6B's step at 1 x 1024. On the RTX 4080 (benchmark_step, two rounds, one session), Qwen3-0.6B's widths at 1 x 1024 run in 97.7-98.0 ms with the merger against 94.1-94.2 without it, the 3-layer decoder in 50.8-50.9 against 49.1-49.2, SimpleDiT-B in 73.1-73.2 against 72.8, and the 176M hybrid DiT in 66.7-67.6 against 66.4-66.7, with the peaks unchanged.
 
 On an A100 40 GB (Colab, `2611a217`, benchmark_step with one batch on the device, two rounds), I set XLA's merger explicitly with `--xla_gpu_dot_merger_threshold_mb=64` against the step's 0. Qwen3-0.6B's widths at 4 x 1024 run in 128.40-128.41 against 123.85-124.01 ms, the 3-layer decoder at 16 x 512 in 22.96-23.01 against 22.12-22.51, and SimpleDiT-B at batch 32 in 38.47-38.51 against 38.39-38.48. Over 2000 steps of wikitext-103, two seeds each, validation loss at the same seed moved by at most 1.5e-3 on a 3-layer decoder from scratch (whose seeds are 1.2e-2 apart on average) and 2.2e-3 on Qwen3-0.6B fine-tuned (seeds 3.0e-3 apart). Serving keeps the merger, because decoding Qwen3-0.6B at 32 slots ran 4.6-14.8% slower without it; its 32-token GEMMs lose more to separate launches than the concatenations cost.
 
 Small training steps, 2026-10-02 (RTX 4080, bf16, `Trainer.compile` with and without the option in one process, five alternating blocks of 20 steps, medians). A full step, with every weight training, is faster with separate dots from 32 tokens up. A LoRA step (rank 16 on Qwen3-0.6B's seven projections, with the base frozen) of 128 tokens or fewer is slower with separate dots, by up to 0.6 ms, except at 1 x 128 (measured in two sessions).
 
-The rule therefore considers both token count and frozen weights. A
-step whose starting variables are split frozen, as in LoRA, keeps the merger
-at 128 tokens or fewer per device. Every other step uses separate dots.
-Only LM objectives specify the token count, so another objective's frozen
-step uses separate dots and has not been measured.
+For frozen weights, the trainer takes the faster option at the nearest
+measured shape, with distance measured in doublings of rows per device and
+tokens per row. At 128 tokens per device, 2 x 64 and 4 x 32 keep the merger
+and 1 x 128 runs separate dots. An objective that specifies no token
+geometry uses the same option as a full training step.
 
 | model | tokens | merged ms | apart ms | change |
 |---|---|---|---|---|

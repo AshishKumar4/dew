@@ -45,7 +45,7 @@ from .flops import conv_flops, delta_flops, projection_flops
 from .inputs import PLAIN_CALL, MixerCall
 from .kernels import recurrence
 from .kernels.recurrence import CHUNK_SIZE
-from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed, lanes_walked
+from .kernels.recurrence_chunk import Chunk, chunk, chunk_gated_delta_rule, kernel_routed
 from .kv_cache import Opened, compute_dtype, decode_tokens, is_staged
 from .linear import (
     KEY_STEP,
@@ -57,7 +57,6 @@ from .linear import (
     fused_token,
     held_call,
     held_scan,
-    pieces_routed,
     scan_cache,
     sequence_delta_rule,
     sequence_split,
@@ -276,10 +275,11 @@ class KimiDeltaAttention(nn.Module):
             # The batch's documents' firsts, built once with it (`Coordinates.firsts`); a forked call's
             # documents from its table (`held_scan`, `Chunk.loads`), its padded tokens keeping the memory
             # (`Chunk.valid`). The layer's decay its own (`_decay`), its write gate the op's.
+            loads, stores, table = (None, None, 0) if forked is None else forked
             return chunk(hooks, Chunk(
                 query, key, value, log_decay=sides['g'], beta=sides['beta'], state=held, starts=starts,
-                firsts=tokens.firsts if forked is None and admitted is None else None, valid=valid, **weight,
-                **({} if forked is None else forked._asdict()),
+                firsts=tokens.firsts if forked is None and admitted is None else None,
+                loads=loads, stores=stores, held=table, valid=valid, **weight,
                 **({'z': sides['z']} if normed else {})), chunk_size=self.chunk_size,
                 max_segments=tokens.max_segments, dtype=normed_dtype)
 
@@ -291,8 +291,9 @@ class KimiDeltaAttention(nn.Module):
         # beta a sigmoid's, of the queries and keys the conv l2-normalized (`causal_conv1d`'s pieces).
         ported = S > 1 and not steps_tokens and kernel_routed(rows, keys, values, g, beta, **self.declared)
         if admitted is not None:
-            # Its pieces' conv rounds for the kernel that takes them; its rows' as a decode's.
-            ported = pieces_routed(admitted, rows, keys, values, g, beta, **self.declared)
+            # Its pieces' conv rounds as their prefill's does, by its own shapes; its rows' as a decode's.
+            ported = kernel_routed(*(admitted.apart(x)[1] for x in (rows, keys, values, g, beta)),
+                                   **self.declared)
         shards = sequence_split(decode, tokens)
         if shards > 1:
             rule = functools.partial(chunk_gated_delta_rule, max_segments=tokens.max_segments,
@@ -388,11 +389,6 @@ class KimiDeltaAttentionMixer(MixerBase):
     linear_conv_kernel_dim: int = 4
     linear_lower_bound: float | None = -5.0
     use_full_rank_gate: bool = False
-
-    def lane_states(self, ctx: MixerContext, dtype: jnp.dtype) -> frozenset[str] | None:
-        heads = (self.linear_num_heads, self.linear_head_dim)
-        walked = lanes_walked(dtype, heads, heads, per_key=True, **self.build(ctx)().declared)
-        return frozenset({"conv_state", "recurrent_state"}) if walked else None
 
     def build(self, ctx: MixerContext):
         if not ctx.causal:

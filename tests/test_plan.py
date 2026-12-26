@@ -1919,6 +1919,8 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     alt_bundle = dataclasses.replace(ahead1, starts={"b" * 64: ahead1.executable})
     assert ahead1.artifact_key() != alt_flags.artifact_key()
     assert ahead1.artifact_key() != alt_bundle.artifact_key()
+    other_code = dataclasses.replace(ahead1.executable, executable=b"another tuned binary")
+    assert ahead1.artifact_key() != dataclasses.replace(ahead1, executable=other_code).artifact_key()
 
 
 def test_a_build_states_the_compiler_that_made_it_and_one_an_earlier_dew_saved_was_xlas():

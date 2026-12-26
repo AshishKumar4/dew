@@ -249,7 +249,7 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
     and its table's stored elements a row (`Forks.held` memories)."""
     from dew.nn.kernels.recurrence import CHUNK_SIZE
     from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
-    from dew.nn.linear import Walked, fork_start, forked_scan
+    from dew.nn.linear import fork_start, forked_scan
     from dew.nn.mixers.mamba2 import CHUNK_SIZE as SSD_CHUNK, _chunked
 
     def shaped(*dims):
@@ -298,7 +298,7 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
 
         def run(x, dt, keys, queries, *, valid, starts, state=None, **table):
             step = jnp.where(valid[:, :, None], jax.nn.softplus(dt), 0.0)
-            forked = Walked(**table) if table else None
+            forked = None if not table else (table['loads'], table['stores'], table['held'])
             return _chunked(x, step, rate, keys, queries, skip, state, SSD_CHUNK, starts=starts,
                             forked=forked)
 

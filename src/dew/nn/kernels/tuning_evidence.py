@@ -1,11 +1,9 @@
-"""Program fingerprints for the tuning store, and the graphs a measuring run may replay. The store
-holds strings; the live measuring rank alone owns the graphs for the duration of settlement."""
+"""Stored tuning fingerprints and the scope in which placement must be observed afresh."""
 
 import contextlib
 import contextvars
 import hashlib
 from collections.abc import Hashable
-from typing import NamedTuple
 
 import jax
 import jax.core
@@ -13,11 +11,10 @@ import jax.numpy as jnp
 import numpy as np
 from jax.extend import core as jax_core
 
-from dew import _cache, _facts
+from dew import _cache
 from dew._keys import equation_configs, opaque, parameter_key
 from dew.nn import programs
-from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import refusals
+from dew.nn.kernels import targets
 
 
 def fingerprint(closed) -> str:
@@ -99,99 +96,19 @@ def _held_dtype(value) -> np.dtype:
     return jax.dtypes.canonicalize_dtype(np.asarray(value).dtype)
 
 
-class Admission(NamedTuple):
-    """The live call's legal configs, actual programs, and derived choice, in the original trace context."""
-    programs: dict[Hashable, str]
-    derived: Hashable
-
-
-class _Recipes(NamedTuple):
-    target: targets.GpuTarget
-    graphs: dict[str, jax_core.Jaxpr]
-    epoch: object
-
-
-_RECIPES: contextvars.ContextVar[_Recipes | None] = _cache.untraced(
-    contextvars.ContextVar("tune_recipes", default=None))
-@_facts.traced_fact
-def _capture_epoch():
-    owner = _RECIPES.get()
-    return None if owner is None else owner.epoch
-
-
-@_facts.traced_fact
-def observing():
-    # A held region that contains a tile-dependent launch needs fresh evidence in a different
-    # measurement run. No unrelated hookless region reads this fact or gets a different trace key.
-    from dew.nn.kernels.tuning import reads_picks
-
-    _capture_epoch()
-    return reads_picks()
+_MEASURING = _cache.untraced(contextvars.ContextVar("measuring_kernels", default=False))
 
 
 @contextlib.contextmanager
 def measuring(target: targets.GpuTarget | None):
-    token = _RECIPES.set(None if target is None else _Recipes(target, {}, object()))
+    """A measurement needs a fresh trace of every launch, including those in cached stages."""
+    token = _MEASURING.set(target is not None)
     try:
         yield
     finally:
-        _RECIPES.reset(token)
+        _MEASURING.reset(token)
 
 
 def captures() -> bool:
-    """Whether a run here measures the launches its traces make (`measuring`), which it reads off them."""
-    return _RECIPES.get() is not None
-
-
-def replay(digest: str):
-    recipes = _RECIPES.get()
-    return None if recipes is None else recipes.graphs.get(digest)
-
-
-def bound_replays(admission: Admission | None):
-    """Bind runnable candidates on the owner thread; compiler workers inherit no graph registry."""
-    if admission is None:
-        return {}
-    return {config: jax_core.jaxpr_as_fun(graph) for config, digest in admission.programs.items()
-            if (graph := replay(digest)) is not None}
-
-
-def candidate(op, bucket, config):
-    """`op`'s launch at `config` over the shapes `bucket` keys it by, traced with no mesh in context
-    (`launches.priced_trace`). A plan reads a stored pick under its caller's mesh and the launch reads it
-    again inside the map that runs it: both fingerprint one program."""
-    from dew.nn.kernels import launches
-    from dew.nn.kernels.templates import report
-
-    configured = op.replace(config=config)
-    specs, fill = programs.holes((bucket.args, bucket.kwargs), lambda x: isinstance(x, jax.ShapeDtypeStruct))
-
-    def run(*arrays):
-        args, kwargs = fill(list(arrays))
-        return configured(*args, **kwargs)
-
-    with generation.probing(), refusals.unblocked():
-        # Trace the complete configured launch, including rewalks, deferred hooks and pulled products,
-        # not merely the hook's nominal tile or the name carried by its kernel.
-        return launches.priced_trace(report.reversed_run(run) if op.pulled else run, *specs)
-
-
-def _captures_tracer(body):
-    return any(isinstance(x, jax.core.Tracer) for x in body.consts) or any(
-        _captures_tracer(sub) for eq in body.eqns for sub in jax_core.jaxprs_in_params(eq.params))
-
-
-def admission(op, bucket, own) -> Admission:
-    digests = {}
-    recipes = _RECIPES.get()
-    assumed = generation.assumption()
-    hold = recipes is not None and (assumed is None or not assumed.interpreted) and (
-        generation.gpu_target() == recipes.target)
-    for config in bucket.autotuning_configs:
-        if op.pinnable(own, op.completed(own, config)):
-            closed = candidate(op, bucket, config)
-            digest = digests[config] = fingerprint(closed)
-            if (hold and recipes is not None and digest not in recipes.graphs
-                    and not _captures_tracer(closed.jaxpr)):
-                recipes.graphs[digest] = closed
-    return Admission(digests, op.tuning_config(bucket.heuristics_config))
+    """Whether placement observes launches for measurement in this scope."""
+    return _MEASURING.get()

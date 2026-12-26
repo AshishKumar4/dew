@@ -4,6 +4,7 @@ pullback's program and a manual axis among them; one whose function no statement
 counted (`derivations.spans`)."""
 
 import collections
+import contextlib
 
 import jax
 import jax.numpy as jnp
@@ -11,28 +12,39 @@ import numpy as np
 import pytest
 
 
-def _traced(capsys) -> dict[str, int]:
-    """Each marked span's trace since the last read, by the name its body prints as it traces (`traced
-    <name>`): a span taken from the held ones runs no body."""
-    lines = capsys.readouterr().out.splitlines()
-    traced = (line.removeprefix("traced ") for line in lines if line.startswith("traced "))
-    return dict(collections.Counter(traced))
+@pytest.fixture
+def traces():
+    """Count actual body evaluations without closing the marked functions over a mutable counter."""
+    counts = collections.Counter()
+
+    def heard(event, **metadata):
+        if event == "/test/span":
+            counts[metadata["body"]] += 1
+
+    def read():
+        current = dict(counts)
+        counts.clear()
+        return current
+
+    jax.monitoring.register_event_listener(heard)
+    try:
+        yield read
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
 
 
 @pytest.mark.parametrize("binding", ["caller", "nested", "copy"])
-def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike(binding, capsys):
+def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike(binding, traces):
     """An ordinary parameter read depends on one entry. A span binding its own tables, including a copy
     of its caller's, depends on the whole parent table. Neither may keep its inner table's answer as
     its caller's."""
-    import contextlib
-
     from dew.nn import derivatives, sharding
     from dew.nn.derivative_kinds import Algebra
 
     path, other = ("params", "layers_0", "mlp", "kernel"), ("params", "layers_1", "mlp", "kernel")
 
     def scaled(x):
-        print("traced scaled")
+        jax.monitoring.record_event("/test/span", body="scaled")
         keys = tuple(jax.tree_util.DictKey(name) for name in path)
         with sharding.boxed(sharding.current_boxes()) if binding == "copy" else contextlib.nullcontext():
             outer = sharding.declared_axes(keys, x.ndim)
@@ -49,9 +61,8 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
     def run(table):
         with sharding.boxed(table):
             made = jax.jit(lambda value: span(value))(x)
-        return float(made[0, 0]), _traced(capsys)
+        return float(made[0, 0]), traces()
 
-    _traced(capsys)
     first, changed = {path: ("embed", "mlp")}, {path: ("mlp", "embed")}
     scale = 1 if binding == "caller" else 5
     assert run(first) == (2 * scale, {"scaled": 1})
@@ -62,14 +73,14 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
     assert run(changed) == (3 * scale, {})
 
 
-def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(capsys):
+def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_constants(traces):
     """A mesh operation binds only its constants. Fresh inputs and their gradients use the held span."""
     from dew.mesh import over_arrays
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
 
     def scaled(x, *, scale):
-        print("traced scaled")
+        jax.monitoring.record_event("/test/span", body="scaled")
         return x * x * scale
 
     def run(x, scale):
@@ -78,9 +89,8 @@ def test_a_mesh_operation_shares_a_span_across_inputs_but_retraces_for_changed_c
             return derivatives.marked(Algebra(), call)(*arrays)
 
         result, slope = jax.jit(jax.value_and_grad(loss))(x)
-        return (float(result), float(slope)), _traced(capsys)
+        return (float(result), float(slope)), traces()
 
-    _traced(capsys)
     assert run(2.0, 3) == ((12.0, 12.0), {"scaled": 1})
     assert run(4.0, 3) == ((48.0, 24.0), {})
     assert run(4.0, 2) == ((32.0, 16.0), {"scaled": 1})
@@ -160,7 +170,7 @@ def test_a_launchs_pullback_reading_a_saved_vjp_is_keyed_by_its_program():
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call(capsys):
+def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call(traces):
     """A marked span reading its index along a manual mesh axis (`jax.lax.axis_index`, its program's named
     axis effect, as an expert layer's spans in a manual region read theirs) is held for its next call under
     that mesh, computing by each device's index, never traced afresh at each call (`derivations.spans`)."""
@@ -171,7 +181,7 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call(capsys):
     from dew.telemetry import derivations
 
     def indexed(x):
-        print("traced indexed")
+        jax.monitoring.record_event("/test/span", body="indexed")
         return x + jax.lax.axis_index("expert").astype(x.dtype)
 
     span = derivatives.marked(Algebra(), indexed)
@@ -181,16 +191,15 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call(capsys):
         """The span's values and its traces, its caller traced afresh at each run (a new function)."""
         mapped = jax.shard_map(lambda value: span(value), mesh=mesh, in_specs=P("expert"),
                                out_specs=P("expert"))
-        return np.asarray(jax.jit(mapped)(jnp.full((4,), 2.0, jnp.float32))).tolist(), _traced(capsys)
+        return np.asarray(jax.jit(mapped)(jnp.full((4,), 2.0, jnp.float32))).tolist(), traces()
 
-    _traced(capsys)
     with derivations.scope():
         found = run(), run()
         assert derivations.spans() == {}, derivations.spans()
     assert found == (([2.0, 2.0, 3.0, 3.0], {"indexed": 1}), ([2.0, 2.0, 3.0, 3.0], {})), found
 
 
-def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_read(capsys):
+def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_read(traces):
     """A marked span keys on a loop's later pass's router weights (`moe.passed_with`: a traced value of the
     model's own call, `_cache.traced_ambient`) only where its trace reads them (`moe.pass_weights`, a fact of
     their types, `_cache.read_ambient`): one reading none is traced once, outside any pass, and taken within
@@ -202,11 +211,11 @@ def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_re
     from dew.nn.derivative_kinds import Algebra
 
     def plain(x):
-        print("traced plain")
+        jax.monitoring.record_event("/test/span", body="plain")
         return x * 2.0
 
     def reading(x):
-        print("traced reading")
+        jax.monitoring.record_event("/test/span", body="reading")
         return x * moe.pass_weights()
 
     spans = derivatives.marked(Algebra(), plain), derivatives.marked(Algebra(), reading)
@@ -219,91 +228,60 @@ def test_a_marked_span_is_held_across_later_passes_router_weights_it_does_not_re
                 return spans[0](x), spans[1](x)
         return [float(each[0]) for each in jax.jit(stepped)(x, jnp.full((4,), scale, jnp.float32))]
 
-    _traced(capsys)
-    alone = float(jax.jit(lambda value: spans[0](value))(x)[0]), _traced(capsys)
+    alone = float(jax.jit(lambda value: spans[0](value))(x)[0]), traces()
     with _facts.recording() as around:
-        first = run(1.0), _traced(capsys)
-    second = run(3.0), _traced(capsys)
+        first = run(1.0), traces()
+    second = run(3.0), traces()
     assert (alone, first, second) == ((2.0, {"plain": 1}), ([2.0, 1.0], {"reading": 1}),
                                       ([2.0, 3.0], {"reading": 1})), (alone, first, second)
     assert not _facts.of(_cache.ambient_types, around), dict(around)
 
 
-def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_a_fact(capsys):
-    """A context of Dew's read only as a fact (`_cache.FactContext`: a decoder stack's tie at a layer,
-    `sharding.tied_at_layer`) keys a marked span only where its trace reads it, a program held for each
-    answer it read (`_cache.holding`): one reading none, traced outside a tied layer, is taken within one; one
-    reading it is traced once untied and once tied, each taken again where the tie answers as it read,
-    computing by it. A recording around the tie holds none of the answers the tie alone gave."""
+def test_a_marked_span_holds_a_program_for_each_answer_of_a_context_it_reads_as_a_fact(traces):
+    """Changing a decoder's tied layer or loop only retraces the spans that read that fact.
+    The second visit to each combination must reuse each answer."""
     from dew import _cache, _facts
     from dew.nn import derivatives, sharding
-    from dew.nn.derivative_kinds import Algebra
-
-    def plain(x):
-        print("traced plain")
-        return x * 2.0
-
-    def reading(x):
-        print("traced reading")
-        return x * (3.0 if _cache.TIED_AT_LAYER.value else 1.0)
-
-    spans = derivatives.marked(Algebra(), plain), derivatives.marked(Algebra(), reading)
-    x = jnp.ones((4,), jnp.float32)
-
-    def run() -> tuple[list[float], dict]:
-        # A new function at each run, which no trace of JAX's holds: the spans' held programs alone.
-        return [float(each[0]) for each in jax.jit(lambda value: (spans[0](value), spans[1](value)))(x)], \
-            _traced(capsys)
-
-    _traced(capsys)
-    untied = run()
-    with _facts.recording() as around, sharding.tied_at_layer():
-        tied = run()
-    untied_again = run()
-    with sharding.tied_at_layer():
-        tied_again = run()
-    assert (untied, tied, untied_again, tied_again) == (
-        ([2.0, 1.0], {"plain": 1, "reading": 1}), ([2.0, 3.0], {"reading": 1}), ([2.0, 1.0], {}),
-        ([2.0, 3.0], {})), (untied, tied, untied_again, tied_again)
-    assert not _facts.of(_cache.context_value, around), dict(around)
-
-
-def test_a_marked_span_asking_nothing_of_a_looped_walk_is_held_inside_and_outside_one(capsys):
-    """A marked span traced inside a looped decoder's walk (`decoder_stages.walking_a_loop`, read only as a
-    fact, `decoder_stages.looped`) keys alike outside one: one that never asks is taken there, its first
-    program; one that asks holds a program for each answer it read (`_cache.holding`), traced once where it
-    answers otherwise and taken again at each later walk and outside, computing by it."""
-    import contextlib
-
-    from dew.nn import derivatives
     from dew.nn.backbones import decoder_stages
     from dew.nn.derivative_kinds import Algebra
 
     def plain(x):
-        print("traced plain")
+        jax.monitoring.record_event("/test/span", body="plain")
         return x * 2.0
 
-    def asking(x):
-        print("traced asking")
+    def tied(x):
+        jax.monitoring.record_event("/test/span", body="tied")
+        return x * (3.0 if _cache.TIED_AT_LAYER.value else 1.0)
+
+    def loop(x):
+        jax.monitoring.record_event("/test/span", body="loop")
         return x * (3.0 if decoder_stages.looped() else 5.0)
 
-    spans = derivatives.marked(Algebra(), plain), derivatives.marked(Algebra(), asking)
+    spans = tuple(derivatives.marked(Algebra(), fn) for fn in (plain, tied, loop))
     x = jnp.ones((4,), jnp.float32)
 
-    def run(*, looped: bool) -> tuple[list[float], dict]:
-        # Traced afresh at each run, a new function no trace of JAX's holds: the spans' held programs alone.
-        with decoder_stages.walking_a_loop() if looped else contextlib.nullcontext():
-            made = jax.jit(lambda value: (spans[0](value), spans[1](value)))(x)
-        return [float(each[0]) for each in made], _traced(capsys)
+    def run():
+        # A new caller for each trace so only the marked spans can share programs.
+        made = jax.jit(lambda x: tuple(fn(x) for fn in spans))(x)
+        return [float(each[0]) for each in made], traces()
 
-    _traced(capsys)
-    found = [run(looped=looped) for looped in (False, True, False, True)]
-    assert found == [([2.0, 5.0], {"plain": 1, "asking": 1}), ([2.0, 3.0], {"asking": 1}), ([2.0, 5.0], {}),
-                     ([2.0, 3.0], {})], found
+    assert run() == ([2.0, 1.0, 5.0], {"plain": 1, "tied": 1, "loop": 1})
+    with _facts.recording() as around, sharding.tied_at_layer():
+        assert run() == ([2.0, 3.0, 5.0], {"tied": 1})
+    assert not _facts.of(_cache.context_value, around), dict(around)
+    with decoder_stages.walking_a_loop():
+        assert run() == ([2.0, 1.0, 3.0], {"loop": 1})
+        with sharding.tied_at_layer():
+            assert run() == ([2.0, 3.0, 3.0], {})
+    assert run() == ([2.0, 1.0, 5.0], {})
+    with decoder_stages.walking_a_loop():
+        assert run() == ([2.0, 1.0, 3.0], {})
+    with sharding.tied_at_layer():
+        assert run() == ([2.0, 3.0, 5.0], {})
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(capsys):
+def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(traces):
     """A marked span traced inside a decoder's scanned run (`sharding._SCANNED_RUNS`, read only as facts) keys
     alike in another run: one that never asks, or asks only whether it is inside one
     (`sharding.within_scanned_run`), is taken there, its first program; one reading a parameter's stored path
@@ -313,15 +291,15 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(cap
     from dew.nn.derivative_kinds import Algebra
 
     def plain(x):
-        print("traced plain")
+        jax.monitoring.record_event("/test/span", body="plain")
         return x * 2.0
 
     def inside(x):
-        print("traced inside")
+        jax.monitoring.record_event("/test/span", body="inside")
         return x * (3.0 if sharding.within_scanned_run() else 5.0)
 
     def stored(x):
-        print("traced stored")
+        jax.monitoring.record_event("/test/span", body="stored")
         path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
         layer = sharding.stored_path(path)[1].key
         return x * (7.0 if layer == "layers_4" else 11.0)
@@ -345,13 +323,12 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(cap
 
         return jax.shard_map(step, mesh=mesh, in_specs=split, out_specs=(split, split))
 
-    _traced(capsys)
     for index, (name, first) in enumerate((("layers_4_6", 4), ("layers_5_6", 5)) * 2):
         total, gradient = jax.jit(run(name, first))(x)
         scale = (2 + 3 + (7 if first == 4 else 11)) ** 2
         np.testing.assert_array_equal(total, np.asarray([1, 5]) * scale)
         np.testing.assert_array_equal(gradient, np.full(4, scale))
-        assert _traced(capsys) == ({"plain": 1, "inside": 1, "stored": 1} if not index else
+        assert traces() == ({"plain": 1, "inside": 1, "stored": 1} if not index else
                                     {"stored": 1} if index == 1 else {})
 
 

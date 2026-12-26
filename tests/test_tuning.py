@@ -655,7 +655,7 @@ def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
     on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
     with generation.assumed("sm90"):
         mosaic_op, specs, fill, tiles, _ = _mosaic_recurrence_replay()
-        alone, pulled = (tuning_run._priced(tuning_run._timed(op, fill, tiles, None), specs)
+        alone, pulled = (tuning_run._priced(tuning_run._timed(op, fill, tiles), specs)
                          for op in (mosaic_op, dataclasses.replace(mosaic_op, pulled=True)))
     assert alone is not None and pulled is not None and pulled.seconds > alone.seconds, (alone, pulled)
 
@@ -691,9 +691,7 @@ def _trace_native_launch():
     """A Mosaic launch (`_mosaic_recurrence_replay`'s gated delta net recurrence at its derived tiles) bound
     on the assumed GPU: its timed program, its specs and its bound arguments."""
     op, specs, fill, tiles, bound = _mosaic_recurrence_replay()
-    timed = tuning_run._timed(op, fill, tiles, None)
-    assert timed is not None
-    return timed, specs, bound
+    return tuning_run._timed(op, fill, tiles), specs, bound
 
 
 B300 = "NVIDIA B300 SXM6 AC"
@@ -789,7 +787,7 @@ assert code is not None, f"unexpected code: {code!r}"
 if mode == "write":
     fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
     with generation.assumed("sm90"):
-        bm = tuning_run._benchmarks({cfg: (fake_run, 1.0, 2.0)}, {}, {cfg: p_native}, calibration_code=code)
+        bm = tuning_run._benchmarks({cfg: (fake_run, 1.0, 2.0)}, {cfg: p_native}, calibration_code=code)
         Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm))]))
     assert len(tuning_run._stored_rows("TPU v5e")) == 1
     # Retargeting TPU_LIBRARY_PATH and replacing the path atomically on disk never alters live identity.
@@ -952,7 +950,6 @@ def test_a_timing_at_half_clock_is_kept_on_the_catalogs_basis():
     # metadata and reload normalization must reflect the per-config 1016 MHz clock, not stale 2032 MHz.
     measured_bench = tuning_run._benchmarks(
         {"cfg": ([(types.SimpleNamespace(name="k", milliseconds=0.200),)], 0.0, 0.0)},
-        {},
         {"cfg": priced_entry},
         {"cfg": 1016.0},
         calibration_code="seal",

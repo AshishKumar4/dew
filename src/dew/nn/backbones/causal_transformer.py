@@ -72,7 +72,6 @@ from ..hyper_connections import (
 from ..inputs import LayerInputs, PredictionPhase, coordinates_of
 from ..kernels import generation
 from ..kv_cache import CacheSpec, KVCache, put_opened
-from ..mixer_base import joined_lane_states
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
@@ -87,7 +86,6 @@ from ..protocols import (
     ProjectionGroup,
     ReadsReference,
     RecomputeStatement,
-    computes_in,
     declared_groups,
 )
 from ..qsa import pass_selection
@@ -2301,12 +2299,6 @@ class CausalTransformer(LinearProducts):
     @property
     def keeps_triton_gemm(self) -> bool:
         return any(mixer.keeps_triton_gemm for mixer in self.declared_mixers)
-
-    @nn.nowrap
-    def lane_states(self, params: Mapping) -> frozenset[str]:
-        """The leaves of a row's own state its layers hand from one lane of a prompt to the next over `params`
-        (`dew.nn.protocols.LaneStates`)."""
-        return joined_lane_states(self.layer_mixers(), computes_in(self.dtype, params)) or frozenset()
 
     @nn.nowrap
     def works_by_slot(self, *, drafting: bool) -> bool:
