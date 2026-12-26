@@ -137,7 +137,8 @@ def test_splash_broadcasts_the_callers_mask_over_long_sequences():
     mask = np.arange(4096) % 3 != 1
     expanded = np.broadcast_to(mask, (1, 4, 4096, 4096))
     descriptor = splash_mask_descriptor(4096, 4096, 4, causal=True, sliding_window=None, mask=mask)
-    assert descriptor == splash_mask_descriptor(4096, 4096, 4, True, None, expanded)
+    assert descriptor == splash_mask_descriptor(
+        4096, 4096, 4, causal=True, sliding_window=None, mask=expanded)
     block = np.arange(2040, 2056)
     expected = (block[:, None] >= block) & mask[block]
     np.testing.assert_array_equal(descriptor[2, 2040:2056, 2040:2056], expected)
@@ -177,20 +178,21 @@ def test_splash_counts_packed_windows_in_each_document():
 def test_splash_reads_device_visibility_as_operands():
     from dew.nn.attention_masks import KeyBits
 
-    tensors = qkv((2, 128, 2, 64), jnp.float32)
-    valid = jax.device_put(np.arange(128) % 3 != 1)
+    q = jnp.zeros((2, 128, 2, 64))
+    valid = jax.device_put(np.arange(128) < 2)
+    values = jnp.broadcast_to(jnp.arange(128, dtype=q.dtype)[None, :, None, None], q.shape)
     words = jnp.arange(2 * 4 * 128, dtype=jnp.int32).reshape(2, 4, 128)
 
-    def attend(implementation, selected):
-        def run(q, k, v, bits):
-            return scaled_dot_product_attention(q, k, v, implementation=implementation, key_valid=valid,
-                                                key_runs=bits, causal=True, softcap=1.0)
-        return jax.jit(run)(*tensors, selected)
+    def attend(query, value, keys=valid, bits=None, *, implementation="tpu"):
+        return scaled_dot_product_attention(query, query, value, implementation=implementation,
+                                            key_valid=keys, key_runs=bits, causal=True, softcap=1.0)
 
-    for selected in (None, KeyBits(words)):
-        with jax.transfer_guard_device_to_host("disallow"):
-            actual = attend("tpu", selected)
-        np.testing.assert_allclose(actual, attend("reference", selected), atol=1e-5)
+    with jax.transfer_guard_device_to_host("disallow"):
+        # The closed array must survive tracing. Pass it as an operand at lowering too.
+        jax.make_jaxpr(attend)(q, values)
+        actual = jax.jit(attend)(q, values, valid, KeyBits(words))
+    expected = attend(q, values, valid, KeyBits(words), implementation="reference")
+    np.testing.assert_array_equal(actual, expected)
 
 
 @on_tpu

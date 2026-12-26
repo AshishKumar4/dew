@@ -1450,13 +1450,18 @@ def make_splash_mha(
     """A Splash kernel over a static descriptor or a device mask [H or 1, Q, K]."""
     if isinstance(mask, np.ndarray):
         mask = mask_lib.MultiHeadMask([mask_lib.NumpyMask(head_mask) for head_mask in mask])
-    dynamic = isinstance(mask, jax.Array)
-    process = mask_info_lib.process_dynamic_mask if dynamic else mask_info_lib.process_mask
-    process_dkv = mask_info_lib.process_dynamic_mask_dkv if dynamic else mask_info_lib.process_mask_dkv
-    fwd, mask_function_fwd = process(mask, (block_sizes.block_q, block_sizes.block_kv))
-    dq, _ = process(mask, (block_sizes.block_q_dq, block_sizes.block_kv_dq))
-    dkv, _ = process_dkv(mask, (block_sizes.block_q_dkv, block_sizes.block_kv_dkv))
-    infos = (tree_util.tree_map(jnp.asarray, info) for info in (fwd, dq, dkv))
+
+    def process(shape, *, dkv=False):
+        if isinstance(mask, jax.Array):
+            read = mask_info_lib.process_dynamic_mask_dkv if dkv else mask_info_lib.process_dynamic_mask
+            return read(mask, shape)
+        static = mask_info_lib.process_mask_dkv if dkv else mask_info_lib.process_mask
+        return static(mask, shape)
+
+    fwd, mask_function_fwd = process((block_sizes.block_q, block_sizes.block_kv))
+    dq, _ = process((block_sizes.block_q_dq, block_sizes.block_kv_dq))
+    dkv, _ = process((block_sizes.block_q_dkv, block_sizes.block_kv_dkv), dkv=True)
+    infos = (tree_util.tree_map(jnp.asarray, blocked) for blocked in (fwd, dq, dkv))
     return SplashAttentionKernel(
         *infos, blocks=block_sizes, call=_Call(mask_value, attn_logits_soft_cap, mask_function_fwd, interpret)
     )

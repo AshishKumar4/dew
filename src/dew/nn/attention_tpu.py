@@ -163,11 +163,11 @@ def _host_mask():
                 if value is None:
                     params.append(None)
                     return None
-                data = np.asarray(value)
-                unique = compact_mask(data)
+                operand = np.asarray(value)
+                unique = compact_mask(operand)
                 raw = unique.tobytes()
-                params.append((data.shape, data.dtype, unique.shape, raw))
-                return np.broadcast_to(np.frombuffer(raw, data.dtype).reshape(unique.shape), data.shape)
+                params.append((operand.shape, operand.dtype, unique.shape, raw))
+                return np.broadcast_to(np.frombuffer(raw, operand.dtype).reshape(unique.shape), operand.shape)
 
             self.mask = snapshot(mask)
             self.valid = snapshot(key_valid)
@@ -194,7 +194,7 @@ def _host_mask():
             keep = (slot >= 0) & (k <= slot if self.causal else k < cols)
             if self.window is not None:
                 query, key = slot, k
-                if self.queries is not None:
+                if self.queries is not None and self.keys is not None:
                     query = np.broadcast_to(self.queries, (1, rows))[0, q]
                     key = np.broadcast_to(self.keys, (1, cols))[0, k]
                     if self.causal:

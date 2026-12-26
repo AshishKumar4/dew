@@ -1304,6 +1304,8 @@ def _scaled_dot_product_attention_body(
         query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
         context_named: bool = False):
     value, in_key = _value_of(key, value)
+    # Retain shared axes before a sequence exchange or any device transfer.
+    mask = compact_mask(mask)
     shards = sequence_shards()
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
@@ -1655,8 +1657,6 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
-    # Collapse zero-stride views before a transfer or any operation involving the full mask.
-    mask = compact_mask(mask)
     lengths, starts = key_value_seq_lengths, key_value_seq_starts
     masked = with_key_starts(
         mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
