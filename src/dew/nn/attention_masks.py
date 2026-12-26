@@ -289,6 +289,8 @@ def _reads(spans: KeySpans) -> jax.Array:
 
 def _reads_words(queries, keys, words):
     """Intersect each packed word with the document predicate, retaining one bit per query."""
+    from .sharding import varying_like
+
     batch, count, _ = words.shape
     ids = jnp.pad(keys, ((0, 0), (0, 32 * count - keys.shape[1]))).reshape(batch, count, 32)
     bits = jax.lax.shift_left(jnp.int32(1), jnp.arange(32, dtype=jnp.int32))
@@ -299,7 +301,8 @@ def _reads_words(queries, keys, words):
         return live | jnp.any(same & ((word[:, :, None] & bits) != 0), axis=-1), None
 
     blocks = jnp.swapaxes(words, 0, 1), jnp.swapaxes(ids, 0, 1)
-    return jax.lax.scan(visit, jnp.zeros_like(queries, dtype=bool), blocks)[0]
+    live = varying_like(jnp.zeros_like(queries, dtype=bool), queries, keys, words)
+    return jax.lax.scan(visit, live, blocks)[0]
 
 
 def _runs(query_ids: jax.Array | None, key_ids: jax.Array | None, batch: int, queries: int,
@@ -345,6 +348,10 @@ def _searched(values: jax.Array, lo: jax.Array, hi: jax.Array, wanted: jax.Array
     `[B, K]`, ascending there: the first position whose value is not below it (`side='left'`) or above
     it (`'right'`), `hi` where none."""
     from .kernels import generation
+    from .sharding import varied_alike
+
+    # Replicated document boundaries can be narrowed by a different key limit on each shard.
+    lo, hi, values, wanted = varied_alike((lo, hi, values, wanted))
 
     def step(_, bounds):
         low, high = bounds
