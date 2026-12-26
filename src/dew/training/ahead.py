@@ -71,7 +71,7 @@ from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
 from dew._builds import tpu_compiler_identity
-from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
+from dew._cache import cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu, xla_flag
 from dew._pool import XLA_GPU_PLATFORMS
 from dew._records import JSON, boolean, record, scoped
@@ -1888,11 +1888,9 @@ class LaterPlans:
             return None
         from dew.training._candidates import _shapes
         from dew.training.compiler import fresh
+        from dew.training.startup import submit
 
         shapes, stop, seen = _shapes(fresh(state)), threading.Event(), {key}
-        # Each plan traces under the loop's contexts as it stands, its JAX states carried (`carried`: they
-        # hold per thread), its context variables copied.
-        entered = carried()
 
         def planned(phase: int) -> Speculated:
             # `seen` is this one thread's alone, its phases planned in their order.
@@ -1910,15 +1908,14 @@ class LaterPlans:
                 return None
             seen.add(held)
             try:
-                with entered():
-                    return held, _phase_plan(trainer, shapes, device, phase)
+                return held, _phase_plan(trainer, shapes, device, phase)
             except Exception as failed:
                 return held, failed
 
         later = range(first + 1, phases)
         pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-later-phases")
         try:
-            futures = {phase: pool.submit(contextvars.copy_context().run, planned, phase) for phase in later}
+            futures = {phase: submit(pool, functools.partial(planned, phase)) for phase in later}
         finally:
             pool.shutdown(wait=False)
         _log.info("planning the steps of data phases %s off the loop", list(later))

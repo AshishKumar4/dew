@@ -12,6 +12,7 @@ import functools
 import hashlib
 import math
 import statistics
+import sys
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Concatenate, Protocol
@@ -152,11 +153,11 @@ def link_bandwidth(mesh: Mesh, axis: str, size: int = 1 << 28) -> float:
     # kept for exactly this placement; a record no process can read (another writer's truncated file) is
     # one it does not see, never an error one process raises while its peers wait in the gather.
     kept = None if record is None else read_kept(record)
-    ours = isinstance(kept, dict) and kept.get("topology") == topology
-    figure = kept.get("bytes_per_second") if ours and isinstance(kept, dict) else None
-    # A figure is a finite positive number (no flag, NaN or zero), else this process sees none.
+    figure = (kept.get("bytes_per_second")
+              if isinstance(kept, dict) and kept.get("topology") == topology else None)
+    # Compare before converting: JSON integers can exceed the range of a float.
     seen = (float(figure) if isinstance(figure, int | float) and not isinstance(figure, bool)
-            and 0 < figure < _LARGEST and math.isfinite(figure) else None)
+            and 0 < figure <= sys.float_info.max else None)
     figures = from_every_process(seen)
     if all(each is not None for each in figures):
         return min(each for each in figures if each is not None)
@@ -173,11 +174,6 @@ def link_bandwidth(mesh: Mesh, axis: str, size: int = 1 << 28) -> float:
     if record is not None and jax.process_index() == 0:
         keep(record, {"topology": topology, "bytes_per_second": received}, "the link's figure")
     return received
-
-
-_LARGEST = 1e300
-"""A link figure past which a kept record is no figure (`link_bandwidth`): a float of it is finite, where
-an integer a record holds may overflow one."""
 
 
 def link_figures(bandwidths: Mapping[tuple[Mesh, str], float | None]) -> dict[str, JSON]:
@@ -442,7 +438,7 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
     builds and leave a hole the checkpoint's size once freed, which splits
     the free memory a step's temporaries need in one block
     (`step_headroom`). Placed where the state keeps them and donated
-    (`taking_over`), they become the state's buffers. The copy leaves the
+    (`placed_start`), they become the state's buffers. The copy leaves the
     objective's own arrays alone. The held leaves whose positions among its
     leaves `shared` maps to where the state keeps them, which it keeps as they
     are and no step donates (its frozen tree, `apart`, wherever its init moves
@@ -459,7 +455,7 @@ def placed_held[Held](held: Held, variables: Variables, shardings: Placement[Var
         if position in shared or not isinstance(leaf, jax.Array):
             return jax.device_put(leaf, target)
         if take:
-            # Donated to the state (`taking_over`): each its own buffers, as no buffer is donated twice.
+            # Donated to the state (`placed_start`): each its own buffers, as no buffer is donated twice.
             return leaf if position in owned else transferred_copy(leaf, target)
         # An array the tree keeps at several places copied once: a bank whose rows a placed run left its
         # objective (`dew.objectives.drawn.held_traced`), each row the bank whole beside its index.
@@ -529,20 +525,6 @@ def _split[Held](takes: Held, placed: Held) -> tuple[Held, Held]:
                                is_leaf=lambda leaf: leaf is None)
 
 
-def taking_over[Held, Result](program: OuterProgram, taken: Held, kept: Held
-                              ) -> Callable[[jax.Array], Result]:
-    """The start's `program` (`StartBuild.program`) over the held tree `placed_held` splits: `taken`
-    donated, for the outputs to take its buffers over, and `kept` not, as no output takes those and JAX only
-    warns of a donation it cannot use. They are freed as the caller drops them. Its draws lowered as a
-    fresh state's are (`drawing`)."""
-
-    def taken_over(key: jax.Array) -> Result:
-        with drawing():
-            return program(_held_leaves(taken), _held_leaves(kept), key)
-
-    return taken_over
-
-
 def _held_leaves(tree) -> list:
     """One of the held tree's two trees as its places' leaves, None where the other holds the leaf."""
     return jax.tree.leaves(tree, is_leaf=lambda leaf: leaf is None)
@@ -555,7 +537,7 @@ seconds tell its work from the step's (`dew.training.ahead.AheadOfTime.planned_p
 
 def start_program[Held, Result](function: Callable[[Held, jax.Array], Result], shardings: Placements,
                                 like: Held) -> OuterProgram:
-    """The program `taking_over` runs, over the held tree's two trees as their leaves (`_held_leaves`) and
+    """The program `placed_start` runs, over the held tree's two trees as their leaves (`_held_leaves`) and
     the key, the tree rebuilt within it in the structure of `like`, either of the two: one program
     whichever arrays or shapes it is called or compiled over (`start_compiled`), whose arguments' structure
     holds none of the held tree's own, which an initializer's functions may be part of, so a start compiled
@@ -692,7 +674,9 @@ def placed_start(start: StartBuild, initializer: Initializer, key: jax.Array, ab
     where it did (`StartBuild.program`); the held leaves at the positions `owned` names, the caller's own
     (`placed_held`), taken over as they are."""
     taken, kept = placed_held(initializer, abstract.variables, shardings.variables, mesh, start.shared, owned)
-    built = taking_over(start.program(taken), taken, kept)(key)
+    program = start.program(taken)
+    with drawing():
+        built = program(_held_leaves(taken), _held_leaves(kept), key)
     if start.frozen is None:
         return built
     state, made = built

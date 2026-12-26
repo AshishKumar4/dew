@@ -96,8 +96,7 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from dew.nn.kernels.options import Compiling
-    from dew.objectives.base import Objective
-    from dew.training._candidates import RunShape
+    from dew.training._candidates import RunShape, StepSettings
     from dew.training.distributed import StartBuild
     from dew.training.phase_passes import PhasePasses
     from dew.training.planning import Planned
@@ -1816,7 +1815,42 @@ class Start:
     """Whether its build is the one its process keeps for the trainer's refits (`traced_draw`'s, under the
     trainer's step key): only such a build's program a refit reads again (`start_build`)."""
     restoring: Future[tuple[TrainState, bytes | None]] | None = None
-    """A resumed start's array read. Its data position has already been admitted on the caller."""
+    """An array read or fresh draw under way. The caller has already admitted the input cursor."""
+
+    def pending(self, mesh: Mesh) -> int | Callable[[], tuple[TrainState, bytes | None]]:
+        """The state bytes still to place, or the placement to finish before measuring free memory."""
+        return self.unplaced(mesh) if self.restoring is None else self.restoring.result
+
+    def draw[L, E](self, objective: Objective[L, E], mesh: Mesh) -> Callable[[], TrainState]:
+        """Bind the held inputs before the plan selects a phase or changes the objective's remat."""
+        from dew.training.distributed import placed_start
+        from dew.training.execution import held_initializer
+
+        initializer, owned = held_initializer(objective, self.shardings.variables)
+        return functools.partial(placed_start, self.placing, initializer, self.key, self.abstract,
+                                 self.shardings, mesh, owned)
+
+    @contextlib.contextmanager
+    def preparing[L, E](self, step: StepSettings[L, E], run: FitRun, begun: Compiling | None
+                        ) -> Iterator[Start]:
+        """Fill a fresh state's pinned buffers beside planning. Keep a pool's placement collectives
+        in order with the planner's agreements and keep transfers out of live kernel timings.
+        A resume has its own read already under way."""
+        from dew.nn.kernels.options import attempting
+
+        if (self.resume is not None or step.tune_kernels or jax.process_count() > 1
+                or not any(s.memory_kind == "pinned_host" for s in jax.tree.leaves(self.shardings))):
+            yield self
+            return
+        draw = self.draw(step.objective, step.device_mesh)
+        run.start_compiling = None
+
+        def initialized() -> tuple[TrainState, bytes | None]:
+            with attempting(begun):
+                return jax.block_until_ready(draw()), None
+
+        with run.startup.beside("draw", initialized) as ready:
+            yield dataclasses.replace(self, restoring=ready)
 
     @property
     def placed_variables(self) -> Variables:

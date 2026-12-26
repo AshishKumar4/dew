@@ -148,7 +148,6 @@ from dew.training.distributed import (
     in_trainer_scope,
     marked,
     microbatch_shapes,
-    placed_start,
     ruled,
     stage_microbatches,
     start_compiling,
@@ -955,16 +954,14 @@ class Trainer(Generic[Loss, Effects]):
         key, abstract, shardings, resume = start.key, start.abstract, start.shardings, start.resume
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
-            from dew.training.execution import held_initializer, placed_host
-
-            host = self.host_master
-            initializer, owned = held_initializer(self.objective, shardings.variables, shared=host)
             if self.host_master:
+                from dew.training.execution import held_initializer, placed_host
+
+                initializer, _ = held_initializer(self.objective, shardings.variables, shared=True)
                 fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
                                     self.state_mesh, shardings)
             else:
-                fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh,
-                                     owned)
+                fresh = start.draw(self.objective, self.device_mesh)()
             return fresh, shardings, None
         if self.host_master:
             from dew.training.execution import banked_frozen
@@ -1114,10 +1111,9 @@ class Trainer(Generic[Loss, Effects]):
         """Compile against abstract state while initialization or restoration runs. Check the chosen
         plan again after placement and search from that rung if the real allocator is tighter."""
         with self.phase_passes.scoped(self, self._compiler):
-            pending = (start.restoring.result if start.restoring is not None
-                       else start.unplaced(self.device_mesh))
-            run.searched = self._compiler.planned_unplaced(self._stepping(), start.abstract, batch, pending,
-                                                           start.placed_variables)
+            run.searched = self._compiler.planned_unplaced(
+                self._stepping(), start.abstract, batch, start.pending(self.device_mesh),
+                start.placed_variables)
 
     @ruled
     def _compiled_plan(self, state: TrainState, batch: Batch, trials: Trials | None,
@@ -1729,6 +1725,7 @@ class Trainer(Generic[Loss, Effects]):
         the start compiles or restores. Return the placed state, shardings and completion status."""
         mesh, checkpoints, steps = self.device_mesh, self.checkpoints, plan.steps
         begun: Compiling | None = None
+        drawn: tuple[TrainState, Placement[TrainState]] | None = None
         if steps is not None and current > steps:
             raise ValueError(f"the run is at step {current}, past the {steps} asked for")
         if (bound := self._shape.examples) is not None and interval.consumed > bound:
@@ -1786,18 +1783,19 @@ class Trainer(Generic[Loss, Effects]):
                     with run.startup.phase("check", "checking the state fits"):
                         self._admit_fit(abstract, placed_first, fresh)
                     if fresh is not None:
-                        begun = self._compiled_fresh(run, fresh, placed_first)
+                        begun, drawn = self._compiled_fresh(run, fresh, placed_first)
             elif position is not None:
                 # Its first batch read, so its worker has restored the stream or started it again
                 # (`_prefetched`), which the run reports as it starts (`DataRestarted`).
                 waited_read(run, interval, agree=True, peek=True)
                 self._shape = staged(self._shape, stages_of(opened))
         with run.startup.phase("place", "placing the state"):
-            state, shardings = placed(begun)
+            state, shardings = placed(begun) if drawn is None else drawn
+            step = int(state.step)
+            if step != current:
+                raise ValueError(f"the checkpoint of step {current} holds a state at step {step}")
         if begun is not None:
             run.startup.overlapped = begun.taken.is_set()
-        if int(state.step) != current:
-            raise ValueError(f"the checkpoint of step {current} holds a state at step {int(state.step)}")
         started = FitStarted(current, steps,
             None if checkpoints is None or position is None else checkpoints.source(current),
             self._staging.tables.own_size(state.variables["params"]), mesh.devices.size,
@@ -1844,20 +1842,30 @@ class Trainer(Generic[Loss, Effects]):
             with run.startup.phase("initialize", "lowering the initial state"):
                 self._start_compiling(run, fresh)
 
-    def _compiled_fresh(self, run: FitRun, fresh: Start, placed: Batch) -> Compiling | None:
-        """Compile the first step beside state creation unless layout selection already planned it."""
+    def _compiled_fresh(self, run: FitRun, fresh: Start, placed: Batch
+                        ) -> tuple[Compiling | None, tuple[TrainState, Placement[TrainState]] | None]:
+        """Plan once the layout and first batch are admitted. Take any draw begun beside the plan."""
         if not self._compiles_beside():
-            return None
+            return None, None
         begun = self._start_compiling(run, fresh) if fresh.resume is None else None
+        mesh = self.device_mesh
+        drawn = None
         with run.startup.phase("compile", "compiling the step"), run.held():
-            # As the loop hands its step the batch, planned once: not past the layout's choice or an admission
+            # As the loop hands its step the batch, planned once, including at layout choice or admission.
             over = self._compiler.plan_signature(batch := handed(placed, self._shape.examples), self._shape)
             if run.searched != over and self._compiler.unplaced_validation(over) is None:
-                self._planned_unplaced(run, fresh, batch)
-            mesh = self.device_mesh
+                # A cold plan measures the mesh's links once. A simultaneous transfer would
+                # skew that measurement and the projection choices made from it on every refit.
+                self._compiler.links(mesh)
+                with fresh.preparing(self._settings(), run, begun) as start:
+                    self._planned_unplaced(run, start, batch)
+                    if start.resume is None and start.restoring is not None:
+                        state, _ = start.restoring.result()
+                        drawn = self._configured(state), fresh.shardings
             if fresh.resume is None:
-                self._compiler.refuse_unplaced(run.searched, lambda: fresh.freed(mesh), mesh, begun)
-        return begun
+                self._compiler.refuse_unplaced(
+                    run.searched, lambda: fresh.freed(mesh) if drawn is None else 0, mesh, begun)
+        return begun, drawn
 
     def _start_compiling(self, run: FitRun, start: Start) -> Compiling | None:
         """`start`'s program compiling in a thread of its own (`start_compiling`), begun once a fit, by the
@@ -1894,8 +1902,7 @@ class Trainer(Generic[Loss, Effects]):
             self._update_known()
             self._handed_ahead()
             placed_vars = abstract.variables if fresh is None else fresh.placed_variables
-            pending = (None if fresh is None else fresh.restoring.result if fresh.restoring is not None
-                       else fresh.unplaced(self.device_mesh))
+            pending = None if fresh is None else fresh.pending(self.device_mesh)
             with (_restoring.with_state_objective(self, abstract),
                   self.phase_passes.scoped(self, self._compiler)):
                 held = self._compiler.pretrace_admit(self._stepping(), abstract, handed_first, placed_vars,

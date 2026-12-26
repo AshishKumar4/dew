@@ -116,12 +116,25 @@ def test_a_scheduled_optimizer_keeps_its_rates_on_the_device_and_trains_as_the_r
     horizons and update counts stay on the device, which the run computes its reported rate on before its
     first step (`with_horizons`), and it trains the resident run's model exactly (row 15761: every leaf
     on the host, a GH200's run failed XLA's host offload, E1200, before step 0)."""
+    from recording import RecordingTracker
+
     from dew.optim import Cosine, OptimConfig
 
-    def run(layout):
-        return trained(layout, 0, 4, optimizer=OptimConfig(lr=0.1, schedule=Cosine(warmup_steps=1)))
+    def run(layout, tracker=None):
+        return trained(layout, 0, 4, tracker=tracker, optimizer=OptimConfig(
+            lr=0.1, schedule=Cosine(warmup_steps=1)))
 
-    on_host, on_device = run(HOST), run(DEVICE)
+    log = RecordingTracker()
+    with jax.set_mesh(MeshSpec().build(jax.devices())):
+        on_host = run(HOST, log)
+    on_device = run(DEVICE)
+    # The pinned draw starts after validating the whole state. Planning and placing overlap,
+    # and the allocator sees the finished draw before the fit dispatches its first update.
+    started = next(report for _, report in log.scalars if "startup/result_seconds" in report)
+    assert started["startup/start_overlapped"] == 1
+    assert (started["startup/check_end_s"] <= started["startup/compile_begin_s"]
+            <= started["startup/draw_begin_s"] < started["startup/draw_end_s"]
+            <= started["startup/place_end_s"] <= started["startup/dispatch_begin_s"])
     scalars = [leaf for leaf in jax.tree.leaves(on_host.opt_state) if leaf.ndim == 0]
     assert scalars and memory_kinds(scalars) == {"device"}
     assert identical(on_host.variables, on_device.variables)
