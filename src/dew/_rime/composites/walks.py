@@ -50,18 +50,17 @@ def _diagonal_scan_decomp(*operands: jax.Array, span_tokens: int,
 
 def _diagonal_scan_bwd_decomp(*operands: jax.Array, span_tokens: int,
                               uses_pdl: bool = False) -> tuple[jax.Array, ...]:
-    """Each channel's gradients, its decay's share its own (the caller sums a group's): of the forward's
-    meaning from the call's entering state, the first span's entering state."""
+    """The writes', the decays' (a group's channels' shares summed in fp32) and the entering state's
+    gradients of the forward's meaning from the call's entering state, the first span's entering state."""
     del uses_pdl
     x, g, entering, *starts, dy, dfinal = operands
     given = starts[0] if starts else None
-    decays = jnp.repeat(g, x.shape[-1] // g.shape[-1], axis=-1)
 
-    def walked(x, decays, state):
-        out, final, _ = _diagonal_meaning(x, decays, state, given, span_tokens)
+    def walked(x, g, state):
+        out, final, _ = _diagonal_meaning(x, g, state, given, span_tokens)
         return out, final
 
-    _, pulled = jax.vjp(walked, x, decays, entering[:, 0])
+    _, pulled = jax.vjp(walked, x, g, entering[:, 0])
     dx, dg, dstate = pulled((dy.astype(x.dtype), dfinal.astype(jnp.float32)))
     return dx.astype(x.dtype), dg.astype(g.dtype), dstate.astype(jnp.float32)
 
@@ -80,8 +79,9 @@ def diagonal_scan_bwd(x: jax.Array, g: jax.Array, entering: jax.Array, dy: jax.A
                       starts: jax.Array | None = None, *, span_tokens: int,
                       uses_pdl: bool = False) -> tuple[jax.Array, ...]:
     """Emit `rime.diagonal_scan_bwd`: `x`, `g`, the forward's `entering`, the documents, `dy [B, T, C]` in
-    x's dtype and `dfinal [B, C]` fp32; `(dx in x's dtype, dg [B, T, C] in g's, each channel's share of its
-    decay's, dstate [B, C] fp32)`, every state recomputed from its span's entering one."""
+    x's dtype and `dfinal [B, C]` fp32; `(dx in x's dtype, dg [B, T, C / G] in g's, each decay's gradient its
+    group's channels' shares summed, dstate [B, C] fp32)`, every state recomputed from its span's entering
+    one."""
     operands = (x, g, entering, *(() if starts is None else (starts,)), dy, dfinal)
     return _emit("rime.diagonal_scan_bwd", _diagonal_scan_bwd_decomp, *operands, span_tokens=span_tokens,
                  uses_pdl=uses_pdl)

@@ -300,11 +300,12 @@ def test_a_kernels_price_states_the_compiler_its_branch_lowers_for(monkeypatch):
 
 
 def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xla_flags(monkeypatch):
-    """Under `kernels.use(attention="xla")`, a mixed program with a selector-chosen Rime grouped GEMM keeps
-    its `__rime$kernel` launch because the lowered module holds a `rime.*` composite; a plain XLA GEMM under
-    `kernels.use(grouped_matmul="xla")` compiles without `RIME_REWRITER_PASS` and unions it with any passes
-    already named in `XLA_FLAGS` (`options.without_pass`), as a block disabling it (`options.compiled_with`)
-    does."""
+    """Under `kernels.use(attention="xla")`, a mixed program with a selector-chosen Rime grouped GEMM beside
+    plain XLA matmul disables only `RIME_FUSION_PASS` so explicit `rime.*` composites keep their
+    `__rime$kernel` launches while Stage 5 plain-HLO fusion stays off (row 20248); a plain XLA GEMM under
+    `kernels.use(grouped_matmul="xla")` compiles without `RIME_FUSION_PASS` and unions it with any passes
+    already named in `XLA_FLAGS` (`options.without_pass`), as a block disabling `RIME_REWRITER_PASS`
+    (`options.compiled_with`) does."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -323,10 +324,11 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
 
     with compiling_for("sm103", mesh), kernels.use(attention="xla"):
         mixed = options.program(
-            lambda a, b, s: gemm.gemm(a, b, s, out_dtype=jnp.bfloat16)
+            lambda a, b, s: (gemm.gemm(a, b, s, out_dtype=jnp.bfloat16), a @ a)
         ).compiled(x, w, sizes)
     (mixed_mod,) = hlo.compiled_modules(mixed)
-    assert any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(mixed_mod))
+    rime_calls = [op for op in hlo.instructions(mixed_mod) if op.custom_call_target == "__rime$kernel"]
+    assert len(rime_calls) == 1, rime_calls
 
     monkeypatch.setenv("XLA_FLAGS", "--xla_disable_hlo_passes=horizontal-loop-fusion")
     with compiling_for("sm103", mesh), kernels.use(grouped_matmul="xla"):
@@ -335,12 +337,14 @@ def test_xla_choice_disables_stage5_without_dropping_other_rime_composites_or_xl
         plain_compiled = options.program(lambda a, b: a @ b).compiled(x, x)
     assert targeted_opts is not None
     disabled = set(str(targeted_opts[options.DISABLED_PASSES]).split(","))
-    assert {"horizontal-loop-fusion", options.RIME_REWRITER_PASS} <= disabled, targeted_opts
+    assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS} <= disabled, targeted_opts
+    assert options.RIME_COMPOSITE_PASS not in disabled, targeted_opts
     (plain_mod,) = hlo.compiled_modules(plain_compiled)
     assert not any(op.custom_call_target == "__rime$kernel" for op in hlo.instructions(plain_mod))
 
-    # A block compiling as XLA writes it: its disabled pass joins the run's own, which an option replaces.
+    # A block compiling as XLA writes it: both Rime passes join the run's own, which an option replaces.
     with options.compiled_with({options.DISABLED_PASSES: options.RIME_REWRITER_PASS}):
         written = options.compiler_options()
     written_disabled = set(str(written[options.DISABLED_PASSES]).split(","))
-    assert {"horizontal-loop-fusion", options.RIME_REWRITER_PASS} <= written_disabled, written
+    assert {"horizontal-loop-fusion", options.RIME_FUSION_PASS,
+            options.RIME_COMPOSITE_PASS} <= written_disabled, written

@@ -52,7 +52,7 @@ class DiagonalCase:
     starts: bool
 
     def walk(self, sm: str) -> tuple | None:
-        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_planned`, `diagonal_span`) on
+        """Its walk's arguments to Rime's queries (`rows_dispatch.diagonal_declined`, `diagonal_span`) on
         `sm`'s device of the target's multiprocessors (`rows_dispatch.target_facts`), None where a dtype is
         none Rime's walk reads."""
         tags = _rime_rows.io_dtype_tag(self.dtype), _rime_rows.io_dtype_tag(self.gate_dtype)
@@ -72,12 +72,12 @@ SUPPORTS: tuple[Requirement[DiagonalCase], ...] = (
 
 
 def _rime_diagonal_declined(case: DiagonalCase, sm: str) -> str | None:
-    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_planned`); None where it
-    takes it."""
+    """Why Rime's channel walk declines the call on `sm` (`rows_dispatch.diagonal_declined`, its planner's
+    reason); None where it takes it."""
     walk = case.walk(sm)
     if walk is None:
         return f"the walk reads no {case.shape} rows of {case.dtype} writes and {case.gate_dtype} gates"
-    return None if _rime_rows.diagonal_planned(*walk) else f"the channel walk declines {case.shape} rows"
+    return _rime_rows.diagonal_declined(*walk)
 
 
 RIME_DIAGONAL = _rime_rows.rime_kernel(SUPPORTS, _rime_diagonal_declined, "diagonal scan")
@@ -140,7 +140,7 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
     """`diagonal_scan` on Rime's walk, its reverse Rime's backward walk (`rime.diagonal_scan_bwd`) from the
     forward's spans' entering states, which the binder keeps between them (`Realization.forward`): `state`
     `[B, D]` fp32, `starts` `[B, S]` int32 or None, `span_tokens` the walk's span
-    (`rows_dispatch.diagonal_span`). A decay a group's gradient is its channels' shares summed."""
+    (`rows_dispatch.diagonal_span`). The walk sums each decay's gradient over its group's channels."""
 
     def value(x, g, state, starts):
         return tuple(_rime_composites.diagonal_scan(x, g, state, starts, span_tokens=span_tokens)[:2])
@@ -154,12 +154,9 @@ def _rime_scan(x, g, state, starts, span_tokens: int):
         # never are).
         x, g, _, starts = operands
         dy, dfinal = cotangents
-        dx, shares, dstate = _rime_composites.diagonal_scan_bwd(
+        formed = _rime_composites.diagonal_scan_bwd(
             x, g, entering, jnp.asarray(dy, x.dtype), jnp.asarray(dfinal, jnp.float32), starts,
             span_tokens=span_tokens)
-        group = x.shape[-1] // g.shape[-1]
-        dg = shares if group == 1 else jnp.sum(shares.astype(jnp.float32).reshape(*g.shape, group), axis=-1)
-        formed = (dx, dg.astype(g.dtype), dstate)
         return tuple(formed[index] for index in live)
 
     def portable(x, g, state, starts):

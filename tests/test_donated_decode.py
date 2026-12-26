@@ -259,8 +259,8 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(stepping, laye
 @COMPILES_ON_CPU
 def test_a_state_held_in_float32_is_updated_in_place_by_rimes_step_of_it():
     """The generation above at the highest precision, whose delta nets hold their states in float32: Rime
-    steps each by its step of a state alone (`recurrence.rime_step_plan`), not the staged one that runs the
-    layer's conv and norm with it, and writes it where the loop holds it."""
+    steps each by its step of a state alone (`recurrence.rime_step_declined`), not the staged one that runs
+    the layer's conv and norm with it, and writes it where the loop holds it."""
     _assert_generates_in_place('rime', 'plain', Sample(), precision='highest')
 
 

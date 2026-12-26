@@ -922,29 +922,28 @@ def _rime_packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: ja
 @functools.cache
 def _mxfp8_read(*, grouped: bool) -> str:
     """The program Rime's GEMM reads an `MxFp8Bank`'s codes through, its elements: each E4M3 code (its lane,
-    widened exactly) times its 32-deep block's E8M0 scale (`bits.e8m0_decoded`, a side over the bank's rows
-    and blocks of its depth, a bank's by its group), exact in bfloat16."""
+    widened exactly) times its 32-deep block's native E8M0 scale (a side over the bank's rows and blocks of
+    its depth, a bank's by its group), exact in bfloat16."""
     from dew._rime import hooks as rime_hooks
 
     from .templates.axes import depth_blocks
 
     axes = (*((GROUPS,) if grouped else ()), 'rows', depth_blocks(MXFP8_BLOCKS.depth))
-    tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.uint8)
-    return rime_hooks.program(lambda code, scale: code * bits.e8m0_decoded(scale), 1, [(tile, axes)],
+    tile = jax.ShapeDtypeStruct((rime_hooks.TILE[0], 1), jnp.float8_e8m0fnu)
+    return rime_hooks.program(lambda code, scale: code * scale.astype(jnp.float32), 1, [(tile, axes)],
                               ('rows', 'depth'), jnp.float32, (jnp.bfloat16,)).text
 
 
 MXFP8_READ = RimeRead(None, _mxfp8_read)
 """Rime's read of an `MxFp8Bank`'s matrices where they lie: each E4M3 code a lane through `_mxfp8_read`, the
-block scales' bytes the read's one side."""
+block scales the read's one native `float8_e8m0fnu` side."""
 
 
 def _rime_mxfp8(rows: jax.Array, codes: jax.Array, scales: jax.Array, sizes: jax.Array, gather, first, *,
                 dense: bool) -> jax.Array:
     """The MXFP8 product's launch at its operands (`_rime_packed`'s order): Rime's read of its codes where
-    they lie (`rime_read` of `MXFP8_READ`), its E8M0 scales' bytes the read's side, its rows `gather`'s where
-    given, a stack's layer's from `first`."""
-    scales = jax.lax.bitcast_convert_type(scales, jnp.uint8)
+    they lie (`rime_read` of `MXFP8_READ`), its native `float8_e8m0fnu` scales the read's side, its rows
+    `gather`'s where given, a stack's layer's from `first`."""
     return rime_read(rows, codes, sizes, scales, read=MXFP8_READ, dense=dense, gather=gather, first=first)
 
 

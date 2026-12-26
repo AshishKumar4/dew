@@ -1480,16 +1480,18 @@ class DecodeCase:
 
 
 def _rime_decode_declined(case: DecodeCase, sm: str) -> str | None:
-    """Why Rime does not step the decode tokens of `case` between its caller's conv and norm on `sm`; None
-    where it does: the staged step of its call's tokens where it plans one (`recurrence.rime_token_plan`, a
-    verify's last state kept), else `rime.recurrence_step` of a call's one token (`recurrence._launched`'s
-    order)."""
-    if recurrence.rime_token_plan(case.hooks, case.shape, case.dtype, case.io_dtype, tokens=case.tokens):
+    """Why Rime does not step the decode tokens of `case` between its caller's conv and norm on `sm`, each
+    launch's reason; None where it does: the staged step of its call's tokens where it plans one
+    (`recurrence.rime_token_declined`, a verify's last state kept), else `rime.recurrence_step` of a call's
+    one token (`recurrence._launched`'s order)."""
+    staged = recurrence.rime_token_declined(case.hooks, case.shape, case.dtype, case.io_dtype, sm,
+                                            tokens=case.tokens)
+    if staged is None:
         return None
-    if case.tokens == 1 and recurrence.rime_step_plan(case.hooks, case.shape, case.dtype, case.io_dtype, sm):
-        return None
-    return (f"neither the staged step of {case.tokens} tokens nor the step of one plans a {case.dtype} "
-            f"state {case.shape}")
+    if case.tokens != 1:
+        return f"the staged step of {case.tokens} tokens: {staged}"
+    step = recurrence.rime_step_declined(case.hooks, case.shape, case.dtype, case.io_dtype, sm)
+    return None if step is None else f"the staged step: {staged}; the step of one token: {step}"
 
 
 def _step_fits(case: DecodeCase, *, fused: bool) -> bool:

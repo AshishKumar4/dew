@@ -1361,7 +1361,11 @@ def test_a_product_named_on_rimes_gemms_runs_its_derivatives_on_rimes_gemms_too(
     assert taken == {("rime", None): 3}, taken
     emitted = sorted(call.name for call in kernel_calls(lowered) if call.kind == "rime")
     natives = [binary for binary in assembled.binaries(lowered.compile()) if binary.kind == "rime"]
-    assert emitted == ["gemm", "gemm", "grouped_tgmm"] and len(natives) == 3, (emitted, natives)
+    # Narrow bf16 dense GEMMs on sm103 split K through FP32 sums + finish (`rime_gemm_s4_finish_`).
+    products = [binary for binary in natives if "_finish_" not in binary.kernel]
+    assert (emitted == ["gemm", "gemm", "grouped_tgmm"] and len(products) == 3
+            and all(binary.kernel.startswith(("rime_gemm_", "rime_tgmm_")) for binary in natives)), (
+        emitted, natives)
     read = [call for call in kernel_calls(lowered) if call.name == "gemm"]
     assert all(specs[1].shape in {shape for shape, _ in call.signature[0]} for call in read), read
 
@@ -1917,7 +1921,7 @@ def test_a_fused_decode_token_steps_in_rimes_staged_launch_and_so_do_a_verify_an
 def test_a_decode_token_between_its_layers_conv_and_norm_steps_on_rime_whatever_its_states_dtype():
     """A gated delta net's decode token between its own conv and norm (`linear.decode_step` under `STEP`),
     lowered for an sm103 over two rows of two value heads 128 wide: in Rime's staged step of the one token
-    (`recurrence.rime_token_plan`), its gates formed in its launch, whatever its state's dtype (row 19765:
+    (`recurrence.rime_token_declined`), its gates formed in its launch, whatever its state's dtype (row 19765:
     `rime.recurrence_step` took an fp32 state's gates formed in launches of their own), compiled to its
     native kernel; never in the template's step (`templates.recurrence.step`). Mixed streams step in the
     value's and state's working dtype, fp32, the output in the value's dtype: bf16 queries and keys beside
