@@ -38,7 +38,7 @@ from jax.sharding import PartitionSpec as P
 from dew import _cache, quantization
 from dew._rime import composites
 from dew.batch import Variables
-from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, mesh_axes, spec_axes
+from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes, logical_spec, spec_axes
 from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, captures_any_method, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
@@ -363,6 +363,12 @@ def sequence_router_losses(scores: jax.Array, indices: jax.Array, alpha: float) 
     return global_router_loss(stats, alpha)[:, 0]
 
 
+def _all_rows(rows: P) -> bool:
+    """Whether each device holds the full token set used by the router's histogram."""
+    mesh = jax.sharding.get_abstract_mesh()
+    return all(mesh.shape[axis] == 1 for axis in spec_axes(rows))
+
+
 def load_balance_update(counts: jax.Array, rate: jax.typing.ArrayLike) -> jax.Array:
     """Bias displacement from nonnegative per-expert counts.
 
@@ -566,9 +572,7 @@ class Router(nn.Module):
     def counted(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None, *,
                 counting: bool = True) -> tuple[jax.Array, jax.Array, jax.Array | None]:
         """`__call__`'s weights and experts, and each expert's count of the slots chosen `[E]` int32 where the
-        fused router counts them in its launch (one token row, `kernels.router.routed`'s) and `counting`,
-        else None: the group sizes a dispatch of these slots reads (`expert_dispatch`'s `sizes`, row
-        14176)."""
+        fused router counts all rows on the device. A split dispatch counts its own slots locally."""
         logits = self.logits(x)
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
@@ -579,16 +583,19 @@ class Router(nn.Module):
         form = self.form
         bias = self.bias.value if self.expert_bias else None
         operands = (logits, *(() if bias is None else (bias,)))
-        # Counts are group sizes for a single token globally, never for each shard's first token.
-        launched = composites.launch(routed, *operands, form=form,
-                                     counted=counting and math.prod(logits.shape[:-1]) == 1)
+        counted = counting and (rows is None or _all_rows(rows))
+        launched = composites.launch(routed, *operands, form=form, counted=counted)
         case = RouterCase(whole=rows is not None or not automatic_axes(),
                           own=self._chooses_by_scores(tokens, media, routes, blocks),
                           dtype=jnp.dtype(logits.dtype), launch=launched)
         if select(ROUTER, case).kernel == 'rime':
             local = functools.partial(routed, **dict(launched.attrs))
-            weights, indices, scores, *counts = (local(*operands) if rows is None else
-                                                 on_shards(local, rows, operands, whole=(1,)))
+            if rows is None:
+                choices = local(*operands)
+            else:
+                outputs = (rows, rows, rows, P()) if counted else rows
+                choices = on_shards(local, rows, operands, whole=(1,), out_specs=outputs)
+            weights, indices, scores, *counts = choices
             # Selection captures and the auxiliary loss both read the assembled scores.
             if captures_any_method(self):
                 selection = self.selection(scores)
@@ -1581,8 +1588,7 @@ def _dispatched[Parameters](
                                   dropped=capacity is not None)
     # Every device holds every row where no axis larger than one splits them: its slots are the routing's
     # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
-    whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
-    counted = sizes if not exchanging and whole else None
+    counted = sizes if not exchanging and _all_rows(routing) else None
 
     # The axes splitting the routed rows, a pipeline's stage none of them (its stages run other layers).
     rows_axes = tuple(sorted(split - {STAGE_AXIS}))
@@ -2295,7 +2301,8 @@ class SparseMLP(nn.Module):
 
     def __call__(self, x, tokens=None, media=None, routes: Routes | None = None, blocks=None):
         # The router's counts of its slots where it counts them, the experts' group sizes (row 14176).
-        weights, indices, sizes = self.gate.counted(x, tokens, media, routes, blocks)
+        weights, indices, sizes = self.gate.counted(x, tokens, media, routes, blocks,
+                                                    counting=self.capacity_factor is None)
         shared = None
         if self.shared is not None:
             shared = self.shared_experts(x)

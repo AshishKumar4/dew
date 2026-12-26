@@ -143,6 +143,22 @@ def test_the_sparse_latent_kernel_holds_every_order():
                               truth_fn=plain, plain_fn=plain, seeds=8, taking=_SPARSE_ORDERS)
 
 
+def test_sparse_latent_prefill_keeps_its_large_query_batch_on_rime():
+    from dew.nn.sparse_selection import sparse_latent_attention
+
+    def sparse(*args):
+        return sparse_latent_attention(*args, scale=192 ** -0.5)
+
+    rows, length, heads, rank = 16, 4096, 16, 128
+    specs = [jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in (
+        (rows, length, heads, 128), (rows, length, heads, 64), (rows, length, rank), (rows, length, 64),
+        (rank, heads, 128), (rank, heads, 128))]
+    with generation.assumed("sm90"), generation.routes() as routes:
+        jax.eval_shape(sparse, *specs, jax.ShapeDtypeStruct((rows, length, 256), jnp.int32))
+    sparse_calls = [r.kernel for r in routes if r.choice == generation.Choice.SPARSE_ATTENTION]
+    assert sparse_calls == ["rime"], routes
+
+
 def test_a_fused_attention_call_in_forward_mode_holds_every_order():
     """`attention.forward_differentiable` holds every derivative order."""
     shape = (1, 16, 2, 16)

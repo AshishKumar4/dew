@@ -1287,8 +1287,8 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
                                    fp32_statistics=True)
         return jax.vjp(norm, x, scale)[1](cotangent)
 
-    def check(chip, rows, width, step):
-        def spec(*shape, dtype=jnp.bfloat16):
+    def check(chip, rows, width, step, input_dtype=jnp.bfloat16):
+        def spec(*shape, dtype=input_dtype):
             return jax.ShapeDtypeStruct(shape, dtype)
 
         stream = spec(rows, 4, width)
@@ -1303,6 +1303,7 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
 
     for rows in (256, 8192):
         check("sm90", rows, 2048, injected)
+    check("sm103", 256, 2048, plain, jnp.float32)
     for width in (2048, 2560, 3072, 4096):
         for step in (plain, injected):
             check("sm103", 256, width, step)

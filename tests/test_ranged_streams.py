@@ -20,10 +20,13 @@ from flax import linen as nn
 from generation_support import RIME_LAUNCHES
 from interop_support import assert_restores
 from model_support import attending
-from reference_error import assert_as_exact, dew_path
+from reference_error import assert_as_exact, dew_path, with_gradients
 
 from dew.interop import Pretrained, PretrainedDecoder
 from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.hyper_connections import GatedRead, GatedResidual, HyperConnections
+from dew.nn.kernels import generation
+from dew.nn.kernels.lowered import kernel_calls
 
 FIXTURES = Path(__file__).parent / "fixtures" / "hf"
 
@@ -118,15 +121,8 @@ def test_streams_over_a_range_spanning_the_stack_compute_the_whole_stacks(name):
 
 @pytest.mark.parametrize("one_stream", [False, True], ids=["fixture", "one stream"])
 def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(one_stream):
-    """A bf16 Qwen4-Exp decoder's gated sites each read their normed streams, `[B, S, H·D]` rows, in one
-    product, their down and inject maps' kernels side by side (`joined.concatenated_dense`): no product of
-    them writes an inject's `H` columns alone, so the rows are read once where two products read them, and in
-    reverse one product's cotangent of them is formed where two were summed (row 16709). One stream's write
-    joins its feed-forward's norm seam as several streams' does, a group of one (`norms.Injected`)."""
-    from jax.core import ShapedArray
-
+    """Down and injection projections read the normalized streams in one product, even for one stream."""
     from dew.nn import programs
-    from dew.nn.kernels.generation import chosen as kernel_choices
 
     loaded = _loaded("qwen4-exp-tiny")
     model = loaded.model.clone(dtype=jnp.bfloat16)
@@ -136,23 +132,18 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(on
         model = model.clone(hyper_connections=dataclasses.replace(model.hyper_connections, hc_mult=1))
         variables = jax.eval_shape(model.init, jax.random.key(0), ids)
     streams = model.hyper_connections.hc_mult
-    with kernel_choices(layer_scan="plain"):
+    with generation.chosen(layer_scan="plain"):
         closed = jax.make_jaxpr(lambda variables: model.apply(variables, ids))(variables)
 
-    def shape(var) -> tuple[int, ...]:
-        aval = var.aval
-        return tuple(aval.shape) if isinstance(aval, ShapedArray) else ()
-
-    def contracted(equation) -> int:
-        (contracting, _), _ = equation.params["dimension_numbers"]
-        rows = shape(equation.invars[0])
-        return math.prod(rows[axis] for axis in contracting) if rows else 0
-
-    products = [shape(equation.outvars[0]) for equation in programs.equations(closed.jaxpr)
-                if equation.primitive.name == "dot_general"
-                and contracted(equation) == streams * model.emb_features]
+    products = []
+    for equation in programs.equations(closed.jaxpr):
+        if equation.primitive is jax.lax.dot_general_p:
+            (axes, _), _ = equation.params["dimension_numbers"]
+            shape = programs.shape_of(equation.invars[0])
+            if math.prod(shape[i] for i in axes) == streams * model.emb_features:
+                products.append(programs.shape_of(equation.outvars[0]))
     rank = model.hyper_connections.hc_lowrank
-    assert rank is not None, "a gated decoder's sites read through a low-rank down projection"
+    assert rank is not None
     joined = [written for written in products if written[-1:] == (rank + streams,)]
     alone = [written for written in products if written[-1:] == (streams,)]
     # One stream's inject is one column, as other products of one column are (a shared expert's gate): its
@@ -168,21 +159,12 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(on
 
 @RIME_LAUNCHES
 def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
-    """A bf16 Qwen4-Exp gated site (`hyper_connections.GatedResidual`) lowered for H100s under a trainer's
-    layout, forward and reverse, the fused norm chosen: on an automatic data axis splitting its rows it runs
-    the launches it runs on one device, each device's on its own rows, its streams' norm named its rows'
-    axes and its read its up projection's narrowed product on each device's rows, where
-    on the data axis the chosen norm refused its unnamed placement and the product's launch its split
-    operands (row 16782)."""
+    """Split and whole gated reads use the same norm and projection launches in both directions."""
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
-    from reference_error import with_gradients
 
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
-    from dew.nn.hyper_connections import GatedRead, GatedResidual
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.sharding import placing
 
     model = _loaded("qwen4-exp-tiny").model
@@ -196,22 +178,44 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
         assert isinstance(gated, GatedRead)
         return gated.read
 
-    def step(variables, streams, cotangent):
-        return with_gradients(read)(variables, streams, cotangent)
-
     specs = (variables, streams, jax.ShapeDtypeStruct((2, 8, width), jnp.bfloat16))
     rows = PartitionSpec("data")
 
     def launches(placed: Expected | None) -> list[str]:
-        # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
         with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
               generation.chosen(rms_norm="rime")):
-            calls = kernel_calls(lowered_for(step, specs, "sm90", placed), unrun=True)
-        return sorted(call.name.split("__l")[0] for call in calls)
+            calls = kernel_calls(lowered_for(with_gradients(read), specs, "sm90", placed), unrun=True)
+        return sorted(call.name for call in calls)
 
     whole = launches(None)
     assert {"row_norm_fwd", "row_norm_bwd", "gemm"} <= set(whole), whole
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
+
+
+def _readers(lowered, count):
+    """Each native launch's inputs and the kernel output slots supplying its fp32 row statistics."""
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import element_type
+
+    module, = hlo.compiled_modules(lowered.compile())
+    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
+    launches = {name for name, op in entry.items() if op.custom_call_target == "__rime$kernel"}
+    for name in launches:
+        shapes, stats = set(), set()
+        for argument in entry[name].operands:
+            value = entry[argument]
+            shape = value.proto.shape
+            shapes.add(tuple(shape.dimensions))
+            if element_type(shape) != "f32" or math.prod(shape.dimensions) != count:
+                continue
+            while value.opcode in ("reshape", "bitcast"):
+                value = entry[value.operands[0]]
+            slot = None
+            if value.opcode == "get-tuple-element":
+                slot, value = value.proto.tuple_index, entry[value.operands[0]]
+            if value.name in launches:
+                stats.add((value.name, slot))
+        yield shapes, stats
 
 
 @RIME_LAUNCHES
@@ -221,11 +225,7 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(fact
     and injection share one product beside Rime's separate gated read."""
     from kernel_compile import lowered_for
 
-    from dew.nn.hyper_connections import GatedResidual, HyperConnections
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.norms import Injected
-    from dew.telemetry import hlo
 
     spec = HyperConnections(head="gated", hc_mult=4, hc_lowrank=256)
     site = GatedResidual(spec, 2048, dtype=jnp.bfloat16)
@@ -245,64 +245,55 @@ def test_a_gated_site_projects_the_streams_and_joins_injection_on_blackwell(fact
     assert ((rows, 2048), "bf16") in norm.signature[0], norm.signature
     products = [shape for call in calls if call.name == "gemm" for shape, _ in call.signature[1]]
     assert (rows, 260) in products and (rows, 4) not in products, products
-    module, = hlo.compiled_modules(lowered.compile())
-    entry = {op.name: op for op in hlo.instructions(module) if op.entry}
-    reads = {tuple(entry[name].proto.shape.dimensions)
-             for op in entry.values() if op.custom_call_target == "__rime$kernel" for name in op.operands}
-    assert (8192, 260) in reads and (8192, 4) not in reads, reads
+    consumers = list(_readers(lowered, rows * 4))
+    down, = [stats for shapes, stats in consumers if (8192, 260) in shapes]
+    assert all((8192, 4) not in shapes for shapes, _ in consumers)
+    # Injection weights have the same shape. Require the exact same statistic in both consumers.
+    assert any(stats & down for shapes, stats in consumers if (8192, 260) not in shapes
+               and ((rows, 8192) in shapes or (256, 8192) in shapes)), consumers
 
 
 @RIME_LAUNCHES
-def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
-    """The bf16 Qwen4-Exp decoder's training step (its gated sites and its per-layer n-gram embedding's key,
-    query and gated norms, `engram.PLELayer`) lowered for H100s on an automatic data axis splitting its rows,
-    the fused norm chosen: every norm takes the launch on each device's rows, named its rows' axes, where the
-    per-layer embedding's norms named none and the launch refused their placement."""
-    from jax.sharding import PartitionSpec
-    from kernel_compile import Expected, lowered_for
-    from reference_error import with_gradients
-
-    from dew.distributed.placement import Layout
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.generation import Choice
-    from dew.nn.sharding import placing
-
-    model = _loaded("qwen4-exp-tiny").model.clone(dtype=jnp.bfloat16)
-    ids = jax.ShapeDtypeStruct((2, 16), jnp.int32)
-    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
-    logits = jax.eval_shape(model.apply, variables, ids)
-
-    def step(variables, ids, cotangent):
-        return with_gradients(lambda variables: model.apply(variables, ids))(variables, cotangent)
-
-    rows = PartitionSpec("data")
-    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
-          generation.chosen(rms_norm="rime"), generation.routes() as taken):
-        lowered_for(step, (variables, ids, logits), "sm90", Expected((("data", 2),), (None, rows, rows),
-                                                                    frozenset()))
-    norms = [(route.site, route.kernel) for route in taken if route.choice == Choice.RMS_NORM]
-    assert norms and all(kernel == "rime" for _, kernel in norms), norms
-
-
-@RIME_LAUNCHES
-def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
-    """A decoder over hyper-connection streams (each site's read its streams summed at the site's weights,
-    `HyperConnections`), its training step lowered for an H100 with the fused norm chosen: each sublayer's
-    pre-norm reads the streams and their weights in its own launch, forward and back
-    (`norm_swiglu.collapsed_rms_norm`, Rime's `mhc_collapsed_norm`, the read formed there), where XLA summed
-    the streams into the read, written whole, and the norm read it again."""
+@pytest.mark.parametrize("kind", ["dense", "train", "master", "experts"])
+def test_projected_rows_use_their_saved_statistic_on_the_product_input(kind):
+    """The optimized projection reads the scale and row statistic along with the unscaled input."""
     from kernel_compile import lowered_for
-    from reference_error import with_gradients
 
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.backbones.decoder_block import _read_prenormed
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import gemm
+    from dew.nn.norms import RMSNorm
 
-    streams, batch, length = 4, 2, 8
-    model = CausalTransformer(vocab_size=32, emb_features=64, num_layers=1, num_heads=2, head_dim=32,
-                              mlp_features=128, max_seq_len=length, dtype="bfloat16",
-                              hyper_connections=HyperConnections(hc_mult=streams))
+    rows, depth, width = 512, 1024, 1536
+    matrix = (4, depth, width) if kind == "experts" else (depth, width)
+    matrix_dtype = jnp.float32 if kind == "master" else jnp.bfloat16
+    args = (jax.ShapeDtypeStruct((2, rows // 2, depth), jnp.bfloat16),
+            jax.ShapeDtypeStruct((depth,), jnp.float32), jax.ShapeDtypeStruct(matrix, matrix_dtype),
+            jax.ShapeDtypeStruct((4,), jnp.int32))
+
+    def projected(x, scale, w, sizes):
+        norm = RMSNorm(dtype=x.dtype, scale_after_cast=True).bind({"params": {"scale": scale}})
+        normalized = _read_prenormed(norm, x)
+        if kind == "experts":
+            return gemm.gemm(normalized.reshape(rows, depth), w, sizes, out_dtype=x.dtype,
+                             precision=jax.lax.Precision.DEFAULT, interpret_on_cpu=True)
+        return Dense(width, use_bias=False, dtype=x.dtype).apply({"params": {"kernel": w}}, normalized)
+
+    def trained(x, scale, w, sizes):
+        out, pull = jax.vjp(lambda x, scale: projected(x, scale, w, sizes), x, scale)
+        return out, *pull(out)
+
+    with generation.chosen(rms_norm="rime", grouped_matmul="rime"):
+        lowered = lowered_for(trained if kind == "train" else projected, args, "sm103")
+    launches = list(_readers(lowered, rows))
+    product, = [stats for shapes, stats in launches if {matrix, (depth,), (rows, depth)} <= shapes]
+    assert product, launches
+    if kind == "train":
+        assert any(product & stats for shapes, stats in launches
+                   if matrix not in shapes and (rows, depth) in shapes), launches
+
+
+def _decoder_step(model, batch, length):
     ids = jax.ShapeDtypeStruct((batch, length), jnp.int32)
     variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
     logits = jax.eval_shape(model.apply, variables, ids)
@@ -310,10 +301,41 @@ def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
     def step(variables, ids, cotangent):
         return with_gradients(lambda variables: model.apply(variables, ids))(variables, cotangent)
 
-    # Unnamed: a collapsed read beside its fp32 weight takes Rime's launch (row 20144), as every other norm.
-    calls = kernel_calls(lowered_for(step, (variables, ids, logits), "sm90"), unrun=True)
-    # A launch reading each row's stream weights: the norm's own read of the streams, its forward's outputs
-    # the read and its norm, its backward's the streams' cotangent among them.
+    return step, (variables, ids, logits), "sm90"
+
+
+@RIME_LAUNCHES
+def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
+    """Decoder, embedding and site norms all launch on sharded rows."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import Choice
+    from dew.nn.sharding import placing
+
+    model = _loaded("qwen4-exp-tiny").model.clone(dtype=jnp.bfloat16)
+    step = _decoder_step(model, 2, 16)
+    rows = PartitionSpec("data")
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          generation.chosen(rms_norm="rime"), generation.routes() as taken):
+        lowered_for(*step, Expected((("data", 2),), (None, rows, rows), frozenset()))
+    norms = [(route.site, route.kernel) for route in taken if route.choice == Choice.RMS_NORM]
+    assert norms and all(kernel == "rime" for _, kernel in norms), norms
+
+
+@RIME_LAUNCHES
+def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
+    from kernel_compile import lowered_for
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    streams, batch, length = 4, 2, 8
+    model = CausalTransformer(vocab_size=32, emb_features=64, num_layers=1, num_heads=2, head_dim=32,
+                              mlp_features=128, max_seq_len=length, dtype="bfloat16",
+                              hyper_connections=HyperConnections(hc_mult=streams))
+    calls = kernel_calls(lowered_for(*_decoder_step(model, batch, length)), unrun=True)
     collapsing = [call for call in calls if (batch * length, streams) in call.operands]
     assert {call.name for call in collapsing} == {"mhc_collapsed_norm"}, sorted(call.name for call in calls)
     directions = {any(shape[-1] == streams * model.emb_features for shape, _ in call.signature[1])
@@ -323,10 +345,7 @@ def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
 
 @pytest.mark.parametrize("groups", [1, 2])
 def test_a_collapsed_norm_reads_streams_of_any_leading_rank(groups):
-    """`RMSNorm.collapsed` of streams `[rows, H, D]`, rows flattened, reads what it reads of the same streams
-    `[B, S, H, D]`: each row's streams summed at its weights over the streams' own axis, the second to last
-    (`hyper_connections.collapse_by`), and the read's norm, a grouped norm's too, the same rows exactly. The
-    collapse summed the third axis whatever the rank, a flattened row's features."""
+    """Flattening the leading row axes preserves both the collapsed read and its grouped norm."""
     from dew.nn.norms import RMSNorm
 
     norm = RMSNorm(implementation="xla", groups=groups)
@@ -342,15 +361,9 @@ def test_a_collapsed_norm_reads_streams_of_any_leading_rank(groups):
 
 @RIME_LAUNCHES
 def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
-    """Rows' unweighted RMS norm (`norms.unweighted_rmsnorm`, as a DeepSeek V4 query's reads it) in fp32,
-    differentiated forward and lowered for an H100 with the fused norm chosen: the launch's portable path is
-    XLA's arithmetic alone, so the tangent is formed beside the forward's launch and the trace ends, where the
-    portable path asked the selector again, took the chosen kernel and bound its launch inside its own
-    derivative (row 16791)."""
+    """The unweighted RMS JVP runs one fused forward and its tangent in XLA."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.norms import unweighted_rmsnorm
     from dew.nn.sharding import RESIDUAL
 
@@ -366,10 +379,7 @@ def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
 
 
 def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
-    """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) and their derivative, compiled for
-    an H100: each token's norm scales the mixes' sums, not its row's entries, so the step holds at most one
-    fp32 buffer as large as the bf16 streams' rows (the product's cotangent of them), none of their
-    normalized rows nor their norm's terms."""
+    """The cotangent is the only permitted fp32 buffer the size of the full bf16 streams."""
     from kernel_compile import lowered_for
 
     from dew._cache import uncached
@@ -396,14 +406,7 @@ def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
 
 
 def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
-    """Qwen4-Exp's gated head (`hyper_connections.stream_head`'s `GatedResidual`) of a decoder computing in
-    bf16 over fp32 weights, as a run trains it, at the stack's end and left by a range's last layer under a
-    loop, reads the streams in bf16, its decoder's compute dtype, as its layers' gated sites do: handed no
-    dtype, its products promoted the bf16 streams to its fp32 weights, every array of its 4D-wide read and
-    of its gradient fp32."""
-
-    from dew.nn.hyper_connections import GatedResidual
-
+    """With fp32 master weights the head still reads bf16 streams in both whole and looped decoders."""
     loaded = Pretrained.load(FIXTURES / "qwen4-exp-tiny", dtype="bfloat16")
     whole = loaded.model.clone(dspark=None)
     looped = _spanning(whole).clone(loop=Loop(1, step_norm=False))
@@ -436,12 +439,8 @@ def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
 @attending("reference")
 @pytest.mark.parametrize("residual_in_fp32", [False, True], ids=["bf16 residual", "fp32 residual"])
 def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(residual_in_fp32):
-    """A bf16 Qwen4-Exp decoder's gated sites read their streams as the plain read states it; its
-    logits are as exact as the up projections' own calls give them, a capture of their outputs holding those
-    calls (check 1, against the float64 decoder; row 16709). Each site's read takes the dtype those calls
-    give it: fp32 where the residual, and so the normed rows, are."""
+    """Compare the narrowed read with calling its projections separately in both residual dtypes."""
     from dew.nn.dense import pre_call_capture
-    from dew.nn.hyper_connections import GatedRead, GatedResidual
 
     loaded = _loaded("qwen4-exp-tiny")
     model = loaded.model.clone(dtype=jnp.bfloat16, residual_in_fp32=residual_in_fp32)
