@@ -262,8 +262,8 @@ def test_a_held_archive_readies_its_calls_alone_and_only_while_its_run_holds_it(
         consulted.append(device.id)
         return {}
 
-    held, after = (SimpleNamespace(platform="gpu", process_index=jax.process_index(), id=next(_ORDINALS))
-                   for _ in range(2))
+    held, after = (SimpleNamespace(platform="gpu", process_index=jax.process_index(), id=next(_ORDINALS),
+                                   compute_capability="7.5", device_kind="Tesla T4") for _ in range(2))
     with handing(handed, ["__cublas$lt$matmul"]):
         runtime_started([held], probe=probe)
     runtime_started([after], probe=probe)

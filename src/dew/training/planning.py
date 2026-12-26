@@ -333,6 +333,7 @@ class Probe:
                 "compile_seconds": self.compile_seconds,
                 "beside": self.beside, "admitted": None if self.admitted is None else list(self.admitted),
                 "spent": dict(self.spent), **({} if self.commit is None else {"commit": self.commit}),
+                **({} if self.prepare is None else {"prepare": self.prepare}),
                 **({} if self.weight_gathers is None else {"weight_gathers": dict(self.weight_gathers)})}
 
     def named(self) -> str:
