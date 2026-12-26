@@ -311,17 +311,19 @@ def test_splash_compiles_for_a_v5e_with_libtpu():
 
     from dew.nn.attention import scaled_dot_product_attention
 
-    def call():
-        def step(query, key, value):
+    def call(masked=False):
+        def step(query, key, value, valid=None):
             def loss(q, k, v):
-                return jnp.sum(scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True)
-                               .astype(jnp.float32))
+                return jnp.sum(scaled_dot_product_attention(q, k, v, implementation="tpu", causal=True,
+                                                            key_valid=valid).astype(jnp.float32))
             return jax.grad(loss, argnums=(0, 1, 2))(query, key, value)
 
-        shape = jax.ShapeDtypeStruct((1, 2048, 4, 128), jnp.float32)
-        return step, (shape, shape, shape)
+        shape = jax.ShapeDtypeStruct((2 if masked else 1, 2048, 4, 128), jnp.float32)
+        keys = (jax.ShapeDtypeStruct(shape.shape[:2], bool),) if masked else ()
+        return step, (shape, shape, shape, *keys)
 
-    found = compile_tpu_kernels([support.KernelCase("splash fp32", call)], "v5e")
+    found = compile_tpu_kernels([support.KernelCase("splash fp32", call),
+                                 support.KernelCase("splash key validity", lambda: call(True))], "v5e")
     assert not [record for record in found if "error" in record], found
 
 

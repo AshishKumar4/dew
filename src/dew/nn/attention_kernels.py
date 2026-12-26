@@ -139,6 +139,8 @@ class AttentionCase:
     form: str = "fast"
     rows: int = 1
     launch: tuple[int, int, int] | None = None
+    splash_bytes: int = 0
+    """Per-device boolean mask storage, zero where Splash consumes structure and key IDs directly."""
     filled: bool = False
     """Whether the call weighs each key it hides at a logit of its own (`mask_fill`), which no decode kernel
     weighs: such a call is no decode step (`decodes`)."""
@@ -366,6 +368,10 @@ TPU_SUPPORTS = (
           row=INHERENT, kind='measured'),
     _Need('softcap', lambda case: case.softcap is None or case.splash_mask,
           "flash, which takes the call where splash's descriptor cannot, has no softcap", row=INHERENT),
+    _Need('splash_fits', lambda case: not case.splash_bytes or (limit := generation.device_memory()) is None
+          or case.splash_bytes <= limit,
+          lambda case: f"Splash's device mask needs {case.splash_bytes} bytes per device, past "
+                       f"{generation.device_memory()} available", row='20438', kind='measured'),
     _Need('flash_fits', lambda case: not _flash_case(case) or _dense_fits(case),
           lambda case: f"flash adds the call's bias and mask as one [B, H, Q, K] array beside its gradient, "
                        f"no larger than XLA's dense step's {_dense_peak(case)} bytes, past the "

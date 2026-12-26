@@ -72,7 +72,7 @@ from .attention_parallel import (
     tensor_shards,
     visibility_refused,
 )
-from .attention_tpu import compact_mask, splash_mask_descriptor, tpu_attention
+from .attention_tpu import compact_mask, key_columns, splash_grid, splash_inputs, tpu_attention
 from .decode_geometry import folded_attention, folds, grouped_query, grouped_rows
 from .documents import (
     CrossDocuments,
@@ -1658,8 +1658,6 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
     mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
     lengths, starts = key_value_seq_lengths, key_value_seq_starts
-    masked = with_key_starts(
-        mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
     facts = {"dtype": dtype, "precision": precision, "force_fp32_for_softmax": force_fp32_for_softmax,
              "softcap": softcap, "sinks": sinks, "causal": causal, "sliding_window": sliding_window,
              "mask": mask, "bias": bias, "segment_ids": segment_ids, "max_segments": max_segments,
@@ -1697,6 +1695,20 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     # A call Rime's planner declines whose scores would not fit whole runs as Rime's route runs it
     # (`attention_kernels.BLOCKWISE`), XLA walking each declined launch's composite.
     resolved = 'rime' if route.kernel in RIME_ATTENDED else route.kernel
+    if resolved == "tpu":
+        if not query.shape[-3] or not key.shape[-3]:
+            empty = varying_like(jnp.zeros_like(query, shape=(*query.shape[:-1], value.shape[-1])),
+                                 query, key, value)
+            out = _output_applied(empty, output_hook)
+            return checkpoint_name(out, Residual.CONTEXT) if context_named else out
+        # Keep a broadcast key mask compact for both visible_rows and the launch. Bits can
+        # already carry their own key validity, so leave additional masks separate there.
+        if key_runs is None and key_columns(mask):
+            columns = four_dimensional(jnp.asarray(mask, bool))[:, 0, 0]
+            key_valid = columns if key_valid is None else jnp.logical_and(key_valid, columns)
+            mask = None
+    masked = with_key_starts(
+        mask if lengths is None else with_key_lengths(mask, lengths, key.shape[-3]), starts, key.shape[-3])
     query, key, prologues, in_key = _prologues_kept(query, key, prologues, resolved, causal=causal,
                                                     fill=mask_fill, in_key=in_key)
     bias = _kernel_bias(bias, key.shape[-3], resolved)
@@ -1975,12 +1987,9 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
     q_len, kv_len = query.shape[-3], key.shape[-3]
     if implementation == 'tpu' and splash_takes(
             q_len, kv_len, bias=bias is not None, query_sinks=sinks is not None and sinks.ndim > 1):
-        tpu_descriptor = splash_mask_descriptor(
-            q_len, kv_len, shard_heads(query), causal, sliding_window, mask, segment_ids=segment_ids,
+        tpu_descriptor, segment_ids = splash_inputs(
+            query.shape[0], q_len, kv_len, shard_heads(query), causal, sliding_window, mask, segment_ids,
             key_value_seq_lengths=lengths, key_value_seq_starts=starts, **visibility)
-        if isinstance(tpu_descriptor, jax.Array):
-            # Dynamic visibility already includes the documents, including cache alignment.
-            segment_ids = None
     if tpu_descriptor is not None:
         mask = masked = None
         causal, sliding_window, lengths, starts = False, None, None, None
@@ -2150,6 +2159,20 @@ def attention_case(query, key, *, value=None, dtype=None, precision=None, force_
         quantized=quantized_rule(sinks is not None, dropout), filled=filled, in_key=in_key,
         # A device's launch on a mesh, `[B, T, N, D]` calls' (`on_attention_shards` splits those alone).
         launch=launched(query, key) if query.ndim == 4 else None)
+    if case.splash_mask and (named == "tpu" or generation.backend() == "tpu"):
+        rows, heads, _ = case.launched
+        shared = key_runs is None and key_columns(mask)
+        grid = splash_grid(heads, causal, sliding_window, None if shared else mask, segment_ids,
+                           key_value_seq_lengths=key_value_seq_lengths,
+                           key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
+                           image_groups=image_groups, key_valid=key_valid,
+                           key_runs=key_runs, places=places, query_slots=query_slots)
+        if grid is not None:
+            batches, planes = grid
+            if shared and np.ndim(mask) == 4:
+                batches = max(batches, np.shape(mask)[0])
+            case = dataclasses.replace(case, splash_bytes=min(rows, batches) * min(heads, planes)
+                                        * q_len * kv_len * jnp.dtype(bool).itemsize)
     if not planned:
         case = dataclasses.replace(case, declined=_planned_by_its_caller)
     elif named in RIME_NAMES and target_sm() is not None:

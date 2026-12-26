@@ -176,6 +176,8 @@ def test_splash_counts_packed_windows_in_each_document():
 
 
 def test_splash_reads_device_visibility_as_operands():
+    from test_lowering import _operations
+
     from dew.nn.attention_masks import KeyBits
 
     q = jnp.zeros((2, 128, 2, 64))
@@ -196,6 +198,32 @@ def test_splash_reads_device_visibility_as_operands():
     (_, expected), pull = derivative(q, values, valid, KeyBits(words), implementation="reference")
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_array_equal(grad, pull)
+
+    def bounded(q, k, v, keys, lo, hi, docs, *, implementation="tpu"):
+        y = scaled_dot_product_attention(q, k, v, causal=True, sliding_window=32, softcap=1.,
+                                         implementation=implementation, segment_ids=docs, key_valid=keys,
+                                         key_value_seq_starts=lo, key_value_seq_lengths=hi)
+        return y.sum(), y
+
+    # Each document can see at most two distinct values here. Empty rows and gaps are exact.
+    at = jnp.arange(128)
+    ids = jnp.broadcast_to(1 + at // 64, (2, 128))
+    keys = (at[None, :] % 64 == jnp.array([[2], [5]])) | (at[None, :] % 64 == 8)
+    operands = q, q, values, keys, jnp.array([4, 0]), jnp.array([128, 64]), ids
+    step = jax.value_and_grad(bounded, argnums=(0, 1, 2), has_aux=True)
+    (_, actual), grads = jax.jit(step)(*operands)
+    (_, expected), pulls = step(*operands, implementation="reference")
+    np.testing.assert_array_equal(actual, expected)
+    for found, wanted in zip(grads, pulls, strict=True):
+        np.testing.assert_array_equal(found, wanted)
+
+    # A per-row key vector must not grow into a score matrix, in either direction.
+    length = 4096
+    rows = jax.ShapeDtypeStruct((2, length, 2, 64), jnp.bfloat16)
+    vector = jax.ShapeDtypeStruct((2, length), bool)
+    lowered = jax.jit(jax.grad(lambda x, keys: attend(x, x, keys)[0])).lower(rows, vector)
+    assert not [op for op, _, _, written in _operations(lowered)
+                if any(shape[-2:] == (length, length) for shape, _ in written)]
 
 
 @on_tpu

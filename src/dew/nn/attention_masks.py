@@ -451,7 +451,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     form = ("spans" if other or lengths is not None or (windowed and (not causal or positions is not None))
             else "sliding_window" if windowed else "causal" if causal else "full")
     if valid is not None:
-        query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
+        query_ids, key_ids = valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
     # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
     # bound but given lengths and starts already (`KeyBits.bounded`).
     marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
@@ -593,8 +593,8 @@ def _within_runs(runs: jax.Array, start: jax.Array, end: jax.Array, keys: int,
     return (lo[..., 0], hi[..., 0]) if count == 1 else (lo, hi)
 
 
-def _valid_ids(query_ids: jax.Array | None, key_ids: jax.Array | None, valid: jax.Array, batch: int,
-               queries: int) -> tuple[jax.Array, jax.Array]:
+def valid_ids(query_ids: jax.Array | None, key_ids: jax.Array | None, valid: jax.Array, batch: int,
+              queries: int) -> tuple[jax.Array, jax.Array]:
     """The queries' and keys' ids that hide the keys `valid` `[B, K]` does not mark: a key's own id where it
     is valid, else 0, which no query matches; without documents every query and valid key 1."""
     if query_ids is None or key_ids is None:
