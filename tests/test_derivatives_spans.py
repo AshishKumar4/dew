@@ -291,7 +291,7 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs(cap
 
     def run(name: str, first: int):
         def layer(carry, _):
-            return sum(span(carry) for span in spans), None
+            return spans[0](carry) + spans[1](carry) + spans[2](carry), None
 
         def loss(value):
             with sharding.scanned_run((name,), first, 1):

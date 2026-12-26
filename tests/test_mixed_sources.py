@@ -468,7 +468,8 @@ def test_a_named_mixed_read_shifts_the_given_stream_and_its_gradient():
 
     for partial in (False, True):
         values, at, operands = _operands("anchored", partial=partial, known=False)
-        tables = attention_residuals.ReadTables(jnp.asarray(operands["queries"]), jnp.asarray(operands["bias"]))
+        tables = attention_residuals.ReadTables(jnp.asarray(operands["queries"]),
+                                                jnp.asarray(operands["bias"]))
 
         def loss(sources, state, *, at=at, tables=tables, starts=operands["starts"]):
             out = attention_residuals.anchored_departure(sources, starts, at, tables, norm_eps=1e-6,
@@ -489,27 +490,32 @@ def test_a_named_mixed_read_shifts_the_given_stream_and_its_gradient():
 
 @RIME_LAUNCHES
 def test_reads_alike_ask_rimes_planner_of_their_launch_once():
-    """Ask Rime to plan two equivalent reads built apart, then one emitting a second output. Only the
-    first of each pair should trace the launch. The trace log belongs to this call alone."""
-    from types import SimpleNamespace
+    """Two real mixed reads with the same outputs share a planner trace. Asking for the stream too
+    needs another. A fresh context variable gives the four calls their own trace context even on a
+    warm process."""
+    import contextvars
 
-    from dew._rime import composites
+    from dew._records import scoped
 
-    values, at, operands = jax.tree.map(jnp.asarray, _operands("anchored"))
-    log = SimpleNamespace(traced=[])
+    values, at, operands = _operands("anchored")
+    traces = []
 
-    def launch(read, *args):
-        log.traced.append(read.stream)
-        return mixed_sources._launch(read, *args)
+    def heard(event, *, composite=None, **_):
+        if event == "/dew/rime/plan" and composite == "rime.mixed_sources":
+            traces.append(composite)
 
-    with rime_routes("sm90"):
-        for stream in (False, True):
-            for _ in range(2):
-                read, args, _ = mixed_sources._prepared(values, at, **operands, kind="anchored", eps=1e-6,
-                                                        scaled=True, stream=stream, shifted=False)
-                asked = composites.launch(functools.partial(launch, read), *args)
-                assert asked.declined("sm_90a") is None
-                assert log.traced == ([False, True] if stream else [False])
+    def trace(stream):
+        traces.clear()
+        jax.make_jaxpr(lambda sources: mixed_sources.mixed_sources(
+            sources, at, kind="anchored", norm_eps=1e-6, scaled=True, stream=stream, **operands))(values)
+        return len(traces)
+
+    with scoped(contextvars.ContextVar("read"), True), rime_routes("sm90"):
+        jax.monitoring.register_event_listener(heard)
+        try:
+            assert [trace(stream) for stream in (False, False, True, True)] == [1, 0, 1, 0]
+        finally:
+            jax.monitoring.unregister_event_listener(heard)
 
 
 @pytest.mark.parametrize("path", ["its launch interpreted", "a B300's model read"])

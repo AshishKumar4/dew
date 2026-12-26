@@ -937,7 +937,7 @@ def test_a_reads_identity_keys_and_core_read_start_silent(fields):
     variables = jax.jit(added.init)(jax.random.key(0), tokens)
     variables = {**variables, "params": _zeroed(moved_reads(variables, 3)["params"], silent)}
     held = {**variables, "params": _dropped(variables["params"], (*silent, "loop_keys", "loop_core_keys"))}
-    with chosen(mixed_sources="xla"):
+    def check():
         for passes in (2, 1):
             np.testing.assert_array_equal(added.with_passes(passes).apply(variables, tokens),
                                           plain.with_passes(passes).apply(held, tokens))
@@ -945,6 +945,11 @@ def test_a_reads_identity_keys_and_core_read_start_silent(fields):
         for name in (("identity_query_",) if fields.get("identity_keys") else ()) + (
                 ("loop_core_read",) if fields.get("core_read") else ()):
             assert reached(added, variables, variables["params"], tokens, name), name
+
+    check()
+    if fields == {"core_read": True}:
+        with chosen(mixed_sources="xla"):
+            check()
 
 
 def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
