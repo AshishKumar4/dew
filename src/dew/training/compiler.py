@@ -1022,7 +1022,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         whatever a checkpoint's or a saved plan's rung recorded; the plan chooses only for a loop that
         leaves it the choice (`FitSearch.gathered_copy`)."""
         return (self.loop_gathered and not stepping.staging.sites
-                and gathering_planned(self.objective, variables))
+                and gathering_planned(self.objective, variables, stepping.staging.mesh) is not None)
 
     def at_base_rung(self, batch: Batch) -> JSON:
         """Start each new layout at its own saved rung or the run's original settings.

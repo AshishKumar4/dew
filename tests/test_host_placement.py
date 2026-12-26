@@ -134,11 +134,13 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
     from bank_support import identical as same_arrays
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.backbones.decoder_stages import decoding, stacking, trained
     from dew.nn.backbones.layer_names import scanned_store, staged_runs, stored_layers
     from dew.nn.dense import QUANTIZATION
     from dew.nn.inputs import ModelInputs
     from dew.nn.multimodal import MultimodalTransformer
+    from dew.nn.pass_rules import PassReads, ResidualReads
     from dew.nn.vision import Qwen35Projector, Qwen35Vision
     from dew.objectives.lm import LMObjective
     from dew.quantization import InputQuantization
@@ -170,6 +172,19 @@ def test_a_multimodal_commit_moves_one_bank_of_moments_for_like_vision_blocks(tm
         assert all(any(np.asarray(leaf).any() for leaf in jax.tree.leaves(block)) for block in blocks)
     same_arrays(stored_layers(model, state.variables), whole.variables)
     same_arrays(run.stored(state).opt_state, whole.opt_state)
+    # On one device a loop cannot gather over FSDP. Its prelude and tower still travel as banks.
+    loop = Loop(2, layers=(2, 4), step_norm=False, rule=ResidualReads(1, PassReads(2)))
+    looped = model.clone(language_model=CausalTransformer(num_layers=4, loop=loop, **SHAPE))
+    host = Trainer(LMObjective(looped, 3), optax.adamw(1e-3), mesh=run.device_mesh,
+                   advanced=TrainerAdvanced(layout=HOST))
+    placed = host.place()[0]
+    stored = host.stored(placed)
+    for moments, layered in zip(placed.opt_state[0][1:], stored.opt_state[0][1:], strict=True):
+        for field in ("tower", "language_model"):
+            bank, layers = moments[field], layered[field]
+            assert memory_kinds(bank) == {"pinned_host"}
+            assert len(jax.tree.leaves(bank)) < len(jax.tree.leaves(layers))
+            assert sum(x.size for x in jax.tree.leaves(bank)) == sum(x.size for x in jax.tree.leaves(layers))
     # An older store kept vision blocks apart beside the stacked text decoder. Loading reads
     # those paths under eval_shape, before any array is placed.
     mixed = {**state.variables, "params": {**state.variables["params"],
