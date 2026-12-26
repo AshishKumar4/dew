@@ -39,7 +39,7 @@ import test_kv_cache as kv_cache
 import test_loop as loop
 import test_models as models
 import test_rollout_servers as rollout
-from gpu_flow import BF16_PRODUCTS, Cell, cells_of, in_parts, on_two_gpus, parted, run_cells, when
+from gpu_flow import BF16_PRODUCTS, Cell, in_parts, on_two_gpus, parted, run_cells, when
 
 from dew.nn.kernels.generation import bf16_dot_runs
 
@@ -137,10 +137,10 @@ ROUTER_PARTS = 2
 train's wall (row 15254)."""
 
 
-@pytest.mark.generations("sm80", "sm90")
+@kernel_matrix.on_its_gpus("router")
 @in_parts(ROUTER_PARTS)
 def test_the_router_matrix_holds_on_this_gpu(part):
-    """The router launch's check-1 matrix run natively (`router_matrix`), each cell of this GPU's generation:
+    """The router launch's check-1 matrix run natively (`router_matrix`), every cell on its own GPU:
     a decode step's choice and weights and their derivatives on the kernel on par with XLA's router; and its
     derivative contract at every order, its rematerialized ones among them, which the interpreter's ordered
     callbacks take on no CPU (`contract_support.INTERPRETED_REMAT`), a part of its cells each
@@ -149,19 +149,19 @@ def test_the_router_matrix_holds_on_this_gpu(part):
     import test_contracts_gemm as contracts_gemm
 
     # New cells go last (`parted`: a cell's part is its place's).
-    run_cells(parted([*cells_of(kernel_matrix.check("router")),
+    run_cells(parted([*kernel_matrix.cells_on("router", "gpu"),
                       Cell("the fused router holds every order",
                            contracts_gemm.test_the_fused_router_holds_every_order, at_run=CONTRACT_AT_RUN)],
                      part, ROUTER_PARTS))
 
 
-@pytest.mark.generations("sm80", "sm90")
+@kernel_matrix.on_its_gpus("routed_sum")
 def test_the_routed_sum_matrix_holds_on_this_gpu():
-    """The routed sums' check-1 matrix run natively (`routed_sum_matrix`), each cell of this GPU's generation:
+    """The routed sums' check-1 matrix run natively (`routed_sum_matrix`), every cell on its own GPU:
     a token's routes gathered into the experts' order, and their rows weighed and summed back, on the rows'
     launches on par with XLA's, their gradients too. The routed sums' selector gives a GPU's whole routes the
     launches, which only this run checks natively."""
-    run_cells(cells_of(kernel_matrix.check("routed_sum")))
+    run_cells(kernel_matrix.cells_on("routed_sum", "gpu"))
 
 
 CONTRACT_AT_RUN = ("a derivative contract runs its programs at every order and holds them to each other, no "

@@ -33,13 +33,12 @@ cases the CPU does not interpret, run in one process (`gpu_flow`), each cell its
 
 - The check-1 matrices of the recurrence's choices (tests/kernel_matrix.py): the chunked op on each kernel
   against its form's port (recurrence_matrix), the short conv against XLA's (short_conv_matrix), the
-  selective scan against recorded mamba_ssm (selective_matrix), and the decode tokens on each decode kernel
-  against the portable step (delta_decode_matrix), each at the cases a red found on a GPU
-  (`kernel_matrix.seeded_cells`); their other pairs are the CPU's, interpreted.
+  selective scan against recorded mamba_ssm (selective_matrix), the channel walk (walk_matrix), and the
+  decode tokens on each decode kernel against the portable step (delta_decode_matrix), every cell on its own
+  GPU (`cells_on`), the one place they run.
 
-The Mosaic mainloop's forward and gradient, and each recurrence's chunked op, short conv and decode on its
-default kernels at a model's widths, are the model flows' (tests/test_gpu_flows.py, row 5461's covering
-set); their shapes and hooks past these are the CPU's, interpreted and through the compile gate.
+Each recurrence's chunked op, short conv and decode on its default kernels at a model's widths are the model
+flows' (tests/test_gpu_flows.py, row 5461's covering set).
 """
 
 import functools
@@ -600,13 +599,12 @@ def test_a_layer_choosing_the_fused_step_decodes_on_two_gpus_as_on_one(axis):
     a_layer_choosing_the_fused_step_decodes_on_a_mesh_as_on_one_device(axis)
 
 
-@kernel_matrix.seeded_on("recurrence")
+@kernel_matrix.on_its_gpus("recurrence")
 def test_the_recurrence_matrix_holds_on_this_gpu():
-    """The recurrence's check-1 matrix (tests/kernel_matrix.py): the chunked op's training step, its kernel
-    named, on par with its form's port's, or the portable math's where no port takes it, at each case a
-    GPU-only red seeded (`kernel_matrix.seeded_cells`), each cell on its own GPU; its other pairs are the
-    CPU's."""
-    run_cells(kernel_matrix.seeded_cells("recurrence"))
+    """The recurrence's check-1 matrix (`recurrence_matrix`): the chunked op's training step, its kernel
+    named, on par with its form's port's, or the portable math's where no port takes it, every cell on
+    its own GPU."""
+    run_cells(kernel_matrix.cells_on("recurrence", "gpu"))
 
 
 @pytest.mark.gpu(reason="a Mosaic launch's exp2 flushes a subnormal natively; interpreted it keeps it anyway")
@@ -632,9 +630,29 @@ def test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal():
     assert (held > 0).all() and (held < np.finfo(np.float32).tiny).all(), held.min()
 
 
-@kernel_matrix.seeded_on("short_conv")
+@kernel_matrix.on_its_gpus("short_conv")
 def test_the_short_conv_matrix_holds_on_this_gpu():
-    """The short conv's check-1 matrix: a delta net's conv at its training shapes on the kernels, on par with
-    XLA's conv, at each case a GPU-only red seeded (`kernel_matrix.seeded_cells`); its other pairs are the
-    CPU's."""
-    run_cells(kernel_matrix.seeded_cells("short_conv"))
+    """The short conv's check-1 matrix (`short_conv_matrix`): a delta net's conv at its training shapes on the
+    kernels, on par with XLA's conv, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("short_conv", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("selective_scan")
+def test_the_selective_scan_matrix_holds_on_this_gpu():
+    """The selective scan's check-1 matrix (`selective_matrix`): the scan as exact as recorded
+    mamba_ssm, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("selective_scan", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("channel_walk")
+def test_the_channel_walk_matrix_holds_on_this_gpu():
+    """The channel walk's check-1 matrix (`walk_matrix`): its training step on par, every cell on its
+    own GPU."""
+    run_cells(kernel_matrix.cells_on("channel_walk", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("delta_decode")
+def test_the_delta_decode_matrix_holds_on_this_gpu():
+    """The recurrent decode's check-1 matrix (`delta_decode_matrix`): a decode token on each decode
+    kernel on par with the portable step, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("delta_decode", "gpu"))

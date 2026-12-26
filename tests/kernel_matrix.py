@@ -1,13 +1,14 @@
-"""The template kernel families' check-1 matrices (after the attention dK escape on main).
+"""The kernel families' check-1 matrices.
 
 Each family declares its axes (`AXES`) and one matrix cell function (`CELLS`): a route-level training flow,
 the forward and its backward in one program as a user calls them, held to check 1 with the float64 terms,
 its launch form pinned. Its cells cover every pair of axis values the family's route serves
 (docs/design/testing.md's covering scenarios): what it serves is read from the route's own analyses
-(`supported`, the cell module's), never a second list. The CPU runs every cell, interpreted. Main's GPU
-tier runs `FLOWS` on an H100 and an A100, each over the cases a GPU-only red seeded (`seeded_cells`:
-row 5461's covering set), and the matrices' own test holds each family's
-cells to its supported pairs (`covered`). A TPU tier runs `TPU_FLOWS`. Nothing here needs a GPU.
+(`supported`, the cell module's), never a second list. A cell is pinned to its case's GPU or TPU and runs
+in its family's flow there alone (`FLOWS`, `TPU_FLOWS`), which runs every cell its devices do (`cells_on`):
+no test collects a cell function, and no CPU interprets a GPU's launches (Rime's run on a GPU alone). A
+family whose cases pin no device runs on the CPU, in the matrices' own tests, which hold each family's
+cells to its supported pairs (`covered`). Nothing here needs a GPU.
 """
 
 import functools
@@ -23,7 +24,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, targets
 
 AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "attention_kernels": {
@@ -311,44 +312,65 @@ CELLS: dict[str, tuple[str, str]] = {
 }
 """Each family's matrix cell function, by its module and name (`gpu_flow.cell`)."""
 
-def seeded_cells(family: str) -> list:
-    """The cells of `family`'s matrix a GPU runs (`FLOWS`): each case a ledger row names (`SEEDED`), a red a
-    GPU alone showed, whose own case proves the row closed where it was found (row 5461's covering set); every
-    other pair the CPU's interpreted cells cover, and the compile gate, and a GPU's default routes the model
-    flows' (tests/test_gpu_flows.py)."""
-    seeded = {case for _, case in SEEDED.get(family, ())}
-    cells = zip(gpu_flow.cells_of(check(family)), covered(family), strict=True)
-    return [cell for cell, (_, combination) in cells if tuple(combination.values()) in seeded]
+
+def cells_on(family: str, place: str) -> list:
+    """`family`'s matrix cells `place` runs (`"gpu"`, `"tpu"` or `"cpu"`), each pinned to its case's device
+    (`gpu_flow.cells_of`): those pinned to a GPU's generation, to a TPU's, or to none. Its flow there runs
+    them all (`FLOWS`, `TPU_FLOWS`), the one place they run."""
+    return [cell for cell in gpu_flow.cells_of(check(family)) if _place(cell.generation) == place]
 
 
-def seeded_on(family: str):
-    """The mark of a flow of `family`'s seeded cells: the generations they are pinned to."""
-    return pytest.mark.generations(*sorted({case[0] for _, case in SEEDED.get(family, ())}))
+def _place(generation: str | None) -> str:
+    """Where a cell pinned to `generation` runs: the CPU where it is pinned to none, a GPU where its
+    generation states a CUDA capability, else a TPU."""
+    if generation is None:
+        return "cpu"
+    return "gpu" if targets.capability(generation) is not None else "tpu"
 
 
-FLOWS: tuple[str, ...] = (
-    "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu",
-    "tests/test_gpu_attention.py::test_the_mixed_sources_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gemm.py::test_the_gemm_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gemm.py::test_the_low_rank_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gated_mlp.py::test_the_gated_mlp_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gemm.py::test_the_nvfp4_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gemm.py::test_the_blockwise_matrix_holds_on_this_gpu",
-    "tests/test_gpu_recurrence.py::test_the_recurrence_matrix_holds_on_this_gpu",
-    "tests/test_gpu_recurrence.py::test_the_short_conv_matrix_holds_on_this_gpu",
-    "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu",
-    "tests/test_gpu_models.py::test_the_routed_sum_matrix_holds_on_this_gpu",
-    "tests/test_gpu_gemm.py::test_the_prologue_pullback_matrix_holds_on_this_gpu",
-)
-"""GPU tier matrix flows by node id: seeded native cases, plus the gated MLP's, the router's, the routed
-sums' and the prologue pullback's native matrices."""
+def on_its_gpus(family: str):
+    """The mark of `family`'s GPU flow: the generations its cells are pinned to (`cells_on`), none where it
+    holds none, which no GPU tier selects (tools/armada/pins.py's `gpus`)."""
+    return pytest.mark.generations(*sorted({cell.generation for cell in cells_on(family, "gpu")}))
 
-TPU_FLOWS: tuple[str, ...] = (
-    "tests/test_attention_splash.py::test_the_attention_kernels_matrix_holds_on_this_tpu",
-    "tests/test_attention_splash.py::test_the_decode_matrix_holds_on_this_tpu",
-)
-"""The flows that run the matrices' TPU cells on the TPU tier (`-m tpu`), by pytest node id."""
+
+FLOWS: dict[str, str] = {
+    "attention_kernels": "tests/test_gpu_attention.py::test_the_attention_kernels_matrix_holds_on_this_gpu",
+    "sparse_attention": "tests/test_gpu_attention.py::test_the_sparse_attention_matrix_holds_on_this_gpu",
+    "decode": "tests/test_gpu_attention.py::test_the_decode_matrix_holds_on_this_gpu",
+    "mixed_sources": "tests/test_gpu_attention.py::test_the_mixed_sources_matrix_holds_on_this_gpu",
+    "gemm": "tests/test_gpu_gemm.py::test_the_gemm_matrix_holds_on_this_gpu",
+    "fused_gemm": "tests/test_gpu_gemm.py::test_the_fused_gemm_matrix_holds_on_this_gpu",
+    "join": "tests/test_gpu_gemm.py::test_the_join_matrix_holds_on_this_gpu",
+    "low_rank": "tests/test_gpu_gemm.py::test_the_low_rank_matrix_holds_on_this_gpu",
+    "nvfp4": "tests/test_gpu_gemm.py::test_the_nvfp4_matrix_holds_on_this_gpu",
+    "blockwise_fp8": "tests/test_gpu_gemm.py::test_the_blockwise_matrix_holds_on_this_gpu",
+    "mxfp8": "tests/test_gpu_gemm.py::test_the_mx_matrix_holds_on_this_gpu",
+    "linear_ce": "tests/test_gpu_gemm.py::test_the_linear_ce_matrix_holds_on_this_gpu",
+    "prologue_pullback": "tests/test_gpu_gemm.py::test_the_prologue_pullback_matrix_holds_on_this_gpu",
+    "gated_mlp": "tests/test_gpu_gated_mlp.py::test_the_gated_mlp_matrix_holds_on_this_gpu",
+    "recurrence": "tests/test_gpu_recurrence.py::test_the_recurrence_matrix_holds_on_this_gpu",
+    "short_conv": "tests/test_gpu_recurrence.py::test_the_short_conv_matrix_holds_on_this_gpu",
+    "selective_scan": "tests/test_gpu_recurrence.py::test_the_selective_scan_matrix_holds_on_this_gpu",
+    "channel_walk": "tests/test_gpu_recurrence.py::test_the_channel_walk_matrix_holds_on_this_gpu",
+    "delta_decode": "tests/test_gpu_recurrence.py::test_the_delta_decode_matrix_holds_on_this_gpu",
+    "norm_swiglu": "tests/test_gpu_numerics.py::test_the_norm_swiglu_matrix_holds_on_this_gpu",
+    "sinkhorn": "tests/test_gpu_numerics.py::test_the_sinkhorn_matrix_holds_on_this_gpu",
+    "memory_blend": "tests/test_gpu_numerics.py::test_the_memory_blend_matrix_holds_on_this_gpu",
+    "narrow_copies": "tests/test_gpu_training.py::test_the_narrow_copies_matrix_holds_on_this_gpu",
+    "router": "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu",
+    "routed_sum": "tests/test_gpu_models.py::test_the_routed_sum_matrix_holds_on_this_gpu",
+}
+"""Each family's GPU flow, by pytest node id: every cell of its matrix a GPU runs (`cells_on`), each on its
+own GPU."""
+
+TPU_FLOWS: dict[str, str] = {
+    "attention_kernels":
+        "tests/test_attention_splash.py::test_the_attention_kernels_matrix_holds_on_this_tpu",
+    "decode": "tests/test_attention_splash.py::test_the_decode_matrix_holds_on_this_tpu",
+    "recurrence_tpu": "tests/test_ssd_kernel.py::test_the_recurrence_matrix_holds_on_this_tpu",
+}
+"""Each family's TPU flow on the TPU tier (`-m tpu`), by pytest node id."""
 
 
 def ops() -> dict[str, list]:

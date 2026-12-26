@@ -80,13 +80,26 @@ def test_every_kernel_an_op_serves_is_run_under_test_by_a_familys_matrix():
 @pytest.mark.parametrize(("flows", "tier"), [(kernel_matrix.FLOWS, "gpu"), (kernel_matrix.TPU_FLOWS, "tpu")],
                          ids=["gpu", "tpu"])
 def test_every_matrix_flow_is_a_test_its_tier_selects(flows, tier):
-    """Each of a tier's flows (`FLOWS`, `TPU_FLOWS`: node ids) is a test pytest collects under the tier's
-    selection (`-m gpu`, `-m tpu`), whole or in parts, so the tier runs what the matrix declares (review: a
-    helper's name, or an unmarked test, would run nothing)."""
+    """Every family with cells a tier's devices run (`cells_on`) has its flow there (`FLOWS`,
+    `TPU_FLOWS`: node ids by family), the one place they run: eleven families once had none, and their cells
+    ran nowhere. Each flow is a test pytest collects under the tier's selection (`-m gpu`, `-m tpu`), whole
+    or in parts, so the tier runs what the matrix declares (review: a helper's name, or an unmarked test,
+    would run nothing)."""
+    unflowed = sorted(family for family in kernel_matrix.CELLS
+                      if family not in flows and kernel_matrix.cells_on(family, tier))
+    assert not unflowed, f"families whose {tier} cells no flow runs: {unflowed}"
     command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m", tier]
-    collected = subprocess.run([*command, *flows], cwd=TESTS.parent, capture_output=True, text=True,
+    collected = subprocess.run([*command, *flows.values()], cwd=TESTS.parent, capture_output=True, text=True,
                                check=False)
     # A flow in parts (`gpu_flow.in_parts`) collects as its parts' ids, `[part0]` and on.
     found = {line.strip().split("[")[0] for line in collected.stdout.splitlines()}
-    missing = sorted(set(flows) - found)
+    missing = sorted(set(flows.values()) - found)
     assert not missing, (missing, collected.stdout[-2000:], collected.stderr[-2000:])
+
+
+@pytest.mark.parametrize("family", [family for family in sorted(kernel_matrix.CELLS)
+                                    if kernel_matrix.cells_on(family, "cpu")])
+def test_a_matrix_whose_cases_pin_no_device_holds_on_the_cpu(family):
+    """Every cell of a family whose cases pin no accelerator (the in-context memories': XLA's arithmetic),
+    here, the one place they run (`cells_on`)."""
+    gpu_flow.run_cells(kernel_matrix.cells_on(family, "cpu"))

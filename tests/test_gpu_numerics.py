@@ -25,6 +25,7 @@
 import functools
 
 import jax.numpy as jnp
+import kernel_matrix
 import pytest
 import test_audio as audio
 import test_chunked_cross_entropy as chunked_cross_entropy
@@ -150,6 +151,25 @@ def test_a_gpus_numerics_and_kernels_hold_on_this_gpu(group, tmp_path_factory):
     """Every cell of `group` on this GPU (`gpu_flow.run_cells`), each one's failure kept and all raised
     together."""
     run_cells(covering(GROUPS[group](tmp_path_factory)))
+
+
+@kernel_matrix.on_its_gpus("norm_swiglu")
+def test_the_norm_swiglu_matrix_holds_on_this_gpu():
+    """The row kernels' check-1 matrix (`norm_swiglu_matrix`): RMS normalization, SwiGLU and the gated
+    stream read fused into one entry, its training step on par, every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("norm_swiglu", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("sinkhorn")
+def test_the_sinkhorn_matrix_holds_on_this_gpu():
+    """The Sinkhorn-normalized softmax's check-1 matrix (`sinkhorn_matrix`), every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("sinkhorn", "gpu"))
+
+
+@kernel_matrix.on_its_gpus("memory_blend")
+def test_the_memory_blend_matrix_holds_on_this_gpu():
+    """The memory blend's check-1 matrix (`memory_blend_matrix`), every cell on its own GPU."""
+    run_cells(kernel_matrix.cells_on("memory_blend", "gpu"))
 
 
 def test_a_gpu_hosts_cpu_runs_the_seams_its_placement_chooses(without_deterministic_ops):
