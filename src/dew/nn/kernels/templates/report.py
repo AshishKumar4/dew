@@ -763,7 +763,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
         past.update((refusal, kernel) for refusal, (kernel, _) in refusals)
         try:
             with _proposing(refusals) as proposal:
-                program, alone = _stepped_alone(
+                program, alone, isolated = _stepped_alone(
                     relower, options, {identity for (identity, _), _ in refusals},
                     pool_gather=pool_gather)
                 # A relowering that launches every refused config again is the program just compiled:
@@ -787,8 +787,7 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
         if replacement is None:
             break
         derivations.commit(proposal)
-        for refusal, kernel in [*refusals, *((refusal, (report.kernel, report.spilled_in))
-                                             for refusal, report, _ in alone)]:
+        for refusal, kernel in (*refusals, *isolated):
             _record(refusal, frozenset({kernel}))
         _held(found)
         _held(alone)
@@ -811,15 +810,16 @@ def _stepped_alone(
     stepped: set[str],
     *,
     pool_gather: Callable[[_records.JSON], list] | None = None,
-) -> tuple[jax.stages.Lowered, list]:
+) -> tuple[jax.stages.Lowered, list, list[tuple[tuple[str, Hashable], Refused]]]:
     """The program `relower`ed past the refusals in scope (`_proposing`'s), the launches `stepped` names (by
     identity) relowered again past each config whose kernel spills compiled alone (`lowered.compiled_alone`)
-    until none spills alone; and those misses, each now refused in the scope (`_misses_of`'s form). A kernel
+    until none spills alone, the local binary evidence and the agreed refusals to commit. A kernel
     stepped alone costs its own compile, not the whole program's; a stepped launch whose call cannot compile
     alone steps at the whole program's compile; the whole compile after these is the net (`settled`)."""
     from dew.nn.kernels.lowered import compiled_alone
 
     missed: list = []
+    decisions = []
     while True:
         program = relower()
 
@@ -836,22 +836,18 @@ def _stepped_alone(
             refused = [binary for each in alone.values() for binary in each.binaries if binary.refused]
             found = [(refusal, report, launch) for refusal, report, launch in _misses_of(refused)
                      if refusal is not None and report.kernel not in names(held.get(refusal, ()))]
-        local_items = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found]
         if pool_gather is not None and jax.process_count() > 1:
-            if any(pool_gather(stop)):
-                return program, missed
-            agreed_items = _agreed_refusals(local_items, program, pool_gather)
-            if not agreed_items:
-                return program, missed
-            for refusal, kernel in agreed_items:
-                _record(refusal, frozenset({kernel}))
-            missed += found
-        else:
-            if stop or not found:
-                return program, missed
-            for refusal, report, _ in found:
-                _record(refusal, frozenset({(report.kernel, report.spilled_in)}))
-            missed += found
+            stop = any(pool_gather(stop))
+        if stop:
+            return program, missed, decisions
+        local = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found]
+        agreed = _agreed_refusals(local, program, pool_gather)
+        if not agreed:
+            return program, missed, decisions
+        for refusal, kernel in agreed:
+            _record(refusal, frozenset({kernel}))
+        decisions.extend(agreed)
+        missed.extend(found)
 
 
 def _held(found: list) -> None:

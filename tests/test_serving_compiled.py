@@ -617,6 +617,7 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     with jax.default_matmul_precision("default"), _records.scoped(opaque, object()):
         second, receiving = lowered_spill()
     assert sending[0] != receiving[0]
+    clean = lowered_for(lambda x: x + 1, (jax.ShapeDtypeStruct((64,), jnp.float32),), "sm80")
 
     def beside(peer, lost=False):
         """A pool of this process and one that votes `peer`, and says whether it `lost` a launch."""
@@ -652,3 +653,17 @@ def test_a_pools_spilled_launches_are_one_list_on_every_process(monkeypatch):
     for program, pool in ((changed, beside(portable)), (lowered, beside(portable, lost=True))):
         with pytest.raises(RuntimeError):
             report._agreed_refusals([], program, pool)
+
+    # A peer alone spills on the replacement's isolated compile. Both local aliases
+    # must still remember the rejected tile once the third program is kept.
+    initial, = [key for key in refusals._launches(lowered) if key[0] == spilled[0] and key != spilled]
+    votes = iter((sent(lowered, initial), split_vote))
+    replacements = iter((separated, clean))
+
+    def pooled(ours):
+        return [ours, next(votes, [])] if isinstance(ours, list) else [ours, ours]
+
+    with refusals.scope():
+        report.kept(lowered, relower=lambda: next(replacements), pool_gather=pooled, read=lambda _: [])
+        held = {(identity, config): kernels for identity, config, kernels in refusals.refusal_snapshot()}
+        assert all(refusal in held[key] for key in aliases | {initial})
