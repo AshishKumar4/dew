@@ -4,6 +4,7 @@ Exercise the same update order on host collectives and a GPU worker."""
 
 import base64
 import ctypes
+import dataclasses
 import itertools
 import json
 import math
@@ -24,8 +25,10 @@ from dew.interop import Pretrained
 
 FIXTURE = Path(__file__).parent / "fixtures/hf/qwen2-tiny"
 FP8 = FIXTURE.with_name("minimax-m2-fp8-tiny")
-FP8 = Path(__file__).parent / "fixtures/hf/minimax-m2-fp8-tiny"
 """An FP8 source, whose export requantizes its E4M3 weights."""
+QUANTIZED = {"fp8": FP8, "nvfp4": FIXTURE.with_name("inkling2-tiny-nvfp4")}
+"""The sources a trainer holds dense of a release stored quantized: FP8 weights of a tensor each, or a bank's
+experts stacked in one, NVFP4's and MXFP8's."""
 
 
 ORDER = itertools.count()
@@ -318,22 +321,28 @@ def a_push_delivers_every_tensor_to_each_replica_on_another_device(fixture, libr
 
 def trained(held: str) -> tuple[Pretrained, dict]:
     """The fixture and variables a trainer holds of it: its layers apart, stacked for their scan or banked by
-    run, or low-rank factors trained beside its base (`adapted`); or an FP8 release's, trained (`fp8`)."""
+    run, or low-rank factors trained beside its base (`adapted`); or a quantized release's, trained
+    (`QUANTIZED`)."""
     from dew.inference.banks import bank_sites, banked
     from dew.lora import LoRA
     from dew.nn.backbones.decoder_stages import decoding
     from dew.nn.backbones.layer_names import scanned_store
     from dew.nn.kernels import generation
 
-    source = Pretrained.load(FP8 if held == "fp8" else FIXTURE, dtype="float32", param_dtype="float32")
-    if held in ("adapted", "fp8"):
+    source = Pretrained.load(QUANTIZED.get(held, FIXTURE), dtype="float32", param_dtype="float32")
+    if held == "adapted" or held in QUANTIZED:
         rng = np.random.default_rng(0)
         if held == "adapted":
             source = source.adapt(LoRA(rank=2, modules=("q_proj", "v_proj")), key=0)
         moved = "lora_" if held == "adapted" else "kernel"
+
+        def trains(path, leaf) -> bool:
+            # Of the stacked banks' source, the banks alone: it stores no value of some other leaves.
+            return leaf.ndim > 2 if held == "nvfp4" else moved in jax.tree_util.keystr(path)
+
         return source, jax.tree_util.tree_map_with_path(
             lambda path, leaf: leaf + jnp.asarray(rng.normal(scale=0.02, size=leaf.shape), leaf.dtype)
-            if moved in jax.tree_util.keystr(path) else leaf, source.variables)
+            if trains(path, leaf) else leaf, source.variables)
     if held == "apart":
         return source, source.variables
     with generation.chosen(layer_scan="scanned"), decoding(source.model):
@@ -344,24 +353,35 @@ def trained(held: str) -> tuple[Pretrained, dict]:
     return source, stacked if held == "stacked" else {**source.variables, "params": banks}
 
 
-@pytest.mark.parametrize("held", ["apart", "stacked", "banked", "adapted", "fp8"])
+@pytest.mark.parametrize("held", ["apart", "stacked", "banked", "adapted", *QUANTIZED])
 def test_a_push_rounds_each_tensor_once_and_copies_no_model_to_its_devices(held):
     """A push in the dtype served sends its release's tensors, each rounded once from the float32 the trainer
     holds, however it holds them (`trained`), and leaves none of them in that dtype on the trainer's devices
     before a tensor is read. It cast every weight there first: half a float32 model more for the length of
     each push, and an adapted model's base and factors each rounded before their merge, itself rounded. A
-    weight its source stores in FP8 is encoded from the float32 too, not from its bfloat16."""
+    weight its source stores quantized is encoded from the float32 too, not from its bfloat16, one of a
+    stacked bank's experts as one of its own, by the one plan of the release's tensors (row 20334: a second
+    read them uncast)."""
     from dew.inference.rollouts import _published
+    from dew.interop.decoder_parts import bound_tensors
 
     source, variables = trained(held)
-    released = served(source, variables)
+    released, plans = served(source, variables), []
+    written = source.export_adapter or (
+        lambda _, values, __: bound_tensors(source.weight_layouts, values, source.retained_tensors))
+
+    def planned(model, values, config):
+        plans.append(config)
+        return written(model, values, config)
+
     before = jax.live_arrays()
-    pushed = _published(source, variables, jnp.dtype("bfloat16")).export()
+    pushed = _published(dataclasses.replace(source, export_adapter=planned), variables,
+                        jnp.dtype("bfloat16")).export()
     others = set(map(id, before))
     made = [each for each in jax.live_arrays() if id(each) not in others]
     assert not [each.shape for each in made if each.dtype == jnp.bfloat16]
-    assert set(pushed) == set(released)
-    assert bool(source.quantized_specs) == (held == "fp8")
+    assert set(pushed) == set(released) and len(plans) == 1
+    assert bool(source.quantized_specs) == (held in QUANTIZED)
     for name, want in released.items():
         sent = np.asarray(pushed[name])
         assert sent.dtype == want.dtype, name

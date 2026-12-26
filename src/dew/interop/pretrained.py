@@ -833,16 +833,12 @@ class Pretrained(decoders.ReleaseRecord):
         if self.export_adapter is None and not self.weight_layouts:
             raise ValueError("this source has no reversible weight layout")
 
-        def written(values: Variables) -> Mapping[str, np.ndarray]:
-            if self.export_adapter is not None:
-                return self.export_adapter(model, values, config)
-            return decoder_parts.bound_tensors(self.weight_layouts, values, self.retained_tensors)
-
-        tensors = written(cast_as_read(values, self.export_dtype))
+        sent = cast_as_read(values, self.export_dtype)
+        tensors = (self.export_adapter(model, sent, config) if self.export_adapter is not None else
+                   decoder_parts.bound_tensors(self.weight_layouts, sent, self.retained_tensors))
         if (quantization := self._quantization()) is not None:
             # Each weight encoded as its stored tensors are read, a group at a time, from the values held.
-            tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs,
-                                              None if self.export_dtype is None else written(values))
+            tensors = quantization.requantize(tensors, self.quantized_tensors, self.quantized_specs)
         return joined_tensors({"decoder": tensors, "loop": own}) if own else tensors
 
     def _quantization(self) -> SourceQuantization | None:

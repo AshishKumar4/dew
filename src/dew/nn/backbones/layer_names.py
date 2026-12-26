@@ -6,9 +6,11 @@ them."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -16,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import traverse_util
 
+from dew import _cache
 from dew.batch import Variables, merge, thaw
 from dew.collective import read_home
 from dew.nn.host_memory import HeldRow
@@ -155,23 +158,39 @@ def stage_count(tree) -> int:
     return max((stage_count(child) for child in tree.values()), default=1)
 
 
+_AS_HELD: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("dew_leaves_read_as_held", default=False))
+
+
+@contextlib.contextmanager
+def as_held() -> Iterator[None]:
+    """Within the block a leaf an export sends in another dtype (`StoredRow.sent_as`, `Deferred.sent_as`) is
+    read in its own, as an encoder reads the weight it rounds to its format's codes, once
+    (`dew.interop.codecs.SourceQuantization.requantize`)."""
+    token = _AS_HELD.set(True)
+    try:
+        yield
+    finally:
+        _AS_HELD.reset(token)
+
+
 class StoredRow(HeldRow):
     """A layer's row of a run's bank (`layers_3_7`, `dew.inference.banks`) as a reader by layer name reads
     it (`stored_layers`): its shape and dtype known before, sliced where the bank lies and read home
     (`dew.collective.read_home`) only as it is read, a host array (`np.asarray`, an export's
     `dew.interop.streaming.HostArray`) or a JAX one (`jnp.asarray`), and an index of it (an expert's
-    tensor) a row of it in turn; in another dtype (`astype`), cast there too as it is read. So a pool's
-    export of a banked store holds one row of it at a time, not a copy of every bank."""
+    tensor) a row of it in turn; sent in another dtype (`sent_as`), cast there too as it is read. So a
+    pool's export of a banked store holds one row of it at a time, not a copy of every bank."""
 
-    def __init__(self, bank, index: tuple[int, ...], dtype=None):
-        self.bank, self.index, self._dtype = bank, index, dtype
+    def __init__(self, bank, index: tuple[int, ...], sent=None):
+        self.bank, self.index, self._sent = bank, index, sent
 
     @property
     def dtype(self) -> np.dtype:
-        return np.dtype(self.bank.dtype if self._dtype is None else self._dtype)
+        return np.dtype(self.bank.dtype if self._sent is None or _AS_HELD.get() else self._sent)
 
-    def astype(self, dtype) -> StoredRow:
-        """The row read in `dtype`."""
+    def sent_as(self, dtype) -> StoredRow:
+        """The row read in `dtype`, but by an encoder (`as_held`)."""
         return StoredRow(self.bank, self.index, dtype)
 
     def _read(self) -> jax.Array | np.ndarray:
@@ -193,7 +212,7 @@ class StoredRow(HeldRow):
         return drop_leading(sharding, len(self.index))
 
     def __getitem__(self, index: int) -> StoredRow:
-        return StoredRow(self.bank, (*self.index, index), self._dtype)
+        return StoredRow(self.bank, (*self.index, index), self._sent)
 
     def split(self, widths: Sequence[int]) -> list[Deferred]:
         """The row's last axis in runs of `widths` (a packed projection's members,
@@ -222,16 +241,22 @@ class Deferred:
     layer's output projection with its differential folded in (`dew.nn.dex.folded`), so an export holds
     one tensor's work at a time."""
 
-    def __init__(self, shape: tuple[int, ...], dtype, build: Callable[[], np.ndarray | jax.Array]):
-        self.shape, self.dtype, self.build = tuple(shape), np.dtype(dtype), build
+    def __init__(self, shape: tuple[int, ...], dtype, build: Callable[[], np.ndarray | jax.Array],
+                 sent=None):
+        self.shape, self.build = tuple(shape), build
+        self._held, self._sent = np.dtype(dtype), sent
 
     @property
     def ndim(self) -> int:
         return len(self.shape)
 
-    def astype(self, dtype) -> Deferred:
-        """The leaf built in `dtype`."""
-        return Deferred(self.shape, dtype, self.build)
+    @property
+    def dtype(self) -> np.dtype:
+        return self._held if self._sent is None or _AS_HELD.get() else np.dtype(self._sent)
+
+    def sent_as(self, dtype) -> Deferred:
+        """The leaf built in `dtype`, but for an encoder (`as_held`)."""
+        return Deferred(self.shape, self._held, self.build, dtype)
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         del copy

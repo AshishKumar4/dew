@@ -146,9 +146,9 @@ def materialize(tree: LazyTree) -> LazyTree:
 
 def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
     """An export's tree with each floating leaf in `dtype` (as it is where None), cast where it lies only as
-    it is read, so no device holds a second copy of the model (`StoredRow`, of a leaf its whole; `Deferred`).
-    A packed leaf decodes as it does, exactly, which its source's format encodes back
-    (`dew.quantization.deferred_packed`)."""
+    it is read, so no device holds a second copy of the model (`StoredRow`, of a leaf its whole; `Deferred`),
+    and not at all where an encoder reads it (`as_held`). A packed leaf decodes as it does, exactly, which its
+    source's format encodes back (`dew.quantization.deferred_packed`)."""
     from dew.quantization import PackedDecode
 
     if dtype is None:
@@ -159,7 +159,7 @@ def cast_as_read(values: Variables, dtype: DTypeLike | None) -> Variables:
         packed = isinstance(leaf.bank if isinstance(leaf, StoredRow) else leaf, PackedDecode)
         if packed or leaf.dtype == asked or not jnp.issubdtype(leaf.dtype, jnp.floating):
             return leaf
-        return StoredRow(leaf, (), asked) if isinstance(leaf, jax.Array | np.ndarray) else leaf.astype(asked)
+        return (StoredRow(leaf, ()) if isinstance(leaf, jax.Array | np.ndarray) else leaf).sent_as(asked)
     return jax.tree.map(cast, values)
 
 
