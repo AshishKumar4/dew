@@ -2369,8 +2369,12 @@ def scanned_run(path: Suffix, first: int, period: int) -> Iterator[None]:
     decoder_stack`) whose iterations each run the layers of one repeat of its `period`, its first repeat
     the stored layers from `first`: a parameter read under it is stored at that layer
     (`stored_path`). Bound by the decoder where it creates the run's scope, so no other module's name is
-    read as one."""
-    with _records.scoped(_SCANNED_RUNS, (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period))):
+    read as one. Its own answers of the run's facts (`within_scanned_run`, `stored_names`) are kept from the
+    recordings around it (`_facts.answering`): a trace held around the run (a server's step) reads the run
+    the block sets itself, never its caller's, so it is taken again under its caller's own, where recorded it
+    was traced again at every call."""
+    runs = (*_SCANNED_RUNS.get(), ((*_STORED_AT.get(), *path), first, period))
+    with _facts.answering(within_scanned_run, stored_names), _records.scoped(_SCANNED_RUNS, runs):
         yield
 
 
