@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew._devices import on_cuda
 from dew.nn import derivatives, float_bits
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels import generation
@@ -35,6 +36,7 @@ from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Descending, Exact, Support, Transposed
 from dew.nn.precision import (
+    EXACT_FLOAT32,
     accurate_exp,
     at_least_fp32,
     biased,
@@ -81,17 +83,40 @@ def exp2(x) -> jax.Array:
     return accurate_exp(x, base2=True)
 
 
+EXACT_ON_GPU = frozenset({"readout_memory", "readout_local", "merge"})
+"""The portable math's products a GPU takes at IEEE float32 (`portable`), those fla's forward kernels take
+exactly: its readouts (`dew.algebra.carry.EMIT_ROLES`, the memory a chunk entered read through its decayed
+queries and its corrected values through its scores), fla's output kernel's at its `ieee` (`fla_gdn`'s
+chunk_fwd_o); and its inverse's merges (`doubled`), whose levels within a 16-row block fla's solve takes as
+fp32 forward substitution. Their gradients' products (`remembered`'s transposes) take the run's, as fla's
+backward kernels take theirs."""
+
+
 def portable(name: str, left, right):
     """XLA's product, the portable math's issuer: `left @ right` at `state_precision`, a CPU's float32
     products summed in float64 and rounded once in every process (`float64_summed`); the portable math takes
     its operands in at least float32 (`recurrence_mainloop.xla_mainloop`), a `Transposed` one transposed.
     Summed in XLA:CPU's float32 order, its state and readout contractions put the delta rule's final memory
     under aligned keys past check 1's bound from the token recurrence's error on an AVX2 CPU, where no
-    blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product."""
-    del name
+    blocked or tree order of float32 sums held it (row 15976). Every accelerator takes the one product. A
+    GPU takes the products `name`d in `EXACT_ON_GPU` at IEEE float32, where fla's kernels take TF32 for the
+    rest: through the run's TF32, the readouts and the inverse's merges put the delta rule's gradient under
+    aligned keys past fla's port's distance from float64 on an H100, whose XLA takes the run's TF32 exactly
+    where cuBLAS had given these narrow products fp32 (row 20312)."""
     left, right = (jnp.swapaxes(x.value, -1, -2) if isinstance(x, Transposed) else
                    x.value if isinstance(x, Exact) else x for x in (left, right))
-    return float64_summed(functools.partial(jnp.matmul, precision=state_precision()), left, right)
+
+    def product(left, right):
+        return float64_summed(functools.partial(jnp.matmul, precision=state_precision()), left, right)
+
+    if name not in EXACT_ON_GPU:
+        return product(left, right)
+
+    def ieee(left, right):
+        # The exact boundary fla's forward kernels take (`EXACT_ON_GPU`), the bar the portable math holds.
+        return jnp.matmul(left, right, precision=EXACT_FLOAT32)
+
+    return jax.lax.platform_dependent(left, right, **on_cuda(ieee), rocm=ieee, default=product)
 
 
 def portable_einsum(subscripts: str, *operands):
@@ -350,16 +375,20 @@ def remembered(decayed, entered, issue: Issue = portable, name: str = "memory"):
     chunk entered read through its decayed queries ('memory'), or its corrected values through its scores
     ('local'). Bilinear: a linear map of `entered` (its transpose `_remembered_transpose`) inside a linear map
     of `decayed` (its transpose `_remembered_left`), so its tangent is the two maps of their tangents and
-    each operand's cotangent its own transpose's, at every order. The gradient in `entered` sums the chunk's
-    tokens from its last: `decayed` falls along the chunk with its decay, so the smallest terms add first, as
-    the recurrence a token at a time adds them; summed from the first, the memory's and the values'
-    gradients lose the token recurrence's precision (tests/test_recurrence_stability.py)."""
+    each operand's cotangent its own transpose's, at every order, the product `f"{name}_gradient"`. The
+    gradient in `entered` sums the chunk's tokens from its last: `decayed` falls along the chunk with its
+    decay, so the smallest terms add first, as the recurrence a token at a time adds them; summed from the
+    first, the memory's and the values' gradients lose the token recurrence's precision
+    (tests/test_recurrence_stability.py)."""
+    gradient = f"{name}_gradient"
+
     def read(decayed, entered):
         return linear_map(lambda decayed, entered: issue(name, decayed, entered),
-                          functools.partial(_remembered_transpose, issue=issue, name=name), decayed, entered)
+                          functools.partial(_remembered_transpose, issue=issue, name=gradient), decayed,
+                          entered)
 
     return linear_map(lambda entered, decayed: read(decayed, entered),
-                      functools.partial(_remembered_left, issue=issue, name=name, shape=decayed.shape),
+                      functools.partial(_remembered_left, issue=issue, name=gradient, shape=decayed.shape),
                       entered, decayed)
 
 

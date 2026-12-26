@@ -1555,16 +1555,17 @@ def _issued(name: str, left, right):
         from dew.nn.kernels import recurrence_algebra
 
         return recurrence_algebra.remembered(left, right, recurrence_algebra.portable, name)
-    return _portable(left, right)
+    return _portable(left, right, name)
 
 
-def _portable(left, right):
-    """`left @ right` as the portable math issues it (`recurrence_algebra.portable`, at its
-    `state_precision`): the derived scan's products carry the recurrent state."""
+def _portable(left, right, name: str = "product"):
+    """`left @ right` as the portable math issues it (`recurrence_algebra.portable`): the derived scan's
+    products carry the recurrent state, the issuer's `name` picking its precision (`EXACT_ON_GPU`'s
+    IEEE fp32 on a GPU, `state_precision` else)."""
     # The template's algebra imports the compile point, which imports this package: read at a call.
     from dew.nn.kernels import recurrence_algebra
 
-    return recurrence_algebra.portable("product", left, right)
+    return recurrence_algebra.portable(name, left, right)
 
 
 def _inverse_tangent(lower, d_overlaps):
