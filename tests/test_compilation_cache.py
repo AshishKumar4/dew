@@ -106,6 +106,7 @@ from jax._src import monitoring
 from jax.sharding import NamedSharding, PartitionSpec
 from dew.nn.kernels import fla_gdn, generation
 from dew.nn.kernels.generation import compile_only_gpus
+from dew.nn.kernels.templates import compiling
 from dew.training.runtime import ready_process
 
 served = []
@@ -127,7 +128,8 @@ with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_m
         token = opaque.set(contexts[unstated]) if unstated else None
         try:
             with jax.default_matmul_precision(None if precision == "default" else precision):
-                jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at).trace(keys, decay, beta).lower()
+                lowered = jax.jit(lambda k, g, b: fla_gdn.kkt_solve(k, g, b) + at).trace(keys, decay, beta).lower()
+                served[-1]["vote"] = compiling._program_identity(lowered)
         finally:
             if token is not None:
                 opaque.reset(token)
@@ -169,12 +171,13 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert both[1].get("miss") and not both[1].get("hit"), both
     assert both[2].get("hit") and not both[2].get("miss"), both
     assert both[3].get("hit") and not both[3].get("miss"), both
-    # Equal local contexts share a name under the same precision. A different caller's opaque
-    # value gets a distinct symbol even when it traced the same arithmetic.
+    # Opaque values isolate local cache entries without distinguishing the programs in a pool vote.
     mixed = lowered("default,highest:a,default,highest:a,highest:b,highest:a", cache="unstated")
     for result, hit in zip(mixed, (False, False, True, True, False, True), strict=True):
         assert bool(result.get("hit")) == hit and bool(result.get("miss")) != hit, mixed
     first_unstated = lowered("default:opaque,default,default", cache="unstated_first")
+    assert first[0]["vote"] and first[0]["vote"] == first_unstated[0]["vote"]
+    assert both[1]["vote"] and both[1]["vote"] == mixed[1]["vote"]
     assert first_unstated[0].get("miss") and not first_unstated[0].get("hit"), first_unstated
     assert first_unstated[1].get("miss") and not first_unstated[1].get("hit"), first_unstated
     assert first_unstated[2].get("hit") and not first_unstated[2].get("miss"), first_unstated
