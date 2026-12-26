@@ -607,7 +607,8 @@ def rime_attention(query, key, value, causal: bool, sliding_window, *, sinks, so
             keyed = in_key and (hooks is None or hooks[1].fn is None)
             cache = composites.DecodeCache(key, None if keyed else value,
                                            value_dim=value.shape[-1] if keyed else None)
-            out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap)
+            out = attention_rime.decode(query, cache, spans, sinks=sinks, softcap=softcap,
+                                        precision=precision)
             return (out if gate is None else output_hooked_rows(out, gate.fn, gate.sides)).astype(value.dtype)
         fused, keyed = {}, in_key
         if hooks is not None:

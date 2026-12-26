@@ -435,24 +435,31 @@ def furthest(ends: jax.Array) -> jax.Array:
 
 def decode(query: jax.Array, cache: composites.DecodeCache, spans: KeySpans, *,
            reach: jax.Array | None = None, sinks: jax.Array | None = None, softcap: float | None = None,
-           scale: float | None = None) -> jax.Array:
+           scale: float | None = None, precision: jax.lax.PrecisionLike = None) -> jax.Array:
     """A decode step on Rime's launches: `query` `[B, T, H, D]` over each batch row's keys of `cache`
     (`composites.DecodeCache`, read where they lie, codes dequantized in the walk) under `spans` (`KeySpans`,
     each query's interval as the step aligns it), from the layer's `sinks` (a head's `[H]`, or each query's
     own `[B, T, H]`): `[B, T, H, Dv]` in the query's dtype. A step its lengths alone bound reads those; any
     other its spans, to their furthest key: each row's `reach` `[B]` where its caller made it beside the spans
     (`KVStore.attend_rows`), which a loop over layers then makes once. Rime's plan sizes its split
-    (`decode_splits`): one runs `attention_decode_direct`, more `attention_decode_split_kv` at that count and
-    `attention_decode_merge`, which folds the sinks; a host targeting no GPU runs the direct launch's meaning,
-    which walks the keys once whatever the count."""
+    (`decode_splits`): one runs `attention_decode_direct`, more `attention_decode_split` (its launches at
+    that count and their merge, which folds the sinks; its derivative the direct walk's); a host targeting
+    no GPU runs the direct launch's meaning, which walks the keys once whatever the count. Its products at
+    the call's `precision` (stated, or the run's: an fp32 call declaring IEEE fp32 products,
+    `attention.fp32_products`, at the highest, TF32's at the default), its launches' and their meaning's
+    alike."""
+    from dew.nn.attention import fp32_products
+
     return _decoded(target_sm(), generation.numerics().forms == "accurate", query, cache, spans,
-                    reach=reach, sinks=sinks, softcap=softcap, scale=scale)
+                    reach=reach, sinks=sinks, softcap=softcap, scale=scale,
+                    precision="highest" if fp32_products(query, precision) else "default")
 
 
 def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites.DecodeCache, spans: KeySpans,
              *, sinks: jax.Array | None, softcap: float | None, scale: float | None,
-             reach: jax.Array | None = None) -> jax.Array:
-    """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast."""
+             reach: jax.Array | None = None, precision: str = "default") -> jax.Array:
+    """`decode`'s launches for `sm` (none for a host targeting no GPU), in their `accurate` form or fast,
+    their products at `precision`."""
     held = spans.per_query()
     rows, queries, heads, head_dim = query.shape
     if held.lengths is not None:
@@ -468,11 +475,9 @@ def _decoded(sm: str | None, accurate: bool, query: jax.Array, cache: composites
         sm, rows, queries, cache.length, heads, cache.kv_heads, head_dim, cache.width,
         jnp.dtype(query.dtype).name, cache.page_size, softcap=softcap is not None, sinks=sinks is not None,
         ids=visible is not None and visible.query_ids is not None, accurate=accurate)
-    given = {"scale": scale, "spans": visible, "softcap": softcap, "accurate": accurate}
+    given = {"scale": scale, "spans": visible, "softcap": softcap, "accurate": accurate,
+             "precision": precision}
     if splits == 1:
         return composites.attention_decode_direct(query, cache, lengths, sinks=sinks, **given)[0]
-    partials, sums = composites.attention_decode_split_kv(query, cache, lengths, splits=splits, **given)
-    merged, _ = composites.attention_decode_merge(partials, sums, out_dtype=query.dtype, sinks=sinks,
-                                                  accurate=accurate)
-    return jnp.swapaxes(merged.reshape(rows, heads, queries, -1), 1, 2)
+    return composites.attention_decode_split(query, cache, lengths, splits=splits, sinks=sinks, **given)
 
