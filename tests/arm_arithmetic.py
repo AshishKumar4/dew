@@ -242,10 +242,11 @@ def as_written(platform: str | None = None, *, held: bool = True) -> dict:
     places its programs on its compile-only GPU; a device's `platform` where a program runs on one): each of
     its operations as it is, none rewritten with another; its fusions kept where its products are `held`
     (`products_held`), else compiled without them too (`UNFUSED`)."""
+    from dew._devices import is_gpu
     from dew.nn.kernels.generation import placed_platform
 
     platform = platform or placed_platform()
-    backend = "gpu" if platform in ("cuda", "rocm", "gpu") else platform
+    backend = "gpu" if platform in ("cuda", "rocm") or is_gpu(platform) else platform
     passes = AS_WRITTEN[backend] if held else f"{AS_WRITTEN[backend]},{UNFUSED[backend]}"
     return {"xla_disable_hlo_passes": passes}
 

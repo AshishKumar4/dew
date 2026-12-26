@@ -93,13 +93,13 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
 
     Tests must run identically on any machine. The CPU lane is the default,
     with MESH_DEVICES simulated devices. A JAX_PLATFORMS that names an
-    accelerator, cuda or tpu, alone or in a list, runs the same files there,
-    and the CPU backend stays beside it. Host callbacks (jax.debug.callback,
-    io_callback) place their operands on a CPU device, float64 references run
-    there, since a TPU has no float64, and a host layout pairs every
-    accelerator device with a CPU device of its process
+    accelerator, cuda, Rime's plugin for its GPUs (rime_cuda) or tpu, alone or
+    in a list, runs the same files there, and the CPU backend stays beside it.
+    Host callbacks (jax.debug.callback, io_callback) place their operands on a
+    CPU device, float64 references run there, since a TPU has no float64, and a
+    host layout pairs every accelerator device with a CPU device of its process
     (`dew.distributed.host.companion_mesh`), so that backend holds one device
-    per local accelerator device. A cuda lane's steps are made repeatable
+    per local accelerator device. A GPU lane's steps are made repeatable
     across processes (`REPEATABLE_GPU_FLAGS`), since exact state and
     gradient checks require it; a user's process there runs XLA's own
     schedules (`USERS_GPU_FLAGS`).
@@ -116,7 +116,7 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
         # Every rounding the program states, as a run keeps them
         # (`dew._devices.keep_roundings`).
         flags.append("--xla_allow_excess_precision=false")
-    local = {"cuda": _local_gpus, "tpu": _local_tpus}
+    local = {"cuda": _local_gpus, "rime_cuda": _local_gpus, "tpu": _local_tpus}
     accelerator = next((name for name in platforms if name in local), None)
     # A GPU tier part's prepare runs on the node's CPU, computing nothing, compiling the run's programs for
     # its GPUs (`tests/truths_ahead.py`), so under the run's own flags, the cuda lane's, its platform still
@@ -147,7 +147,7 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
         if environ.get("ARMADA_WORLD", "1") == "1":
             environ.setdefault("DEW_CODE_ID", uuid.uuid4().hex)
     else:
-        if flagged == "cuda":
+        if local[flagged] is _local_gpus:
             flags.extend(USERS_GPU_FLAGS if environ.get(USERS_ARITHMETIC) == "1" else REPEATABLE_GPU_FLAGS)
         if "cpu" not in platforms:
             environ["JAX_PLATFORMS"] = ",".join([*platforms, "cpu"])
