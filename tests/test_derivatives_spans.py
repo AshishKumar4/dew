@@ -245,7 +245,8 @@ def test_a_marked_span_asking_nothing_of_its_scanned_run_is_held_across_runs():
         return x * (3.0 if sharding.within_scanned_run() else 5.0)
 
     def stored(x):
-        layer = sharding.stored_path(("params", "layers_4_6", "mlp", "kernel"))[1].key
+        path = tuple(jax.tree_util.DictKey(name) for name in ("params", "layers_4_6", "mlp", "kernel"))
+        layer = sharding.stored_path(path)[1].key
         return x * (7.0 if layer == "layers_4" else 11.0)
 
     spans = tuple(derivatives.marked(Algebra(), fn) for fn in (plain, inside, stored))
