@@ -42,7 +42,7 @@ import jax.numpy as jnp
 from jax._src import ad_checkpoint
 
 from dew._pool import RIME_PLATFORMS
-from dew.nn.kernels.templates.outputs import OPERAND_DIMS, OUTPUT_DIMS
+from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
 from dew.telemetry import hlo
 from dew.telemetry.instrumentation import array_bytes, call_scratch, element_type, kernel_launch, xla_gemm
 
@@ -1746,7 +1746,7 @@ def _custom(instruction, operands, shape):
     kernel contract's, including a launch fused after partitioning), one it updates in place among them;
     an output any other call updates in place and
     states none of, its operand's, as a launch's `operand_dims` attribute states that operand where it does
-    (a buffer a launch fills, whose own provenance is a constant's: `outputs.OPERAND_DIMS`); else unknown.
+    (a buffer a launch fills, whose own provenance is a constant's); else unknown.
     A launch's attributes alone state its outputs (`kernel_launch`): a library call XLA makes of an inlined
     composite's decomposition carries the composite's, which name operands it may not have (row 20131). The
     stated outputs are the call's arrays in order, however its results nest: a launch beside its scratch
@@ -1770,7 +1770,7 @@ def _custom(instruction, operands, shape):
             return [product, *(_filled(element, frozenset()) for element in shape.tuple_shapes[1:])]
         return product
     attributes = instruction.frontend_attributes.map if kernel_launch(target) else {}
-    stated, filled = attributes.get(OUTPUT_DIMS), attributes.get(OPERAND_DIMS)
+    stated, filled = attributes.get(OUTPUT_DIMS), attributes.get("operand_dims")
     # An output's alias by its place among the call's results: a lone result's index empty, its place first.
     aliased = {tuple(alias.output_shape_index) or (0,): alias.operand_index
                for alias in instruction.output_operand_aliasing}

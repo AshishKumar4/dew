@@ -50,7 +50,7 @@ def _purely_run(equation: jcore.JaxprEqn) -> tuple | None:
         return closed, tuple(closed.consts), list(equation.invars), None
     if equation.primitive is jax.lax.cond_p:
         index, *operands = equation.invars
-        if isinstance(index, jcore.Literal) and programs.integral_scalar(index.val):
+        if isinstance(index, jcore.Literal) and not isinstance(index.val, jax.Array):
             branch = programs.branches(equation)[int(index.val)]
             return branch, tuple(branch.consts), operands, None
     body = called(equation)
