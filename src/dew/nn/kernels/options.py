@@ -1868,10 +1868,10 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     beside this key. A value it leaves out costs a trace, never a program traced under other state. With
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`: the traced values a model's layers
-    read from its own call, `_cache.traced_ambient`, among them): its holding asks each fact again where it
-    is taken. With `launch`, the key of a launch's trace (`launch_context`), outer trace state registered in
-    `_cache.OUTSIDE_LAUNCH` (parameter storage and serving cache staging/reach), which no launch's trace
-    reads, leaves it too."""
+    read from its own call, `_cache.traced_ambient`, among them; and of JAX's trace context, Dew's contexts so
+    read, `_cache.FACT_STATES`): its holding asks each fact again where it is taken. With `launch`, the key
+    of a launch's trace (`launch_context`), outer trace state registered in `_cache.OUTSIDE_LAUNCH`
+    (parameter storage and serving cache staging/reach), which no launch's trace reads, leaves it too."""
     import decimal
     import os
 
@@ -1885,6 +1885,9 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     # any enclosing recording; a weighing's collection in it, which no held trace replays.
     with _cache.unrecorded():
         traced = jax_config.trace_context()
+    if facts_apart:
+        # Dew's contexts read only as facts (`_cache.FactContext`), which the holding asks where it is taken.
+        traced = tuple(None if at in _cache.FACT_STATES else value for at, value in enumerate(traced))
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
              | (_cache.OUTSIDE_LAUNCH if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).

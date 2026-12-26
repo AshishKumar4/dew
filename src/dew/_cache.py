@@ -29,7 +29,7 @@ import jax
 from dew import _environment
 from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
-from dew._facts import Held, answering, recording, replay, still, traced_fact
+from dew._facts import Held, answered, answering, recorded, recording, replay, still, traced_fact
 from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
 
@@ -574,12 +574,55 @@ CONTEXT_LABEL = "dew context "
 states alike, Dew's contexts registered in its modules' order."""
 
 
+FACT_STATES: set[int] = set()
+"""The places in JAX's trace context of Dew's contexts a trace reads only through a fact of their value
+(`FactContext`), which the key of a trace held with the facts it read leaves out
+(`dew.nn.kernels.options.trace_context`'s `facts_apart`)."""
+
+
+@traced_fact
+def context_value(label: str):
+    """The value here of Dew's context labeled `label` (`STATE_LABELS`): a fact a trace reads where its code
+    reads the context (`FactContext.value`), its answer the context's own value (a flag, a role, the
+    residuals a remat rung names), which a held program's record states for a restart to ask again."""
+    return _CONTEXTS[int(label.removeprefix(CONTEXT_LABEL))].value
+
+
+class FactContext:
+    """A context of Dew's (`_context`) its readers read through a fact of its value (`context_value`), set as
+    JAX's own is (`context(new_value)`). The key of a trace held with its facts leaves it out (`FACT_STATES`):
+    a trace reading none of it holds under any of its values, and one reading it where it answers alike,
+    a value made under each answer held beside the others (`holding`). Its setting keeps the block's own
+    answers from the recordings around it (`dew._facts.answering`): set within a model's own trace (a
+    decoder stack's tie at a layer, a remat rung), a program held around the block holds where its caller
+    takes it. JAX keys its own trace caches on it whole, as on any of its contexts."""
+
+    def __init__(self, context) -> None:
+        self.context, self.label = context, STATE_LABELS[STATE_INDEX[context]]
+        FACT_STATES.add(STATE_INDEX[context])
+
+    @property
+    def value(self):
+        """The context's value here, read as a fact (`context_value`)."""
+        return context_value(self.label)
+
+    @contextlib.contextmanager
+    def __call__(self, new_value) -> Iterator[None]:
+        with answering(context_value), self.context(new_value):
+            yield
+
+
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered (`_registered`)."""
     context = jax.make_user_context(default_value)
     _registered(context, priced=priced)
     return context
+
+
+def _fact_context(default_value=None, *, priced: bool = True) -> FactContext:
+    """A context of Dew's (`_context`) read only through a fact of its value (`FactContext`)."""
+    return FactContext(_context(default_value, priced=priced))
 
 
 def _registered(context, *, priced: bool, portable: bool = True) -> None:
@@ -680,10 +723,12 @@ GATHERED = _context(default_value=False, priced=False)
 routes read it as they trace, so a program traced keeping them is never run where the plan gathers them
 again, nor the other way, a jitted callee's trace among them."""
 
-TIED_AT_LAYER = _context(default_value=False, priced=False)
+TIED_AT_LAYER = _fact_context(default_value=False, priced=False)
 """Whether the layer tracing had its weights tied by its decoder stack at the layer before's input
 (`dew.nn.sharding.tied_at_layer`), keyed on as `GATHERED` is: a projection mapped per shard reads it as it
-traces, leaving out its own tie, so a program traced under a stack's tie is never run where nothing ties."""
+traces, leaving out its own tie, so a program traced under a stack's tie is never run where nothing ties.
+Read as a fact (`FactContext`), so a marked span reading none of it is held across a stack's tied layers and
+its untied first."""
 
 LOOP_GATHERED = _context(default_value=False, priced=False)
 """Whether the step traced reads a looped decoder's block gathered once by its plan's choice
@@ -691,10 +736,11 @@ LOOP_GATHERED = _context(default_value=False, priced=False)
 loop reads it as it traces, so a program traced reading the block where it lies is never run where the plan
 gathers it, nor the other way."""
 
-READS_TRACED = _context(default_value=False, priced=False)
+READS_TRACED = _fact_context(default_value=False, priced=False)
 """Whether a gathered loop's reads analysis traces its pass (`dew.nn.backbones.loop_gathering.read_dtypes`),
 keyed on as `GATHERED` is: a row operation marks its weights there (`dew.nn.weighed_rows.rows_weighed_first`,
-`dew.nn.derivative_kinds.RowWeights`), so a program traced for that analysis is never run as a step's."""
+`dew.nn.derivative_kinds.RowWeights`), so a program traced for that analysis is never run as a step's. Read
+as a fact (`FactContext`), so a marked span reading none of it is held across the analysis and the step."""
 
 EXPERT_WIRE = _context(default_value=False, priced=False)
 """Whether the program traced draws (`dew.nn.moe.inference_exchanges`: a server's step and prefill, a
@@ -720,14 +766,15 @@ a trace is for places them (`dew.newton_schulz.spread_on`), keyed on as `REPLICA
 reads it as it traces, gathering a joined set's result once where every device it spreads over holds each
 of the set's updates whole, so a program traced for one placement is never run for another's."""
 
-RECOMPUTED = _context(None, priced=False)
+RECOMPUTED = _fact_context(None, priced=False)
 """The residuals a decoder block's remat rung has the layers that compute them recompute
 (`dew.nn.residuals.recomputing`), None outside a rung, keyed on as `GATHERED` is: a delta rule, log-linear
 attention, a memory and a gated MLP read it as they trace, so a checkpointed callable traced under one rung
-is never replayed from JAX's trace cache under another."""
+is never replayed from JAX's trace cache under another. Read as a fact (`FactContext`), so a marked span
+reading none of it is held across rungs."""
 
-RETAINED = _context((), priced=False)
-"""The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
+RETAINED = _fact_context((), priced=False)
+"""The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on and read as
 `RECOMPUTED` is."""
 
 KERNEL_SEEN = _context(None)
@@ -940,11 +987,12 @@ NUMERICS = _context(None)
 (`dew.nn.numerics.Numerics`, None outside any), keyed on as `KERNEL_TUNES` is, so a program traced under one
 run's numerics, its outputs' dtype and its ops' forms, traces again under another's."""
 
-PROJECTION_ROLE = _context(None, priced=False)
+PROJECTION_ROLE = _fact_context(None, priced=False)
 """The role of the projections a trace is in (`dew.nn.numerics.projection_role`), None outside any, keyed on
 as `NUMERICS` is: the run's low-precision recipe reads it as a projection traces (`recipe_role`), so a
 projection jitted under one role (an MLP's, which the recipe takes) traces again under another's (a
-router's, which it keeps)."""
+router's, which it keeps). Read as a fact (`FactContext`), so a marked span reading none of it is held across
+roles."""
 
 QUANTIZED_TRACE = _context(None)
 """What a quantized model's methods trace under, its provider's kind and spec
@@ -1218,8 +1266,8 @@ class Same:
         return isinstance(other, Same) and other.value is self.value
 
 
-def holding[Key: Hashable, Value](cache: collections.OrderedDict[Key, Held[Value]], key: Key,
-                                  made: Callable[[], Value], held: int) -> Value:
+def holding[Value](cache: collections.OrderedDict[Hashable, Held[Value]], key: Hashable,
+                   made: Callable[[], Value], held: int) -> Value:
     """`cache`'s value at `key`, made (`made()`) within a recording of the facts it reads (`recording`) where
     it holds none, or where a fact its making read answers otherwise now (`still`), and held with them; those
     facts read again wherever it is taken (`replay`), so a recording around its reader holds them as one
@@ -1232,14 +1280,27 @@ def holding[Key: Hashable, Value](cache: collections.OrderedDict[Key, Held[Value
     window derivations and scan forms (`dew.algebra`), a declared walk's forms (`derive.derived`), a marked
     span (`dew.nn.derivatives`), a launch's derived config and its decision (`templates.base`,
     `projections`), a module's counted work (`dew.nn.flops`) and a keyed objective's traced work
-    (`objectives.base.traced_update_flops`)."""
+    (`objectives.base.traced_update_flops`). A value whose facts answer otherwise here is kept beside the one
+    made under these answers, at `key` beside them (`answered`): a value read under each of a few answers in
+    turn (a span within a tied layer and outside one, a loop's walk and its prelude) is made once for each,
+    never again at every turn."""
     with _HOLDING:
         found = cache.get(key)
         if found is not None:
             cache.move_to_end(key)
-    if found is not None and still(found[1]):
-        replay(found[1])
-        return found[0]
+    if found is not None:
+        # Each fact asked once: the answers that take the value, else key the one made under them.
+        if (now := answered(found[1])) == recorded(found[1]):
+            replay(found[1])
+            return found[0]
+        key = key, now
+        with _HOLDING:
+            found = cache.get(key)
+            if found is not None:
+                cache.move_to_end(key)
+        if found is not None and still(found[1]):
+            replay(found[1])
+            return found[0]
     with recording() as reads:
         value = made()
     with _HOLDING:
