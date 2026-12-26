@@ -216,14 +216,23 @@ class TickGatedTracker(RecordingTracker):
 
 def test_a_programs_modules_are_read_once_within_a_plans_block_and_kept_by_none_past_it():
     """A compiled program's modules are read from XLA once within a plan's block (`modules_held`), however
-    many of its readers ask, nested blocks sharing the outermost's; past it each read takes its own and none
-    is kept beside the program, whose module copies a live trainer or server would otherwise hold for as long
-    as it runs (row 20292)."""
+    many of its readers ask, nested blocks sharing the outermost's; a program the block drops (a fit
+    search's probe) is let go with its modules; past it each read takes its own and none is kept beside the
+    program, whose module copies a live trainer or server would otherwise hold for as long as it runs (row
+    20292)."""
+    import weakref
+
     compiled = jax.jit(lambda x: x * 2).lower(jnp.ones(4)).compile()
     with hlo.modules_held():
         with hlo.modules_held():
             first = hlo.compiled_modules(compiled)
         assert first and hlo.compiled_modules(compiled) is first
+        probe = jax.jit(lambda x: x + 1).lower(jnp.ones(4)).compile()
+        assert hlo.compiled_modules(probe)
+        dropped = weakref.ref(probe)
+        del probe
+        gc.collect()
+        assert dropped() is None
     assert hlo.compiled_modules(compiled) is not first
     assert hlo.compiled_modules(compiled) is not hlo.compiled_modules(compiled)
 

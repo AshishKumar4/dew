@@ -38,6 +38,7 @@ import itertools
 import json
 import logging
 import re
+import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -456,8 +457,10 @@ def compiled_modules(compiled: jax.stages.Compiled) -> tuple[NativeModule, ...]:
     return modules
 
 
-_HELD_MODULES: contextvars.ContextVar[dict[jax.stages.Compiled, tuple[NativeModule, ...]] | None] = (
-    _cache.untraced(contextvars.ContextVar("dew_held_modules", default=None)))
+type _Held = weakref.WeakKeyDictionary[jax.stages.Compiled, tuple[NativeModule, ...]]
+
+_HELD_MODULES: contextvars.ContextVar[_Held | None] = _cache.untraced(
+    contextvars.ContextVar("dew_held_modules", default=None))
 
 
 def modules_held() -> contextlib.AbstractContextManager[None]:
@@ -465,8 +468,10 @@ def modules_held() -> contextlib.AbstractContextManager[None]:
     the block's outermost: a plan's and a compile ahead's readers (its FLOP count, its buffers' walk, its
     kernels' and convolutions' checks) each read the programs it compiles, eight reads of a frontier step
     compiled ahead for eight sm103 GPUs, 2.1 s of its start (row 16049), while the copies a trainer's or a
-    server's live programs would hold are a module each for as long as they run (row 20292)."""
-    return contextlib.nullcontext() if _HELD_MODULES.get() is not None else scoped(_HELD_MODULES, {})
+    server's live programs would hold are a module each for as long as they run (row 20292). Held by the
+    program's weak key, so a probe a fit search drops within the block frees its modules with it."""
+    return (contextlib.nullcontext() if _HELD_MODULES.get() is not None
+            else scoped(_HELD_MODULES, weakref.WeakKeyDictionary()))
 
 
 def rime_compiled(compiled: jax.stages.Compiled) -> bool:
