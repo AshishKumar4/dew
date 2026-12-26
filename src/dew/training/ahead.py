@@ -70,7 +70,7 @@ from jax.extend.backend import backends
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
-from dew.runtime_calls import hand_probes, probes_compiled
+from dew.runtime_calls import hand_probes, probes_compiled, program_calls
 from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, RIME_PLATFORMS, STATED_GPUS, StatedGpu, device_memory, is_gpu
@@ -1361,16 +1361,19 @@ def kept(path: str | Path) -> Iterator[AheadPrograms]:
         yield programs
 
 
-def probes_built(device) -> dict[str, Executable] | None:
-    """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`: every library
-    call's, as a process readies), compiled over their operands' shapes on that compile-only GPU and run
-    nowhere, by their fingerprints: what a run of programs compiled ahead takes in place of compiling each
-    as it readies and admits them (`probes_handed`). None for a device the runtime probes none of
-    (`runtime_started`: XLA's GPUs alone, a compile-only one's platform its topology's, `cuda`)."""
+def probes_built(device, programs: Iterable[jax.stages.Compiled]) -> dict[str, Executable] | None:
+    """The runtime's probes of a GPU of `device`'s target (`runtime_calls.probes_compiled`), compiled over
+    their operands' shapes on that compile-only GPU and run nowhere, by their fingerprints: every library
+    call's, as a process readies, and those admitting each of `programs` makes, its own calls' types first
+    (`program_calls`). What a run of programs compiled ahead takes in place of compiling each as it readies
+    and admits them (`probes_handed`). None for a device the runtime probes none of (`runtime_started`: XLA's
+    GPUs alone, a compile-only one's platform its topology's, `cuda`)."""
     if device.platform not in XLA_GPU_PLATFORMS:
         return None
     with collecting() as collected:
         probes_compiled(device)
+        for program in programs:
+            probes_compiled(device, program_calls(program))
     return {digest: Executable.of(executable) for digest, executable in collected.items()}
 
 
@@ -1514,7 +1517,7 @@ def compile_programs(programs: Mapping[str, tuple[Callable, Sequence[jax.ShapeDt
     left = tuple(name for name, compiled in zip(programs, executables, strict=True)
                  if compiling.left_at_run(compiled))
     # The runtime's probes beside them, which their load takes in place of compiling (none a memory's build).
-    probes = None if memory_only else probes_built(gpus[0])
+    probes = None if memory_only else probes_built(gpus[0], executables)
     return AheadPrograms(BuildTarget.built(target, 1, need, device_kind=kind, compiler=compiler_of(gpus)),
                          built, tuned=tuned, at_run=left, probes=probes)
 
@@ -2272,7 +2275,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         refusals=refusals.refused_launches(), sampled=sampled, prepare=prepare,
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
-        pretrace_key=pretrace_key, copies=copies, probes=probes_built(devices[0]))
+        pretrace_key=pretrace_key, copies=copies,
+        probes=probes_built(devices[0], [executable for executable, _, _ in programs]))
 
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState
