@@ -242,11 +242,8 @@ reverse applying a layer again binds again, and no kernel's price reads (`_cache
 def clocked(weights: jax.Array | None) -> Iterator[None]:
     """Within the block, a loop's later pass's clock `weights` (`CrossPass.clock`), which its merges'
     controllers read (`merged_sites`); None, a pass that reads none."""
-    token = _CLOCK.set(weights)
-    try:
+    with _cache.ambient_at(_CLOCK, weights):
         yield
-    finally:
-        _CLOCK.reset(token)
 
 
 def message_modules(model, features: int, norm_eps: float) -> None:
@@ -276,7 +273,7 @@ def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
     (`core_read`). Its output, and the bank it leaves: the summaries, a `MemoryBank` of them, the lanes
     and its output's summary pending under `memory_lanes` (a first pass's lanes at zero)."""
     spec = module.loop.messages
-    at = _CLOCK.get()
+    at = _cache.read_ambient(_CLOCK)
     at = spec.clock(0) if at is None else at
     read, lanes = bank, None
     if isinstance(bank, MemoryBank):
@@ -354,7 +351,7 @@ class CrossPassMerge(nn.Module):
         if watched_or_owned(self) or watched_or_owned(self.depth):
             # The bank in the read's dtype, as the sites read it together.
             return _merged(read, self.depth(bank.astype(read.dtype)), self.controller(), self.spec,
-                           self.norm_eps, _timed(_CLOCK.get(), self.timing()))
+                           self.norm_eps, _timed(_cache.read_ambient(_CLOCK), self.timing()))
         return merged_sites((self,), read, bank)[0]
 
 
@@ -396,7 +393,7 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
                      in enumerate(zip(reads, parameters, strict=True)))
     parameters = tuple((merge.depth.scale, merge.depth.kernel, merge.timing(), *merge.controller())
                        for merge in merges)
-    at = _CLOCK.get() if spec.read_at is not None else None
+    at = _cache.read_ambient(_CLOCK) if spec.read_at is not None else None
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=merged),
                 Realization(merged, launch=True))(reads, bank, at, parameters)
 

@@ -750,22 +750,33 @@ def autotuned(devices: Sequence) -> bool:
     return not offline(devices) and xla_flag("xla_gpu_autotune_level") != "0"
 
 
+CUDNN_DEVICELESS = "xla_gpu_cudnn_deviceless_compilation_mode"
+"""XLA's option for when a cuDNN plan (an attention's fused softmax, a cuDNN fusion) is compiled from the
+target's description with no cuDNN handle. Its default refuses every one a compile without a device holds
+("StreamExecutor is null and deviceless cuDNN compilation is not enabled": an A10's flows prepared ahead,
+their attention named cuDNN's); `targeted` asks for it where no device is (`CUDNN_DEVICELESS_WHERE_NONE`)."""
+
+CUDNN_DEVICELESS_WHERE_NONE = "CUDNN_DEVICELESS_COMPILATION_AUTO"
+"""`CUDNN_DEVICELESS`'s mode compiling a cuDNN plan without a handle only where the compile has no device: a
+device's compile plans on its own cuDNN as before, and both compiles take the one option, keyed alike."""
+
+
 def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None
              ) -> jax.stages.CompilerOptions | None:
-    """`options` for the target `lowered` compiles for. On compile-only GPUs
+    """`options` for the target `lowered` compiles for. A cuDNN plan is compiled from the target's description
+    where no device is (`CUDNN_DEVICELESS`), unless the run's XLA_FLAGS names the mode. On compile-only GPUs
     (`deviceless`) nothing runs to autotune a product on, and a compile beside a run's steps (`picks_read`)
     measures nothing beside them: a program a device will run (`for_devices`) takes each tuned choice the
     device's runs left in the autotune cache, every one required
     (`xla_gpu_require_complete_aot_autotune_results`; a miss fails as `Untuned`), the executable a device
-    compile makes under the same key; one only read for its memory or text (a plan offline, a validation,
-    a step compiled into a file, a probe) skips the autotuner (`xla_gpu_autotune_level` 0, its own key,
-    which no device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program
-    holding a dot XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its
-    GEMMs on cuBLAS, on a device or for one alike, read from the program and its device alone, opening no
-    backend. A run's own autotune level in XLA_FLAGS is kept: an offline compile then autotunes as the run
-    asks, and a deviceless one or one beside the steps reads the cache alone at that level, which its level
-    0 turns off. Every program compiled here takes it, a run's step and every program it compiles ahead
-    alike."""
+    compile makes under the same key; one only read for its memory or text (a plan offline, a validation, a
+    step compiled into a file, a probe) skips the autotuner (`xla_gpu_autotune_level` 0, its own key, which no
+    device's run reads) and keeps XLA's sorts as they fall back, its memory the same. A program holding a dot
+    XLA's Triton GEMM computes wrong on the compile's own target (`triton_wrong`) compiles its GEMMs on
+    cuBLAS, on a device or for one alike, read from the program and its device alone, opening no backend. A
+    run's own autotune level in XLA_FLAGS is kept: an offline compile then autotunes as the run asks, and a
+    deviceless one or one beside the steps reads the cache alone at that level, which its level 0 turns off.
+    Every program compiled here takes it, a run's step and every program it compiles ahead alike."""
     devices = target_devices(lowered)
     if devices is None:
         return options
@@ -773,6 +784,8 @@ def targeted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
 
     if kernel_options.rime_rewriter_disabled(has_rime_composite=has_rime_composite(lowered)):
         options = kernel_options.without_pass(options, kernel_options.RIME_REWRITER_PASS)
+    if xla_flag(CUDNN_DEVICELESS) is None:
+        options = {**(options or {}), CUDNN_DEVICELESS: CUDNN_DEVICELESS_WHERE_NONE}
     device = next(iter(devices))
     if (xla_flag("xla_gpu_enable_triton_gemm") is None
             and triton_wrong(lowered, generation.device_target(device))):

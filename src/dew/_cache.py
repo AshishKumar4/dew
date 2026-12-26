@@ -29,7 +29,7 @@ import jax
 from dew import _environment
 from dew._builds import dew_cache_dir, rime_xla_digest
 from dew._devices import apply_xla_flags, cuda_builds, deterministic_ops_requested, xla_flag
-from dew._facts import Held, recording, replay, still
+from dew._facts import Held, answering, recording, replay, still, traced_fact
 from dew._files import is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
 
@@ -1078,29 +1078,77 @@ loop's later pass's router weights, `dew.nn.moe.passed_with`), in their order of
 
 
 def traced_ambient[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
-    """`variable`, one holding a traced value a model's layers read, set within the model's own call: a rule
-    that applies a layer again in its reverse, after the context setting it closed, carries its value as an
-    operand (`ambient`, never closed over from the forward's trace) and binds it there again (`ambient_as`).
-    No kernel's price reads it (`outside_pricing`)."""
+    """`variable`, one holding a traced value a model's layers read, set within the model's own call
+    (`ambient_at`) and read through a fact of its types (`read_ambient`), which a trace's key leaves out
+    (`read_as_fact`): a trace reading it holds where it holds values of those types, and one reading none of
+    it holds under any. A rule that applies a layer again in its reverse, after the context setting it
+    closed, carries its value as an operand (`ambient`, never closed over from the forward's trace) and binds
+    it there again (`ambient_as`). No kernel's price reads it (`outside_pricing`)."""
     TRACED_AMBIENT.append(variable)
-    return outside_pricing(variable)
+    return read_as_fact(outside_pricing(variable))
+
+
+@traced_fact
+def ambient_types(name: str) -> "tuple[str | Same, ...]":
+    """The types of what the traced ambient variable `name` holds here (`traced_ambient`), a fact a trace
+    reads where a layer reads the value (`read_ambient`): its tree, and each traced leaf by its type as JAX
+    writes it (its dtype, shape and the manual axes it varies over), weak type and sharding, a string a held
+    program's record states for a restart to ask again (`dew.nn.kernels.restarts.facts_told`); any other leaf
+    (an eager call's, which a trace closes over) by itself (`Same`), read in no bits, a record holding it kept
+    for no restart."""
+    from jax.core import Tracer
+
+    variable = next(each for each in TRACED_AMBIENT if each.name == name)
+    leaves, tree = jax.tree.flatten(variable.get())
+    return str(tree), *(_traced_type(leaf) if isinstance(leaf, Tracer) else Same(leaf) for leaf in leaves)
+
+
+def _traced_type(leaf) -> str:
+    """A traced leaf's type, every part a trace reading it reads (`ambient_types`)."""
+    held = jax.typeof(leaf)
+    return f"{held} weak={held.weak_type} {held.sharding}"
+
+
+def read_ambient[Value](variable: contextvars.ContextVar[Value]) -> Value:
+    """What `variable`, a traced ambient one (`traced_ambient`), holds here, its types read as a fact
+    (`ambient_types`): a layer's one read of it, so a trace reading none of it (a span outside a later pass,
+    or within one asking nothing of it) holds wherever it is taken."""
+    ambient_types(variable.name)
+    return variable.get()
+
+
+@contextlib.contextmanager
+def ambient_at[Value](variable: contextvars.ContextVar[Value], value: Value) -> Iterator[None]:
+    """Within the block, the traced ambient `variable` holding `value`, the block's own answers of
+    `ambient_types` kept from the recordings around it (`answering`): set within a model's own trace (a
+    loop's later pass), a program held around the block holds where its caller takes it, never at the types
+    the block sets alone."""
+    with answering(ambient_types):
+        token = variable.set(value)
+        try:
+            yield
+        finally:
+            variable.reset(token)
 
 
 def ambient() -> tuple:
-    """What each traced ambient variable holds here (`traced_ambient`), in their order: an operand of a rule
-    whose reverse applies its layers again, which binds it there (`ambient_as`)."""
-    return tuple(variable.get() for variable in TRACED_AMBIENT)
+    """What each traced ambient variable holds here (`traced_ambient`), in their order, each read as a fact
+    (`read_ambient`): an operand of a rule whose reverse applies its layers again, which binds it there
+    (`ambient_as`)."""
+    return tuple(read_ambient(variable) for variable in TRACED_AMBIENT)
 
 
 @contextlib.contextmanager
 def ambient_as(values: tuple) -> Iterator[None]:
-    """Within the block, each traced ambient variable holding its value of `values` (`ambient`'s)."""
-    tokens = [variable.set(value) for variable, value in zip(TRACED_AMBIENT, values, strict=True)]
-    try:
-        yield
-    finally:
-        for variable, token in zip(reversed(TRACED_AMBIENT), reversed(tokens), strict=True):
-            variable.reset(token)
+    """Within the block, each traced ambient variable holding its value of `values` (`ambient`'s), the block's
+    own answers of `ambient_types` kept from the recordings around it (`ambient_at`)."""
+    with answering(ambient_types):
+        tokens = [variable.set(value) for variable, value in zip(TRACED_AMBIENT, values, strict=True)]
+        try:
+            yield
+        finally:
+            for variable, token in zip(reversed(TRACED_AMBIENT), reversed(tokens), strict=True):
+                variable.reset(token)
 
 
 UNTRACED: set[contextvars.ContextVar] = set()
