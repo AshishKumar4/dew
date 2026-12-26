@@ -619,11 +619,13 @@ def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
     """A surrogate over a generated module whose table lacks or adds a declared case is refused."""
     for change in ("missing", "extra"):
         tables = _rounding_tables([])
-        rows = _generated.table(tables, "rounded").cases
+        table = _generated.table(tables, "rounded")
+        rows = dict(table.cases)
         if change == "missing":
             rows.pop(next(iter(rows)))
         else:
             rows["default", "sm90", ((((3, 5), "float32"),))] = next(iter(rows.values()))
+        setattr(tables, _generated.table_name("rounded"), dataclasses.replace(table, cases=rows))
         with pytest.raises(ValueError):
             format_cases.ROUNDED.assembled(tables)
 
