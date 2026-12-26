@@ -8,7 +8,6 @@ entry."""
 from __future__ import annotations
 
 import collections
-import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
 
@@ -227,12 +226,11 @@ def _parts_of(value: Callable, accumulated, added) -> Accumulated | Added | None
 
 def _initial(region: terms.Region, reduction: Term, floor: float | None) -> jax.Array:
     """Initialize the carried value at the type of the traced reduction, without tracing its inputs again."""
-    dtype = region.dtypes[terms.key(reduction)]
-    if floor is None:
-        floor = 0.0
-        if derivation._role(reduction) == "max":
-            floor = -math.inf if jnp.issubdtype(dtype, jnp.floating) else jnp.iinfo(dtype).min
-    return jnp.full(region.shape(reduction), floor, dtype)
+    dtype, shape = region.dtypes[terms.key(reduction)], region.shape(reduction)
+    if floor is None and derivation._role(reduction) == "max":
+        # A reduction over no rows gives JAX's identity, including boolean and finite-only dtypes.
+        return jax.lax.reduce_max(jnp.empty((0, *shape), dtype), axes=(0,))
+    return jnp.full(shape, 0 if floor is None else floor, dtype)
 
 
 def _numerics(declaration: derivation.Reduction) -> dict:

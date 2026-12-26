@@ -118,9 +118,7 @@ def row_scaled_attention(q, k, v, rows, keys):
 
 
 def test_the_engine_rewrites_a_derived_walk_and_it_computes_the_declared_function():
-    """A linear rewrite inside the derived attention walk fires and
-    holds check 1 against the written whole-operand function (docs/design/algebra.md §6.9)."""
-
+    """Compare the rewritten contraction with the whole-operand form."""
     declaration = declared(row_scaled_attention)
     derived = walks.derive(declaration, accurate=False, saturation=SATURATION)
     q, k, v = draw(0)
@@ -162,8 +160,7 @@ def test_a_cached_recurrence_tile_obeys_the_runs_precision_in_both_orders():
 
 
 def test_a_lagging_maximums_walk_computes_the_declared_function():
-    """A walk whose carried maximum moves only past a lag (`derive.Reduction.lag`, FlashAttention-4's rescale
-    threshold) computes the written function (check 1), its largest logit moving between tiles."""
+    """The largest logit moves between tiles while the running maximum lags."""
     derived = walks.derive(declared(row_scaled_attention, lag=8.0), accurate=False, saturation=SATURATION)
     assert_as_exact(jax.jit(walked_whole(derived)), jax.jit(whole(row_scaled_attention)), draw,
                     "lagging maximum", seeds=8)
@@ -255,13 +252,7 @@ def guarded_mean(logits):
     (guarded_mean, False)],
     ids=lambda case: getattr(case, "__name__", str(case)))
 def test_a_lagging_walk_reading_a_stale_anchor_is_refused(function, refused):
-    """A lag leaves the carried maximum behind the tiles' (`derive.Reduction.lag`): a walk returning it (alone
-    or beside a quotient the lag leaves exact), guarding a sum against a value its scale moves, taking the
-    guard's literal where the sum is not zero or guarding a contraction (zero where its values are),
-    dividing sums of two maxima or of two rows, holding its weights to 1 at the maximum, casting a sum or
-    weights past 1 at the maximum through a float a lagged scale overflows, or guarding a sum by another
-    layout's comparison is refused, where its forms would read a stale anchor; a quotient over its empty
-    row's guard walks to the function's value, its maximum moving within the lag between tiles."""
+    """A stale anchor may serve only a quotient where its scale cancels, including the empty-row guard."""
     names = tuple(inspect.signature(function).parameters)
     declaration = derive.Reduction(function, dict.fromkeys(names, ("rows", "keys")), walked="keys", lag=8.0)
     derived = walks.derive(declaration, accurate=False, saturation=SATURATION)
@@ -280,8 +271,7 @@ def test_a_lagging_walk_reading_a_stale_anchor_is_refused(function, refused):
 
 
 def bfloat16_weighed(logits, values):
-    """The softmax-weighted values, the weights reaching their contraction in bfloat16 as the attention
-    template's do (`p.astype(values.dtype)`), the maximum floored as it floors it."""
+    """Contract bf16 weights with an fp32 accumulator, using a floored maximum."""
     peak = jnp.maximum(jnp.max(logits, axis=1), jnp.finfo(logits.dtype).min)
     weights = jnp.exp(logits - peak[:, None])
     summed = jnp.dot(weights.astype(values.dtype), values, preferred_element_type=jnp.float32)
@@ -289,9 +279,7 @@ def bfloat16_weighed(logits, values):
 
 
 def test_a_lagging_walk_of_bfloat16_weights_walks_to_its_value():
-    """A lagging walk casting its anchored weights to bfloat16 for their contraction (each at most the lag's
-    powers of two past 1 where the anchor lags, which bfloat16 holds) walks to its value, its maximum moving
-    within the lag between tiles."""
+    """A moving anchor within the lag keeps bf16 weights accurate across tiles."""
     axes = {"logits": ("rows", "keys"), "values": ("keys", "width")}
     declaration = derive.Reduction(bfloat16_weighed, axes, walked="keys", lag=8.0)
     derived = walks.derive(declaration, accurate=False, saturation=SATURATION)
@@ -370,14 +358,26 @@ def test_a_walk_reducing_different_ranks_along_the_same_axis(dtype):
 
     state, rows = jax.lax.scan(step, forms.init(shapes), (x, jnp.moveaxis(y, -1, 0)))
     total, _ = forms.finish(state, shapes=shapes)
-    mapped = jnp.moveaxis(rows[..., 0], 0, -1)
+    mapped = jnp.moveaxis(jnp.squeeze(rows, axis=-1), 0, -1)
     for actual, expected in zip((total, mapped), project(x, y), strict=True):
         np.testing.assert_array_equal(actual, expected, strict=True)
 
 
+def test_merged_validity_masks_keep_empty_rows_false():
+    def valid(mask):
+        return jax.lax.reduce_max(mask, axes=(1,))
+
+    rule = derive.Reduction(valid, {"mask": ("rows", "keys")}, walked="keys")
+    walk = walks.derive(rule, accurate=False, saturation=SATURATION)
+    mask = jnp.eye(5, 4, dtype=bool)
+    shapes = shaped({"mask": mask[:, :2]})
+    left, right = (walk.step(walk.init(shapes), {"mask": column}) for column in jnp.split(mask, 2, axis=1))
+    merged = walk.merge(left, right, shapes=shapes)
+    np.testing.assert_array_equal(walk.finish(merged, shapes=shapes), valid(mask), strict=True)
+
+
 def test_a_derivation_stored_in_a_shared_directory_is_read_under_another_cache(tmp_path, monkeypatch):
-    """A shared walk survives cache changes and torn writes. Checked and exact walks also key their
-    entries by the solver's options, including a walk already held in memory."""
+    """Shared and in-memory walks respect solver settings and recover from torn files."""
     import dataclasses
 
     from dew._cache import ALGEBRA
