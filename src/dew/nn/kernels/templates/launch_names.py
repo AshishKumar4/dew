@@ -177,6 +177,18 @@ def named(name: str | None) -> str | None:
     return took
 
 
+def emitted_name(name: str) -> str:
+    """A rank-independent Triton symbol. The local name still identifies a spill and its config."""
+    pending = _TRACING.get()
+    if pending is None or pending.context is not None:
+        return name
+    from dew.nn.kernels.options import KernelContext
+
+    identity = pending.describe(KernelContext(pending.caller.emitted or ""))
+    kernel, _, index = kernel_of(name)
+    return launch_name(kernel, _digest(f"{identity}|{pending.config!r}"), index)
+
+
 def kernel_identity(name: str) -> str | None:
     """What decides the body of the kernel this process named `name` (`named`), the same in every process:
     the full digest of all it is traced from (`kernel_names.stated`) and of Dew's code it runs

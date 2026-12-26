@@ -8,6 +8,8 @@ import contextvars
 import dataclasses
 import logging
 import re
+import threading
+import weakref
 from typing import TYPE_CHECKING
 
 from dew import _cache, _records
@@ -22,6 +24,29 @@ LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
 there, its launch's digest where the launch states no kernel's part (`tuning.KernelOp.emitted`)."""
 INDEX_SUFFIX = re.compile(r"__(\d+)$")
 """An XLA uniquification suffix on a kernel name carrying no launch digest (`__<digits>`)."""
+
+
+_BINDINGS: dict[int, dict] = {}
+_BINDING_LOCK = threading.Lock()
+
+
+def bind_caller(module, result, digest: str) -> None:
+    """Remember a local launch by the Triton call's SSA result, not by its shared symbol.
+
+    A module's attributes can change while lowering, so use its lifetime, not its hash.
+    MLIR results compare by value identity even as JAX attaches attributes to the operation.
+    """
+    key = id(module)
+    with _BINDING_LOCK:
+        if key not in _BINDINGS:
+            _BINDINGS[key] = {}
+            weakref.finalize(module, _BINDINGS.pop, key)
+        _BINDINGS[key][result] = digest
+
+
+def callers(lowered) -> dict:
+    """The local bindings of this exact StableHLO module, including a cached lowering."""
+    return _BINDINGS.get(id(lowered._lowering.stablehlo()), {})
 
 
 def kernel_of(name: str) -> tuple[str, str | None, str | None]:

@@ -1952,6 +1952,8 @@ class PriceContext:
 class KernelContext:
     """The caller's state for one kernel. A process-local name never enters a shared store."""
     key: PriceContext | str
+    emitted: PriceContext | None = None
+    """Known selector facts without opaque client values. Never authorizes a shared lookup."""
 
     @property
     def portable(self) -> PriceContext | None:
@@ -2011,7 +2013,11 @@ dropped past them: a model's distinct projections, each shape once."""
 def _local_kernel(trace: TraceContext) -> KernelContext:
     """Name an opaque trace, retaining it across eviction while a scope or settle still uses it."""
     if (name := _LOCAL_KERNELS.get(trace)) is None:
-        name = _LOCAL_KERNELS[trace] = KernelContext(secrets.token_hex())
+        # Preserve the same compiler-facing name as a peer with no client context.
+        known = price_settings()
+        scoped = tuple(pair for pair in trace[3] if pair[0] in known)
+        stated = price_context(_trace=(*trace[:3], scoped, *trace[4:]), provenance=False)
+        name = _LOCAL_KERNELS[trace] = KernelContext(secrets.token_hex(), stated)
     return name
 
 

@@ -25,6 +25,9 @@ _log = logging.getLogger(__name__)
 
 
 _EVENTS = "/dew/triton/lowerings/"
+LOCAL: contextvars.ContextVar[str | None] = _cache.untraced(
+    contextvars.ContextVar("local_triton_caller", default=None))
+"""A local launch digest for this lowering only. Its artifact stays in the process cache."""
 
 
 _INSTALLED: list["PallasLowerings"] = []
@@ -351,6 +354,9 @@ class PallasLowerings:
         (`body_identity`)."""
         from dew.nn.kernels.templates import kernel_names, refusals
 
+        if (local := LOCAL.get()) is not None:
+            body = body_identity(request)
+            return None if body is None else _key([local, body])
         if (named := self.identity(request.name)) is not None:
             return named
         with refusals._GUARD:
@@ -377,7 +383,8 @@ class PallasLowerings:
             jax.monitoring.record_event(_EVENTS + "unkeyed")
             return None
         key = keyed.key
-        if (artifact := self._asked(key)) is None and (artifact := self._read(key)) is not None:
+        artifact = self._asked(key)
+        if artifact is None and LOCAL.get() is None and (artifact := self._read(key)) is not None:
             self._hold(key, artifact)
         if artifact is not None:
             jax.monitoring.record_event(_EVENTS + "hit")
@@ -423,7 +430,10 @@ class PallasLowerings:
     def store(self, request, artifact: bytes) -> None:
         if (keyed := self.keyed(request)) is None:
             return
-        self.kept(keyed.key, artifact)
+        if LOCAL.get() is None:
+            self.kept(keyed.key, artifact)
+        else:
+            self._hold(keyed.key, artifact)
         self._said("kept", request, keyed)
         if _LEDGERS:
             _noted("kept", keyed.key)

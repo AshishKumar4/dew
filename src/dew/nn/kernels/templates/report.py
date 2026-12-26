@@ -32,7 +32,7 @@ from dew.nn.kernels.templates.assembled import (
     decoded_entries,
     executable_thunks,
 )
-from dew.nn.kernels.templates.kernel_names import kernel_of
+from dew.nn.kernels.templates.kernel_names import callers, kernel_of
 from dew.nn.kernels.templates.refusals import (
     _ASIDE,
     _CERTIFYING,
@@ -925,4 +925,14 @@ def _refused_binaries(lowered: jax.stages.Lowered, executable: jax.stages.Compil
         read_binaries = binaries(executable, spills=True, named=named) if read is None else read(executable)
     except Exception as error:
         raise Uninspected(f"the compiled program's kernel binaries could not be read: {error}") from error
-    return [found for found in read_binaries if found.refused]
+    refused = [found for found in read_binaries if found.refused]
+    if not refused or not callers(lowered):
+        return refused
+    # XLA may deduplicate identical calls from several local client contexts.
+    # All such sites must step past the same spilling tile.
+    owners: dict[str, set[str]] = {}
+    for _, call, _ in _program_calls(lowered):
+        if call.kind == "triton" and call.launched is not None:
+            owners.setdefault(call.name, set()).add(call.launched)
+    return [dataclasses.replace(binary, caller=owner) for binary in refused
+            for owner in owners.get(binary.traced, (binary.caller,))]
