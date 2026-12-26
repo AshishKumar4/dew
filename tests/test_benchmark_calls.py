@@ -258,10 +258,13 @@ def test_device_time_reads_a_calls_kernels_and_hands_cupti_to_a_profiler_however
     assert found == dict.fromkeys(outcomes, True), found
 
 
-def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatch):
+def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatch, tmp_path):
+    from contextlib import ExitStack
+
     from jax.experimental.mosaic.gpu import profiler
 
     from dew.telemetry.benchmark import UNGRAPHED_FLAG, CuptiHeld, NoKernels, device_time
+    from dew.telemetry.profile import Profiler
 
     class Subscriber:
         owner = None
@@ -287,12 +290,18 @@ def test_a_timing_releases_cupti_without_taking_a_second_subscription(monkeypatc
     with pytest.raises(NoKernels), device_time() as timing:
         timing.seconds(lambda: None)
     assert Subscriber.owner is None
-    other = object()
-    with pytest.raises(CuptiHeld), device_time() as timing:
-        assert timing.seconds(lambda: [("kernel", 1.0)]) == 0.001
-        Subscriber.owner = other
-        timing.seconds(lambda: None)
-    assert Subscriber.owner is other
+    # A competitor can take over after the last call, even when no further read sees the conflict.
+    for capture in (False, True):
+        Subscriber.owner = None
+        with ExitStack() as stack:
+            with device_time() as timing:
+                assert timing.seconds(lambda: [("kernel", 1.0)]) == 0.001
+                other = stack.enter_context(Profiler(tmp_path, reports=False)) if capture else object()
+                Subscriber.owner = other
+                if not capture:
+                    with pytest.raises(CuptiHeld):
+                        timing.seconds(lambda: None)
+            assert Subscriber.owner is other
 
 
 @pytest.mark.compiles_at_run(reason=AT_RUN)

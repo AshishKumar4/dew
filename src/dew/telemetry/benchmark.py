@@ -709,12 +709,14 @@ def device_time() -> Iterator[DeviceTime | TpuTime]:
     if jax.default_backend() == "tpu":
         yield TpuTime()
         return
+    from dew.telemetry.profile import release_cupti
+
     session = DeviceTime()
     try:
         yield session
     finally:
         if session._attached:
-            session._cupti.finalize_process()
+            release_cupti(session._cupti.finalize_process)
 
 
 class WindowRefused(RuntimeError):

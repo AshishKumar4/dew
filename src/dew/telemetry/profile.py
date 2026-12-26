@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
@@ -145,6 +145,17 @@ def active_profile() -> Profiler | None:
     """The explicitly enabled process-local profiler, or None."""
     owner = _active
     return owner if owner is not None and owner._phase == "running" else None
+
+
+def release_cupti(finalize: Callable[[], None]) -> None:
+    """Detach a timing session only while no capture owns the process, including startup and stop.
+
+    A capture can start after the last timed call. Hold its lifecycle lock through finalization so
+    it cannot claim CUPTI between the ownership check and the detach.
+    """
+    with _lifecycle:
+        if _active is None:
+            finalize()
 
 
 def _drain() -> None:
