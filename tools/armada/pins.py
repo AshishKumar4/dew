@@ -8,7 +8,7 @@ import grading
 
 
 def pytest_addoption(parser):
-    parser.addoption("--selection-out", help="write the selected nodes, GPU generations and file errors here")
+    parser.addoption("--selection-out", help="write the selected nodes, GPU tests and file errors here")
 
 
 def pytest_configure(config):
@@ -40,23 +40,28 @@ class Selected:
                 self.skipped_imports.setdefault(owner, []).append(f"SKIPPED on a missing import: {reason}")
 
     def pytest_collection_finish(self, session):
-        pinned: dict[str, set[str] | None] = {}
         nodes: dict[str, dict[str, list[str]]] = {}
+        # Each GPU-marked test, its parameters together: the generations it is pinned to, none where one of
+        # them runs on every one, and whether its run reads what its prepare made (`prepares`).
+        gpu: dict[str, dict[str, dict]] = {}
         for item in session.items:
             name = grading.owning(item.nodeid)
             if name in self.errors:
                 continue
             mode = "users" if item.get_closest_marker("users_process") else "lane"
             nodes.setdefault(name, {}).setdefault(mode, []).append(item.nodeid)
+            if item.get_closest_marker("gpu") is None:
+                continue
             own = {str(g) for mark in item.iter_markers("generations") for g in mark.args}
-            if not own:
-                pinned[name] = None
-            elif (held := pinned.setdefault(name, set())) is not None:
-                held |= own
+            tests, test = gpu.setdefault(name, {}), item.nodeid.partition("[")[0]
+            held = tests.get(test, {"generations": own, "prepares": False})
+            every = not own or not held["generations"]
+            tests[test] = {"generations": [] if every else sorted(own.union(held["generations"])),
+                           "prepares": held["prepares"] or item.get_closest_marker("prepares") is not None}
         payload = json.dumps({
             "nodes": nodes,
             "errors": sorted(self.errors),
-            "generations": {n: sorted(gs or ()) for n, gs in pinned.items()},
+            "gpu": gpu,
             "diagnostics": {
                 n: "\n".join(parts)[-4000:] for n, parts in sorted(self.diagnostics.items())
             },

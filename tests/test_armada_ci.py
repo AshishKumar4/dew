@@ -840,7 +840,8 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     (`collection.selected`) and collection grading (`ci.collect`) read pytest's structured collect reports
     (`pins.py`), so stdout text resembling error/skip headers never poisons sibling files, ordinary skips
     mentioning `could not import` stay green, and truncated, non-UTF-8 or schema-invalid selection files fall
-    back to red rows instead of crashing."""
+    back to red rows instead of crashing. Each GPU-marked test is reported with the generations it is pinned
+    to and whether it is prepared."""
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
         "test_noisy.py": (
@@ -852,6 +853,13 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
             "import pytest\n"
             "pytest.skip('optional check: could not import helper on this host', allow_module_level=True)\n"
             "def test_skipped(): pass\n"
+        ),
+        "test_marked.py": (
+            "import pytest\n"
+            "@pytest.mark.gpu\n@pytest.mark.generations('sm90', 'sm80')\n"
+            "@pytest.mark.parametrize('n', [1, 2])\ndef test_pinned(n): pass\n"
+            "@pytest.mark.gpu\n@pytest.mark.prepares\ndef test_every(): pass\n"
+            "def test_cpu(): pass\n"
         ),
         "test_broken.py": "import no_such_module_anywhere\n",
         "test_missing.py": (
@@ -871,6 +879,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "3.14:tests/test_fine.py#collect": 0,
         "3.14:tests/test_noisy.py#collect": 0,
         "3.14:tests/test_ordinary_skip.py#collect": 0,
+        "3.14:tests/test_marked.py#collect": 0,
         "3.14:tests/test_broken.py#collect": 1,
         "3.14:tests/test_missing.py#collect": 1,
     }
@@ -888,6 +897,10 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
     assert selection.errors == ["tests/test_broken.py"]
     assert list(selection.skipped_imports) == ["tests/test_missing.py"]
     assert "tests/test_fine.py" in selection.nodes and "tests/test_noisy.py" in selection.nodes
+    # A file's GPU tests each say their own GPUs, a pinned one's beside one of every GPU.
+    assert selection.gpu == {"tests/test_marked.py": {
+        "tests/test_marked.py::test_pinned": {"generations": ["sm80", "sm90"], "prepares": False},
+        "tests/test_marked.py::test_every": {"generations": [], "prepares": True}}}
 
     bad_payloads = [
         (b"{truncated", "plugin crashed mid-write"),
@@ -895,7 +908,7 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         (
             json.dumps({
                 "nodes": {"tests/test_fine.py": {"lane": [123]}},
-                "generations": {},
+                "gpu": {},
                 "errors": [[]],
                 "diagnostics": {"tests/test_fine.py": 42},
                 "skipped_imports": {},

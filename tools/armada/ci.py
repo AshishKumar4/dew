@@ -91,8 +91,9 @@ A row's record also says where its tests read the backend and which are
 marked to run on a GPU (`gpu-tier --evidence` reports it); `gpu-tier` names the
 files marked to run on a GPU, a day's and a batch's alike: the behavioural flows
 (tests/test_gpu_*.py; no unit test runs on a GPU, ledger 2452), and after them,
-on a line of JSON, the GPU generations each file's tests are pinned to (the
-mark `generations`; none, a file every generation runs). A GPU
+on a line of JSON, each file's marked tests, with the GPU generations each is
+pinned to (the mark `generations`; none, every one) and whether its run reads
+what its prepare made (the mark `prepares`). A GPU
 node runs them with `gpu-lane`, each as a task of a CUDA lane, whose rows are
 recorded and reused on the GPU's class as a CPU task's are on the CPU's. With `--prepare`, a lane's files
 run first on the node's CPU, no GPU drawn, for what their GPU run reads and must not compute while it holds
@@ -556,7 +557,7 @@ def main() -> int:
     if args.operation == "gpu-tier":
         # A GPU runs its marked files alone, a batch's and a day's alike (ledger 2452); --evidence prints that
         # tier, each file with its records' backend reads beside its marked tests.
-        tier, pinned = marked(args.python)
+        tier, tests = marked(args.python)
         if args.evidence:
             reads = gpu_tier(args.python)
             for name, count in tier.items():
@@ -567,8 +568,8 @@ def main() -> int:
         recorded = recorded_tests()
         for _, names in packed({name: sum(recorded.get(name, [1.0])) for name in tier}, args.shards):
             print(*names)
-        # And each file's pinned generations, one line of JSON: what a tier's composer cuts each kind's by.
-        print(json.dumps(pinned))
+        # And each file's marked tests, one line of JSON: what a tier's composer gives each GPU by.
+        print(json.dumps(tests))
         return 0
     if args.operation == "pytest":  # argparse keeps the `--` that sets pytest's arguments apart from these
         arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments

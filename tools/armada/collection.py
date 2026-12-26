@@ -1,4 +1,4 @@
-"""Collect pytest node IDs, process and generation marks, and structured file-level errors on the CPU."""
+"""Collect pytest node IDs, process and GPU marks, and structured file-level errors on the CPU."""
 
 import json
 import os
@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 class Selection(NamedTuple):
     nodes: dict[str, dict[str, list[str]]]
-    generations: dict[str, list[str]]
+    gpu: dict[str, dict[str, dict]]
     errors: list[str]
     diagnostics: Mapping[str, str] = MappingProxyType({})
     skipped_imports: Mapping[str, str] = MappingProxyType({})
@@ -50,11 +50,13 @@ def _nodes_map(value: object) -> dict[str, dict[str, list[str]]] | None:
     return value
 
 
-def _generations_map(value: object) -> dict[str, list[str]] | None:
+def _gpu_map(value: object) -> dict[str, dict[str, dict]] | None:
     if not isinstance(value, dict):
         return None
-    for file_name, gens in value.items():
-        if not isinstance(file_name, str) or _str_list(gens) is None:
+    for tests in value.values():
+        if not isinstance(tests, dict) or not all(
+                isinstance(held, dict) and _str_list(held.get("generations")) is not None
+                and isinstance(held.get("prepares"), bool) for held in tests.values()):
             return None
     return value
 
@@ -69,16 +71,16 @@ def _parsed(path: Path) -> Selection | str:
     if not isinstance(raw, dict) or not set(raw).issubset(_FIELDS):
         return "malformed selection report"
     nodes = _nodes_map(raw.get("nodes"))
-    generations = _generations_map(raw.get("generations"))
+    gpu = _gpu_map(raw.get("gpu"))
     errors = _str_list(raw.get("errors"))
     diagnostics = _str_map(raw.get("diagnostics", {}))
     skipped_imports = _str_map(raw.get("skipped_imports", {}))
-    if (nodes is None or generations is None or errors is None
+    if (nodes is None or gpu is None or errors is None
             or diagnostics is None or skipped_imports is None):
         return "malformed selection report"
     return Selection(
         nodes=nodes,
-        generations=generations,
+        gpu=gpu,
         errors=errors,
         diagnostics=diagnostics,
         skipped_imports=skipped_imports,
